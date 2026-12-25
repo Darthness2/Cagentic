@@ -248,6 +248,133 @@ def test_several_models_in_one_repository_are_told_apart(monkeypatch):
     assert rows["fire-Q4_K_M"]["files"] == ["tiny-aya-fire-Q4_K_M.gguf"]
 
 
+GB = 10**9
+
+
+@pytest.mark.parametrize(
+    "files, models",
+    [
+        # bartowski and unsloth: the data a quantizer works from, which is no model at all.
+        (
+            {
+                "Qwen3.8-27B-Q4_K_M.gguf": 17,
+                "Qwen3.8-27B-imatrix.gguf": 0.01,
+                "V2/imatrix_micro3.gguf": 1.2,
+            },
+            ["Q4_K_M"],
+        ),
+        # Xylolabs names that data after the size it was made for.
+        (
+            {"M-2B-Q4_K_M.gguf": 1.34, "M-2B-Q4_K_M.imatrix.gguf": 0.002, "M-2B-Q8_0.gguf": 2},
+            ["Q4_K_M", "Q8_0"],
+        ),
+        # Draft heads by every name they go by (ggml-org/gpt-oss-20b, unsloth/Inkling-2-Mini).
+        (
+            {
+                "gpt-oss-20b-MXFP4.gguf": 12.1,
+                "eagle3-gpt-oss-20b-Q8_0.gguf": 0.9,
+                "dspark/dspark-gpt-oss-20b-BF16.gguf": 0.65,
+                "gpt-oss-20b-DFlash2-Q8_0.gguf": 1.6,
+                "gpt-oss-20b-Uncensored-draft-Q8_0.gguf": 3.1,
+            },
+            ["MXFP4"],
+        ),
+        # Adapters and steering vectors only change a model somebody already has.
+        (
+            {
+                "Qwen4-35B-A3B-Q4_K_M.gguf": 35,
+                "Qwen4-35B-A3B-lora-F16.gguf": 0.05,
+                "lora/Qwen4-35B-A3B.gguf": 0.1,
+                "refusal-directions/Qwen4-refusal-direction.gguf": 0.001,
+                "patch-unsloth/Qwen4-35B-A3B-patch-all-0.gguf": 13,
+            },
+            ["Q4_K_M"],
+        ),
+        # The parts of a model that sees or speaks (LiquidAI, OpenBMB, antirez).
+        (
+            {
+                "LFM2.5-Audio-1.5B-Q4_0.gguf": 0.7,
+                "LFM2.5-Audio-1.5B-F16.gguf": 2.34,
+                "tokenizer-LFM2.5-Audio-1.5B-F16.gguf": 0.14,
+                "vocoder-LFM2.5-Audio-1.5B-Q4_0.gguf": 0.11,
+                "vision/LFM2.5-Audio-1.5B-vision-F16.gguf": 0.2,
+                "token2wav-gguf/flow_extra.gguf": 0.01,
+            },
+            ["Q4_0", "F16"],
+        ),
+        # Tables of n-grams, as large as a model and useless without one (dealignai).
+        (
+            {
+                "Qwen4-35B-A3B-IQ2_XS-PLE.gguf": 24,
+                "Qwen4-35B-A3B-Q4_K_M.gguf": 35,
+                "engram/Qwen4-35B-A3B-engram-BF16.gguf": 41,
+                "Qwen4-35B-A3B-PLE-Q4.gguf": 11.5,
+                "ngram-hotswap/Qwen4-35B-A3B-ngramQ--4_0-00002-of-00002.gguf": 11.5,
+            },
+            ["IQ2_XS-PLE", "Q4_K_M"],
+        ),
+        # "MTP" is a head by itself or a whole model that kept its own; only the size tells.
+        (
+            {
+                "V4-Flash-IQ1_S.gguf": 60,
+                "V4-Flash-IQ1_S-mtp.gguf": 62,
+                "V4-Flash-BF16.gguf": 540,
+                "V4-Flash-MTP-Q4_K_M.gguf": 3.8,
+            },
+            ["IQ1_S", "IQ1_S-mtp", "BF16"],
+        ),
+        # A small model of its own in a collection, and a name that doesn't say how small it is
+        # (antirez/deepseek-v4-gguf).
+        (
+            {"granite-vision-5.0-4b-Q4_K_M.gguf": 2.1, "gemma-4-31b-it-Q4_K_M.gguf": 18.8},
+            ["granite-vision-5.0-4b-Q4_K_M", "gemma-4-31b-it-Q4_K_M"],
+        ),
+        (
+            {
+                "V4-Flash-Vision-Encoder.gguf": 0.9,
+                "V4-Flash-chat-v2-imatrix.gguf": 87,
+                "V4-Flash-BF16.gguf": 540,
+            },
+            ["chat-v2-imatrix", "BF16"],
+        ),
+        # A kind of helper that no list knows yet is still named after its model and tiny beside
+        # it (unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF). A distilled model isn't one.
+        (
+            {
+                "Super-VL-120B-UD-IQ1_M.gguf": 46,
+                "Super-VL-120B-Q8_0.gguf": 131,
+                "LiLiCorr/lilicorr-Super-VL-120B-Q4_K_M.gguf": 4,
+            },
+            ["UD-IQ1_M", "Q8_0"],
+        ),
+        (
+            {"DeepSeek-R1-Distill-7B-Q4_K_M.gguf": 4.7, "DeepSeek-R1-Q4_K_M.gguf": 404},
+            ["Distill-7B-Q4_K_M", "Q4_K_M"],
+        ),
+        # A word every file has is the model's name, whatever its size.
+        (
+            {"granite-vision-5.0-4b-Q2_K.gguf": 1.4, "granite-vision-5.0-4b-bf16.gguf": 6.8},
+            ["Q2_K", "BF16"],
+        ),
+    ],
+)
+def test_only_models_to_chat_with_are_offered(monkeypatch, files, models):
+    rows, _ = _rows(monkeypatch, "a/b-GGUF", *((p, int(s * GB)) for p, s in files.items()))
+    assert list(rows) == models
+
+
+def test_a_file_that_is_not_offered_still_decides_what_a_tag_means(monkeypatch):
+    # peasantsmith/GLM-5.3-Flash-Maya-GGUF: Hugging Face hands out the draft head for
+    # ":Q4_K_M", because it comes first and it doesn't know what "DFlash2" is.
+    rows, _ = _rows(
+        monkeypatch,
+        "a/GLM-GGUF",
+        ("DFlash2/GLM-5.3-Flash-DFlash2-Q4_K_M.gguf", GB),
+        ("GLM-5.3-Flash-Maya-Q4_K_M.gguf", 90 * GB),
+    )
+    assert rows["Q4_K_M"]["model"] == "hf.co/a/GLM-GGUF:GLM-5.3-Flash-Maya-Q4_K_M.gguf"
+
+
 def test_only_a_set_with_a_missing_part_cannot_be_downloaded(monkeypatch):
     rows, recommended = _rows(
         monkeypatch,

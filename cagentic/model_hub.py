@@ -349,17 +349,103 @@ def _quant_rank(quant: str) -> int:
         return len(_PREFERRED_QUANTS)
 
 
-# Files a repo ships beside the model that are not a model to chat with: draft heads
-# for speculative decoding (unsloth's MTP/ folder, `mtp-…`, `dflash-…`, `draft-…`).
+# Files a repo ships beside the model that are not a model to chat with: draft heads for
+# speculative decoding, adapters, partial files, the data a quantizer worked from.
 # unsloth/Qwen4-35B-A3B-GGUF (Dec 2026) had a 240 MB `MTP/dflash-…-Q4_K_M.gguf`
 # that became the "Q4_K_M" row and the recommendation, beside 35 GB split models.
-_HELPER_DIRS = {"mtp", "draft", "drafts"}
-_HELPER_PREFIXES = ("mtp-", "dflash-", "draft-")
+# These say so in their name:
+_HELPER_DIRS = frozenset(
+    {"mtp", "draft", "drafts", "dflash", "dflash2", "dspark", "lora", "loras", "adapters"}
+)
+_HELPER_PREFIXES = ("mtp-", "dflash-", "draft-", "dspark-", "eagle-", "eagle3-", "imatrix")
+_HELPER_WORDS = frozenset(
+    {"draft", "drafter", "dflash", "dflash2", "dspark", "lora", "loras", "adapter"}
+)
+# Tables of n-grams, as large as a model. After the quantization the same words say that a
+# model has its table inside: "…-PLE-Q4" is the table, "…-IQ2_XS-PLE" the model.
+_TABLE_WORDS = frozenset({"ngram", "engram", "ple"})
+# Words of a part ("tokenizer-LFM2.5-Audio-…") and of whole models ("LFM2.5-Audio-…"): only a
+# file much smaller than the repository's models is a part.
+_PART_WORDS = frozenset(
+    {"mtp", "fastmtp", "vision", "visual", "audio", "encoder", "decoder", "vocoder", "codec"}
+    | {"tokenizer", "vocab", "vae", "projector", "head", "support", "talker", "token2wav", "tts"}
+    | {"imatrix", "skeleton", "delta", "cvec", "direction", "directions", "steer", "steering"}
+    | {"activations", "probe"}
+)
+
+
+def _words(text: str) -> list[str]:
+    return [w for w in re.split(r"[^a-z0-9]+", text.lower()) if w]
+
+
+def _name_words(path: str) -> list[str]:
+    """The words of a file's name up to its quantization."""
+    words: list[str] = []
+    for token in re.split(r"[.\-]", _stem(path)):
+        if _QUANT_TOKEN_RX.match(token):
+            break
+        words += _words(token)
+    return words
 
 
 def _is_helper_file(path: str) -> bool:
-    parts = path.lower().split("/")
-    return any(d in _HELPER_DIRS for d in parts[:-1]) or parts[-1].startswith(_HELPER_PREFIXES)
+    """Whether a file's name says that it goes with a model and isn't one."""
+    *folders, name = path.lower().split("/")
+    if _HELPER_DIRS.intersection(folders) or name.startswith(_HELPER_PREFIXES):
+        return True
+    if any(_words(folder)[:1] == [w] for folder in folders for w in ("patch", *_TABLE_WORDS)):
+        return True
+    words = _name_words(name)
+    table = any(w in _TABLE_WORDS and before != "no" for before, w in zip(["", *words], words))
+    return table or bool(_HELPER_WORDS.intersection(_words(_stem(name))))
+
+
+def _parameters(model: dict, unlabelled: float = 16) -> float:
+    """Roughly how many parameters a model's files hold, by their size and quantization."""
+    quant = model["quant"]
+    digit = re.search(r"\d", quant)
+    if quant.endswith(("16", "32")):
+        bits = float(quant[-2:])
+    else:
+        bits = float(digit[0]) + 0.7 if digit else unlabelled
+    return model["size"] * 8 / bits
+
+
+def _without_parts(models: list[dict]) -> list[dict]:
+    """*models* without the files that are a part of another one: a voice, an encoder, a head."""
+    largest = max(map(_parameters, models), default=0)
+    if not largest:
+        return models
+    # A name without a quantization could be any: take the one that makes it the largest.
+    shares = [_parameters(m, unlabelled=2) / largest for m in models]
+    words = [set(_name_words(m["files"][0])) for m in models]
+    title = set.intersection(*(w for w, share in zip(words, shares) if share >= 0.25))
+
+    def unknown_part(own: set[str], share: float) -> bool:
+        # Named after the model, with something added and a tenth of its size: a kind of part
+        # that this file hasn't heard of. "R1-Distill-7B" beside "R1" names a size of its own.
+        added = own - title
+        size = any(re.fullmatch(r"\d+[bm]", word) for word in added)
+        return bool(title and added) and title < own and share < 0.1 and not size
+
+    def named_part(path: str, share: float) -> bool:
+        return share < 0.25 and bool(_PART_WORDS.intersection(_words(path)))
+
+    whole: list[dict] = []
+    small: list[tuple[dict, set[str], float]] = []
+    names: set[str] = set()
+    for model, own, share in zip(models, words, shares):
+        if named_part(model["files"][0], share):
+            small.append((model, own, share))
+        elif not unknown_part(own, share):
+            whole.append(model)
+            names |= own
+    for model, own, share in small:
+        # In a collection of different models "granite-vision-4b" is one more of them.
+        folder = model["files"][0].rpartition("/")[0]
+        if own - _PART_WORDS - names and share > 0.02 and not named_part(folder, share):
+            whole.append(model)
+    return whole
 
 
 def _stem(path: str) -> str:
@@ -560,6 +646,7 @@ def hf_files(repo: str) -> dict:
         if not isinstance(tree, list):
             raise HubError("Hugging Face returned an unexpected file list.")
         files: list[dict] = []
+        paths: list[str] = []
         projector = False
         for entry in tree:
             if not isinstance(entry, dict) or entry.get("type") != "file":
@@ -572,14 +659,15 @@ def hf_files(repo: str) -> dict:
             if "mmproj" in path.lower().rsplit("/", 1)[-1]:
                 projector = True
                 continue
+            # Hugging Face hands out the helpers too, if a tag happens to name one first.
+            paths.append(path)
             if _is_helper_file(path):
                 continue
             raw_lfs = entry.get("lfs")
             lfs: dict = raw_lfs if isinstance(raw_lfs, dict) else {}
             files.append({"path": path, "size": int(entry.get("size") or lfs.get("size") or 0)})
-        models = _models(files)
+        models = _without_parts(_models(files))
         _label(models)
-        paths = [f["path"] for f in files]
         target = cache(lambda tag: _tag_target(tag, paths))
         for model in models:
             first = model["files"][0]
