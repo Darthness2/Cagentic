@@ -400,6 +400,18 @@ def test_an_ollama_that_restarts_while_it_is_given_the_parts(hub, monkeypatch, t
     assert _waiting(tmp_path) == []
 
 
+def test_ollamas_folder_is_left_as_it_was(hub, monkeypatch, tmp_path):
+    models = tmp_path / "models"
+    models.mkdir()
+    ollama = _Ollama()
+    ollama.host, ollama.models_folder = "http://127.0.0.1:11434", lambda: models
+    seen = []
+    real = ollama.create_stream
+    ollama.create_stream = lambda *a: (seen.extend(models.iterdir()), real(*a))[1]
+    assert _run(ollama)["state"] == "done"
+    assert [p.name for p in seen] == ["cagentic-downloads"] and not list(models.iterdir())
+
+
 def test_two_cagentics_do_not_write_the_same_file(hub, monkeypatch, tmp_path):
     ollama = _Ollama()
     manager = _manager(ollama)

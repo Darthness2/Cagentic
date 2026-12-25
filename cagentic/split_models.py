@@ -97,7 +97,7 @@ def _staging_root(client: Any) -> Path:
 def _staging_folder(client: Any, model: str) -> Path:
     name = re.sub(r"[^A-Za-z0-9._-]+", "_", model)[-80:]
     folder = _staging_root(client) / f"{name}-{hashlib.sha256(model.encode()).hexdigest()[:8]}"
-    folder.mkdir(exist_ok=True)
+    folder.mkdir(parents=True, exist_ok=True)
     # Remembered so an interrupted download can be cleared later, whatever drive it is on.
     storage.put(_NAMESPACE, str(folder), {"folder": str(folder), "model": model})
     return folder
@@ -107,6 +107,9 @@ def _forget(folder: Path) -> None:
     shutil.rmtree(folder, ignore_errors=True)
     if not folder.exists():
         storage.delete(_NAMESPACE, str(folder))
+        if folder.parent.name == _FOLDER:  # Ollama's folder is left as it was found
+            with contextlib.suppress(OSError):  # another one's parts are waiting there
+                folder.parent.rmdir()
 
 
 def _folders() -> list[tuple[str, Path]]:
