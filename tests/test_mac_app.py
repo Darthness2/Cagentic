@@ -252,6 +252,18 @@ def test_ci_builds_and_self_tests_both_kinds_of_mac():
     assert "Contents/MacOS/Cagentic --self-test" in workflow
 
 
+def test_a_busy_disk_image_is_made_again(tmp_path, monkeypatch):
+    # "hdiutil: create failed - Resource busy" ended the Intel build and, with it, a release.
+    build = _load(ROOT / "packaging" / "macos" / "build.py", "cagentic_mac_build")
+    results, ran, slept = [1, 1, 0], [], []
+    monkeypatch.setattr(build.subprocess, "check_call", lambda cmd: ran.append(cmd[0]))
+    monkeypatch.setattr(build.subprocess, "call", lambda cmd: ran.append(cmd[0]) or results.pop(0))
+    monkeypatch.setattr(build.time, "sleep", slept.append)
+    monkeypatch.setattr(build.Path, "symlink_to", lambda *_a, **_k: None)  # Windows asks for more
+    build.make_dmg(tmp_path / "Cagentic.app", tmp_path / "Cagentic.dmg")
+    assert ran == ["ditto", "hdiutil", "hdiutil", "hdiutil"] and len(slept) == 2
+
+
 def test_the_menu_bar_glyph_ships():
     assert desktop._asset_path("menubar.png").is_file()
 
