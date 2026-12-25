@@ -1,0 +1,313 @@
+"""Models in the terminal: one list, one way to name them, and no way into a chat that can't answer.
+
+`/models`, `/model`, `-m`, `--setup`, `--doctor` and the question at the first start each had their
+own idea of what was installed and what a short name meant. The first start took "9", "qwen" or an
+embedding model for an answer and saved it; `/model` knew only the engine in use; and none of them
+showed what the app shows. These hold them to the one list in `model_choice`.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from cagentic import cli, config, local_models, magnitude, model_choice, ollama_support
+from cagentic.agent import Agent
+from cagentic.ollama_client import OllamaClient, OllamaError
+
+GB = 10**9
+QWEN = "hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M"
+EMBED = "hf.co/nomic-ai/nomic-embed-text-v1.5-GGUF:Q4_K_M"
+BIG = (
+    "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+)
+
+
+def tag(name: str, size: float = 5.2, params: str = "8.2B", quant: str = "Q4_K_M", **more) -> dict:
+    """One row of Ollama's /api/tags."""
+    return {
+        "name": name,
+        "size": int(size * GB),
+        "details": {"parameter_size": params, "quantization_level": quant, "family": "qwen3"},
+        "capabilities": ["completion", "tools"],
+        **more,
+    }
+
+
+class Ollama:
+    """What the fake Ollama has, and whether it answers."""
+
+    def __init__(self) -> None:
+        self.models: list[dict] = []
+        self.down: Exception | None = None
+
+    def rows(self) -> list[dict]:
+        if self.down:
+            raise self.down
+        return [dict(m) for m in self.models]
+
+
+@pytest.fixture()
+def ollama(monkeypatch, tmp_path) -> Ollama:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    for name in ("OLLAMA_HOST", "CAGENTIC_MODEL", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    fake = Ollama()
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: fake.rows())
+    monkeypatch.setattr(OllamaClient, "list_models", lambda _self: [m["name"] for m in fake.rows()])
+    monkeypatch.setattr(OllamaClient, "unload", lambda _self, _model: True)
+    monkeypatch.setattr(ollama_support, "installed_problem", lambda *_a: "")
+    monkeypatch.setattr(magnitude, "executable", lambda: None)
+    return fake
+
+
+class Lines:
+    """A prompt that types these lines."""
+
+    status_note = None
+    backend = "test"
+
+    def __init__(self, *lines: str) -> None:
+        self._lines = iter(lines)
+
+    def ask(self, _prefix: str, default: str = "") -> str:
+        return next(self._lines)
+
+
+@pytest.fixture()
+def chat(ollama, monkeypatch, tmp_path, capsys):
+    """Runs lines through the REPL. Answers what was on the screen, and the agent as it was left."""
+
+    def run(*lines: str, cfg: dict | None = None, model: str = "qwen3:8b", client=None):
+        monkeypatch.setattr(cli, "Prompt", lambda: Lines(*lines, "/quit"))
+        agent = Agent(client or OllamaClient(), model, tmp_path, stream=True)
+        agent.state.update(active_model_spec=model)
+        capsys.readouterr()
+        assert cli.repl(agent, cfg if cfg is not None else {"model": model}) == 0
+        said = capsys.readouterr()
+        return " ".join((said.out + said.err).split()), agent
+
+    return run
+
+
+def names(models) -> list[str]:
+    return [m.name for m in models]
+
+
+# -- the list --------------------------------------------------------------------------------
+
+
+def test_the_terminal_lists_both_local_engines_and_the_cloud(ollama, monkeypatch, chat) -> None:
+    """`/models` asked only the engine in use, so with a cloud model chosen nothing here was
+    listed, and a Magnitude model never appeared beside Ollama's."""
+    ollama.models = [tag("qwen3:8b"), tag(QWEN, 0.397, "0.6B")]
+    monkeypatch.setattr(
+        local_models,
+        "installed",
+        lambda _names: [
+            {"name": BIG, "params": "35B", "quant": "UD-Q4_K_M", "size": 35 * GB, "unsupported": ""}
+        ],
+    )
+    said, _ = chat("/models", cfg={"providers": {"anthropic": {"api_key": "sk-ant"}}})
+    listed = said[said.index("On this computer") :]
+    assert listed.index("Qwen4-35B-A3B") < listed.index("qwen3:8b") < listed.index("Qwen3-0.6B")
+    assert "claude" in listed[listed.index("Anthropic") :]
+
+
+def test_a_model_reads_as_it_does_in_the_app(ollama) -> None:
+    ollama.models = [tag(QWEN, 0.397, "0.6B"), tag("qwen3:8b")]
+    models, problem = model_choice.local({})
+    assert problem == ""
+    assert (models[0].name, models[0].facts) == ("Qwen3-0.6B", "unsloth · 0.6B · Q4_K_M · 397 MB")
+    assert (models[1].name, models[1].facts) == ("qwen3:8b", "8.2B · Q4_K_M · 5.2 GB")
+
+
+def test_the_model_in_use_is_marked_however_it_is_spelled(chat, ollama) -> None:
+    ollama.models = [tag("qwen3:latest"), tag("llama3.2:3b")]
+    said, _ = chat("/models", model="qwen3")
+    assert "● 1 qwen3:latest" in said and "current" in said
+    assert "● 2" not in said
+
+
+# -- naming one ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("typed", "spec"),
+    [
+        ("qwen3:8b", "qwen3:8b"),
+        ("QWEN3:8B", "qwen3:8b"),
+        ("ollama:qwen3:8b", "qwen3:8b"),
+        ("gemma", "gemma3:latest"),
+        ("gemma3", "gemma3:latest"),
+        # "ollama" contains "llama", and that made this one fit every model.
+        ("llama", "llama3.2:3b"),
+        ("qwen 0.6", QWEN),
+        ("Qwen3-0.6B", QWEN),
+        ("hf.co/unsloth/Qwen3-0.6B-GGUF", QWEN),
+        ("https://huggingface.co/unsloth/Qwen3-0.6B-GGUF", QWEN),
+        ("ollama run qwen3:8b", "qwen3:8b"),
+        ("2", "gemma3:latest"),
+        ("#2", "gemma3:latest"),
+    ],
+)
+def test_a_name_means_the_same_wherever_it_is_typed(ollama, typed: str, spec: str) -> None:
+    ollama.models = [tag("qwen3:8b"), tag("gemma3:latest"), tag("llama3.2:3b"), tag(QWEN)]
+    assert model_choice.resolve(typed, {}).spec == spec
+
+
+def test_a_name_that_fits_several_lists_them(ollama) -> None:
+    ollama.models = [tag("qwen3:8b"), tag("qwen3:14b"), tag("gemma3:4b")]
+    with pytest.raises(model_choice.Unusable) as caught:
+        model_choice.resolve("qwen", {})
+    assert names(caught.value.choices) == ["qwen3:8b", "qwen3:14b"]
+
+
+@pytest.mark.parametrize("typed", ["9", "0", "banana", "magnitude:qwen", "magnitude:hf:a/b/c.gguf"])
+def test_what_is_not_there_is_not_taken(ollama, typed: str) -> None:
+    ollama.models = [tag("qwen3:8b")]
+    with pytest.raises(model_choice.Unusable):
+        model_choice.resolve(typed, {})
+
+
+def test_the_terminal_switches_to_any_model_from_any_engine(chat, ollama) -> None:
+    """With a Magnitude or cloud model in use, `/model ollama:qwen` looked through that engine's
+    list, found nothing and saved the unfinished name."""
+    from cagentic.openai_client import OpenAIClient
+
+    ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b")]
+    said, agent = chat("/model llama", model="openai:gpt-4o", client=OpenAIClient("sk"))
+    assert agent.model == "llama3.2:3b"
+    assert isinstance(agent.client, OllamaClient)
+    assert config.load()["model"] == "llama3.2:3b"
+
+
+def test_a_model_that_is_not_there_is_not_saved(chat, ollama) -> None:
+    """`/model magnitude:…` switched to a model that didn't exist, and the next start failed."""
+    ollama.models = [tag("qwen3:8b")]
+    said, agent = chat("/model magnitude:hf:a/b/c.gguf", "/model banana")
+    assert agent.model == "qwen3:8b"
+    assert config.load()["model"] is None
+    assert "banana" in said and "/models" in said
+
+
+def test_a_number_means_the_row_it_was_shown_beside(chat, ollama, monkeypatch) -> None:
+    """A model downloaded in the app after `/models` moved every number, and `/model 2` picked
+    another model than the one on the screen."""
+    ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b")]
+    shown = model_choice.show
+
+    def then_one_arrives(*args, **kwargs):
+        listed = shown(*args, **kwargs)
+        ollama.models.insert(0, tag("gemma3:4b"))
+        return listed
+
+    monkeypatch.setattr(model_choice, "show", then_one_arrives)
+    _said, agent = chat("/models", "/model 2")
+    assert agent.model == "llama3.2:3b"
+
+
+def test_a_cloud_model_without_a_key_says_how_to_add_one(chat, ollama) -> None:
+    said, agent = chat("/model openai:gpt-4o")
+    assert agent.model == "qwen3:8b"
+    assert "/login openai" in said and "export" not in said
+
+
+def test_ollama_being_down_is_said_in_words(chat, ollama) -> None:
+    ollama.down = OllamaError("nothing is listening at http://localhost:11434 …")
+    said, _ = chat("/models")
+    assert "Ollama isn't running" in said
+    assert "unexpected" not in said
+
+
+def test_a_choice_between_several_can_be_made_by_number(chat, ollama) -> None:
+    """The numbers belonged to another list, so picking one of two meant typing it out or
+    running `/models` first."""
+    ollama.models = [tag("gemma3:4b"), tag("qwen3:8b"), tag("qwen3:14b")]
+    said, agent = chat("/model qwen", "/model 2", model="gemma3:4b")
+    assert "fits more than one model" in said
+    assert agent.model == "qwen3:14b"
+
+
+def test_a_current_model_that_is_gone_is_pointed_out(chat, ollama) -> None:
+    ollama.models = [tag("qwen3:8b")]
+    said, _ = chat("/models", model="llama3.2:3b")
+    assert "llama3.2:3b, the current model, isn't installed" in said
+
+
+# -- models that can't chat --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        tag(EMBED, 0.084, "137M", capabilities=["embedding"]),
+        # Older Ollamas don't say what a model can do.
+        tag("nomic-embed-text:latest", 0.3, "137M", capabilities=None, details={"family": "bert"}),
+        tag("qwen3-embedding:0.6b", 0.6, "0.6B", capabilities=None),
+    ],
+)
+def test_an_embedding_model_is_not_offered(chat, ollama, row) -> None:
+    """It was number 1 in the first question ever asked, and every message to it failed with
+    "does not support chat"."""
+    ollama.models = [row, tag("qwen3:8b")]
+    said, agent = chat("/models", "/model embed", "/model 1", model="qwen3:8b")
+    assert "● 1 qwen3:8b" in said
+    assert "embeddings" in said
+    assert agent.model == "qwen3:8b"
+    assert config.load()["model"] == "qwen3:8b"
+
+
+def test_a_model_this_ollama_cannot_run_is_not_offered(chat, ollama, monkeypatch) -> None:
+    ollama.models = [tag("hf.co/nvidia/Dory-GGUF:Q4_K_M"), tag(QWEN)]
+    monkeypatch.setattr(
+        ollama_support,
+        "installed_problem",
+        lambda _client, name, _family: "Ollama can't run this model yet." if "Dory" in name else "",
+    )
+    said, agent = chat("/models", "/model dory", model=QWEN)
+    assert "● 1 Qwen3-0.6B" in said
+    assert said.count("Ollama can't run this model yet") == 2
+    assert agent.model == QWEN
+
+
+def test_a_short_name_skips_what_cannot_chat(ollama) -> None:
+    ollama.models = [tag("qwen3-embedding:0.6b", capabilities=["embedding"]), tag("qwen3:8b")]
+    assert model_choice.resolve("qwen", {}).spec == "qwen3:8b"
+
+
+# -- what is saved ----------------------------------------------------------------------------
+
+
+def test_a_model_for_one_run_is_not_saved_with_something_else(chat, ollama) -> None:
+    """`cagentic -m llama3.2:3b --host X`, then `/effort high`: the settings held llama3.2:3b and
+    X from then on, because every command saved everything this run was using."""
+    config.save({**config.load(), "model": "qwen3:8b", "host": "http://localhost:11434"})
+    cfg = {**config.load(), "model": "llama3.2:3b", "host": "http://10.0.0.9:11434"}
+    chat("/effort high", "/stream off", "/name Ada", cfg=cfg, model="llama3.2:3b")
+    saved = config.load()
+    assert (saved["effort"], saved["ollama"]["stream"], saved["user_name"]) == (
+        "high",
+        False,
+        "Ada",
+    )
+    assert (saved["model"], saved["host"]) == ("qwen3:8b", "http://localhost:11434")
+
+
+def test_a_second_window_keeps_what_the_first_one_saved(chat, ollama) -> None:
+    """A model chosen in the app was gone after the next `/name` in a terminal that had been open
+    since before."""
+    config.save({**config.load(), "model": "qwen3:8b"})
+    cfg = config.load()
+    config.save({**config.load(), "model": "llama3.2:3b", "yolo": True})
+    chat("/name Ada", cfg=cfg)
+    saved = config.load()
+    assert (saved["user_name"], saved["model"], saved["yolo"]) == ("Ada", "llama3.2:3b", True)
+
+
+def test_the_saved_effort_is_used_the_next_time(ollama, tmp_path) -> None:
+    """`/effort high` said it was saved, and every new terminal started at medium again. Only the
+    app read it back."""
+    agent = Agent(OllamaClient(), "qwen3:8b", tmp_path, config={"effort": "high"})
+    cli._apply_automation_options(agent, cli.RuntimeOptions(mode="chat"))
+    assert agent.state.effort == "high"
+    assert "EFFORT LEVEL: HIGH" in agent.messages[0]["content"]
