@@ -64,8 +64,12 @@ SORTS = {
 _PREFERRED_QUANTS = ("Q4_K_M", "UD-Q4_K_XL", "UD-Q4_K_M", "Q4_K_S", "IQ4_XS", "Q4_0")
 
 _QUANT_TOKEN_RX = re.compile(
-    r"^(?:I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|FP16|F32|MXFP4(?:_MOE)?|TQ\d_\d)$", re.IGNORECASE
+    r"^(?:(?:I|P?T|P)?Q\d(?:_[A-Z0-9]+)*|BF16|FP?16|F32|FP8|MXFP[48](?:_MOE)?|NVFP4(?:_MOE)?"
+    r"|ROCMFP[A-Z0-9_]+)$",
+    re.IGNORECASE,
 )
+_DROPPED_RX = re.compile(r"Q4_0_(?:4_4|4_8|8_8)")
+_OF_A_PART = frozenset({"MTP", "HEAD", "EMBD", "OUT", "ENGRAM", "PLE"})
 # The quantization names Hugging Face's Ollama endpoint accepts as a tag: llama.cpp's
 # file types. Anything else a filename says ("Q4_K", "FP16", "Q5_K_XXL") is refused with
 # "The specified tag is not a valid quantization scheme" (Mete, Dec 2026, on a repo whose
@@ -434,6 +438,9 @@ def group_repos(results: list[dict]) -> list[dict]:
     return out
 
 
+_INCOMPLETE = "Parts of it are missing on Hugging Face, so it can't be downloaded"
+
+
 def fit_quants(info: dict, hw: hardware.Hardware, **model: Any) -> dict:
     """`hf_files` output with a fit per file, and the recommendation for this computer.
 
@@ -442,8 +449,25 @@ def fit_quants(info: dict, hw: hardware.Hardware, **model: Any) -> dict:
     """
     model["name"] = info.get("repo") or ""
     quants = [
-        {**q, **hardware.verdict(hw, int(q.get("size") or 0), **model)} for q in info["quants"]
+        {**q, **hardware.verdict(hw, int(q.get("size") or 0), **model)}
+        if q.get("downloadable", True)
+        else {**q, "fit": "unknown", "fit_note": _INCOMPLETE}
+        for q in info["quants"]
     ]
+    return {**info, "quants": quants, "recommended": _recommended(quants)}
+
+
+def mark_unreadable(info: dict, why: Callable[[str], str]) -> dict:
+    """`fit_quants` output where the files that can't be opened say so and are not recommended.
+
+    *why* gives the reason for a model name, "" when there is none.
+    """
+    quants = []
+    for q in info["quants"]:
+        reason = why(q["model"]) if q.get("downloadable", True) else ""
+        # "Runs well" next to "can't run" would be nonsense, so it has no label.
+        marks = {"unsupported": reason, "fit": "unknown", "fit_note": reason} if reason else {}
+        quants.append({**q, **marks})
     return {**info, "quants": quants, "recommended": _recommended(quants)}
 
 
@@ -470,13 +494,16 @@ def _recommended(quants: list[dict]) -> str:
             known = _PREFERRED_QUANTS.index(q["quant"])
         except ValueError:
             known = len(_PREFERRED_QUANTS)
+        # A format every engine reads before one that only some do ("NVFP4").
+        usual = q["quant"].removeprefix("UD-") in _HF_TAG_QUANTS
         # The plain "Q4_K_M" before a build of it for one maker's cards.
-        return step, rank, known, q.get("label") != q["quant"], -int(q["size"] or 0)
+        return step, rank, known, not usual, q.get("label") != q["quant"], -int(q["size"] or 0)
 
     choice = [
         q
         for q in quants
         if q.get("downloadable", True)
+        and not q.get("unsupported")
         and q.get("fit") != "no"
         # A poor copy that is slow as well is nothing to recommend.
         and not (q.get("fit") == "slow" and 0 < _bits(q) < 3)
@@ -498,17 +525,14 @@ def quant_of(filename: str) -> str:
     their prefix ('…-UD-Q4_K_XL.gguf' → 'UD-Q4_K_XL') because a repo usually
     carries both and Ollama's tag has to pick one.
     """
-    base = filename.rsplit("/", 1)[-1]
-    stem = _SHARD_RX.sub("", base)
-    stem = re.sub(r"\.gguf$", "", stem, flags=re.IGNORECASE)
-    tokens = re.split(r"[.\-]", stem)
-    for i in range(len(tokens) - 1, -1, -1):
-        if _QUANT_TOKEN_RX.match(tokens[i]):
-            quant = tokens[i].upper()
-            if i > 0 and tokens[i - 1].upper() == "UD":
-                quant = "UD-" + quant
-            return quant
-    return ""
+    tokens = [""] + re.split(r"[.\-]", _stem(filename).upper())
+    found = [i for i, token in enumerate(tokens) if _QUANT_TOKEN_RX.match(token)]
+    # The last one, unless that is said to be the quantization of a part: "Q4_K_M-MTP-Q8_0".
+    while len(found) > 1 and tokens[found[-1] - 1] in _OF_A_PART:
+        found.pop()
+    if not found:
+        return ""
+    return ("UD-" if tokens[found[-1] - 1] == "UD" else "") + tokens[found[-1]]
 
 
 # Files a repo ships beside the model that are not a model to chat with: draft heads for
@@ -534,6 +558,11 @@ _PART_WORDS = frozenset(
     | {"imatrix", "skeleton", "delta", "cvec", "direction", "directions", "steer", "steering"}
     | {"activations", "probe"}
 )
+
+
+# "35B" and "135M" in a name, and not the "A3B" that says how much of a mixture works at a time.
+_SIZE_RX = re.compile(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)([bm])(?![a-z0-9])", re.IGNORECASE)
+_TIMES = {"b": 1e9, "m": 1e6}
 
 
 def _words(text: str) -> list[str]:
@@ -626,6 +655,17 @@ def _without_parts(models: list[dict]) -> list[dict]:
     return whole
 
 
+def _is_that_model(repo: str, model: dict) -> bool:
+    """Whether the files are large enough to hold the model that they are named after.
+
+    One bit for each parameter is the least there is. "Qwen4-35B-A3B" files of 0.3 MB steer that
+    model, and others of 0.4 GB are a piece of it for an engine of its own.
+    """
+    name = f"{repo} {model['files'][0]}".lower()
+    sizes = [float(n) * _TIMES[unit] for n, unit in _SIZE_RX.findall(name)]
+    return not sizes or model["size"] * 8 >= min(sizes) * 0.75
+
+
 def _stem(path: str) -> str:
     """A file's name without its folder, its part number and `.gguf`."""
     name = _SHARD_RX.sub("", path.rsplit("/", 1)[-1])
@@ -679,7 +719,7 @@ def _hf_tag(model: dict, target: Callable[[str], str]) -> str:
     # For the rest the end of the name is one, if it ends in the quantization: the label, or
     # as many words as it takes to have an ending no earlier file has.
     stem = _stem(path)
-    if scheme in _HF_SCHEMES and stem.upper().endswith(quant):
+    if re.split(r"[.\-]", stem.upper())[-1] in _HF_SCHEMES:
         words = [m.start() for m in re.finditer(r"[^-_.]+", stem)]
         for tag in (model["label"], *(stem[at:] for at in reversed(words))):
             if _OLLAMA_TAG_RX.match(tag) and target(tag) == path:
@@ -962,6 +1002,10 @@ def hf_files(repo: str) -> dict:
             elif not _is_helper_file(path):
                 files.append(file)
         models = _without_parts(_models(files))
+        models = [m for m in models if _is_that_model(repo, m)]
+        # llama.cpp dropped these in 2024, because it makes them from Q4_0 while it loads one.
+        current = [m for m in models if not _DROPPED_RX.fullmatch(m["quant"])]
+        models = current or models
         _add_shared_part(repo, models, tables)
         _label(models)
         target = _tag_targets(paths)

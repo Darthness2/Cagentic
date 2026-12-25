@@ -35,7 +35,7 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from . import hardware, magnitude, model_hub
+from . import hardware, magnitude, model_hub, ollama_support
 from .magnitude_client import PREFIX, MagnitudeClient
 from .model_memory import seconds_left
 from .ollama_client import OllamaClient, model_key
@@ -76,6 +76,11 @@ def engine_for(
     return "magnitude" if fit == "no" or installed and fit != "unknown" else "ollama"
 
 
+# Of the formats that some version of Ollama can't open, those that Magnitude can (0.3.51 names
+# them). The usual ones, which every engine reads, are "".
+_READS = frozenset({"", "TQ1_0", "TQ2_0", "NVFP4", "FP8"})
+
+
 def route_quants(
     info: dict,
     architecture: str,
@@ -102,6 +107,7 @@ def route_quants(
             and q.get("downloadable", True)
             # Magnitude looks for the other parts by the first one's name.
             and not q.get("shared")
+            and ollama_support.format_of(q["model"]) in _READS
             and engine_for(architecture, info["repo"], q["size"], hw, installed=installed, **about)
             == "magnitude"
         ):

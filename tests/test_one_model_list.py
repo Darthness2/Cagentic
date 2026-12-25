@@ -12,7 +12,7 @@ import time
 import pytest
 
 from cagentic import gateway as gateway_module
-from cagentic import hardware, local_models, magnitude, model_hub, providers
+from cagentic import hardware, local_models, magnitude, model_hub, ollama_support, providers
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient
@@ -242,11 +242,67 @@ def test_the_files_are_shown_when_nothing_else_is_known(gateway, monkeypatch):
     model_hub.clear_cache()
 
 
+def unreadable(monkeypatch, *formats):
+    """An Ollama that can't open files in these formats."""
+    why = "Ollama can't run this model yet: this file is in a format that your Ollama can't open."
+    monkeypatch.setattr(
+        ollama_support,
+        "unreadable",
+        lambda _client, model: why if ollama_support.format_of(model) in formats else "",
+    )
+    return why
+
+
+def test_a_file_ollama_cannot_open_is_marked_and_never_suggested(gateway, monkeypatch):
+    # prism-ml/Ternary-Bonsai-2-9B-gguf, one of the most used repositories of Dec 2026. The first
+    # two said "Runs well", and the second had the "Recommended" on it.
+    why = unreadable(monkeypatch, "PTQ1_0", "PQ2_0")
+    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    name = "Ternary-Bonsai-2-9B"
+    about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "qwen35"}}
+    files = [
+        (f"{name}-PTQ1_0.gguf", 1.95),
+        (f"{name}-PQ2_0-MTP-Q8_0.gguf", 2.6),
+        (f"{name}-Q2_0.gguf", 2.5),
+    ]
+    on_the_hub(monkeypatch, about, *files)
+    info = gateway.hub_files("prism-ml/Ternary-Bonsai-2-9B-gguf")
+    rows = {q["label"]: q for q in info["quants"]}
+    for label in ("PTQ1_0", "PQ2_0-MTP-Q8_0"):
+        assert rows[label]["unsupported"] == rows[label]["fit_note"] == why
+        assert rows[label]["fit"] == "unknown"
+    assert rows["Q2_0"]["fit"] == "good" and "unsupported" not in rows["Q2_0"]
+    assert info["recommended"] == rows["Q2_0"]["model"] and info["unsupported"] == ""
+
+    # Nothing else is there: the page warns, and offers to download it all the same.
+    on_the_hub(monkeypatch, about, *files[:2])
+    info = gateway.hub_files("prism-ml/Ternary-Bonsai-2-9B-gguf")
+    assert info["unsupported"] == why and info["recommended"] == ""
+    model_hub.clear_cache()
+
+
 @pytest.fixture()
 def roomy(monkeypatch):
     """The owner's computer: a mixture of experts of 50 GB runs well, and fits no card."""
     owner = hardware.Hardware(ram=63 * GB, gpu="Card", vram=16 * GB)
     monkeypatch.setattr(hardware, "detect", lambda refresh=False: owner)
+
+
+def test_magnitude_gets_no_file_in_a_format_it_has_never_heard_of(gateway, roomy, monkeypatch):
+    # Ternary Bonsai 3.2 95B in PTQ1_0: 20 GB, a mixture of experts, larger than the card. The
+    # click would have started Magnitude, been refused by it, and then failed in Ollama.
+    unreadable(monkeypatch, "PTQ1_0", "NVFP4")
+    monkeypatch.setattr(gateway, "_unsupported", lambda _a: "")
+    about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "nemochonk"}}
+    name = "Ternary-Bonsai-3.2-95B-A7B"
+    on_the_hub(monkeypatch, about, (f"{name}-PTQ1_0.gguf", 19), (f"{name}-NVFP4.gguf", 50))
+    info = gateway.hub_files("a/Ternary-Bonsai-3.2-95B-A7B-GGUF")
+    first, second = info["quants"]
+    assert not local_models.is_big(first["model"]) and first["fit"] == "unknown"
+    # This one it reads, though an older Ollama doesn't.
+    assert local_models.is_big(second["model"]) and second["fit"] == "good"
+    assert "unsupported" not in second and info["recommended"] == second["model"]
+    model_hub.clear_cache()
 
 
 def test_bigger_models_are_suggested_beside_the_rest(gateway, engine, roomy):

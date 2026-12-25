@@ -40,6 +40,14 @@ def _fresh_cache():
         ("gpt-oss-20b-MXFP4.gguf", "MXFP4"),
         ("Q4_K_M/big-model-Q4_K_M-00001-of-00003.gguf", "Q4_K_M"),
         ("ggml-model.gguf", ""),
+        ("Muse-Glimmer-1.5-30B-NVFP4.gguf", "NVFP4"),
+        ("Ternary-Bonsai-2.5-27B-Uncensored-PTQ1_0.gguf", "PTQ1_0"),
+        # What follows is the quantization of a part of it, not of the model.
+        ("Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf", "PQ2_0"),
+        ("maple-preview-TQ1_0-head-F16.gguf", "TQ1_0"),
+        ("DeepSeek-V4.1-Flash-GSQ-RCO-IQ2_XS-Engram-Q2_K-00001-of-00007.gguf", "IQ2_XS"),
+        # Made from a file with 16 bits.
+        ("GLM-5.4-BF16.f16.gguf.Q6_K.gguf", "Q6_K"),
     ],
 )
 def test_quant_label_is_read_from_the_filename(filename, quant):
@@ -49,8 +57,11 @@ def test_quant_label_is_read_from_the_filename(filename, quant):
 # ----------------------------------------------------------- Hugging Face --
 
 
-def _tree(*entries):
-    return [{"type": "file", "path": p, "size": s} for p, s in entries]
+MB, GB = 10**6, 10**9
+
+
+def _tree(*entries, unit=1):
+    return [{"type": "file", "path": p, "size": int(s * unit)} for p, s in entries]
 
 
 def test_files_are_grouped_by_quant_with_an_ollama_tag_each(monkeypatch):
@@ -89,6 +100,7 @@ def test_draft_heads_are_not_quants_and_split_ones_are_recommended(monkeypatch):
         ("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", 240),
         ("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", 2_010),
         ("mmproj-BF16.gguf", 903),
+        unit=MB,
     )
     monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
 
@@ -117,6 +129,7 @@ def test_a_quant_name_hugging_face_refuses_is_pulled_by_its_filename(monkeypatch
         ("Muse-Glimmer-1.5-30B-FP16.gguf", 56_000),
         ("Muse-Glimmer-1.5-30B-Q8_0.gguf", 30_000),
         ("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", 15_000),
+        unit=MB,
     )
     monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
     repo = "meta-models/Muse-Glimmer-1.5-30B-GGUF"
@@ -130,9 +143,9 @@ def test_a_quant_name_hugging_face_refuses_is_pulled_by_its_filename(monkeypatch
     assert all(model_hub.valid_model_name(m) for m in models.values())
 
 
-def _rows(monkeypatch, repo, *entries):
+def _rows(monkeypatch, repo, *entries, unit=1):
     """What the page lists for a repository with these files, by label."""
-    tree = _tree(*entries)
+    tree = _tree(*entries, unit=unit)
     monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
     monkeypatch.setattr(model_hub, "_file_head", lambda repo, path: b"")
     model_hub.clear_cache()
@@ -155,6 +168,7 @@ def test_two_files_with_one_quant_are_two_models_not_a_broken_one(monkeypatch):
         ("LFM2-350M-Q4_K_M-hip-optimized.gguf", 254),
         ("LFM2-350M-Q4_K_M.gguf", 229),
         ("LFM2-350M-Q8_0.gguf", 379),
+        unit=MB,
     )
     assert {label: q["model"] for label, q in rows.items()} == {
         "Q4_0": f"hf.co/{repo}:Q4_0",
@@ -163,7 +177,7 @@ def test_two_files_with_one_quant_are_two_models_not_a_broken_one(monkeypatch):
         "Q8_0": f"hf.co/{repo}:Q8_0",
     }
     assert all(q["downloadable"] and len(q["files"]) == 1 for q in rows.values())
-    assert rows["Q4_K_M"]["size"] == 229
+    assert rows["Q4_K_M"]["size"] == 229 * MB
     assert recommended == f"hf.co/{repo}:Q4_K_M"
 
     repo = "LiquidAI/LFM2.5-350M-GGUF"
@@ -173,6 +187,7 @@ def test_two_files_with_one_quant_are_two_models_not_a_broken_one(monkeypatch):
         ("LFM2.5-350M-Q4_0.gguf", 219),
         ("LFM2.5-350M-Q8_0.gguf", 379),
         ("LFM2.5-350M-QAD-Q4_0.gguf", 220),
+        unit=MB,
     )
     # The endpoint gives ":Q4_0" to the first file by name that ends that way.
     assert rows["Q4_0"]["model"] == f"hf.co/{repo}:Q4_0"
@@ -194,10 +209,11 @@ def test_a_model_kept_whole_and_in_parts_is_listed_once(monkeypatch):
         (f"{name}-q4_k_m.gguf", 4_700),
         (f"{name}-q5_0-00001-of-00002.gguf", 4_000),
         (f"{name}-q5_0-00002-of-00002.gguf", 1_300),
+        unit=MB,
     )
     assert list(rows) == ["Q2_K", "Q4_K_M", "Q5_0"]
     assert rows["Q4_K_M"]["files"] == [f"{name}-q4_k_m.gguf"]
-    assert rows["Q4_K_M"]["size"] == 4_700 and rows["Q4_K_M"]["split"] is False
+    assert rows["Q4_K_M"]["size"] == 4_700 * MB and rows["Q4_K_M"]["split"] is False
     # ":Q4_K_M" would be answered with the parts, which the endpoint refuses to serve.
     assert rows["Q4_K_M"]["model"] == f"hf.co/{repo}:{name}-q4_k_m.gguf"
     assert rows["Q5_0"]["split"] is True and rows["Q5_0"]["downloadable"] is True
@@ -216,6 +232,7 @@ def test_a_download_name_means_the_file_it_is_shown_for(monkeypatch):
         (f"{name}-F16.gguf", 6_430),
         (f"{name}-Q4_K_M.gguf", 2_020),
         (f"{name}-MTP-Q4_K_M.gguf", 2_100),
+        unit=MB,
     )
     assert rows["BF16"]["model"] == f"hf.co/{repo}:BF16"
     assert rows["F16"]["model"] == f"hf.co/{repo}:{name}-F16.gguf"
@@ -248,9 +265,6 @@ def test_several_models_in_one_repository_are_told_apart(monkeypatch):
     )
     assert list(rows) == ["earth-Q4_K_M", "fire-Q4_K_M", "fire-Q8_0"]
     assert rows["fire-Q4_K_M"]["files"] == ["tiny-aya-fire-Q4_K_M.gguf"]
-
-
-GB = 10**9
 
 
 @pytest.mark.parametrize(
@@ -393,6 +407,7 @@ def test_a_model_in_a_folder_is_offered_like_any_other(monkeypatch):
         ("v1/gguf/model-Q4_0.gguf", 1),
         ("v2/gguf/model-Q4_0.gguf", 2),
         ("refused/Yi-1.5-34B-UD-Q8_K_L.gguf", 34),
+        unit=GB,
     )
     names = {label: (q["model"].partition(":")[2], q["direct"]) for label, q in rows.items()}
     assert names == {
@@ -437,6 +452,7 @@ def test_no_download_name_is_longer_than_ollama_takes(monkeypatch):
         (f"{long}NEO-MAX-Q4_K_M.gguf", 17),
         (f"{long}LOW-MAX-Q4_K_M.gguf", 16),
         (f"{long}LOW-MAX-Q5_K_P.gguf", 19),
+        unit=GB,
     )
     tags = {label: q["model"].partition(":")[2] for label, q in rows.items()}
     assert tags == {
@@ -545,6 +561,39 @@ def test_only_a_set_with_a_missing_part_cannot_be_downloaded(monkeypatch):
         "v2-Q4_K_M": True,
     }
     assert recommended == rows["v2-Q4_K_M"]["model"]
+
+
+def test_files_in_a_format_nobody_reads_any_more_are_left_out(monkeypatch):
+    # bartowski made these three for years, and llama.cpp dropped them in 2024: it makes them
+    # from Q4_0 now, while it loads. They had a green "Runs well", and after the download came
+    # 'unsupported tensor "blk.0.attn_k.weight" size overflows'.
+    repo = "bartowski/SmolLM2-135M-Instruct-GGUF"
+    old = [(f"SmolLM2-135M-Instruct-Q4_0_{n}.gguf", 91_000_000) for n in ("4_4", "4_8", "8_8")]
+    rows, _ = _rows(monkeypatch, repo, ("SmolLM2-135M-Instruct-Q4_0.gguf", 91_000_000), *old)
+    assert list(rows) == ["Q4_0"]
+    # Where there is nothing else, they are shown, and `Gateway.hub_files` says why not.
+    rows, _ = _rows(monkeypatch, repo, *old)
+    assert sorted(rows) == ["Q4_0_4_4", "Q4_0_4_8", "Q4_0_8_8"]
+
+
+def test_a_file_far_too_small_for_its_name_is_not_that_model(monkeypatch):
+    # Steering vectors, a "refusal direction" and pieces for an engine of its own, each offered
+    # as a 35B model that "Runs well" (all three are real repositories of Dec 2026).
+    repo = "Cudecnik/Qwen4-35B-A3B-steering-matrix"
+    assert _rows(monkeypatch, repo, ("vectors/lang/ar/greedy.raw.gguf", 0.3 * MB))[0] == {}
+    rows, _ = _rows(
+        monkeypatch,
+        "EldanRing/Winnow-12B",
+        ("gguf/Winnow-12B-Q8_0.gguf", 12_700 * MB),
+        ("gguf/Gemma-4-12B-IT-Assistant-BF16.gguf", 861 * MB),
+        ("gguf/Qwen3-0.6B-Q4_K_M.gguf", 397 * MB),  # small, and says so
+    )
+    assert sorted(m["files"][0] for m in rows.values()) == [
+        "gguf/Qwen3-0.6B-Q4_K_M.gguf",
+        "gguf/Winnow-12B-Q8_0.gguf",
+    ]
+    # Packed as tightly as models get.
+    assert _rows(monkeypatch, "a/b", ("Bonsai-27B-Q1_0.gguf", 3_800 * MB))[0]
 
 
 @pytest.mark.parametrize("repo", ["", "nouser", "a/b/c", "../etc", "a/..", "a/b c", "a/b?x=1"])

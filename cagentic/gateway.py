@@ -2328,8 +2328,19 @@ class Gateway:
             if info["cannot_chat"]:
                 return {**info, "unsupported": info["cannot_chat"], "recommended": ""}
             # What Ollama can't run says nothing about the files Magnitude would.
-            ours = [q for q in info["quants"] if not local_models.is_big(q["model"])]
-            return {**info, "unsupported": self._unsupported(architecture) if ours else ""}
+            ours = {q["model"] for q in info["quants"] if not local_models.is_big(q["model"])}
+            client = _build_client(self.config, "ollama")
+            info = model_hub.mark_unreadable(
+                info,
+                lambda model: ollama_support.unreadable(client, model) if model in ours else "",
+            )
+            problems = [q.get("unsupported") or "" for q in info["quants"]]
+            return {
+                **info,
+                "unsupported": (self._unsupported(architecture) if ours else "")
+                # Every file has a problem of its own: then it is the whole model's.
+                or (problems[0] if problems and all(problems) else ""),
+            }
         except model_hub.HubError as exc:
             return {"error": str(exc), "quants": []}
 

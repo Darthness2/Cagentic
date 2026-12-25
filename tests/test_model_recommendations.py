@@ -568,6 +568,8 @@ def test_two_bits_are_the_last_resort() -> None:
         ({"Q1_0": 1.2, "F16": 9}, "Q1_0"),
         # The plain one, and not the build for one maker's cards, though that is larger.
         ({"Q4_K_M-hip-optimized": 0.3, "Q4_K_M": 0.25}, "Q4_K_M"),
+        # And one that everything can read before one that only some programs can.
+        ({"NVFP4": 16.1, "IQ4_NL": 15.2, "Q8_0": 28}, "IQ4_NL"),
     ],
 )
 def test_the_usual_file_is_the_recommended_one(sizes: dict[str, float], expected: str) -> None:
@@ -589,7 +591,11 @@ def test_a_quant_that_cannot_be_downloaded_is_never_the_recommendation() -> None
     assert model_hub.fit_quants(info, MAC_32)["recommended"] == "hf.co/a/b:Q4_K_M"
     quants[1]["downloadable"] = False
     only_that = {"repo": "a/b", "quants": quants[1:], "recommended": "hf.co/a/b:Q4_K_M"}
-    assert model_hub.fit_quants(only_that, MAC_32)["recommended"] == ""
+    alone = model_hub.fit_quants(only_that, MAC_32)
+    assert alone["recommended"] == ""
+    # It said "Runs well" next to "Can't download".
+    assert alone["quants"][0]["fit"] == "unknown"
+    assert "Parts of it are missing" in alone["quants"][0]["fit_note"]
 
 
 def test_a_quant_that_cannot_be_downloaded_offers_no_button() -> None:

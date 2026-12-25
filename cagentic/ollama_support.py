@@ -10,6 +10,9 @@ name. llama.cpp reads the name first, so it says either that it doesn't know it,
 does, that the rest is missing. That takes about a third of a second, on the processor, and
 leaves models in memory alone. The answer is remembered until Ollama's version changes.
 
+The other thing that can be new is how a file packs its numbers ("PTQ1_0"). Files say that in
+their name, so Ollama is shown one tensor packed that way and says at once if it can't read it.
+
 What this can't see is a vision part of a new type, or a file with unexpected contents. The
 load after a download still catches those, and `remember_failure` keeps what it found.
 """
@@ -21,6 +24,8 @@ import logging
 import re
 import struct
 import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from . import storage
@@ -29,48 +34,106 @@ from .ollama_client import CANT_RUN, PROBE_MODEL, OllamaError, explain_unknown_a
 _log = logging.getLogger(__name__)
 
 _ARCH_NAMESPACE = "ollama_architectures"
+_FORMAT_NAMESPACE = "ollama_formats"
 _MODEL_NAMESPACE = "ollama_cannot_run"
 _lock = threading.Lock()  # one probe at a time: they share a model name
 
 
-def _header(architecture: str) -> bytes:
-    """A GGUF file with no tensors and one value: `general.architecture`."""
+# The ways to pack a model's numbers that some version of Ollama can't read: what a file's name
+# says, and the number its tensors have for it (read from real files, Dec 2026). The first three
+# were dropped from llama.cpp in 2024; the last ones are in nobody's llama.cpp but their makers'.
+_FORMATS = {
+    "Q4_0_4_4": 31, "Q4_0_4_8": 32, "Q4_0_8_8": 33, "TQ1_0": 34, "TQ2_0": 35, "NVFP4": 40,
+    "Q1_0": 41, "Q2_0": 42, "FP8": 43, "MXFP8": 63, "IQ1_XS": 64, "ROCMFP": 101, "PQ2_0": 142,
+    "PTQ1_0": 143, "PTQ1_S": 146, "TQ3_0": 149,
+}  # fmt: skip
+# The first one in the name counts, as what follows is about a part ("PQ2_0-MTP-Q8_0"). "FP8" and
+# more after it only says what the file was made from, and unsloth's "UD-TQ1_0" isn't a TQ1_0.
+_FORMAT_RX = re.compile(
+    r"(?<![A-Z0-9])(UD-)?(FP8(?=$|\.GGUF$)|ROCMFP|(?:%s)(?![A-Z0-9]))"
+    % "|".join(name for name in _FORMATS if name not in ("FP8", "ROCMFP"))
+)
+
+
+def _header(architecture: str, packed: int | None = None) -> bytes:
+    """A GGUF file with one value, `general.architecture`, and no tensors.
+
+    Or with one, of 256 zeros *packed* in the format of that number.
+    """
 
     def text(value: str) -> bytes:
         raw = value.encode()
         return struct.pack("<Q", len(raw)) + raw
 
-    return (
+    head = (
         b"GGUF"
-        + struct.pack("<IQQ", 3, 0, 1)
+        + struct.pack("<IQQ", 3, 0 if packed is None else 1, 1)
         + text("general.architecture")
         + struct.pack("<I", 8)
         + text(architecture)
     )
+    if packed is None:
+        return head
+    head += text("test") + struct.pack("<IQIQ", 1, 256, packed, 0)
+    return head + bytes(-len(head) % 32) + bytes(1024)  # 32 bits for each is the most there is
 
 
 def _version(client: Any) -> str:
     return ".".join(str(n) for n in client.version())
 
 
-def _probe(client: Any, architecture: str) -> bool | None:
-    data = _header(architecture)
+@contextmanager
+def _test_model(client: Any, data: bytes) -> Iterator[str]:
+    """Give Ollama a file as a model for a moment: what it says against it, "" if nothing."""
     digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
     client.put_blob(digest, data)
     try:
-        for event in client.create_stream(PROBE_MODEL, {"model.gguf": digest}):
-            if event.get("error"):
-                return None
-        answer = client.load_error(PROBE_MODEL, {"num_gpu": 0, "num_ctx": 256}).lower()
+        events = client.create_stream(PROBE_MODEL, {"model.gguf": digest})
+        yield next((str(event["error"]) for event in events if event.get("error")), "")
     finally:
         try:
             client.delete_model(PROBE_MODEL)
         except OllamaError:
             _log.debug("the test model could not be deleted", exc_info=True)
+
+
+def _probe(client: Any, architecture: str) -> bool | None:
+    with _test_model(client, _header(architecture)) as refusal:
+        if refusal:
+            return None
+        answer = client.load_error(PROBE_MODEL, {"num_gpu": 0, "num_ctx": 256}).lower()
     if re.search(r"(unknown|unsupported) (model )?architecture", answer):
         return False
     # Only an answer that proves it got past the name counts as a yes.
     return True if f"{architecture.lower()}." in answer or "hyperparameters" in answer else None
+
+
+def _probe_format(client: Any, packed: int) -> bool | None:
+    # Ollama reads the tensors of a file as it takes it in, so it needn't be loaded.
+    with _test_model(client, _header("llama", packed)) as refusal:
+        if "unsupported tensor" in refusal:
+            return False
+        return None if refusal else True
+
+
+def _answer(client: Any, namespace: str, what: Any, ask: Callable) -> bool | None:
+    """What *ask* finds out about *what*, kept until Ollama's version changes.
+
+    None when it can't be told. Never raises.
+    """
+    try:
+        key = f"{getattr(client, 'host', '')} {_version(client)} {what}"
+        with _lock:
+            known = storage.get(namespace, key)
+            if isinstance(known, dict):
+                return bool(known.get("runs"))
+            runs = ask(client, what)
+            if runs is not None:
+                storage.put(namespace, key, {"runs": runs})
+            return runs
+    except Exception:
+        _log.debug("could not ask Ollama about %s", what, exc_info=True)
+        return None
 
 
 def can_run(client: Any, architecture: str) -> bool | None:
@@ -78,19 +141,7 @@ def can_run(client: Any, architecture: str) -> bool | None:
     # "clip" is a vision part, which is never the model itself.
     if not re.fullmatch(r"[A-Za-z0-9][\w.\-]{0,63}", architecture or "") or architecture == "clip":
         return None
-    try:
-        key = f"{getattr(client, 'host', '')} {_version(client)} {architecture}"
-        with _lock:
-            known = storage.get(_ARCH_NAMESPACE, key)
-            if isinstance(known, dict):
-                return bool(known.get("runs"))
-            runs = _probe(client, architecture)
-            if runs is not None:
-                storage.put(_ARCH_NAMESPACE, key, {"runs": runs})
-            return runs
-    except Exception:
-        _log.debug("could not check architecture %s", architecture, exc_info=True)
-        return None
+    return _answer(client, _ARCH_NAMESPACE, architecture, _probe)
 
 
 def why_not(client: Any, architecture: str) -> str:
@@ -98,6 +149,29 @@ def why_not(client: Any, architecture: str) -> str:
     if can_run(client, architecture) is not False:
         return ""
     return explain_unknown_architecture(architecture)
+
+
+def format_of(model: str) -> str:
+    """The format not every engine can read that a Hugging Face file is in, by its name; or ""."""
+    name = model.upper()
+    # In Ollama's own library, "nvfp4" is a model for the other engine it has on a Mac.
+    if not name.startswith(("HF.CO/", "HUGGINGFACE.CO/")):
+        return ""
+    found = _FORMAT_RX.search(name.partition(":")[2])
+    return found[2] if found and not found[1] else ""
+
+
+def unreadable(client: Any, model: str) -> str:
+    """Why this Ollama can't open the file that *model* names; "" if it can or may."""
+    packed = format_of(model)
+    if not packed:
+        return ""
+    if _answer(client, _FORMAT_NAMESPACE, _FORMATS[packed], _probe_format) is not False:
+        return ""
+    return (
+        f'{CANT_RUN}: this file is in a format ("{packed}") that your Ollama can\'t open. '
+        "Another file of the same model may work."
+    )
 
 
 def remember_failure(client: Any, model: str, reason: str | None) -> None:
@@ -120,4 +194,4 @@ def installed_problem(client: Any, model: str, architecture: str) -> str:
             return str(failure.get("reason") or "")
     except Exception:
         _log.debug("could not look up %s", model, exc_info=True)
-    return why_not(client, architecture)
+    return unreadable(client, model) or why_not(client, architecture)
