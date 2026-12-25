@@ -1,0 +1,338 @@
+"""The model button, its menu and the settings about models, in a real browser.
+
+Dec 2026, Mete: "the 20 bugs and annoyances you encounter when just trying to use a model". Most
+of them were the page believing something that was no longer true: a header naming one model while
+another answered, a green dot with Ollama off, "Saved" for what wasn't. So these tests change
+things behind the page's back, answer late or not at all, and click the way people do.
+
+The engine is pretended (`Ollama` below); the gateway and the page are the real ones.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import time
+
+import pytest
+
+sync_api = pytest.importorskip("playwright.sync_api")
+
+from cagentic import gateway as gateway_module  # noqa: E402
+from cagentic import providers, sessions  # noqa: E402
+from cagentic.agent import Agent  # noqa: E402
+from cagentic.gateway import Gateway  # noqa: E402
+from cagentic.ollama_client import OllamaClient, OllamaUnreachableError  # noqa: E402
+
+from .test_browser_smoke import ScriptedClient  # noqa: E402
+
+expect = sync_api.expect
+QWEN = "hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M"
+LLAMA = "llama3.2:3b"
+GEMMA = "gemma3:4b"
+
+
+class Ollama:
+    """What this computer's Ollama has and does. Tests change it while the page is open."""
+
+    def __init__(self) -> None:
+        self.names = [QWEN, LLAMA, GEMMA]
+        self.quants: dict[str, str] = {}
+        self.inside: dict[str, dict] = {}
+        self.up = True
+        self.loading = 0.0  # seconds a load takes
+        self.refuses = ""  # why a load fails
+
+    def _answers(self) -> None:
+        if not self.up:
+            raise OllamaUnreachableError("Ollama isn't running. Start it, then try again.")
+
+    def list_models_detailed(self, *_a) -> list[dict]:
+        self._answers()
+        return [
+            {
+                "name": n,
+                "size": 4_000_000_000,
+                "details": {
+                    "parameter_size": "4B",
+                    "quantization_level": self.quants.get(n, "Q4_K_M"),
+                    "family": "qwen3",
+                },
+            }
+            for n in self.names
+        ]
+
+    def loaded_models(self, *_a, strict=False) -> list[dict]:
+        if not self.up and not strict:
+            return []
+        self._answers()
+        return list(self.inside.values())
+
+    def load(self, model: str, *_a, **_k) -> None:
+        self._answers()
+        time.sleep(self.loading)
+        if self.refuses:
+            raise OllamaUnreachableError(self.refuses)
+        self.inside[model] = {"name": model, "size": 6_000_000_000, "size_vram": 6_000_000_000}
+
+    def unload(self, model: str, *_a, **_k) -> bool:
+        self.inside.pop(model, None)
+        return True
+
+
+@pytest.fixture()
+def ollama(monkeypatch) -> Ollama:
+    pretend = Ollama()
+    for name in ("list_models_detailed", "loaded_models"):
+        monkeypatch.setattr(OllamaClient, name, lambda _s, _n=name, **k: getattr(pretend, _n)(**k))
+    monkeypatch.setattr(
+        OllamaClient, "list_models", lambda _s: [m["name"] for m in pretend.list_models_detailed()]
+    )
+    monkeypatch.setattr(OllamaClient, "model_limits", lambda _s, _m: {})
+    monkeypatch.setattr(OllamaClient, "model_vram_status", lambda _s, m: pretend.inside.get(m))
+    script = ScriptedClient()
+    for name in ("chat", "chat_stream", "chat_stream_assembled"):
+        monkeypatch.setattr(
+            OllamaClient, name, lambda _s, *a, _n=name, **k: getattr(script, _n)(*a, **k)
+        )
+    return pretend
+
+
+@pytest.fixture()
+def gw(tmp_path, monkeypatch, ollama):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OLLAMA_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(workspace))
+    with socket.socket() as probe:  # A free port, so nothing else on this machine is in the way.
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    agent = Agent(OllamaClient("http://127.0.0.1:1"), QWEN, workspace, stream=True)
+    gateway = Gateway(agent, {}, port=port)
+    monkeypatch.setattr(gateway.model_memory, "_client", lambda: ollama)
+    assert gateway.start()
+    try:
+        yield gateway
+    finally:
+        gateway.stop()
+
+
+@pytest.fixture()
+def pg(gw):
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch(executable_path=os.environ.get("CAGENTIC_E2E_CHROMIUM") or None)
+        page = browser.new_page()
+        page.set_default_timeout(8000)
+        errors: list[str] = []
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        page.goto(f"http://127.0.0.1:{gw.port}/")
+        page.wait_for_selector("#modelSwitch:enabled")
+        yield page
+        browser.close()
+        assert errors == []
+
+
+def ticked(pg) -> list[str]:
+    return pg.eval_on_selector_all(
+        "#mmList [aria-selected=true]", "rows => rows.map(r => r.dataset.m)"
+    )
+
+
+def marked(pg) -> str:
+    return pg.evaluate("document.querySelector('#mmList .mm-item.is-marked').dataset.m")
+
+
+def until(pg, condition: str, seconds: float = 5.0) -> None:
+    """Wait for a JavaScript expression. `wait_for_function` needs eval, which the page forbids."""
+    deadline = time.monotonic() + seconds
+    while not pg.evaluate(condition):
+        assert time.monotonic() < deadline, f"never true: {condition}"
+        pg.wait_for_timeout(30)
+
+
+def slowly(pg, path: str, seconds: float, times: int = 1) -> None:
+    """The first *times* answers of *path* arrive late; the gateway acts on them at once."""
+    left = [times]
+
+    def handle(route):
+        late = left[0] > 0
+        left[0] -= 1
+        answer = route.fetch()
+        if late:
+            pg.wait_for_timeout(seconds * 1000)
+        route.fulfill(response=answer)
+
+    pg.route(path, handle)
+
+
+# -- the header says which model answers -------------------------------------------------------
+
+
+def test_a_model_has_its_short_name_from_the_first_moment(gw, pg) -> None:
+    # The header read "unsloth/Qwen3-0.6B-GGUF:Q4_K_M" until the menu had been opened once.
+    pg.route("**/api/models/catalog", lambda route: route.abort())
+    pg.reload()
+    pg.wait_for_selector("#modelSwitch:enabled")
+
+    assert pg.inner_text("#msName") == "Qwen3-0.6B"
+    # The page has the gateway's rule for these names; the two must not drift apart.
+    for spec in [
+        QWEN,
+        "huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF:Q5_K_M",
+        "hf.co/a/B_gguf",
+        "hf.co/odd",
+        LLAMA,
+        "openai:gpt-5",
+        "anthropic:claude-opus-4-5",
+        "magnitude:hf:LiquidAI/LFM2.5-350M-GGUF/LFM2.5-350M-Q4_K_M.gguf",
+        "magnitude:local:my model:abcdef",
+    ]:
+        assert (
+            pg.evaluate("s => modelShortName(s)", spec)
+            == gateway_module.model_display_name(spec)[0]
+        )
+
+
+def test_two_files_of_one_model_can_be_told_apart_everywhere(gw, pg, ollama) -> None:
+    # Both were called "Qwen3-0.6B" in the header, and nothing there said which one answered.
+    big, other = QWEN.replace("Q4_K_M", "Q8_0"), QWEN.replace("unsloth", "bartowski")
+    ollama.names = [QWEN, big, other]
+    ollama.quants = {big: "Q8_0"}
+    pg.reload()
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{big}"]')
+
+    expect(pg.locator("#msName")).to_have_text("Qwen3-0.6B \u00b7 Q8_0")
+    pg.evaluate("openSettings('models')")
+    names = pg.locator("#setModel option")
+    expect(names).to_have_count(3)
+    assert sorted(names.all_text_contents()) == [
+        "Qwen3-0.6B \u00b7 Q8_0",
+        "Qwen3-0.6B \u00b7 bartowski",
+        "Qwen3-0.6B \u00b7 unsloth",
+    ]
+
+
+def test_the_last_of_two_quick_choices_is_the_one_in_use(gw, pg) -> None:
+    # The first answer came late and put its own model in the header, while the second answered.
+    slowly(pg, "**/api/model", 0.6)
+    pg.evaluate(
+        "([a, b]) => { switchModel(a); setTimeout(() => switchModel(b), 100); }", [LLAMA, GEMMA]
+    )
+
+    # Shown at once, not when the gateway is done.
+    expect(pg.locator("#msName")).to_have_text("gemma3:4b", timeout=500)
+    pg.wait_for_timeout(1200)  # both answers are in
+
+    assert gw._model_spec == GEMMA
+    assert pg.inner_text("#msName") == "gemma3:4b"
+    assert pg.evaluate("state.settings.model") == GEMMA
+
+
+def test_a_choice_that_fails_goes_back_and_says_why(gw, pg, monkeypatch) -> None:
+    pg.evaluate("switchModel('openai:gpt-5')")  # no key
+
+    expect(pg.locator("#appToast.show")).to_contain_text("OpenAI")
+    expect(pg.locator("#msName")).to_have_text("Qwen3-0.6B")
+    assert gw._model_spec == QWEN
+
+
+def test_the_page_follows_a_switch_made_somewhere_else(gw, pg) -> None:
+    # Another window, a paired device, or the terminal of the same app. Header and tick kept the
+    # old model, and choosing the shown one did nothing, because the page thought it had it.
+    gw.set_model(LLAMA)
+    pg.click("#modelSwitch")
+
+    expect(pg.locator("#msName")).to_have_text("llama3.2:3b")
+    assert ticked(pg) == [LLAMA]
+    assert marked(pg) == LLAMA  # what Enter would choose
+    pg.click(f'#mmList [data-m="{QWEN}"]')
+    expect(pg.locator("#msName")).to_have_text("Qwen3-0.6B")
+    assert gw._model_spec == QWEN
+
+    gw.set_model(GEMMA)
+    pg.fill("#input", "hi there")
+    pg.press("#input", "Enter")
+    pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')")
+    expect(pg.locator("#msName")).to_have_text("gemma3:4b")
+
+
+def test_deleting_the_open_chat_brings_the_next_ones_model_along(gw, pg) -> None:
+    # The gateway opens the next chat, and with it that chat's model. The header kept the old one.
+    ids = []
+    for model in (LLAMA, QWEN):
+        chat = sessions.make(model, title=f"with {model}")
+        chat["messages"] = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ho"},
+        ]
+        sessions.save(chat)
+        ids.append(chat["id"])
+    pg.evaluate("id => loadChat(id)", ids[1])
+    expect(pg.locator("#msName")).to_have_text("Qwen3-0.6B")
+
+    pg.evaluate("id => deleteChat(id)", ids[1])
+
+    expect(pg.locator("#msName")).to_have_text("llama3.2:3b")
+    assert gw._model_spec == LLAMA
+
+
+def test_the_settings_choose_a_model_like_the_menu_does(gw, pg, monkeypatch) -> None:
+    pg.evaluate("openSettings('models')")
+    expect(pg.locator("#setModel option")).to_have_count(3)
+    pg.select_option("#setModel", LLAMA)
+    expect(pg.locator("#settingsStatus")).to_have_text("Saved")
+    expect(pg.locator("#msName")).to_have_text("llama3.2:3b")
+    assert gw._model_spec == LLAMA
+
+    # A list that has the focus kept showing the model that was refused.
+    monkeypatch.setattr(gw, "set_model", lambda _m: {"error": "That model is gone."})
+    pg.select_option("#setModel", GEMMA)
+    expect(pg.locator("#settingsStatus.error")).to_have_text("That model is gone.")
+    assert pg.input_value("#setModel") == LLAMA
+    expect(pg.locator("#msName")).to_have_text("llama3.2:3b")
+
+
+def test_a_chat_that_cant_be_opened_says_why(gw, pg, monkeypatch) -> None:
+    # Any reason ended in "Gateway unavailable", a red dot and "Try again", also where the
+    # gateway had just answered and trying again couldn't help.
+    monkeypatch.setattr(gw, "load_chat", lambda _id: {"error": "Add an OpenAI key first."})
+    pg.evaluate("loadChat('abc')")
+    expect(pg.locator("#log")).to_contain_text("could not be opened. Add an OpenAI key first.")
+    expect(pg.locator("#gatewayStatusText")).to_have_text("Local gateway ready")
+
+    pg.route("**/api/chats/**", lambda route: route.abort())
+    for action in ("loadChat('abc')", "deleteChat('abc')"):
+        pg.evaluate(action)
+        expect(pg.locator("#gatewayStatusText")).to_have_text("Gateway unavailable")
+        assert "Failed to fetch" not in pg.inner_text("#log")
+        pg.evaluate("refreshChats()")
+        expect(pg.locator("#gatewayStatusText")).to_have_text("Local gateway ready")
+
+
+# -- the menu stays put under somebody's hands -------------------------------------------------
+
+
+def test_the_list_arriving_late_leaves_the_marked_row_alone(gw, pg, ollama) -> None:
+    # With a slow Ollama the menu opens from the last known list. The new one put the mark back
+    # on the model in use, so arrow down, arrow down, Enter chose the wrong model.
+    pg.click("#modelSwitch")
+    until(pg, "document.querySelectorAll('#mmList .mm-item').length === 3")
+    pg.keyboard.press("Escape")
+    ollama.names = [QWEN, "aaa:1b", LLAMA, GEMMA]
+    slowly(pg, "**/api/models/catalog", 0.5)
+    pg.click("#modelSwitch")
+    pg.wait_for_timeout(100)
+    pg.keyboard.press("ArrowDown")
+    before = marked(pg)
+
+    until(pg, "document.querySelectorAll('#mmList .mm-item').length === 4")
+
+    assert before != QWEN and marked(pg) == before
+    pg.keyboard.press("Enter")
+    until(pg, "!mm.switching && document.querySelector('#modelMenu').classList.contains('hidden')")
+    assert gw._model_spec == before

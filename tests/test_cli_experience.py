@@ -1030,6 +1030,22 @@ def test_gateway_host_uses_canonical_config_key(tmp_path, monkeypatch):
     assert "ollama" not in cfg
 
 
+def test_gateway_host_works_like_the_address_in_the_settings(tmp_path, monkeypatch):
+    # With a cloud model in use it refused ("switch to a local model first"), a typo was
+    # answered with Python's own "Port out of range 0-65535", and ".../api" was kept as typed.
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    cfg: dict = {}
+    gateway = _gateway(tmp_path, monkeypatch, cfg=cfg)
+
+    assert gateway.handle_cmd("host", "localhost:1234/api")["ok"] is True
+    assert cfg["host"] == "http://localhost:1234"
+    refused = gateway.handle_cmd("host", "localhost:99999")
+
+    assert refused["ok"] is False and "should look like" in refused["text"]
+    assert cfg["host"] == "http://localhost:1234"
+    assert "http://localhost:1234" in gateway.handle_cmd("host")["text"]
+
+
 def test_gateway_model_switch_restores_per_model_tool_capability(tmp_path, monkeypatch):
     cfg = {"models": {"openai:gpt.5": {"tools_supported": False}}}
     gateway = _gateway(tmp_path, monkeypatch, cfg=cfg)
@@ -1280,7 +1296,7 @@ def test_gateway_config_write_failure_is_a_command_error(tmp_path, monkeypatch):
     )
     result = gateway.handle_cmd("yolo", "on")
     assert result["ok"] is False
-    assert "could not save config" in result["text"]
+    assert "couldn't be saved" in result["text"]
 
 
 def test_session_write_failures_do_not_crash_command_surfaces(tmp_path, monkeypatch):
