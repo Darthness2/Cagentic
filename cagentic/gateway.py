@@ -588,7 +588,9 @@ class Gateway:
             ),
         )
         self.model_memory = model_memory.ModelMemory(
-            self._ollama_client, make_room=lambda: self._make_room("ollama")
+            self._ollama_client,
+            make_room=lambda: self._make_room("ollama"),
+            answering=self._answering_with,
         )
         # The same two for the models Magnitude runs. The page sees one of each: see local_models.
         self.big_pulls = local_models.Downloads(
@@ -1196,6 +1198,16 @@ class Gateway:
         with self._actors_lock:
             actors = list(self._actors.values())
         return any(a["lock"].locked() for a in actors)
+
+    def _answering_with(self, spec: str) -> bool:
+        """Is this very model writing a reply? The other ones can leave memory meanwhile."""
+        model = self._model_id(spec)
+        if self._turn_lock.locked() or self._routine_lock.locked():
+            if self._model_id(self._model_spec) == model:
+                return True
+        with self._actors_lock:
+            actors = list(self._actors.values())
+        return any(a["lock"].locked() and self._model_id(a["model_spec"]) == model for a in actors)
 
     def list_chats(self) -> list[dict]:
         self._save_current()

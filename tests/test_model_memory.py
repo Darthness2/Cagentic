@@ -24,6 +24,10 @@ from cagentic.model_memory import Latest, ModelMemory
 from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
 
 
+def _in(seconds: float) -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+
+
 class FakeOllama:
     def __init__(self) -> None:
         self.inside: dict[str, dict] = {}
@@ -33,6 +37,7 @@ class FakeOllama:
         self.up = True
         self.awake = threading.Event()  # cleared: the program is there, but answers nothing
         self.awake.set()
+        self.replying = False
         self.asked: list[str] = []
         self.unloads: list[str] = []
 
@@ -48,7 +53,10 @@ class FakeOllama:
     def unload(self, model: str, timeout: float = 5) -> bool:
         self.unloads.append(model)
         assert self.awake.wait(5)
-        self.inside.pop(model, None)
+        if self.replying:  # as the real one does: it goes when the answer it is writing is done
+            self.inside[model]["expires_at"] = _in(0)
+        else:
+            self.inside.pop(model, None)
         return self.up
 
     def loaded_models(self, strict: bool = False, timeout: float = 5) -> list[dict]:
@@ -167,6 +175,81 @@ def test_a_failed_load_says_why_and_can_be_retried() -> None:
     fake.load_error = None
     memory.load("m")
     _until(lambda: _states(memory) == {"m": "loaded"})
+
+
+def test_unload_during_a_reply_happens_when_the_reply_is_over() -> None:
+    # One reply is several requests: the chat's name, each step with a tool. Freed between two of
+    # them, the model was loaded all over again for the next, which kept it for 30 more minutes.
+    fake, busy = FakeOllama(), {"m"}
+    memory = ModelMemory(lambda: fake, answering=busy.__contains__)
+    fake.inside = {n: {"name": n, "size": 1, "expires_at": _in(1800)} for n in ("m", "idle")}
+    began = time.monotonic()
+    memory.unload("m")
+    assert time.monotonic() - began < 0.5, "the click waited for the reply"
+    row = memory.status()["models"][0]
+    assert (row["state"], row["waits_for"]) == ("unloading", "reply")
+    memory.unload("idle")  # the reply doesn't need this one
+    _until(lambda: _states(memory) == {"m": "unloading"})
+    time.sleep(0.4)
+    assert fake.unloads == ["idle"]
+    busy.clear()
+    _until(lambda: _states(memory) == {})
+    assert fake.unloads == ["idle", "m"]
+
+
+def test_a_reply_that_slips_in_after_the_unload_only_delays_it() -> None:
+    fake, busy = FakeOllama(), set()
+    memory = ModelMemory(lambda: fake, answering=busy.__contains__)
+    fake.inside["m"] = {"name": "m", "size": 1, "expires_at": _in(1800)}
+    fake.replying = True
+    memory.unload("m")
+    busy.add("m")
+    fake.inside["m"]["expires_at"] = _in(1800)
+    time.sleep(0.4)
+    assert _states(memory) == {"m": "unloading"} and fake.unloads == ["m"]
+    fake.replying = False
+    busy.clear()
+    _until(lambda: _states(memory) == {})
+    assert fake.unloads == ["m", "m"]
+
+
+def test_an_unload_another_program_overruled_is_not_repeated() -> None:
+    fake = FakeOllama()
+    memory = ModelMemory(lambda: fake)
+    fake.inside["m"] = {"name": "m", "size": 1, "expires_at": _in(1800)}
+    fake.replying = True
+    memory.unload("m")
+    assert _states(memory) == {"m": "unloading"}
+    fake.inside["m"]["expires_at"] = _in(300)
+    _until(lambda: _states(memory) == {"m": "loaded"})
+    assert fake.unloads == ["m"]
+
+
+def test_load_takes_an_unload_back() -> None:
+    fake, busy = FakeOllama(), {"m"}
+    memory = ModelMemory(lambda: fake, answering=busy.__contains__)
+    fake.inside["m"] = {"name": "m", "size": 1, "expires_at": _in(1800)}
+    memory.unload("m")
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "loaded"})
+    busy.clear()
+    time.sleep(0.4)
+    assert _states(memory) == {"m": "loaded"} and fake.unloads == []
+
+
+def test_only_a_reply_by_that_model_holds_up_its_unload(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path))
+    agent = Agent(OllamaClient("http://127.0.0.1:1"), "Qwen3", tmp_path)
+    gw = Gateway(agent, {"gateway": {"port": 19534}}, port=19534)
+    assert not gw._answering_with("qwen3")
+    with gw._turn_lock:
+        assert gw._answering_with("qwen3:latest") and not gw._answering_with("other")
+        assert not gw._answering_with("magnitude:qwen3")
+    lock = threading.Lock()
+    gw._actors["x"] = {"lock": lock, "model_spec": "magnitude:Big"}
+    with lock:
+        assert gw._answering_with("magnitude:Big") and not gw._answering_with("qwen3")
 
 
 def test_a_slow_ollama_neither_holds_up_the_page_nor_empties_it(monkeypatch) -> None:
