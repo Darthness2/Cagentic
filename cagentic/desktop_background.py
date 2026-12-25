@@ -372,4 +372,5 @@ class Tray:
             self._dispatch(self._on_install_cli)
 
     def _quit(self, icon: Any = None, item: Any = None) -> None:
-        self._dispatch(self._on_quit)
+        # On every system: it may ask first, and the icon would be dead until that is answered.
+        threading.Thread(target=self._on_quit, name="cagentic-quit", daemon=True).start()

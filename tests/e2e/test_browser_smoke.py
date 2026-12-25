@@ -562,3 +562,42 @@ def test_the_selected_model_can_be_deleted_while_idle(page, app, monkeypatch):
 def _shot(pg, name):
     if os.environ.get("CAGENTIC_E2E_SHOTS"):
         pg.screenshot(path=f"{os.environ['CAGENTIC_E2E_SHOTS']}/{name}.png")
+
+
+def test_the_question_before_a_quit_is_one_of_the_pages_own_dialogs(page):
+    """The desktop shell puts it into the page (desktop_assets/update.js), because Windows' own box
+    only knows "OK" and "Cancel"."""
+    pg, errors = page
+    script = Path(gateway_module.__file__).parent / "desktop_assets" / "update.js"
+    pg.evaluate(
+        "() => { window.said = []; window.stopped = 0; const own = abortGeneration;"
+        " window.abortGeneration = () => { window.stopped++; own(); };"
+        " window.pywebview = {api: {answer_quit: yes => said.push(yes)}}; }"
+    )
+    pg.evaluate(script.read_text(encoding="utf-8"))
+
+    def ask(percent: int) -> bool:
+        return pg.evaluate(
+            "p => cagenticUpdate.ask({title: 'Quit Cagentic?', yes: 'Quit anyway',"
+            " no: 'Keep downloading', message: `Qwen3 8B is still downloading: ${p}%.`})",
+            percent,
+        )
+
+    question = pg.locator("#cagentic-quit")
+    pg.evaluate("() => { state.busy = true; }")  # where Escape alone would stop the reply
+    assert ask(43) is True
+    sync_api.expect(pg.locator("#cagentic-quit-no")).to_be_focused()
+    assert ask(51) is True
+    sync_api.expect(question).to_contain_text("51%")
+    assert question.count() == 1
+    pg.keyboard.press("Escape")
+    sync_api.expect(question).to_have_count(0)
+    assert pg.evaluate("() => [said, stopped]") == [[False], 0]
+    ask(60)
+    pg.click("#cagentic-quit-yes")
+    ask(70)
+    assert pg.evaluate("() => cagenticUpdate.ask(null)") is True, "nothing is lost any more"
+    sync_api.expect(question).to_have_count(0)
+    assert pg.evaluate("() => said") == [False, True]
+    pg.evaluate("() => { state.busy = false; }")
+    assert errors == []

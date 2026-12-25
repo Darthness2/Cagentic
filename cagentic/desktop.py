@@ -387,6 +387,10 @@ def apply_windows_chrome(hwnd: int, dark: bool) -> None:
 # ---------------------------------------------------------------------- single instance -----
 
 
+# Seconds between two looks at a download while "Quit anyway?" is open, for its numbers.
+ASK_AGAIN = 2.0
+
+
 RUNNING_MUTEX = "CagenticDesktopRunning"
 # Seconds a quit waits for the runtime's clean-up before the process ends regardless. The clean-up
 # has a limit of its own (`cli.SHUTDOWN_PATIENCE`), so this is for one that never came to it.
@@ -595,8 +599,15 @@ class DesktopApi:
     def install_update(self) -> None:
         self._app.updates.install()
 
+    def restart_now(self) -> None:
+        # On a thread of its own, as the page waits for this call to return.
+        threading.Thread(target=self._app.restart_now, daemon=True).start()
+
     def dismiss_update(self) -> None:
         self._app.updates.dismiss()
+
+    def answer_quit(self, yes: bool) -> None:
+        self._app.answer_quit(yes is True)
 
     def dismiss_notice(self) -> None:
         self._app.dismiss_notice()
@@ -654,9 +665,14 @@ class DesktopApp:
         self._geometry: dict[str, int] = {}
         self.tray: desktop_background.Tray | None = None
         self._quitting = False
+        self._asking = threading.Lock()  # held while "Quit anyway?" is open
+        self._answered = threading.Event()
+        self._agreed = False
         self._window_hidden = False
         self.updates = updater.UpdateManager(
-            on_change=self._push_update_state, on_restart=self._restart_for_update
+            on_change=self._push_update_state,
+            on_restart=self._restart_for_update,
+            at_work=self._restart_cuts_off,
         )
 
     # -- the page ----------------------------------------------------------
@@ -668,18 +684,20 @@ class DesktopApp:
             if event.wait(0.05):
                 return
 
-    def _run_js(self, script: str, *, wait: float = 5.0, failed: str = "") -> None:
-        """Run a script in the page. *failed* is what the log says when that didn't work.
+    def _run_js(self, script: str, *, wait: float = 5.0, failed: str = "") -> Any:
+        """Run a script in the page, and give back what it comes to, or None without an answer.
+        *failed* is what the log says when that didn't work.
 
         On a thread of its own, because pywebview waits for the page's answer without a limit, and
         a page being replaced or a window being closed never gives one. The start of the app runs
         on a thread the process waits for, so quitting during it left an invisible process behind.
         """
         done = threading.Event()
+        answer: list[Any] = [None]
 
         def run() -> None:
             try:
-                self.window.evaluate_js(script)
+                answer[0] = self.window.evaluate_js(script)
             except Exception:
                 level = logging.WARNING if failed else logging.DEBUG
                 _log.log(level, failed or "the page didn't take a script", exc_info=True)
@@ -688,6 +706,7 @@ class DesktopApp:
 
         threading.Thread(target=run, name="cagentic-page", daemon=True).start()
         self._wait(done, wait)
+        return answer[0]
 
     def splash(self, view: str, **fields: Any) -> None:
         """What the start screen shows from now on.
@@ -796,7 +815,20 @@ class DesktopApp:
 
     def _restart_for_update(self) -> None:
         """The installer is running: quit for real so it can replace the files, then it reopens us."""
-        self.quit()
+        self._quit_now()
+
+    def _restart_cuts_off(self) -> str:
+        """What an update waits for, in `UpdateManager`'s words."""
+        if self.gateway is None:
+            return ""
+        if self._lost_by_quitting():
+            return "download"
+        return "reply" if self.gateway.is_busy() else ""
+
+    def restart_now(self) -> None:
+        """The update card's "Restart now", while a download holds the update off."""
+        if self._agrees("Restart Cagentic?", "Restart anyway"):
+            self.updates.do_not_wait()
 
     def on_resized(self, width: int, height: int) -> None:
         self._geometry.update(width=int(width), height=int(height))
@@ -810,8 +842,14 @@ class DesktopApp:
         Returning False cancels the close. The hide itself runs on another thread because
         this handler runs inside WinForms' own closing event.
         """
-        if self._quitting or self.tray is None or not self.tray.running:
+        if self._quitting:
             return True
+        if self.tray is None or not self.tray.running:
+            if not self._lost_by_quitting():
+                return True
+            # Asked on another thread too, for as long as the person takes to answer.
+            threading.Thread(target=self.quit, name="cagentic-quit", daemon=True).start()
+            return False
         self._remember_geometry()
         threading.Thread(target=self._hide, name="cagentic-hide", daemon=True).start()
         if not self.prefs.get("tray_hint_shown"):
@@ -837,8 +875,71 @@ class DesktopApp:
 
             desktop_macos.set_dock_visible(False)
 
+    # -- quitting ----------------------------------------------------------
+
     def quit(self) -> None:
-        """Quit for real: from the tray menu, which is the only Quit while the tray runs."""
+        """Quit for real, once the person knows what that throws away: from the tray, with Cmd+Q,
+        or with the close button where there is no tray.
+
+        It comes back when that is decided, so call it from a thread that nothing else needs.
+        """
+        if self._agrees("Quit Cagentic?", "Quit anyway"):
+            self._quit_now()
+
+    def _lost_by_quitting(self) -> str:
+        """The gateway's sentence about the downloads a quit would throw away, or "" for nothing."""
+        warning = getattr(self.gateway, "quit_warning", None)
+        try:
+            return str(warning() or "") if callable(warning) else ""
+        except Exception:
+            _log.warning("could not tell what a quit would throw away", exc_info=True)
+            return ""
+
+    def _agrees(self, title: str, yes: str) -> bool:
+        """Whether nothing is lost, or the person says that this is all right.
+
+        A download that ends while they think it over ends the question as well: they had asked for
+        the quit, and there is nothing left to say against it.
+        """
+        if not self._asking.acquire(blocking=False):
+            self.bring_forward()  # asked already, perhaps behind another window
+            return False
+        asked = False
+        self._answered.clear()
+        try:
+            while (lost := self._lost_by_quitting()) and not self._stop.is_set():
+                if not asked:
+                    self.bring_forward()
+                    asked = True
+                question = {"title": title, "message": lost, "yes": yes, "no": "Keep downloading"}
+                if not self._ask_page(question):
+                    return self._ask_in_a_box(title, f"{lost}\n\n{yes}?")
+                if self._answered.wait(ASK_AGAIN):
+                    return self._agreed
+            return True
+        finally:
+            if asked and not self._answered.is_set():
+                self._ask_page(None)
+            self._asking.release()
+
+    def _ask_page(self, question: dict | None) -> bool:
+        ask = f"window.cagenticUpdate ? cagenticUpdate.ask({json.dumps(question)}) : false"
+        return self._run_js(ask, wait=3.0) is True
+
+    def _ask_in_a_box(self, title: str, question: str) -> bool:
+        """The system's own message box, for a page that doesn't answer. With neither of them there
+        is nobody to ask, and the person did say "quit"."""
+        try:
+            return self.window.create_confirmation_dialog(title, question) is not False
+        except Exception:
+            _log.warning("could not ask before quitting", exc_info=True)
+            return True
+
+    def answer_quit(self, yes: bool) -> None:
+        self._agreed = yes
+        self._answered.set()
+
+    def _quit_now(self) -> None:
         self._quitting = True
         # Before the window goes, which can take a while when it is only just opening.
         self._end()

@@ -11,6 +11,10 @@
  *
  * window.cagenticUpdate.notice(text) is a second card in the same place, for what is wrong with
  * the settings this run started with. It stays until it is closed, or Settings are opened from it.
+ *
+ * window.cagenticUpdate.ask(question) is the question before a quit or a restart that would throw a
+ * download away. Windows' own box could only say "OK" and "Cancel", and "Cancel" beside a download
+ * says the opposite of what it does.
  */
 (function () {
   'use strict';
@@ -99,6 +103,73 @@
     }
   }
 
+  // Python sends the question again every few seconds with the newest numbers, and null once it is
+  // settled. Answers go back through pywebview.api.answer_quit.
+  function ask(question) {
+    var el = document.getElementById('cagentic-quit');
+    if (!question) {
+      if (el) {
+        document.removeEventListener('keydown', askKeys, true);
+        closeDialog(el);
+        el.remove();
+      }
+      return true;
+    }
+    if (!el) {
+      // The page's own dialog, down to its classes, so that it looks and behaves like the others.
+      el = document.createElement('div');
+      el.id = 'cagentic-quit';
+      el.className = 'modal hidden';
+      el.setAttribute('role', 'alertdialog');
+      el.setAttribute('aria-modal', 'true');
+      el.setAttribute('aria-labelledby', 'cagentic-quit-title');
+      el.setAttribute('aria-describedby', 'cagentic-quit-text');
+      var box = document.createElement('div');
+      box.className = 'modal-card sm';
+      var parts = {};
+      ['head', 'body', 'foot'].forEach(function (name) {
+        parts[name] = document.createElement('div');
+        parts[name].className = 'modal-' + name;
+        box.appendChild(parts[name]);
+      });
+      var title = text('span', 'modal-title', '');
+      title.id = 'cagentic-quit-title';
+      parts.head.appendChild(title);
+      var message = text('p', 'modal-msg', '');
+      message.id = 'cagentic-quit-text';
+      parts.body.appendChild(message);
+      [['cagentic-quit-no', 'btn-ghost', false], ['cagentic-quit-yes', 'btn-danger', true]].forEach(function (b) {
+        var button = text('button', b[1], '');
+        button.id = b[0];
+        button.type = 'button';
+        button.onclick = function () { answer(b[2]); };
+        parts.foot.appendChild(button);
+      });
+      el.onclick = function (e) { if (e.target === el) answer(false); };
+      el.appendChild(box);
+      document.body.appendChild(el);
+      document.addEventListener('keydown', askKeys, true);
+      openDialog(el, '#cagentic-quit-no');
+    }
+    [['title', question.title], ['text', question.message], ['no', question.no], ['yes', question.yes]]
+      .forEach(function (p) {
+        var part = document.getElementById('cagentic-quit-' + p[0]);
+        if (part.textContent !== p[1]) part.textContent = p[1];
+      });
+    return true;
+  }
+
+  function askKeys(e) {
+    // Before the page's own shortcuts, where Escape can also mean "stop the reply".
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); answer(false); }
+  }
+
+  function answer(yes) {
+    ask(null);
+    var a = api();
+    if (a && a.answer_quit) a.answer_quit(yes);
+  }
+
   function text(tag, cls, content) {
     var el = document.createElement(tag);
     if (cls) el.className = cls;
@@ -140,7 +211,10 @@
       current: ' · up to date',
       available: ' · ' + (s && s.version) + ' is available',
       downloading: ' · downloading ' + (s && s.version) + '…',
-      waiting: ' · ' + (s && s.version) + ' installs when your terminal sessions close',
+      waiting: ' · ' + (s && s.version) + ' installs ' + ({
+        download: 'when your model has finished downloading',
+        reply: 'when Cagentic has finished its reply'
+      }[s && s.reason] || 'when your terminal sessions close'),
       restarting: ' · restarting to finish…',
       error: ' · couldn’t update'
     }[step] || '';
@@ -200,12 +274,22 @@
       return;
     }
     // The installer also replaces the terminal CLI, so it holds off while `cagentic` is open in
-    // a terminal rather than ending that conversation (updater.py, enter_cli_session).
+    // a terminal rather than ending that conversation (updater.py, enter_cli_session). And it
+    // restarts the app, which would throw away a download or cut a reply short.
     if (step === 'waiting') {
       el.appendChild(text('p', 'cu-title', 'Cagentic ' + s.version + ' is ready'));
-      el.appendChild(text('p', 'cu-note',
-        'It installs as soon as you close Cagentic in your terminal, then reopens here.'));
-      el.lastChild.style.marginBottom = '0';
+      el.appendChild(text('p', 'cu-note', 'It installs as soon as ' + ({
+        download: 'your model has finished downloading',
+        reply: 'Cagentic has finished its reply'
+      }[s.reason] || 'you close Cagentic in your terminal') + ', then reopens here.'));
+      if (s.reason === 'download') {
+        var now = text('button', 'cu-primary', 'Restart now');
+        now.type = 'button';
+        now.onclick = function () { call('restart_now'); };
+        el.appendChild(now);
+      } else {
+        el.lastChild.style.marginBottom = '0';
+      }
       return;
     }
     if (step === 'checking') { el.appendChild(text('p', 'cu-title', 'Checking for updates…')); return; }
@@ -226,5 +310,5 @@
     }
   }
 
-  window.cagenticUpdate = { render: render, notice: notice };
+  window.cagenticUpdate = { render: render, notice: notice, ask: ask };
 })();

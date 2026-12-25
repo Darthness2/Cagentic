@@ -768,6 +768,112 @@ def test_quit_from_the_tray_really_closes(tmp_path):
     assert app.on_closing() is True, "the close that destroy() triggers must go through"
 
 
+LOST = "Qwen3 8B is still downloading: 43%, 15.5 of 36.0 GB. What has arrived is deleted."
+
+
+class AskingWindow(HideableWindow):
+    """A window whose page shows the question, and what the person answers."""
+
+    def __init__(self, app: desktop.DesktopApp, answers: list[bool] | None) -> None:
+        super().__init__()
+        self.app, self.answers = app, answers
+        self.questions: list[dict] = []
+        self.boxes: list[str] = []
+        self.box_answer: bool | None = None
+        self.asked = threading.Event()
+
+    def evaluate_js(self, script: str):
+        super().evaluate_js(script)
+        if "cagenticUpdate.ask(" not in script or self.answers is None:
+            return None  # a page that doesn't know the question, or doesn't answer
+        question = json.loads(script.split("cagenticUpdate.ask(", 1)[1].rsplit(")", 1)[0])
+        if question:
+            self.questions.append(question)
+            self.asked.set()
+            if self.answers:
+                desktop.DesktopApi(self.app).answer_quit(self.answers.pop(0))
+        return True
+
+    def create_confirmation_dialog(self, title: str, message: str) -> bool:
+        self.boxes.append(message)
+        if self.box_answer is None:
+            raise RuntimeError("no display")
+        return self.box_answer
+
+
+def downloading_app(tmp_path, monkeypatch, answers: list[bool] | None, tray: bool = True):
+    monkeypatch.setattr(desktop, "ASK_AGAIN", 0.05)
+    app = desktop.DesktopApp(tmp_path / "log")
+    app.window = AskingWindow(app, answers)
+    app.tray = TrayStub() if tray else None
+    app.gateway = Gateway("qwen3:8b")
+    app.gateway.quit_warning = lambda: LOST
+    return app
+
+
+def test_a_quit_that_throws_a_download_away_asks_first(tmp_path, monkeypatch):
+    app = downloading_app(tmp_path, monkeypatch, answers=[False, True])
+    app.quit()
+    [question] = app.window.questions
+    assert question["message"] == LOST and app.window.shown == 1
+    assert question["no"] == "Keep downloading" and question["yes"] == "Quit anyway"
+    assert not app._stop.is_set() and not app.window.destroyed and app.tray.running
+    app.quit()
+    assert app._stop.is_set() and app.window.destroyed
+
+
+def test_nothing_is_asked_when_nothing_is_lost(tmp_path, monkeypatch):
+    app = downloading_app(tmp_path, monkeypatch, answers=[False])
+    app.gateway.quit_warning = lambda: ""
+    app.quit()
+    assert app.window.destroyed and not app.window.scripts and not app.window.boxes
+
+
+def test_a_download_that_ends_meanwhile_ends_the_question(tmp_path, monkeypatch):
+    app = downloading_app(tmp_path, monkeypatch, answers=[])
+    sentences = [LOST, LOST.replace("43%", "99%")]
+    app.gateway.quit_warning = lambda: sentences.pop(0) if sentences else ""
+    app.quit()
+    assert [q["message"] for q in app.window.questions] == [LOST, LOST.replace("43%", "99%")]
+    assert app.window.scripts[-1].endswith("cagenticUpdate.ask(null) : false")
+    assert app.window.destroyed, "they had asked for the quit, and nothing speaks against it now"
+
+
+def test_the_system_asks_when_the_page_does_not_answer(tmp_path, monkeypatch):
+    app = downloading_app(tmp_path, monkeypatch, answers=None)
+    app.window.box_answer = False
+    app.quit()
+    assert LOST in app.window.boxes[0] and not app.window.destroyed
+    app.window.box_answer = None  # and nobody can ask: "quit" is what they said
+    app.quit()
+    assert app.window.destroyed
+
+
+def test_a_second_quit_shows_the_question_that_is_open(tmp_path, monkeypatch):
+    app = downloading_app(tmp_path, monkeypatch, answers=[])
+    first = threading.Thread(target=app.quit, daemon=True)
+    first.start()
+    assert app.window.asked.wait(2)
+    app.quit()
+    assert app.window.shown == 2 and not app.window.destroyed
+    desktop.DesktopApi(app).answer_quit(True)
+    first.join(2)
+    assert app.window.destroyed
+
+
+def test_the_close_button_asks_where_closing_means_quitting(tmp_path, monkeypatch):
+    app = downloading_app(tmp_path, monkeypatch, answers=[True], tray=False)
+    assert app.on_closing() is False
+    assert nobody_is("cagentic-quit") and app.window.destroyed
+    assert app.on_closing() is True
+
+
+def test_closing_to_the_tray_asks_nothing_as_the_download_goes_on(tmp_path, monkeypatch):
+    app = downloading_app(tmp_path, monkeypatch, answers=[])
+    assert app.on_closing() is False
+    assert app.window.hidden.wait(2) and not app.window.questions
+
+
 def test_a_sign_in_launch_never_pops_up_a_question(tmp_path, monkeypatch):
     """At sign-in Ollama is often not up yet, or on a computer that is still asleep: the window
     opened by itself, on every such morning, to say so. The app opens behind the tray instead."""
