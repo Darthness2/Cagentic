@@ -596,6 +596,11 @@ function openDialog(target, initialSelector, returnFocus){
     (initial||_focusableIn(modal)[0]||modal).focus();
   });
 }
+// Letting go of the mouse outside a dialog, at the end of selecting text in it, arrives as a click
+// on the dark area around it. That closed the dialog and took what had been typed along.
+let _pressedOn=null;
+document.addEventListener('mousedown',e=>{ _pressedOn=e.target; },true);
+document.addEventListener('click',e=>{ if(e.target.classList?.contains('modal')&&_pressedOn!==e.target) e.stopPropagation(); },true);
 function closeDialog(target){
   const modal=typeof target==='string'?$(target):target; if(!modal) return;
   modal.classList.add('hidden');
@@ -2127,8 +2132,9 @@ function truncateAfter(row, includeSelf){
 // for what the chat doesn't know, such as a message that was never accepted.
 async function reconcileCurrent(message){
   try{
-    const b=await api('/api/bootstrap'), current=requireCurrent(b);
+    const b=await api('/api/bootstrap'); let current=requireCurrent(b);
     state.chats=b.chats||[]; state.projects=b.projects||[];
+    if(current.id!==state.currentId&&state.chats.some(c=>c.id===state.currentId)) current=requireCurrent(await api('/api/chats/load',{id:state.currentId}));
     clearViewport(); setCurrent(current); renderSessions(); setConnectionState('online');
     const last=(current.messages||[]).at(-1);
     if(message&&!(last&&last.ending&&last.ending.text===message)) addNote(message,true);
@@ -2150,7 +2156,7 @@ function offerOtherVersion(row){
   regen.insertAdjacentHTML('afterend',OTHER_VERSION_HTML);
   regen.nextElementSibling.onclick=async()=>{
     if(waitForReply()) return;
-    try{ setCurrent(await api('/api/chat/swap',{id:row._id})); getThread().querySelector('[data-act="swap"]')?.focus({preventScroll:true}); }
+    try{ setCurrent(await api('/api/chat/swap',{id:row._id,...shownChat()})); getThread().querySelector('[data-act="swap"]')?.focus({preventScroll:true}); }
     catch(e){ toast(e.status?e.message:'The other version could not be opened. Try again.',true); }
   };
 }
@@ -2170,7 +2176,7 @@ async function streamEdit(idx,text,edit){
   _abortCtrl=new AbortController();
   try{
     if(target&&!target._id) adoptIds(requireCurrent(await api('/api/bootstrap')));
-    const response=await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:(target&&target._id)||'',index:idx,message:text}),signal:_abortCtrl.signal});
+    const response=await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:(target&&target._id)||'',index:idx,message:text,...shownChat()}),signal:_abortCtrl.signal});
     if(response.status===409){
       const why=String((await response.json().catch(()=>({}))).error||'');
       clearThinking(); finishTurn(false,false); addNote(why||'This message can\u2019t be sent again.',true); return false;
@@ -2972,10 +2978,13 @@ function handle(ev){
     // workspace, using the same renderer as fenced visual-output directives.
     renderWidget(d);
   } else if(k==='chat_titled'){
-    // A new chat is named before its first reply, so it joins the sidebar now
-    // rather than once the reply (and, before that, its title) had finished.
-    if(d.id===state.currentId&&d.title) setConversationTitle(d.title);
-    api('/api/bootstrap').then(b=>{ if(b&&Array.isArray(b.chats)){ state.chats=b.chats; state.projects=b.projects||state.projects; renderSessions(); } }).catch(()=>{});
+    // A new chat joins the sidebar as soon as its first message is sent, under its first words.
+    // This comes again when the model has thought of a name, which can take as long as it loads.
+    const known=state.chats.find(c=>c.id===d.id);
+    if(known) known.title=d.title;
+    else state.chats.unshift({id:d.id,title:d.title,updated_at:Date.now()/1000,turns:1,project_id:d.project_id||''});
+    if(d.id===state.currentId) setConversationTitle(d.title);
+    renderSessions();
     return;
   } else if(k==='done'){
     settleLiveBody();
@@ -3229,9 +3238,11 @@ document.addEventListener('click',e=>{
     else if(action==='proj-delete'){
       const p=state.projects.find(p=>p.id===projId);
       showConfirm('Its chats are kept and move back to Chats. The project\u2019s instructions are deleted.',async()=>{
-        const r=await api('/api/projects/delete',{id:projId});
-        state.projects=r.projects; state.activeProjectId=null; renderSessions();
-        toast('Project deleted');
+        try{
+          const r=await api('/api/projects/delete',{id:projId});
+          state.projects=r.projects; state.activeProjectId=null; renderSessions();
+          toast('Project deleted');
+        }catch(e){ toast('The project could not be deleted. Try again.',true); }
       },{title:'Delete \u201c'+(p?p.name:'this project')+'\u201d?',ok:'Delete project'});
     }
     else if(action==='proj-config'){ showProjectConfig(projId); }
@@ -3265,8 +3276,9 @@ async function removeFromProject(chatId){
 }
 // A project had no way to start a chat inside it: you made a chat, then filed it.
 async function newChatInProject(projectId){
-  await newChat();
-  const p=state.projects.find(p=>p.id===projectId); if(!p||!state.currentId) return;
+  const p=state.projects.find(p=>p.id===projectId);
+  // Without a new chat it was the old one, still open, that moved into the project.
+  if(!p||!await newChat()) return;
   try{
     const r=await api('/api/projects/add_chat',{project_id:projectId,chat_id:state.currentId});
     state.projects=r.projects; state.chats=r.chats;
@@ -3304,15 +3316,17 @@ $('#renameClose').onclick=closeRename;
 $('#renameCancel').onclick=closeRename;
 $('#renameOk').onclick=async()=>{
   const val=$('#renameInput').value.trim(); if(!val||!_renameId) return;
-  if(_renameMode==='project'){
-    const r=await api('/api/projects/rename',{id:_renameId,name:val});
-    state.projects=r.projects; renderSessions(); closeRename();
-  } else {
-    const r=await api('/api/chats/rename',{id:_renameId,title:val});
-    state.chats=r.chats;
-    if(_renameId===state.currentId) setConversationTitle(val);
+  try{
+    if(_renameMode==='project'){
+      const r=await api('/api/projects/rename',{id:_renameId,name:val});
+      state.projects=r.projects;
+    } else {
+      const r=await api('/api/chats/rename',{id:_renameId,title:val});
+      state.chats=r.chats;
+      if(_renameId===state.currentId) setConversationTitle(val);
+    }
     renderSessions(); closeRename();
-  }
+  }catch(e){ toast(e.status?e.message:'The new name could not be saved. Try again.',true); }
 };
 $('#renameInput').addEventListener('keydown',e=>{ if(e.key==='Enter') $('#renameOk').click(); });
 $('#renameModal').addEventListener('click',e=>{ if(e.target.id==='renameModal') closeRename(); });
@@ -3374,15 +3388,22 @@ function showProjectConfig(projectId){
 function closeProjectConfig(){ closeDialog('#projConfigModal'); _projConfigId=null; }
 $('#projConfigClose').onclick=closeProjectConfig;
 $('#projConfigCancel').onclick=closeProjectConfig;
-$('#projConfigModal').addEventListener('click',e=>{ if(e.target.id==='projConfigModal') closeProjectConfig(); });
+$('#projConfigModal').addEventListener('click',e=>{
+  if(e.target.id!=='projConfigModal') return;
+  // Clicking beside it closes a dialog, but not over instructions that aren't saved yet.
+  const p=state.projects.find(p=>p.id===_projConfigId)||{};
+  if($('#projConfigPrompt').value===(p.system_prompt||'')&&$('#projConfigContext').value===(p.context||'')) closeProjectConfig();
+});
 $('#projConfigSave').onclick=async()=>{
   if(!_projConfigId) return;
-  const r=await api('/api/projects/config',{
-    id:_projConfigId,
-    system_prompt:$('#projConfigPrompt').value,
-    context:$('#projConfigContext').value
-  });
-  state.projects=r.projects; closeProjectConfig();
+  try{
+    const r=await api('/api/projects/config',{
+      id:_projConfigId,
+      system_prompt:$('#projConfigPrompt').value,
+      context:$('#projConfigContext').value
+    });
+    state.projects=r.projects; closeProjectConfig(); toast('Project settings saved');
+  }catch(e){ toast(e.status?e.message:'The project settings could not be saved. Try again.',true); }
 };
 
 // ---- SESSIONS ---------------------------------------------------------------
@@ -3396,12 +3417,24 @@ function setConversationTitle(value){
   const heading=$('#conversationTitle'); if(heading) heading.textContent=title;
   document.title=title==='New chat'?'Cagentic':title+' · Cagentic';
 }
+// Search takes capitals, accents and the dot on an i as the same letter, and finds words in any
+// order (sessions.fold and sessions.search); what is marked follows the same rule.
+function foldText(text){ return String(text||'').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/\u0131/g,'i'); }
 function _highlightSnippet(text, q){
-  // esc() first, then wrap matches — never the other way round.
-  const safe=esc(text||'');
-  if(!q) return safe;
-  const needle=esc(q).replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-  return safe.replace(new RegExp(needle,'gi'), m=>'<mark>'+m+'</mark>');
+  text=String(text||'');
+  const phrase=foldText(q).split(/\s+/).filter(Boolean).join(' ');
+  if(!phrase) return esc(text);
+  let flat=''; const chars=[...text], places=[];
+  chars.forEach((c,i)=>{ const f=foldText(c); flat+=f; for(let k=0;k<f.length;k++) places.push(i); });
+  const marked=new Set();
+  for(const word of (flat.includes(phrase)?[phrase]:phrase.split(' '))){
+    for(let at=flat.indexOf(word);at>=0;at=flat.indexOf(word,at+word.length)) for(let k=at;k<at+word.length;k++) marked.add(places[k]);
+  }
+  // Each piece is escaped on its own, never the finished markup.
+  let html='', piece='', on=false;
+  const close=()=>{ if(piece) html+=on?'<mark>'+esc(piece)+'</mark>':esc(piece); piece=''; };
+  chars.forEach((c,i)=>{ if(marked.has(i)!==on){ close(); on=marked.has(i); } piece+=c; }); close();
+  return html;
 }
 function renderSearchResults(list){
   const q=$('#chatSearch').value.trim();
@@ -3434,8 +3467,10 @@ function wireDisclosure(el,isOpen,label,focusKey,onToggle){
     });
   };
 }
+let _listDay='';   // the day "Today" stood for when the list was drawn
 function renderSessions(){
   const list=$('#sessionList'); if(!list) return; list.innerHTML='';
+  _listDay=new Date().toDateString();
   // Search replaces the tree entirely while active — a filtered tree with
   // half-empty project groups reads worse than a flat ranked list.
   if(_searchResults!==null){ renderSearchResults(list); return; }
@@ -3678,6 +3713,9 @@ function showBootState(kind){
   }
   log.appendChild(wrap);
 }
+// Which chat this window shows. Another window may have opened a different one since, and what is
+// typed here must not go into that one.
+function shownChat(){ return {chat:state.currentId,empty:!getThread().querySelector('.msg-row')}; }
 async function api(path,body){
   let r;
   try{
@@ -3707,7 +3745,11 @@ function noteFailure(what,e){
 }
 function requireCurrent(result){
   const current=result&&result.current;
-  if(!current||current.error) throw new Error((current&&current.error)||'The gateway returned an incomplete chat.');
+  if(!current||current.error){
+    const error=new Error((current&&current.error)||'The gateway returned an incomplete chat.');
+    if(current) error.status=409;   // it answered, and said why not
+    throw error;
+  }
   return current;
 }
 function setBootReady(ready){
@@ -3858,14 +3900,22 @@ async function boot(){
 async function newChat(){
   if(!state.bootReady||state.creatingChat) return;
   state.creatingChat=true; setBootReady(true);
+  const from=_draftKey;
   try{
     // Starting over while a response is streaming first asks the engine to
     // stop, then lets the server serialize the session swap behind that turn.
     // This avoids the intermittent lock conflict users saw from a direct swap.
     if(state.busy) await abortGeneration({announce:false,refresh:false});
+    // What is typed from here on is for the new chat. A model can take seconds to stop, and by the
+    // time the new chat opened, the next question had gone into the old one or into its box.
+    switchDraft({});
     const r=await api('/api/chats/new',{}), current=requireCurrent(r); state.chats=r.chats; setCurrent(current); renderSessions();
     clearViewport(); closeSessions(false,false); input.focus(); setConnectionState('online');
+    return true;
   }catch(e){
+    state.sendInNewChat=false;
+    // Still in the old chat, so its box comes back, unless something has been typed since.
+    if(input.value.trim()) _draftKey=from; else if(from&&from!=='new') switchDraft({id:from,messages:[1]});
     if(e&&e.isNetworkError){
       setConnectionState('offline'); addNote('The local gateway could not be reached. Try New chat again.',true);
     }else if(e&&e.status===409){
@@ -3875,6 +3925,7 @@ async function newChat(){
     }
   }finally{
     state.creatingChat=false; setBootReady(state.bootReady);
+    if(state.sendInNewChat){ state.sendInNewChat=false; submit(); }
   }
 }
 // Opening a chat is mostly done to go on with it. On a touch screen that would push the keyboard over
@@ -3888,7 +3939,7 @@ async function loadChat(id){
     if(state.busy) await abortGeneration({announce:false,refresh:false});
     const r=await api('/api/chats/load',{id}), current=requireCurrent(r); state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions(); closeSessions(false,false);
     setConnectionState('online'); requestAnimationFrame(focusChat);
-  }catch(e){ noteFailure('That chat could not be opened.',e); }
+  }catch(e){ await switchFailed('That chat could not be opened.',e); }
 }
 async function deleteChat(id){
   if(!state.bootReady) return;
@@ -3896,17 +3947,40 @@ async function deleteChat(id){
     if(state.busy&&id===state.currentId) await abortGeneration({announce:false,refresh:false});
     const r=await api('/api/chats/delete',{id}), current=requireCurrent(r); state.chats=r.chats; state.projects=r.projects||state.projects; setCurrent(current); renderSessions(); closeSessions(false,false);
     setConnectionState('online'); requestAnimationFrame(()=>$('#mainContent').focus());
-  }catch(e){ noteFailure('The chat could not be deleted.',e); }
+  }catch(e){ await switchFailed('The chat could not be deleted.',e); }
+}
+// The list may be why: a chat deleted in the terminal, or in another window, still stood in it.
+async function switchFailed(what,e){
+  if(e&&e.status) await refreshChats();
+  noteFailure(what,e);
 }
 async function refreshChats(){
   const since=mm.changes;
   try{
     const b=await api('/api/bootstrap'), current=requireCurrent(b); state.chats=b.chats||[]; state.projects=b.projects||[];
     adoptModel(b.model,since);
-    renderSessions(); setConversationTitle(current.title); setOrbLabel(current.title||'New Chat');
+    renderSessions(); setConversationTitle(currentTitle());
     adoptIds(current); setConnectionState('online');
   }catch(e){ setConnectionState('offline'); }
 }
+
+// Coming back to the window. It stays open for days in the tray, and the terminal and the side panel
+// in Chrome write chats too: "Today" was yesterday, and their chats showed up only after a message.
+let _caughtUpAt=0;
+async function catchUp(){
+  if(!state.bootReady||state.busy||state.creatingChat||Date.now()-_caughtUpAt<3000) return;
+  _caughtUpAt=Date.now();
+  let b;
+  try{ b=await api('/api/bootstrap'); requireCurrent(b); }catch(e){ return; }
+  if(state.busy||state.creatingChat||!Array.isArray(b.chats)) return;
+  const day=new Date().toDateString(), same=JSON.stringify([b.chats,b.projects])===JSON.stringify([state.chats,state.projects]);
+  if(same&&day===_listDay) return;   // drawing it again could swallow the click that brought them back
+  const turns=list=>(list.find(c=>c.id===state.currentId)||{}).turns, before=turns(state.chats);
+  state.chats=b.chats; state.projects=b.projects||[];
+  if(b.current.id===state.currentId&&turns(state.chats)!==before) setCurrent(b.current);
+  setConversationTitle(currentTitle()); renderSessions();
+}
+window.addEventListener('focus',()=>setTimeout(catchUp,300));
 
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
@@ -4545,7 +4619,7 @@ async function send(text,presentation={}){
     setBusy(true); _abortCtrl=new AbortController();
     let done=false;
     try{
-      const r=await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd,arg1,arg2}),signal:_abortCtrl.signal});
+      const r=await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd,arg1,arg2,...shownChat()}),signal:_abortCtrl.signal});
       const d=await r.json();
       if(!r.ok||d.error) throw new Error(d.error||('Command failed ('+r.status+').'));
       if(d.current){ if(d.current.error) throw new Error(d.current.error); setCurrent(d.current); }
@@ -4570,6 +4644,7 @@ async function send(text,presentation={}){
     clearThinking(); finishTurn(done);
     return;
   }
+  const shown=shownChat();
   if(log.querySelector('.j-empty')) clearLog();
   offerOtherVersion(null);
   const optimistic=addUser(text,presentation);
@@ -4580,7 +4655,7 @@ async function send(text,presentation={}){
   showThinking(); setBusy(true); compactOrb(true);
   _abortCtrl=new AbortController();
   let res;
-  try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text}),signal:_abortCtrl.signal}); }
+  try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,...shown}),signal:_abortCtrl.signal}); }
   catch(e){
     if(e.name==='AbortError') return;   // Stop and leaving the chat tidy up themselves
     setConnectionState('offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
@@ -4723,14 +4798,13 @@ window.addEventListener('drop',e=>{
 });
 
 // ---- CHAT SEARCH ------------------------------------------------------------
-let _searchTimer=null, _searchResults=null;
+let _searchTimer=null, _searchResults=null, _searchSeq=0;
 async function runChatSearch(q){
-  if(!q.trim()){ _searchResults=null; renderSessions(); return; }
-  try{
-    const r=await api('/api/chats/search',{query:q});
-    _searchResults=r.results||[];
-  }catch(e){ _searchResults=[]; }
-  renderSessions();
+  const seq=++_searchSeq; let found=null;
+  if(q.trim()) try{ found=(await api('/api/chats/search',{query:q})).results||[]; }catch(e){ found=[]; }
+  // The box has changed since: an answer that came late filled a cleared search with results.
+  if(seq!==_searchSeq) return;
+  _searchResults=found; renderSessions();
 }
 $('#chatSearch').addEventListener('input',e=>{
   const q=e.target.value;
@@ -4740,6 +4814,7 @@ $('#chatSearch').addEventListener('input',e=>{
 });
 $('#chatSearch').addEventListener('keydown',e=>{ if(e.key==='Escape'){ e.stopPropagation(); clearChatSearch(); } });
 function clearChatSearch(){
+  clearTimeout(_searchTimer); _searchSeq++;
   $('#chatSearch').value=''; $('#chatSearchClear').classList.add('hidden');
   _searchResults=null; renderSessions();
 }
@@ -4904,6 +4979,7 @@ async function tooLong(chars){
 }
 function submit(checked){
   if(!state.bootReady) return;
+  if(state.creatingChat){ state.sendInNewChat=true; return; }
   if(_attachments.some(a=>a.pending)){ toast('Your file is still being added. Send again in a moment.'); return; }
   const chars=input.value.length+_attachments.reduce((n,a)=>n+(a.chars||0),0);
   if(checked!==true&&chars>8000){
@@ -5799,8 +5875,8 @@ function paletteActions(){
   return acts.map(a=>({group:'Actions',...a}));
 }
 function paletteCompute(q,found){
-  const needle=q.trim().toLowerCase();
-  const hit=text=>!needle||String(text).toLowerCase().includes(needle);
+  const needle=q.trim(), words=foldText(needle).split(/\s+/).filter(Boolean);
+  const hit=text=>{ const flat=foldText(text); return words.every(w=>flat.includes(w)); };
   const chats=[...state.chats].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0))
     .filter(c=>hit(plainTitle(c.title))).slice(0,needle?8:5)
     .map(c=>({group:needle?'Chats':'Recent chats',icon:'i-chat',label:plainTitle(c.title),hint:chatDateBucket(c.updated_at),run:()=>loadChat(c.id)}));
