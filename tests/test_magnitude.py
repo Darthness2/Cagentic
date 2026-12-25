@@ -243,6 +243,30 @@ def test_the_context_window_is_the_one_magnitude_serves(server):
     assert providers.price_for(f"magnitude:{MODEL}", {}) == (0.0, 0.0)
 
 
+def test_a_window_that_shrank_is_known_from_the_next_reply_on(server):
+    # `magnitude memory set --ram-max` made 32,768 out of 128,000 in the middle of a chat, and the
+    # meter and the shortening of the chat went by 128,000 until the app was closed.
+    server.reply = 200, json.dumps({"choices": [{"message": {"content": "hi"}}]}).encode()
+    client = _client(server)
+    client.chat(MODEL, ASK)
+    server.models = [{"id": MODEL, "context_length": 32768}]
+    client.chat(MODEL, ASK)
+    assert providers.context_window_for(f"magnitude:{MODEL}", {}) == 32768
+
+
+def test_a_refusal_tells_the_window(server):
+    said = "the input requires 9000 tokens but the loaded context is 4096"
+    error = {"message": said, "code": "context_length_exceeded"}
+    server.reply = 400, json.dumps({"error": error}).encode()
+    with pytest.raises(OllamaError):
+        _client(server).chat(MODEL, ASK)
+    assert providers.context_window_for(f"magnitude:{MODEL}", {}) == 4096
+    server.reply = _stream(_delta(content="Ok"), {"error": {**error, "message": "9 of 8000"}})
+    with pytest.raises(OllamaError):
+        list(_client(server).chat_stream_assembled(MODEL, ASK))
+    assert providers.context_window_for(f"magnitude:{MODEL}", {}) == 8000
+
+
 def test_a_message_starts_the_engine_once_and_says_so_when_it_cannot():
     starts = []
 
@@ -391,6 +415,29 @@ def test_downloaded_models_are_remembered_for_when_it_is_not_running(cli, monkey
     assert later.known_models() == []
 
 
+def test_the_window_is_known_before_the_first_message_after_a_start(cli, monkeypatch):
+    # 32,768 stood in the meter until a reply had come, for a model that was loaded with 131,072.
+    spec = f"magnitude:{MODEL}"
+    assert providers.context_window_for(spec, {}) == 32768  # nothing is known of it yet
+    cli.models = [record(INSTALLED)]
+    magnitude.engine.rows()
+    assert providers.context_window_for(spec, {}) == 131072
+    # In its first minutes Magnitude tries its models out again and says nothing about them.
+    cli.models = [record(INSTALLED, servingState={"_tag": "Pending"})]
+    magnitude.engine.rows()
+    monkeypatch.setattr(magnitude_client, "_contexts", {})  # and then Cagentic is started again
+    monkeypatch.setattr(magnitude, "engine", magnitude.Engine())
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    assert providers.context_window_for(spec, {}) == 131072
+
+
+def test_a_loaded_model_takes_as_long_a_chat_as_it_was_loaded_for(cli):
+    loaded = {"_tag": "Ready", "allocation": {"contextWindowTokens": 65536}}
+    cli.models = [record({"_tag": "Installed", "residencyState": loaded})]
+    assert magnitude.engine.rows()[0]["context"] == 65536
+    assert providers.context_window_for(f"magnitude:{MODEL}", {}) == 65536
+
+
 def test_its_suggestions_are_remembered_for_when_it_is_not_running(cli, monkeypatch):
     cli.picks = [record(None, modelId="hf:a/b/c")]
     assert [p["id"] for p in magnitude.engine.picks()] == ["hf:a/b/c"]
@@ -433,7 +480,7 @@ def test_a_huge_automatic_context_is_limited_before_the_first_load(
     change = ["models", "context", MODEL, "131072", "--json"]
     assert asked == [["models", "context", MODEL, "--json"]] + [change] * limited
     assert cli.calls[-1][1] == "load"
-    assert (MODEL in magnitude_client._contexts) is not limited
+    assert magnitude_client.known_context(MODEL) == (131072 if limited else 786432)
 
 
 def test_a_model_still_loads_when_its_context_cannot_be_read(cli):
