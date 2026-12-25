@@ -1180,6 +1180,7 @@ class _Run:
         # Every byte is here. From now on Ollama sees it through, whoever hangs up.
         self.finishing = False
         self.installed = False  # and now it has: only our own check is left
+        self.removed = False  # something of it had arrived, and was deleted again
         self.over = False
 
     def progress(self) -> dict[str, int]:
@@ -1426,60 +1427,47 @@ class PullManager:
 
     def _end(self, run: _Run, state: str, error: str, detail: str) -> None:
         """What is left to do once Ollama is done, or was stopped, and what the row says then."""
-        model = run.model
         if state == "done":
             with self._lock:
                 run.installed = not run.cancel.is_set()
-            if not run.installed:
-                self._cancelled_too_late(run)
-                return
+            if run.installed:
+                self._ready(run)
+            else:
+                self._take_back(run)
+            return
+        # The reason comes first and the clearing up after it, which can take a while.
+        self._update(
+            run,
+            state=state,
+            status="Cancelled" if state == "cancelled" else "Download failed",
+            error=error,
+            detail=detail,
+            finished=time.time(),
+        )
+        self._clear(run, error)
+
+    def _ready(self, run: _Run) -> None:
+        with self._files:
             if self._owns(run):
-                tracked = self._tracked.pop(model, None)
-                if tracked is not None:
-                    tracked.finished()
-            self._changed()
+                self._forget(run)
+        self._changed()
         warning = ""
-        if state == "done" and self._load_check is not None:
+        if self._load_check is not None:
             # Mete, Dec 2026: a Hugging Face model downloaded fine, then every chat
             # failed with "unknown projector type". Better to say so here, where
             # deleting it is one click, than in the first reply.
             self._update(run, status="Downloaded. Making sure it runs…")
             try:
-                warning = self._load_check(model, run.cancel) or ""
+                warning = self._load_check(run.model, run.cancel) or ""
             except Exception:
                 _log.debug("load check after pull failed", exc_info=True)
-        left = False
-        if state == "error" and run.layers:
-            self._update(run, status="Removing the unfinished download…")
-            gone = self._discard(run)
-            left = gone is False
-            if gone is not None:
-                error += (
-                    " What had arrived was removed, so a retry starts over."
-                    if gone
-                    else " What had arrived is still being removed."
-                )
-        final_status = {
-            "done": "Downloaded, but Ollama can't run it" if warning else "Ready to use",
-            "cancelled": "Cancelled",
-            "error": "Download failed",
-        }[state]
         self._update(
             run,
-            state=state,
-            status=final_status,
-            error=error,
-            detail=detail,
+            state="done",
+            status="Downloaded, but Ollama can't run it" if warning else "Ready to use",
             warning=warning,
             finished=time.time(),
         )
-        if state == "cancelled" and self._owns(run):
-            self._say(run, "Cancelled. Removing what had arrived…")
-            gone = self._discard(run)
-            left = gone is False
-            self._say(run, "Cancelled. Nothing was kept." if gone else "Cancelled")
-        if left:
-            self._keep_discarding(run, state)
 
     def _changed(self) -> None:
         if self._on_change is not None:
@@ -1488,46 +1476,87 @@ class PullManager:
             except Exception:
                 _log.debug("model list refresh after pull failed", exc_info=True)
 
-    def _cancelled_too_late(self, run: _Run) -> None:
+    # -- leaving nothing behind --
+
+    def _clear(self, run: _Run, error: str) -> None:
+        """Delete what a stopped download brought in, however long Ollama holds on to it."""
+        cancelled = not error
+        if cancelled:
+            self._say(run, "Cancelled. Removing what had arrived…")
+        for delay in (*self.CLEANUP_DELAYS, None):
+            gone = self._discard(run)
+            if gone is not False:
+                break
+            if delay is None:
+                with self._files:
+                    if self._owns(run):
+                        self._tracked.pop(run.model, None)  # its notes stay: see clear_interrupted
+                break
+            if error:
+                self._say(run, error=f"{error} What had arrived is still being removed.")
+            time.sleep(delay)
+        if gone is False:
+            if cancelled:
+                self._say(
+                    run, "Cancelled. Some files are still in use, so Cagentic removes them later."
+                )
+            return
+        if error:
+            if run.removed:
+                self._say(
+                    run, error=f"{error} What had arrived was removed, so a retry starts over."
+                )
+            else:
+                self._say(run, error=error)
+        elif run.had is False and self._was_installed(self._client_factory(), run.model):
+            # The last byte and the Cancel crossed, and Ollama went on to install it.
+            self._take_back(run)
+        else:
+            self._say(run, "Cancelled. Nothing was kept." if gone else "Cancelled")
+
+    def _take_back(self, run: _Run) -> None:
         """Ollama had every byte when Cancel was pressed, and installed the model regardless."""
         for delay in (*self.CLEANUP_DELAYS, None):
             with self._files:  # held, so that a new download of it waits and starts clean
                 if not self._owns(run):
                     return  # wanted again
                 if run.had is not False:
-                    break  # an update of a model that was here: that one isn't half of anything
+                    # An update of a model that was here before: that one isn't half of anything.
+                    self._forget(run)
+                    said = "Ready to use. It had already finished when you cancelled."
+                    self._say(run, said, state="done")
+                    break
                 try:
                     self._client_factory().delete_model(run.model)
                 except Exception:
                     _log.warning("deleting the cancelled %s failed", run.model, exc_info=True)
+                    if delay is None:
+                        said = "Cancelled too late: it is installed. Delete it under Installed."
+                        self._say(run, said)
+                        break
                 else:
-                    tracked = self._tracked.pop(run.model, None)
-                    if tracked is not None:
-                        tracked.finished()
+                    self._forget(run)
                     self._say(run, "Cancelled. Nothing was kept.")
                     return
-            if delay is None:
-                self._say(run, "Cancelled too late: it is installed. Delete it under Installed.")
-                self._changed()
-                return
             time.sleep(delay)
+        self._changed()
+
+    def _forget(self, run: _Run) -> None:
+        """The files belong to an installed model now, or are gone with it."""
         tracked = self._tracked.pop(run.model, None)
         if tracked is not None:
             tracked.finished()
-        self._say(run, "Ready to use. It had already finished when you cancelled.", state="done")
-        self._changed()
-
-    # -- leaving nothing behind --
 
     def _owns(self, run: _Run) -> bool:
         with self._lock:
             return self._runs.get(run.model, run) is run
 
-    def _say(self, run: _Run, status: str, **changes: Any) -> None:
+    def _say(self, run: _Run, status: str = "", **changes: Any) -> None:
+        """Change a row that is over already, unless a newer download of the model has it."""
         with self._lock:
             entry = self._pulls.get(run.model)
             if entry is not None and self._runs.get(run.model) is run:
-                entry.update(status=status, **changes)
+                entry.update(changes, status=status or entry["status"])
 
     def _begin_tracking(self, run: _Run) -> None:
         if self._track is None:
@@ -1545,34 +1574,23 @@ class PullManager:
         None when there was nothing to delete, or no way to (an Ollama on another computer).
         """
         model = run.model
+        tracked = self._tracked.get(model)
+        if tracked is None or not self._owns(run):
+            return None  # nothing noted, or a newer download of it took the files over
+        tracked.settle()  # takes seconds, so nobody else is made to wait for it
         with self._files:
-            tracked = self._tracked.get(model)
-            if tracked is None or not self._owns(run):
-                return None  # nothing noted, or a newer download of it took the files over
+            if not self._owns(run):
+                return None
             others = [t for name, t in list(self._tracked.items()) if name != model]
             try:
-                gone = tracked.discard(lambda digest: any(digest in t.seen for t in others))
+                gone = tracked.remove(lambda digest: any(digest in t.seen for t in others))
             except Exception:
                 _log.warning("clearing the download of %s failed", model, exc_info=True)
                 gone = False
+            run.removed = run.removed or tracked.removed
             if gone:
                 self._tracked.pop(model, None)
             return gone if tracked.touched or not gone else None
-
-    def _keep_discarding(self, run: _Run, state: str) -> None:
-        for delay in self.CLEANUP_DELAYS:
-            time.sleep(delay)
-            if self._discard(run) is not False:
-                if state == "cancelled":
-                    self._say(run, "Cancelled. Nothing was kept.")
-                return
-        with self._files:
-            if self._owns(run):
-                self._tracked.pop(run.model, None)
-        if state == "cancelled":
-            self._say(
-                run, "Cancelled. Some files are still in use, so Cagentic removes them later."
-            )
 
     def clear_interrupted(self) -> int:
         """Clear what downloads cut off by a quit or a power cut left on the disk."""

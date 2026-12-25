@@ -5,6 +5,7 @@ stopped the half model doesnt stay on the pc".
 """
 
 import json
+import os
 import threading
 import time
 
@@ -246,15 +247,56 @@ def test_a_file_that_is_still_being_written_is_left_alone(blobs, monkeypatch):
     _half(blobs, NEW)
     data = blobs / f"sha256-{NEW}-partial"
 
-    def a_terminal_goes_on(_seconds):
-        import os
+    ticks = iter(range(1, 1000))
 
-        os.utime(data, (1, 1))
+    def a_terminal_goes_on(_seconds):
+        now = next(ticks)
+        os.utime(data, (now, now))
 
     monkeypatch.setattr(pull_cleanup.time, "sleep", a_terminal_goes_on)
     assert not seen.discard() and data.exists()
     monkeypatch.setattr(pull_cleanup.time, "sleep", lambda _s: None)
     assert pull_cleanup.clear_interrupted() == 1 and not data.exists()
+
+
+def test_ollamas_last_words_after_a_cancel_do_not_save_the_half_model(blobs, monkeypatch):
+    # It writes its notes a few milliseconds after the connection closed. That was taken for a
+    # download still going on: the first-run screen gave up there, and every other cancel took
+    # a second round.
+    seen = pull_cleanup.Unfinished(_Ollama(blobs), MODEL)
+    seen.saw(f"sha256:{NEW}")
+    _half(blobs, NEW)
+    notes, real, naps = blobs / f"sha256-{NEW}-partial-0", time.sleep, []
+
+    def nap(seconds):
+        if not naps:
+            notes.write_text('{"Completed": 5}')
+            os.utime(notes, (5, 5))
+        naps.append(seconds)
+        real(0.001)
+
+    monkeypatch.setattr(pull_cleanup.time, "sleep", nap)
+    assert seen.discard() and _names(blobs) == ["b"]
+
+
+def test_a_file_that_vanishes_during_the_search_does_not_end_it(blobs, monkeypatch):
+    # Another download was finishing: the search for models that use the file stumbled, the file
+    # was left where it was, and "Nothing was kept" said the opposite.
+    seen = pull_cleanup.Unfinished(_Ollama(blobs), MODEL)
+    seen.saw(f"sha256:{NEW}")
+    (blobs / f"sha256-{NEW}").write_bytes(b"weights")
+    real = pull_cleanup.Path.read_bytes
+
+    def read(path, error=FileNotFoundError):
+        if path.name == f"sha256-{OLD}":
+            raise error("gone")
+        return real(path)
+
+    monkeypatch.setattr(pull_cleanup.Path, "read_bytes", lambda p: read(p, PermissionError))
+    assert not seen.discard() and "a" in _names(blobs)  # can't tell: not deleted, not forgotten
+    assert storage.list_values("unfinished_downloads")
+    monkeypatch.setattr(pull_cleanup.Path, "read_bytes", read)
+    assert seen.discard() and _names(blobs) == ["b"]
 
 
 def test_what_cannot_be_deleted_keeps_its_notes_and_is_tried_again(blobs, monkeypatch):

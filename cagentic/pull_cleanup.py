@@ -37,8 +37,11 @@ _log = logging.getLogger(__name__)
 
 _NAMESPACE = "unfinished_downloads"
 _DIGEST_RX = re.compile(r"^sha256[:-]([0-9a-f]{64})$")
-# Ollama takes a moment to stop after its connection closes, and writes to the files until then.
+# Seconds a half file must have stayed the same before it counts as given up. Ollama takes a
+# moment to stop after its connection closes, and writes to the files until then.
 SETTLE = 2.0
+_LOOKS = 4  # in that time
+_PATIENCE = 5  # times that long, for files that keep changing
 _MANIFEST_LIMIT = 4 * 1024 * 1024
 
 
@@ -65,7 +68,9 @@ class Unfinished:
         self._client = client
         self._before: set[str] | None = None
         self.home: Path | None = None  # where Ollama itself says the files go
-        self.touched = False  # whether there was anything to delete
+        self.touched = False  # whether there was anything to look for
+        self.removed = False  # and whether some of it was there
+        self._quiet: dict[Path, int] = {}
         record = storage.get(_NAMESPACE, model)
         record = record if isinstance(record, dict) else {}
         # An earlier try of the same model that isn't cleared yet is this one's to clear.
@@ -129,29 +134,46 @@ class Unfinished:
         if self.ours:
             storage.delete(_NAMESPACE, self.model)
 
-    def discard(self, in_use: Callable[[str], bool] = lambda digest: False) -> bool:
+    def settle(self) -> None:
+        """Wait until nobody writes to the half files any more, or for ten seconds."""
+        stamps: dict[Path, int] = {}
+        calm: dict[Path, int] = {}  # looks a file has stayed the same for
+        for look in range(_LOOKS * _PATIENCE + 1):
+            if look:
+                time.sleep(SETTLE / _LOOKS)
+            now = {p: t for folder in self.folders for p, t in _stamps(folder, self.ours).items()}
+            calm = {p: calm.get(p, 0) + 1 if stamps.get(p) == t else 0 for p, t in now.items()}
+            stamps = now
+            if look >= _LOOKS and all(looks >= _LOOKS for looks in calm.values()):
+                break
+        self._quiet = {p: t for p, t in stamps.items() if calm[p] >= _LOOKS}
+
+    def remove(self, in_use: Callable[[str], bool] = lambda digest: False) -> bool:
         """Delete what the download brought in; whether nothing of it is left.
 
-        *in_use* says whether another running download needs a file.
+        Files that changed since `settle` are left. *in_use* says whether another running
+        download needs a file.
         """
         from . import split_models
 
         self.touched = bool(self.ours) or self.model in split_models.unfinished()
         gone = split_models.discard(self.model)
         mine = {d for d in self.ours if not in_use(d)}
-        if mine:
-            earlier = {folder: _stamps(folder, mine) for folder in self.folders}
-            time.sleep(SETTLE)
-            for folder in self.folders:
-                if not folder.is_dir():  # its drive may only be unplugged
-                    gone = False
-                    continue
-                for digest in mine:
-                    if not _delete(folder, digest, earlier[folder]):
-                        gone = False
+        for folder in self.folders if mine else ():
+            if not folder.is_dir():  # its drive may only be unplugged
+                gone = False
+                continue
+            for digest in mine:
+                deleted = _delete(folder, digest, self._quiet)
+                gone = gone and deleted is not None
+                self.removed = self.removed or bool(deleted)
         if gone and self.ours:
             storage.delete(_NAMESPACE, self.model)
         return gone
+
+    def discard(self) -> bool:
+        self.settle()
+        return self.remove()
 
 
 def _on_disk(path: Path) -> int:
@@ -188,41 +210,42 @@ def _stamps(folder: Path, digests: set[str]) -> dict[Path, int]:
     return stamps
 
 
-def _delete(folder: Path, digest: str, earlier: dict[Path, int]) -> bool:
+def _delete(folder: Path, digest: str, earlier: dict[Path, int]) -> bool | None:
+    """Whether there was something to delete; None if it can't be deleted yet."""
     now = _stamps(folder, {digest})
     if any(earlier.get(path) != stamp for path, stamp in now.items()):
-        return False  # still being written
+        return None  # still being written
     whole = folder / f"sha256-{digest}"
     doomed = [p for p in _files_of(folder, digest) if p in now]
-    if whole.exists() and not _is_used(folder, digest):
-        doomed.append(whole)
-    for path in doomed:
-        try:
+    try:
+        if whole.exists() and not _is_used(folder, digest):
+            doomed.append(whole)
+        for path in doomed:
             path.unlink(missing_ok=True)
-        except OSError as exc:
-            _log.warning("could not delete %s yet: %s", path, exc)
-            return False
+    except OSError as exc:
+        _log.warning("could not delete %s yet: %s", digest[:12], exc)
+        return None
     if doomed:
         _log.info("deleted what a stopped download left of %s", digest[:12])
-    return True
+    return bool(doomed)
 
 
 def _is_used(folder: Path, digest: str) -> bool:
-    """Whether an installed model lists this file. When that can't be read: yes."""
+    """Whether an installed model lists this file. Raises OSError when that can't be read."""
     needle = digest.encode()
-    try:
-        for path in folder.parent.rglob("*"):
+    for path in folder.parent.rglob("*"):
+        try:
             if path.is_dir() or path.stat().st_size > _MANIFEST_LIMIT:
                 continue
             data = path.read_bytes()
-            if needle not in data:
-                continue
-            # Newer Ollamas keep manifests among the files too. A model's config also names
-            # its files, but it can be there without the model being installed.
-            if path.parent != folder or b'"layers"' in data and b'"rootfs"' not in data:
-                return True
-    except OSError:
-        return True
+        except FileNotFoundError:
+            continue  # another download has just finished with it
+        # Newer Ollamas keep manifests among the files too. A model's config also names
+        # its files, but it can be there without the model being installed.
+        if needle in data and (
+            path.parent != folder or b'"layers"' in data and b'"rootfs"' not in data
+        ):
+            return True
     return False
 
 
