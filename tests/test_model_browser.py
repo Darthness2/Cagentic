@@ -8,6 +8,7 @@ under test.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from types import SimpleNamespace
@@ -15,7 +16,8 @@ from urllib.parse import quote
 
 import pytest
 
-from cagentic import model_hub, pull_progress, pull_repair
+from cagentic import hardware, model_hub, pull_progress, pull_repair
+from cagentic.hardware import Hardware
 from cagentic.ollama_client import OllamaClient, OllamaError
 
 
@@ -658,35 +660,68 @@ def test_search_maps_hub_fields_and_falls_back_without_expand(monkeypatch):
     assert len(calls) == 2  # expanded request refused, plain one served
     assert ("search", "qwen") in calls[1] and ("filter", "gguf") in calls[1]
     assert ("sort", "downloads") in calls[1]
-    assert results == [
-        {
-            "id": "bartowski/Qwen-GGUF",
-            "base": "",
-            "author": "bartowski",
-            "name": "Qwen-GGUF",
-            "downloads": 12,
-            "likes": 3,
-            "updated": "",
-            "pipeline": "image-text-to-text",
-            "gated": False,
-            "params": 7_600_000_000,
-            "architecture": "",
-            "context_length": 32768,
-            "vision": True,
-            "cannot_chat": "",
-        }
-    ]
+    assert len(results) == 1 and results[0].pop("weight")() == (0, 0)
+    assert results[0] == {
+        "id": "bartowski/Qwen-GGUF",
+        "base": "",
+        "changed": False,
+        "author": "bartowski",
+        "name": "Qwen-GGUF",
+        "downloads": 12,
+        "likes": 3,
+        "created": "",
+        "updated": "",
+        "pipeline": "image-text-to-text",
+        "gated": False,
+        "architecture": "",
+        "context_length": 32768,
+        "completes": False,
+        "vision": True,
+        "cannot_chat": "",
+    }
 
 
-def _found(repo, *files, purpose="", tags=(), context=0, **gguf):
+def _found(repo, *files, purpose="", tags=(), context=0, downloads=0, **gguf):
     """A search result as Hugging Face sends it."""
     return {
         "id": repo,
+        "downloads": downloads,
         "pipeline_tag": purpose or None,
         "tags": ["gguf", *tags],
         "gguf": {**gguf, "context_length": context},
         "siblings": [{"rfilename": name} for name in ("README.md", *files)],
     }
+
+
+def _hugging_face(monkeypatch, *repos, asked=None):
+    """Hugging Face with these repositories, which answers as it did in December 2026.
+
+    Every word that is asked for has to be somewhere in the name, whatever stands between them; a
+    colon finds nothing. *asked* collects the questions.
+    """
+
+    def answer(path, params=None):
+        ask = dict(params or [])
+        if asked is not None:
+            asked.append(ask.get("search", path))
+        if path != "/models":
+            for repo in repos:
+                if path.lower() == f"/models/{repo['id']}".lower():
+                    return repo
+            raise model_hub.HubError("This repository is private or gated on Hugging Face.")
+        needs = [value for key, value in params if key == "filter"]
+        words = re.split(r"[ _/-]+", ask.get("search", "").lower())
+        found = [
+            repo
+            for repo in repos
+            if all(need in repo["tags"] or need == repo["pipeline_tag"] for need in needs)
+            and all(word in repo["id"].lower() for word in words)
+        ]
+        by = ask["sort"] if ask["sort"] != "trendingScore" else "trend"
+        return sorted(found, key=lambda repo: repo.get(by) or 0, reverse=True)
+
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", answer)
 
 
 CHATS = [
@@ -709,6 +744,9 @@ CANNOT_CHAT = [
     (_found("a/Qwen3-TTS-GGUF", "t-Q8_0.gguf", architecture="qwen3tts", context=9), "speech"),
     (_found("a/Z3", "z.gguf", purpose="any-to-any", tags=["text-to-speech"], context=9), "speech"),
     (_found("a/YuE2-GGUF", "y-Q8_0.gguf", architecture="mert2", tags=["music"]), "sound"),
+    # These two are written down like language models.
+    (_found("a/MiniMax-Music3-GGUF", "m-Q8_0.gguf", architecture="qwen3", context=9), "sound"),
+    (_found("a/ACE-Step", "step-Q8_0.gguf", architecture="acestep-lm", context=9), "sound"),
     (_found("a/Qwen-Image-GGUF", "i-Q4_K_M.gguf", purpose="text-to-image"), "pictures"),
     (_found("a/MiniMax-H3-GGUF", "h-Q4_K_M.gguf", purpose="image-text-to-video"), "pictures"),
     (_found("a/FLUX.1-schnell-gguf", "flux1-q4_0.gguf", tags=["stable-diffusion.cpp"]), "pictures"),
@@ -728,6 +766,28 @@ CANNOT_CHAT = [
         "part",
     ),
     (_found("a/X-loom", purpose="text-generation"), "no GGUF"),
+    # What guesses the next words for a larger model has that one's name, and its template.
+    (
+        _found(
+            "a/gemma-4-12B-it-qat-MTP-GGUF",
+            *("gemma-4-12B-it-qat-MTP-Q4_0.gguf", "gemma-4-12B-it-qat-MTP-Q8_0.gguf"),
+            tags=["conversational"],
+            architecture="gemma4-assistant",
+            context=9,
+        ),
+        "part",
+    ),
+    # An adapter that somebody uploaded as the model.
+    (
+        _found(
+            "a/llama-3-8b-bot",
+            "llama-3-8b-bot-F16.gguf",
+            architecture="llama",
+            total=4e7,
+            bos_token="<s>",
+        ),
+        "too small",
+    ),
 ]
 
 
@@ -736,17 +796,334 @@ def test_only_models_to_chat_with_are_found(monkeypatch):
     # them apart. They download fine, and then can't answer.
     everything = [*CHATS, *(repo for repo, _ in CANNOT_CHAT)]
     monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: everything)
-    found = model_hub.search_hf("")
-    assert [r["id"] for r in found] == [repo["id"] for repo in CHATS]
-    assert not any(r["cannot_chat"] for r in found)
+    found = model_hub.find("")
+    assert [r["id"] for r in found["results"]] == [repo["id"] for repo in CHATS]
+    assert not any(r["cannot_chat"] for r in found["results"])
+    assert found["left_out"] == len(CANNOT_CHAT)
 
 
 @pytest.mark.parametrize(("repo", "why"), CANNOT_CHAT)
 def test_a_model_that_cannot_chat_is_found_by_its_full_name_and_says_so(monkeypatch, repo, why):
-    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: [repo])
-    (found,) = model_hub.search_hf(repo["id"].upper())
+    _hugging_face(monkeypatch, repo)
+    (found,) = model_hub.find(repo["id"].upper())["results"]
     assert why in found["cannot_chat"]
-    assert model_hub.search_hf(repo["id"].partition("/")[2]) == []
+    by_name = model_hub.find(repo["id"].partition("/")[2])
+    assert by_name == {"results": [], "left_out": 1}
+
+
+def _build(repo, thousands, of="", born="2026-06", talks=True, **more):
+    """A repository with a build of *of*, downloaded so many thousand times in a month."""
+    tags = [f"base_model:quantized:{of}"] if of else []
+    return {
+        **_found(
+            repo,
+            f"{repo.partition('/')[2].removesuffix('-GGUF')}-Q4_K_M.gguf",
+            tags=[*tags, *(["conversational"] if talks else [])],
+            architecture="llama",
+            context=9,
+            downloads=thousands * 1000,
+            **more,
+        ),
+        "createdAt": f"{born}-01T00:00:00.000Z",
+    }
+
+
+NEMOCHONK = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+# Some of what Hugging Face had in December 2026, with the downloads of that month.
+SHELF = [
+    _build("unsloth/Qwen4-35B-A3B-GGUF", 44440, "Qwen/Qwen4-35B-A3B", "2026-12"),
+    _build("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", 18919, "Qwen/Qwen4-35B-A3B", "2026-12"),
+    _build("ji-farthing/Qwen4-35B-A3B-ik-llama-GGUF", 47, "Qwen/Qwen4-35B-A3B", "2026-12"),
+    _build("unsloth/Qwen3.5-9B-GGUF", 3923, "Qwen/Qwen3.5-9B", "2026-03"),
+    _build("unsloth/Qwen3.5-4B-GGUF", 2458, "Qwen/Qwen3.5-4B", "2026-03"),
+    _build("turintech/Qwen3.5-9B-Artemis-GGUF", 1904, "Qwen/Qwen3.5-9B", "2026-11"),
+    _build("unsloth/Qwen3-4B-Instruct-2507-GGUF", 2354, "Qwen/Qwen3-4B-Instruct-2507", "2025-08"),
+    _build("Qwen/Qwen3-4B-GGUF", 1551, "Qwen/Qwen3-4B", "2025-05"),
+    _build("Qwen/Qwen3-8B-GGUF", 1258, "Qwen/Qwen3-8B", "2025-05"),
+    _build("mradermacher/Qwen3-8B-Base-i1-GGUF", 8000, "Qwen/Qwen3-8B-Base", "2025-05", False),
+    _build("bartowski/mlabonne_Qwen3-8B-abliterated-GGUF", 90, "mlabonne/Qwen3-8B-abliterated"),
+    _build("unsloth/Qwen3-Coder-30B-A3B-GGUF", 1500, "Qwen/Qwen3-Coder-30B-A3B", "2025-08"),
+    _build(
+        "unsloth/DeepSeek-R1-Qwen3-8B-GGUF", 1900, "deepseek-ai/DeepSeek-R1-Qwen3-8B", "2025-06"
+    ),
+    _build("TheBloke/Mistral-7B-v0.2-GGUF", 174, "mistralai/Mistral-7B-v0.2", "2023-12"),
+    _build("unsloth/Mistral-Small-3.2-24B-GGUF", 166, "mistralai/Mistral-Small-3.2-24B", "2025-06"),
+    _build("bartowski/mistralai_Devstral-2-24B-GGUF", 185, "mistralai/Devstral-2-24B", "2025-12"),
+    _build("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", 3249, NEMOCHONK, "2026-12"),
+    _build("grokked-it/Mistral-5-Nano-95B-A7B-GGUF", 46, NEMOCHONK, "2026-12"),
+    _build("detectivevoke/Mistral-5-Nano-Concise-GGUF", 48, NEMOCHONK, "2026-12"),
+    _build("ambrosfitz/mistal_nemo_ap", 0),
+    _build(
+        "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+        339,
+        "meta-llama/Llama-3.1-8B-Instruct",
+        "2024-07",
+    ),
+    _build("unsloth/Llama-4-Scout-17B-16E-GGUF", 82, "meta-llama/Llama-4-Scout-17B-16E", "2025-04"),
+    _build(
+        "NousResearch/Hermes-3-Llama-3.1-8B-GGUF",
+        380,
+        "NousResearch/Hermes-3-Llama-3.1-8B",
+        "2024-08",
+    ),
+    _build("ggml-org/gpt-oss-20b-GGUF", 821, "openai/gpt-oss-20b", "2025-08"),
+    _build("diablomike20/ChatGPT-Astra-6", 14, "Qwen/Qwen3.8-27B", "2026-10"),
+    _build("meta-models/Muse-Glimmer-30B-GGUF", 196, "meta-models/Muse-Glimmer-30B", "2026-09"),
+    _build(
+        "meta-models/Muse-Glimmer-1.5-30B-GGUF", 1744, "meta-models/Muse-Glimmer-1.5-30B", "2026-11"
+    ),
+    _build("prism-ml/Bonsai-27B-GGUF", 130, "Qwen/Qwen3.6-27B", "2026-05"),
+    _build("prism-ml/Ternary-Bonsai-2.5-27B-GGUF", 1933, "Qwen/Qwen3.8-27B", "2026-12"),
+    _build(
+        "unsloth/gemma-4-E4B-it-GGUF", 2900, "google/gemma-4-E4B-it", purpose="image-text-to-text"
+    ),
+    _build(
+        "unsloth/gemma-3-4b-it-GGUF",
+        700,
+        "google/gemma-3-4b-it",
+        "2025-03",
+        purpose="image-text-to-text",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("typed", "first"),
+    [
+        # The newest that people use before what programs from years ago still fetch every night.
+        ("qwen", "Qwen4-35B-A3B Qwen3.5-9B Qwen3.5-4B"),
+        ("mistral", "Mistral-Small-3.2-24B Mistral-7B-v0.2 mistralai_Devstral-2-24B"),
+        # Not a 4B of another generation, and not a Qwen 4 with "llama" in its name.
+        ("qwen 4", "Qwen4-35B-A3B Qwen4-35B-A3B-ik-llama Qwen4-35B-A3B-Uncensored"),
+        ("llama 4", "Llama-4-Scout-17B-16E"),
+        # The model itself, then relatives, then what only goes on with a text, then changed ones.
+        (
+            "qwen3 8b",
+            "Qwen3-8B DeepSeek-R1-Qwen3-8B Qwen3-8B-Base-i1 mlabonne_Qwen3-8B-abliterated",
+        ),
+        ("Qwen 3 8B Q4_K_M", "Qwen3-8B DeepSeek-R1-Qwen3-8B"),
+        ("qwen3:8b", "Qwen3-8B DeepSeek-R1-Qwen3-8B"),
+        ("qwen3.5 9b", "Qwen3.5-9B Qwen3.5-9B-Artemis"),
+        ("qwen3 8b abliterated", "mlabonne_Qwen3-8B-abliterated"),
+        # The name as it stands there.
+        ("Qwen3-4B-GGUF", "Qwen3-4B Qwen3-4B-Instruct-2507"),
+        ("qwen3 4b", "Qwen3-4B-Instruct-2507 Qwen3-4B"),
+        # What is called after Llama comes before what was made from it under another name.
+        ("llama", "Meta-Llama-3.1-8B-Instruct Llama-4-Scout-17B-16E Hermes-3-Llama-3.1-8B"),
+        ("muse glimmer", "Muse-Glimmer-1.5-30B Muse-Glimmer-30B"),
+        ("bonsai", "Ternary-Bonsai-2.5-27B Bonsai-27B"),
+        ("gemma 4 4b", "gemma-4-E4B-it"),
+        # What everybody calls it, what it is called there, and a slip of the finger.
+        ("mistral 5 nano", "NemoChonk-Nano-95B-A7B-Preview Mistral-5-Nano-95B-A7B"),
+        ("chatgpt", "gpt-oss-20b ChatGPT-Astra-6"),
+        ("mistal", "Mistral-Small-3.2-24B Mistral-7B-v0.2"),
+        ("mistral smal", "Mistral-Small-3.2-24B"),
+        # What it can do.
+        ("coding", "Qwen3-Coder-30B-A3B"),
+        ("best model for coding", "Qwen3-Coder-30B-A3B"),
+        ("vision", "gemma-4-E4B-it gemma-3-4b-it"),
+        ("gemma 3 images", "gemma-3-4b-it"),
+        ("qwen3 8b for coding", "Qwen3-8B"),
+    ],
+)
+def test_a_search_begins_with_what_was_meant(monkeypatch, typed, first):
+    _hugging_face(monkeypatch, *SHELF)
+    names = [row["name"].removesuffix("-GGUF") for row in model_hub.find(typed)["results"]]
+    assert names[: len(first.split())] == first.split()
+    if typed in ("llama 4", "qwen 4"):  # and there is nothing else to be found
+        assert len(names) == len(first.split())
+
+
+def test_an_order_that_was_asked_for_is_kept(monkeypatch):
+    _hugging_face(monkeypatch, *SHELF)
+    loads = [row["downloads"] for row in model_hub.find("qwen3 8b", "downloads")["results"]]
+    assert loads == sorted(loads, reverse=True) and len(loads) > 3
+
+
+def test_a_search_goes_on_when_the_look_for_the_real_name_fails(monkeypatch):
+    # "Mistral 5 Nano" takes a second question, and that one can meet the limit of Hugging Face.
+    _hugging_face(monkeypatch, *SHELF)
+    answer = model_hub._hf_get
+
+    def limited(path, params=None):
+        if any(NEMOCHONK in str(value) for _, value in params or []):
+            raise model_hub.HubError("Hugging Face is rate limiting requests.")
+        return answer(path, params)
+
+    monkeypatch.setattr(model_hub, "_hf_get", limited)
+    names = [row["name"] for row in model_hub.find("mistral 5 nano")["results"]]
+    assert names == ["Mistral-5-Nano-95B-A7B-GGUF", "Mistral-5-Nano-Concise-GGUF"]
+
+
+@pytest.mark.parametrize("typed", ["qwen3 8b", "Qwen/Qwen3-8B", "hf.co/Qwen/Qwen3-8B-GGUF:Q4_K_M"])
+def test_a_search_without_internet_says_so(monkeypatch, typed):
+    # A full name had "No models found", as if it didn't exist.
+    def unreachable(path, params=None):
+        raise model_hub.HubError("Hugging Face could not be reached.")
+
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", unreachable)
+    with pytest.raises(model_hub.HubError, match="could not be reached"):
+        model_hub.find(typed)
+
+
+def test_a_model_that_is_no_gguf_brings_its_builds(monkeypatch):
+    original = _found("Qwen/Qwen3-8B", purpose="text-generation")
+    _hugging_face(monkeypatch, original, *SHELF)
+    found = model_hub.find("https://huggingface.co/Qwen/Qwen3-8B")["results"]
+    assert found[0]["id"] == "Qwen/Qwen3-8B-GGUF"
+    assert "Qwen/Qwen3-8B" not in [row["id"] for row in found]
+
+
+def _split(name, count):
+    return [f"{name}-{part:05}-of-{count:05}.gguf" for part in range(1, count + 1)]
+
+
+FLASH = "UD-{0}/DeepSeek-V4.1-Flash-1214-UD-{0}"
+# Real repositories of December 2026 with some of their files: what a search says of the one that
+# Hugging Face read (its numbers, size and architecture), what the smallest one really takes in GB,
+# and what that allows to say.
+WEIGHTS = [
+    # Split, without a size in its name, and "1 bit" is 2.5 of them all in all.
+    (
+        *("DeepSeek-V4.1-Flash-1214-GGUF", 748.5, 698.8, "deepseek41"),
+        [*_split(FLASH.format("IQ1_S"), 5), *_split(FLASH.format("Q4_K_XL"), 9), "MTP/x-Q8_0.gguf"],
+        *(233.0, 140.3),
+    ),
+    # Its table of n-grams is no part of the "35B".
+    (
+        *("Qwen4-35B-A3B-GGUF", 56.4, 112.8, "qwen4exp"),
+        ["Qwen4-35B-A3B-UD-IQ1_S.gguf", "Qwen4-35B-A3B-BF16.gguf", "mmproj-F16.gguf"],
+        *(21.3, 10.5),
+    ),
+    # Made in four bits, so no file of it has more.
+    (
+        *("gpt-oss-20b-GGUF", 20.9, 13.8, "gpt-oss"),
+        ["gpt-oss-20b-Q8_0.gguf", "gpt-oss-20b-F16.gguf"],
+        *(12.1, 9.9),
+    ),
+    # Hugging Face read the file that guesses ahead, or a small one beside a split model.
+    (
+        *("Qwen4-35B-A3B-GGUF", 0.4, 0.8, "dflash"),
+        ["DFlash/d.gguf", *_split("NVFP4/Qwen4-35B-A3B-NVFP4", 2)],
+        *(43.9, 16.6),
+    ),
+    (
+        *("Qwen4-35B-A3B-abliterated-UD-GGUF", 0.03, 0.07, "qwen4exp"),
+        _split("UD-IQ2_XS/Qwen4-35B-A3B-abliterated-UD-IQ2_XS", 2),
+        *(24.5, 8.3),
+    ),
+    # 17B is what works at a time.
+    (
+        *("Llama-4-Scout-17B-16E-GGUF", 107.8, 215.6, "llama4"),
+        ["Llama-4-Scout-17B-16E-IQ1_S.gguf", "Llama-4-Scout-17B-16E-F16.gguf"],
+        *(33.8, 20.2),
+    ),
+    # The only file, so it is known.
+    ("loyal-6gb", 26.9, 6.2, "qwen35", ["loyal-6gb.gguf", "mmproj-loyal.gguf"], 6.2, 6.2),
+    # Nothing tells: files of several models, and no architecture (it read a table of n-grams).
+    ("assets-01", 56.4, 29.2, "qwen4exp", ["a/proj.gguf", "b/Dong-35B-Q3_K_M.gguf"], 0.9, 0),
+    (
+        *("DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", 196.6, 110.6, ""),
+        _split("DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S", 5),
+        *(103.8, 0),
+    ),
+    # A small model that is named after the one it learned from.
+    ("Qwen3-235B-Distill-GGUF", 8.2, 16.4, "qwen3", ["q-Q4_K_M.gguf", "q-BF16.gguf"], 5.0, 3.9),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "numbers", "size", "kind", "files", "smallest", "least"),
+    WEIGHTS,
+    ids=[f"{case[0]} {case[3]}" for case in WEIGHTS],
+)
+def test_a_search_knows_what_the_smallest_file_takes_at_least(
+    name, numbers, size, kind, files, smallest, least
+):
+    read = {"total": numbers * 1e9, "totalFileSize": size * 1e9, "architecture": kind}
+    got, decent = model_hub._weight(name, read, files)
+    assert got / 1e9 == pytest.approx(least, abs=0.1)
+    assert got <= smallest * 1e9  # a "Too big" that is wrong is worse than none
+    assert decent >= got
+
+
+LAPTOP = model_hub.Here(Hardware(ram=16 * hardware.GB, gpu="Intel(R) UHD Graphics"))
+BIG_PC = model_hub.Here(Hardware(ram=64 * hardware.GB, gpu="RTX 5080", vram=16 * hardware.GB))
+
+
+def _deepseek(monkeypatch):
+    def build(author, model, thousands, billions, bits, *files):
+        read = {"total": billions * 1e9, "totalFileSize": billions * 1e9 * bits / 8}
+        found = _build(f"{author}/{model}-GGUF", thousands, f"deepseek-ai/{model}", **read)
+        return {**found, "siblings": [{"rfilename": name} for name in files]}
+
+    _hugging_face(
+        monkeypatch,
+        build("unsloth", "DeepSeek-R1", 900, 671, 16, "R1-IQ1_S.gguf", "R1-BF16.gguf"),
+        # Its smallest file could load on the big one, but none that is still worth having.
+        build("unsloth", "DeepSeek-V4", 500, 284, 16, "V4-IQ1_S.gguf", "V4-BF16.gguf"),
+        build("unsloth", "DeepSeek-Q-14B", 90, 14.8, 5, "Q-Q2_K.gguf", "Q-Q8_0.gguf"),
+        build("deepseek-ai", "DeepSeek-7B", 9, 7.6, 16, "7B.gguf"),
+        build("bartowski", "DeepSeek-7B", 8, 7.6, 5, "7B-Q4_0.gguf"),
+    )
+
+
+def test_a_search_says_what_is_too_big_before_it_is_opened(monkeypatch):
+    _deepseek(monkeypatch)
+    rows = {row["name"]: row for row in model_hub.find("", here=lambda: BIG_PC)["results"]}
+    giant = rows["DeepSeek-R1-GGUF"]
+    assert giant["fit"] == "no" and giant["unsupported"] == ""
+    assert giant["fit_note"] == (
+        "Needs at least 132 GB; this computer has 64 GB of memory and 16 GB on the graphics card"
+    )
+    # What fits takes a look at the files, so nothing is said of it yet.
+    assert {row["fit"] for name, row in rows.items() if row is not giant} == {"unknown"}
+    assert all(row["fit_note"] == "" for row in rows.values() if row is not giant)
+    # With the models on another computer nothing is known.
+    away = model_hub.Here(Hardware(elsewhere=True))
+    assert {row["fit"] for row in model_hub.find("", here=lambda: away)["results"]} == {"unknown"}
+
+
+def test_what_runs_here_comes_before_what_is_more_popular(monkeypatch):
+    _deepseek(monkeypatch)
+
+    def order(typed, sort="trending", here=BIG_PC):
+        found = model_hub.find(typed, sort, lambda: here)["results"]
+        return [row["name"].split("-")[1] for row in found]
+
+    assert order("deepseek") == ["Q", "7B", "R1", "V4"]
+    assert order("deepseek", here=LAPTOP) == ["Q", "7B", "R1", "V4"]
+    # Whoever writes the whole name wants that one, and whoever chooses an order gets it.
+    assert order("DeepSeek-R1-GGUF")[0] == "R1"
+    assert order("deepseek", "downloads") == ["R1", "V4", "Q", "7B"]
+
+
+def test_a_build_that_fits_stands_for_one_that_does_not(monkeypatch):
+    _deepseek(monkeypatch)
+
+    def leader(here):
+        rows = model_hub.find("deepseek 7b", here=lambda: here)["results"]
+        return rows[0]["author"], rows[0]["fit"], [row["fit"] for row in rows[0]["variants"]]
+
+    # The maker's has 16 bits: 15 GB.
+    assert leader(BIG_PC) == ("deepseek-ai", "unknown", ["unknown"])
+    assert leader(LAPTOP) == ("bartowski", "unknown", ["no"])
+
+
+def test_what_cannot_run_is_marked_and_comes_last(monkeypatch):
+    _deepseek(monkeypatch)
+
+    def cannot_run(architecture, repo):
+        assert architecture == "llama"
+        return "Ollama can't run this model yet: why" if "Q-14B" in repo else ""
+
+    found = model_hub.find("deepseek", here=lambda: BIG_PC._replace(cannot_run=cannot_run))
+    names = {row["name"]: row for row in found["results"]}
+    assert list(names)[0] == "DeepSeek-7B-GGUF"
+    marked = names["DeepSeek-Q-14B-GGUF"]
+    assert marked["unsupported"] == marked["fit_note"] == "Ollama can't run this model yet: why"
+    assert marked["fit"] == "unknown"  # "Too big" beside "Can't run" would be one too many
 
 
 def test_search_results_are_cached_briefly(monkeypatch):
@@ -2550,7 +2927,10 @@ def test_model_routes_need_the_token_and_validate_input(gateway, monkeypatch):
         for path in ("/api/models/installed", "/api/models/pulls", "/api/models/hf/search"):
             assert call(path, token=False)[0] == 403
         assert call("/api/models/pull", {"model": "x"}, token=False)[0] == 403
-        assert call("/api/models/hf/search?q=qwen&sort=likes") == (200, {"results": []})
+        assert call("/api/models/hf/search?q=qwen&sort=likes") == (
+            200,
+            {"results": [], "left_out": 0},
+        )
         assert call("/api/models/pull", {"model": "../../etc"})[0] == 400
         status, payload = call("/api/models/library?q=gemma")
         assert status == 200 and {"gemma3", "gemma4"} <= {m["name"] for m in payload["results"]}
