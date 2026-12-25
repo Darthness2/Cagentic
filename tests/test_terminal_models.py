@@ -232,3 +232,44 @@ def test_a_current_model_that_is_gone_is_pointed_out(chat, ollama) -> None:
     ollama.models = [tag("qwen3:8b")]
     said, _ = chat("/models", model="llama3.2:3b")
     assert "llama3.2:3b, the current model, isn't installed" in said
+
+
+# -- models that can't chat --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        tag(EMBED, 0.084, "137M", capabilities=["embedding"]),
+        # Older Ollamas don't say what a model can do.
+        tag("nomic-embed-text:latest", 0.3, "137M", capabilities=None, details={"family": "bert"}),
+        tag("qwen3-embedding:0.6b", 0.6, "0.6B", capabilities=None),
+    ],
+)
+def test_an_embedding_model_is_not_offered(chat, ollama, row) -> None:
+    """It was number 1 in the first question ever asked, and every message to it failed with
+    "does not support chat"."""
+    ollama.models = [row, tag("qwen3:8b")]
+    said, agent = chat("/models", "/model embed", "/model 1", model="qwen3:8b")
+    assert "● 1 qwen3:8b" in said
+    assert "embeddings" in said
+    assert agent.model == "qwen3:8b"
+    assert config.load()["model"] == "qwen3:8b"
+
+
+def test_a_model_this_ollama_cannot_run_is_not_offered(chat, ollama, monkeypatch) -> None:
+    ollama.models = [tag("hf.co/nvidia/Dory-GGUF:Q4_K_M"), tag(QWEN)]
+    monkeypatch.setattr(
+        ollama_support,
+        "installed_problem",
+        lambda _client, name, _family: "Ollama can't run this model yet." if "Dory" in name else "",
+    )
+    said, agent = chat("/models", "/model dory", model=QWEN)
+    assert "● 1 Qwen3-0.6B" in said
+    assert said.count("Ollama can't run this model yet") == 2
+    assert agent.model == QWEN
+
+
+def test_a_short_name_skips_what_cannot_chat(ollama) -> None:
+    ollama.models = [tag("qwen3-embedding:0.6b", capabilities=["embedding"]), tag("qwen3:8b")]
+    assert model_choice.resolve("qwen", {}).spec == "qwen3:8b"

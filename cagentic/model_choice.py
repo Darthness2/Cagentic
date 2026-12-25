@@ -14,6 +14,9 @@ The trades made here:
     until a name isn't found on this computer.
   * **Looking starts nothing.** Magnitude is started when one of its models is chosen. Until then
     the list has what it had when it last ran.
+  * **What can't chat is explained, not offered.** An embedding model, or a file this Ollama can't
+    run, gets no number, and naming it gets a sentence. It used to be a choice like any other
+    whose every message failed.
 """
 
 from __future__ import annotations
@@ -21,10 +24,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from . import local_models, ui
+from . import local_models, ollama_support, ui
 from .model_hub import clean_model_name
 from .model_memory import model_key
-from .ollama_client import OllamaError
+from .ollama_client import OllamaError, can_chat
 from .providers import build_client, parse_model
 
 _LIST = "/models shows what there is"
@@ -38,6 +41,7 @@ class Model:
     name: str  # what the app calls it
     facts: str = ""  # "unsloth · 0.6B · Q4_K_M · 397 MB"
     group: str = LOCAL
+    cant: str = ""  # why it can't be talked to, "" when it can
 
 
 class Unusable(Exception):
@@ -84,12 +88,14 @@ def same(spec: str, other: str) -> bool:
 # ------------------------------------------------------------------------- the list ----
 
 
-def _model(spec: str, params: str, quant: str, size: int, where: str = "") -> Model:
+def _model(
+    spec: str, params: str, quant: str, size: int, *, where: str = "", cant: str = ""
+) -> Model:
     from .gateway import model_display_name
 
     name, owner = model_display_name(spec)
     facts = [owner, params, quant, size_text(size), where]
-    return Model(spec, name, " · ".join(fact for fact in facts if fact))
+    return Model(spec, name, " · ".join(fact for fact in facts if fact), cant=cant)
 
 
 def local(cfg: dict, client: Any = None) -> tuple[list[Model], str]:
@@ -101,19 +107,28 @@ def local(cfg: dict, client: Any = None) -> tuple[list[Model], str]:
     except (OllamaError, AttributeError) as exc:  # AttributeError: JSON that isn't Ollama's
         rows, problem = [], ollama_problem(str(getattr(client, "host", "")), exc)
     models = [
-        _model(m["name"], m["params"], m["quant"], m["size"])
+        _model(m["name"], m["params"], m["quant"], m["size"], cant=m["unsupported"])
         for m in local_models.installed({str(row["name"]) for row in rows})
     ]
     for row in rows:
         raw = row.get("details")
         details: dict = raw if isinstance(raw, dict) else {}
+        name = str(row["name"])
+        if not can_chat(row):
+            cant = "It only makes embeddings, which are for searching, so it can't chat."
+        elif name.startswith(("hf.co/", "huggingface.co/")):
+            # Ollama's own library only has what Ollama runs, so that isn't asked.
+            cant = ollama_support.installed_problem(client, name, str(details.get("family") or ""))
+        else:
+            cant = ""
         models.append(
             _model(
-                str(row["name"]),
+                name,
                 str(details.get("parameter_size") or ""),
                 str(details.get("quantization_level") or ""),
                 int(row.get("size") or 0),
-                "runs on Ollama's servers" if row.get("remote_host") else "",
+                where="runs on Ollama's servers" if row.get("remote_host") else "",
+                cant=cant,
             )
         )
     return models, problem
@@ -147,11 +162,13 @@ def ollama_problem(host: str, exc: Exception) -> str:
 
 
 def show(models: list[Model], current: str = "") -> list[str]:
-    """Print the numbered list, grouped as in the app's menu.
+    """Print the numbered list, grouped as in the app's menu, and below it what can't be chosen.
 
     Answers the specs in the order shown, so that a number keeps meaning the row it stood beside.
     """
     columns = ui.width()
+    unfit = [m for m in models if m.cant]
+    models = [m for m in models if not m.cant]
     # Facts sit beside the names while the longest name leaves them room, else below.
     longest = max((ui._vlen(m.name) for m in models), default=0)
     room = max((ui._vlen(m.facts) for m in models), default=0) + 12
@@ -173,6 +190,10 @@ def show(models: list[Model], current: str = "") -> list[str]:
         print(f"  {lead}{ui.color(name, ui.SURFACE)}")
         for line in ui._wrap_visible(facts, max(1, columns - 10)) if facts else []:
             print("        " + ui.color(line, ui.MUTED))
+    if unfit:
+        print()
+    for model in unfit:
+        ui.meta(f"not in the list: {model.name}. {model.cant}")
     return [m.spec for m in models]
 
 
@@ -210,7 +231,9 @@ def resolve(typed: str, cfg: dict, *, client: Any = None, shown: list[str] | Non
     models, problem = local(cfg, client)
     number = typed.removeprefix("#")
     if number.isdecimal():
-        specs = shown if shown is not None else [m.spec for m in [*models, *cloud(cfg)]]
+        specs = shown
+        if specs is None:
+            specs = [m.spec for m in [*models, *cloud(cfg)] if not m.cant]
         if not 1 <= int(number) <= len(specs):
             count = f"it has {len(specs)}" if specs else "it's empty"
             raise Unusable(f"There is no number {number} in the list: {count}.", in_chat=_LIST)
@@ -220,9 +243,13 @@ def resolve(typed: str, cfg: dict, *, client: Any = None, shown: list[str] | Non
         typed = spec
     found = find(typed, models) or find(typed, cloud(cfg))
     if len(found) > 1:
+        found = [m for m in found if not m.cant] or found[:1]
+    if len(found) > 1:
         raise Unusable(f"'{typed}' fits more than one model.", choices=found)
     if not found:
         raise Unusable(problem or f"'{typed}' isn't installed.", in_chat=_LIST)
+    if found[0].cant:
+        raise Unusable(f"{found[0].name} can't be used here. {found[0].cant}", in_chat=_LIST)
     return found[0]
 
 
