@@ -26,6 +26,11 @@ publishes a release.
   this computer, the model in use on top, and Load only where it means something. If Ollama is off
   there is a button to start it, and a name you don't have leads to its download.
 - Ctrl+Shift+M (Cmd on a Mac), "Switch model" in the Ctrl+K window and `/model` open the menu.
+- **A reply that failed has buttons for what it advises:** start Ollama, try another model with the
+  same question, download the missing model, lower the context length, change the key, continue, or
+  try again. It ended with a sentence about where to go in Settings, and the message had to be sent
+  once more by hand.
+- Ollama's cloud models have their own heading in the menu. They stood under "On this computer".
 
 ### Without a model yet
 
@@ -34,6 +39,8 @@ publishes a release.
   to a window with four tabs.
 - **Write your first message while the model downloads.** It waits and is sent when the model is
   ready, and the model is chosen by itself.
+- The start screen offers what helps: getting Ollama when it isn't there, and trying again when it is
+  installed or on another computer but doesn't answer. It offered the download for all three.
 
 ### Finding and downloading models
 
@@ -47,6 +54,8 @@ publishes a release.
 - Installed is a plain list: name, size, and Use. Loading, deleting, the model's page and its
   exact name are behind "⋮". It can be sorted by age, size or name.
 - Each tab comes back as you left it, with your search and the model you had open.
+- Installed no longer turns into a list of search results when a slow search is answered after you
+  have gone there.
 - Searching Hugging Face for "qwen3 8b" puts Qwen3 8B first, not whatever is trending.
 - A name that isn't in Ollama's list leads to Hugging Face, and an empty list to what runs well here.
 - On a small window an opened model takes the place of the list, and Esc goes back to it.

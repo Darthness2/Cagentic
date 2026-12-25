@@ -9,6 +9,7 @@ the page's own functions run in Node, so what is tested is what the window shows
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -497,3 +498,112 @@ def test_a_download_says_how_far_how_fast_and_how_long() -> None:
         == "7.8 of 22.8 GB · waiting for the connection"
     )
     assert says(status="Finishing up…") == "Finishing up…"
+
+
+def _ending(error: Exception | dict, *, model: str = "gemma3:12b", fixed: bool = False):
+    """What the page shows for a reply that ended like this: the sentence, then its buttons.
+
+    *fixed*: it has looked since, and what was missing is there."""
+    if isinstance(error, Exception):
+        error = {"how": "failed", "text": str(error), "code": getattr(error, "code", "other")}
+    setup = (
+        f"const state={{settings:{{models:[],model:{json.dumps(model)}}}}}, mm={{catalog:null}},"
+        "mem={available:true}, _ctxUsage={adjustable:true}; function modelState(){ return {kind:'idle'}; }"
+        f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)}}};"
+    )
+    return page(
+        f"(e=>{{ const ways=waysOut(e,note); return [endingText(e.text,ways),...ways.map(w=>w[0])]; }})({json.dumps(error)})",
+        *_NAMING,
+        "SAID_BY_BUTTON",
+        "endingText",
+        "waysOut",
+        before=setup,
+    )
+
+
+@needs_node
+def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
+    """Every failure ended in advice: start Ollama, open Settings, find Tuning, download it again,
+    send the message once more. All of it was somewhere else in the app. The sentences are the
+    server's own here, so one that is reworded has to keep its buttons."""
+    from cagentic import engine, openai_client
+    from cagentic import ollama_client as ollama
+
+    too_big = (
+        '{"error":"model requires more system memory (24.1 GiB) than is available (11.2 GiB)"}'
+    )
+    crash = '{"error":"CUDA error: an illegal memory access was encountered"}'
+    assert _ending(ollama._http_error(500, too_big)) == [
+        "This model ran out of memory: it needs 24.1 GB and 11.2 GB is free.",
+        "Try another model",
+        "Lower the context length",
+        "Try again",
+    ]
+    said, *ways = _ending(ollama._http_error(500, crash, 131072))
+    assert said.endswith("A large context size is the usual cause, and yours is 128K tokens.")
+    assert ways == ["Lower the context length", "Try another model", "Try again"]
+    said, *ways = _ending(ollama._http_error(500, crash, 8192))
+    assert said.endswith("Try a smaller model, or update Ollama if it keeps happening.")
+    assert ways == ["Try again", "Try another model"]
+
+    away = ollama._chat_connection_error(
+        "http://localhost:11434", ollama.requests.ConnectionError()
+    )
+    said, *ways = _ending(away)
+    assert said == "Ollama isn't running, so the model can't answer."
+    assert ways == ["Start Ollama", "Try another model"]
+    assert _ending(away, fixed=True)[1:] == ["Try again", "Try another model"]
+    remote = ollama._chat_connection_error(
+        "http://10.0.0.2:11434", ollama.requests.ConnectionError()
+    )
+    assert _ending(remote)[1:] == ["Try again", "Change the address"]
+
+    gone = ollama._http_error(404, '{"error":"model not found"}', model="qwen4:35b-a3b")
+    assert _ending(gone) == [
+        "Qwen4 35B A3B isn't installed.",
+        "Try another model",
+        "Download it",
+    ]
+    assert _ending(gone, fixed=True)[1:] == ["Try again", "Try another model"]
+
+    lost = ollama._chat_connection_error(
+        "http://localhost:11434", ollama.requests.ConnectionError(), began=True
+    )
+    assert _ending(lost)[1:] == ["Continue", "Try again"]
+    slow = ollama._chat_connection_error("http://localhost:11434", ollama.requests.ReadTimeout())
+    assert _ending(slow)[1:] == ["Try again", "Try another model", "Wait longer"]
+
+    key, _again = openai_client.explain_refusal("OpenAI", 401, "", "gpt-9")
+    assert _ending(RuntimeError(key), model="openai:gpt-9")[1:] == [
+        "Change the key",
+        "Try another model",
+    ]
+    name, _again = openai_client.explain_refusal("OpenAI", 404, "", "gpt-9")
+    assert _ending(RuntimeError(name)) == [
+        'OpenAI doesn\'t offer "gpt-9" to this key.',
+        "Try another model",
+    ]
+    assert _ending(engine.STOPPED) == ["This reply was stopped.", "Try again"]
+
+
+@needs_node
+def test_no_failure_sends_anybody_looking_for_a_setting() -> None:
+    """Whatever the server says about Settings has a button beside it that goes there."""
+    import ast
+
+    there = {"Change the key", "Change the address", "Lower the context length", "Wait longer"}
+    there |= {"Raise the limit", "Raise the context length", "Change it in Tuning"}
+    said = []
+    for file in ("ollama_client.py", "openai_client.py", "engine.py"):
+        nodes = [*ast.walk(ast.parse((ASSETS.parent / file).read_text(encoding="utf-8")))]
+        filled = [node.values for node in nodes if isinstance(node, ast.JoinedStr)]
+        parts = {id(part) for values in filled for part in values}
+        for values in filled + [[n] for n in nodes if id(n) not in parts]:
+            texts = [part.value if isinstance(part, ast.Constant) else "x" for part in values]
+            said.append("".join(text for text in texts if isinstance(text, str)))
+    said = [text for text in said if re.search(r"in Settings > (?:Tuning|Models)\.", text)]
+    said = [text for text in said if "Not enough free memory" not in text]  # said by the menu
+    assert len(said) >= 8, said
+    for text in said:
+        ways = _ending({"how": "failed", "text": text, "code": "other"})[1:]
+        assert there & set(ways), (text, ways)

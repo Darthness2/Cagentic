@@ -22,7 +22,11 @@ from cagentic import gateway as gateway_module  # noqa: E402
 from cagentic import providers, sessions  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
-from cagentic.ollama_client import OllamaClient, OllamaUnreachableError  # noqa: E402
+from cagentic.ollama_client import (  # noqa: E402
+    ModelMissingError,
+    OllamaClient,
+    OllamaUnreachableError,
+)
 
 from .test_browser_smoke import ScriptedClient  # noqa: E402
 
@@ -38,6 +42,7 @@ class Ollama:
     def __init__(self) -> None:
         self.names = [QWEN, LLAMA, GEMMA]
         self.quants: dict[str, str] = {}
+        self.cloud: set[str] = set()  # names that run on Ollama's own servers
         self.inside: dict[str, dict] = {}
         self.up = True
         self.loading = 0.0  # seconds a load takes
@@ -54,6 +59,7 @@ class Ollama:
             {
                 "name": n,
                 "size": 4_000_000_000,
+                **({"remote_host": "https://ollama.com:443"} if n in self.cloud else {}),
                 "details": {
                     "parameter_size": "4B",
                     "quantization_level": self.quants.get(n, "Q4_K_M"),
@@ -391,3 +397,50 @@ def test_a_reply_that_ends_leaves_the_open_menu_alone(gw, pg, ollama) -> None:
 
     expect(pg.locator("#mmSearch")).to_have_value("gemma")
     assert pg.input_value("#input") == ""
+
+
+def test_a_missing_model_is_replaced_or_fetched_from_the_reply_that_missed_it(gw, pg, ollama):
+    """A model can be deleted in a terminal. The chat said "Download it under Models" and the rest,
+    finding it there and sending the message again, was up to you."""
+    pg.evaluate("m => switchModel(m)", LLAMA)
+    pg.wait_for_function("m => state.settings.model === m", arg=LLAMA)
+    ollama.names.remove(LLAMA)
+    ollama.script.fail = ModelMissingError(f'"{LLAMA}" isn\'t installed. Download it under Models.')
+    ways = pg.locator(".ending .note-act")
+    pg.fill("#input", "hello there")
+    pg.press("#input", "Enter")
+    expect(ways).to_have_text(["Try another model", "Download it"], timeout=15000)
+    expect(pg.locator(".ending .note-text")).to_have_text("Llama 3.2 3B isn't installed.")
+
+    # The very same build is offered, not a search to go through.
+    ways.nth(1).click()
+    expect(pg.locator("#mbList .mb-direct code")).to_have_text(LLAMA)
+    expect(pg.locator("#mbQuants .mb-quant-text").first).to_contain_text("The one you asked for")
+    # Once it is back, however it got there, what is left is to ask again.
+    ollama.names.append(LLAMA)
+    pg.evaluate("mbRefreshInstalled()")
+    expect(ways).to_have_text(["Try again", "Try another model"])
+    expect(pg.locator("#msState")).not_to_have_text("Not installed")
+    pg.keyboard.press("Escape")
+
+    # Another model answers the same question.
+    ollama.script.fail = None
+    ways.nth(1).click()
+    pg.click("#mmList .mm-item:has-text('Gemma 3 4B')")
+    pg.wait_for_selector(".msg-row.assistant:has-text('Hello from the fake model')")
+    expect(pg.locator(".msg-row.user")).to_have_count(1)
+    expect(pg.locator(".ending")).to_have_count(0)
+    assert gw._model_spec == GEMMA
+
+
+def test_a_model_that_runs_on_ollamas_servers_is_not_on_this_computer(gw, pg, ollama) -> None:
+    """Ollama lists its cloud models with the downloaded ones, so the menu did too, and its button
+    said that it "isn't in memory yet"."""
+    ollama.names.append("gpt-oss:120b-cloud")
+    ollama.cloud.add("gpt-oss:120b-cloud")
+    pg.evaluate("loadModelCatalog()")
+    pg.click("#modelSwitch")
+    expect(pg.locator("#mmList .mm-group")).to_have_text(["On this computer", "Ollama cloud"])
+    pg.click("#mmList .mm-item:has-text('GPT-OSS 120B')")
+    expect(pg.locator("#msState")).to_have_text("Cloud")
+    assert "Ollama\u2019s servers" in (pg.get_attribute("#modelSwitch", "title") or "")
