@@ -4706,28 +4706,26 @@ $('#stPairBtn').onclick=async()=>{
   }catch(e){ stStatus(e.message||'Pairing could not be started.',true); }
 };
 $('#stPairCancel').onclick=async()=>{ try{ await api('/api/pair/cancel',{}); }catch(e){} stPairStop(); stFill(); };
+// The desktop window asks where to put the file, so "Exported" came too early there, and was
+// wrong when that was cancelled. The blob stays until that window can be long gone.
+function stSaveFile(kind,data,done){
+  const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+  a.download='cagentic-'+kind+'-'+new Date().toISOString().slice(0,10)+'.json';
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),600000);
+  stStatus(IS_DESKTOP?'Choose where to save the file':done);
+}
 $('#stExport').onclick=async()=>{
   const btn=$('#stExport'); btn.disabled=true;
   try{
-    const data=await api('/api/chats/export');
-    const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
-    const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
-    a.download='cagentic-chats-'+new Date().toISOString().slice(0,10)+'.json';
-    document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
-    const n=(data.chats||[]).length; stStatus('Exported '+n+' chat'+(n===1?'':'s'));
+    const data=await api('/api/chats/export'), n=(data.chats||[]).length;
+    stSaveFile('chats',data,'Exported '+n+' chat'+(n===1?'':'s'));
   }catch(e){ stStatus(e.message||'The export could not be made.',true); }
   btn.disabled=false;
 };
 $('#stExportAll').onclick=async()=>{
   const btn=$('#stExportAll'); btn.disabled=true;
-  try{
-    const data=await api('/api/export/everything');
-    const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
-    const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
-    a.download='cagentic-everything-'+new Date().toISOString().slice(0,10)+'.json';
-    document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),2000);
-    stStatus('Exported everything');
-  }catch(e){ stStatus(e.message||'The export could not be made.',true); }
+  try{ stSaveFile('everything',await api('/api/export/everything'),'Exported everything'); }
+  catch(e){ stStatus(e.message||'The export could not be made.',true); }
   btn.disabled=false;
 };
 $('#stEraseAll').onclick=()=>{
@@ -4743,7 +4741,7 @@ $('#stEraseAll').onclick=()=>{
 };
 $('#stDeleteAll').onclick=()=>{
   const n=state.chats.length;
-  showConfirm('Projects are kept, but every conversation and its attachments are removed from this computer. This can\u2019t be undone.',async()=>{
+  showConfirm('Every conversation and its attachments are removed. Projects are kept, and the daily backups keep a copy for up to 7 days. This can\u2019t be undone.',async()=>{
     try{
       const r=await api('/api/chats/delete-all',{confirm:true}), current=requireCurrent(r);
       state.chats=r.chats||[]; state.projects=r.projects||state.projects;

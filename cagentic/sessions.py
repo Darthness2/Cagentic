@@ -21,6 +21,7 @@ from typing import Any
 from . import storage
 from .config import config_dir
 from .fmt import fmt_ago
+from .services import transcript
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +141,7 @@ def delete(session_id: str) -> bool:
     except ValueError:
         return False
     deleted = storage.delete("sessions", session_id)
+    transcript.forget(session_id)
     if p.exists():
         p.unlink()
         return True

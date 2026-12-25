@@ -192,6 +192,32 @@ def test_erased_text_is_not_left_readable_in_any_file(tmp_path, monkeypatch):
             assert b"angolin" not in path.read_bytes(), path.name
 
 
+def test_a_deleted_chat_is_gone_from_every_file(tmp_path, monkeypatch):
+    # The transcript of each chat stayed behind: every word of it, and every file a tool had read.
+    from cagentic.services import transcript
+
+    gw = _gateway(tmp_path, monkeypatch)
+    ids = {}
+    for word in ("walrus", "ocelot"):
+        session = sessions.make("test")
+        session["messages"] = [{"role": "user", "content": f"the {word} plan"}]
+        sessions.save(session)
+        transcript.record(session["id"], "user", f"the {word} plan")
+        ids[word] = session["id"]
+    transcript.record("deleted-long-ago", "user", "the pangolin plan")
+
+    def holding(word):
+        found = (p for p in config.config_dir().rglob("*") if p.is_file())
+        return sorted(p.name for p in found if word.encode() in p.read_bytes())
+
+    gw.delete_chat(ids["walrus"])
+    assert f"{ids['walrus']}.jsonl" not in holding("walrus")
+    assert f"{ids['ocelot']}.jsonl" in holding("ocelot")
+
+    gw.delete_all_chats()
+    assert holding("walrus") == holding("ocelot") == holding("pangolin") == []
+
+
 @pytest.mark.parametrize("wipe", ["erase_all_data", "delete_all_chats"])
 def test_a_wipe_takes_the_attachments_of_every_chat(tmp_path, monkeypatch, wipe):
     # They sit in the workspace, not in the data folder, so nothing removed them.

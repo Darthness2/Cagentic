@@ -59,6 +59,7 @@ from . import (
     routines,
     sessions,
     split_models,
+    storage,
     tuning,
 )
 from . import config as _config
@@ -76,6 +77,7 @@ from .providers import resolve_model_selector as _resolve_model_selector
 from .providers import (
     warm_model_cache as _warm_model_cache,
 )
+from .services import transcript as _transcript
 from .services.compact import SUMMARY_MARKER, auto_compact
 from .token_count import count_messages
 from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups
@@ -3113,6 +3115,8 @@ class Gateway:
                 for proj in projects.list_all():
                     if chat_id in proj.get("chats", []):
                         projects.remove_chat(proj["id"], chat_id)
+            _transcript.forget_all()
+            storage.compact()
             self._new_chat_unlocked()
             return {
                 "removed": removed,
