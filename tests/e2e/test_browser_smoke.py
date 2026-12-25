@@ -355,14 +355,22 @@ def test_a_cloud_key_leads_to_a_model_or_says_what_is_wrong_with_it(page, app, m
     gw._select_no_model()
     listed: list[str] = []
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
-    monkeypatch.setattr(providers, "_cloud_models", lambda _cfg, _provider: list(listed))
-    monkeypatch.setattr(providers, "on_this_computer", lambda _cfg, **_k: {})
+    monkeypatch.setattr(providers, "_CLOUDS", {})
+    monkeypatch.setattr(
+        providers,
+        "_ask_cloud",
+        lambda *_a: (
+            providers.Cloud("works", models=tuple(listed))
+            if listed
+            else providers._refused("OpenAI", "openai")
+        ),
+    )
     pg.reload()
     pg.click(".qcard:has-text('Use ChatGPT or Claude')")
     pg.wait_for_selector("#setOpenaiKey:focus")
     pg.keyboard.type("sk-half-a-k")
     pg.keyboard.press("Enter")
-    pg.wait_for_selector("[data-provider=openai] .st-problem:has-text('copied all of it')")
+    pg.wait_for_selector("[data-provider=openai] .st-problem:has-text('Copy it again, all of it')")
     assert pg.evaluate("document.activeElement.id") == "setOpenaiKey"
 
     listed.append("openai:gpt-5.5")

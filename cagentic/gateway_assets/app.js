@@ -5374,6 +5374,7 @@ function stSelectPane(name,{focus=false}={}){
   // In the strip on a phone the chosen section could be out of sight.
   requestAnimationFrame(()=>$('.st-tab.active').scrollIntoView({block:'nearest',inline:'center'}));
   if(name==='tuning') tnLoadStatus();
+  if(name==='models') stCheckUnknown();
   try{ sessionStorage.setItem('cagentic_settings_pane',name); }catch(e){}
 }
 function stFieldError(field,message){
@@ -5523,6 +5524,10 @@ function stPromptCount(){
   const n=ta.value.length, full=n>=ta.maxLength;  // the box cuts a longer paste without a word
   out.textContent=n?n.toLocaleString(UI_LANG)+' / 8,000'+(full?'. Anything longer is cut off here.':''):'';
 }
+// What a provider's row says beside its name: only what is known about the key. "Connected, 7 models"
+// used to stand beside any made-up key without internet, from a list of names Cagentic knew.
+const ST_CLOUD={works:'Connected',listed:'Key not tried yet',refused:'Key refused',no_credit:'No credit',unreachable:'Can’t be reached',unsuitable:'Wrong address',unchecked:'Not checked yet'};
+const _stChecking=new Set();
 function stRenderProviders(){
   const info=(state.settings&&state.settings.providers)||{};
   document.querySelectorAll('.st-provider').forEach(card=>{
@@ -5539,22 +5544,45 @@ function stRenderProviders(){
       card.querySelector('[data-act="save-host"]').disabled=!!p.host_from_env;
       if(p.host_from_env) label+=' · set by OLLAMA_HOST';
     } else {
-      // A saved key that lists no models is most often a wrong key, so it does not
-      // get the green dot a working one does.
-      saved=!!p.configured; on=saved&&p.models>0;
-      label=!saved?'Not connected':on?('Connected'+(p.key_hint?' · key ending '+p.key_hint:'')+' · '+count):'Not working';
-      const key=card.querySelector('input[type="password"]'), wrong=card.querySelector('.st-problem');
-      wrong.textContent=saved&&!on?'No models came back with this key. Check that you copied all of it.':'';
-      key.toggleAttribute('aria-invalid',saved&&!on);
+      saved=!!p.configured; on=saved&&p.status==='works';
+      const good=on||p.status==='listed', checking=saved&&_stChecking.has(name);
+      label=!saved?'Not connected':checking?'Checking…':[ST_CLOUD[p.status]||ST_CLOUD.unchecked,p.key_hint?'key ending '+p.key_hint:'',good?count:''].filter(Boolean).join(' · ');
+      const key=card.querySelector('input[type="password"]'), base=name==='openai'?$('#setOpenaiBase'):null;
+      const wrong=card.querySelector('.st-problem'), at=p.problem_field==='address'&&base?base:key;
+      const says=saved&&!checking?p.problem||'':'';
+      let again=card.querySelector('[data-act="check"]');
+      if(!again){
+        const row=document.createElement('div'); row.className='st-provider-note';
+        again=document.createElement('button'); again.type='button'; again.className='st-btn'; again.dataset.act='check'; again.textContent='Check again';
+        row.appendChild(again); wrong.after(row);
+      }
+      if(wrong.previousElementSibling!==at.closest('.st-inline')) at.closest('.st-inline').after(wrong,again.parentElement); // under the box it is about
+      if(wrong.textContent!==says) wrong.textContent=says;
+      // Asking again says nothing new about credit: only an answered message does.
+      again.parentElement.hidden=!says||/^(works|no_credit)$/.test(p.status);
+      [key,base].forEach(box=>{ if(box) says&&box===at&&p.problem_field?box.setAttribute('aria-invalid','true'):box.removeAttribute('aria-invalid'); });
       key.placeholder=p.from_env?'Set by an environment variable':(saved?'Enter a new key to replace it':(name==='openai'?'sk-...':'sk-ant-...'));
       key.disabled=!!p.from_env;
       card.querySelector('[data-act="save-key"]').disabled=!!p.from_env;
       const remove=card.querySelector('[data-act="remove-key"]');
       remove.hidden=!saved||!!p.from_env;
-      if(name==='openai'){ const base=$('#setOpenaiBase'); if(base!==document.activeElement) base.value=p.base_url||''; }
+      if(base&&base!==document.activeElement) base.value=p.base_url||'';
     }
-    stateEl.textContent=label; dot.classList.toggle('on',!!on);
+    stateEl.textContent=label; stateEl.title=label; dot.classList.toggle('on',!!on);
   });
+}
+// Asks a provider whether the saved key works: when its row is first looked at, and by a click.
+async function stCheckProvider(name){
+  if(_stChecking.has(name)) return;
+  _stChecking.add(name); stRenderProviders();
+  const since=mm.changes;
+  try{ adoptSettings(await api('/api/providers/check',{provider:name}),since); loadModelCatalog(); }
+  catch(e){ stStatus(e.message||'It could not be checked. Try again.',true); }
+  _stChecking.delete(name); stRenderProviders();
+}
+function stCheckUnknown(){
+  const info=(state.settings&&state.settings.providers)||{};
+  for(const name of ['openai','anthropic']) if(info[name]&&info[name].configured&&/^(unchecked|unreachable)$/.test(info[name].status)) stCheckProvider(name);
 }
 function stRenderToolGroups(){
   const host=$('#stToolGroups'); if(!host) return;
@@ -5706,28 +5734,37 @@ $('#setSysPrompt').addEventListener('blur',e=>{
 $('#stProviders').addEventListener('click',async e=>{
   const btn=e.target.closest('button[data-act]'); if(!btn) return;
   const card=btn.closest('.st-provider'), provider=card.dataset.provider, act=btn.dataset.act;
-  const key=card.querySelector('input[type="password"]');
+  const key=card.querySelector('input[type="password"]'), base=provider==='openai'?$('#setOpenaiBase'):null;
+  const now=()=>(state.settings.providers||{})[provider]||{};
+  if(act==='check'){ stCheckProvider(provider); return; }
   let patch=null;
   if(act==='save-host') patch={ollama_host:$('#setOllamaHost').value.trim()};
-  else if(act==='save-base') patch={openai_base_url:$('#setOpenaiBase').value.trim()};
+  else if(act==='save-base') patch={openai_base_url:base.value.trim()};
   else if(act==='save-key'){
     if(!key.value.trim()){ key.focus(); stStatus('Paste the key first.',true); return; }
     patch={[provider+'_api_key']:key.value.trim()};
   } else if(act==='remove-key') patch={[provider+'_api_key']:''};
   if(!patch) return;
-  btn.disabled=true;
+  // A service of its own has an address and a key. Saved one after the other, the new key went to the
+  // old address first, or the old key to the new one: to another company, either way.
+  if(act==='save-base'&&key.value.trim()) patch.openai_api_key=key.value.trim();
+  if(act==='save-key'&&base&&base.value.trim()!==(now().base_url||'')) patch.openai_base_url=base.value.trim();
+  const asks=act!=='save-host'&&act!=='remove-key';
+  btn.disabled=true; if(asks){ _stChecking.add(provider); stRenderProviders(); }
   const ok=await saveSetting(patch);
-  btn.disabled=false;
+  btn.disabled=false; _stChecking.delete(provider);
   // Clear the field either way: a key is never left sitting in the page.
-  if(key&&(act==='save-key'||act==='remove-key')) key.value='';
-  const works=((state.settings.providers||{})[provider]||{}).models>0;
-  if(ok&&act==='save-key'&&!works){ stStatus(''); key.focus(); } // the line under it says what is wrong
+  if(key&&('openai_api_key' in patch||act==='save-key'||act==='remove-key')) key.value='';
+  if(ok&&base) base.value=now().base_url||'';  // as it was understood
+  stRenderProviders();
+  const works=now().models>0&&/^(works|listed)$/.test(now().status);
+  if(ok&&asks&&now().configured&&!works){ stStatus(''); (now().problem_field==='address'?base:key).focus(); } // the line under it says what is wrong
   else if(ok) stStatus(act==='remove-key'?'Key removed':act==='save-key'?'Key saved':'Saved');
   // Somebody without a model came for this one's, so the next step is to choose it.
   if(ok&&act==='save-key'&&!state.settings.model&&works){
     await loadModelCatalog(); closeSettings();
     requestAnimationFrame(()=>toggleModelMenuSoon()); // after the closing window gave the focus back
-  }
+  } else if(ok) loadModelCatalog();
 });
 $('#stProviders').addEventListener('keydown',e=>{
   if(e.key!=='Enter'||e.target.tagName!=='INPUT') return;

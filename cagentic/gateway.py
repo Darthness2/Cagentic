@@ -72,7 +72,14 @@ from . import learn as _learn
 from .fmt import fmt_bytes
 from .ollama_client import OllamaError, can_chat
 from .providers import (
+    CLOUD,
+    OPENAI_URL,
     MissingKeyError,
+    check_cloud,
+    cloud_key,
+    cloud_status,
+    is_public,
+    look_again,
     takes_tools,
 )
 from .providers import (
@@ -272,6 +279,31 @@ def ollama_address(typed: str) -> str:
     if parts.scheme == "https" and parts.port is None and not path:
         netloc += ":443"  # The client would add Ollama's 11434, where no https is served.
     return OllamaClient(f"{parts.scheme}://{netloc}{path}").host
+
+
+def cloud_address(typed: str) -> str:
+    """The address of OpenAI, or of a service that speaks its language, from what somebody typed.
+
+    Raises ValueError for one nothing can connect to. A page of the service, copied from its
+    documentation (".../v1/chat/completions"), stands for the service.
+    """
+    text = typed.strip().strip("\"'").strip()
+    if not text:
+        return OPENAI_URL
+    if "://" not in text:
+        text = f"{'https' if is_public(f'https://{text}') else 'http'}://{text}"
+    parts = urlparse(text)
+    if parts.scheme not in ("http", "https") or not parts.hostname or re.search(r"\s", text):
+        raise ValueError(text)
+    _ = parts.port  # which raises for one above 65535
+    path = re.sub(
+        r"/(?:chat/completions|completions|responses|models|embeddings)$",
+        "",
+        parts.path.rstrip("/"),
+    )
+    if parts.hostname.endswith("openai.com"):  # whose key must never travel unencrypted
+        return f"https://{parts.netloc}{path or '/v1'}"
+    return f"{parts.scheme}://{parts.netloc}{path}"
 
 
 _CHAT_GONE = "This chat isn't there any more. Was it deleted in another window?"
@@ -724,7 +756,8 @@ _SKILL_STEPS_CHARS = 6000
 
 
 _KEY_WRAPPER = re.compile(
-    r"^(?:export\s+|set\s+|\$env:)?[A-Z][A-Z0-9_]*(?:KEY|TOKEN)\s*=\s*(?=[^=\s])|^Bearer\s+"
+    r"^(?:export\s+|setx?\s+|\$env:)?[A-Z][A-Z0-9_]*(?:KEY|TOKEN)(?:\s*[=:]\s*|\s+)(?=[^=\s])"
+    r"|^(?:Authorization:\s*)?Bearer\s+|^x-api-key:\s*",
 )
 
 
@@ -736,6 +769,16 @@ def _pasted_key(text: str) -> str:
     """
     seen = "".join(ch for ch in text if ch not in "\u200b\u200c\u200d\u2060\ufeff").strip()
     return _KEY_WRAPPER.sub("", seen, count=1).strip(" \t\r\n;,\"'`\u201c\u201d\u2018\u2019")
+
+
+def _wrong_company(key: str, provider: str, openai_url: str) -> str:
+    """Why *key* isn't one of *provider*'s, as far as it shows. Finding out by asking would hand
+    the key of one company to another."""
+    if provider == "anthropic" and key.startswith("sk-") and not key.startswith("sk-ant-"):
+        return "Anthropic's keys begin with sk-ant-, so this one is from another service."
+    if provider == "openai" and key.startswith("sk-ant-") and "openai.com" in openai_url:
+        return "This is a key from Anthropic. Paste it under Anthropic, below."
+    return ""
 
 
 def _skill_steps(path: object) -> str:
@@ -2768,23 +2811,43 @@ class Gateway:
                 "models": len(models.get("ollama") or []),
             }
         }
-        for provider, env in (("openai", "OPENAI_API_KEY"), ("anthropic", "ANTHROPIC_API_KEY")):
-            env_key = os.environ.get(env)
-            saved = _config.get_value(cfg, f"providers.{provider}.api_key")
-            key = env_key or saved
+        for provider, (_name, variable) in CLOUD.items():
+            key, known = cloud_key(cfg, provider), cloud_status(cfg, provider)
             out[provider] = {
-                "configured": bool(isinstance(key, str) and key.strip()),
+                "configured": bool(key),
                 "key_hint": self._key_hint(key),
-                "from_env": bool(env_key),
-                "models": len(models.get(provider) or []),
+                "from_env": bool(os.environ.get(variable)),
+                "models": len(known.models),
+                # Only what is known: see `providers.Cloud`. The page words the good ones itself.
+                "status": known.status if key else "",
+                "problem": known.problem if key else "",
+                "problem_field": known.field if key else "",
             }
         base_url = _config.get_value(cfg, "providers.openai.base_url", "")
         out["openai"]["base_url"] = (
-            base_url
-            if isinstance(base_url, str) and base_url.strip()
-            else "https://api.openai.com/v1"
+            base_url if isinstance(base_url, str) and base_url.strip() else OPENAI_URL
         )
         return out
+
+    def check_provider(self, provider: str) -> dict:
+        """Ask OpenAI or Anthropic whether the saved key works; the settings then say what came
+        of it."""
+        if provider not in CLOUD:
+            return {"error": "That isn't a cloud provider."}
+        if self._check_key(provider):
+            self._use_new_key()
+            self._persist_command_config()
+        return self.get_settings()
+
+    def _check_key(self, provider: str) -> bool:
+        """Have a key checked. Returns whether that put its service's address right."""
+        try:
+            address = check_cloud(self.config, provider).address
+        except MissingKeyError:
+            return False
+        if address:
+            _config.set_value(self.config, "providers.openai.base_url", address)
+        return bool(address)
 
     # -- model browser --------------------------------------------------------
 
@@ -2897,6 +2960,7 @@ class Gateway:
         in use still have to be choosable.
         """
         listed = _all_models(self.config, cached_only=True)
+        look_again(self.config)
         found = _on_this_computer(self.config, hurry=True)
         facts = {m["name"]: m for m in self._listed_models(found)}
         specs: dict[str, list[str]] = {
@@ -3800,14 +3864,22 @@ class Gateway:
             elif enabled is not None:
                 # Read once, when the gateway binds: the page says it applies after a restart.
                 _config.set_value(cfg, "gateway.lan", enabled)
-        providers_changed = False
         if "ollama_host" in data:
             error = self._update_ollama_host(data["ollama_host"])
             if error:
                 errors.append(error)
             else:
-                providers_changed = True
-        for provider in ("openai", "anthropic"):
+                # So that its models are in every list by the answer. Where nothing answers, the
+                # page goes on asking; that is no reason to hold the button back for long.
+                _on_this_computer(cfg, patience=4.0)
+        cloud: dict[str, str | None] = {}  # what is new, by its place in the config
+        before = len(errors)
+        if "openai_base_url" in data:
+            try:
+                cloud["openai.base_url"] = cloud_address(str(data.get("openai_base_url") or ""))
+            except ValueError:
+                errors.append(f"That address can't be used. It should look like {OPENAI_URL}")
+        for provider in CLOUD:
             field = f"{provider}_api_key"
             if field not in data:
                 continue
@@ -3816,27 +3888,27 @@ class Gateway:
                 errors.append(f"{field} must be text")
                 continue
             # Empty removes the saved key. The key is stored and never sent back.
-            key = _pasted_key(raw_key or "") or None
-            if key and (len(key) > 512 or not key.isascii() or any(ch.isspace() for ch in key)):
+            pasted = _pasted_key(raw_key or "")
+            if len(pasted) > 512 or not pasted.isascii() or any(ch.isspace() for ch in pasted):
                 errors.append(
                     "That doesn't look like an API key. Copy it again and paste only the key."
                 )
                 continue
-            _config.set_value(cfg, f"providers.{provider}.api_key", key)
-            providers_changed = True
-        if "openai_base_url" in data:
-            base_url = str(data.get("openai_base_url") or "").strip()
-            if not base_url:
-                base_url = "https://api.openai.com/v1"
-            if urlparse(base_url).scheme in ("http", "https") and urlparse(base_url).netloc:
-                _config.set_value(cfg, "providers.openai.base_url", base_url.rstrip("/"))
-                providers_changed = True
-            else:
-                errors.append("The OpenAI base URL must start with http:// or https://")
-        if providers_changed:
-            # Ask every provider again, so a new key's models are in the picker by
-            # the time this request returns rather than a minute later.
-            self._refresh_model_list()
+            saved_at = _config.get_value(cfg, "providers.openai.base_url") or OPENAI_URL
+            wrong = _wrong_company(pasted, provider, cloud.get("openai.base_url") or str(saved_at))
+            if wrong:
+                errors.append(wrong)
+                continue
+            cloud[f"{provider}.api_key"] = pasted or None
+        if len(errors) > before:
+            cloud.clear()  # one without the other would send a key to a company it isn't for
+        for place, new in cloud.items():
+            _config.set_value(cfg, f"providers.{place}", new)
+        if cloud:
+            # Asked now, so that the answer says whether the key works and its models are in the
+            # menu by then. Only these: a frozen Ollama held "Save" back for twelve seconds.
+            for provider in sorted({place.partition(".")[0] for place in cloud}):
+                self._check_key(provider)
             self._use_new_key()
         # Said out loud: this used to go to the log only, so Settings answered "Saved" on a full
         # disk or a read-only folder and the change was gone after a restart.
@@ -4345,17 +4417,19 @@ class Gateway:
             self._actors = {k: a for k, a in self._actors.items() if a["lock"].locked()}
         # Without its key at the start the app runs without a model, and the choice is still there.
         chosen = self._model_spec or str(self.config.get("model") or "")
-        if _parse_model(chosen)[0] not in _PROVIDER_NAMES:
-            return
-        if self._activate_model(chosen) is None:
-            self.start_problem = ""
-            return
-        if not self._model_spec:
-            return
-        # Without a key none of its models can answer, as if this one had been deleted.
-        following = self._model_after(self._model_spec, self.installed_models()["models"])
-        if not following or self.set_model(following).get("error"):
-            self._select_no_model()
+        if _parse_model(chosen)[0] in CLOUD:
+            if self._activate_model(chosen) is None:
+                self.start_problem = ""
+            elif self._model_spec:
+                # Without a key none of its models can answer, as if this one had been deleted.
+                following = self._model_after(chosen, self.installed_models()["models"])
+                if not following or self.set_model(following).get("error"):
+                    self._select_no_model()
+        provider = _parse_model(self.default_model)[0]
+        if self._model_spec and provider in CLOUD and not cloud_key(self.config, provider):
+            # The open chat has another model, but new ones would begin with one of these.
+            following = self._model_after(self.default_model, self.installed_models()["models"])
+            self._set_default(following)
 
     def _use_chosen_model(self) -> None:
         """Give the chat's engine the chosen model.
@@ -6149,6 +6223,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/models/pull/dismiss":
             self._json(self._gw().dismiss_pull(str(self._body().get("model") or "")))
+            return
+        if path == "/api/providers/check":
+            result = gw.check_provider(str(self._body().get("provider") or ""))
+            self._json(result, 400 if "error" in result else 200)
             return
         if path == "/api/ollama/start":
             problem = gw.start_ollama()
