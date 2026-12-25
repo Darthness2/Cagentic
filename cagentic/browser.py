@@ -10,8 +10,13 @@ Wire protocol (JSON, server bound to 127.0.0.1 only):
 
     GET  /next     extension long-polls; receives {"command": {...}|null}
     POST /result   extension posts {"id", "ok", "result"}
-    GET  /ping     health check + connection heartbeat
+    GET  /ping     tells anyone who asks that this is Cagentic's bridge
     GET  /status   live status for the extension popup (model, activity, …)
+    POST /sites    the popup's per-site rules
+    POST /use      the popup's "Use this browser", for whoever has the extension in two
+
+"Connected" means that a poll is open, or was a moment ago: only then is a command picked up. The
+popup's own requests don't count, because it can ask while the worker behind it is gone.
 
 Security model: even though the server only binds to 127.0.0.1, any web page
 the user visits can issue requests to localhost and any other local process can
@@ -20,8 +25,8 @@ talk to it. So the bridge is *not* trusted to its bind address alone:
   * A shared secret token is generated on start() and written to
     ~/.config/cagentic/browser_token (0600). The user copies it into the
     extension popup, and the extension sends it (X-Cagentic-Token header, or a
-    ?token= query param for GETs) on every request. /next, /result and /status
-    require a valid token; mismatches get 403.
+    ?token= query param for GETs) on every request. Everything but /ping
+    requires a valid token; mismatches get 403.
   * The Host header must be localhost / 127.0.0.1 (anti DNS-rebinding — stops a
     page on attacker.com that resolves to 127.0.0.1 from driving the bridge).
   * There is no permissive CORS header, so a cross-origin page's fetch can't
@@ -33,21 +38,39 @@ prompt before it's queued.
 
 from __future__ import annotations
 
+import contextlib
 import hmac
+import http.client
 import json
 import logging
 import os
 import secrets
+import socket
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from . import hang_up
+from .config import config_dir
 
 _log = logging.getLogger(__name__)
 
-# How long /next is held open waiting for a command before returning empty.
+# How long /next is held open waiting for a command before returning empty. Chrome ends the
+# extension's worker when an answer takes longer than 30 seconds to begin.
 _LONGPOLL_SECONDS = 25
-# The extension counts as "connected" if it has polled within this window.
-_CONNECTED_WINDOW = 45
+# Between two polls the extension is away for a moment, and still connected.
+_JUST_SEEN = 5.0
+# Chrome restarts the extension's worker now and then, and its alarm brings it back within this.
+_LATELY = 60.0
+# A file of 25 MB, the most the extension downloads, is a third longer as text. The limit used to
+# be 64 KB for everything, so a long page, a screenshot and a download never arrived, and the
+# assistant waited half a minute to hear that the browser had not answered.
+_LARGEST_RESULT = 48 * 1024 * 1024
+_LARGEST_OTHER = 64 * 1024
+
+NOT_CONNECTED = "Chrome isn't connected to Cagentic"
+_SERVICE = "cagentic-browser-bridge"
 # Shortest gap between two "invalid token" warnings. A client presenting a bad
 # token gets a 403 immediately — it never reaches the long poll — so an
 # unpaired extension can retry as fast as the network stack allows.
@@ -60,8 +83,7 @@ _ALLOWED_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]", "::1"})
 
 def _token_path() -> str:
     """Path to the persisted shared-secret token file."""
-    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
-    return os.path.join(base, "cagentic", "browser_token")
+    return str(config_dir() / "browser_token")
 
 
 def _version() -> str:
@@ -121,6 +143,42 @@ def host_allowed(url: str, rules: dict) -> tuple[bool, str]:
     return True, ""
 
 
+def _outcome(ok: bool, result: object) -> dict:
+    """What the extension answered, in the one shape `send` returns.
+
+    It reports a failure either as `ok: false` with the reason as the result, or as a result that
+    carries its own `ok: false`. The first came out as "ERROR: None", and the second was ticked off
+    as done in the popup's list.
+    """
+    if ok and not (isinstance(result, dict) and result.get("ok") is False):
+        return {"ok": True, "result": result}
+    reason = result.get("error") if isinstance(result, dict) else result
+    return {"ok": False, "error": str(reason or "the browser couldn't do that")}
+
+
+def _another_cagentic(port: int) -> bool:
+    """Whether a Cagentic that already runs has the port: the app, mostly, when a terminal opens."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+    try:
+        connection.request("GET", "/ping")
+        return _SERVICE.encode() in connection.getresponse().read(500)
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    # On Windows this option lets a second program take a port that is in use, without an error:
+    # the app and a terminal both had the browser then, and the extension spoke to one of them.
+    allow_reuse_address = os.name != "nt"
+
+    def __init__(self, bridge: BrowserBridge) -> None:
+        self.bridge = bridge
+        super().__init__(("127.0.0.1", bridge.port), _Handler)
+
+
 class BrowserBridge:
     """Localhost command channel to the Chrome extension."""
 
@@ -138,15 +196,24 @@ class BrowserBridge:
         # Shared secret required on /next, /result and /status. Generated lazily
         # in start(); the user copies it from the token file into the extension.
         self.token: str = ""
-        self._server: ThreadingHTTPServer | None = None
+        self._server: _Server | None = None
+        self._started = float("-inf")  # monotonic time of start()
         self._thread: threading.Thread | None = None
         self._lock = threading.RLock()
         self._cv = threading.Condition(self._lock)
         self._queue: list[dict] = []  # commands awaiting the extension
         self._results: dict[int, dict] = {}  # command id -> result
         self._pending: set[int] = set()  # command ids still awaited by send()
-        self._next_id = 1
-        self._last_poll = 0.0  # monotonic time of last extension poll
+        # Command id -> when it was handed over, and to which browser.
+        self._handed: dict[int, tuple[float, str]] = {}
+        # Never used twice, also not by the next run of the app: the extension remembers the ids
+        # it has seen, and after a restart it left out every command until they were past those.
+        self._next_id = time.time_ns() // 1_000_000
+        # The browsers with the extension, by the name each made up for itself: how many polls
+        # are open, and when the last one ended (monotonic).
+        self._polls: dict[str, int] = {}
+        self._seen: dict[str, float] = {}
+        self._browser = ""  # the one that commands go to
         # Token rejections are throttled — see note_auth_failure().
         self._auth_warn_at = 0.0
         self._auth_warn_suppressed = 0
@@ -178,25 +245,33 @@ class BrowserBridge:
             return False
         self.token = self._load_or_create_token()
         try:
-            server = ThreadingHTTPServer(("127.0.0.1", self.port), _Handler)
+            server = _Server(self)
         except OSError as e:
-            self.error = f"could not bind 127.0.0.1:{self.port} ({e})"
+            self.error = (
+                "Chrome is already connected to another Cagentic that is running, most likely "
+                "the app. Ask it there, or close it first"
+                if _another_cagentic(self.port)
+                else f"could not bind 127.0.0.1:{self.port} ({e})"
+            )
             return False
-        server.bridge = self  # type: ignore[attr-defined]
-        server.daemon_threads = True
+        self.error = None
         self._server = server
+        self._started = time.monotonic()
         self._thread = threading.Thread(target=server.serve_forever, daemon=True)
         self._thread.start()
         return True
 
     def stop(self) -> None:
-        if self._server is not None:
-            try:
-                self._server.shutdown()
-                self._server.server_close()
-            except OSError:
-                _log.warning("error shutting down browser bridge", exc_info=True)
-            self._server = None
+        server, self._server = self._server, None
+        if server is None:
+            return
+        with self._cv:
+            self._cv.notify_all()  # whoever waits here has nothing to wait for any more
+        try:
+            server.shutdown()
+            server.server_close()
+        except OSError:
+            _log.warning("error shutting down browser bridge", exc_info=True)
 
     # -- shared-secret token ------------------------------------------------
 
@@ -286,8 +361,37 @@ class BrowserBridge:
         return self._server is not None
 
     def is_connected(self) -> bool:
-        """True if the extension has polled recently enough to be considered live."""
-        return self.running and (time.monotonic() - self._last_poll) < _CONNECTED_WINDOW
+        """Whether a browser is there that would pick a command up now."""
+        with self._lock:
+            return self.running and any(self._around(browser) for browser in self._seen)
+
+    def _around(self, browser: str) -> bool:
+        if self._polls.get(browser):
+            return True
+        return time.monotonic() - self._seen.get(browser, float("-inf")) < _JUST_SEEN
+
+    def _may_come(self) -> bool:
+        """Whether a browser that isn't there is likely to be in a moment: Cagentic has only just
+        started, or one was there a minute ago and Chrome is restarting the extension's worker."""
+        now = time.monotonic()
+        lately = max(self._seen.values(), default=float("-inf"))
+        return now - self._started < _JUST_SEEN or now - lately < _LATELY
+
+    def _serves(self, browser: str) -> bool:
+        """Whether commands go to this browser.
+
+        To one, for as long as it is there. With the extension in Chrome and in Edge each command
+        went to whichever asked first, so a page was opened in the one and read in the other.
+        """
+        if browser != self._browser and not self._around(self._browser):
+            self._browser = browser
+        return browser == self._browser
+
+    def use(self, browser: str) -> None:
+        """Send commands to this browser from now on: "Use this browser" in its popup."""
+        with self._cv:
+            self._browser = browser
+            self._cv.notify_all()
 
     # -- live status (for the extension popup) ------------------------------
 
@@ -331,11 +435,14 @@ class BrowserBridge:
             return {"ok": True, "sites": rules, "persisted": False}
         return {"ok": True, "sites": rules, "persisted": True}
 
-    def status(self) -> dict:
+    def status(self, browser: str = "") -> dict:
         with self._lock:
             return {
                 "ok": True,
-                "service": "cagentic-browser-bridge",
+                "service": _SERVICE,
+                # Whether the worker behind this popup is there, and whether it is the one used.
+                "connected": self._around(browser),
+                "in_use": self._browser == browser or not self._around(self._browser),
                 "version": _version(),
                 "model": self.model,
                 "activity": self.activity,
@@ -348,20 +455,20 @@ class BrowserBridge:
     # -- agent side ---------------------------------------------------------
 
     def send(self, action: str, params: dict | None = None, timeout: float = 30.0) -> dict:
-        """Queue a command for the extension and block until its result
-        comes back. Returns {"ok": bool, "result"|"error": ...}."""
+        """Have the browser do something, and wait for what came of it.
+
+        Returns {"ok": True, "result": …} or {"ok": False, "error": …}. `timeout` counts from the
+        moment the browser has the command. Stop ends the wait at once.
+        """
         params = params or {}
         summary = _command_summary(action, params)
         if self._server is None:
-            return {"ok": False, "error": "browser bridge is not running"}
+            return {"ok": False, "error": self.error or "browser bridge is not running"}
         if action in URL_ACTIONS:
             ok, why = host_allowed(str(params.get("url") or ""), self.site_rules)
             if not ok:
                 self._record(action, summary, False)
                 return {"ok": False, "error": f"blocked: {why}"}
-        # Bookkeeping (_record, is_connected) happens OUTSIDE the condition, so
-        # the wait loop only ever holds the one lock it needs.
-        result: dict | None = None
         with self._cv:
             cmd_id = self._next_id
             self._next_id += 1
@@ -372,64 +479,99 @@ class BrowserBridge:
                 {"id": cmd_id, "action": action, "params": params, "sites": dict(self.site_rules)}
             )
             self._cv.notify_all()
-            deadline = time.monotonic() + timeout
-            while cmd_id not in self._results:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    # Give up: drop the command so the extension doesn't run it
-                    # late, and mark the id so a late result isn't retained.
-                    self._queue = [c for c in self._queue if c["id"] != cmd_id]
-                    self._pending.discard(cmd_id)
-                    self._record(action, summary, False)
-                    if not self.is_connected():
-                        return {
-                            "ok": False,
-                            "error": (
-                                "the Cagentic Chrome extension isn't connected — "
-                                "install or enable it (run /browser for setup steps)"
-                            ),
-                        }
-                    return {
-                        "ok": False,
-                        "error": f"browser command '{action}' timed out",
-                    }
-                self._cv.wait(remaining)
-            result = self._results.pop(cmd_id)
-            self._pending.discard(cmd_id)
-        self._record(action, summary, bool(result.get("ok")))
-        return result
+            try:
+                outcome = self._wait_for(cmd_id, action, timeout)
+            finally:
+                # Whatever came of it, Ctrl-C included: the browser must not do it later, when
+                # nobody waits for it, and a late answer isn't kept.
+                self._queue = [c for c in self._queue if c["id"] != cmd_id]
+                self._pending.discard(cmd_id)
+                self._handed.pop(cmd_id, None)
+                self._results.pop(cmd_id, None)
+        self._record(action, summary, outcome["ok"])
+        return outcome
+
+    def _wait_for(self, cmd_id: int, action: str, timeout: float) -> dict:
+        begun = time.monotonic()
+        while cmd_id not in self._results:
+            now = time.monotonic()
+            handed, browser = self._handed.get(cmd_id, (None, ""))
+            if hang_up.stopped():
+                return {"ok": False, "error": "stopped"}
+            if self._server is None:
+                return {"ok": False, "error": "Cagentic is closing"}
+            if handed is None and not self.is_connected():
+                # Half a minute for nothing, with every tool the model tried, when all it took to
+                # know was that no browser had asked for anything.
+                if now - begun >= min(timeout, _JUST_SEEN) or not self._may_come():
+                    return {"ok": False, "error": NOT_CONNECTED}
+            if handed is not None and browser and not self._around(browser):
+                return {"ok": False, "error": "the browser was closed before it was done"}
+            if now - (begun if handed is None else handed) >= timeout:
+                return {
+                    "ok": False,
+                    "error": f"the browser took longer than {timeout:g} seconds ({action})",
+                }
+            self._cv.wait(0.2)
+        return self._results[cmd_id]
 
     # -- extension side (called by the HTTP handler) ------------------------
 
-    def _take_command(self) -> dict | None:
+    def _take_command(
+        self, browser: str = "", gone: Callable[[], bool] = lambda: False
+    ) -> dict | None:
+        """The next command for this browser, or None when there was none for a while.
+
+        `gone` says whether whoever asked has hung up. Nothing is handed to a poll that nobody
+        listens to any more: Chrome had ended the worker, and the command was lost with it.
+        """
         with self._cv:
-            self._last_poll = time.monotonic()
-            deadline = time.monotonic() + _LONGPOLL_SECONDS
-            while not self._queue:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return None
-                self._cv.wait(remaining)
-            return self._queue.pop(0)
+            self._polls[browser] = self._polls.get(browser, 0) + 1
+            self._seen[browser] = time.monotonic()
+            until = time.monotonic() + _LONGPOLL_SECONDS
+            left_us = False
+            try:
+                while self._server is not None:
+                    if left_us := gone():
+                        break
+                    if self._serves(browser) and self._queue:
+                        command = self._queue.pop(0)
+                        self._handed[command["id"]] = (time.monotonic(), browser)
+                        return command
+                    left = until - time.monotonic()
+                    if left <= 0:
+                        break
+                    self._cv.wait(min(left, 1.0))
+                return None
+            finally:
+                self._polls[browser] -= 1
+                # One that hung up is not between two polls. It is closed.
+                self._seen[browser] = time.monotonic() - (_JUST_SEEN if left_us else 0)
+
+    def _give_back(self, command: dict) -> None:
+        """The browser hung up just as it was handed this: the next poll gets it."""
+        with self._cv:
+            if command["id"] in self._pending:
+                self._handed.pop(command["id"], None)
+                self._queue.insert(0, command)
+                self._cv.notify_all()
 
     def _deliver_result(self, cmd_id: int, ok: bool, result) -> None:
         with self._cv:
             if cmd_id not in self._pending:
                 return
-            self._results[cmd_id] = {"ok": ok, "result": result}
+            self._results[cmd_id] = _outcome(ok, result)
             self._cv.notify_all()
-
-    def _heartbeat(self) -> None:
-        with self._lock:
-            self._last_poll = time.monotonic()
 
 
 def _command_summary(action: str, params: dict) -> str:
     """A short human label for a browser command, for the recent-actions list."""
-    if action in ("open", "navigate"):
+    if action in ("open", "navigate", "download"):
         return str(params.get("url", ""))
     if action == "click":
         return str(params.get("selector") or params.get("text") or "")
+    if action == "click_at":
+        return f"({params.get('x')}, {params.get('y')})"
     if action == "fill":
         return str(params.get("selector", ""))
     if action == "eval":
@@ -461,12 +603,34 @@ class _Handler(BaseHTTPRequestHandler):
     def _bridge(self) -> BrowserBridge:
         return self.server.bridge  # type: ignore[attr-defined]
 
-    def _send_json(self, obj, status: int = 200) -> None:
+    def _browser(self) -> str:
+        """The name this browser made up for itself, to tell two of them apart."""
+        return (self.headers.get("X-Cagentic-Browser") or "")[:64]
+
+    def _hung_up(self) -> bool:
+        """Whether the other end is gone. A poll waits without reading, so nothing else tells."""
+        limit = self.connection.gettimeout()
+        self.connection.setblocking(False)
+        try:
+            return self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            return True
+        finally:
+            with contextlib.suppress(OSError):
+                self.connection.settimeout(limit)
+
+    def _send_json(self, obj, status: int = 200) -> bool:
+        """False when nobody was there to take it."""
         body = json.dumps(obj).encode("utf-8")
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            # Chrome keeps a connection for its next poll, and that poll then went to a bridge
+            # that had been stopped, while the new one on the same port heard nothing.
+            self.send_header("Connection", "close")
             # No Access-Control-Allow-Origin: the extension's service worker
             # fetches this as a same-origin/no-CORS-needed request, so we never
             # opt cross-origin web pages into reading these responses.
@@ -478,6 +642,8 @@ class _Handler(BaseHTTPRequestHandler):
             # SW restarts, the popup opens/closes, or the tab reloads.
             # Nothing actionable; the next poll will reconnect.
             _log.debug("client closed connection mid-response", exc_info=True)
+            return False
+        return True
 
     def _host_ok(self) -> bool:
         """Reject requests whose Host header isn't localhost (anti DNS-rebinding)."""
@@ -517,41 +683,46 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?")[0]
         if path == "/ping":
-            # Health check only: no secrets, no activity — left unauthenticated
-            # so the extension/CLI can detect the bridge before pairing.
+            # No secrets, no activity — left unauthenticated so that a second
+            # Cagentic can tell who has the port.
             if not self._host_ok():
                 self._send_json({"error": "forbidden host"}, status=403)
                 return
-            self._bridge()._heartbeat()
-            self._send_json({"ok": True, "service": "cagentic-browser-bridge"})
+            self._send_json({"ok": True, "service": _SERVICE})
             return
-        if path in ("/next", "/status"):
-            if not self._authed():
-                return
-            if path == "/next":
-                cmd = self._bridge()._take_command()
-                self._send_json({"command": cmd})
-            else:  # /status — gated so we don't leak model/activity/history
-                self._bridge()._heartbeat()
-                self._send_json(self._bridge().status())
-            return
-        self._send_json({"error": "not found"}, status=404)
-
-    def do_POST(self) -> None:  # noqa: N802
-        path = self.path.split("?")[0]
-        if path not in ("/result", "/sites"):
+        if path not in ("/next", "/status"):
             self._send_json({"error": "not found"}, status=404)
             return
         if not self._authed():
             return
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > 64 * 1024:
+        bridge = self._bridge()
+        if path == "/status":  # gated so we don't leak model/activity/history
+            self._send_json(bridge.status(self._browser()))
+            return
+        command = bridge._take_command(self._browser(), self._hung_up)
+        if not self._send_json({"command": command}) and command:
+            bridge._give_back(command)
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = self.path.split("?")[0]
+        if path not in ("/result", "/sites", "/use"):
+            self._send_json({"error": "not found"}, status=404)
+            return
+        if not self._authed():
+            return
+        try:
+            length = max(0, int(self.headers.get("Content-Length") or 0))
+        except ValueError:
+            length = 0
+        if length > (_LARGEST_RESULT if path == "/result" else _LARGEST_OTHER):
             self._send_json({"error": "body too large"}, status=413)
             return
         raw = self.rfile.read(length) if length else b"{}"
         try:
             data = json.loads(raw or b"{}")
-        except json.JSONDecodeError:
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
             self._send_json({"error": "bad json"}, status=400)
             return
         if path == "/sites":
@@ -560,9 +731,13 @@ class _Handler(BaseHTTPRequestHandler):
             # on restart.
             self._send_json(self._bridge().set_site_rules(data))
             return
-        self._bridge()._deliver_result(
-            int(data.get("id", 0)),
-            bool(data.get("ok", True)),
-            data.get("result"),
-        )
+        if path == "/use":
+            self._bridge().use(self._browser())
+            self._send_json({"ok": True})
+            return
+        try:
+            cmd_id = int(data.get("id") or 0)
+        except (TypeError, ValueError):
+            cmd_id = 0
+        self._bridge()._deliver_result(cmd_id, bool(data.get("ok", True)), data.get("result"))
         self._send_json({"ok": True})
