@@ -304,21 +304,6 @@ def _safe_upload_name(name: str) -> str:
     return base[:120]
 
 
-def _search_snippet(messages: list, needle: str, width: int = 90) -> str:
-    """A short window of text around the first match, for the search results."""
-    for m in messages:
-        if not isinstance(m, dict) or m.get("role") not in ("user", "assistant"):
-            continue
-        content = str(m.get("content") or "")
-        at = content.lower().find(needle)
-        if at < 0:
-            continue
-        lo = max(0, at - width // 3)
-        text = " ".join(content[lo : lo + width].split())
-        return ("…" if lo else "") + text + ("…" if lo + width < len(content) else "")
-    return ""
-
-
 def _upload_kind(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix in _IMAGE_SUFFIXES:
@@ -337,15 +322,6 @@ def _as_title(text: str) -> str:
     # Asked for 3-6 words. A template that ignores "don't think" answers with the start of its
     # reasoning, unmarked: "Okay, the user is asking for the capital of France. I need t".
     return line if len(line.split()) <= 10 and len(line) <= 80 else ""
-
-
-def _exported(message: dict) -> str:
-    """What a person would call this message's text: "" for tool results and the like."""
-    if message.get("role") == "user":
-        return str(message.get("content") or "")
-    if message.get("role") == "assistant":
-        return reasoning.answer_of(str(message.get("content") or ""))
-    return ""
 
 
 class _PartialReply:
@@ -722,6 +698,8 @@ class Gateway:
         # chat's messages under the new one, and the chat was there twice.
         self._chat_lock = threading.RLock()
         self._saved_mark = self._chat_mark()
+        # The engine is part-way through a reply in the open chat, on some thread.
+        self._in_turn = False
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -1222,22 +1200,22 @@ class Gateway:
         rest = json.dumps([self._model_spec, *setup, messages], default=str)
         return sessions.said(messages), rest
 
-    def _save_current(self, *, allow_empty: bool = False, mid_turn: bool = False) -> None:
+    def _save_current(self, *, allow_empty: bool = False) -> None:
         """Store the open chat if anything in it has changed.
 
         Every switch and every refresh of the list comes through here. Writing it each time gave
         an old chat today's date for being looked at, brought back one that had been deleted in
         the terminal, and put this copy over what the terminal had added.
 
-        `mid_turn` is for a turn that is still going. The engine is in the middle of that list of
-        messages, so what somebody else added to the chat has to wait until the turn is over.
+        During a turn the engine is in the middle of that list of messages, so what somebody else
+        added to the chat has to wait until the turn is over.
         """
         with self._chat_lock:
             messages = self._stored_messages(self.engine)
             if not messages and not allow_empty:
                 return  # don't persist empty chats
             mark = self._chat_mark()
-            if mark == self._saved_mark or (mid_turn and sessions.newer(self.session)):
+            if mark == self._saved_mark or (self._in_turn and sessions.newer(self.session)):
                 return
             self.session["model"] = self._model_spec
             self.session["messages"] = messages
@@ -1448,17 +1426,15 @@ class Gateway:
         except Exception:
             _log.warning("chat search failed", exc_info=True)
             return {"query": query, "results": []}
-        needle = query.lower()
         results = []
         for data in found:
-            if not isinstance(data, dict) or not data.get("id"):
-                continue
+            around = sessions.snippets(data["messages"], query)
             results.append(
                 {
-                    "id": data.get("id"),
-                    "title": data.get("title") or "Untitled",
+                    "id": data["id"],
+                    "title": data["title"] if data["title"] != "untitled" else "New chat",
                     "project_id": data.get("project_id"),
-                    "snippet": _search_snippet(data.get("messages") or [], needle),
+                    "snippet": around[0][1] if around else "",
                 }
             )
         return {"query": query, "results": results}
@@ -3185,8 +3161,12 @@ class Gateway:
             self._turn_lock.release()
 
     def export_chats(self) -> dict:
-        """Every saved chat as one JSON document, for the settings page's export."""
-        self._save_current()
+        """Every saved chat as one JSON document, for the settings page's export.
+
+        As the page shows them. The export held what the model was sent instead: the whole text
+        of every attached file inside the person's messages, and the app's own notes to it.
+        """
+        self._flush()
         chats = []
         for entry in sessions.list_all():
             session = sessions.load(entry["id"])
@@ -3201,9 +3181,9 @@ class Gateway:
                     "updated_at": session.get("updated_at"),
                     "project": session.get("project"),
                     "messages": [
-                        {"role": m["role"], "content": text}
-                        for m in session.get("messages") or []
-                        if (text := _exported(m))
+                        {"role": m["role"], "content": m["content"]}
+                        for m in self.render_messages(session["messages"])
+                        if m["content"]
                     ],
                 }
             )
@@ -3229,7 +3209,7 @@ class Gateway:
         from . import notes as _notes
         from . import storage as _storage
 
-        self._save_current()
+        self._flush()
 
         def scrub(value):
             if isinstance(value, dict):
@@ -3725,6 +3705,7 @@ class Gateway:
         target = user_indices[index]
         # Truncate to before the target user message so submit_message adds it fresh
         self.engine.messages = self.engine.messages[:target]
+        self._in_turn = True
         self._active_emit = emit
         self._thread_context.emit = emit
         self.engine.model = self.agent.model
@@ -3741,6 +3722,7 @@ class Gateway:
             _log.warning("gateway edit_and_resend turn failed", exc_info=True)
             emit("error", {"text": f"{type(e).__name__}: {e}"})
         finally:
+            self._in_turn = False
             self._active_emit = None
             self._thread_context.emit = None
             self._save_after_turn(self._save_current, emit)
@@ -3777,6 +3759,7 @@ class Gateway:
         # that: a Stop left over from the last turn would end this one unseen.
         self.engine._abort_turn = False
         self._catch_up()
+        self._in_turn = True
         is_first = self._is_first_message(self.engine.messages)
         completed = False
         partial = _PartialReply()
@@ -3786,7 +3769,7 @@ class Gateway:
             # of was only stored at its end: the question and all the work so far were gone. A
             # step begins with every message complete and every tool call answered.
             try:
-                self._save_current(mid_turn=True)
+                self._save_current()
             except Exception:
                 _log.warning("failed to save chat during a turn", exc_info=True)
 
@@ -3824,6 +3807,7 @@ class Gateway:
             _log.warning("gateway turn failed", exc_info=True)
             emit("error", {"text": f"{type(e).__name__}: {e}"})
         finally:
+            self._in_turn = False
             self._active_emit = None
             self._thread_context.emit = None
             if not completed:

@@ -452,6 +452,144 @@ def test_opening_or_filing_an_old_chat_leaves_its_date_alone(home):
     assert chats[1]["title"] == "Renamed"
 
 
+# -- found again --------------------------------------------------------------------
+
+
+def save_chat(*messages: dict, title: str = "Seeded") -> str:
+    session = {**sessions.make("test-model", title=title), "messages": list(messages)}
+    sessions.save(session)
+    return session["id"]
+
+
+def user(content: str, **extra) -> dict:
+    return {"role": "user", "content": content, **extra}
+
+
+@pytest.fixture
+def library(home) -> dict[str, str]:
+    """Chats as they are stored, by a short name."""
+    attached = "sum up @notes.txt\n\n--- @notes.txt (2 lines total) ---\nPINEAPPLE\n"
+    return {
+        "attached": save_chat(user(attached, _display_content="sum up @notes.txt"), title="Sum up"),
+        "tools": save_chat(
+            user("what is here?"),
+            {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "ls"}}]},
+            {"role": "tool", "name": "ls", "content": "COCONUT.md"},
+            user("STOP. You have called ls 3 times with BANANA."),
+            {"role": "assistant", "content": "One file.", "thinking": "zebras, perhaps"},
+            title="Files",
+        ),
+        "quotes": save_chat(user('she said "good morning"\nand left'), title="Quotes"),
+        "turkish": save_chat(user("İstanbul'da öğle yemeği, ışıklar IĞDIR"), title="Gezi"),
+        "accents": save_chat(user("Un café à Zürich, straße"), title="Reise"),
+        "title": save_chat(user("hi"), title="Quarterly tax return"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("query", "found"),
+    [
+        # What a person can see, however it is typed.
+        ('said "good morning" and', "quotes"),
+        ("istanbul", "turkish"),
+        ("ISTANBUL", "turkish"),
+        ("İstanbul", "turkish"),
+        ("isiklar ığdır", "turkish"),
+        ("cafe zurich", "accents"),
+        ("CAFÉ", "accents"),
+        ("strasse", "accents"),
+        ("tax quarterly", "title"),
+        ("notes.txt", "attached"),
+        # What it can't: files, tool output, notes to the model, reasoning, the record itself.
+        ("pineapple", None),
+        ("coconut", None),
+        ("banana", None),
+        ("zebras", None),
+        ("assistant", None),
+        ("test-model", None),
+        ("%", None),
+        ("_", None),
+    ],
+)
+def test_search_finds_what_was_said_and_nothing_else(home, library, query, found):
+    results = make_gateway(home).search_chats(query)["results"]
+    assert [r["id"] for r in results] == ([library[found]] if found else [])
+    if found and found != "title":
+        assert results[0]["snippet"]
+
+
+def test_search_notices_what_changed_since_the_last_one(home):
+    chat_id = seed("apples", "ok")
+    assert [c["id"] for c in sessions.search("apples")] == [chat_id]
+    renamed = sessions.load(chat_id)
+    renamed["title"] = "Fruit"
+    sessions.save(renamed, touch=False)
+    assert [c["id"] for c in sessions.search("fruit apples")] == [chat_id]
+    sessions.delete(chat_id)
+    assert sessions.search("apples") == []
+
+
+def test_the_closest_match_comes_first(home):
+    apart = seed("the tax form, and how to return it")
+    together = seed("my tax return")
+    named = seed("hi", title="Tax return 2026")
+    assert [c["id"] for c in sessions.search("tax return")] == [named, together, apart]
+
+
+def test_the_model_reads_past_chats_the_way_a_person_does(home, library):
+    from cagentic import tools
+
+    ctx = None  # neither tool looks at it
+    found = tools.t_chat_search({"query": "good morning"}, ctx)
+    assert library["quotes"] in found and '[user] she said "good morning" and left' in found
+    assert tools.t_chat_search({"query": "zebras"}, ctx).startswith("(no previous chats")
+    read = tools.t_chat_get({"id": library["tools"]}, ctx)
+    assert read.splitlines() == ["# Files", "[user] what is here?", "[assistant] One file."]
+
+
+def test_the_export_holds_what_the_person_wrote(home, library):
+    chats = {c["title"]: c["messages"] for c in make_gateway(home).export_chats()["chats"]}
+    assert chats["Sum up"] == [{"role": "user", "content": "sum up @notes.txt"}]
+    assert chats["Files"] == [
+        {"role": "user", "content": "what is here?"},
+        {"role": "assistant", "content": "One file."},
+    ]
+
+
+def test_a_deleted_chat_leaves_no_copy_behind(home):
+    """The page says "It will be removed from this computer"."""
+    gw = make_gateway(home)
+    say(gw, "my SECRET-PLAN")
+    chat_id = gw.session["id"]
+    gw.delete_chat(chat_id)
+    left = [f for f in (home / "config").rglob("*") if f.is_file() and chat_id in f.name]
+    assert left == []
+
+
+# -- names ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("message", "title"),
+    [
+        ("Hi", "Hi"),
+        (
+            "Explain how a binary search works and why it is so much faster than a loop",
+            "Explain how a binary search works and why it is so much…",
+        ),
+        (
+            "What does this say?\n\n@.cagentic/uploads/ab12/report.pdf",
+            "What does this say? report.pdf",
+        ),
+        ('@".cagentic/uploads/ab12/my report.pdf"', "my report.pdf"),
+        ("ask @sam about it", "ask @sam about it"),
+        ("字" * 70, "字" * 60 + "…"),
+    ],
+)
+def test_the_first_words_make_a_readable_name(message, title):
+    assert sessions.derive_title([{"role": "user", "content": message}]) == title
+
+
 # -- damaged and foreign records -----------------------------------------------------
 
 

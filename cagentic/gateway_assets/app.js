@@ -2961,12 +2961,24 @@ function setConversationTitle(value){
   const heading=$('#conversationTitle'); if(heading) heading.textContent=title;
   document.title=title==='New chat'?'Cagentic':title+' · Cagentic';
 }
+// Search takes capitals, accents and the dot on an i as the same letter, and finds words in any
+// order (sessions.fold and sessions.search); what is marked follows the same rule.
+function foldText(text){ return String(text||'').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/\u0131/g,'i'); }
 function _highlightSnippet(text, q){
-  // esc() first, then wrap matches — never the other way round.
-  const safe=esc(text||'');
-  if(!q) return safe;
-  const needle=esc(q).replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-  return safe.replace(new RegExp(needle,'gi'), m=>'<mark>'+m+'</mark>');
+  text=String(text||'');
+  const phrase=foldText(q).split(/\s+/).filter(Boolean).join(' ');
+  if(!phrase) return esc(text);
+  let flat=''; const chars=[...text], places=[];
+  chars.forEach((c,i)=>{ const f=foldText(c); flat+=f; for(let k=0;k<f.length;k++) places.push(i); });
+  const marked=new Set();
+  for(const word of (flat.includes(phrase)?[phrase]:phrase.split(' '))){
+    for(let at=flat.indexOf(word);at>=0;at=flat.indexOf(word,at+word.length)) for(let k=at;k<at+word.length;k++) marked.add(places[k]);
+  }
+  // Each piece is escaped on its own, never the finished markup.
+  let html='', piece='', on=false;
+  const close=()=>{ if(piece) html+=on?'<mark>'+esc(piece)+'</mark>':esc(piece); piece=''; };
+  chars.forEach((c,i)=>{ if(marked.has(i)!==on){ close(); on=marked.has(i); } piece+=c; }); close();
+  return html;
 }
 function renderSearchResults(list){
   const q=$('#chatSearch').value.trim();
@@ -4050,14 +4062,13 @@ window.addEventListener('drop',e=>{
 });
 
 // ---- CHAT SEARCH ------------------------------------------------------------
-let _searchTimer=null, _searchResults=null;
+let _searchTimer=null, _searchResults=null, _searchSeq=0;
 async function runChatSearch(q){
-  if(!q.trim()){ _searchResults=null; renderSessions(); return; }
-  try{
-    const r=await api('/api/chats/search',{query:q});
-    _searchResults=r.results||[];
-  }catch(e){ _searchResults=[]; }
-  renderSessions();
+  const seq=++_searchSeq; let found=null;
+  if(q.trim()) try{ found=(await api('/api/chats/search',{query:q})).results||[]; }catch(e){ found=[]; }
+  // The box has changed since: an answer that came late filled a cleared search with results.
+  if(seq!==_searchSeq) return;
+  _searchResults=found; renderSessions();
 }
 $('#chatSearch').addEventListener('input',e=>{
   const q=e.target.value;
@@ -4067,6 +4078,7 @@ $('#chatSearch').addEventListener('input',e=>{
 });
 $('#chatSearch').addEventListener('keydown',e=>{ if(e.key==='Escape'){ e.stopPropagation(); clearChatSearch(); } });
 function clearChatSearch(){
+  clearTimeout(_searchTimer); _searchSeq++;
   $('#chatSearch').value=''; $('#chatSearchClear').classList.add('hidden');
   _searchResults=null; renderSessions();
 }
@@ -5013,8 +5025,8 @@ function paletteActions(){
   return acts.map(a=>({group:'Actions',...a}));
 }
 function paletteCompute(q,found){
-  const needle=q.trim().toLowerCase();
-  const hit=text=>!needle||String(text).toLowerCase().includes(needle);
+  const needle=q.trim(), words=foldText(needle).split(/\s+/).filter(Boolean);
+  const hit=text=>{ const flat=foldText(text); return words.every(w=>flat.includes(w)); };
   const chats=[...state.chats].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0))
     .filter(c=>hit(plainTitle(c.title))).slice(0,needle?8:5)
     .map(c=>({group:needle?'Chats':'Recent chats',icon:'i-chat',label:plainTitle(c.title),hint:chatDateBucket(c.updated_at),run:()=>loadChat(c.id)}));

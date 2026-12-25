@@ -1139,31 +1139,14 @@ def t_chat_search(args: dict, ctx: ToolContext) -> str:
     query = (args.get("query") or args.get("q") or "").strip()
     if not query:
         return "ERROR: chat_search requires 'query'"
-    q = query.lower()
     out: list[str] = []
-    for meta in _sessions.list_all():  # newest first
-        data = _sessions.load(meta["id"])
-        if not data:
-            continue
-        hits: list[str] = []
-        for m in data.get("messages", []):
-            if m.get("role") not in ("user", "assistant"):
-                continue
-            content = m.get("content") or ""
-            idx = content.lower().find(q)
-            if idx < 0:
-                continue
-            start = max(0, idx - 80)
-            snippet = " ".join(content[start : idx + len(query) + 160].split())
-            hits.append(f"  [{m['role']}] …{snippet}…")
-            if len(hits) >= 3:
-                break
-        if hits:
-            out.append(
-                f"--- chat '{meta['title']}' "
-                f"({_sessions.fmt_time(meta['updated_at'])}, id {meta['id']}) ---"
-            )
-            out.extend(hits)
+    for chat in _sessions.search(query, limit=20):
+        out.append(
+            f"--- chat '{chat['title']}' "
+            f"({_sessions.fmt_time(chat['updated_at'])}, id {chat['id']}) ---"
+        )
+        around = _sessions.snippets(chat["messages"], query, before=80, after=160, most=3)
+        out.extend(f"  [{role}] {text}" for role, text in around)
         if len(out) >= 40:
             break
     if not out:
@@ -1182,10 +1165,7 @@ def t_chat_get(args: dict, ctx: ToolContext) -> str:
     if not data:
         return f"ERROR: no chat with id '{sid}'"
     lines = [f"# {data.get('title') or 'untitled'}"]
-    for m in data.get("messages", []):
-        content = (m.get("content") or "").strip()
-        if m.get("role") in ("user", "assistant") and content:
-            lines.append(f"[{m['role']}] {content[:600]}")
+    lines += [f"[{role}] {text[:600]}" for role, text in _sessions.spoken(data["messages"])]
     return _truncate("\n".join(lines))
 
 

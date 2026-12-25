@@ -20,6 +20,7 @@ import stat
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ from typing import Any
 from . import reasoning, storage
 from .config import config_dir
 from .fmt import fmt_ago
+from .services import transcript
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,9 @@ _SAVE_LOCK = threading.Lock()
 # Kept with a session in memory, never stored: the text it was read from or last saved as. It
 # tells a save whether anyone else has written the chat since, and what they started from.
 _BASE = "_stored"
+
+_TITLE_CHARS = 60
+_MENTION_RX = re.compile(r'(?<!\S)@(?:"([^"]+)"|(\S*[\\/]\S+))')
 
 
 def sessions_dir() -> Path:
@@ -75,14 +80,24 @@ def make(
 
 
 def derive_title(messages: list[dict]) -> str:
+    """The first words of a chat: its name until a model gives it one, or for good when none does."""
     for m in messages:
         if m.get("role") == "user":
+            # What the person wrote, without the text of attached files.
+            shown = m.get("_display_content")
+            raw = shown if isinstance(shown, str) else m.get("content")
             # Content may be a list (tool/assistant payloads), not a str —
             # coerce so re.sub / slicing don't blow up.
-            raw = m.get("content")
             text = ("" if raw is None else str(raw)).strip()
-            text = re.sub(r"\s+", " ", text)
-            return text[:60] if text else "untitled"
+            # An attached file is written as its path in the workspace; its name says enough.
+            text = _MENTION_RX.sub(lambda at: re.split(r"[\\/]", at[1] or at[2])[-1], text)
+            text = re.sub(r"\s+", " ", text).strip()
+            if len(text) > _TITLE_CHARS:
+                cut = text[:_TITLE_CHARS]
+                if text[_TITLE_CHARS] != " " and " " in cut[_TITLE_CHARS // 2 :]:
+                    cut = cut.rsplit(" ", 1)[0]
+                text = cut.rstrip() + "…"
+            return text or "untitled"
     return "untitled"
 
 
@@ -302,6 +317,8 @@ def delete(session_id: str) -> bool:
     # next start would import it again and the deleted chat would be back.
     existed = p.exists()
     p.unlink(missing_ok=True)
+    # The engine's own log of the chat holds every word of it.
+    transcript.transcript_path(session_id).unlink(missing_ok=True)
     return storage.delete("sessions", session_id) or existed
 
 
@@ -327,13 +344,110 @@ def list_all() -> list[dict]:
     return out
 
 
+def spoken(messages: list[dict]) -> list[tuple[str, str]]:
+    """What a person sees when they open this chat, as (role, text).
+
+    Without the text of attached files, tool output, reasoning, and what the app tells the model
+    in the user's name.
+    """
+    # The page's own rules, so that what can be found is what can be seen. Imported here because
+    # the gateway imports this module.
+    from .gateway import _display_user_content, _visible_user_indices
+
+    visible = set(_visible_user_indices(messages))
+    out = []
+    for i, m in enumerate(messages):
+        if i in visible:
+            text = _display_user_content(m)
+        elif m.get("role") == "assistant":
+            text = reasoning.answer_of(str(m.get("content") or "")).strip()
+        else:
+            continue
+        if text:
+            out.append((m["role"], text))
+    return out
+
+
+_MARKS_RX = re.compile("[\u0300-\u036f]")
+
+
+def fold(text: str) -> str:
+    """Text as search compares it: capitals, accents and the dot on an i make no difference.
+    Lower-casing "İstanbul" leaves a dot behind that no keyboard types, so it was never found."""
+    if text.isascii():
+        return text.lower()
+    flat = unicodedata.normalize("NFKD", text.casefold()).replace("ı", "i")
+    return _MARKS_RX.sub("", flat)
+
+
+# What each chat says, folded: {id: (hash of the stored text, title, what was said)}. Folding 500
+# chats takes half a second and the sidebar searches at every keystroke, so only what changed since
+# the last one is read again.
+_FOLDED: dict[str, tuple[int, str, str]] = {}
+
+
 def search(query: str, limit: int = 50) -> list[dict]:
+    """The chats that have every word of *query* in their title or in what was said, those with
+    the words together first, then the newest.
+
+    It used to look for the query in the stored record. So "user" or "content" found every chat,
+    a chat was found by what the model had only thought, and a quote or two lines found nothing.
+    """
+    phrase = " ".join(fold(query).split())
+    if not phrase:
+        return []
     storage.migrate_json_files("sessions", sessions_dir().glob("*.json"))
+    rows = storage.texts("sessions")
     found = []
-    for data in storage.search_values("sessions", query, limit):
-        if isinstance(data, dict):
-            found.append(data)
-    return found
+    for at, (key, stored) in enumerate(rows):
+        mark, title, said_there = _FOLDED.get(key, (None, "", ""))
+        if mark != hash(stored):
+            data = _read(key, stored) or {"title": "", "messages": []}
+            title = " ".join(fold(data["title"]).split())
+            said_there = " ".join(fold(" ".join(t for _, t in spoken(data["messages"]))).split())
+            _FOLDED[key] = (hash(stored), title, said_there)
+        if all(word in title or word in said_there for word in phrase.split()):
+            rank = 0 if phrase in title else 1 if phrase in said_there else 2
+            found.append((rank, at, key, stored))
+    for gone in set(list(_FOLDED)) - {key for key, _ in rows}:
+        _FOLDED.pop(gone, None)
+    chats = [_read(key, stored) for _, _, key, stored in sorted(found)[: max(1, limit)]]
+    return [chat for chat in chats if chat is not None]
+
+
+def snippets(messages: list[dict], query: str, before: int = 30, after: int = 60, most: int = 1):
+    """Where *query* is said: up to *most* pairs of (role, the words around it). Empty when only
+    the title has it."""
+    phrase = " ".join(fold(query).split())
+    said_here = [(role, " ".join(text.split())) for role, text in spoken(messages)]
+    for wanted in [phrase, *sorted(phrase.split(), key=len, reverse=True)]:
+        out = []
+        for role, text in said_here:
+            span = _find(text, wanted) if wanted else None
+            if span is None:
+                continue
+            start, end = max(0, span[0] - before), span[1] + after
+            words = text[start:end].strip()
+            out.append((role, ("…" if start else "") + words + ("…" if end < len(text) else "")))
+            if len(out) == most:
+                break
+        if out:
+            return out
+    return []
+
+
+def _find(text: str, wanted: str) -> tuple[int, int] | None:
+    """Where the folded *wanted* is in *text*. Folding can make a text longer or shorter ("ß",
+    "é" typed as two characters), so a place in the folded text is not one in the text."""
+    if wanted not in fold(text):
+        return None
+    flat, places = [], []
+    for i, char in enumerate(text):
+        folded = fold(char)
+        flat.append(folded)
+        places.extend([i] * len(folded))
+    at = "".join(flat).find(wanted)
+    return None if at < 0 else (places[at], places[at + len(wanted) - 1] + 1)
 
 
 def fmt_time(ts: int) -> str:
