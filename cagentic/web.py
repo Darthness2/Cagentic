@@ -1,6 +1,6 @@
-"""What the assistant gets from the web: one page (`fetch`).
+"""What the assistant gets from the web: one page (`fetch`) and a search (`search`).
 
-It answers with one text for the model. A failure begins with "ERROR:" and says in a sentence what
+Both answer with one text for the model. A failure begins with "ERROR:" and says in a sentence what
 happened and what to do instead, because the person reads it too, in the row under the reply.
 
 - A page may send its reader on to another address, so every hop is checked again: a public one
@@ -9,6 +9,8 @@ happened and what to do instead, because the person reads it too, in the row und
 - https is checked against what this computer trusts, not only against the list `requests` brings
   along. Antivirus programs, schools and offices read https on its way with a certificate of their
   own, which they add to Windows. Every browser takes it, and here no page and no search worked.
+- A search asks DuckDuckGo first. It takes many programs for bots, so Bing is asked when it does,
+  and when both refuse the model is told to say so rather than to answer as if it had looked.
 
 What a page says is `web_text`'s work; PDF and Office files go through `documents`.
 """
@@ -28,7 +30,7 @@ from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 import requests
 import urllib3
@@ -638,3 +640,255 @@ def _refused(got: _Got, page: web_text.Page | None, browser: bool) -> str:
         answer = _one_line(web_text.decode(got.data, got.content_type), 500)
         said += f" It says: {answer}" if answer else ""
     return said
+
+
+# ---------------------------------------------------------------- search ----
+
+# DuckDuckGo answers a *GET* on duckduckgo.com/html/ with HTTP 202 and an
+# anti-bot "anomaly" interstitial carrying zero results, so every search failed
+# with a bare `ERROR: HTTP 202`. The form on that page POSTs to
+# html.duckduckgo.com, and that endpoint answers 200 with real results.
+_DDG_ENDPOINT = "https://html.duckduckgo.com/html/"
+_BING_RSS_ENDPOINT = "https://www.bing.com/search"
+_SEARCH_SECONDS = 20.0
+# DuckDuckGo turns longer ones away, and no search gets better by being a paragraph.
+_LONGEST_QUERY = 400
+
+# Search pages increasingly challenge non-browser clients. Keep the primary
+# DDG parser because its results are good, but fail over to Bing's XML/RSS
+# representation when DDG serves an interstitial or is unavailable. XML is a
+# much more stable fallback contract than scraping a second engine's HTML.
+_SEARCH_CHALLENGE_RX = re.compile(
+    r"anomaly|captcha|challenge-form|verify (?:that )?you are human|unusual traffic|"
+    r"automated queries|bot check|bots use",
+    re.IGNORECASE,
+)
+# How long DuckDuckGo is left alone after it took us for a bot: asking on keeps the block alive,
+# and every search then waited for its refusal first.
+_REST_SECONDS = 600.0
+_ddg_rests_until = 0.0
+
+
+class Hit(NamedTuple):
+    title: str
+    url: str
+    snippet: str
+    day: str = ""
+
+
+def search(query: str, limit: int = 10, verify: bool = True) -> str:
+    """Search the web with automatic fallback when a provider blocks bots."""
+    asked = _tidy_query(query)
+    if not asked:
+        return "ERROR: query must not be empty"
+    limit = max(1, min(limit, 20))
+    hits, source, failures = _ask_engines(asked, limit, verify)
+    note = ""
+    if not hits and len(failures) < 2 and (plain := _loosened(asked)) != asked:
+        # A small model puts the whole question in quotes, which finds only pages with those very
+        # words in that order: none.
+        hits, source, more = _ask_engines(plain, limit, verify)
+        note = f"Nothing was found for {asked}, so these are for {plain} without the quotes."
+        failures = failures or more
+    if hits:
+        rows = "\n".join(_row(hit) for hit in hits[:limit])
+        count = min(len(hits), limit)
+        head = f"{count} result{'s' if count != 1 else ''} from {source}"
+        return f"{head}\n{note}\n{rows}" if note else f"{head}\n{rows}"
+    if len(failures) < 2:
+        return f"(no results for {asked}; try fewer or other words)"
+    return (
+        f"ERROR: the web search isn't working right now ({'; '.join(failures)}). Nothing was "
+        "looked up: tell the person so, and don't answer as if it had been. Do not immediately "
+        "retry the same search. If you know the address of a page, web_fetch can open it."
+    )
+
+
+def _tidy_query(query: str) -> str:
+    words = " ".join(str(query).split())
+    if len(words) > _LONGEST_QUERY:
+        words = words[:_LONGEST_QUERY].rsplit(" ", 1)[0]
+    # "!g" sends the search to another site, which answers with a page we can't read.
+    return re.sub(r"(^|\s)!+(?=\w)", r"\1", words)
+
+
+def _loosened(query: str) -> str:
+    return " ".join(re.sub(r"[\"“”„]", " ", query).split())
+
+
+def _row(hit: Hit) -> str:
+    snippet = _one_line(hit.snippet, 240)
+    day = f"{hit.day}: " if hit.day and hit.day not in snippet else ""
+    return f"- {hit.title}\n  {hit.url}" + (f"\n  {day}{snippet}" if snippet or day else "")
+
+
+def _ask_engines(query: str, limit: int, verify: bool) -> tuple[list[Hit], str, list[str]]:
+    """What the first engine that finds something found, its name, and why others didn't."""
+    global _ddg_rests_until
+    failures = []
+    if time.monotonic() >= _ddg_rests_until:
+        hits, failure = _search_ddg(query, verify)
+        if hits:
+            return hits, "DuckDuckGo", []
+        if failure:
+            failures.append(failure)
+        if "bot check" in failure:
+            _ddg_rests_until = time.monotonic() + _REST_SECONDS
+    else:
+        failures.append("DuckDuckGo returned a bot check a few minutes ago")
+    hits, failure = _search_bing_rss(query, verify)
+    if hits and _off_topic(query, hits):
+        logger.warning("web_search: Bing answered %r with other things", query)
+        hits, failure = [], "Bing answered with pages about something else"
+    if hits:
+        return hits, "Bing", []
+    return [], "", [*failures, *([failure] if failure else [])]
+
+
+def _off_topic(query: str, hits: list[Hit]) -> bool:
+    """Whether not one result has a word of the search in it. Bing gives programs it doesn't like
+    a page of anything, and a model takes that for the answer."""
+    words = re.findall(r"[^\W_]{4,}", re.sub(r"\S+:\S+", " ", query.casefold()))
+    # The languages written without spaces have no words to look for.
+    stems = {word[:4] for word in words if max(word) < "\u0900"}
+    text = " ".join(f"{h.title} {h.url} {h.snippet}" for h in hits).casefold()
+    # One word may well be missing on every one of them: "best".
+    return len(stems) > 1 and not any(stem in text for stem in stems)
+
+
+def _clean(fragment: str) -> str:
+    """Tags out, entities decoded, whitespace collapsed. Raw `&#x27;` in titles
+    reached the model, which then quoted them back verbatim; and the markup's
+    own newlines would break the one-line-per-field result layout."""
+    return " ".join(web_text.text_of(web_text.parse(fragment).root).split())
+
+
+def _unwrap(href: str) -> str:
+    """DDG sometimes wraps hits as `//duckduckgo.com/l/?uddg=<encoded>`. The
+    model is handed these to fetch, so give it the destination, not the
+    redirector."""
+    if "duckduckgo.com/l/" not in href:
+        return href
+    try:
+        target = parse_qs(urlsplit(href).query).get("uddg", [""])[0]
+    except ValueError:
+        return href
+    return target or href
+
+
+def _search_ddg(query: str, verify: bool) -> tuple[list[Hit], str]:
+    """What DuckDuckGo's page without scripts finds, or why there is nothing."""
+    try:
+        with _within(_SEARCH_SECONDS, verify) as (session, _):
+            r = session.request(
+                "POST",
+                _DDG_ENDPOINT,
+                data={"q": query},
+                headers={
+                    "User-Agent": "Mozilla/5.0 cagentic/0.1",
+                    # This endpoint is the search form's own target; a matching
+                    # Referer makes it markedly less likely to serve the interstitial.
+                    "Referer": "https://duckduckgo.com/",
+                },
+                timeout=15,
+                verify=verify,
+            )
+    except requests.RequestException as e:
+        logger.warning("web_search: DuckDuckGo request failed", exc_info=True)
+        return [], describe_request_error(e, _DDG_ENDPOINT).removeprefix("ERROR: ")
+
+    # What counts is what stands on it: a page with results is one whatever its status.
+    if hits := _ddg_hits(r.text):
+        return hits, ""
+    if _SEARCH_CHALLENGE_RX.search(r.text):
+        return [], f"DuckDuckGo returned a bot check (HTTP {r.status_code})"
+    if r.status_code != 200:
+        return [], f"DuckDuckGo returned HTTP {r.status_code}"
+    if not re.search(r"\bno\s+results", r.text, re.IGNORECASE):
+        logger.warning("web_search: no results and no word about it on DuckDuckGo's page")
+        return [], "DuckDuckGo's page has changed and can't be read"
+    return [], ""
+
+
+def _ddg_hits(source: str) -> list[Hit]:
+    hits: list[Hit] = []
+    seen = set()
+    for block in _with_class(web_text.parse(source).root, "result"):
+        link = next(_with_class(block, "result__a"), None)
+        href = _unwrap(link.attrs.get("href", "")) if link else ""
+        # Advertisements stand among the results, and are not what anyone asked for.
+        advert = "result--ad" in block.attrs["class"] or "duckduckgo.com/y.js" in href
+        if link is None or advert or not href.startswith(("http://", "https://")) or href in seen:
+            continue
+        seen.add(href)
+        title, snippet, day = " ".join(web_text.text_of(link).split()), "", ""
+        if about := next(_with_class(block, "result__snippet"), None):
+            snippet = " ".join(web_text.text_of(about).split())
+        if dated := _DAY_RX.search(web_text.text_of(block).replace(snippet, "")):
+            day = dated.group(1)
+        hits.append(Hit(title or href, href, snippet, day))
+    return hits
+
+
+# "2026-08-01T00:00:00.0000000" beside the address of a result.
+_DAY_RX = re.compile(r"(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}")
+
+
+def _with_class(node: web_text.Node, name: str) -> Iterator[web_text.Node]:
+    """The parts below `node` that have the class `name`, but none inside another one."""
+    for kid in node.kids:
+        if isinstance(kid, web_text.Node):
+            if name in kid.attrs.get("class", "").split():
+                yield kid
+            else:
+                yield from _with_class(kid, name)
+
+
+def _search_bing_rss(query: str, verify: bool) -> tuple[list[Hit], str]:
+    """Structured fallback that avoids scraping another challenge-prone page."""
+    import xml.etree.ElementTree as ET
+
+    try:
+        with _within(_SEARCH_SECONDS, verify) as (session, _):
+            r = session.request(
+                "GET",
+                _BING_RSS_ENDPOINT,
+                params={"q": query, "format": "rss"},
+                headers={
+                    "User-Agent": "Mozilla/5.0 cagentic/0.1",
+                    "Accept": "application/rss+xml, application/xml, text/xml",
+                },
+                timeout=15,
+                verify=verify,
+            )
+    except requests.RequestException as e:
+        logger.warning("web_search: Bing RSS request failed", exc_info=True)
+        return [], describe_request_error(e, _BING_RSS_ENDPOINT).removeprefix("ERROR: ")
+
+    if r.status_code != 200:
+        return [], f"Bing returned HTTP {r.status_code}"
+    try:
+        root = ET.fromstring(r.content[:_MOST_OF_A_PAGE])
+    except (ET.ParseError, ValueError):
+        if _SEARCH_CHALLENGE_RX.search(web_text.decode(r.content[:16_384])):
+            return [], f"Bing returned a bot check (HTTP {r.status_code})"
+        logger.warning("web_search: Bing returned malformed RSS")
+        return [], "Bing returned an unreadable RSS response"
+
+    hits = []
+    for item in root.findall(".//item"):
+        url = (item.findtext("link") or "").strip()
+        if url.startswith(("http://", "https://")):
+            title = _clean(item.findtext("title") or "")
+            snippet = _clean(item.findtext("description") or "")
+            hits.append(Hit(title or url, url, snippet, _rss_day(item.findtext("pubDate") or "")))
+    return hits, ""
+
+
+def _rss_day(value: str) -> str:
+    from email.utils import parsedate_to_datetime
+
+    try:
+        return parsedate_to_datetime(value).date().isoformat()
+    except (TypeError, ValueError, IndexError):
+        return ""
