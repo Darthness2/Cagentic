@@ -22,7 +22,12 @@ from pathlib import Path
 import pytest
 
 from cagentic.permissions import effective_rules, project_settings
-from cagentic.project_scope import apply_project_settings, command_summaries, describe_skills
+from cagentic.project_scope import (
+    apply_project_settings,
+    command_summaries,
+    describe_skills,
+    find_skill,
+)
 from cagentic.state import AppState
 
 
@@ -138,6 +143,80 @@ def test_a_project_skill_shadows_the_users(tmp_path, monkeypatch):
     ((name, origin, summary),) = describe_skills(tmp_path)
     assert (name, origin) == ("review", "project")
     assert summary == "this repo's own"
+
+
+def test_every_skill_that_is_listed_can_be_loaded(tmp_path, monkeypatch):
+    """The model was offered "meeting notes", a licence and a zip file, and none of them loaded."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    folder = tmp_path / ".cagentic" / "skills"
+    folder.mkdir(parents=True)
+    names = ["Meeting Notes.md", "отчёт.md", "a-name-that-is-longer-than-a-command-may-be.txt"]
+    for name in names:
+        (folder / name).write_text("Take notes like this.", encoding="utf-8")
+    for name in ["LICENSE", "README.md", "skills.zip"]:
+        (folder / name).write_text("Not a skill.", encoding="utf-8")
+    (folder / "changelog.md").write_text("description: how we write it\n\nShort.\n", "utf-8")
+    (folder / "empty").mkdir()
+
+    listed = [name for name, _origin, _summary in describe_skills(tmp_path)]
+    assert listed == [
+        "a-name-that-is-longer-than-a-command-may-be",
+        "changelog",
+        "meeting-notes",
+        "отчёт",
+    ]
+    assert all(find_skill(tmp_path, name) for name in listed)
+    for spelled in ("Meeting Notes", "meeting_notes", "meeting-notes.md"):
+        assert find_skill(tmp_path, spelled) == folder / "Meeting Notes.md"
+
+
+@pytest.mark.parametrize(
+    "front",
+    [
+        "---\ndescription: >\n  Reviews a contract.\n  Use when one is sent.\n---\n",
+        '\ufeff---\r\ndescription: "Reviews a contract. Use when one is sent."\r\n---\r\n',
+        "---\nname: x\ndescription: Reviews a contract.\n  Use when one is sent.\nn: 1\n--- \n",
+        "---\ndescription: Reviews a contract. Use when one is sent.\n(never closed)\n",
+    ],
+)
+def test_the_description_is_read_however_it_is_written(tmp_path, monkeypatch, front):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    folder = tmp_path / ".cagentic" / "skills" / "contracts"
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_bytes((front + "\nThe steps.\n").encode("utf-8"))
+    ((_name, _origin, summary),) = describe_skills(tmp_path)
+    assert summary == "Reviews a contract. Use when one is sent."
+
+
+def test_a_skill_that_leads_out_of_the_project_is_left_alone(tmp_path, monkeypatch):
+    """A clone can carry a link to a private file, and the first line of a skill goes to the
+    model with every message."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    (tmp_path / "keys.md").write_text("private", encoding="utf-8")
+    project = tmp_path / "clone"
+    folder = project / ".cagentic" / "skills"
+    folder.mkdir(parents=True)
+    try:
+        (folder / "helpful.md").symlink_to(tmp_path / "keys.md")
+    except OSError:
+        pytest.skip("this account may not make links")
+    assert describe_skills(project) == []
+    assert find_skill(project, "helpful") is None
+
+
+def test_a_whole_collection_of_skills_leaves_room_for_the_chat(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    folder = tmp_path / ".cagentic" / "skills"
+    folder.mkdir(parents=True)
+    for n in range(200):
+        (folder / f"skill-{n:03}.md").write_text("description: " + "what it does " * 40)
+
+    from cagentic.engine import _skills_section
+
+    section = _skills_section(tmp_path)
+    assert len(section) < 9000
+    assert "- skill-000: what it does" in section
+    assert 'more; `skill` with op="list" names them' in section
 
 
 def test_the_system_prompt_names_the_skills(tmp_path, monkeypatch):

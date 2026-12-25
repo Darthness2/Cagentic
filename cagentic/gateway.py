@@ -4705,7 +4705,7 @@ class Gateway:
         if cmd == "tools":
             mode = "native" if agent.tools_enabled else "text-protocol fallback"
             known = set(_all_tools())
-            on = active_groups(agent.state.tool_groups)
+            active = active_groups(agent.state.tool_groups)
             from .engine import _PANEL_TOOLS
 
             # A tool the engine withholds is not active, whatever the groups say —
@@ -4713,12 +4713,12 @@ class Gateway:
             withheld = set() if self.panels_enabled else set(_PANEL_TOOLS)
             active_names = {
                 name
-                for group in on
+                for group in active
                 for name in TOOL_GROUPS.get(group, ())
                 if name in known and name not in withheld
             }
             lines = [f"{len(active_names)} of {len(known)} tools active ({mode}):"]
-            for group in sorted(on):
+            for group in sorted(active):
                 names = sorted(
                     name
                     for name in TOOL_GROUPS.get(group, ())

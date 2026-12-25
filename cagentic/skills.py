@@ -32,14 +32,15 @@ What it trades:
 
 from __future__ import annotations
 
-import re
 import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import text_files
 from .config import config_dir
-from .project_scope import _NAME_RX, MAX_BODY_BYTES, project_dir
+from .notes import slugify
+from .project_scope import find_skill, parse_front_matter, project_dir, skill_key, skills_in
 
 AUTHOR = "cagentic"
 SKILL_FILE = "SKILL.md"
@@ -49,6 +50,7 @@ HISTORY_DIR = ".history"
 # so it must say *when*; too short can't, too long crowds the prompt list.
 MIN_DESCRIPTION = 20
 MAX_DESCRIPTION = 240
+MAX_NAME = 64
 # Under this it is a note, not a procedure.
 MIN_INSTRUCTIONS = 80
 MAX_INSTRUCTIONS = 16 * 1024
@@ -82,44 +84,29 @@ def base_dir(scope: str, workspace: Path | None) -> Path:
     return user_skills_dir()
 
 
-def parse_front_matter(text: str) -> tuple[dict[str, str], str]:
-    """(fields, body) for a `---`-fenced block of `key: value` lines."""
-    if not text.startswith("---"):
-        return {}, text
-    end = text.find("\n---", 3)
-    if end == -1:
-        return {}, text
-    fields: dict[str, str] = {}
-    for line in text[3:end].splitlines():
-        if ":" in line:
-            key, value = line.split(":", 1)
-            fields[key.strip().lower()] = value.strip().strip("\"'")
-    body = text[end + 4 :].lstrip("\r\n")
-    return fields, body
+def clean_name(name: object) -> str:
+    """The name a skill is filed under: "Release Checklist" becomes "release-checklist"."""
+    text = str(name or "").replace(".", " ")
+    return slugify(text)[:MAX_NAME].strip("-_") if skill_key(text) else ""
 
 
 def skill_file(base: Path, name: str) -> Path | None:
-    """The file holding skill `name` under `base`, in either layout."""
-    for candidate in (
-        base / name / SKILL_FILE,
-        base / f"{name}.md",
-        base / f"{name}.txt",
-        base / name,
-    ):
-        try:
-            if candidate.is_file():
-                return candidate
-        except OSError:
-            continue
-    return None
+    """The file holding skill `name` under `base`, in either layout and however it is spelled:
+    a person's "Release Checklist.md" is the skill that the model calls "release-checklist"."""
+    found = skills_in(base).get(skill_key(name))
+    return found[1] if found else None
+
+
+def _read(path: Path) -> str:
+    """In whatever encoding an editor left it."""
+    return text_files.decode(path.read_bytes())
 
 
 def read_info(path: Path, name: str, origin: str) -> SkillInfo:
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")[:MAX_BODY_BYTES]
+        fields, _body = parse_front_matter(_read(path))
     except OSError:
-        text = ""
-    fields, _body = parse_front_matter(text)
+        fields = {}
     return SkillInfo(
         name=name,
         path=path,
@@ -135,10 +122,9 @@ def is_own(path: Path | None) -> bool:
     if path is None:
         return False
     try:
-        head = path.read_text(encoding="utf-8", errors="replace")[:2048]
+        fields, _body = parse_front_matter(_read(path))
     except OSError:
         return False
-    fields, _ = parse_front_matter(head)
     return fields.get("author", "").lower() == AUTHOR
 
 
@@ -147,30 +133,19 @@ def may_write_unasked(name: str, scope: str, workspace: Path | None) -> bool:
     either a new skill or one Cagentic wrote. Used by permissions.py."""
     if (scope or "user") != "user":
         return False
-    clean = str(name or "").strip().lower()
-    if not _NAME_RX.match(clean):
-        # It will be refused anyway; asking first would only add a prompt.
-        return True
-    existing = skill_file(user_skills_dir(), clean)
+    # By the name it will be filed under. "Release Checklist" was taken for a name that is going
+    # to be refused, and then replaced the person's own release-checklist without a question.
+    existing = skill_file(user_skills_dir(), clean_name(name))
     return existing is None or is_own(existing)
 
 
 def learned_skills() -> list[SkillInfo]:
     """Skills Cagentic wrote in the user's folder, newest first."""
-    base = user_skills_dir()
-    out: list[SkillInfo] = []
-    try:
-        entries = sorted(base.iterdir())
-    except OSError:
-        return out
-    for entry in entries:
-        if entry.name.startswith("."):
-            continue
-        name = entry.stem.lower() if entry.is_file() else entry.name.lower()
-        path = skill_file(base, name)
-        if path is None or not is_own(path):
-            continue
-        out.append(read_info(path, name, "user"))
+    out = [
+        read_info(path, name, "user")
+        for name, path in skills_in(user_skills_dir()).values()
+        if is_own(path)
+    ]
     out.sort(key=lambda s: s.updated, reverse=True)
     return out
 
@@ -181,7 +156,7 @@ def _similar(description: str, exclude: str, workspace: Path | None) -> str | No
 
     best, best_score = None, 0.0
     for name, _origin, summary in describe_skills(workspace or Path.cwd()):
-        if name == exclude or not summary:
+        if skill_key(name) == skill_key(exclude) or not summary:
             continue
         score = similarity(summary, description)
         if score > best_score:
@@ -192,12 +167,9 @@ def _similar(description: str, exclude: str, workspace: Path | None) -> str | No
 def _clean_inputs(name: object, description: object, instructions: object) -> tuple[str, str, str]:
     from .memory import looks_secret
 
-    clean_name = re.sub(r"[^a-z0-9_-]+", "-", str(name or "").strip().lower()).strip("-")
-    if not _NAME_RX.match(clean_name or ""):
-        raise SkillRefused(
-            "skill name must be 1-32 characters of lowercase letters, digits, - or _ "
-            "(e.g. 'release-checklist')"
-        )
+    filed_as = clean_name(name)
+    if not filed_as:
+        raise SkillRefused("the skill needs a short name, e.g. 'release-checklist'")
     desc = " ".join(str(description or "").split())
     if len(desc) < MIN_DESCRIPTION:
         raise SkillRefused(
@@ -206,9 +178,8 @@ def _clean_inputs(name: object, description: object, instructions: object) -> tu
             "asked to release or publish.'"
         )
     if len(desc) > MAX_DESCRIPTION:
-        raise SkillRefused(
-            f"description is {len(desc)} characters; keep it under {MAX_DESCRIPTION}"
-        )
+        # Not refused: a local model would write the whole skill once more, which takes minutes.
+        desc = desc[: MAX_DESCRIPTION - 1].rsplit(" ", 1)[0] + "…"
     body = str(instructions or "").strip()
     if body.startswith("---"):
         # The model sent its own front matter; ours replaces it.
@@ -226,19 +197,20 @@ def _clean_inputs(name: object, description: object, instructions: object) -> tu
             "the skill appears to contain a password, key or token. Refer to where the "
             "secret is stored (an environment variable, /login) instead of the secret."
         )
-    return clean_name, desc, body
+    return filed_as, desc, body
 
 
-def _archive(base: Path, name: str, path: Path) -> None:
+def _kept_as(base: Path, name: str, suffix: str = "") -> Path:
+    """Where the version of a skill that is about to go is kept."""
     history = base / HISTORY_DIR
     history.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    target = history / f"{name}-{stamp}.md"
+    target = history / f"{name}-{stamp}{suffix}"
     n = 1
     while target.exists():
         n += 1
-        target = history / f"{name}-{stamp}-{n}.md"
-    shutil.copy2(path, target)
+        target = history / f"{name}-{stamp}-{n}{suffix}"
+    return target
 
 
 def save_skill(
@@ -254,13 +226,20 @@ def save_skill(
 
     Raises SkillRefused with a reason the model can act on.
     """
-    clean_name, desc, body = _clean_inputs(name, description, instructions)
+    filed_as, desc, body = _clean_inputs(name, description, instructions)
     scope = "project" if scope == "project" else "user"
     base = base_dir(scope, workspace)
-    existing = skill_file(base, clean_name)
+    existing = skill_file(base, filed_as)
 
+    if scope == "user" and existing is None and workspace is not None:
+        if find_skill(workspace, filed_as) is not None:
+            # The project's goes first, so a copy of the user's own would never be loaded here.
+            raise SkillRefused(
+                f"'{filed_as}' is a skill of this project. Save it with scope='project' to "
+                "change it, or save this one under another name."
+            )
     if existing is None and not replace_similar:
-        twin = _similar(desc, clean_name, workspace)
+        twin = _similar(desc, filed_as, workspace)
         if twin:
             raise SkillRefused(
                 f"skill '{twin}' already covers this. Load it with skill op=get, then "
@@ -272,8 +251,7 @@ def save_skill(
     version = 1
     author = AUTHOR
     if existing is not None:
-        old_text = existing.read_text(encoding="utf-8", errors="replace")
-        fields, old_body = parse_front_matter(old_text)
+        fields, old_body = parse_front_matter(_read(existing))
         if old_body.strip() == body and fields.get("description", "") == desc:
             return existing, "unchanged"
         created = fields.get("created", today)
@@ -286,7 +264,7 @@ def save_skill(
 
     text = (
         "---\n"
-        f"name: {clean_name}\n"
+        f"name: {filed_as}\n"
         f"description: {desc}\n"
         f"author: {author}\n"
         f"created: {created}\n"
@@ -296,10 +274,10 @@ def save_skill(
         f"{body}\n"
     )
     if existing is not None:
-        _archive(base, clean_name, existing)
+        shutil.copy2(existing, _kept_as(base, filed_as, ".md"))
         target = existing
     else:
-        target = base / clean_name / SKILL_FILE
+        target = base / filed_as / SKILL_FILE
     target.parent.mkdir(parents=True, exist_ok=True)
     with open(target, "w", encoding="utf-8", newline="") as fh:
         fh.write(text)
@@ -308,14 +286,14 @@ def save_skill(
 
 def delete_skill(name: object, *, workspace: Path | None = None, scope: str = "user") -> Path:
     """Move a skill into `.history/`. Returns where it went."""
-    clean = str(name or "").strip().lower()
     base = base_dir("project" if scope == "project" else "user", workspace)
-    path = skill_file(base, clean) if _NAME_RX.match(clean) else None
+    path = skill_file(base, str(name or ""))
     if path is None:
-        raise SkillRefused(f"no skill '{clean}'")
-    _archive(base, clean, path)
-    if path.name == SKILL_FILE and path.parent.name == clean:
-        shutil.rmtree(path.parent, ignore_errors=True)
-    else:
-        path.unlink()
-    return base / HISTORY_DIR
+        raise SkillRefused(f"no skill '{name}'")
+    # With the scripts and other files that came with it.
+    folder = path.parent if path.parent != base else None
+    kept = _kept_as(
+        base, clean_name((folder or path.with_suffix("")).name), "" if folder else ".md"
+    )
+    shutil.move(folder or path, kept)
+    return kept

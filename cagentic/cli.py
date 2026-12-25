@@ -1664,8 +1664,6 @@ def repl(
                             origin = "learned"
                         ui.field(f"{skill_name} ({origin})", summary or "—")
                     continue
-                # Loading one is the model's job — the tool appends it to the
-                # system prompt and the engine owns that.
                 from .tools import ToolContext, dispatch
 
                 tool_ctx = ToolContext(
@@ -1674,7 +1672,13 @@ def repl(
                     engine=agent.engine,
                 )
                 out = dispatch("skill", {"op": "use", "name": full_arg}, tool_ctx)
-                (ui.warn if out.startswith("ERROR") else ui.info)(out)
+                if out.startswith("ERROR"):
+                    ui.warn(out.removeprefix("ERROR: "))
+                    continue
+                # What the model reads before the next message, the way it reads a finished
+                # background job.
+                agent.engine.messages.append({"role": "user", "content": f"[skill] {out[4:]}"})
+                ui.info(f"loaded '{full_arg}'. Now say what you want done with it.")
                 continue
             if cmd == "hooks":
                 from . import hooks as _hooks

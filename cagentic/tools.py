@@ -6,6 +6,7 @@ fed back to the model as the tool's output.
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import os
@@ -35,6 +36,8 @@ from . import text_files, ui
 logger = logging.getLogger(__name__)
 
 MAX_OUTPUT_CHARS = 16000
+# The steps of a skill. Half of them are worse than none, and Cagentic itself writes up to 16 KB.
+MAX_SKILL_CHARS = 32000
 
 # For subprocess calls: the desktop app has no console, so without this Windows flashes a black
 # window on the screen every time the model looks at git or searches a folder.
@@ -3655,72 +3658,59 @@ def t_sleep(args: dict, ctx: ToolContext) -> str:
 
 
 def t_skill(args: dict, ctx: ToolContext) -> str:
-    """Append a named skill's instructions onto the engine for the rest of
-    the session.
+    """List the skills, or hand out the steps of one.
 
     Skills come from the project first (`.cagentic/skills/<name>.md` in the
     workspace) and the user's own directory second, so a repo can ship its
     review process and have it beat whatever the individual developer happens
     to have installed globally.
+
+    The steps are the result of the call. They used to be put into the system
+    prompt: a local model then read everything from the start again, minutes in
+    a long chat, and the skill stayed there for every other chat until the app
+    was closed.
     """
     from .config import config_dir
-    from .project_scope import describe_skills, find_skill, project_dir
+    from .project_scope import describe_skills, find_skill, parse_front_matter, project_dir
 
     op = args.get("op", "use")
-    name = args.get("name", "")
-    skills_dir = config_dir() / "skills"
-    skills_dir.mkdir(parents=True, exist_ok=True)
-
+    name = str(args.get("name") or "").strip()
+    found = describe_skills(ctx.root)
+    bases = (project_dir(ctx.root) / "skills", config_dir() / "skills")
     if op == "list":
-        found = describe_skills(ctx.root)
         if not found:
             return (
-                "(no skills installed; drop *.md files in "
-                + str(project_dir(ctx.root) / "skills")
-                + " for this project, or "
-                + str(skills_dir)
-                + " for every project)"
+                f"(no skills installed; drop *.md files in {bases[0]} for this project, "
+                f"or {bases[1]} for every project)"
             )
         return "\n".join(
             f"- {skill_name}  ({origin})" + (f" — {summary}" if summary else "")
             for skill_name, origin, summary in found
         )
-
-    if not name:
-        return "ERROR: skill name required"
-    candidate = find_skill(ctx.root, name)
+    if op not in ("get", "use"):
+        return f"ERROR: unknown op '{op}' (use, get or list)"
+    path = find_skill(ctx.root, name)
+    if path is None:
+        names = ", ".join(skill_name for skill_name, _origin, _summary in found)
+        problem = f"no skill '{name}'" if name else "skill name required"
+        return f"ERROR: {problem}; " + (f"there are: {names}" if names else "there are none")
+    folder = path.parent if path.parent not in bases else None
+    if folder and args.get("file"):
+        return _truncate(text_files.load(_resolve_contained(str(args["file"]), folder))[0])
+    text = text_files.decode(path.read_bytes())
     if op == "get":
-        if not candidate:
-            return f"ERROR: no skill '{name}'"
-        return _truncate(text_files.decode(candidate.read_bytes()))
-    if op == "use":
-        if not candidate:
-            return f"ERROR: no skill '{name}'"
-        engine = getattr(ctx, "engine", None)
-        if engine is None:
-            return "ERROR: engine not available"
-        body = text_files.decode(candidate.read_bytes())
-        if not engine.messages or engine.messages[0].get("role") != "system":
-            # Nothing to attach to — reporting OK here made an attach that
-            # never happened look successful.
-            return "ERROR: no system prompt to attach the skill to"
-        attached = getattr(engine, "attached_skills", None)
-        if attached is None:
-            # An engine without the field is an embedder's own object; fall back
-            # to the old in-place append rather than refusing outright.
-            marker = f"=== SKILL: {name} ==="
-            if marker in (engine.messages[0].get("content") or ""):
-                return f"OK: skill '{name}' is already attached"
-            engine.messages[0]["content"] += f"\n\n{marker}\n{body}"
-            return f"OK: skill '{name}' attached ({len(body)} chars)"
-        if any(existing == name for existing, _body in attached):
-            return f"OK: skill '{name}' is already attached"
-        attached.append((name, body))
-        # Rebuild rather than append, so the skill is in the prompt the same way
-        # it will be after any later refresh.
-        engine.refresh_system_prompt()
-        return f"OK: skill '{name}' attached ({len(body)} chars)"
-    return f"ERROR: unknown op '{op}'"
+        return _truncate(text, MAX_SKILL_CHARS)
+    out = f"OK: these are the steps of '{name}'. Follow them for this task.\n\n"
+    out += _truncate(parse_front_matter(text)[1].strip(), MAX_SKILL_CHARS)
+    if folder:
+        files = (f.relative_to(folder) for f in folder.rglob("*") if f != path and f.is_file())
+        shown = (f.as_posix() for f in files if not any(p[0] in "._" for p in f.parts))
+        if others := sorted(itertools.islice(shown, 40)):
+            out += (
+                f"\n\nThis skill also has these files in {folder.as_posix()} (read one with "
+                f"op=get and file=): {', '.join(others)}"
+            )
+    return out
 
 
 def _memory_scope(args: dict, ctx: ToolContext):
@@ -3820,15 +3810,6 @@ def t_skill_save(args: dict, ctx: ToolContext) -> str:
     name = path.parent.name if path.name == _skills.SKILL_FILE else path.stem
     if action == "unchanged":
         return f"OK: skill '{name}' is already up to date"
-    # A skill attached this session is refreshed in place, so the fix applies now.
-    engine = getattr(ctx, "engine", None)
-    attached = getattr(engine, "attached_skills", None)
-    if engine is not None and attached:
-        body = path.read_text(encoding="utf-8", errors="replace")
-        for i, (existing, _body) in enumerate(attached):
-            if existing == name:
-                attached[i] = (name, body)
-                engine.refresh_system_prompt()
     verb = "saved new" if action == "created" else "updated"
     return f"OK: {verb} skill '{name}' at {path}. Future sessions will list it."
 
@@ -5313,12 +5294,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "skill",
-            "description": "Manage and apply skills (markdown bundles in ~/.config/cagentic/skills/). op: list | get | use.",
+            "description": "Skills are written-down steps for a kind of task. op=use gives you the steps to follow, op=get the whole file (to change it, or with file= another file of it), op=list the names.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["list", "get", "use"]},
+                    "op": {"type": "string", "enum": ["use", "get", "list"]},
                     "name": {"type": "string"},
+                    "file": {"type": "string"},
                 },
             },
         },

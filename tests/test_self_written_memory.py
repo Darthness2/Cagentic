@@ -383,22 +383,106 @@ def test_retiring_a_skill_keeps_a_copy(tmp_path) -> None:
     assert any("old-way" in p.name for p in (skills.user_skills_dir() / ".history").iterdir())
 
 
-def test_a_fixed_skill_applies_at_once_when_already_loaded(tmp_path) -> None:
+def test_a_skill_is_loaded_for_this_chat_and_no_other(tmp_path) -> None:
+    """It went into the system prompt and stayed there for every chat until the app was closed."""
     state = _state(tmp_path)
     engine = QueryEngine(_Client([]), state, "m", stream=False)
     desc = "Cut a release of Cagentic. Use when asked to release or publish a version."
     skills.save_skill("release", desc, _STEPS, workspace=state.workspace)
-    assert dispatch("skill", {"op": "use", "name": "release"}, _ctx(state, engine)).startswith("OK")
-    dispatch(
-        "skill_save",
-        {
-            "name": "release",
-            "description": desc,
-            "instructions": _STEPS + "4. Watch CI go green.\n",
-        },
-        _ctx(state, engine),
-    )
-    assert "Watch CI go green" in engine.messages[0]["content"]
+    out = dispatch("skill", {"op": "use", "name": "release"}, _ctx(state, engine))
+    assert out.startswith("OK") and _STEPS.strip() in out
+    assert "author: cagentic" not in out  # what the file says about itself is not a step
+    assert _STEPS.strip() not in engine.messages[0]["content"]
+    # Fixed in the same chat, it is the fixed one that the next call gives.
+    fixed = _STEPS + "4. Watch CI go green.\n"
+    skills.save_skill("release", desc, fixed, workspace=state.workspace)
+    again = dispatch("skill", {"op": "use", "name": "release"}, _ctx(state, engine))
+    assert "Watch CI go green" in again
+
+
+def test_using_a_skill_does_not_ask_first(tmp_path) -> None:
+    """Every use of a skill Cagentic had written for itself came with "Use a skill: approve?"."""
+    state = _state(tmp_path)
+    use = {"op": "use", "name": "release"}
+    assert can_use_tool("skill", use, state, _ask)[0]
+    assert can_use_tool("skill", use, state, auto_deny_resolver)[0]  # a helper can use one too
+    state.update(plan_mode=True)
+    assert can_use_tool("skill", use, state, _ask)[0]
+
+
+def test_a_persons_skill_is_never_replaced_without_asking(tmp_path) -> None:
+    """ "Release Checklist" passed for a name that would be refused, and was then filed as
+    release-checklist, over the person's own."""
+    state = _state(tmp_path)
+    folder = skills.user_skills_dir()
+    folder.mkdir(parents=True)
+    (folder / "release-checklist.md").write_text("My own steps", encoding="utf-8")
+    (folder / "Haftalık Rapor.md").write_text("Kendi adımlarım", encoding="utf-8")
+    for name in ("Release Checklist", "release_checklist", "RELEASE.CHECKLIST", "haftalık-rapor"):
+        assert not can_use_tool("skill_save", {"name": name}, state, _ask)[0], name
+    # Approved, it changes that file and doesn't put a second one beside it.
+    desc = "The weekly report. Use when the week is over and the report is due."
+    path, action = skills.save_skill("haftalik-rapor", desc, _STEPS, workspace=state.workspace)
+    assert (path, action) == (folder / "Haftalık Rapor.md", "updated")
+    assert "author: you" in path.read_text(encoding="utf-8")
+
+
+def test_a_skill_of_the_project_is_not_fixed_where_nobody_looks(tmp_path) -> None:
+    ws = _state(tmp_path).workspace
+    desc = "Cut a release of Cagentic. Use when asked to release or publish a version."
+    shared, _ = skills.save_skill("release", desc, _STEPS, workspace=ws, scope="project")
+    with pytest.raises(skills.SkillRefused, match="scope='project'"):
+        skills.save_skill("release", desc, _STEPS + "4. Watch CI.\n", workspace=ws)
+    assert skills.save_skill(
+        "release", desc, _STEPS + "4. Watch CI.\n", workspace=ws, scope="project"
+    ) == (shared, "updated")
+
+
+@pytest.mark.parametrize(
+    "name, filed_as",
+    [
+        ("Haftalık Rapor", "haftalık-rapor"),
+        ("Еженедельный отчёт", "еженедельный-отчёт"),
+        ("con", "note-con"),
+        ("prepare the weekly review for the whole team and send it round", None),
+    ],
+)
+def test_a_skill_can_have_any_name(tmp_path, name, filed_as) -> None:
+    """A refused name costs a local model minutes: it writes the whole skill once more."""
+    ws = _state(tmp_path).workspace
+    desc = "Something worked out once. Use it when it comes up again. " + "More about it. " * 20
+    path, _ = skills.save_skill(name, desc, _STEPS, workspace=ws)
+    assert filed_as is None or path.parent.name == filed_as
+    assert find_skill(ws, path.parent.name) == path
+    ((_name, _origin, summary),) = describe_skills(ws)
+    assert summary.startswith("Something worked out once.") and len(summary) <= 240
+
+
+def test_a_deleted_skill_is_kept_with_everything_that_was_in_it(tmp_path) -> None:
+    ws = _state(tmp_path).workspace
+    desc = "Fill in a form. Use when somebody sends one that has to go back."
+    path, _ = skills.save_skill("forms", desc, _STEPS, workspace=ws)
+    (path.parent / "scripts").mkdir()
+    (path.parent / "scripts" / "fill.py").write_text("print()", encoding="utf-8")
+    kept = skills.delete_skill("forms")
+    assert find_skill(ws, "forms") is None and not path.parent.exists()
+    assert (kept / "scripts" / "fill.py").is_file()
+
+
+def test_the_other_files_of_a_skill_can_be_read(tmp_path) -> None:
+    """Skills made for other assistants come as a folder, and their steps say "see forms.md"."""
+    state = _state(tmp_path)
+    folder = skills.user_skills_dir() / "pdf"
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text("---\nname: pdf\n---\nSee forms.md.", encoding="utf-8")
+    (folder / "forms.md").write_text("Fill the fields in order.", encoding="utf-8")
+    (tmp_path / "secret.txt").write_text("nobody's business", encoding="utf-8")
+    out = dispatch("skill", {"name": "pdf"}, _ctx(state))
+    assert "See forms.md." in out and out.rstrip().endswith("forms.md")
+    more = {"op": "get", "name": "pdf", "file": "forms.md"}
+    assert dispatch("skill", more, _ctx(state)) == "Fill the fields in order."
+    more["file"] = "../../../../secret.txt"
+    assert dispatch("skill", more, _ctx(state)).startswith("ERROR")
 
 
 # -- background learning --------------------------------------------------------------------

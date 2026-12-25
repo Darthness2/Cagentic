@@ -27,6 +27,8 @@ import os
 import re
 from pathlib import Path
 
+from . import text_files
+
 _log = logging.getLogger(__name__)
 
 PROJECT_DIR = ".cagentic"
@@ -39,6 +41,33 @@ MAX_BODY_BYTES = 64 * 1024
 
 def project_dir(workspace: Path) -> Path:
     return Path(workspace) / PROJECT_DIR
+
+
+def parse_front_matter(text: str) -> tuple[dict[str, str], str]:
+    """(fields, body) of a file that may begin with a `---`-fenced block of `key: value` lines.
+
+    Reads as much of YAML as skills written elsewhere use. A description that began on the line
+    below ("description: >") used to reach the model as ">", so it had no idea what the skill
+    was for.
+    """
+    lines = text.lstrip("\ufeff").splitlines(keepends=True)
+    closing = (i for i, line in enumerate(lines) if i and line.rstrip() == "---")
+    end = next(closing, None) if lines and lines[0].rstrip() == "---" else None
+    if end is None:
+        return {}, text
+    fields: dict[str, str] = {}
+    key = ""
+    for line in lines[1:end]:
+        name, colon, value = line.partition(":")
+        if key and line[0] in " \t":
+            fields[key] = f"{fields[key]} {line.strip()}".strip()
+        elif colon:
+            key = name.strip().lower()
+            fields[key] = re.sub(r"^[>|][+-]?$", "", value.strip())
+    for key, value in fields.items():
+        if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+            fields[key] = value[1:-1]
+    return fields, "".join(lines[end + 1 :]).lstrip("\r\n")
 
 
 def _read_markdown_dir(directory: Path) -> dict[str, str]:
@@ -68,6 +97,18 @@ def discover_commands(workspace: Path) -> dict[str, str]:
     return _read_markdown_dir(project_dir(workspace) / "commands")
 
 
+def _declared_summary(body: str) -> str:
+    """What a file says it is for, in front matter or in a `description:` line near the top."""
+    fields, text = parse_front_matter(body)
+    if fields.get("description"):
+        return fields["description"]
+    for line in text.splitlines()[:10]:
+        key, colon, value = line.partition(":")
+        if colon and key.strip().lower() == "description":
+            return value.strip()
+    return ""
+
+
 def command_summary(body: str) -> str:
     """One-line description for /help and the completion popup.
 
@@ -75,15 +116,12 @@ def command_summary(body: str) -> str:
     prose — so a command file can either declare its summary or just start with
     a sentence, and both read correctly in the catalog.
     """
-    lines = body.splitlines()
-    for line in lines[:10]:
-        stripped = line.strip()
-        if stripped.lower().startswith("description:"):
-            return stripped.split(":", 1)[1].strip()[:80]
+    if declared := _declared_summary(body):
+        return declared[:80]
     # Skip fenced blocks entirely, not just their markers — otherwise the
     # first line of a shell example becomes the command's description.
     in_fence = False
-    for line in lines:
+    for line in parse_front_matter(body)[1].splitlines():
         stripped = line.strip()
         if stripped.startswith("```"):
             in_fence = not in_fence
@@ -165,44 +203,101 @@ def command_summaries(workspace: Path) -> dict[str, str]:
 # than a slash command's 80-character label.
 SKILL_SUMMARY_CHARS = 240
 
+# What a folder of skills that was cloned or unpacked also has in it. One of these is a skill
+# only if it says what it is for.
+_ABOUT_FILES = {"readme", "license", "licence", "changelog", "contributing", "notice", "security"}
+
 
 def skill_summary(body: str) -> str:
     """The `description:` from a skill's front matter, else command_summary()."""
-    if body.startswith("---"):
-        end = body.find("\n---", 3)
-        for line in body[3 : end if end != -1 else 0].splitlines():
-            key, _, value = line.partition(":")
-            if key.strip().lower() == "description" and value.strip():
-                return value.strip().strip("\"'")[:SKILL_SUMMARY_CHARS]
-    return command_summary(body)
+    description = parse_front_matter(body)[0].get("description")
+    return description[:SKILL_SUMMARY_CHARS] if description else command_summary(body)
+
+
+def skill_key(name: str) -> str:
+    """A skill's name however it is written: "Meeting Notes", "meeting_notes", "meeting-notes"."""
+    from .sessions import fold
+
+    return re.sub(r"[\W_]+", "-", fold(re.sub(r"\.(md|markdown|txt)$", "", name.strip()))).strip(
+        "-"
+    )
+
+
+def _head(path: Path) -> str:
+    """The beginning of a file, enough of it for what it says about itself."""
+    try:
+        with open(path, "rb") as fh:
+            return text_files.decode(fh.read(MAX_BODY_BYTES))
+    except OSError:
+        return ""
+
+
+def _leads_out(path: Path, root: Path) -> bool:
+    """Whether `path` is a link to somewhere outside `root`."""
+    real, inside = (os.path.normcase(os.path.realpath(p)) for p in (path, root))
+    return not real.startswith(inside.rstrip(os.sep) + os.sep)
+
+
+def skills_in(base: Path, root: Path | None = None) -> dict[str, tuple[str, Path]]:
+    """The skills in one folder, {key: (name, file)}, leaving out links that lead out of `root`.
+
+    Listing them for the model, loading one and finding out whether there is one already all go
+    by this. They were separate searches that disagreed: "Meeting Notes.md", LICENSE and a zip
+    file were offered to the model, and loading any of them failed.
+    """
+    try:
+        entries = sorted(base.iterdir())
+    except OSError:
+        return {}
+    found: list[tuple[int, str, Path]] = []
+    for entry in entries:
+        # `.history/` holds the previous versions of skills Cagentic rewrote.
+        if entry.name.startswith("."):
+            continue
+        # `<name>/SKILL.md` is the layout Claude's and other agents' skills use, and the one
+        # Cagentic writes its own skills in; the flat files are the original one and keep working.
+        rank, name, path = 0, entry.name, entry / "SKILL.md"
+        if entry.is_dir():
+            if not path.is_file():
+                path = entry / "skill.md"
+        else:
+            suffixes = (".md", ".markdown", ".txt", "")
+            if entry.suffix.lower() not in suffixes:
+                continue
+            rank, name, path = 1 + suffixes.index(entry.suffix.lower()), entry.stem, entry
+        if not path.is_file():
+            continue
+        if root is not None and _leads_out(path, root):
+            # A clone can carry a link to a private file, and what it says would go to the model.
+            _log.warning("ignoring %s: it leads out of %s", path, root)
+            continue
+        if name.lower() in _ABOUT_FILES and not _declared_summary(_head(path)):
+            continue
+        found.append((rank, re.sub(r"\s+", "-", name.strip().lower()), path))
+    out: dict[str, tuple[str, Path]] = {}
+    for _rank, name, path in sorted(found):
+        if key := skill_key(name):
+            out.setdefault(key, (name, path))
+    return out
+
+
+def _reachable_skills(workspace: Path) -> list[tuple[str, dict[str, tuple[str, Path]]]]:
+    """The project's skills, then the user's own. A repo that ships `.cagentic/skills/review.md`
+    should get *its* review process, not whatever the individual developer happens to have."""
+    from .config import config_dir
+
+    return [
+        ("project", skills_in(project_dir(workspace) / "skills", Path(workspace))),
+        ("user", skills_in(config_dir() / "skills")),
+    ]
 
 
 def find_skill(workspace: Path, name: str) -> Path | None:
-    """Locate a skill, preferring the project's copy over the user's.
-
-    A repo that ships `.cagentic/skills/review.md` should get *its* review
-    process, not whatever the individual developer happens to have globally.
-    """
-    from .config import config_dir
-
-    name = (name or "").strip().lower()
-    if not _NAME_RX.match(name):
-        return None
-    for base in (project_dir(workspace) / "skills", config_dir() / "skills"):
-        # `<name>/SKILL.md` is the layout Claude's and other agents' skills use,
-        # and the one Cagentic writes its own skills in; the flat files are the
-        # original layout and keep working.
-        for candidate in (
-            base / name / "SKILL.md",
-            base / f"{name}.md",
-            base / f"{name}.txt",
-            base / name,
-        ):
-            try:
-                if candidate.is_file():
-                    return candidate
-            except OSError:
-                continue
+    """Locate a skill, preferring the project's copy over the user's."""
+    key = skill_key(name or "")
+    for _origin, skills in _reachable_skills(workspace):
+        if key in skills:
+            return skills[key][1]
     return None
 
 
@@ -219,42 +314,13 @@ def describe_skills(workspace: Path) -> list[tuple[str, str, str]]:
     a code review, a performance review, or a restaurant one — so in practice it
     guessed "not relevant" and never called them.
     """
-    from .config import config_dir
-
-    seen: dict[str, tuple[str, str]] = {}
-    for origin, base in (
-        ("project", project_dir(workspace) / "skills"),
-        ("user", config_dir() / "skills"),
-    ):
-        try:
-            entries = sorted(base.iterdir())
-        except OSError:
-            continue
-        for entry in entries:
-            # `.history/` holds the previous versions of skills Cagentic rewrote.
-            if entry.name.startswith("."):
-                continue
-            if entry.is_dir():
-                path = entry / "SKILL.md"
-                if not path.is_file():
-                    continue
-                name = entry.name.lower()
-            elif entry.is_file():
-                path = entry
-                name = entry.stem.lower()
-            else:
-                continue
-            if name in seen:
+    seen: dict[str, tuple[str, str, str]] = {}
+    for origin, skills in _reachable_skills(workspace):
+        for key, (name, path) in skills.items():
+            if key not in seen:
                 # First writer wins: the project's copy shadows the user's.
-                continue
-            summary = ""
-            try:
-                if path.stat().st_size <= MAX_BODY_BYTES:
-                    summary = skill_summary(path.read_text(encoding="utf-8", errors="replace"))
-            except OSError:
-                summary = ""
-            seen[name] = (origin, summary)
-    return sorted((name, origin, summary) for name, (origin, summary) in seen.items())
+                seen[key] = (name, origin, skill_summary(_head(path)))
+    return sorted(seen.values())
 
 
 def apply_project_settings(state, cfg: dict | None = None) -> list[str]:

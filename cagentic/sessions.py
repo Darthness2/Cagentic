@@ -29,6 +29,7 @@ from . import reasoning, storage
 from .config import config_dir
 from .fmt import fmt_ago
 from .services import transcript
+from .services.compact import is_turn_start
 
 logger = logging.getLogger(__name__)
 
@@ -81,24 +82,24 @@ def make(
 
 def derive_title(messages: list[dict]) -> str:
     """The first words of a chat: its name until a model gives it one, or for good when none does."""
-    for m in messages:
-        if m.get("role") == "user":
-            # What the person wrote, without the text of attached files.
-            shown = m.get("_display_content")
-            raw = shown if isinstance(shown, str) else m.get("content")
-            # Content may be a list (tool/assistant payloads), not a str —
-            # coerce so re.sub / slicing don't blow up.
-            text = ("" if raw is None else str(raw)).strip()
-            # An attached file is written as its path in the workspace; its name says enough.
-            text = _MENTION_RX.sub(lambda at: re.split(r"[\\/]", at[1] or at[2])[-1], text)
-            text = re.sub(r"\s+", " ", text).strip()
-            if len(text) > _TITLE_CHARS:
-                cut = text[:_TITLE_CHARS]
-                if text[_TITLE_CHARS] != " " and " " in cut[_TITLE_CHARS // 2 :]:
-                    cut = cut.rsplit(" ", 1)[0]
-                text = cut.rstrip() + "…"
-            return text or "untitled"
-    return "untitled"
+    asked = [m for m in messages if m.get("role") == "user"]
+    # "/skill" in the terminal puts the steps of a skill in front of the first question.
+    m = next((m for m in asked if is_turn_start(m)), asked[0] if asked else {})
+    # What the person wrote, without the text of attached files.
+    shown = m.get("_display_content")
+    raw = shown if isinstance(shown, str) else m.get("content")
+    # Content may be a list (tool/assistant payloads), not a str —
+    # coerce so re.sub / slicing don't blow up.
+    text = ("" if raw is None else str(raw)).strip()
+    # An attached file is written as its path in the workspace; its name says enough.
+    text = _MENTION_RX.sub(lambda at: re.split(r"[\\/]", at[1] or at[2])[-1], text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > _TITLE_CHARS:
+        cut = text[:_TITLE_CHARS]
+        if text[_TITLE_CHARS] != " " and " " in cut[_TITLE_CHARS // 2 :]:
+            cut = cut.rsplit(" ", 1)[0]
+        text = cut.rstrip() + "…"
+    return text or "untitled"
 
 
 def save(session: dict, *, touch: bool = True) -> Path:

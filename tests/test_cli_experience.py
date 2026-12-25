@@ -176,6 +176,35 @@ def test_terminal_model_command_resolves_short_words(tmp_path, monkeypatch, caps
     assert "switched to qwen3.8:27b" in output
 
 
+def test_a_skill_loaded_by_hand_reaches_the_model(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    folder = tmp_path / ".cagentic" / "skills"
+    folder.mkdir(parents=True)
+    (folder / "review.md").write_text("description: how we review\n\nRead the tests first.\n")
+    agent = Agent(_ModelClient(), "llama3.2:3b", tmp_path, stream=False)
+    sent: list[list[dict]] = []
+
+    def chat(model, messages, **_kw):
+        sent.append(messages)
+        return {"role": "assistant", "content": "ok"}
+
+    monkeypatch.setattr(agent.engine.client, "chat", chat, raising=False)
+    saved: list[dict] = []
+    monkeypatch.setattr(cli.sessions, "save", lambda session, **_: saved.append(session))
+    monkeypatch.setattr(
+        cli, "Prompt", lambda: _ScriptedPrompt("/skill Review", "look at my change", "/quit")
+    )
+
+    assert cli.repl(agent, {}) == 0
+    assert "Read the tests first." in str(sent[0])
+    assert "Read the tests first." not in str(sent[0][0])  # not in the system prompt
+    assert "loaded 'Review'" in capsys.readouterr().out
+    # The chat is called after the question and shows only that.
+    messages = agent.engine.messages
+    assert cli.sessions.derive_title(messages) == "look at my change"
+    assert cli.sessions.spoken(messages) == [("user", "look at my change"), ("assistant", "ok")]
+
+
 def test_gateway_model_commands_use_the_same_numbered_selector(tmp_path, monkeypatch):
     gateway = _gateway(tmp_path, monkeypatch, client=_ModelClient())
     monkeypatch.setattr(gateway, "set_model", lambda model: {"model": model})

@@ -801,6 +801,10 @@ Working on code:
 """
 
 
+# A whole collection of skills dropped into the folder would take more room than the chat.
+_SKILL_LIST_CHARS = 6000
+
+
 def _skills_section(workspace: Path) -> str:
     """Tell the model which skills it can load, and that it can write its own.
 
@@ -818,12 +822,21 @@ def _skills_section(workspace: Path) -> str:
         found = []
     out = ""
     if found:
-        lines = "\n".join(
-            f"- {name}: {summary}" if summary else f"- {name}" for name, _origin, summary in found
-        )
+        listed: list[str] = []
+        room = _SKILL_LIST_CHARS
+        # The project's own first, in case not all of them fit.
+        for name, _origin, summary in sorted(found, key=lambda skill: skill[1] != "project"):
+            line = f"- {name}: {summary}" if summary else f"- {name}"
+            room -= len(line)
+            if room < 0:
+                more = len(found) - len(listed)
+                listed.append(f'- {more} more; `skill` with op="list" names them')
+                break
+            listed.append(line)
+        lines = "\n".join(listed)
         out = (
-            '\n\nSkills available (load one with the `skill` tool, op="use", BEFORE starting '
-            "a task it fits; its instructions then apply for the rest of the session):\n" + lines
+            '\n\nSkills available (when a task fits one, load it with the `skill` tool, op="use", '
+            "BEFORE you start, and follow the steps it gives you):\n" + lines
         )
     return out + _SKILL_WRITING
 
@@ -1657,9 +1670,6 @@ class QueryEngine:
         # that belongs to a project.
         self.project_system_prompt: str = ""
         self.project_context: str = ""
-        # (name, body) per skill loaded this session. Must exist before the
-        # first _system_content(), which rebuilds the prompt from it.
-        self.attached_skills: list[tuple[str, str]] = []
         # Background learning (learn.py). Sub-agents and routines switch it off:
         # what a helper read on the user's behalf is not something the user said.
         self.learning: bool = True
@@ -2029,13 +2039,6 @@ class QueryEngine:
             window=self.context_window(ask=False),
             settle=self._as_the_chat_began,
         )
-        # Rebuilt from the list, not carried in the string. A skill used to be
-        # concatenated onto messages[0] by the tool, and refresh_system_prompt
-        # replaces that content wholesale — so entering plan mode, changing
-        # /effort or switching model silently detached whatever was loaded,
-        # with no message and no way for the model to notice.
-        for name, body in self.attached_skills:
-            prompt += f"\n\n=== SKILL: {name} ===\n{body}"
         if self.project_system_prompt:
             prompt += "\n\n=== PROJECT INSTRUCTIONS ===\n" + self.project_system_prompt
         if self.project_context:
