@@ -9,6 +9,8 @@ started in each of those states and asked for what the page asks.
 from __future__ import annotations
 
 import contextlib
+import errno
+import http.server
 import json
 import socket
 import threading
@@ -20,7 +22,7 @@ from pathlib import Path
 import pytest
 import requests
 
-from cagentic import cli, command_utils, config, desktop, sessions, tuning
+from cagentic import cli, command_utils, config, desktop, gateway, sessions, tuning
 
 GETS = (
     "/api/bootstrap",
@@ -377,3 +379,49 @@ def test_an_impossible_ollama_address_is_named_until_it_is_corrected(tmp_path):
         app.ask("/api/settings", {"ollama_host": "http://localhost:11434"})
     with the_app(tmp_path, "qwen3:8b") as app:
         assert app.gateway.start_problem == ""
+
+
+def test_ports_that_cannot_be_used_do_not_keep_the_app_from_opening(tmp_path, monkeypatch):
+    """Windows keeps blocks of 100 ports for itself (Hyper-V, WSL), and says "access denied"
+    about them. Only "in use" was tried again on the next port."""
+    refused = []
+
+    class Reserved(gateway._GatewayHTTPServer):
+        def __init__(self, address, handler) -> None:
+            if address[1]:
+                refused.append(address[1])
+                raise PermissionError(errno.EACCES, "access denied")
+            super().__init__(address, handler)
+
+    monkeypatch.setattr(gateway, "_GatewayHTTPServer", Reserved)
+    write_config(gateway={"port": 8700})
+    with the_app(tmp_path) as app:
+        assert app.ask("/api/bootstrap")[0] == 200
+        assert app.gateway.port not in refused
+        assert app.gateway.url().endswith(f":{app.gateway.port}")
+    assert refused == list(range(8700, 8721))
+
+
+def test_a_port_another_program_listens_on_is_never_shared_with_it(tmp_path):
+    """On Windows, SO_REUSEADDR lets two programs listen on the same port, and then the window can
+    show the other one's page."""
+    with http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler) as other:
+        write_config(gateway={"port": other.server_port})
+        with the_app(tmp_path) as app:
+            assert app.gateway.port != other.server_port
+            assert app.ask("/api/bootstrap")[0] == 200
+
+
+def test_a_port_that_is_taken_and_must_be_used_is_said_in_words(tmp_path):
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        port = other.getsockname()[1]
+        write_config(gateway={"port": port, "auto_port": False})
+        result: dict = {}
+        options = cli.RuntimeOptions(
+            mode="desktop", cwd=tmp_path / "work", on_gateway=pytest.fail, result=result
+        )
+        assert cli._run_runtime(options) == 1
+    assert result["error"].startswith(f"Another program on this computer uses port {port}")
+    assert "Errno" not in result["error"]

@@ -29,6 +29,8 @@ import math
 import os
 import re
 import secrets
+import socket
+import socketserver
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -296,8 +298,18 @@ def _visible_user_indices(messages: list[dict]) -> list[int]:
 
 
 class _GatewayHTTPServer(ThreadingHTTPServer):
-    # Makes a quick stop/start reliable when the old listener is in TIME_WAIT.
-    allow_reuse_address = True
+    # Makes a quick stop/start reliable when the old listener is in TIME_WAIT. Windows doesn't need
+    # that, and the option means something else there: two programs may listen on the same port,
+    # and which of them answers the window is left to chance.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if (exclusive := getattr(socket, "SO_EXCLUSIVEADDRUSE", None)) is not None:  # Windows
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        # Not HTTPServer's, which looks this computer up by name first. Where the network's name
+        # server is slow that takes seconds, with the window waiting, for a name nobody uses.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = str(self.server_address[0]), self.server_address[1]
 
 
 class _ClientGone(Exception):
@@ -763,7 +775,10 @@ class Gateway:
             or not isinstance(self.requested_port, int)
             or not 1 <= self.requested_port <= 65535
         ):
-            self.error = f"invalid gateway port {self.requested_port!r}; expected 1-65535"
+            self.error = (
+                f"The port in Cagentic's settings, {self.requested_port!r}, isn't one: "
+                "it has to be a number from 1 to 65535."
+            )
             return False
         # Loopback by default — the gateway exposes the full assistant
         # (shell, files, browser, MCP). LAN binding is an explicit opt-in
@@ -776,27 +791,34 @@ class Gateway:
         ports = [self.requested_port]
         if auto_port:
             ports.extend(range(self.requested_port + 1, min(65535, self.requested_port + 20) + 1))
+            # Windows keeps whole blocks of a hundred for itself (Hyper-V, WSL) and refuses all of
+            # them, so in the end whichever one is free.
+            ports.append(0)
         server = None
-        last_error: OSError | None = None
+        taken = False
         for candidate in ports:
             try:
                 server = _GatewayHTTPServer((bind, candidate), _Handler)
                 self.port = int(server.server_address[1])
                 break
             except OSError as e:
-                last_error = e
-                if e.errno not in (errno.EADDRINUSE, 48, 98, 10048):
-                    break
+                _log.info("port %s can't be used: %s", candidate, e)
+                if candidate == self.requested_port:
+                    taken = e.errno in (errno.EADDRINUSE, 48, 98, 10048)
         if server is None:
-            detail = last_error or "no available port"
-            self.error = f"could not bind {bind}:{self.requested_port} ({detail})"
+            self.error = (
+                f"Another program on this computer uses port {self.requested_port}, the only one "
+                "Cagentic may take by its settings. Close that program, then try again."
+                if taken
+                else "Cagentic couldn't open a connection to its own window. A security program "
+                "on this computer may be blocking it. The log file has the details."
+            )
             return False
         self.error = None
         self.port_fallback = self.port != self.requested_port
         if self.port_fallback:
-            self.start_notice = (
-                f"port {self.requested_port} was already in use; started on {self.port} instead"
-            )
+            why = "was already in use" if taken else "can't be used on this computer"
+            self.start_notice = f"port {self.requested_port} {why}; started on {self.port} instead"
         else:
             self.start_notice = None
         server.gateway = self  # type: ignore[attr-defined]

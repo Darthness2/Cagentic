@@ -383,7 +383,8 @@ menu to have it there from login.
 It runs its own conversation (separate from the terminal session) but shares
 your notes, reminders, and connected services. The port is `gateway.port` in
 config (default `8700`), loopback only unless LAN mode is on. If that port is
-busy it tries the next 20; set `gateway.auto_port` to `false` to fail instead.
+busy it tries the next 20, then any free one; set `gateway.auto_port` to `false`
+to fail instead.
 
 Type `/help` in its composer for its focused command list. Chat saving is
 automatic, and the message **resend**, **edit**, and **delete** controls
