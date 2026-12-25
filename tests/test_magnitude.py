@@ -223,6 +223,21 @@ def test_what_went_wrong_is_said_in_words_for_people(server, raw, message, code,
         assert not told.value.retry  # by itself: that would load the model once more, unseen
 
 
+def test_a_load_can_take_as_long_as_another_models_answer_and_be_called_off(monkeypatch, tmp_path):
+    # Its command returns only then. After 60 s that was "Magnitude took too long to answer".
+    script = tmp_path / "magnitude.py"
+    script.write_text("import time, sys\ntime.sleep(0 if 'context' in sys.argv else 30)", "utf-8")
+    monkeypatch.setattr(magnitude, "executable", lambda: sys.executable)
+    run = magnitude.Engine._run
+    monkeypatch.setattr(
+        magnitude.Engine, "_run", lambda self, *a, **k: run(self, str(script), *a, **k)
+    )
+    began, looks = time.monotonic(), iter([True, True, False])
+    with pytest.raises(magnitude.MagnitudeError):
+        magnitude.engine.act("load", MODEL, lambda: next(looks, False))
+    assert 0.4 < time.monotonic() - began < 10
+
+
 def test_a_load_that_failed_says_the_same(cli):
     failed = {
         "code": "worker_exited",
@@ -396,6 +411,8 @@ def cli(monkeypatch):
     def start(command, **_k):
         process = _Process()
         process.wait = lambda timeout=None: run(command).returncode
+        process.communicate = lambda timeout=None: (run(command).stdout, b"")
+        process.returncode = 0
         return process
 
     monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")

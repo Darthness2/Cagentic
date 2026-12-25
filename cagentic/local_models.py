@@ -546,6 +546,9 @@ class Memory:
                     return
             if op.get("state") != "loading":
                 self._begin(model, "loading", self._load)
+                # Nothing listed: it isn't running. A message says at once what it waits for, and
+                # said "Loading" for a second before "Starting Magnitude".
+                self._ops[model].setdefault("waits_for", "" if listed else "engine")
 
     def _load(self, model: str, op: dict) -> None:
         engine, error, code = magnitude.engine, "", "other"
@@ -564,7 +567,7 @@ class Memory:
                     raise OllamaUnreachableError(engine.trouble)
                 if hold(""):
                     op["asked"] = True
-                    engine.act("load", model)
+                    engine.act("load", model, lambda: op["state"] == "loading")
         except OllamaError as exc:
             error, code = str(exc), exc.code
         except Exception:
@@ -646,6 +649,12 @@ class Memory:
         """Every model in memory or on its way in or out. Never raises, and waits no longer than
         *patience* seconds: what Magnitude said last stands in for an answer that takes longer."""
         listed = magnitude.engine.look(patience).value or []
+        # Outside the lock, because it looks through the chats.
+        writing = any(
+            m["state"] in ("loaded", "unloading") and self._answering(PREFIX + m["id"])
+            for m in (listed if self._ops else ())
+        )
+        leaving = any(m["state"] == "unloading" for m in listed)
         rows: dict[str, dict] = {}
         now = time.monotonic()
         with self._lock:
@@ -675,12 +684,15 @@ class Memory:
                 elif state == "error" and inside:
                     del self._ops[model]  # it came in after all
                 else:
-                    watched = state == "watched"
+                    watched, waits = state == "watched", op.get("waits_for", "")
+                    if state in ("loading", "watched") and not inside and not waits:
+                        # One leaves before the next comes, and finishes its answer first.
+                        waits = "reply" if writing else "room" if leaving else ""
                     row = rows.setdefault(model, blank_row(PREFIX + model))
                     row.update(
                         state="loading" if watched else state,
                         since=round(now - op["began" if watched else "since"]),
-                        waits_for=op.get("waits_for", ""),
+                        waits_for=waits,
                         file_size=_size(model),
                         error=op.get("error", ""),
                         code=op.get("code", ""),

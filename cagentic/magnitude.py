@@ -42,7 +42,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
@@ -192,6 +192,25 @@ def _health(url: str) -> requests.Response | None:
             return r if len(r.content) < 100_000 else None
     except requests.RequestException:
         return None
+
+
+def _finish(
+    line: list[str], timeout: float, wanted: Callable[[], bool]
+) -> subprocess.CompletedProcess[bytes]:
+    """`subprocess.run`, for as long as the outcome is *wanted*."""
+    pipe, deadline = subprocess.PIPE, time.monotonic() + timeout
+    process = subprocess.Popen(  # noqa: S603 - as in `Engine._run`
+        line, stdin=subprocess.DEVNULL, stdout=pipe, stderr=pipe, **_quiet()
+    )
+    while True:
+        try:
+            out, err = process.communicate(timeout=0.25)
+            return subprocess.CompletedProcess(line, process.returncode, out, err)
+        except subprocess.TimeoutExpired:
+            if not wanted() or time.monotonic() > deadline:
+                process.kill()
+                process.communicate()
+                raise
 
 
 def install_command(script: str = "") -> list[str]:
@@ -592,18 +611,24 @@ class Engine:
 
     # -- its command line -----------------------------------------------------
 
-    def _run(self, *args: str, timeout: float = 60.0) -> dict:
+    def _run(
+        self, *args: str, timeout: float = 60.0, wanted: Callable[[], bool] | None = None
+    ) -> dict:
         command = executable()
         if not command:
             raise MagnitudeError("Magnitude isn't installed.")
+        line = [command, *args, "--json"]
         try:
-            done = subprocess.run(  # noqa: S603 - a located binary; ids pass valid_model
-                [command, *args, "--json"],
-                capture_output=True,
-                stdin=subprocess.DEVNULL,
-                timeout=timeout,
-                **_quiet(),
-            )
+            if wanted is not None:
+                done = _finish(line, timeout, wanted)
+            else:
+                done = subprocess.run(  # noqa: S603 - a located binary; ids pass valid_model
+                    line,
+                    capture_output=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=timeout,
+                    **_quiet(),
+                )
         except subprocess.TimeoutExpired as exc:
             raise MagnitudeError("Magnitude took too long to answer. Try again.") from exc
         except OSError as exc:
@@ -621,8 +646,9 @@ class Engine:
             raise _error(str(message or ""), str(error.get("code") or "") if error else "")
         return data if isinstance(data, dict) else {}
 
-    def act(self, action: str, model: str) -> None:
-        """Pull, cancel, load, stop or rm, on one model."""
+    def act(self, action: str, model: str, wanted: Callable[[], bool] | None = None) -> None:
+        """Pull, cancel, load, stop or rm, on one model. A load is over when it isn't *wanted* any
+        more: Magnitude answers it only once the model before has finished what it is writing."""
         if action not in ("pull", "cancel", "load", "stop", "rm"):
             raise ValueError(action)
         if not valid_model(model):
@@ -633,7 +659,8 @@ class Engine:
             self._ours.discard(model)
         try:
             # A pull answers once it is queued, but looks the files up on Hugging Face first.
-            self._run("models", action, model, timeout=180.0 if action == "pull" else 60.0)
+            limit = {"pull": 180.0, "load": 3600.0 if wanted else 60.0}.get(action, 60.0)
+            self._run("models", action, model, timeout=limit, wanted=wanted)
         finally:
             self.changed()
 

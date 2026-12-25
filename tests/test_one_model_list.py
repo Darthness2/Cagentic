@@ -102,7 +102,7 @@ class Engine:
         self.thrown_away.append(model)
         return True
 
-    def act(self, action, model):
+    def act(self, action, model, wanted=None):
         self.asked.append((action, model))
         if action == "pull" and self.refuse:
             raise self.refuse
@@ -743,7 +743,7 @@ class Slow:
     def set(self, state):
         self.engine.shown = [row(state=state, memory=20 * GB)]
 
-    def act(self, action, model):
+    def act(self, action, model, wanted=None):
         self.engine.asked.append((action, model))
         time.sleep(self.takes)
         if self.goes:
@@ -777,7 +777,8 @@ def test_a_load_says_when_it_starts_magnitude_first(gateway, engine, monkeypatch
     monkeypatch.setattr(
         engine, "ensure", lambda: up.wait(5) and setattr(engine, "alive", 1) is None
     )
-    gateway.load_model(BIG)
+    (first,) = gateway.load_model(BIG)[0]["models"]
+    assert first["waits_for"] == "engine"  # at once: a message shows the first thing it hears
     until(lambda: _big_row(gateway)["waits_for"] == "engine")
     up.set()
     until(lambda: engine.asked == [("load", BIG_ID)])
@@ -836,6 +837,37 @@ def test_unload_waits_for_the_reply_that_is_being_written(gateway, engine, monke
     assert _big_row(gateway)["state"] == "unloading" and engine.asked == []
     gateway._end_reply()
     until(lambda: _big_row(gateway) is None)
+
+
+def test_a_load_says_that_it_waits_for_magnitudes_other_model(gateway, engine, monkeypatch):
+    # Magnitude lets a model finish its answer before it brings in the next one, 167 s measured,
+    # and takes the order only then. "Loading … into memory" stood there all that time.
+    other = "hf:unsloth/Other-8B-A1B-GGUF/Other-8B-A1B-Q4_K_M.gguf"
+    over = threading.Event()
+
+    def act(action, model, wanted=None):
+        engine.asked.append((action, model))
+        while action == "load" and wanted() and not over.wait(0.01):
+            pass
+
+    monkeypatch.setattr(engine, "act", act)
+    engine.shown = [row(), row(other, state="loaded")]
+    assert "error" not in gateway.set_model(f"magnitude:{other}")
+    gateway._begin_reply(lambda *a: None)
+    gateway.load_model(BIG)
+    until(lambda: engine.asked == [("load", BIG_ID)])
+    assert _big_row(gateway)["waits_for"] == "reply"
+    engine.shown[1]["state"] = "unloading"  # what it says from then on
+    assert _big_row(gateway)["waits_for"] == "reply"
+    gateway._end_reply()
+    assert _big_row(gateway)["waits_for"] == "room"
+    engine.shown = [row(state="loading")]
+    assert _big_row(gateway)["waits_for"] == ""
+
+    engine.shown = [row(), row(other, state="unloading")]
+    gateway.unload_model(BIG)  # and it can be called off before Magnitude has taken the order
+    until(lambda: engine.asked[-1] == ("stop", BIG_ID) and not gateway.big_memory._ops)
+    assert not over.is_set()
 
 
 def test_a_model_that_magnitude_does_not_free_says_so(gateway, engine, monkeypatch):
