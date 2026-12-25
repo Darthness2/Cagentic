@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import requests
 
-from cagentic import model_memory, ollama_client
+from cagentic import hang_up, model_memory, ollama_client
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.hang_up import Call
@@ -153,7 +153,11 @@ def test_cancel_that_comes_too_late_still_frees_the_model() -> None:
     assert _states(memory) == {}
 
 
-def test_hanging_up_ends_a_request_on_both_sides() -> None:
+@pytest.mark.parametrize("shutting_ends_the_read", [True, False], ids=["posix", "windows"])
+def test_hanging_up_ends_a_request_on_both_sides(monkeypatch, shutting_ends_the_read) -> None:
+    if not shutting_ends_the_read:
+        # A thread that is reading there goes on until the server closes its side.
+        monkeypatch.setattr(hang_up, "_shut", lambda _socket: None)
     server = socket.create_server(("127.0.0.1", 0))
     url = f"http://127.0.0.1:{server.getsockname()[1]}/api/generate"
     call, ended = Call(), threading.Event()
