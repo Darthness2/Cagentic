@@ -70,14 +70,12 @@ class _MCPStub:
 
 class _BrowserStub:
     error = None
-    port = 8765
-    token = "stub-token"
 
-    def is_connected(self) -> bool:
+    def connect(self) -> bool:
         return False
 
-    def auth_failing(self, window: float = 90.0) -> bool:
-        return False
+    def how_to_connect(self) -> dict:
+        return {"connected": False, "note": "", "folder": "/somewhere/extension"}
 
 
 class _ScriptedPrompt:

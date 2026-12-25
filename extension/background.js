@@ -36,7 +36,7 @@ async function pollLoop() {
       let answer = null;
       if (to.token) {
         try {
-          const res = await ask(to, "/next");
+          const res = await askWhoeverIsThere(to, "/next");
           // A wrong key is answered at once, and only the wait here keeps the loop from asking
           // as fast as the computer can. That is what filled the terminal with warnings.
           if (res.status === 403) {

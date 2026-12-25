@@ -51,12 +51,12 @@ class _Site(http.server.BaseHTTPRequestHandler):
         if path == "/slow":
             time.sleep(1.5)
         if path == "/bill.csv":
-            known = "who=mete" in (self.headers.get("Cookie") or "")
+            known = "who=ada" in (self.headers.get("Cookie") or "")
             kind, body = ("text/csv", "a,b") if known else (kind, "<title>Sign in</title>")
         else:
             body = PAGES.get(path, f"<title>{path[1:]}</title><p>This is {path}</p>")
             body = "<!DOCTYPE html>" + body.replace("{port}", str(self.server.server_address[1]))
-            cookie = "who=mete; Path=/; SameSite=Lax" if path == "/login" else ""
+            cookie = "who=ada; Path=/; SameSite=Lax" if path == "/login" else ""
         data = body.encode()
         self.send_response(200)
         self.send_header("Content-Type", kind)
@@ -251,6 +251,23 @@ def test_the_users_own_tabs_stay_where_they_are(use, chrome):
         ".map((t) => t.groupId)"
     )
     assert groups == [-1]
+
+
+def test_a_terminal_borrows_the_browser_from_the_app(use, chrome):
+    terminal = BrowserBridge(port=chrome.bridge.port)
+    assert terminal.start(), terminal.error
+    try:
+        begun = time.monotonic()
+        assert terminal.send("tabs")["ok"]
+        assert use("browser_tabs").startswith("Open tabs")
+        assert terminal.send("tabs")["ok"]
+        assert time.monotonic() - begun < 5
+    finally:
+        terminal.stop()
+    until = time.monotonic() + 10
+    while not chrome.bridge.is_connected() and time.monotonic() < until:
+        time.sleep(0.05)
+    assert chrome.bridge.is_connected(), "it goes back by itself"
 
 
 def test_what_cannot_be_reached_says_so(use):

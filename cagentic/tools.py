@@ -2129,37 +2129,18 @@ def t_mcp_restart(args: dict, ctx: ToolContext) -> str:
 
 
 def _browser(ctx: ToolContext):
-    """Get (lazily creating + starting) the BrowserBridge on the state."""
-    state = getattr(ctx, "state", None)
-    if state is None:
-        return None
-    if getattr(state, "browser", None) is None:
-        from .browser import BrowserBridge
+    """The connection to Chrome, started if there is none yet. None where there is no state."""
+    from .browser import bridge_of
 
-        engine = getattr(ctx, "engine", None)
-        cfg = (engine.config if engine is not None else {}) or {}
-        browser_cfg = cfg.get("browser")
-        if not isinstance(browser_cfg, dict):
-            browser_cfg = {}
-        raw_port = browser_cfg.get("port", 8765)
-        try:
-            port = 0 if isinstance(raw_port, bool) else int(raw_port)
-        except (TypeError, ValueError):
-            port = 8765
-        if not 1 <= port <= 65535:
-            port = 8765
-        bridge = BrowserBridge(port=port, site_rules=browser_cfg.get("sites"))
-        if bridge.start():
-            state.update(browser=bridge)
-        return bridge
-    return state.browser
+    state = getattr(ctx, "state", None)
+    return None if state is None else bridge_of(state, getattr(ctx.engine, "config", None))
 
 
 def _browser_ready(ctx: ToolContext) -> bool:
     """Whether the model has the browser tools and a browser is there for them."""
     bridge = getattr(ctx.state, "browser", None)
     groups = getattr(ctx.state, "tool_groups", None)
-    return "browser" in active_groups(groups) and bridge is not None and bridge.is_connected()
+    return "browser" in active_groups(groups) and bridge is not None and bridge.at_hand()
 
 
 def _browser_help(bridge) -> str:
@@ -2222,12 +2203,16 @@ def _page_now(result: dict) -> str:
 
 @_browser_tool
 def t_browser_status(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
+    from .browser import OUTDATED
+
+    bridge = _browser(ctx)
+    if bridge is None:
         return "ERROR: the browser can't be used here"
-    if b.error:
-        return f"ERROR: {b.error}"
-    return "OK: Chrome is connected." if b.is_connected() else _browser_help(b)
+    if bridge.error:
+        return f"ERROR: {bridge.error}"
+    if not bridge.connect():
+        return _browser_help(bridge)
+    return f"ERROR: {OUTDATED}" if bridge.outdated() else "OK: Chrome is connected."
 
 
 @_browser_tool

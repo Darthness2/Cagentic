@@ -1445,58 +1445,39 @@ def repl(
                             ui.meta(f"{len(tools) - 40} more tools")
                 continue
             if cmd == "browser":
-                from .browser import BrowserBridge
+                from .browser import bridge_of
+                from .tools import active_groups
 
-                if agent.state.browser is None:
-                    port = _configured_port(cfg, "browser", 8765)
-                    b = BrowserBridge(port=port, site_rules=config.get_value(cfg, "browser.sites"))
-                    if b.start():
-                        agent.state.update(browser=b)
-                    else:
-                        ui.error(f"browser bridge couldn't start: {b.error}")
-                        continue
-                b = cast(BrowserBridge, agent.state.browser)
-                ext_dir = Path(__file__).resolve().parent.parent / "extension"
-                if b.error:
-                    ui.error(f"browser bridge couldn't start: {b.error}")
-                elif b.is_connected():
-                    ui.info(f"Chrome extension is connected — bridge on port {b.port}.")
-                    ui.info("Cagentic can read pages, open tabs, click, and fill forms.")
-                elif b.auth_failing():
-                    # The extension IS installed and polling — it just has the
-                    # wrong secret. Showing the install steps here (which is what
-                    # this used to do) sends the user to fix a problem they don't
-                    # have, while the real one keeps failing silently in the log.
-                    from .browser import _token_path
-
-                    ui.warn(
-                        "the Chrome extension is running but its bridge token is "
-                        "wrong — every request is being rejected."
-                    )
-                    print()
-                    ui.heading("Re-pair the extension")
-                    print()
-                    ui.list_item("Click the Cagentic icon in Chrome's toolbar", marker="1")
-                    ui.list_item("Paste this token into 'Bridge token', then Save", marker="2")
-                    print()
-                    ui.code_block(b.token or "(token unavailable)")
-                    ui.field("also stored at", _token_path())
-                    ui.field("bridge port", str(b.port))
-                else:
-                    ui.warn(
-                        f"bridge running on port {b.port}, but the Chrome extension "
-                        f"isn't connected yet."
-                    )
+                bridge = bridge_of(agent.state, cfg)
+                if bridge.error:
+                    ui.error(bridge.error)
+                    continue
+                bridge.connect()
+                browser = bridge.how_to_connect()
+                tools_on = "browser" in active_groups(agent.state.tool_groups)
+                if browser["connected"]:
+                    ui.info("Chrome is connected.")
+                    if tools_on:
+                        ui.meta('ask about the page you have open: "what does this page say?"')
+                elif browser["folder"]:
                     print()
                     ui.heading("Connect Chrome")
                     print()
-                    ui.list_item("Open chrome://extensions", marker="1")
-                    ui.list_item("Turn on Developer mode", marker="2")
-                    ui.list_item("Choose Load unpacked", detail=ext_dir, marker="3")
+                    if browser["note"]:
+                        ui.warn(browser["note"])
+                    paste = "press Cmd+Shift+G and " if sys.platform == "darwin" else ""
+                    ui.list_item("Open chrome://extensions in Chrome", marker="1")
+                    ui.list_item("Switch on Developer mode, and leave it on", marker="2")
                     ui.list_item(
-                        "Wait for the extension to connect, then run /browser again",
-                        marker="4",
+                        f"Press Load unpacked, {paste}paste this folder there, and choose it",
+                        detail=browser["folder"],
+                        marker="3",
                     )
+                    ui.meta("it connects by itself. /browser tells whether it worked")
+                else:
+                    ui.warn(browser["note"])
+                if not tools_on:
+                    ui.warn("the browser tools are off. /groups enable browser switches them on")
                 continue
             if cmd == "token":
                 from .gateway import Gateway
