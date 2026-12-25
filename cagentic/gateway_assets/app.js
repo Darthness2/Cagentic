@@ -3814,18 +3814,21 @@ function setConnectionState(kind){
   const dot=$('#gatewayStatusDot'); if(dot) dot.className='gateway-status-dot '+kind;
   paintModelState();
 }
-function showBootState(kind){
+function showBootState(kind,e){
   clearLog(); setEmptyMode(false);
   const wrap=document.createElement('div'); wrap.className='boot-state '+kind;
   if(kind==='loading'){
     wrap.setAttribute('role','status');
     wrap.innerHTML='<span class="boot-spinner" aria-hidden="true"></span><span>Opening your local workspace\u2026</span>';
   } else {
+    // It said to "check that the local gateway is running" whatever had happened. After a restart of
+    // the app this page has an old key, so there only a reload helps, not another try.
+    const stale=e.status===403, why=e.status||e.isNetworkError?e.message:'Something went wrong while opening. Try again.';
     wrap.setAttribute('role','alert');
     wrap.innerHTML='<span class="boot-icon" aria-hidden="true"><svg class="ico"><use href="#i-warning"/></svg></span>'+
-      '<div><h1>Could not open the workspace</h1><p>Check that the local gateway is running, then try again. Your draft and local data have not been changed.</p></div>'+
-      '<button class="btn-primary boot-retry" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-retry"/></svg>Try again</button>';
-    wrap.querySelector('.boot-retry').onclick=boot;
+      '<div><h1>Cagentic couldn\u2019t open</h1><p>'+esc(why)+'</p></div>'+
+      '<button class="btn-primary boot-retry" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-retry"/></svg>'+(stale?'Reload':'Try again')+'</button>';
+    wrap.querySelector('.boot-retry').onclick=stale?()=>location.reload():boot;
   }
   log.appendChild(wrap);
 }
@@ -3848,7 +3851,7 @@ async function api(path,body){
     // say) is refused from then on. "Unreadable response" gave no hint that a reload is all it takes.
     const error=new Error(r.status===403
       ?'This page isn\'t connected to Cagentic any more, most likely because the app was restarted. Reload the page.'
-      :'The gateway returned an unreadable response.');
+      :'The answer from Cagentic didn\u2019t arrive complete. Try again.');
     error.status=r.status; throw error;
   }
   if(!r.ok||(data&&data.error)){
@@ -3867,7 +3870,7 @@ function noteFailure(what,e){
 function requireCurrent(result){
   const current=result&&result.current;
   if(!current||current.error){
-    const error=new Error((current&&current.error)||'The gateway returned an incomplete chat.');
+    const error=new Error((current&&current.error)||'This chat didn\u2019t arrive complete. Try again.');
     if(current) error.status=409;   // it answered, and said why not
     throw error;
   }
@@ -4001,7 +4004,7 @@ async function boot(){
   setConnectionState('loading'); showBootState('loading');
   try{
     const b=await api('/api/bootstrap');
-    if(!b||!b.current||b.current.error||!b.settings) throw new Error((b&&b.current&&b.current.error)||'Bootstrap response is incomplete.');
+    if(!b||!b.current||b.current.error||!b.settings) throw new Error((b&&b.current&&b.current.error)||'The answer from Cagentic was incomplete.');
     state.chats=b.chats||[]; state.settings=b.settings; state.projects=b.projects||[];
     state.userName=b.user_name||''; state.commands=b.commands||[];
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
@@ -4015,8 +4018,9 @@ async function boot(){
     // the tab order for anyone who starts with Tab.
     if(!_visibleDialog()) input.focus();
   }catch(e){
+    console.error('Opening failed:',e);
     setBootReady(false);
-    setConnectionState('offline'); showBootState('error');
+    setConnectionState(e.isNetworkError?'offline':'online'); showBootState('error',e);
   }
 }
 async function newChat(){

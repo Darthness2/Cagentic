@@ -38,7 +38,7 @@ def test_connection_and_settings_failures_are_visible() -> None:
     assert 'id="gatewayStatusText">Connecting' in _HTML
     assert 'id="settingsStatus"' in _HTML
     assert "setConnectionState('offline'" in _JS
-    assert "showBootState('error')" in _JS
+    assert "showBootState('error',e)" in _JS
     assert "Settings could not be saved" in _JS
 
 
