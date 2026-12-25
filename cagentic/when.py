@@ -486,6 +486,8 @@ class Repeat:
 
     days: tuple[int, ...]
     minutes: int
+    # False when only days were named, and the time is the one that stands for a morning.
+    timed: bool = True
 
     @property
     def clock(self) -> str:
@@ -553,7 +555,7 @@ def parse_repeat(text: str) -> Repeat | None:
         minutes = (_PARTS[part[1]] if part else MORNING) * 60
     else:
         minutes = clock[0] + (12 * 60 if clock[1] and clock[0] < 5 * 60 else 0)
-    return Repeat(days, minutes % (24 * 60))
+    return Repeat(days, minutes % (24 * 60), timed=bool(clock or part))
 
 
 # What has to be in a piece of a sentence before it counts as its time: "Read chapter 9" and

@@ -692,6 +692,10 @@ def asks_every_time(name: str, args: dict, state: AppState) -> bool:
         return True
     if name == "config_set":
         return str(args.get("key") or "").strip() == "yolo"
+    if name in ("routine_create", "routine_update") and (args.get("web") or args.get("prompt")):
+        # What it does later, on the web, with nobody there. "Always allow" was given for another
+        # one, and an address written into the task would count as shown by the user.
+        return name == "routine_update" or bool(args.get("web"))
     path = args.get("path")
     if name in READ_ONLY or not isinstance(path, str) or not path:
         return False

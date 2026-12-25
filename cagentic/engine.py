@@ -600,8 +600,8 @@ def _summarize_args(name: str, args: dict) -> str:
         return url if len(url) < 80 else url[:77] + "…"
     if name in ("calendar_event_add", "goal_create", "routine_create"):
         # "Added an event" said nothing about which one, or when.
-        title = str(args.get("title") or args.get("name") or "")
-        at = args.get("start") or args.get("target") or args.get("schedule_time")
+        title = str(args.get("title") or args.get("name") or args.get("prompt") or "")
+        at = args.get("start") or args.get("target") or args.get("when")
         return title[:60] + (f"  @ {at}" if at else "")
     return ""
 
@@ -731,7 +731,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Personal OS
     (
         "life",
-        "- **Personal OS** (goal_create, goal_list, goal_update, goal_delete,\n  calendar_event_add, calendar_event_list, calendar_event_update,\n  calendar_event_delete, personal_briefing, calendar_connection_create,\n  calendar_connection_list, calendar_connection_sync, inbox_capture, inbox_list,\n  inbox_update, email_connection_create, email_connection_list,\n  email_connection_sync, routine_create, routine_list, routine_update): maintain the user's goals and\n  schedule as durable structured data. Use these whenever the user sets a\n  goal, reports progress, plans an event, or asks what deserves attention.\n  Check personal_briefing when planning the day and proactively mention real\n  conflicts or urgent deadlines without manufacturing urgency. Calendar\n  connections support iCalendar feeds and CalDAV; never expose stored\n  credentials, and get approval before adding or syncing a connection. The\n  unified inbox stores quick captures and email headers locally; IMAP sync does\n  not download message bodies. Proactive routines run on user-defined local\n  schedules and surface durable notifications.",
+        '- **Personal OS** (goal_create, goal_list, goal_update, goal_delete,\n  calendar_event_add, calendar_event_list, calendar_event_update,\n  calendar_event_delete, personal_briefing, calendar_connection_create,\n  calendar_connection_list, calendar_connection_sync, inbox_capture, inbox_list,\n  inbox_update, email_connection_create, email_connection_list,\n  email_connection_sync, routine_create, routine_list, routine_update): maintain the user\'s goals and\n  schedule as durable structured data. Use these whenever the user sets a\n  goal, reports progress, plans an event, or asks what deserves attention.\n  Check personal_briefing when planning the day and proactively mention real\n  conflicts or urgent deadlines without manufacturing urgency. Calendar\n  connections support iCalendar feeds and CalDAV; never expose stored\n  credentials, and get approval before adding or syncing a connection. The\n  unified inbox stores quick captures and email headers locally; IMAP sync does\n  not download message bodies. For something the user wants done every day or\n  week by itself ("every weekday at 8 give me the news"), use routine_create.',
     ),
     # Web
     (
@@ -970,6 +970,14 @@ def fetch_system_prompt_parts(
     # Ollama can also pass a request on to its own servers ("gpt-oss:120b-cloud").
     local = provider in ("ollama", "magnitude") and not model_name.endswith("cloud")
     privacy = f" Nothing leaves it unless {user_name} asks you to reach out." if local else ""
+    chatting = here = ask_back = ""
+    if not state.unattended:
+        chatting = f"- {user_name} is chatting with you. Be conversational but concise.\n"
+        here = _not_available(groups, chosen, window, user_name)
+        ask_back = (
+            "- For ambiguous requests, ask ONE specific clarifying question rather than\n"
+            "  guessing.\n"
+        )
     can = [what for group, what in _ABILITIES if group in groups]
     can.append("drafting messages, planning the day and answering questions")
     abilities = ", ".join(can[:-1]) + (", and " if can[1:] else "") + can[-1]
@@ -992,9 +1000,8 @@ Environment:
 - Computer:       {shell_description(config, "shell" in groups)}
 - User home dir:  {home}
 - Working dir:    {workspace}
-{f"- The model behind you is {model_name}." + chr(10) if model_name else ""}- {user_name} is chatting with you. Be conversational but concise.
-- Address them as "{user_name}" (or "you" — both fine). Use their name lightly,
-  the way a person would — not in every sentence.{_not_available(groups, chosen, window, user_name)}
+{f"- The model behind you is {model_name}." + chr(10) if model_name else ""}{chatting}- Address them as "{user_name}" (or "you" — both fine). Use their name lightly,
+  the way a person would — not in every sentence.{here}
 
 Tone & style:
 - Friendly, calm, helpful. Plain language. No corporate hedging.
@@ -1017,9 +1024,7 @@ Working principles:
 
 If tools fail or you genuinely can't help:
 - Say so clearly, one sentence. Suggest a workaround if you have one.
-- For ambiguous requests, ask ONE specific clarifying question rather than
-  guessing.
-"""
+{ask_back}"""
     if groups and not tools_enabled:
         base += """
 === TEXT TOOL PROTOCOL (your runtime does NOT support native tool calls) ===

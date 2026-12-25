@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from dataclasses import dataclass, field
@@ -1594,6 +1595,13 @@ def times_and_names(tool: str, args: dict) -> dict:
             shown["when"] = _personal_os.say_span(
                 dict(zip(("start_at", "end_at", "all_day"), span))
             )
+        if kind == "routine":
+            if times := _routine_times(shown, _routines.get_routine(found)):
+                shown["when"] = when.say_repeat(times["days"], times["schedule_time"])
+            if shown.pop("web", None):
+                shown["web"] = (
+                    "it searches the web by itself, and doesn't see your calendar or notes"
+                )
         if shown.get("target"):
             target = _personal_os.parse_timestamp(shown["target"], "target")
             shown["target"] = when.say(target or 0, timed=False)
@@ -2065,57 +2073,104 @@ def t_email_connection_delete(args: dict, ctx: ToolContext) -> str:
 
 
 def _routine_line(routine: dict) -> str:
-    often = when.say_repeat(routine.get("days") or range(7), routine["schedule_time"])
-    return f"{routine['name']}  ({often})" + ("" if routine.get("enabled", True) else "  [off]")
+    on = "" if routine.get("enabled", True) else "  [off]"
+    return f"{routine['name']}  ({_routines.say_times(routine)})" + on
+
+
+def _routine_times(args: dict, known: dict | None = None) -> dict:
+    """The days and the time a call names, for a new routine or for the *known* one it changes."""
+    said = str(args.get("when") or "").strip()
+    if not said:
+        return {}
+    days, clock = _routines.times_of(said, known)
+    return {"days": days, "schedule_time": clock}
+
+
+def _saved_routine(routine: dict, ctx: ToolContext) -> str:
+    """What is set now, and what the user has to know about it: how it runs, and what it can't."""
+    from .config import get_value
+
+    cfg = getattr(getattr(ctx, "engine", None), "config", None) or {}
+    said = f"OK: {_routine_line(routine)}  [{routine['id']}]"
+    if not routine.get("enabled", True):
+        return said + "\nIt doesn't run while it is off."
+    if get_value(cfg, "proactive.enabled", True) is False:
+        return (
+            f'{said}\nIt will NOT run: "Watch my schedule and deadlines" is off in Settings > '
+            "Notifications. Tell the user."
+        )
+    said += (
+        f"\nIt runs next {when.say(routine['next_run_at'])}, while the Cagentic app is open or in the "
+        "tray. The result comes as a notification and is kept in a chat of that name."
+    )
+    if routine.get("web"):
+        return said + " It can use the web, and doesn't see the calendar, notes or chats."
+    return (
+        said + " It can't use the web: if the task needs that, call routine_update with web=true."
+    )
 
 
 def t_routine_create(args: dict, ctx: ToolContext) -> str:
-    if not args.get("name"):
-        return "ERROR: routine_create requires 'name'"
-    routine = _routines.create_routine(
-        args["name"],
-        kind=args.get("kind", "daily_plan"),
-        schedule_time=args.get("schedule_time", "08:00"),
-        days=args.get("days"),
-        prompt=args.get("prompt", ""),
-        enabled=bool(args.get("enabled", True)),
-    )
-    return f"OK: {routine['id']} — {routine['name']} at {routine['schedule_time']}"
+    kind = str(args.get("kind") or "").strip().lower()
+    prompt = str(args.get("prompt") or "").strip()
+    if not prompt and kind not in ("daily_plan", "inbox_digest", "weekly_review"):
+        return "ERROR: routine_create requires 'prompt': what to do each time"
+    try:
+        times = _routine_times(args)
+        if not times:
+            return "ERROR: routine_create requires 'when', like 'every weekday at 8:00'"
+        routine = _routines.create_routine(
+            args.get("name") or textwrap.shorten(prompt or kind.replace("_", " "), 48),
+            kind=kind if kind in _routines.KINDS else "custom",
+            prompt=prompt,
+            web=bool(args.get("web")),
+            **times,
+        )
+    except ValueError as e:
+        return _unclear(e)
+    return _saved_routine(routine, ctx)
 
 
 def t_routine_list(args: dict, ctx: ToolContext) -> str:
     items = _routines.list_routines(include_disabled=bool(args.get("include_disabled", True)))
     if not items:
-        return "(no proactive routines)"
-    return "\n".join(
-        f"{item['id']}  [{'on' if item.get('enabled') else 'off'}]  "
-        f"{item['schedule_time']}  {item['name']} ({item['kind']})"
-        for item in items
-    )
+        return "(no routines)"
+    lines = []
+    for item in items:
+        parts = [f"{item['id']}  {_routine_line(item)}"]
+        if item["next_run_at"]:
+            parts.append(f"next {when.say(item['next_run_at'])}")
+        if item.get("last_error"):
+            parts.append(f"last time it didn't run: {item['last_error']}")
+        elif item.get("last_run_at"):
+            parts.append(f"last run {when.say(item['last_run_at'])}")
+        lines.append("; ".join(parts))
+    return "\n".join(lines)
 
 
 def t_routine_update(args: dict, ctx: ToolContext) -> str:
-    routine_id = str(args.get("id", ""))
-    if not routine_id:
-        return "ERROR: routine_update requires 'id'"
-    changes = {
-        key: args[key]
-        for key in ("name", "kind", "schedule_time", "days", "prompt", "enabled")
-        if key in args
-    }
-    routine = _routines.update_routine(routine_id, **changes)
-    return (
-        f"OK: {routine['id']} — {routine['name']}" if routine else f"ERROR: no routine {routine_id}"
-    )
+    routine_id, problem = _which("routine", args)
+    if problem:
+        return problem
+    changes = {key: args[key] for key in ("prompt", "enabled", "web") if args.get(key) is not None}
+    if args.get("id") and args.get("name"):  # without an id, the name says which one
+        changes["name"] = args["name"]
+    try:
+        changes |= _routine_times(args, _routines.get_routine(routine_id))
+        if not changes:
+            return "ERROR: nothing to change: give 'when', 'prompt', 'name', 'web' or 'enabled'"
+        routine = _routines.update_routine(routine_id, **changes)
+    except ValueError as e:
+        return _unclear(e)
+    return _saved_routine(routine, ctx) if routine else f"ERROR: no routine {routine_id}"
 
 
 def t_routine_delete(args: dict, ctx: ToolContext) -> str:
-    routine_id = str(args.get("id", ""))
-    if not routine_id:
-        return "ERROR: routine_delete requires 'id'"
-    return (
-        "OK: deleted" if _routines.delete_routine(routine_id) else f"ERROR: no routine {routine_id}"
-    )
+    routine_id, problem = _which("routine", args)
+    routine = _routines.get_routine(routine_id)
+    if routine is None or not _routines.delete_routine(routine_id):
+        return problem or f"ERROR: no routine {routine_id}"
+    return f"OK: deleted: {routine['name']}"
 
 
 # ============================================================================
@@ -4850,24 +4905,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "routine_create",
-            "description": "Create a scheduled proactive personal-OS routine.",
+            "description": (
+                "Do a task by itself at set times ('every weekday at 8:00', 'every monday at 9'). "
+                "web=true if it needs the internet."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
-                    "kind": {
-                        "type": "string",
-                        "enum": ["daily_plan", "inbox_digest", "weekly_review", "custom"],
+                    "prompt": {"type": "string", "description": "What to do each time"},
+                    "when": {"type": "string"},
+                    "web": {
+                        "type": "boolean",
+                        "description": "It can then search the web, and sees no calendar or notes",
                     },
-                    "schedule_time": {"type": "string", "description": "Local 24-hour HH:MM"},
-                    "days": {
-                        "type": "array",
-                        "items": {"type": "integer", "minimum": 0, "maximum": 6},
-                    },
-                    "prompt": {"type": "string"},
-                    "enabled": {"type": "boolean"},
                 },
-                "required": ["name"],
+                "required": ["prompt", "when"],
             },
         },
     },
@@ -4875,7 +4928,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "routine_list",
-            "description": "List configured proactive routines and schedules.",
+            "description": "List the routines, when they run and whether the last run worked.",
             "parameters": {
                 "type": "object",
                 "properties": {"include_disabled": {"type": "boolean"}},
@@ -4886,22 +4939,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "routine_update",
-            "description": "Update a proactive routine's schedule, prompt, type, or enabled state.",
+            "description": "Change a routine: when it runs, what it does, or switch it on or off.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string"},
                     "name": {"type": "string"},
-                    "kind": {
-                        "type": "string",
-                        "enum": ["daily_plan", "inbox_digest", "weekly_review", "custom"],
-                    },
-                    "schedule_time": {"type": "string"},
-                    "days": {
-                        "type": "array",
-                        "items": {"type": "integer", "minimum": 0, "maximum": 6},
-                    },
                     "prompt": {"type": "string"},
+                    "when": {"type": "string"},
+                    "web": {"type": "boolean"},
                     "enabled": {"type": "boolean"},
                 },
                 "required": ["id"],
@@ -4912,7 +4958,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "routine_delete",
-            "description": "Delete a proactive routine.",
+            "description": "Delete a routine.",
             "parameters": {
                 "type": "object",
                 "properties": {"id": {"type": "string"}},
@@ -5901,12 +5947,18 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "text": ("reminder", "title", "message", "task", "content", "what"),
     "title": ("name", "event", "event_name", "goal", "summary", "subject", "text"),
     "id": ("reminder_id", "event_id", "goal_id", "routine_id"),
+    "name": ("title", "routine"),
+    "prompt": ("task", "instructions", "instruction", "description", "text", "content", "what"),
+    "web": ("internet", "web_access", "use_web", "needs_web"),
 }
 # One moment, as models spread it over fields of their own: the day apart from the hour.
 _TIME_ALIASES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "when": (
-        ("due_at", "due", "due_date", "remind_at", "reminder_time", "datetime", "date", "day"),
-        ("time", "at", "due_time"),
+        (
+            *("due_at", "due", "due_date", "remind_at", "reminder_time", "datetime", "date", "day"),
+            *("schedule", "days", "repeat", "frequency", "recurrence"),
+        ),
+        ("time", "at", "due_time", "schedule_time"),
     ),
     "start": (
         ("start_at", "start_date", "datetime", "date", "day", "when", "from", "begin"),
@@ -5941,16 +5993,32 @@ def _join_times(tidy: dict, takes: dict) -> None:
     for right, names in _TIME_ALIASES.items():
         if right not in takes:
             continue
-        day, clock = (
-            next((n for n in group if n not in takes and tidy.get(n) not in (None, "")), None)
-            for group in names
-        )
-        day = right if tidy.get(right) not in (None, "") else day
-        sent = [str(tidy.pop(name)) for name in (day, clock) if name]
-        both = " ".join(sent)
+        sent = {}
+        for name in (right, *names[0], *names[1]):
+            if tidy.get(name) not in (None, "", []) and (name == right or name not in takes):
+                value = tidy.pop(name)
+                said = " ".join(map(str, value)) if isinstance(value, list) else str(value)
+                sent[name] = _each_of(said) if name == "days" else said
         if sent:
-            # The hour a second time, or one that doesn't fit, is no reason to lose the day.
-            tidy[right] = both if when.parse(both) or when.parse_repeat(both) else sent[0]
+            first, clock = next(iter(sent)), next((n for n in names[1] if n in sent), "")
+            # "9:00" and "every day" belong together. The hour a second time, or one that doesn't
+            # fit, is no reason to lose the day.
+            tries = (" ".join(sent.values()), f"{sent[first]} {sent.get(clock, '')}".strip())
+            fitting = (said for said in tries if when.parse(said) or when.parse_repeat(said))
+            tidy[right] = next(fitting, sent[first])
+
+
+def _each_of(days: str) -> str:
+    """ "every monday friday" for the days in a list, which are never one Monday.
+
+    As numbers they are clear only for the working days and the whole week: some models count from
+    0 and some from 1, some from Monday and some from Sunday.
+    """
+    if (numbers := "".join(re.findall(r"\d", days))) in ("01234", "12345"):
+        return "every weekday"
+    if numbers in ("0123456", "1234567"):
+        return "every day"
+    return next((said for said in (days, f"every {days}") if when.parse_repeat(said)), days)
 
 
 def _tidy(args: dict, schema: dict) -> dict:

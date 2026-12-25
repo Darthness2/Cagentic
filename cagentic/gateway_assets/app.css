@@ -2946,6 +2946,10 @@ body {
 .st-mem-text > input { width: 100%; }
 .st-mem-acts { display: flex; gap: 2px; flex-shrink: 0; opacity: .55; transition: opacity var(--t-fast) var(--ease); }
 .st-mem-row:hover .st-mem-acts, .st-mem-row:focus-within .st-mem-acts { opacity: 1; }
+.st-mem-text > small.pending { color: var(--hot); }
+.st-mem-text .st-btn-row { display: flex; flex-wrap: wrap; gap: var(--s-2); margin-top: var(--s-2); }
+.st-mem-acts:has(.toggle) { opacity: 1; }  /* one that is on mustn't look off */
+.st-mem-acts .toggle { align-self: center; margin-right: var(--s-2); }
 .st-mem-empty { padding: var(--s-4); color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.5; }
 .st-mem-row.leaving { opacity: 0; transform: translateX(6px); transition: opacity var(--t-slow) var(--ease), transform var(--t-slow) var(--ease); }
 .st-mem-filter { position: relative; display: flex; align-items: center; }

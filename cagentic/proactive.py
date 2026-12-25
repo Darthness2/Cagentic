@@ -154,6 +154,11 @@ def _still_true(item: dict, now: float) -> str | None:
         goal = personal_os.get_goal(ref)
         open_ = goal and goal.get("status") == "active" and int(goal.get("progress") or 0) < 80
         return _goal_text(goal, now) if goal and open_ and goal.get("target_at") == at else None
+    if kind == "routine":
+        # This morning's plan takes the place of yesterday's.
+        routine = routines.get_routine(ref)
+        if routine is None or routine.get("last_run_at") != at:
+            return None
     return str(item.get("body") or "")
 
 
@@ -192,9 +197,14 @@ def answer(notification_id: str, action: str, until: str = "") -> str:
     if action == "dismiss":
         dismiss(notification_id)
         return ""
+    ref = str(item.get("ref") or "")
+    if item.get("kind") == "routine" and action == "again":
+        if routines.run_now(ref) is None:
+            raise ValueError("That routine is gone.")
+        dismiss(notification_id)
+        return "It runs now. The result shows up here."
     if item.get("kind") != "reminder" or action not in ("done", "later"):
         raise ValueError("That can't be done with this notice.")
-    ref = str(item.get("ref") or "")
     if action == "done":
         found = reminders.done(ref)
         said = (
@@ -230,19 +240,31 @@ def plain(markdown: str) -> str:
     return markdown.strip()
 
 
+def _beginning(text: str, room: int = 220) -> str:
+    if len(text) <= room:
+        return text
+    return text[:room].rsplit(maxsplit=1)[0].rstrip(" ,;:") + "…"
+
+
+def _for_the_bell(item: dict) -> dict:
+    shown = {
+        "id": item["id"],
+        "kind": item.get("kind") or "",
+        "title": item["title"],
+        "detail": _beginning(plain(item["body"])),
+        "unread": not item.get("read"),
+    }
+    if item.get("kind") == "routine":
+        routine = routines.get_routine(str(item.get("ref") or "")) or {}
+        failed = bool(routine.get("last_error"))
+        shown |= {"failed": failed, "chat": "" if failed else str(routine.get("chat") or "")}
+    return shown
+
+
 def board() -> dict:
     """What the bell in the app shows, and in how many seconds that may change."""
     now = time.time()
-    items = [
-        {
-            "id": item["id"],
-            "kind": item.get("kind") or "",
-            "title": item["title"],
-            "detail": plain(item["body"])[:300],
-            "unread": not item.get("read"),
-        }
-        for item in list_notifications()
-    ]
+    items = [_for_the_bell(item) for item in list_notifications()]
     return {
         "items": items,
         "unread": sum(item["unread"] for item in items),
@@ -484,6 +506,13 @@ def _desktop_notify(item: dict) -> None:
         _log.debug("desktop notification delivery failed", exc_info=True)
 
 
+# A routine that fails is tried again for so long before anyone is told: Ollama may still be
+# starting, or a game may have the memory. A model that was deleted doesn't come back by itself.
+PATIENCE = 20 * 60
+TRY_AGAIN = 5 * 60  # not more often: some fail only after minutes of loading
+_LASTING = ("not_installed", "cant_run", "stopped")
+
+
 class ProactiveMonitor:
     """Says what is due on time, and does the slower work beside it."""
 
@@ -493,8 +522,8 @@ class ProactiveMonitor:
         *,
         browser_connected: Callable[[], bool] | None = None,
         on_notification: Callable[[dict], None] | None = None,
-        # Returns the routine's output, or None to defer it to a later tick
-        # (the gateway does that while a chat turn is running).
+        # Returns what the routine has to say, or None to be asked again later
+        # (the gateway does that while the person is chatting).
         on_routine: Callable[[dict], str | None] | None = None,
     ) -> None:
         raw_proactive_cfg = config.get("proactive")
@@ -515,6 +544,8 @@ class ProactiveMonitor:
         self.browser_connected = browser_connected or (lambda: False)
         self.on_notification = on_notification
         self.on_routine = on_routine
+        # Routines that are being tried again: since when, when last, and what is in the way.
+        self.failing: dict[str, tuple[float, float, str]] = {}
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
 
@@ -531,7 +562,8 @@ class ProactiveMonitor:
             threading.Thread(target=run, args=(stop,), name=name, daemon=True)
             for run, name in (
                 (self._run, "cagentic-proactive"),
-                (self._run_work, "cagentic-routines"),
+                (self._run_sync, "cagentic-sync"),
+                (self._run_routines, "cagentic-routines"),
             )
         ]
         for thread in self._threads:
@@ -540,6 +572,7 @@ class ProactiveMonitor:
     def stop(self) -> None:
         self._stop.set()
         reminders.changed.set()
+        routines.changed.set()
         patience = time.monotonic() + 2
         for thread in self._threads:
             if thread.is_alive() and thread is not threading.current_thread():
@@ -548,7 +581,11 @@ class ProactiveMonitor:
 
     def tick(self) -> dict:
         """Everything once, in one go."""
-        return {"notifications": self.look(), **self.work()}
+        return {
+            "notifications": self.look(),
+            **self.sync(),
+            "routine_results": self.run_routines(),
+        }
 
     def look(self) -> list[dict]:
         """Say what is due now."""
@@ -567,52 +604,63 @@ class ProactiveMonitor:
             except Exception:
                 _log.warning("proactive notification callback failed", exc_info=True)
 
-    def work(self) -> dict:
-        """Calendars, mail and routines: what takes a while."""
-        sync_results = integrations.sync_due()
-        email_results = inbox.sync_due_email()
-        routine_results: list[dict] = []
-        for routine in routines.due_routines():
-            output: str | None = ""
-            error = ""
-            try:
-                output = (
-                    self.on_routine(routine)
-                    if self.on_routine
-                    else routines.fallback_output(routine)
-                )
-                if output is None:
-                    # Deferred, not run: leave last_run_key alone so the next
-                    # tick picks it up again.
-                    continue
-            except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"
-                output = routines.fallback_output(routine)
-                _log.warning("proactive routine failed", exc_info=True)
-            completed = routines.mark_run(str(routine["id"]), output=output, error=error)
-            notice = create_notification(
-                str(routine.get("name") or "Proactive routine"),
-                output,
-                severity="attention" if error else "info",
-                action_prompt="Help me act on this proactive briefing.",
-                fingerprint=f"routine:{routine['id']}:{completed.get('last_run_key') if completed else ''}",
-                expires_at=time.time() + 7 * 86400,
-                kind="routine",
-                ref=str(routine["id"]),
-                at=time.time(),
-            )
-            if notice:
-                if self.desktop_notifications:
-                    _desktop_notify(notice)
-                self._tell(notice)
-            routine_results.append(
-                {"id": routine["id"], "ok": not bool(error), "error": error or None}
-            )
+    def sync(self) -> dict:
         return {
-            "sync_results": sync_results,
-            "email_results": email_results,
-            "routine_results": routine_results,
+            "sync_results": integrations.sync_due(),
+            "email_results": inbox.sync_due_email(),
         }
+
+    def run_routines(self) -> list[dict]:
+        """Run what is due. One that is put off, or fails for now, is still due at the next look."""
+        results = (self._run_routine(routine) for routine in routines.due_routines())
+        return [result for result in results if result]
+
+    def _run_routine(self, routine: dict) -> dict | None:
+        if self.on_routine is None:
+            return None
+        rid, error, code = str(routine["id"]), "", ""
+        since, last, _ = self.failing.get(rid, (time.time(), 0.0, ""))
+        if time.time() - last < TRY_AGAIN and not routine.get("asked"):
+            return None
+        output: str | None = None
+        try:
+            output = self.on_routine(routine)
+            if output is None:
+                return None
+        except Exception as exc:
+            code = str(getattr(exc, "code", ""))
+            error = str(exc) if code else f"Something went wrong in Cagentic: {exc}"
+            _log.warning("routine %s didn't run: %s", rid, exc, exc_info=not code)
+            waits = code not in _LASTING and not routine.get("asked")
+            if waits and time.time() - since < PATIENCE:
+                self.failing[rid] = (since, time.time(), error)
+                return None
+        self.failing.pop(rid, None)
+        done = routines.mark_run(rid, output=output or "", error=error)
+        if done is None:
+            return None  # deleted while it ran
+        # The canned "Your day is on track" used to stand here when nothing had run at all.
+        body = f"This didn't run. {error}" if error else output or ""
+        if code != "stopped":
+            self._show(
+                create_notification(
+                    str(routine.get("name") or "Routine"),
+                    "\n".join(part for part in (routines.late(routine), body) if part),
+                    severity="attention" if error else "info",
+                    fingerprint=f"routine:{rid}:{done['last_run_at']}",
+                    expires_at=time.time() + 7 * 86400,
+                    kind="routine",
+                    ref=rid,
+                    at=done["last_run_at"],
+                )
+            )
+        return {"id": rid, "ok": not error, "error": error or None}
+
+    def _show(self, notice: dict | None) -> None:
+        if notice:
+            if self.desktop_notifications:
+                _desktop_notify(notice)
+            self._tell(notice)
 
     def _run(self, stop: threading.Event) -> None:
         while True:
@@ -628,13 +676,28 @@ class ProactiveMonitor:
                 _log.warning("looking for what is due failed", exc_info=True)
             reminders.changed.wait(pause)
 
-    def _run_work(self, stop: threading.Event) -> None:
-        # Apart from the rest: a calendar that doesn't answer, or a routine that takes minutes on a
-        # local model, held up every reminder.
+    def _run_sync(self, stop: threading.Event) -> None:
+        # Apart from the rest: a calendar that doesn't answer held up every reminder.
         while not stop.is_set():
             try:
-                self.work()
+                self.sync()
                 prune(time.time())
             except Exception:
                 _log.warning("proactive monitor tick failed", exc_info=True)
             stop.wait(self.interval)
+
+    def _run_routines(self, stop: threading.Event) -> None:
+        # Apart as well: one takes minutes on a local model, and waits while the person is chatting.
+        while True:
+            routines.changed.clear()
+            if stop.is_set():
+                return
+            pause = 60.0
+            try:
+                self.run_routines()
+                now = time.time()
+                coming = (r["next_run_at"] for r in routines.list_routines(include_disabled=False))
+                pause = max(0.2, min(60.0, self.interval, *(at - now for at in coming)))
+            except Exception:
+                _log.warning("running the routines failed", exc_info=True)
+            routines.changed.wait(pause)

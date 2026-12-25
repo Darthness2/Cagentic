@@ -57,10 +57,12 @@ from . import (
     proactive,
     projects,
     reasoning,
+    reminders,
     routines,
     sessions,
     storage,
     tuning,
+    when,
 )
 from . import config as _config
 from . import learn as _learn
@@ -120,6 +122,8 @@ LAN_PAUSED = (
 )
 
 STILL_WORKING = "Cagentic is still working on the previous message."
+# A routine leaves a model on this computer alone until nothing was said for so many seconds.
+ROUTINE_QUIET = 180.0
 # What a message gets after the last model on this computer was deleted.
 NO_MODEL = "No model is selected. Choose or download one first."
 
@@ -332,6 +336,10 @@ def _find_user_message(messages: list[dict], index: int, message_id: str = "") -
 class _GatewayHTTPServer(ThreadingHTTPServer):
     # Makes a quick stop/start reliable when the old listener is in TIME_WAIT.
     allow_reuse_address = True
+
+
+def _sentence(text: str) -> str:
+    return text[:1].upper() + text[1:]
 
 
 class _ClientGone(Exception):
@@ -760,6 +768,8 @@ class Gateway:
         # _run_proactive_routine), but still visible to is_busy.
         self._routine_lock = threading.Lock()
         self._routine_model = ""  # the one it runs on
+        self._routine_id = ""  # which one is running
+        self._routine_stop = threading.Event()  # set to end it
         self._actors_lock = threading.Lock()
         self._actors: dict[str, dict] = {}
         # The app-wide approval switches, kept here while a chat with its own mode runs.
@@ -2354,30 +2364,54 @@ class Gateway:
 
     # -- personal OS --------------------------------------------------------
 
+    def _model_in_use(self, quiet: float = 0.0) -> bool:
+        """Is the person waiting for a reply, or was the last one less than *quiet* seconds ago?"""
+        if self._turn_lock.locked():
+            return True
+        with self._actors_lock:
+            actors = list(self._actors.values())
+        if any(actor["lock"].locked() for actor in actors):
+            return True
+        chats = [s for s in (self.session, *(a["session"] for a in actors)) if s.get("messages")]
+        return any(time.time() - float(s.get("updated_at") or 0) < quiet for s in chats)
+
     def _run_proactive_routine(self, routine: dict) -> str | None:
         """Run one due routine as an unattended agent turn (routine_agent.py).
 
-        Returns None to defer: while a chat turn is running the routine waits
-        for the next monitor tick instead of competing with it for the model.
-        It used to take the turn lock and, when that was busy, record the
-        canned fallback as the day's run — so chatting at 8:00 silently cost
-        you the morning plan. It no longer holds the turn lock either: a
-        routine that can call tools takes long enough that the user's next
-        message would have bounced off "still working" for the whole run.
+        Returns None to be asked again later: the person and the routine share one model. While
+        a reply is written, and for a few minutes after it, the routine waits: starting in between
+        two messages makes a local model read the whole chat again for the next one. A message
+        that comes while it runs goes first, and the routine goes on afterwards. It doesn't hold
+        the turn lock: the message would have bounced off "still working" for the whole run.
         """
-        if self._turn_lock.locked() or not self._model_spec:
+        from . import routine_agent, subagent
+
+        # Pressed "Run now": then only a reply that is being written comes first.
+        quiet = 0.0 if routine.get("asked") else ROUTINE_QUIET
+        shared = _parse_model(self._model_spec)[0] not in ("openai", "anthropic")
+        if quiet and shared and self._model_in_use(quiet):
             return None
+        if not self._model_spec:
+            raise routine_agent.RoutineFailed(
+                "No model is chosen yet. Choose one at the top of the window, then run it again.",
+                "cant_run",
+            )
+        web = bool(routine.get("web"))
+        if web and not permissions.tool_is_enabled("web_search", self.agent.state):
+            raise routine_agent.RoutineFailed(
+                "It needs the web, and that is switched off in Settings > Tools.", "cant_run"
+            )
         if not self._routine_lock.acquire(blocking=False):
             return None
         try:
-            from . import routine_agent, subagent
-
+            self._routine_stop.clear()
+            self._routine_id = str(routine.get("id") or "")
             with self._model_lock:  # one model, whatever is being chosen at this moment
                 # Its own client where the shared one is not thread-safe (the
                 # cloud clients' requests.Session) — a chat may start mid-run.
                 client = subagent._client_for(self.engine, None)
                 model = self.engine.model
-                self._routine_model = str(self.agent.state.active_model_spec or "")
+                self._routine_model = spec = str(self.agent.state.active_model_spec or "")
                 tools_enabled = self.engine.state.tools_enabled
             run = routine_agent.run_routine(
                 routines.build_prompt(routine),
@@ -2388,10 +2422,18 @@ class Gateway:
                 home=self.engine.state.home,
                 tools_enabled=tools_enabled,
                 permission_rules=self.engine.state.permission_rules,
+                web=web,
+                in_use=(lambda: self._model_in_use(quiet)) if shared else None,
+                stop_asked=self._routine_stop.is_set,
             )
             run.text = _clean(run.text)
-            return run.render()
+            said = run.render()
+            if routines.get_routine(self._routine_id):  # or it was deleted meanwhile
+                chat = routine_agent.keep(routine, said, spec or self._model_spec)
+                routines.keep_chat(self._routine_id, chat)
+            return said
         finally:
+            self._routine_id = ""
             self._routine_lock.release()
 
     def notices(self) -> dict:
@@ -2413,6 +2455,75 @@ class Gateway:
         except ValueError as exc:
             return {"error": str(exc)}
         return {**self.notices(), "said": said}
+
+    def planned(self) -> dict:
+        """What Settings > Notifications lists: all that Cagentic will say or do by itself."""
+        return {
+            "reminders": [
+                {"id": r.id, "text": r.text, "when": _sentence(r.due()) or "Without a time"}
+                for r in reminders.list_all()
+            ],
+            "routines": [self._planned_routine(r) for r in routines.list_routines()],
+        }
+
+    def _planned_routine(self, routine: dict) -> dict:
+        rid, ran = routine["id"], when.say(float(routine.get("last_run_at") or 0))
+        failing = self.proactive_monitor.failing.get(rid)
+        running = self._routine_lock.locked() and self._routine_id == rid
+        if running:
+            state = "Running now…"
+        elif routines.is_asked(rid):
+            state = "Starting…"
+        elif failing:
+            state = f"It couldn't run yet, and is tried again in a few minutes. {failing[2]}"
+        elif routines.is_due(routine):
+            state = "It is due, and starts when nothing was said for a few minutes."
+        elif routine.get("last_error"):
+            state = f"It didn't run {ran}. {routine['last_error']}"
+        else:
+            state = f"Last run {ran}" if routine.get("last_run_at") else "Not run yet"
+        coming = routine.get("next_run_at")
+        times = [_sentence(routines.say_times(routine))]
+        times += [f"next {when.say(coming)}"] if coming else ["off"]
+        times += ["uses the web"] if routine.get("web") else []
+        return {
+            "id": rid,
+            "name": routine["name"],
+            "task": routine.get("prompt") or "",
+            "when": " · ".join(times),
+            "enabled": bool(coming),
+            "running": running or routines.is_asked(rid),
+            "state": state,
+            "failed": bool(failing or routine.get("last_error")) and not running,
+            "chat": routine.get("chat") or "",
+        }
+
+    def change_planned(self, data: dict) -> dict:
+        """The buttons in those lists."""
+        item, action, said = str(data.get("id") or ""), str(data.get("action") or ""), ""
+        found: Any = None
+        if data.get("kind") == "reminder":
+            if action == "done":
+                found = reminders.done(item)
+                back = found.due_at if found and found.repeat else None
+                said = f"Done. It comes back {when.say(back)}." if back else "Done."
+            elif action == "delete":
+                found, said = reminders.delete(item), "Reminder deleted."
+        elif action == "run":
+            if not self.proactive_monitor.running:
+                return {"error": 'Turn on "Watch my schedule and deadlines" first.'}
+            found = routines.run_now(item)
+        elif action in ("on", "off"):
+            found = routines.update_routine(item, enabled=action == "on")
+        elif action in ("stop", "delete"):
+            if self._routine_id == item:
+                self._routine_stop.set()
+            found = routines.get_routine(item)
+            if action == "delete":
+                found, said = routines.delete_routine(item), "Routine deleted."
+        if not found:
+            return {"error": "That is gone. It was deleted somewhere else."}
+        return {**self.planned(), "said": said}
 
     # -- settings -----------------------------------------------------------
 
@@ -5198,6 +5309,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().memory_overview())
         elif path == "/api/notices":
             self._json(self._gw().notices())
+        elif path == "/api/planned":
+            self._json(self._gw().planned())
         elif path == "/api/export/everything":
             self._json(self._gw().export_everything())
         elif path == "/api/chats/export":
@@ -5518,6 +5631,7 @@ class _Handler(BaseHTTPRequestHandler):
             "/api/memory/update",
             "/api/skills/delete",
             "/api/notices",
+            "/api/planned",
         ):
             handler = {
                 "/api/memory/forget": gw.memory_forget,
@@ -5525,6 +5639,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "/api/memory/update": gw.memory_update,
                 "/api/skills/delete": gw.skill_delete,
                 "/api/notices": gw.answer_notice,
+                "/api/planned": gw.change_planned,
             }[path]
             result = handler(self._body())
             self._json(result, status=400 if result.get("error") else 200)

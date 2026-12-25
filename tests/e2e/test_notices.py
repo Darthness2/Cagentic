@@ -14,7 +14,7 @@ import pytest
 sync_api = pytest.importorskip("playwright.sync_api")
 
 from cagentic import gateway as gateway_module  # noqa: E402
-from cagentic import personal_os, reminders  # noqa: E402
+from cagentic import personal_os, reminders, routines  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 
@@ -89,3 +89,64 @@ def test_a_notice_answered_elsewhere_is_gone_here(gw, pg):
     reminders.done(kept.id)
     pg.evaluate("lookAtNotices()")
     until(lambda: not pg.is_visible("#noticeBtn"))
+
+
+def test_reminders_and_routines_can_be_seen_run_and_stopped_in_settings(gw, pg):
+    """Both are made in a chat. To see what was planned, or to stop it, one had to ask there too."""
+    reminders.add_said("Take the pills", "every day at 9")
+    plan = routines.create_routine("Morning plan", prompt="Say hello", schedule_time="8:00")
+    pg.evaluate("openSettings('notifications')")
+    row = pg.locator("#stRoutines .st-mem-row")
+    until(lambda: "Not run yet" in row.inner_text())
+    assert "Every day at 08:00 · next " in row.inner_text()
+    assert "Every day at 09:00, next " in pg.inner_text("#stReminders")
+
+    row.locator(".toggle").click()
+    until(lambda: "Every day at 08:00 · off" in row.inner_text())
+    assert routines.get_routine(plan["id"])["enabled"] is False
+    # "Run now" is for one that is off, too.
+    row.locator("[data-act='run']").click()
+    until(lambda: "Last run today at " in row.inner_text(), 8)
+    row.locator("[data-act='open']").click()
+    pg.wait_for_selector("#log >> text=This ran by itself", timeout=5000)
+    assert "Say hello" in pg.inner_text("#log")
+    # The bell has it as well, and goes when it was opened there.
+    pg.evaluate("lookAtNotices()")
+    until(lambda: pg.is_visible("#noticeBtn"))
+    pg.click("#noticeBtn")
+    pg.click(".notice [data-act='open']")
+    until(lambda: not pg.is_visible("#noticeBtn"))
+
+    pg.evaluate("openSettings('notifications')")
+    for box, deleted in (
+        ("#stReminders", reminders.list_all),
+        ("#stRoutines", routines.list_routines),
+    ):
+        pg.locator(f"{box} [data-act='delete']").click()
+        pg.click("#confirmOk")
+        until(lambda gone=deleted: gone() == [])
+        until(
+            lambda where=box: (
+                "Ask for one in a chat" in pg.inner_text(where) or "turn on" in pg.inner_text(where)
+            )
+        )
+
+
+def test_a_routine_that_failed_says_why_and_can_be_tried_again(gw, pg):
+    plan = routines.create_routine("Morning plan", prompt="Say hello", schedule_time="8:00")
+    gw.agent.engine.client.fail = RuntimeError("the graphics card is on fire")
+    pg.evaluate("openSettings('notifications')")
+    row = pg.locator("#stRoutines .st-mem-row")
+    until(lambda: row.count() == 1)
+    row.locator("[data-act='run']").click()
+    until(lambda: "It didn't run today at " in row.inner_text(), 8)
+    pg.evaluate("closeSettings()")
+    pg.evaluate("lookAtNotices()")
+    until(lambda: pg.is_visible("#noticeBtn"))
+    pg.click("#noticeBtn")
+    assert "This didn't run." in pg.inner_text("#noticePanel")
+    gw.agent.engine.client.fail = None
+    pg.click(".notice [data-act='again']")
+    until(lambda: routines.get_routine(plan["id"])["last_output"] != "", 8)
+    pg.evaluate("lookAtNotices()")
+    until(lambda: "This didn't run." not in pg.inner_text("#noticePanel"))
