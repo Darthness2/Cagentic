@@ -890,6 +890,11 @@ def test_a_load_that_fails_says_why_on_its_row(gateway, engine, monkeypatch):
     op = gateway.big_memory._ops[BIG_ID]
     op["since"] -= 20 * 60
     assert _big_row(gateway)["state"] == "error"
+    # Something else loaded it since. Its old error must not come back once it is freed again.
+    engine.shown = [row(state="loaded")]
+    assert (_big_row(gateway)["state"], _big_row(gateway)["error"]) == ("loaded", "")
+    engine.shown = [row()]
+    assert _big_row(gateway) is None
 
 
 @pytest.fixture()
