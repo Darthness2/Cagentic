@@ -17,10 +17,10 @@ import pytest
 
 from cagentic import config as _config
 from cagentic import gateway as gateway_module
-from cagentic import providers, sessions
+from cagentic import ollama_support, providers, sessions
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
-from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
+from cagentic.ollama_client import CANT_RUN, OllamaClient, OllamaError, OllamaUnreachableError
 
 _ROOT = Path(__file__).resolve().parents[1]
 _ASSETS = _ROOT / "cagentic" / "gateway_assets"
@@ -367,6 +367,47 @@ def test_two_windows_choosing_at_once_leave_one_whole_choice(tmp_path, monkeypat
         f"{gw.engine.client.provider}:{gw.engine.model}",
         f"{gw.agent.client.provider}:{gw.agent.model}",
     } == {"anthropic:claude-sonnet-4-5"}
+
+
+def test_a_model_that_cannot_answer_is_refused_in_a_sentence(tmp_path, monkeypatch) -> None:
+    # Dec 2026: a model that had been deleted was "now in use", with a green dot in the header, and
+    # the next message was what found out. An embedding model refused to chat, one built in a new
+    # way failed to load.
+    kinds = [
+        *_LOCAL,
+        {"name": "bge-m3:latest", "size": 1, "capabilities": ["embedding"]},
+        {"name": "dory9:7b", "size": 1, "digest": "sha256:d"},
+    ]
+    gw = _gateway(tmp_path, monkeypatch, local=kinds)
+    monkeypatch.setattr(OllamaClient, "version", lambda _self: (0, 40, 25))
+    why = f"{CANT_RUN}: it is built in a new way."
+    ollama_support.remember_failure(OllamaClient(), "dory9:7b", why)
+    gone = "isn't on this computer. Download it under Models, or choose another one."
+
+    for spec, said in {
+        "phi4:14b": f"phi4:14b {gone}",
+        "hf.co/unsloth/gemma-3-4b-it-GGUF:Q4_K_M": f"gemma-3-4b-it {gone}",
+        "bge-m3": "bge-m3 is made for searching texts, so it can't chat.",
+        "dory9:7b": why,
+        "magnitude:hf:a/b-GGUF/b-Q4_K_M.gguf": f"b {gone}",
+        "openai:gpt-4o": "OpenAI needs an API key. Add it in Settings > Models.",
+    }.items():
+        assert gw.set_model(spec) == {"error": said, "model": "qwen3:8b"}
+        assert gw.update_settings({"default_model": spec})["error"] == said
+        assert not _config.load()["model"]
+    assert gw.set_model("QWEN3:8B")["model"] == "qwen3:8b"
+
+
+def test_only_what_is_certain_stands_in_the_way_of_a_choice(tmp_path, monkeypatch) -> None:
+    # While Ollama is off or slow its models are still on the disk, and a click isn't held up.
+    gw = _gateway(tmp_path, monkeypatch, local=None)
+    assert gw.set_model("phi4:14b") == {"model": "phi4:14b"}
+    release = threading.Event()
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: release.wait(5) or [])
+    began = time.monotonic()
+    assert gw.set_model("gemma3:4b") == {"model": "gemma3:4b"}
+    assert time.monotonic() - began < 1
+    release.set()
 
 
 # -- the model of new chats, and the model of the open one ------------------------------------

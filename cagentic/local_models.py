@@ -215,17 +215,15 @@ def facts(row: dict) -> dict:
     }
 
 
-def installed(ollama_names: set[str]) -> list[dict]:
-    """Magnitude's models. Never starts it: what it had when it last ran stands in.
+def installed(ollama_names: set[str], patience: float = 60.0) -> list[dict]:
+    """Magnitude's models. Never starts it: what it had when it last ran stands in, and what it
+    said last when it takes longer than *patience* seconds to answer.
 
     Magnitude also lists the models in Ollama's folder, which it can run in place. Those are
     left out while Ollama lists them itself, or each would be there twice.
     """
-    try:
-        rows = magnitude.engine.rows()
-    except magnitude.MagnitudeError:
-        rows = []
-    rows = [m for m in rows if m["state"] in magnitude.HAVE] or magnitude.engine.known_models()
+    listed = magnitude.engine.look(patience).value or []
+    rows = [m for m in listed if m["state"] in magnitude.HAVE] or magnitude.engine.known_models()
     return [
         {
             **facts(m),

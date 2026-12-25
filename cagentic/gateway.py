@@ -3379,7 +3379,7 @@ class Gateway:
         with self._model_lock:
             if self._model_spec or not spec:
                 return False
-            return not self.set_model(spec).get("error")
+            return not self._choose(spec).get("error")
 
     def _model_for_chat(self, spec: str) -> str:
         """A saved chat's own model, or the selected one if its model has been deleted.
@@ -4207,11 +4207,18 @@ class Gateway:
         """Choose the model of the open chat, and with it of the new chats from now on.
 
         Accepts plain model names (Ollama) or 'provider:model' strings
-        (e.g. 'openai:gpt-4o', 'anthropic:claude-opus-4-8').
+        (e.g. 'openai:gpt-4o', 'anthropic:claude-opus-4-8'). One that can't answer is refused, and
+        the model there is stays.
         """
         model = (model or "").strip()
         if not model:
             return {"model": self._model_spec}
+        problem = self._why_not(model)
+        if problem:
+            return {"error": problem, "model": self._model_spec}
+        return self._choose(model)
+
+    def _choose(self, model: str) -> dict:
         with self._model_lock:  # so that chat, default and client are of one choice
             error = self._activate_model(model)
             if error:
@@ -4231,7 +4238,37 @@ class Gateway:
         """
         if not self._stored_messages(self.engine):
             return self.set_model(model).get("error")
-        return self._set_default(model.strip())
+        return self._why_not(model) or self._set_default(model.strip())
+
+    # How long a click waits to hear whether its model is there.
+    GLANCE = 0.3
+
+    def _why_not(self, spec: str) -> str:
+        """Why this model can't answer, as a sentence; "" when it can, or when nobody knows.
+
+        Only what is certain counts. An engine that is off or slow says nothing about its models:
+        they are still on the disk.
+        """
+        provider, _ = _parse_model(spec)
+        try:
+            _build_client(self.config, provider)
+        except RuntimeError as exc:
+            return client_problem(provider, exc)
+        if provider in _PROVIDER_NAMES:
+            return ""
+        name, key = model_display_name(spec)[0], self._model_id(spec)
+        found = _on_this_computer(self.config, patience=self.GLANCE)
+        listed = {self._model_id(m["name"]): m for m in self._listed_models(found)}
+        if key in listed:
+            if not listed[key]["can_chat"]:
+                return f"{name} is made for searching texts, so it can't chat."
+            return re.sub(r"^It\b", name, listed[key]["unsupported"])
+        if not self._is_gone(spec, set(), ollama_answered=not found.problem):
+            return ""
+        arriving = [row["model"] for row in self.list_pulls() if row["state"] == "running"]
+        if key in map(self._model_id, arriving):
+            return f"{name} is still being downloaded."
+        return f"{name} isn't on this computer. Download it under Models, or choose another one."
 
     def _activate_model(self, model_spec: str) -> str | None:
         """Have the open chat answered by this model, from the next message on."""
