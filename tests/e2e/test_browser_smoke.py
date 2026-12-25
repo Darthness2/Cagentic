@@ -274,7 +274,7 @@ def test_a_new_chat_is_named_first_and_frees_the_composer_when_the_reply_ends(pa
     gw, _workspace = app
     gw.engine.client.title_delay = 1.0
     gw.engine.client.reply_delay = 3.0
-    send(pg, "hi there")
+    send(pg, "say hello to me, please")
     # Listed under its title while the reply is still on its way.
     pg.wait_for_selector("#sessionList >> text=Greeting the fake model", timeout=10000)
     assert pg.query_selector(".msg-body:has-text('Hello from the fake model.')") is None
