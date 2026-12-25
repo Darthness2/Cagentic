@@ -28,6 +28,7 @@ gateway, routines and the extension keep running; quitting stops the gateway wit
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import os
@@ -442,6 +443,8 @@ def apply_windows_chrome(hwnd: int, dark: bool) -> None:
 
 
 RUNNING_MUTEX = "CagenticDesktopRunning"
+# Seconds a quit waits for the runtime's clean-up before the process ends regardless.
+SHUTDOWN_GRACE = 60.0
 _running_mutex: object = None
 
 
@@ -712,17 +715,42 @@ class DesktopApp:
             on_change=self._push_update_state, on_restart=self._restart_for_update
         )
 
-    # -- splash ------------------------------------------------------------
+    # -- the page ----------------------------------------------------------
+
+    def _wait(self, event: threading.Event, seconds: float) -> None:
+        """Wait for *event*, but not past the app's quit."""
+        deadline = time.monotonic() + seconds
+        while not self._stop.is_set() and time.monotonic() < deadline:
+            if event.wait(0.05):
+                return
+
+    def _run_js(self, script: str, *, wait: float = 5.0, failed: str = "") -> None:
+        """Run a script in the page. *failed* is what the log says when that didn't work.
+
+        On a thread of its own, because pywebview waits for the page's answer without a limit, and
+        a page being replaced or a window being closed never gives one. The start of the app runs
+        on a thread the process waits for, so quitting during it left an invisible process behind.
+        """
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                self.window.evaluate_js(script)
+            except Exception:
+                level = logging.WARNING if failed else logging.DEBUG
+                _log.log(level, failed or "the page didn't take a script", exc_info=True)
+            finally:
+                done.set()
+
+        threading.Thread(target=run, name="cagentic-page", daemon=True).start()
+        self._wait(done, wait)
 
     def splash(self, view: str, **fields: Any) -> None:
         if self.window is None or self.gateway is not None:
             return
-        self._loaded.wait(10)
+        self._wait(self._loaded, 10)
         payload = json.dumps({"view": view, **fields})
-        try:
-            self.window.evaluate_js(f"window.cagenticSplash && cagenticSplash.show({payload})")
-        except Exception:
-            _log.debug("splash update failed", exc_info=True)
+        self._run_js(f"window.cagenticSplash && cagenticSplash.show({payload})")
 
     def status(self, text: str) -> None:
         self.splash("starting", status=text)
@@ -806,20 +834,19 @@ class DesktopApp:
     def _inject_update_card(self) -> None:
         try:
             script = _asset_path("update.js").read_text(encoding="utf-8")
-            self.window.evaluate_js(script)
-            self._push_update_state(self.updates.state)
-        except Exception:
-            _log.warning("could not add the update card", exc_info=True)
+        except OSError:
+            _log.warning("the update card is missing", exc_info=True)
+            return
+        self._run_js(script, failed="could not add the update card")
+        self._push_update_state(self.updates.state)
 
     def _push_update_state(self, state: dict) -> None:
         if self.window is None or self.gateway is None:
             return
-        try:
-            self.window.evaluate_js(
-                f"window.cagenticUpdate && cagenticUpdate.render({json.dumps(state)})"
-            )
-        except Exception:
-            _log.warning("could not update the update card", exc_info=True)
+        self._run_js(
+            f"window.cagenticUpdate && cagenticUpdate.render({json.dumps(state)})",
+            failed="could not update the update card",
+        )
         if state.get("step") == "available" and self._window_hidden and self.tray is not None:
             self.tray.notify(f"Cagentic {state.get('version')} is available. Open it to update.")
 
@@ -882,6 +909,8 @@ class DesktopApp:
     def quit(self) -> None:
         """Quit for real: from the tray menu, which is the only Quit while the tray runs."""
         self._quitting = True
+        # Before the window goes, which can take a while when it is only just opening.
+        self._end()
         self.updates.stop()
         if self.tray is not None:
             self.tray.stop()
@@ -900,6 +929,10 @@ class DesktopApp:
         self._remember_geometry()
         if self.tray is not None:
             self.tray.stop()
+        self._end()
+
+    def _end(self) -> None:
+        """Tell everything that is running or waiting to come to an end."""
         self._pull_cancel.set()
         self._stop.set()
         self._watch_over.set()
@@ -935,6 +968,8 @@ class DesktopApp:
         try:
             while not self._stop.is_set():
                 model = self._prepare()
+                if self._stop.is_set():
+                    return
                 if model is None and self.background:
                     # A setup screen is up (Ollama missing, no model); in a sign-in launch
                     # nobody would see it, so this is the moment the window has to appear.
@@ -1078,11 +1113,8 @@ class DesktopApp:
         # 127.0.0.1 rather than the gateway's own localhost URL: on Windows "localhost" can try
         # ::1 first, and the gateway binds IPv4 — a second of nothing on every launch.
         url = f"http://127.0.0.1:{gateway.port}/?shell=desktop"
-        try:
-            self.window.evaluate_js("window.cagenticSplash && cagenticSplash.leave()")
-            time.sleep(0.28)  # the splash's fade-out
-        except Exception:
-            pass
+        self._run_js("window.cagenticSplash && cagenticSplash.leave()", wait=1.0)
+        time.sleep(0.28)  # the splash's fade-out
         # WKWebView holds the scripts pywebview runs to the page's Content-Security-Policy, and
         # pywebview needs eval: evaluate_js wraps every script in eval(), and window.pywebview.api
         # is built with new Function. Under the gateway's plain "script-src 'self'" the Mac app
@@ -1211,6 +1243,30 @@ def self_test() -> int:
         if stream is not None:
             print(summary, file=stream, flush=True)
     return 1 if failures else 0
+
+
+def _leave(app: DesktopApp) -> None:
+    """Let the app's own clean-up finish, then end the process even if pywebview won't.
+
+    pywebview hands every page its bridge, and answers every call from it, on threads that wait for
+    the page without a limit. A window closed at that moment leaves them waiting for ever, and
+    Python doesn't exit before them: an invisible Cagentic kept its memory and, on Windows, the
+    mutex an update waits for.
+    """
+    if app._runtime is not None and app._runtime is not threading.current_thread():
+        # Unloading the model, stopping Magnitude, MCP servers and the browser bridge. Each has
+        # a time limit of its own.
+        app._runtime.join(SHUTDOWN_GRACE)
+    others = [t for t in threading.enumerate() if not t.daemon and t is not threading.main_thread()]
+    deadline = time.monotonic() + 2
+    for thread in others:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    stuck = [thread.name for thread in others if thread.is_alive()]
+    if stuck:
+        _log.info("ending the process; still waiting: %s", ", ".join(stuck))
+        atexit._run_exitfuncs()
+        logging.shutdown()
+        os._exit(0)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1346,10 +1402,7 @@ def main(argv: list[str] | None = None) -> int:
         app.on_closed()
         instance.release()
 
-    # Let the runtime finish its own shutdown (unload the model, stop MCP servers and the
-    # browser bridge) before the interpreter starts tearing modules down underneath it.
-    if app._runtime is not None and app._runtime is not threading.current_thread():
-        app._runtime.join(timeout=10)
+    _leave(app)
     return 0
 
 

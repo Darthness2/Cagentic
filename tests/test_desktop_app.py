@@ -9,6 +9,7 @@ serve-mode hook it relies on in cli.py.
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -709,6 +710,68 @@ def test_a_retry_notice_reaches_the_first_run_screen(tmp_path, monkeypatch):
     monkeypatch.setattr(desktop, "pull_model", fake_pull)
     app._pull(desktop.STARTER_MODELS[1])
     assert any("Trying again" in script for script in window.scripts)
+
+
+class DeafWindow(FakeWindow):
+    """A window that is going away: pywebview waits for its page's answer, which never comes."""
+
+    def evaluate_js(self, script: str) -> None:
+        super().evaluate_js(script)
+        threading.Event().wait()
+
+
+def test_quitting_during_the_start_ends_the_start(tmp_path, monkeypatch):
+    """The start waited for a page that was gone, up to 30 s a message, and then went on: an
+    invisible process that still started Ollama and opened the gateway, after the quit."""
+    asked = []
+
+    def ask(self):
+        asked.append(1)
+        app._stop.set()  # the window was closed meanwhile
+        return listed("llama3.2:latest")
+
+    monkeypatch.setattr("cagentic.ollama_client.OllamaClient.list_models_detailed", ask)
+    monkeypatch.setattr(cli, "_run_runtime", lambda options: pytest.fail("started after the quit"))
+    app = desktop.DesktopApp(tmp_path / "desktop.log")
+    app.window = DeafWindow()
+    app.on_loaded()
+    start = threading.Thread(target=app.boot, daemon=True)
+    start.start()
+    start.join(8)
+    assert not start.is_alive(), "still waiting for a window that is gone"
+    assert asked
+
+
+def test_the_process_ends_although_pywebview_still_waits_for_a_closed_page(tmp_path):
+    """pywebview hands a page its bridge on a thread that waits for the answer without a limit.
+    Closing the window at that moment left the thread, and with it the whole process, for good."""
+    script = tmp_path / "leave.py"
+    script.write_text(
+        "import atexit, pathlib, threading\n"
+        "from cagentic import desktop\n"
+        f"app = desktop.DesktopApp(pathlib.Path({str(tmp_path)!r}) / 'desktop.log')\n"
+        "atexit.register(print, 'cleaned up', flush=True)\n"
+        "app._runtime = threading.Thread(target=print, args=('model freed',), kwargs={'flush': True})\n"
+        "app._runtime.start()\n"
+        "threading.Thread(target=threading.Event().wait, name='generate_js_object').start()\n"
+        "desktop._leave(app)\n",
+        encoding="utf-8",
+    )
+    done = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True, timeout=30, cwd=ROOT
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split("\n")[:2] == ["model freed", "cleaned up"]
+
+
+def test_the_start_does_not_wait_for_a_page_that_never_loads(tmp_path):
+    app = desktop.DesktopApp(tmp_path / "desktop.log")
+    app.window = FakeWindow()
+    show = threading.Thread(target=app.status, args=("Looking for Ollama…",), daemon=True)
+    show.start()
+    app.on_closed()
+    show.join(2)
+    assert not show.is_alive()
 
 
 def test_the_first_run_screen_puts_back_its_own_words():
