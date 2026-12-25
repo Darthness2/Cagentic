@@ -58,6 +58,14 @@ CASES: dict[str, list[tuple]] = {
     ],
     "approve": [("", "I will write it.", [call("write_file", path="new.txt", content="hi\n")])]
     + [("", "Written.", [])],
+    "twice": [
+        ("", "Two files.", [call("write_file", path=f"{n}.txt", content="hi\n") for n in "ab"]),
+        ("", "Written.", []),
+    ],
+    "proposal": [
+        ("", "This is how.", [call("exit_plan_mode", plan="## The move\n\n1. Pack\n2. Drive")]),
+        ("", "On it.", []),
+    ],
     # A name the model knows from elsewhere: the card says run_bash, the call says bash.
     "alias": [("", "Running it.", [call("bash", command="touch new.txt")]), ("", "Ran.", [])],
     "ask": [
@@ -198,12 +206,14 @@ def say(pg, case: str) -> None:
 
 
 def finish(pg) -> None:
-    """Until the reply is over, saying yes to whatever it asks."""
+    """Until the reply is over, saying yes to whatever it asks, or the first answer it offers."""
+    card = ".perm-box:not(.decided):not(.fresh)"
 
     def over() -> bool:
-        button = pg.query_selector(".perm-box:not(.decided) .perm-btns .yes")
-        if button:
-            button.click()
+        pg.evaluate(
+            "card => document.querySelector(`${card} .ask-options button, ${card} .yes`)?.click()",
+            card,
+        )
         return pg.query_selector("#stopBtn.hidden") is not None
 
     until(over)
@@ -262,6 +272,91 @@ def test_stop_closes_an_open_approval(app, page, case) -> None:
     assert page.text_content(".tool-row .tres") == "Stopped"
 
 
+def workspace_has(gw, name: str) -> bool:
+    return (gw.engine.state.workspace / name).exists()
+
+
+def test_what_is_being_typed_does_not_answer_a_card(app, page) -> None:
+    """The card took the cursor: "no wait, not that" lost its first word, and the first space after
+    it pressed Approve."""
+    say(page, "approve")
+    page.keyboard.type("no wait, not that", delay=60)
+    page.wait_for_selector(".perm-box:not(.fresh)")
+    assert page.input_value("#input") == "no wait, not that"
+    assert not workspace_has(app[0], "new.txt")
+    # Esc is on the button that says no. It used to end the whole reply.
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".msg-body:has-text('Written.')")
+    assert page.query_selector(".note-row") is None and page.query_selector(".perm-box") is None
+    assert not workspace_has(app[0], "new.txt")
+    assert page.input_value("#input") == "no wait, not that"
+
+
+def test_one_key_and_one_click_answer_one_card(app, page) -> None:
+    # Enter that is still down from sending the message is no answer to what comes after it.
+    page.fill("#input", "case twice")
+    for _ in range(45):
+        page.keyboard.down("Enter")
+        time.sleep(0.03)
+    page.keyboard.up("Enter")
+    page.wait_for_selector(".perm-box:not(.fresh)")
+    assert not workspace_has(app[0], "a.txt")
+    # The next card comes where this one was, in time for the second half of a double click.
+    page.dblclick(".perm-box .yes")
+    until(lambda: "b.txt" in page.inner_text(".perm-box:not(.decided)"))
+    page.wait_for_selector(".perm-box:not(.fresh)")
+    assert workspace_has(app[0], "a.txt") and not workspace_has(app[0], "b.txt")
+    time.sleep(0.6)
+    page.keyboard.press("Enter")
+    until(lambda: workspace_has(app[0], "b.txt"))
+
+
+def test_a_standing_yes_can_be_taken_back_where_it_was_given(app, page) -> None:
+    say(page, "alias")
+    page.wait_for_selector(".perm-box:not(.fresh)")
+    page.click(".perm-standing button")
+    page.wait_for_selector(".msg-body:has-text('Ran.')")
+    # It was on the card, which goes with its step: after a quick command that took 14 ms.
+    assert page.inner_text(".allowed-note").startswith("Allowed until you quit: ")
+    page.click(".allowed-note button")
+    page.wait_for_selector(".allowed-note", state="detached")
+    say(page, "alias")
+    page.wait_for_selector(".perm-box")
+    finish(page)
+
+
+def test_a_plan_stays_after_it_was_approved(page) -> None:
+    say(page, "proposal")
+    page.wait_for_selector(".perm-box:not(.fresh)")
+    assert page.inner_text(".perm-box .no").startswith("Keep planning")
+    finish(page)
+    assert page.inner_text(".plan-kept-head span") == "Approved"
+    assert page.locator(".plan-kept li").all_inner_texts() == ["Pack", "Drive"]
+
+
+def test_the_page_is_typed_at_from_anywhere(app, page) -> None:
+    """After a click on a reply, or once Stop was gone, the letters went nowhere."""
+    say(page, "steps")
+    finish(page)
+    page.click(".msg-row.assistant .msg-body")
+    page.keyboard.type("and then")
+    assert page.input_value("#input") == "and then"
+    page.fill("#input", "")
+    page.click("#mainContent", position={"x": 4, "y": 300})
+    page.keyboard.type("/")
+    page.wait_for_selector("#slashMenu .slash-item")
+    assert page.input_value("#input") == "/"
+    page.fill("#input", "")
+    # What was selected in a reply is still selected when the reply ends.
+    app[1].pace = 0.05
+    page.fill("#input", "case steps")
+    page.press("#input", "Enter")
+    until(lambda: page.locator(".msg-row.assistant").count() == 2)
+    page.evaluate("getSelection().selectAllChildren(document.querySelector('.bubble'))")
+    finish(page)
+    assert page.evaluate("getSelection().toString()") == "case steps"
+
+
 def test_what_is_written_already_stays_put_while_the_reply_goes_on(app, page) -> None:
     """The whole reply was drawn again for every piece of text: a selection vanished under the
     mouse, and Copy on a code block did nothing if the next piece came during the click."""
@@ -312,9 +407,10 @@ def test_reading_back_is_left_alone_while_the_reply_goes_on(app, page) -> None:
     assert view(page)["top"] == top and view(page)["pill"] == "Approval needed"
     assert page.evaluate("document.activeElement.closest('.perm-box')") is None
 
-    page.click("#jumpBtn")
+    page.keyboard.press("Enter")  # shows the question; it has not been seen yet
     until(lambda: view(page) == {**view(page), "below": 0, "pill": ""})
-    assert page.evaluate("document.activeElement.textContent").startswith("Approve")
+    assert page.is_visible(".perm-box .yes")
+    page.wait_for_selector(".perm-box:not(.fresh)")
     page.keyboard.press("Enter")
     finish(page)
     # Following again, down to the line under the reply and whatever changes size after it.

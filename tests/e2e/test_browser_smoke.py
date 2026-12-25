@@ -178,7 +178,8 @@ def test_a_tool_asks_and_runs_once_approved(page, app):
     pg, errors = page
     _gw, workspace = app
     send(pg, "please write the file")
-    box = pg.wait_for_selector(".perm-box", timeout=15000)
+    # A click in its first moment was meant for what stood there before.
+    box = pg.wait_for_selector(".perm-box:not(.fresh)", timeout=15000)
     box.query_selector("button:has-text('Approve')").click()
     pg.wait_for_selector(".msg-body:has-text('Wrote hello.txt.')", timeout=15000)
     assert (Path(workspace) / "hello.txt").read_text() == "hi from the browser\n"

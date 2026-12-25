@@ -41,6 +41,17 @@ publishes a release.
 - **Approving a change shows the text that changes,** not a patch's technical lines, and "Always
   allow" says what it covers: "Always allow writing any file".
 - The time under a reply leaves out the minutes it waited for your answer.
+- **An approval can no longer be given by accident.** The card took the cursor, so the first space
+  of what you were typing pressed Approve. Now the cursor stays where it is, and for its first
+  moment the card takes no answer: not from a second click, a key that is held down or half a word.
+- **It asks a question you can say yes to:** "Run this command?", "Save this file?" with the name
+  and the folder it goes to, and in one sentence what the command can reach.
+- With an empty message box, Enter approves and Esc says no. Esc used to end the whole reply on a
+  card that said "Deny Esc".
+- "Allow … until I quit" stands apart from Approve. What you allowed stays in the chat until your
+  next message, with Undo. It used to be on screen for a blink.
+- A plan you approved, or didn't, stays in the chat, also after you open it again.
+- A question from the model takes an answer in your own words first, and has a Skip button.
 
 ### Without a model yet
 
@@ -87,6 +98,9 @@ publishes a release.
 - The context meter is a small ring until half of the window is used. "Context 23%" after one short
   question read like a warning.
 - A message that Cagentic refused, because it had been restarted, is still there after Reload.
+- **What you type lands in the message box**, wherever you clicked last. After a click on a reply or
+  on an empty spot the letters went nowhere. Page Up, Page Down and Ctrl+Home and End move the chat.
+- "/" anywhere opens the list of commands.
 
 ### Finding a chat
 

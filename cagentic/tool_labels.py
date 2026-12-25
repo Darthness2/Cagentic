@@ -387,6 +387,34 @@ def permission_label(name: str) -> str:
     return _PRESENT.get(verb, verb) + space + rest
 
 
+# An approval card's heading is a question about the very thing shown under it, so that "Approve"
+# is an answer. Whatever isn't here asks its request: "Create a reminder?".
+_ASK_TITLES: dict[str, str] = {
+    "run_bash": "Run this command?",
+    "bash_async": "Run this command in the background?",
+    "powershell": "Run this command?",
+    "write_file": "Save this file?",
+    "edit_file": "Make this change?",
+    "multi_edit": "Make this change?",
+    "replace_lines": "Make this change?",
+    "notebook_edit": "Change this notebook?",
+    "web_fetch": "Open this page?",
+    "browser_navigate": "Open this page in the browser?",
+    "browser_eval": "Run this script in the page?",
+    "browser_download": "Download this file?",
+    "note_write": "Save this note?",
+    "note_delete": "Delete this note?",
+    "git_commit": "Commit this to git?",
+    "exit_plan_mode": "Start on this plan?",
+}
+
+
+def ask_title(name: str) -> str:
+    """The question an approval card puts to the person: "Run this command?"."""
+    key = str(name or "").strip()
+    return _ASK_TITLES.get(key) or permission_label(key) + "?"
+
+
 # Verbs whose last letter doubles; the rest follow the rule in `running_label`.
 _DOUBLED = {"Cancel", "Commit", "Get", "Let", "Plan", "Run", "Set", "Stop"}
 

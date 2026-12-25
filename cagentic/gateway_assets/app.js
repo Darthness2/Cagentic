@@ -433,7 +433,7 @@ log.addEventListener('click',e=>{
 },true);
 function syncJump(){
   const btn=$('#jumpBtn'); if(!btn) return;
-  const away=!_stick&&gapBelow()>END_SLACK, card=away&&getThread().querySelector('.perm-box:not(.decided)');
+  const away=!_stick&&gapBelow()>END_SLACK, card=away&&openCard();
   btn.classList.toggle('hidden',!away);
   // The reply waits for an answer nobody can see from here.
   const text=card?(card.classList.contains('ask-box')?'Question for you':'Approval needed'):'Latest', label=btn.querySelector('span');
@@ -2098,6 +2098,7 @@ function addUser(text,presentation={}){
   const parsed=_splitUserPayload(text,presentation.attachments);
   const displayText=presentation.displayText!==undefined?presentation.displayText:parsed.text;
   const idx=_userMsgIdx++;
+  log.querySelectorAll('.allowed-note').forEach(n=>n.remove());
   const r=document.createElement('div'); r.className='msg-row user'; r.dataset.idx=idx;
   r._rawMessage=text; r._displayMessage=displayText; r._attachments=parsed.attachments; r._id=presentation.id||'';
   const message=displayText?'<div class="user-message-text">'+esc(displayText)+'</div>':'';
@@ -2520,26 +2521,70 @@ function addNote(text, how){
   }
   placeNote(n); return n;
 }
-// Approval and question cards sit in the reply, below what led to them, and belong to the row of
-// their tool call. Once that call has a result the row says how it went and the card is done.
+/* Approvals and questions. The card sits in the reply, below what led to it, and belongs to the row
+   of its tool call; once that call has a result the row says how it went and the card is done.
+   The cursor stays where the person has it. The card used to take it, so the first space of "no
+   wait, not that" pressed Approve, and what was typed before it was lost. Enter and Esc answer from
+   the message box instead, and neither they nor the mouse can until the card has been there for a
+   moment: a second click, or a word being typed, was meant for what stood there before. */
+const CARD_PAUSE=600;
+let _keyAt=-CARD_PAUSE, _keyBefore=-CARD_PAUSE;
+document.addEventListener('keydown',e=>{
+  if(!/^(?:Shift|Control|Alt|Meta)$/.test(e.key)){ _keyBefore=_keyAt; _keyAt=performance.now(); }
+},true);
+function openCard(){ return log.querySelector('.perm-box:not(.decided)'); }
+// Where a key goes when nobody has the cursor: a click on a reply, an empty spot or a button that is
+// gone by now leaves it on the page itself.
+const FIELDS='input,textarea,select,[contenteditable]', CONTROLS=FIELDS+',button,a,summary,[role="menu"]';
+function inUse(el,what=CONTROLS){ return !!(el&&el.closest&&el.closest(what)); }
+function menuOpen(){ return modelMenuOpen()||!$('#headerMenu').classList.contains('hidden')||!$('#ctxMenu').classList.contains('hidden'); }
 function placeCard(box,tool,settle){
   const waiting=[...live.toolRows.values()].filter(r=>r.classList.contains('pending'));
   // A model may write `bash` where the card says `run_bash`: then it is the call that waits.
   const row=waiting.filter(r=>r.dataset.name===tool).pop()||waiting.pop();
   if(row){ row._closeCard=settle; box._row=row; asking(box,true); }
-  addPart(box); scrollDown();
+  addPart(box); holdCard(box); scrollDown(); syncHint();
+  const status=$('#responseStatus'); if(status) status.textContent=box.getAttribute('aria-label');
+}
+function holdCard(box){
+  box._since=performance.now(); box.classList.add('fresh');
+  clearTimeout(box._hold); box._hold=setTimeout(()=>box.classList.remove('fresh'),CARD_PAUSE);
+}
+function tooSoon(box){ return performance.now()-box._since<CARD_PAUSE; }
+function cardInView(box){
+  const b=(box.querySelector('.perm-btns')||box).getBoundingClientRect(), r=log.getBoundingClientRect();
+  return b.top>=r.top&&b.bottom<=r.bottom+1;
+}
+// A yes to a button that is out of sight would be a yes to nothing the person has seen.
+function showCard(box){ scrollDown(true); holdCard(box); syncHint(); }
+// The key that sends a message says yes while there is nothing to send. True: the key is used up.
+function approveByKey(e){
+  const box=openCard(); if(!box||!box._answer||somethingToSend()) return false;
+  if(!cardInView(box)) showCard(box);
+  else if(!e.repeat&&!tooSoon(box)&&_keyAt-_keyBefore>=CARD_PAUSE) box._answer('yes');
+  return true;
+}
+// Esc says no. It used to end the whole reply, on a card that says "Deny Esc".
+function refuseByKey(e){
+  const box=openCard(); if(!box) return false;
+  if(!cardInView(box)) showCard(box);
+  else if(!e.repeat&&!tooSoon(box)&&!box.querySelector('.ask-input')?.value.trim()) box._refuse();
+  return true;
+}
+// A question may have the cursor, because the answer is typed, but only from an empty message box,
+// and not in the middle of a word.
+function offerCursor(box){
+  const field=box.querySelector('.ask-input'), at=document.activeElement;
+  if(!field||!box.isConnected||somethingToSend()||_visibleDialog()||menuOpen()||(at!==input&&inUse(at))) return;
+  const wait=CARD_PAUSE-(performance.now()-_keyAt);
+  if(wait>0) setTimeout(()=>offerCursor(box),wait);
+  else if(_stick) field.focus({preventScroll:true});
 }
 // The line over the steps says that they wait for the person, until there is an answer.
 function asking(box,on){
+  if(!on){ const status=$('#responseStatus'); if(status) status.textContent=''; syncHint(); }
   const row=box._row; if(!row) return;
   row._asking=on; syncToolActivity(row.closest('.tool-activity'));
-}
-// The turn is parked on the answer, so the card gets the keyboard. Not while a dialog is open, not
-// if the user is mid-sentence in the composer, and not while they read further up: a button out of
-// sight would take the next Enter or Space for a yes.
-function focusCard(box){
-  const target=box.querySelector('.ask-input,.perm-btns .yes');
-  if(target&&_stick&&!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) target.focus({preventScroll:true});
 }
 function closeCard(row,t){ const close=row._closeCard; row._closeCard=null; row._asking=false; if(close) close(t); }
 // Why a reply ends where it does: stopped, failed or cut off. Saved with the chat (`ending`), so
@@ -2637,17 +2682,21 @@ function changeView(diff){
 }
 function showPermission(d){
   const box=document.createElement('div'); box.className='perm-box';
-  box.setAttribute('role','group'); box.setAttribute('aria-label','Approval needed');
-  // Plain words first ("Run a command"), the tool's id second for people who
-  // know it. The id alone meant nothing to anyone who had not read the source.
-  const what=d.label||('Use '+String(d.tool||'a tool').replace(/_/g,' '));
-  box.innerHTML='<div class="pq"><span class="pq-kicker">Approval needed</span><strong class="pq-what">'+esc(what)+'</strong>'+
-    (d.summary&&!d.request?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'<code class="pq-tool">'+esc(d.tool)+'</code></div>';
+  const title=d.title||(d.label||'Use '+String(d.tool||'a tool').replace(/_/g,' '))+'?';
+  box.setAttribute('role','group'); box.setAttribute('aria-label',title);
+  box.innerHTML='<div class="pq"><strong class="pq-what">'+esc(title)+'</strong></div>';
+  // A file by its name and the folder it is in, or whatever else the call is about.
+  const about=document.createElement('div'); about.className='pq-about';
+  if(d.file){
+    about.title=d.path||'';
+    about.innerHTML='<span class="pq-sum">'+esc(d.file)+'</span><span class="pq-in">in '+esc(d.folder)+'</span>';
+  } else if(d.summary&&!d.request&&!d.plan) about.innerHTML='<span class="pq-sum">'+esc(d.summary)+'</span>';
+  if(about.firstChild) box.appendChild(about);
   // Show the patch before the buttons — approving a file change you can't see
   // is exactly what this preview exists to prevent.
   if(d.diff){
     const change=changeView(d.diff); box.appendChild(change.view);
-    if(change.size){ const n=document.createElement('span'); n.className='pq-size'; n.textContent=change.size; box.querySelector('.pq-sum')?.after(n); }
+    if(change.size){ const n=document.createElement('span'); n.className='pq-size'; n.textContent=change.size; about.append(n); }
   } else if(d.plan){
     // Drawn like a reply: it is one, and the raw version was a wall of ** and ##.
     const plan=document.createElement('div'); plan.className='perm-plan msg-body'; plan.tabIndex=0;
@@ -2659,74 +2708,64 @@ function showPermission(d){
     pre.textContent=d.request; pre.tabIndex=0; box.appendChild(pre);
   }
   // What the user needs to know before deciding, not after: what a command can
-  // reach, and whether it asked for the network.
-  const facts=[];
-  if(d.sandbox) facts.push({text:d.sandbox, warn:!!d.unconfined});
-  if(d.network) facts.push({text:'Asks for the network', warn:true});
-  if(d.note) facts.push({text:d.note, warn:true});
-  if(facts.length){
-    const row=document.createElement('div'); row.className='perm-facts';
-    facts.forEach(f=>{
-      const chip=document.createElement('span');
-      chip.className='perm-fact'+(f.warn?' warn':'');
-      chip.textContent=f.text; row.appendChild(chip);
-    });
-    box.appendChild(row);
-  }
+  // reach, and whether it asked for the network. Only what is a warning is amber.
+  const fact=(text,warn)=>{
+    const line=document.createElement('p'); line.className='perm-fact'+(warn?' warn':''); line.textContent=text; box.appendChild(line);
+  };
+  if(d.sandbox) fact(d.sandbox,!!d.unconfined);
+  if(d.network) fact('It asks for the internet.',true);
+  if(d.note) fact(d.note,true);
   const btns=document.createElement('div'); btns.className='perm-btns';
-  const summary=d.plan?'':d.summary||String(d.request||'').split('\n')[0].slice(0,120);
-  const decide=(past,denied)=>{
-    box.classList.add('decided');
-    box.innerHTML='<div class="pq"><strong class="pq-what">'+esc(what)+'</strong>'+(summary?'<span class="pq-sum">'+esc(summary)+'</span>':'')+'</div>'+
-      '<div class="perm-decided'+(denied?' denied':'')+'"><svg class="ico sm" aria-hidden="true"><use href="#'+(denied?'i-close':'i-check')+'"/></svg>'+esc(past)+'</div>';
-  };
-  const answer=(a,past,rule)=>{
-    decide(past,a==='no'); asking(box,false);
+  const answer=(a,covers,rule)=>{
+    if(box.classList.contains('decided')||tooSoon(box)) return;
+    box.classList.add('decided'); asking(box,false);
+    // A plan is what the next minutes are about, so it stays. Everything else is told by its step.
+    if(d.plan) box.replaceWith(planCard(d.plan,a==='yes')); else box.remove();
     // The buttons that had focus are gone; go back to the composer, not <body>.
-    if(!_visibleDialog()) input.focus();
-    // "Approved" is only true once Cagentic has taken the answer.
+    if(!_visibleDialog()) input.focus({preventScroll:true});
     postAnswer('/api/permission',rule?{answer:a,id:d.id,rule}:{answer:a,id:d.id})
-      .then(taken=>{ if(!taken&&a!=='no') decide('Too late: this was no longer waiting, so nothing ran',true); });
-    if(a!=='always'&&a!=='rule') return;
-    // The way back, where it was given. Settings > Tools lists it too.
-    const undo=document.createElement('button'); undo.type='button'; undo.className='perm-undo'; undo.textContent='Undo';
-    undo.onclick=async()=>{
-      try{ await api('/api/settings',{ask_again:rule||d.tool}); decide('Approved once. You will be asked next time'); }
-      catch(e){ toast(e.message||'That could not be undone. Try again.',true); }
-    };
-    box.querySelector('.perm-decided').append(undo);
+      .then(taken=>{ if(!taken&&a!=='no') toast('That was no longer waiting, so nothing ran.',true); });
+    if(covers) addAllowed(covers,rule||d.tool);
+    scrollDown();
   };
-  const choices=[['yes','Approve','Approved',null]];
-  // Offer the narrow standing grant ahead of the blanket one — "always allow
-  // git status" is a far smaller decision than "always allow every command".
-  // Both end when Cagentic closes, and say so.
-  if(d.rule){
-    const covers=d.rule_label||d.rule;
-    choices.push(['rule','Always allow '+covers,'Approved. Won’t ask again for '+covers+' until you close Cagentic',d.rule]);
-  }
-  if(!d.once) choices.push(['always','Always allow '+(d.any_label||'this tool'),'Approved. Won’t ask again for '+(d.any_label||'this tool')+' until you close Cagentic',null]);
-  choices.push(d.plan?['no','Keep planning','Not approved',null]:['no','Deny','Denied',null]);
-  choices.forEach(([a,l,p,rule])=>{
-    const b=document.createElement('button'); b.type='button';
-    b.className=a==='rule'?'rule':a; b.textContent=l;
-    if(a==='rule'||a==='always') b.title='Until you close Cagentic';
-    if(a==='yes') b.innerHTML=esc(l)+'<kbd>Enter</kbd>';
-    if(a==='no') b.innerHTML=esc(l)+'<kbd>Esc</kbd>';
-    b.onclick=()=>answer(a,p,rule); btns.appendChild(b);
-  });
-  // Esc denies while focus is inside the prompt. Scoped to the box, and stopped
-  // here, so it is not also read as "stop the reply".
-  box.addEventListener('keydown',e=>{
-    if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); btns.querySelector('.no').click(); }
-  });
+  const button=(cls,label,key,...how)=>{
+    const b=document.createElement('button'); b.type='button'; b.className=cls;
+    b.innerHTML=esc(label)+(key?'<kbd>'+esc(key)+'</kbd>':''); b.onclick=()=>answer(...how); return b;
+  };
+  btns.append(button('yes','Approve',prefs.sendKey==='mod'?MOD_KEY+'+Enter':'Enter','yes'),
+    button('no',d.plan?'Keep planning':'Deny','Esc','no'));
+  // Offer the narrow standing grant ahead of the blanket one — "allow git status" is a
+  // far smaller decision than "allow every command". Both end with the app, and say so.
+  const standing=document.createElement('div'); standing.className='perm-standing';
+  if(d.rule){ const covers=d.rule_label||d.rule; standing.append(button('rule','Allow '+covers+' until I quit','','rule',covers,d.rule)); }
+  if(!d.once){ const covers=d.any_label||'this tool'; standing.append(button('always','Allow '+covers+' until I quit','','always',covers)); }
+  if(standing.firstChild) btns.append(standing);
+  box._answer=a=>answer(a); box._refuse=()=>answer('no');
   box.appendChild(btns);
   placeCard(box,d.tool,()=>{
     // Answered on another screen, or the reply was stopped: buttons nobody waits for go too.
-    const focused=box.contains(document.activeElement); box.remove();
-    if(focused&&!_visibleDialog()) input.focus();
+    const focused=box.contains(document.activeElement); box.remove(); syncHint();
+    if(focused&&!_visibleDialog()) input.focus({preventScroll:true});
   });
-  // Enter approves at once. It used to need the mouse or a long Shift+Tab.
-  focusCard(box);
+}
+// The plan that was agreed on, or not. It used to go with the card, and it is the one text worth
+// reading again while the work goes on.
+function planCard(text,approved){
+  const box=document.createElement('div'); box.className='plan-kept';
+  box.innerHTML='<div class="plan-kept-head"><strong>Plan</strong><span>'+(approved?'Approved':'Not approved')+'</span></div><div class="perm-plan msg-body" tabindex="0">'+md(text)+'</div>';
+  return box;
+}
+// The way back from a standing yes, until the next message. It sat on the card, which goes as soon
+// as the step is done: after a quick command that was 14 ms.
+function addAllowed(covers,what){
+  const n=document.createElement('div'); n.className='allowed-note';
+  n.innerHTML='<span>Allowed until you quit: '+esc(covers)+'.</span><button type="button" class="perm-undo">Undo</button>';
+  n.querySelector('button').onclick=async()=>{
+    try{ await api('/api/settings',{ask_again:what}); n.remove(); toast('You will be asked again.'); }
+    catch(e){ toast(e.message||'That couldn\u2019t be undone. Try again.',true); }
+    if(!_visibleDialog()) input.focus({preventScroll:true});
+  };
+  addPart(n);
 }
 
 // Whether the turn that asked was still waiting for this answer.
@@ -2741,54 +2780,61 @@ async function postAnswer(url,body){
 // permission, and the turn is parked on the answer exactly the same way. Before this the tool
 // was terminal-only, so on the web the model was told to ask in its reply instead — which turned
 // a question with defined options into prose somebody had to answer in prose.
+// What the model is told: an empty answer would count as nobody being there.
+const SKIPPED='The user skipped this question. Go on without an answer.';
 function showQuestion(d,saved){
   const box=document.createElement('div'); box.className='perm-box ask-box';
-  box.setAttribute('role','group'); box.setAttribute('aria-label','Question');
-  const question='<div class="pq">'+esc(d.question||'')+'</div>';
+  box.setAttribute('role','group'); box.setAttribute('aria-label',d.question||'Question');
+  const question='<div class="pq"><strong class="pq-what">'+esc(d.question||'')+'</strong></div>';
   // The question stays in the chat with its answer: what follows makes no sense without them.
-  const settle=(text,denied)=>{
+  const settle=text=>{
     const focused=box.contains(document.activeElement);
     box.classList.add('decided');
-    box.innerHTML=question+'<div class="perm-decided'+(denied?' denied':'')+'">'+esc(text)+'</div>';
-    if(focused&&!_visibleDialog()) input.focus();
+    box.innerHTML=question+'<div class="ask-said">'+esc(text===SKIPPED?'Skipped':text)+'</div>';
+    if(focused&&!_visibleDialog()) input.focus({preventScroll:true});
   };
-  if(saved){ addPart(box); settle(d.answer||'Not answered',!d.answer); return; }
+  if(saved){ addPart(box); settle(d.answer||'Not answered'); return; }
   box.innerHTML=question;
-  const send=(text)=>{
+  const send=text=>{
+    if(box.classList.contains('decided')||tooSoon(box)) return;
     settle(text); asking(box,false);
     postAnswer('/api/answer',{id:d.id,answer:text})
-      .then(taken=>{ if(!taken) settle('Too late: this was no longer waiting for an answer',true); });
+      .then(taken=>{ if(!taken){ settle('Not answered'); toast('That was no longer waiting for an answer.',true); } });
   };
 
   const options=Array.isArray(d.options)?d.options.filter(Boolean):[];
   if(options.length){
-    const btns=document.createElement('div'); btns.className='perm-btns';
+    const row=document.createElement('div'); row.className='ask-options';
     options.forEach(opt=>{
-      const b=document.createElement('button'); b.type='button';
-      b.className='yes'; b.textContent=opt;
-      b.onclick=()=>send(opt); btns.appendChild(b);
+      const b=document.createElement('button'); b.type='button'; b.textContent=opt;
+      b.onclick=()=>send(opt); row.appendChild(b);
     });
-    box.appendChild(btns);
+    box.appendChild(row);
   }
 
   // Always offer free text, even with options: a list the model wrote may not contain the
   // answer, and the turn is parked until there is one.
-  const row=document.createElement('div'); row.className='ask-row';
+  const row=document.createElement('div'); row.className='perm-btns ask-row';
   const field=document.createElement('input');
-  field.type='text'; field.className='ask-input';
+  field.type='text'; field.className='ask-input'; field.autocomplete='off';
   field.placeholder=options.length?'Or answer in your own words…':'Your answer…';
   field.setAttribute('aria-label','Your answer');
-  const go=document.createElement('button');
-  go.type='button'; go.className='yes'; go.textContent='Answer';
+  const go=document.createElement('button'), skip=document.createElement('button');
+  go.type=skip.type='button'; go.className='yes'; go.textContent='Answer'; go.disabled=true;
+  skip.className='no'; skip.innerHTML='Skip<kbd>Esc</kbd>'; skip.title='Go on without an answer';
   const submit=()=>{ const v=field.value.trim(); if(v) send(v); };
-  go.onclick=submit;
+  go.onclick=submit; skip.onclick=()=>send(SKIPPED);
+  field.addEventListener('input',()=>{ go.disabled=!field.value.trim(); syncHint(); });
+  field.addEventListener('focus',syncHint); field.addEventListener('blur',syncHint);
   field.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); submit(); } });
-  row.appendChild(field); row.appendChild(go); box.appendChild(row);
+  row.append(field,go,skip); box.appendChild(row);
+  box._refuse=()=>send(SKIPPED);
 
   placeCard(box,'ask_user_question',t=>{
-    if(!box.classList.contains('decided')) settle(t.ok?t.result||t.first_line:'Not answered',!t.ok);
+    if(!box.classList.contains('decided')) settle(t.ok?t.result||t.first_line:'Not answered');
+    syncHint();
   });
-  focusCard(box);
+  offerCursor(box);
 }
 
 // ---- SSE STREAM READER (shared) -------------------------------------------
@@ -3806,6 +3852,7 @@ function drawSaved(messages){
         const row=addToolRow(t);
         if(t.question) showQuestion(t.question,true);
         finishToolRow(row,t);
+        if(t.plan) addPart(planCard(t.plan.text,t.plan.approved));
         if(t.widget) renderWidget(t.widget);
       });
     }
@@ -4703,7 +4750,10 @@ function toggleVoiceOut(){
 }
 
 // ---- SEND -------------------------------------------------------------------
+function somethingToSend(){ return !!input.value.trim()||_attachments.length>0; }
 function syncComposerState(){
+  // Then Enter sends it, and the card above must not claim the key.
+  log.classList.toggle('to-send',somethingToSend());
   const ready=_attachments.some(a=>a.path&&!a.error&&!a.pending), uploading=_attachments.some(a=>a.pending);
   const typed=input.value.trim(), something=!!typed||ready;
   // The next message can be written, given files and sent while a reply is still coming; it waits its
@@ -4731,6 +4781,13 @@ function setBusy(on){
 function settleStaleTurnUI(){
   [...live.toolRows.values()].forEach(row=>{ if(row.classList.contains('pending')) finishToolRow(row,{}); });
 }
+// At the end of a reply the cursor is for the next message, unless something is selected (it was
+// gone before Ctrl+C) or being used.
+function takeBackCursor(){
+  if((WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open'))||_visibleDialog()||menuOpen()) return;
+  if(inUse(document.activeElement)||!getSelection().isCollapsed) return;
+  input.focus({preventScroll:true});
+}
 function finishTurn(announce=true, refresh=true){
   settleStaleTurnUI(); _warmed='';
   // What is said from here on is not part of this reply.
@@ -4738,7 +4795,7 @@ function finishTurn(announce=true, refresh=true){
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
   else if(status) status.textContent='';
-  if(!(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open'))&&!_visibleDialog()&&!modelMenuOpen()) input.focus();
+  takeBackCursor();
   _abortCtrl=null;
   // `announce` is true only for a reply that completed normally.
   const next=unqueue(!announce);
@@ -5136,8 +5193,11 @@ $('#queueList').addEventListener('click',e=>{
 function syncHint(){
   const el=$('#hintText'); if(!el) return;
   const mod=prefs.sendKey==='mod', key=mod?MOD_KEY+'+Enter':'Enter', other=mod?'Enter':'Shift+Enter';
+  const card=openCard(), field=card&&card.querySelector('.ask-input'), at=document.activeElement;
   let text='';
-  if(state.busy) text=input.value.trim().startsWith('/')?'Commands work when the reply is done \u00b7 Esc to stop':key+' to send next \u00b7 Esc to stop';
+  if(field) text=at===field?'Enter to answer'+(field.value.trim()?'':' \u00b7 Esc to skip'):(somethingToSend()?key+' to send next \u00b7 ':'')+'Esc to skip';
+  else if(card) text=key+(somethingToSend()?' to send next':' to approve')+' \u00b7 Esc to '+(card.querySelector('.perm-plan')?'keep planning':'deny');
+  else if(state.busy) text=input.value.trim().startsWith('/')?'Commands work when the reply is done \u00b7 Esc to stop':key+' to send next \u00b7 Esc to stop';
   else if(document.activeElement===input&&!input.value) text=key+' to send \u00b7 '+other+' for a new line';
   el.textContent=text; el.classList.toggle('show',!!text);
 }
@@ -5185,7 +5245,7 @@ input.addEventListener('blur',()=>syncHint());
 function sendsMessage(e){
   return e.key==='Enter'&&!e.isComposing&&(prefs.sendKey==='mod'?(e.ctrlKey||e.metaKey):!e.shiftKey);
 }
-input.addEventListener('keydown', e=>{ if(sendsMessage(e)){ e.preventDefault(); submit(); } });
+input.addEventListener('keydown', e=>{ if(sendsMessage(e)){ e.preventDefault(); if(!approveByKey(e)) submit(); } });
 // Up in an empty composer edits your last message, as in the other chat apps.
 input.addEventListener('keydown',e=>{
   if(e.key!=='ArrowUp'||input.value||state.busy||e.isComposing) return;
@@ -5235,8 +5295,9 @@ $('#hmDelete').onclick=()=>{ closeHeaderMenu(); confirmDeleteChat(state.currentI
 // The title is the chat's name; clicking it renames, as a file name would.
 $('#conversationTitle').onclick=()=>{ if(state.chats.some(c=>c.id===state.currentId)) showRename(state.currentId); };
 $('#jumpBtn').onclick=()=>{
-  scrollDown(true);
-  const card=getThread().querySelector('.perm-box:not(.decided)'); if(card) focusCard(card);
+  const card=openCard();
+  scrollDown(true); input.focus({preventScroll:true});
+  if(card){ showCard(card); offerCursor(card); }
 };
 $('#voiceOutBtn').onclick=()=>{ toggleVoiceOut(); closeHeaderMenu(true); };
 
@@ -5268,6 +5329,30 @@ $('#newProjectInput').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isC
 $('#backdrop').onclick=()=>{closeSessions();};
 $('#closeSettings').onclick=closeSettings;
 $('#settingsModal').addEventListener('click',e=>{if(e.target.id==='settingsModal')closeSettings();});
+/* Whatever you type goes into the message box, wherever you clicked last. After a click on a reply,
+   Copy, a closed menu or a deleted chat the letters went nowhere, and you noticed at the end of the
+   sentence. Moving the cursor while the key goes down is enough: the letter lands there. */
+function typesText(e){
+  // A letter with AltGr counts as Ctrl+Alt on Windows; Option writes letters on a Mac.
+  const writes=e.getModifierState&&e.getModifierState('AltGraph')||(!e.ctrlKey&&!e.metaKey&&(!e.altKey||IS_MAC));
+  if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&e.key.toLowerCase()==='v') return true;
+  // Space presses the button it is on, and turns the page while there is nothing to go on with.
+  return writes&&e.key.length===1&&(e.key!==' '||!!input.value&&!inUse(e.target));
+}
+function cursorForTyping(){
+  const card=openCard(), field=card&&!somethingToSend()&&card.querySelector('.ask-input');
+  if(!input.disabled) (field||input).focus({preventScroll:true});
+}
+// Page Up and Page Down turn the pages of the chat, also from the message box, where they did
+// nothing. A message longer than its box keeps them for itself.
+function scrollsChat(e){
+  const own=inUse(e.target,FIELDS)&&e.target!==input, long=e.target===input&&input.scrollHeight>input.clientHeight+2;
+  if(own||long||e.altKey||e.shiftKey) return false;
+  const page=log.clientHeight*.9;
+  if(!e.ctrlKey&&!e.metaKey&&(e.key==='PageUp'||e.key==='PageDown')){ log.scrollBy({top:e.key==='PageUp'?-page:page}); return true; }
+  if((e.ctrlKey||e.metaKey)&&!input.value&&(e.key==='Home'||e.key==='End')){ log.scrollTo({top:e.key==='Home'?0:log.scrollHeight}); return true; }
+  return false;
+}
 document.addEventListener('keydown',e=>{
   if(e.isComposing) return;   // Esc drops the word an input method is offering, not the reply
   // Dialogs own the keyboard while open; global chat shortcuts must not
@@ -5284,10 +5369,11 @@ document.addEventListener('keydown',e=>{
   if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='f'){ e.preventDefault(); openPalette(); return; }
   if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='b'){ e.preventDefault(); toggleSessions(); return; }
   if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='c'){ e.preventDefault(); copyLastReply(); return; }
-  // "/" from anywhere that isn't a text field puts the cursor in the composer.
-  if(e.key==='/'&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!_visibleDialog()&&!/^(INPUT|TEXTAREA|SELECT)$/.test((e.target&&e.target.tagName)||'')&&!(e.target&&e.target.isContentEditable)){
-    e.preventDefault(); input.focus(); return;
+  if(!_visibleDialog()&&!menuOpen()&&!inUse(e.target,FIELDS)){
+    if(sendsMessage(e)&&!inUse(e.target)&&approveByKey(e)){ e.preventDefault(); return; }
+    if(typesText(e)) return cursorForTyping();
   }
+  if(!e.defaultPrevented&&!_visibleDialog()&&!menuOpen()&&scrollsChat(e)){ e.preventDefault(); return; }
   if(e.key==='Escape'){
     // Whatever is open on top closes first. Stop used to win outright, so Esc in
     // Settings during a reply threw the reply away and left the dialog open.
@@ -5304,9 +5390,9 @@ document.addEventListener('keydown',e=>{
     else if(!$('#modelMenu').classList.contains('hidden')) closeModelMenu();
     else if(!$('#ctxPanel').classList.contains('hidden')) closeContextPanel(true);
     else if($('#sessionsPanel').classList.contains('open')) closeSessions();
-    // With nothing open, Escape mid-reply means "stop", as it does in the
-    // other chat apps.
-    else if(state.busy) abortGeneration();
+    // With nothing open, Escape mid-reply means "stop", as it does in the other chat apps, unless
+    // the reply is waiting for a yes or a no. Held down, the no must not become a stop.
+    else if(!refuseByKey(e)&&state.busy&&!e.repeat) abortGeneration();
   }
 });
 
@@ -5548,7 +5634,7 @@ function stRenderKeys(){
     ['New chat',[MOD_KEY,'Shift','O']],
     ['Switch model',[MOD_KEY,'Shift','M']],
     ['Show or hide the sidebar',[MOD_KEY,'B']],
-    ['Jump to the message box',['/']],
+    ['See the commands',['/']],
     ['Edit your last message',['\u2191']],
     ['Copy the last reply',[MOD_KEY,'Shift','C']],
     ['Open settings',[MOD_KEY,',']],
@@ -6231,7 +6317,7 @@ function slashPick(i){
   slashClose(); autoGrow(); syncComposerState(); input.focus();
 }
 input.addEventListener('input',()=>{ slash.at=0; slashUpdate(); });
-input.addEventListener('blur',()=>setTimeout(slashClose,120));
+input.addEventListener('blur',()=>setTimeout(()=>{ if(document.activeElement!==input) slashClose(); },120));
 // Capture phase, so the menu takes Enter and the arrows before the composer's
 // own handler treats Enter as "send".
 input.addEventListener('keydown',e=>{

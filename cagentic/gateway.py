@@ -647,6 +647,8 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
                 "question": str(args.get("question") or args.get("prompt") or args.get("q") or ""),
                 "answer": result if ok else "",
             }
+        elif name == "exit_plan_mode" and args.get("plan"):
+            detail["plan"] = {"text": str(args["plan"]), "approved": bool(ok)}
         details.append(detail)
     return details
 
@@ -1112,7 +1114,7 @@ class Gateway:
         import uuid
 
         from .engine import _summarize_args
-        from .tool_labels import always_label, permission_label
+        from .tool_labels import always_label, ask_title, permission_label
 
         prompt_id = str(uuid.uuid4())
         payload: dict[str, object] = {
@@ -1120,9 +1122,11 @@ class Gateway:
             "tool": name,
             "summary": _summarize_args(name, args),
         }
-        # A plain-words name for the prompt's heading ("Run a command"); `tool`
-        # stays as it was, because the extension reads it.
+        # The card's heading ("Run this command?"), and the name of the request without the
+        # question ("Run a command"); `tool` stays as it was, because the extension reads it.
+        payload["title"] = ask_title(name)
         payload["label"] = permission_label(name)
+        payload.update(permissions.change_target(name, args, state.workspace))
         # Same patch the REPL shows before a y/n — plain text, since ANSI
         # escapes would be rendered literally in the browser.
         patch = permissions.describe_change(name, args, state, colorize=False)
@@ -1185,14 +1189,15 @@ class Gateway:
             # Without a sandbox there is nothing to say "no network" about: it
             # used to say so anyway, next to "none".
             return {
-                "sandbox": "Not confined: it can change any file you can",
+                "sandbox": "It can change any of your files, not only the ones in the workspace.",
                 "unconfined": True,
             }
         network = bool(args.get("network")) or (
             str(shell_cfg.get("network", "deny")).lower() == "allow"
         )
         return {
-            "sandbox": "Can only change files in this folder" + ("" if network else ", no network"),
+            "sandbox": "It can only change files in the workspace"
+            + ("." if network else ", and has no internet."),
             "network": bool(args.get("network")),
         }
 

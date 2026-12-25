@@ -393,9 +393,11 @@ def test_an_approval_prompt_says_what_it_is_asking_in_plain_words() -> None:
     for name in tool_labels._LABELS:
         assert tool_labels.permission_label(name).split()[0] not in done, name
     assert tool_labels.permission_label("") == "Use a tool"
-    prompt = _function("showPermission")
-    assert "d.label" in prompt and "focusCard(box);" in prompt
-    assert "if(e.key==='Escape')" in prompt
+    # The card asks a question that "Approve" is an answer to.
+    assert tool_labels.ask_title("run_bash") == "Run this command?"
+    assert tool_labels.ask_title("write_file") == "Save this file?"
+    assert tool_labels.ask_title("goal_delete") == "Delete a goal?"
+    assert "d.title" in _function("showPermission")
 
 
 def test_the_permission_event_carries_the_label_and_keeps_the_tool_id() -> None:

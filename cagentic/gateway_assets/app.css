@@ -617,57 +617,21 @@ body {
   border-radius: var(--r-control); color: var(--text); font: 500 var(--fs-xs) var(--ui); cursor: pointer;
 }
 .note-act:hover { background: var(--surface); }
-.perm-box { margin: 9px 0; padding: 11px 14px; border: 1px solid rgba(245,165,36,.4); border-left: 2px solid var(--warn); background: rgba(245,165,36,.03); }
-.perm-box .pq { font-size: var(--fs-sm); color: var(--text); margin-bottom: 9px; }
-.perm-box code { color: var(--warn); background: rgba(245,165,36,.08); padding: 1px 5px; }
-.ask-row { display: flex; gap: var(--s-2); margin-top: var(--s-2); }
-.ask-input {
-  flex: 1; min-width: 0; padding: 8px 10px;
-  background: var(--surface-2); color: var(--text);
-  border: 1px solid var(--border); border-radius: var(--r-control);
-  font: var(--fs-sm) var(--ui);
-}
-.ask-input:focus { border-color: var(--accent); outline: none; }
-.perm-btns { display: flex; gap: 8px; }
-.perm-btns button { border: 1px solid; padding: 6px 12px; cursor: pointer; font: var(--fs-xs) var(--ui); }
-.perm-btns .yes    { background: rgba(62,207,142,.07);  color: var(--ok);  border-color: rgba(62,207,142,.4); }
-.perm-btns .yes:hover { background: rgba(62,207,142,.18); }
-.perm-btns .always { background: rgba(245,165,36,.07);  color: var(--warn); border-color: rgba(245,165,36,.4); }
-.perm-btns .no     { background: transparent; color: var(--text-2); border-color: var(--border); }
-.perm-decided      { font-size: var(--fs-xs); color: var(--text-dim); }
 /* Patch preview inside an approval prompt. Scrolls on its own so a wide diff
    never forces the whole conversation column to scroll sideways. */
 .perm-diff {
-  margin: 0 0 10px; padding: 8px 10px; max-height: 320px;
-  overflow: auto; font: var(--fs-sm)/1.6 var(--code); white-space: pre;
-  background: var(--code-bg); border: 1px solid var(--border);
+  padding: 10px var(--s-3); max-height: min(320px, 35vh); overflow: auto;
+  font: var(--fs-sm)/20px var(--code); white-space: pre;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-control);
 }
-.perm-plan { margin: 0 0 10px; max-height: 360px; overflow: auto; }
+.perm-plan { max-height: min(420px, 45vh); overflow: auto; }
 .perm-plan > :first-child { margin-top: 0; }
 /* A command or a list of settings, not a patch: it wraps, so its end is in view. */
-.perm-req { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; }
+.perm-req { white-space: pre-wrap; overflow-wrap: anywhere; max-height: min(240px, 35vh); }
 .perm-diff .da { color: var(--ok); }
 .perm-diff .dd { color: var(--hot); }
 .perm-diff .dm { color: var(--accent); }
 .perm-diff .dh { color: var(--text-2); }
-/* Facts about the pending call the user needs *before* deciding: which
-   sandbox a command runs under, and the narrow rule they could grant instead
-   of a blanket always-allow. */
-.perm-facts { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 9px; }
-.perm-fact {
-  display: inline-flex; align-items: center; gap: 5px;
-  padding: 3px 8px; border-radius: var(--r-pill); font-size: var(--fs-xs);
-  background: var(--surface); border: 1px solid var(--border); color: var(--text-2);
-}
-.perm-fact.warn { color: var(--warn); border-color: rgba(245,165,36,.4); }
-.perm-btns { flex-wrap: wrap; }
-.perm-btns .rule { background: var(--accent-dim); color: var(--accent); border-color: var(--border-h); }
-.perm-btns .rule:hover { background: var(--accent-glow); }
-/* The rule button contains a literal pattern the user may later type into
-   /rules — uppercasing it would misrepresent the string. */
-.perm-btns .rule, .perm-btns .always { text-transform: none; }
-.perm-btns .rule code { font-family: var(--code); }
-
 /* ---- SYNTAX HIGHLIGHTING --------------------------------------------------- */
 .codeblock .hk { color: var(--hl-key); }
 .codeblock .hs { color: var(--hl-str); }
@@ -3326,13 +3290,13 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
    an :active state, so a click was confirmed only by whatever happened next.
    Small controls dip in scale; wide rows darken instead, so no text shifts. */
 .icon-btn, .icon-action, .exec-btn, .msg-act-btn, .st-btn, .mb-btn, .btn-primary, .btn-ghost, .btn-danger,
-.cb-copy, .seg [role="radio"], .perm-btns button, .ask-row button, .jump-btn, .theme-tile {
+.cb-copy, .seg [role="radio"], .perm-btns button, .ask-options button, .jump-btn, .theme-tile {
   transition-property: background, color, border-color, opacity, transform;
   transition-duration: var(--t-fast); transition-timing-function: var(--ease);
 }
 .icon-btn:active, .icon-action:active, .exec-btn:active, .msg-act-btn:active, .st-btn:active, .mb-btn:active,
 .btn-primary:active, .btn-ghost:active, .btn-danger:active, .cb-copy:active, .perm-btns button:active,
-.ask-row button:active, .jump-btn:active { transform: scale(.96); }
+.ask-options button:active, .jump-btn:active { transform: scale(.96); }
 .icon-btn:disabled:active, .exec-btn:disabled:active, .st-btn:disabled:active, .mb-btn:disabled:active { transform: none; }
 .chat-item-j:active, .ctx-item:active, .header-menu-item:active, .mm-item:active, .slash-item:active,
 .sidebar-utility:active, .sidebar-new-chat:active, .st-tab:active, .proj-item-j:active,
@@ -3366,7 +3330,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .msg-row.assistant.live .msg-actions.reply { display: none; }
 /* A reply that used a tool halfway is several stretches of text in one row, with cards and notes
    between them. Each starts a new paragraph. */
-.assistant-content > :is(.msg-body, .plan-box, .perm-box, .note-row, .ix-panel) + :is(.msg-body, .plan-box, .perm-box, .note-row, .ix-panel) { margin-top: var(--s-3); }
+.assistant-content > :is(.msg-body, .plan-box, .perm-box, .plan-kept, .allowed-note, .note-row, .ix-panel) + :is(.msg-body, .plan-box, .perm-box, .plan-kept, .allowed-note, .note-row, .ix-panel) { margin-top: var(--s-3); }
 .msg-row.assistant:not(.live) .msg-actions.reply { animation: revealIn var(--t-slow) var(--ease-out); }
 
 /* -- Notes that do belong to the turn ("Stopped.", an error) line up with the
@@ -3394,38 +3358,57 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .msg-act-btn.edit-save { background: var(--accent); color: var(--on-accent) !important; border-color: var(--accent) !important; }
 .msg-act-btn.edit-save:hover { background: var(--text-2) !important; }
 
-/* -- Approval and question prompts. One solid button for the expected answer,
-   outlines for the rest, Deny last; 36px tall with the control radius. The
-   amber frame stays: here colour is the state ("this needs you"). */
-.perm-box .pq { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-1) var(--s-2); }
-.pq-kicker { flex-basis: 100%; color: var(--warn); font-size: var(--fs-xs); font-weight: 500; }
-.pq-what { font-size: var(--fs-base); font-weight: 550; }
-.pq-sum { color: var(--text-2); font: var(--fs-sm) var(--code); overflow-wrap: anywhere; }
-.pq-size { color: var(--text-dim); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
-.perm-box .pq-tool { margin-left: auto; color: var(--text-dim); background: transparent; font-size: var(--fs-xs); padding: 0; }
-.perm-btns { gap: var(--s-2); align-items: center; }
-.perm-btns button, .ask-row button {
-  display: inline-flex; align-items: center; gap: var(--s-2); min-height: 36px; padding: 0 var(--s-3);
+/* -- Approvals and questions. A quiet card with the question as its title. Amber is for the one line
+   that is a warning: with the frame, the tint, the title and a pill all amber, a harmless `df -h`
+   shouted as loudly as a command that can change every file. */
+.perm-box { display: flex; flex-direction: column; gap: var(--s-3); padding: var(--s-4); border: 1px solid var(--border-h); background: transparent; }
+.pq-what { font-size: var(--fs-base); line-height: 24px; font-weight: 600; overflow-wrap: anywhere; }
+.pq-about { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--s-2); margin-top: calc(-1 * var(--s-2)); font-size: var(--fs-sm); line-height: 20px; }
+.pq-sum { overflow-wrap: anywhere; }
+.pq-in { color: var(--text-2); }
+.pq-size { margin-left: auto; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.perm-fact { margin: 0; font-size: var(--fs-sm); line-height: 20px; color: var(--text-2); }
+.perm-fact.warn { color: var(--warn); }
+.perm-fact + .perm-fact { margin-top: calc(-1 * var(--s-2)); }
+.perm-btns { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
+.perm-btns button, .ask-options button {
+  display: inline-flex; align-items: center; gap: var(--s-2); min-height: 32px; padding: 0 var(--s-3);
   border: 1px solid var(--border-h); border-radius: var(--r-control); cursor: pointer;
   background: transparent; color: var(--text); font: 500 var(--fs-sm) var(--ui);
 }
-.perm-btns button:hover, .ask-row button:hover { background: var(--surface); }
-.perm-btns .yes, .ask-row button { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
-.perm-btns .yes:hover, .ask-row button:hover { background: var(--text-2); border-color: var(--text-2); }
-.ask-box .perm-btns .yes { background: transparent; color: var(--text); border-color: var(--border-h); }
-.ask-box .perm-btns .yes:hover { background: var(--surface); }
-.perm-btns .rule, .perm-btns .always { background: transparent; color: var(--text); border-color: var(--border-h); }
-.perm-btns .rule:hover, .perm-btns .always:hover { background: var(--surface); }
-.perm-btns .no { margin-left: auto; color: var(--text-2); border-color: var(--border); }
-.perm-btns kbd { border-color: currentColor; opacity: .7; font-size: var(--fs-xs); }
-.perm-btns button:focus-visible, .ask-row button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.perm-box.decided { border-color: var(--border); border-left-color: var(--border-h); background: transparent; }
-.perm-box.decided .pq { margin-bottom: var(--s-1); }
-.perm-decided { display: flex; align-items: center; gap: var(--s-1); color: var(--ok); font-size: var(--fs-sm); }
-.perm-decided.denied { color: var(--hot); }
-.perm-undo { padding: 0 var(--s-1); border: 0; background: transparent; color: var(--text-2); font: inherit; text-decoration: underline; cursor: pointer; }
-.perm-undo:hover { color: var(--text); }
-.ask-box .perm-decided { color: var(--text-2); }
+.perm-btns button:hover, .ask-options button:hover { background: var(--surface-2); }
+.perm-btns .yes { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.perm-btns .yes:hover { background: var(--text-2); border-color: var(--text-2); }
+.perm-btns .yes:disabled { background: transparent; color: var(--text-dim); border-color: var(--border); cursor: default; }
+.perm-btns kbd { border: 0; background: none; padding: 0; color: inherit; font: 400 var(--fs-xs) var(--ui); opacity: .65; }
+/* Enter sends what is in the message box; then it can't also mean yes. */
+#log.to-send .perm-btns .yes kbd { display: none; }
+.perm-btns button:focus-visible, .ask-options button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* A yes for good is offered in a lower voice than the yes that was asked for. */
+.perm-standing { display: flex; flex-wrap: wrap; gap: 0 var(--s-1); margin-left: auto; }
+.perm-standing button { padding: 0 var(--s-2); border-color: transparent; color: var(--text-2); font-weight: 400; text-align: left; }
+.perm-standing button:hover { color: var(--text); }
+/* For its first moment a card can't be answered (see holdCard). */
+.perm-box.fresh :is(.perm-btns, .ask-options) button { opacity: .5; pointer-events: none; }
+.allowed-note { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--s-2); color: var(--text-2); font-size: var(--fs-sm); line-height: 20px; }
+.perm-undo { min-height: 24px; padding: 0; border: 0; background: transparent; color: var(--text); font: 500 var(--fs-sm) var(--ui); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.perm-undo:hover { color: var(--text-2); }
+.plan-kept { padding: var(--s-4); border: 1px solid var(--border); border-radius: var(--r-card); }
+.plan-kept-head { display: flex; justify-content: space-between; margin-bottom: var(--s-3); font-size: var(--fs-sm); line-height: 20px; color: var(--text-2); }
+.plan-kept-head strong { color: var(--text); font-weight: 600; }
+/* A question: the answers it offers, then room for one's own. */
+.ask-options { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+.ask-options button { min-height: 32px; padding: 6px var(--s-3); font-weight: 400; text-align: left; }
+.ask-input {
+  flex: 1 1 200px; min-width: 0; height: 32px; padding: 0 10px;
+  background: var(--bg); color: var(--text); border: 1px solid var(--border-h); border-radius: var(--r-control);
+  font: var(--fs-sm) var(--ui);
+}
+.ask-input:focus { border-color: var(--accent); outline: none; }
+.ask-row .no { border-color: transparent; color: var(--text-2); }
+.perm-box.decided { gap: var(--s-1); padding: var(--s-3) var(--s-4); border-color: var(--border); }
+.perm-box.decided .pq-what { font-size: var(--fs-sm); line-height: 20px; font-weight: 400; color: var(--text-2); }
+.ask-said { line-height: 24px; overflow-wrap: anywhere; }
 
 /* -- Slash menu rows are <button>s, and a button does not inherit the page font:
    the descriptions were rendering in Arial. */
