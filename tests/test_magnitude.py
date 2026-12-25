@@ -491,6 +491,17 @@ def test_a_download_beside_it_keeps_its_files(cli):
     assert not done.exists() and not magnitude.engine._unfinished()
 
 
+def test_a_download_from_elsewhere_holds_nothing_up(cli):
+    # The files of the one that goes on are new too, and were taken for leftovers of this one.
+    other = "hf:somebody/Else-GGUF/x.gguf"
+    for model in (MODEL, other):
+        magnitude.engine.note(model)
+    cli.models = [record(DOWNLOADING), record(DOWNLOADING, modelId=other)]
+    mine, theirs = _blob("aa"), _blob("bb", model=other)
+    assert magnitude.engine.discard(MODEL)
+    assert not mine.exists() and theirs.exists()
+
+
 def test_a_drafter_from_another_repository_goes_too(cli):
     # Magnitude fetches a small second model that makes the first one quicker, from wherever.
     elsewhere = "hf:somebody/Drafters-GGUF/x.gguf"

@@ -76,8 +76,9 @@ def clear(hub: Path, model: str, busy: Collection[str] = (), since: float = 0.0)
     gone = True
     try:
         for folder in hub.glob("models--*"):
-            mine = folder.name.lower() == own
-            if not mine and not since:
+            name = folder.name.lower()
+            mine = name == own
+            if not mine and (not since or name in waiting):
                 continue
             left = _leftovers(folder, 0.0 if mine else since)
             if left and (own in waiting if mine else waiting):
