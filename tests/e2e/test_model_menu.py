@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import socket
+import threading
 import time
 
 import pytest
@@ -25,6 +26,7 @@ from cagentic.gateway import Gateway  # noqa: E402
 from cagentic.ollama_client import (  # noqa: E402
     ModelMissingError,
     OllamaClient,
+    OllamaError,
     OllamaUnreachableError,
 )
 
@@ -523,6 +525,84 @@ def test_an_app_that_is_gone_says_nothing_about_the_model(gw, pg, ollama) -> Non
     expect(pg.locator("#gatewayStatusText")).to_have_text("")
     expect(button).to_have_text("Unload")
     expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+
+
+def words_then(pg, monkeypatch, end) -> threading.Event:
+    """The next reply writes a few words, waits for the event returned here, and ends in *end*()."""
+    held = threading.Event()
+
+    def stream(_self, *_a, **_k):
+        yield "delta", "Once upon a time "
+        held.wait(20)
+        yield end()
+
+    monkeypatch.setattr(OllamaClient, "chat_stream_assembled", stream)
+    pg.fill("#input", "tell me a story")
+    pg.press("#input", "Enter")
+    pg.wait_for_selector(".msg-body:has-text('Once upon a time')")
+    return held
+
+
+def test_a_reply_that_breaks_off_shows_in_the_header_at_once(gw, pg, ollama, monkeypatch) -> None:
+    """Ollama died in the middle of a reply, and the dot beside the model stayed green for up to
+    20 seconds: the page waited for its regular look at the engine."""
+    ollama.load(QWEN)
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+
+    def dies():
+        ollama.up = False
+        raise OllamaError(
+            "The connection to Ollama was lost in the middle of the reply. "
+            'Say "continue" to get the rest.',
+            retry=False,
+        )
+
+    held = words_then(pg, monkeypatch, dies)
+    pg.wait_for_timeout(1300)  # the look that was due after the wait for the first word
+    held.set()
+
+    expect(pg.locator(".ending .note-text")).to_contain_text("in the middle of the reply")
+    expect(pg.locator("#msState")).to_have_text("Ollama is off", timeout=3000)
+
+
+def test_an_answer_being_written_proves_that_its_model_is_there(
+    gw, pg, ollama, monkeypatch
+) -> None:
+    """On a busy computer Ollama takes seconds to say what is loaded, and the gateway tells what it
+    knew before. "Ollama is off" stood over an answer that was being written."""
+    ollama.up = False
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#msState")).to_have_text("Ollama is off")
+    before = pg.evaluate("api('/api/models/loaded')")
+    ollama.up = True
+    pg.route("**/api/models/loaded", lambda route: route.fulfill(json=before))
+
+    held = words_then(pg, monkeypatch, lambda: ("done", {"message": {"content": "."}}))
+
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+    pg.evaluate("memPoll()")  # the same old answer again
+    pg.wait_for_timeout(300)
+    expect(pg.locator("#msState")).to_have_text("")
+    held.set()
+    pg.unroute("**/api/models/loaded")
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+
+
+def test_an_ollama_that_stopped_answering_is_not_called_ready(gw, pg, ollama) -> None:
+    """Frozen, it went on being "in memory and ready", for as long as the page was open."""
+    ollama.load(QWEN)
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+    last = pg.evaluate("api('/api/models/loaded')")
+    pg.route("**/api/models/loaded", lambda route: route.fulfill(json={**last, "ollama": "slow"}))
+    pg.evaluate("memPoll()")
+    pg.wait_for_timeout(200)
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")  # one slow answer says nothing
+    pg.evaluate("mem.slowSince-=9000; memPoll()")
+    expect(pg.locator("#msState")).to_have_text("Ollama isn\u2019t answering")
+    pg.unroute("**/api/models/loaded")
+    expect(pg.locator("#msState")).to_have_text("", timeout=6000)  # and notices when it is back
 
 
 def test_an_answer_that_never_comes_does_not_stop_the_asking(gw, pg, ollama) -> None:

@@ -2557,8 +2557,9 @@ function addEnding(e){
   n.className='note-row ending'+(failed?' err':''); n.setAttribute('role',failed?'alert':'status'); n.ending=e;
   n.innerHTML=(failed?'<svg class="ico" aria-hidden="true"><use href="#i-warning"/></svg>':'')+'<div class="note-text"></div><div class="note-acts"></div>';
   getThread().appendChild(n); paintEnding(n); scrollDown();
-  // Until it has looked again, the page still believes what this failure just disproved.
-  const look=e.code==='not_installed'?loadModelCatalog():e.code==='not_running'?memPoll():null;
+  // Until it has looked again, the page still believes what this failure just disproved. One that
+  // breaks off in the middle has no code for it: Ollama being gone is the likeliest reason.
+  const look=e.code==='not_installed'?loadModelCatalog():e.code==='not_running'||failed&&state.busy&&!isCloudModel(wait.spec)?memBroke():null;
   if(look) look.then(()=>{ n.looked=true; paintEnding(n); });
   return n;
 }
@@ -3015,7 +3016,8 @@ function syncWait(){
 function waitForModel(d){
   if(!live.thinking) return;
   wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||0;
-  setWaitPhase(d.state==='ready'?'reading':'loading'); paintWait();
+  if(d.state==='ready') memHeard();
+  setWaitPhase(d.state==='ready'?'reading':'loading'); paintWait(); paintModelState();
 }
 function stopWaiting(){
   if(wait.timer){ clearInterval(wait.timer); wait.timer=0; }
@@ -3072,6 +3074,7 @@ function handle(ev){
   const k=ev.kind, d=ev.data||{};
   if(k==='model'){ waitForModel(d); return; }
   if(k==='ping') return;
+  if(/^(?:delta|assistant|narration|thinking|tool_call)$/.test(k)) memHeard();
   // `context` is a measurement, not conversation: it arrives before the model has said
   // anything and must not dismiss the thinking indicator.
   if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn'&&k!=='compact'&&k!=='chat_titled') clearThinking();
@@ -4187,7 +4190,7 @@ async function loadModelCatalog(){
 // asked again while anything on screen shows it, and every second while one is on its way in or
 // out. Rows are painted in place: redrawing them would drop keyboard focus from the button just
 // pressed and reset the marked row.
-const mem={known:false,ollama:'',problem:'',available:false,big:false,unified:false,rows:new Map(),since:new Map(),timer:0,seq:0,failed:0,patience:15000};
+const mem={known:false,ollama:'',problem:'',available:false,big:false,unified:false,rows:new Map(),since:new Map(),timer:0,seq:0,failed:0,patience:15000,stale:false,slowSince:0};
 function memRow(name){ return mem.rows.get(mbKey(String(name||'').replace(/^ollama:/,''))); }
 // Two engines run local models: Ollama, and Magnitude for the ones bigger than the graphics card.
 // Only the start of a model's name tells them apart here.
@@ -4208,10 +4211,13 @@ function modelState(spec){
   if(isCloudModel(spec)) return {kind:'cloud'};
   if((catalogRow(spec)||{}).missing) return {kind:'missing'};
   const row=memRow(spec);
-  if(row&&/^(loading|unloading|loaded|error)$/.test(row.state)) return {kind:row.state,row,since:memSince(spec)};
+  // What was in memory when it last answered is no news any more once it has been silent for a while.
+  const silent=mem.slowSince&&Date.now()-Math.max(mem.slowSince,heard.at)>8000&&!isBig(spec)&&!state.busy;
+  if(row&&/^(loading|unloading|loaded|error)$/.test(row.state)&&!(silent&&row.state==='loaded')) return {kind:row.state,row,since:memSince(spec)};
   // A message loads its model too, and Ollama says nothing about that until it is done.
   if(wait.phase==='loading'&&wait.spec===spec) return {kind:'loading',row:{waits_for:wait.waitsFor},since:wait.since};
   if(mem.ollama==='starting'&&!isBig(spec)) return {kind:'starting'};
+  if(silent) return {kind:'silent'};
   if(mem.known&&!memCan(spec)) return {kind:'off'};
   return {kind:'idle'};
 }
@@ -4222,6 +4228,7 @@ function describeModel(spec){
   if(st.kind==='cloud') return {dot:'',text:'Cloud',tip:name+' runs on '+(PROVIDER_NAMES[modelParts(spec).provider]||'Ollama')+'’s servers. Your messages are sent there.'};
   if(st.kind==='missing') return {dot:'bad',text:'Not installed',tip:name+' isn’t on this computer any more. Choose another model, or download it again.'};
   if(st.kind==='off') return {dot:'bad',text:isBig(spec)?'Can’t run':'Ollama is off',tip:isBig(spec)?name+' needs Magnitude, which isn’t installed.':mem.problem||'Ollama runs the models on this computer, and it isn’t running.'};
+  if(st.kind==='silent') return {dot:'bad',text:'Ollama isn’t answering',tip:'Ollama is open but has stopped answering. If it stays like this, quit it and start it again.'};
   if(st.kind==='loading'||st.kind==='starting'){
     const why=st.row?st.row.waits_for:'engine', waits=loadWaits(spec,why);
     return {dot:'busy',text:(why==='engine'?waits:waits?'Waiting':'Loading')+(secs>=2&&why!=='engine'?' '+fmtSeconds(secs*1000):'…'),tip:waits?waits+'.':name+' is being put into memory.'};
@@ -4248,9 +4255,15 @@ function memWatched(){
 }
 function memApply(r){
   if(!r||!Array.isArray(r.models)) return;
+  // Older than the words arriving: the gateway tells what it saw last while the engine is too busy
+  // to be asked.
+  const said=r.models.find(m=>mbKey(m.name)===heard.key);
+  mem.stale=Date.now()-heard.at<2000&&!(said&&/^(?:loaded|unloading)$/.test(said.state));
+  if(mem.stale) return;
   const before=mem.rows, turned=!!mem.ollama&&mem.available!==!!r.available;
   mem.ollama=r.ollama||(r.available?'running':'stopped'); mem.problem=r.problem||''; mem.available=!!r.available; mem.big=!!r.big; mem.unified=!!r.unified;
   mem.known=mem.available||mem.ollama!=='slow';  // slow to say anything at all isn't off
+  mem.slowSince=mem.ollama==='slow'?mem.slowSince||Date.now():0;
   mem.rows=new Map(r.models.map(m=>[mbKey(m.name),m]));
   for(const [key,m] of mem.rows){
     if(m.state==='loading'&&!mem.since.has(key)) mem.since.set(key,Date.now()-(+m.since||0)*1000);
@@ -4373,6 +4386,23 @@ function memLost(e){
   if(state.bootReady&&(restarted||e.isNetworkError)) setConnectionState(restarted?'restarted':'offline');
   memPaint(); paintModelState();
 }
+// A reply knows more about its engine than the last look at it, which can be 20 seconds old: a model
+// that is writing is in memory. "Ollama is off" stood over an answer being written, and the green dot
+// over one that had broken off because Ollama was gone.
+const heard={key:'',at:0};
+function memHeard(){
+  const spec=wait.spec; if(!spec||isCloudModel(spec)) return;
+  const name=spec.replace(/^ollama:/,''), key=mbKey(name);
+  heard.key=key; heard.at=Date.now();
+  if(/^(?:loaded|unloading)$/.test(modelState(spec).kind)) return;
+  const back=!isBig(name)&&!mem.available;
+  if(!isBig(name)){ mem.ollama='running'; mem.available=true; mem.problem=''; mem.slowSince=0; }
+  mem.known=true;
+  mem.rows.set(key,{name,size:0,cpu_percent:0,context:0,expires_in:null,...mem.rows.get(key),state:'loaded',error:''});
+  memPaint(); paintModelState(); memPoll();
+  if(back) loadModelCatalog();
+}
+function memBroke(){ heard.at=0; return memPoll(); }
 function memFound(){
   const gone=mem.failed>1; mem.failed=0;
   if(state.bootReady&&appGone()) setConnectionState('online');
@@ -4382,7 +4412,8 @@ function memFound(){
 // then for the header, so that it notices Ollama stopping or a model timing out by itself.
 function memEvery(){
   if(mem.failed) return document.hidden?20000:Math.min(5000,mem.failed*1000);
-  if(memPending()||mem.ollama==='starting'||(wait.phase&&wait.phase!=='thinking')) return 1000;
+  if(mem.stale||memPending()||mem.ollama==='starting'||(wait.phase&&wait.phase!=='thinking')) return 1000;
+  if(mem.ollama==='slow'&&!document.hidden) return 3000;
   return memWatched()||!mem.known?4000:document.hidden?120000:20000;
 }
 // Back from another window, from the tray or from sleep: models may have come and gone meanwhile.
@@ -4416,7 +4447,7 @@ async function memAct(path,body){
 // Into memory now, so that the first reply doesn't wait for it. Nothing happens for a cloud model or
 // one that is already there.
 function loadModel(spec){
-  if(/^(idle|error|off|starting)$/.test(modelState(spec).kind)) memAct('/api/models/load',{model:spec.replace(/^ollama:/,'')});
+  if(/^(idle|error|off|starting|silent)$/.test(modelState(spec).kind)) memAct('/api/models/load',{model:spec.replace(/^ollama:/,'')});
 }
 // One listener for every Load and Unload button, in the menu and in the Models dialog.
 document.addEventListener('click',e=>{
@@ -5890,7 +5921,7 @@ function tnFill(){
 function tnPaintStatus(){
   const spec=state.settings.model, st=modelState(spec), row=st.row||{}, now=$('#tnLoaded');
   const cpu=mem.unified?0:row.cpu_percent||0, slow=st.kind==='loaded'&&cpu>0;
-  const loaded=()=>'Loaded'+(row.context?' with '+tnK(row.context)+' context':'')+', using '+fmtSize(row.size)+
+  const loaded=()=>!row.size?'Loaded.':'Loaded'+(row.context?' with '+tnK(row.context)+' context':'')+', using '+fmtSize(row.size)+
     // Apple silicon shares one memory, so "on the processor" means nothing there.
     (slow?'. '+memWhy(cpu)+(cpu<100?' A shorter context leaves more room on the card.':''):mem.unified?' of memory.':', all of it on the graphics card.')+
     (row.reload?' Your next message loads it again, with the settings you have now.':'');
