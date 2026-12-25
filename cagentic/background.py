@@ -196,10 +196,15 @@ class BackgroundExecutor:
     def close(self) -> None:
         """End every command still running, when Cagentic goes away."""
         with self._lock:
-            commands = [j.command for j in self._jobs.values() if j.status == "running"]
-        for command in commands:
+            running = [j for j in self._jobs.values() if j.status == "running"]
+        for job in running:
+            job.stopping = True
+            command = job.command
             if command is not None and command.proc.poll() is None:
                 command.kill()
+            # Written here: the thread that ran it gets no more turns while Python
+            # goes down, and the task stood in the list as "active" for ever.
+            self._finish(job.id, "cancelled", "It ended when Cagentic was closed.")
 
     def drain_notifications(self, chat: str = "") -> List[dict]:
         """What finished since the last call and hasn't been told to this chat."""
