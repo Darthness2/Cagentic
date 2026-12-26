@@ -90,6 +90,17 @@ def test_titles_lose_their_markdown() -> None:
     assert "function plainTitle(t)" in _JS
     assert _as_title('"**Binary search**"') == "Binary search"
     assert _as_title("\n# Trip to Rome.\nwhy I chose it") == "Trip to Rome"
+    assert _as_title("_Trip to Rome_") == "Trip to Rome"
+    assert _as_title("**C# vs. Java**") == "C# vs. Java"
+    # A name isn't markup because it has one of the signs in it.
+    for name in (
+        "C# basics",
+        "Fix parse_args in cli.py",
+        "What __init__ does",
+        "5 * 3 * 2 by hand",
+    ):
+        assert _as_title(name) == name
+    assert _as_title("`parse_args` explained") == "parse_args explained"
 
 
 def test_a_model_thinking_out_loud_is_not_a_chat_title() -> None:

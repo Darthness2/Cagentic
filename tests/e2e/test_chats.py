@@ -492,6 +492,39 @@ def test_a_chat_is_renamed_where_its_name_stands(app, window):
     )
 
 
+def test_a_name_keeps_its_signs(app, window):
+    # Every # and _ was taken for markup: "C basics", "parseargs", in the box to rename them too.
+    page = window()
+    say(page, "apples for a pie")
+    until(lambda: listed(page), ["About apples for a pie"])
+    page.locator(".ci-title").dblclick()
+    page.wait_for_selector(".name-field:focus")
+    page.keyboard.type("C# and parse_args")
+    page.keyboard.press("Enter")
+    until(lambda: listed(page), ["C# and parse_args"])
+    assert page.inner_text("#conversationTitle") == "C# and parse_args"
+    page.click("#conversationTitle")
+    assert page.input_value(".name-field") == "C# and parse_args"
+    page.keyboard.press("Escape")
+    app.rename_chat(app.session["id"], "**Apples** for a `pie`")
+    page.reload()
+    until(lambda: listed(page), ["Apples for a pie"])
+
+
+def test_a_menu_closes_when_its_row_scrolls_away(app, window):
+    for n in range(40):
+        chat = sessions.make("test", title=f"Chat {n}")
+        chat["messages"] = [{"role": "user", "content": "hi"}]
+        sessions.save(chat)
+    page = window()
+    until(lambda: len(listed(page)), 40)
+    page.locator(".ci-menu-btn").nth(3).click(force=True)
+    page.wait_for_selector("#ctxMenu .ctx-item:focus")
+    page.mouse.move(120, 400)
+    page.mouse.wheel(0, 200)
+    page.wait_for_selector("#ctxMenu", state="hidden", timeout=3000)
+
+
 def test_a_name_that_cannot_be_saved_goes_back_and_says_so(app, window):
     page = window()
     say(page, "apples for a pie")

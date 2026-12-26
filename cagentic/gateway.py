@@ -650,9 +650,14 @@ def _first_words(message: str) -> str:
 def _as_title(text: str) -> str:
     """The chat title in a model's reply; "" when what it wrote isn't one."""
     line = next((ln for ln in text.splitlines() if ln.strip()), "")
-    # A model often answers in Markdown even when asked for plain words, and
-    # "**Binary search**" then sat in the sidebar with its asterisks.
-    line = re.sub(r"[*_`#]+", "", line).strip().strip("\"'“”").rstrip(".,;:").strip()
+    # A model often answers in Markdown even when asked for plain words, and "**Binary search**" sat
+    # in the sidebar with its asterisks. Without every "#" and "_", a chat about C# was called
+    # "C basics" and one about parse_args "parseargs", so only what is markup goes.
+    line = re.sub(r"^\s*#+\s+", "", line).strip().strip("\"'“”")
+    line = re.sub(r"(`+)(.+?)\1", r"\2", line)
+    line = re.sub(r"(?<![\w*])(\*{1,3})(?=[^\s*])(.+?)(?<=[^\s*])\1(?![\w*])", r"\2", line)
+    line = re.sub(r"^(_{1,2})([^_].* .*[^_])\1$", r"\2", line)
+    line = line.strip("*` ").strip("\"'“”").rstrip(".,;:").strip()
     # Asked for 3-6 words. A template that ignores "don't think" answers with the start of its
     # reasoning, unmarked: "Okay, the user is asking for the capital of France. I need t".
     return line if len(line.split()) <= 10 and len(line) <= 80 else ""
@@ -5862,7 +5867,9 @@ class Gateway:
         window. That may lie anywhere, unlike a path that comes in over HTTP (`set_workspace`).
         """
         if not self._turn_lock.acquire(blocking=False):
-            return {"error": "Cagentic is still working on a reply. Change the folder when it is done."}
+            return {
+                "error": "Cagentic is still working on a reply. Change the folder when it is done."
+            }
         try:
             try:
                 folder = self.workspace_policy.allow(path)

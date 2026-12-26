@@ -3757,7 +3757,10 @@ async function newChatInProject(projectId){
     renderSessions(); if(log.querySelector('.j-empty')) showEmpty();
   }catch(e){ toast(e.message||'Couldn’t add the chat to the project. Try again.',true); }
 }
-$('#sessionList').addEventListener('scroll',e=>$('#sessionsPanel').classList.toggle('scrolled',e.target.scrollTop>0),{passive:true});
+$('#sessionList').addEventListener('scroll',e=>{
+  $('#sessionsPanel').classList.toggle('scrolled',e.target.scrollTop>0);
+  if(_ctxOpener&&e.target.contains(_ctxOpener)) hideCtx();   // or the menu stands beside another chat than its own
+},{passive:true});
 // A name that doesn't fit is shown whole when the pointer rests on it, with what its mark means: that
 // one makes room for the row's buttons just then. The others need no label.
 $('#sessionList').addEventListener('pointerover',e=>{
@@ -3845,7 +3848,7 @@ let _projPickChatId=null;
 async function showProjectPicker(chatId){
   _projPickChatId=chatId;
   const chat=state.chats.find(c=>c.id===chatId);
-  $('#projectModalTitle').textContent=chat&&chat.project_id?'Move to project':'Add to project';
+  $('#projectModalTitle').textContent=chat&&state.projects.some(p=>p.id===chat.project_id)?'Move to project':'Add to project';
   const body=$('#projectModalBody'); body.innerHTML='';
   if(!state.projects.length){
      body.innerHTML='<div class="empty-hint md">No projects yet. Create one below.</div>';
@@ -3945,7 +3948,14 @@ function projectsInOrder(){
   const at=p=>Math.max(p.created_at||0,last[p.id]||0);
   return [...state.projects].sort((a,b)=>at(b)-at(a));
 }
-function plainTitle(t){ return String(t||'').replace(/[*_`#]+/g,'').replace(/\s+/g,' ').trim(); }
+// "**Rome**" and "# Rome" lose their marks. Every * _ ` and # did, so a chat called "C# basics" read
+// "C basics", parse_args lost its line, and the box to rename them held them that way.
+function plainTitle(t){
+  return String(t||'').replace(/^\s*#+\s+/,'').replace(/(`+)(.+?)\1/g,'$2')
+    .replace(/(^|[^\p{L}\p{N}*])(\*{1,3})([^\s*](?:.*?[^\s*])?)\2(?![\p{L}\p{N}*])/gu,'$1$3').replace(/\s+/g,' ').trim();
+}
+// A piece of a message can begin or end in the middle of such a pair.
+function plainWords(t){ return String(t||'').replace(/\*\*|`/g,'').replace(/(^|\s)#{1,6}\s/g,'$1').replace(/\s+/g,' ').trim(); }
 function currentTitle(){ const c=state.chats.find(c=>c.id===state.currentId); return c?c.title:'New Chat'; }
 function setConversationTitle(value){
   let title=plainTitle(value)||'New chat';
@@ -7848,7 +7858,7 @@ function paletteCompute(q,found){
   const named=groups.filter(g=>g in best).sort((a,b)=>at(a)-at(b)).flatMap(g=>hits.filter(it=>it.group===g).slice(0,many[g]));
   const known=new Set(named.map(it=>it.id));
   const said=!found||(found.close&&!close)?[]:found.results.filter(r=>!known.has(r.id))
-    .map(r=>({...row({...r,...chats.find(c=>c.id===r.id)}),group:'In messages',sub:plainTitle(r.snippet),mark:r.words,run:()=>openFound(r.id,r.words)}));
+    .map(r=>({...row({...r,...chats.find(c=>c.id===r.id)}),group:'In messages',sub:plainWords(r.snippet),mark:r.words,run:()=>openFound(r.id,r.words)}));
   // Nothing has the word as it was typed. That is said, and not only shown.
   return [...named,...said].map(it=>close?{...it,group:'Close matches'}:it);
 }
