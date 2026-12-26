@@ -319,6 +319,30 @@ def test_a_folder_that_is_gone_is_not_the_sandboxs_fault(tmp_path: Path) -> None
     assert "isn't there any more" in _until(ctx, job, "status=failed")
 
 
+def test_a_folder_on_a_network_drive_goes_by_its_letter(monkeypatch) -> None:
+    drives = {"P": r"\\nas\papers", "Z": r"\\nas\music\Old"}
+    monkeypatch.setattr(processes, "_on_the_network", lambda letter: drives.get(letter, ""))
+    assert processes.by_its_letter(r"\\NAS\Papers\Taxes\2026") == r"P:\Taxes\2026"
+    assert processes.by_its_letter(r"\\nas\music\Old") == "Z:\\"
+    for as_it_is in (r"\\nas\music\New", r"\\nas\papers2\Taxes", r"C:\Users"):
+        assert processes.by_its_letter(as_it_is) == as_it_is
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe's own way")
+def test_cmd_does_not_run_in_the_windows_folder_instead(tmp_path: Path, monkeypatch) -> None:
+    """It can't work in a folder called \\\\nas\\papers, and takes C:\\Windows instead."""
+    shared = "\\\\nas\\papers"
+    asked = shared + str(tmp_path)[2:]
+    monkeypatch.setattr(
+        processes, "_on_the_network", lambda letter: shared if letter == tmp_path.drive[0] else ""
+    )
+    done = processes.Command("cmd /d /c cd", cwd=asked).wait(20)
+    assert Path(done.stdout.strip()) == tmp_path
+    monkeypatch.setattr(processes, "_on_the_network", lambda letter: "")
+    with pytest.raises(OSError, match="without a drive letter"):
+        processes.Command("cmd /d /c cd", cwd=asked)
+
+
 def test_a_command_too_long_for_windows_says_what_to_do_instead(tmp_path: Path) -> None:
     too_long = OSError(22, "The filename or extension is too long")
     too_long.winerror = 206

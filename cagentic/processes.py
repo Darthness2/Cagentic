@@ -24,11 +24,12 @@ import logging
 import os
 import re
 import signal
+import string
 import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import IO, Any, Callable
 
 _log = logging.getLogger(__name__)
@@ -195,6 +196,34 @@ def program(name: str) -> str | None:
         if os.path.isabs(place) and os.path.isfile(found) and os.access(found, os.X_OK):
             return found
     return None
+
+
+def _on_the_network(letter: str) -> str:
+    """The shared folder a drive letter of Windows stands for, or ""."""
+    import ctypes
+
+    name, size = ctypes.create_unicode_buffer(1024), ctypes.c_ulong(1024)
+    try:
+        network = ctypes.WinDLL("mpr")  # type: ignore[attr-defined]
+        failed = network.WNetGetConnectionW(f"{letter}:", name, ctypes.byref(size))
+    except (AttributeError, OSError):
+        return ""
+    return "" if failed else name.value
+
+
+def by_its_letter(folder: str) -> str:
+    r"""A folder on the network by its drive letter, if it has one.
+
+    ``Path.resolve()`` makes ``\\nas\papers\Taxes`` of ``Z:\Taxes``, and cmd.exe can't work in a folder
+    with a name like that: it says so and runs the command in C:\Windows.
+    """
+    if folder.startswith("\\\\"):
+        for letter in string.ascii_uppercase:
+            shared = _on_the_network(letter)
+            if shared and PureWindowsPath(folder).is_relative_to(shared):
+                inside = PureWindowsPath(folder).relative_to(shared)
+                return str(PureWindowsPath(f"{letter}:\\", inside))
+    return folder
 
 
 def child_environment() -> dict[str, str]:
@@ -404,10 +433,16 @@ class Command:
         env: "dict[str, str] | None" = None,
     ) -> None:
         self.args = args
+        folder = by_its_letter(str(cwd)) if os.name == "nt" else str(cwd)
+        if folder.startswith("\\\\") and (shell or str(args).startswith("cmd ")):
+            raise OSError(
+                f"cmd.exe can't work in {folder}, a folder on the network without a drive letter. "
+                "Use the powershell tool, or ask the user to connect the folder as a drive"
+            )
         self.proc = subprocess.Popen(
             args,
             shell=shell,
-            cwd=str(cwd),
+            cwd=folder,
             env=child_environment() if env is None else env,
             stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
