@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import socket
 import ssl
+import sys
 import threading
 import time
 import weakref
@@ -259,12 +260,34 @@ def trusted() -> Any:
     return context
 
 
+# Have the system say something on a connection that has been quiet for this many seconds. A router
+# forgets one after a few minutes, a model can think for longer, and nobody would notice: the reply
+# never came. (macOS has another name for the first.)
+_QUIET = 45
+_KEEP_ALIVE = [
+    *HTTPConnection.default_socket_options,
+    (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+    *(
+        (socket.IPPROTO_TCP, getattr(socket, name), _QUIET)
+        for name in (
+            "TCP_KEEPALIVE" if sys.platform == "darwin" else "TCP_KEEPIDLE",
+            "TCP_KEEPINTVL",
+        )
+        if hasattr(socket, name)
+    ),
+]
+
+
 class _Trusts(HTTPAdapter):
+    """For the services on the internet."""
+
     def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
-        super().init_poolmanager(*args, ssl_context=trusted(), **kwargs)
+        kwargs |= {"ssl_context": trusted(), "socket_options": _KEEP_ALIVE}
+        super().init_poolmanager(*args, **kwargs)
 
     def proxy_manager_for(self, proxy: str, **kwargs: Any) -> Any:
-        return super().proxy_manager_for(proxy, ssl_context=trusted(), **kwargs)
+        kwargs |= {"ssl_context": trusted(), "socket_options": _KEEP_ALIVE}
+        return super().proxy_manager_for(proxy, **kwargs)
 
 
 class Trusting(_Trusts, _Adapter):

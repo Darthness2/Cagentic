@@ -32,6 +32,7 @@ from .openai_client import (
     as_bytes,
     declined,
     explain_no_answer,
+    in_one_piece,
     name_of,
     patience,
     picture_type,
@@ -335,53 +336,6 @@ class AnthropicClient:
         return result
 
     @staticmethod
-    def _parse_response(data: dict) -> dict:
-        """Build an Ollama-compatible message dict from an Anthropic response."""
-        blocks = [b for b in data.get("content") or [] if isinstance(b, dict)]
-        thoughts = [b.get("thinking") or "" for b in blocks if b.get("type") == "thinking"]
-        text, after = "", ""
-        for block in blocks:
-            kind = block.get("type") or ""
-            if kind == "text":
-                text += "\n\n" if text and after != "text" else ""
-                text += block.get("text") or ""
-            after = kind
-        msg: dict[str, Any] = {
-            "role": "assistant",
-            "content": text,
-            "tool_calls": [
-                {
-                    "id": block.get("id"),
-                    "function": {
-                        "name": block.get("name", ""),
-                        "arguments": block.get("input", {}),
-                    },
-                }
-                for block in blocks
-                if block.get("type") == "tool_use"
-            ],
-        }
-        if thinking := "\n\n".join(t for t in thoughts if t.strip()):
-            msg["thinking"] = thinking
-        usage = data.get("usage") or {}
-        if usage:
-            # Surfaced so the caller can report what prompt caching actually
-            # saved — a breakpoint that silently stops matching is otherwise
-            # invisible.
-            msg["usage"] = {
-                "input": usage.get("input_tokens", 0),
-                "output": usage.get("output_tokens", 0),
-                "cache_read": usage.get("cache_read_input_tokens", 0),
-                "cache_write": usage.get("cache_creation_input_tokens", 0),
-            }
-        if data.get("stop_reason") == "max_tokens":
-            # Response hit the output cap — surface so the engine warns and the
-            # user knows the answer is cut short.
-            msg["truncated"] = True
-            msg["stop_reason"] = "max_tokens"
-        return msg
-
-    @staticmethod
     def _resolve_max_tokens(options: dict | None) -> int:
         if options:
             for key in ("max_tokens", "max_completion_tokens", "num_predict"):
@@ -580,18 +534,16 @@ class AnthropicClient:
         messages: list[dict],
         tools: list[dict] | None,
         options: dict | None,
-        *,
-        stream: bool,
     ) -> _Asked:
         """Send a request; the response is a good one, or an AnthropicError says why not. A field
         that a model turns out not to take is left out from then on."""
         thoughts = True
         while True:
-            body, name, place = self._compose(model, messages, tools, options, stream, thoughts)
+            body, name, place = self._compose(model, messages, tools, options, True, thoughts)
             data = as_bytes(body)
             try:
                 r = self._session.post(
-                    _API_URL, data=data, stream=stream, timeout=patience(self.timeout)
+                    _API_URL, data=data, stream=True, timeout=patience(self.timeout)
                 )
                 if r.ok:
                     return _Asked(r, name, place)
@@ -641,19 +593,7 @@ class AnthropicClient:
         tools: list[dict] | None = None,
         options: dict | None = None,
     ) -> dict:
-        asked = self._ask(model, messages, tools, options, stream=False)
-        try:
-            data = asked.response.json()
-        except ValueError:
-            data = None
-        if not isinstance(data, dict):
-            raise AnthropicError(_NOT_ANTHROPIC, retry=False)
-        message = self._parse_response(data)
-        if data.get("stop_reason") == "refusal":
-            raise declined(AnthropicError, "Anthropic", _why(data))
-        if data.get("stop_reason") in _WHOLE:
-            self._keep(asked, message, data.get("content") or [])
-        return message
+        return in_one_piece(self.chat_stream_assembled(model, messages, tools, options))
 
     def short_answer(self, model: str, prompt: str, limit: int = 32) -> str:
         """A few words for the app itself, such as a chat's name, without paying for thoughts about
@@ -674,7 +614,7 @@ class AnthropicClient:
         options: dict | None = None,
     ) -> Iterator[tuple[str, Any]]:
         started = time.monotonic()
-        asked = self._ask(model, messages, tools, options, stream=True)
+        asked = self._ask(model, messages, tools, options)
         with asked.response:
             done = yield from self._read(asked, model)
         yield ("done", {**done, "total_duration_ns": int((time.monotonic() - started) * 1e9)})
@@ -689,8 +629,8 @@ class AnthropicClient:
         at, after = -1, ""  # the block being written, and the kind of the one before it
         try:
             for event in read_events(asked.response):
-                understood = True
                 etype = event.get("type")
+                understood = understood or bool(etype)
 
                 if etype == "error":
                     # The status is spent once a reply has begun, so a failure arrives as an

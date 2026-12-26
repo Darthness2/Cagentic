@@ -469,6 +469,27 @@ def read_events(response: requests.Response) -> Iterator[dict]:
             yield json.loads("\n".join(whole))
 
 
+def in_one_piece(pieces: Iterable[tuple[str, Any]]) -> dict:
+    """The message that a stream comes to, for a caller with no use for the pieces.
+
+    Such an answer used to be asked for as one. Nothing arrives then for as long as the model
+    writes, and after a few minutes of that the wait was over, or a router on the way had dropped
+    the connection: the long answers of a helper were paid for and lost.
+    """
+    done: dict = {}
+    for kind, payload in pieces:
+        if kind == "done":
+            done = payload
+    usage = {
+        "input": done["prompt_eval_count"],
+        "output": done["eval_count"],
+        "cache_read": done["cache_read_count"],
+        "cache_write": done["cache_write_count"],
+    }
+    end = {k: done[k] for k in ("stop_reason", "truncated") if done.get(k)}
+    return {**done["message"], "usage": usage, **end}
+
+
 _BUILTIN_MODELS = [
     "gpt-4o",
     "gpt-4o-mini",
@@ -928,8 +949,6 @@ class OpenAIClient:
         messages: list[dict],
         tools: list[dict] | None,
         options: dict | None,
-        *,
-        stream: bool,
     ) -> _Asked:
         """Send a chat request; the response is a good one, or an OpenAIError says why not.
 
@@ -944,10 +963,9 @@ class OpenAIClient:
                 body, name = self._responses_body(model, messages, tools, options)
             else:
                 body = self._chat_body(model, messages, tools, options)
-            if stream:
-                body["stream"] = True
-                if not responses:
-                    body["stream_options"] = {"include_usage": True}
+            body["stream"] = True
+            if not responses:
+                body["stream_options"] = {"include_usage": True}
             body = _without(body, self._refused.get(model, ()))
             path = "responses" if responses else "chat/completions"
             streamed, data = bool(body.get("stream")), as_bytes(body)
@@ -955,7 +973,7 @@ class OpenAIClient:
                 r = self._session.post(
                     f"{self.base_url}/{path}",
                     data=data,
-                    stream=stream,
+                    stream=True,
                     timeout=patience(self.timeout),
                 )
                 if r.ok:
@@ -1242,7 +1260,7 @@ class OpenAIClient:
         tools: list[dict] | None = None,
         options: dict | None = None,
     ) -> dict:
-        return self._whole(self._ask(model, messages, tools, options, stream=False), model)
+        return in_one_piece(self.chat_stream_assembled(model, messages, tools, options))
 
     def short_answer(self, model: str, prompt: str, limit: int = 32) -> str:
         """A few words for the app itself, such as a chat's name, without paying for thoughts about
@@ -1338,7 +1356,7 @@ class OpenAIClient:
         options: dict | None = None,
     ) -> Iterator[tuple[str, Any]]:
         started = time.monotonic()
-        asked = self._ask(model, messages, tools, options, stream=True)
+        asked = self._ask(model, messages, tools, options)
         # `with` guarantees the streaming response (and its socket) is closed
         # even when the consumer stops iterating early or the stream errors,
         # so connections return to the urllib3 pool rather than leaking.
@@ -1372,8 +1390,8 @@ class OpenAIClient:
         understood = False
         try:
             for event in read_events(asked.response):
-                understood = True
                 kind = event.get("type") or ""
+                understood = understood or bool(kind)
                 if kind in ("error", "response.failed"):
                     error = (event.get("response") or event).get("error") or event
                     raise refused_midway(OpenAIError, self._service, error, model, full)

@@ -9,13 +9,16 @@ the stand-ins in them took anything. The one here (cloud_services.py) is as stri
 from __future__ import annotations
 
 import base64
+import io
 import json
 import re
+import socket
 import time
 import traceback
 from types import SimpleNamespace
 
 import pytest
+import requests
 from cloud_services import (
     CLAUDE,
     GPT,
@@ -29,6 +32,7 @@ from cloud_services import (
     stop,
     think,
     vanish,
+    wait,
 )
 
 from cagentic import anthropic_client, hang_up
@@ -906,6 +910,41 @@ def test_a_network_that_swallows_everything_is_not_waited_for(cloud, model, monk
     cloud.replies = [[say("Hello.")]]
     client.chat(model, [{"role": "user", "content": "Hi"}])
     assert given == [(15.0, 600.0)]
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "gpt-6.2-sol"])
+def test_a_long_answer_is_not_lost_where_nobody_reads_along(cloud, model):
+    """A helper's, or any with /stream off. Nothing arrived until all of it was written, so one
+    that took longer than the wait for a sign of life was thrown away, and paid for."""
+    client = cloud.openai() if model in GPT else cloud.anthropic()
+    client.timeout = 1.0
+    cloud.replies = [[say("One"), wait(0.6), say(" two"), wait(0.6), say(" three")]]
+    message = client.chat(model, [{"role": "user", "content": "Count"}])
+    assert message["content"].split() == ["One", "two", "three"]
+    assert message["usage"]["output"] == 34
+    # A router forgets a connection that is quiet for minutes, as one is while a model thinks.
+    adapter = client._session.get_adapter(cloud.url)
+    line = adapter.poolmanager.connection_from_url(cloud.url).pool.get_nowait().sock
+    assert line.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+
+
+@pytest.mark.parametrize("answer", ['{"status": "ok"}', "<html><body>Please sign in</body></html>"])
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "gpt-6.2-sol"])
+def test_what_is_not_the_service_is_not_taken_for_an_empty_reply(
+    cloud, agent, monkeypatch, model, answer
+):
+    engine = agent(model)
+
+    def page(*_: object, **__: object) -> requests.Response:
+        response = requests.Response()
+        response.status_code, response.raw = 200, io.BytesIO(answer.encode())
+        return response
+
+    monkeypatch.setattr(engine.client._session, "post", page)
+    error = ask(engine, "Hello")["error"]
+    assert error.startswith(
+        ("Something else answered instead of Anthropic", "What answered at http")
+    )
 
 
 @pytest.mark.parametrize("model", ["claude-opus-5-6", "gpt-6.2-sol"])
