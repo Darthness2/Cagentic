@@ -5453,6 +5453,7 @@ class Gateway:
         from . import integrations as _integrations
         from . import memory as _memory
         from . import notes as _notes
+        from . import skills as _skills
         from . import storage as _storage
 
         self._flush()
@@ -5493,6 +5494,7 @@ class Gateway:
             "exported_at": int(time.time()),
             "store": store,
             "notes": {note.name: note.body for note in _notes.list_all()},
+            "skills": _skills.texts(),  # files too, so the store above has none of them
             "settings": scrub(self.config, settings=True),
         }
 

@@ -32,6 +32,7 @@ What it trades:
 
 from __future__ import annotations
 
+import contextlib
 import re
 import shutil
 import time
@@ -150,6 +151,15 @@ def may_write_unasked(name: str, scope: str, workspace: Path | None) -> bool:
     # to be refused, and then replaced the person's own release-checklist without a question.
     existing = skill_file(user_skills_dir(), clean_name(name))
     return existing is None or is_own(existing)
+
+
+def texts() -> dict[str, str]:
+    """The person's own folder of skills, each as its file has it (Settings > Export everything)."""
+    out = {}
+    for name, path in skills_in(user_skills_dir()).values():
+        with contextlib.suppress(OSError):
+            out[name] = _read(path)
+    return out
 
 
 def learned_skills() -> list[SkillInfo]:
