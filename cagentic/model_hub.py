@@ -480,6 +480,9 @@ def _repo_summary(item: dict) -> dict | None:
         "vision": "image-text-to-text" == item.get("pipeline_tag")
         or any(t in ("vision", "image-text-to-text", "multimodal") for t in tags),
         "cannot_chat": cannot_chat(item, files),
+        # What Hugging Face read of a split model can be its first part, which holds next to nothing,
+        # and without a size in the name nothing tells: Kimi K3 "ran well" here, with 541 GB.
+        "read_whole": not any(map(_SHARD_RX.search, files or [])) or bool(_sizes_in(name)),
         # Only asked for the rows that are shown: it takes as long as all the rest of a row.
         "weight": partial(_weight, name, gguf, files or []),
     }
@@ -1115,10 +1118,16 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
         most = hardware.verdict(here.hw, size * 3 // 2, **model)
         doubt = not likely or most["fit"] in ("no", "unknown")
         if fit == "unknown" and not why:
-            # A size that was read from a part which only goes with the model is not the model's.
-            sure = most if most["fit"] == guess and row["context_length"] else {}
+            # A size that was read from a part which only goes with the model is not the model's,
+            # and neither is that of another upload of the same name.
+            whole = likely and row["read_whole"] and row["context_length"]
+            sure = most if whole and most["fit"] == guess else {}
             told = _advice(row["id"], here.hw, model) or sure
-            if told.get("fit") in ("good", "slow"):
+            # What holds no model but parts of one, of a kind that Ollama doesn't know: "Runs well"
+            # stood beside a page that says it can't run.
+            part = told and kind and not row["context_length"]
+            odd = here.cannot_run(kind, row["id"]) if part else ""
+            if told.get("fit") in ("good", "slow") and not odd:
                 fit, note = told["fit"], told["fit_note"]
         marks = {"fit": fit, "fit_note": note, "unsupported": why, "fit_guess": guess}
         judged.append({**row, **marks, "fit_doubt": doubt})

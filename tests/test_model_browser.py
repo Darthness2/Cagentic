@@ -747,6 +747,7 @@ def test_search_maps_hub_fields_and_falls_back_without_expand(monkeypatch):
         "architecture": "",
         "context_length": 32768,
         "completes": False,
+        "read_whole": True,
         "vision": True,
         "cannot_chat": "",
     }
@@ -1228,6 +1229,45 @@ def test_a_part_of_a_model_says_nothing_about_the_model(monkeypatch):
     model_hub.clear_cache()
     row = model_hub.find("deepseek", here=lambda: here)["results"][0]
     assert row["unsupported"] == "no deepseek9"
+
+
+def test_a_split_model_without_a_size_in_its_name_is_not_said_to_run_well(monkeypatch):
+    # Kimi K3 on 26 December 2026: "Runs well" in the first row of the results, and 541 GB on its
+    # page. Hugging Face had read the first of its parts, and that one holds next to nothing.
+    parts = [f"UD-IQ1_S/Kimi-K3-UD-IQ1_S-{n:05}-of-00012.gguf" for n in range(1, 13)]
+    first = {"architecture": "kimi3", "total": 2_100_000_000, "context_length": 1048576}
+    giant = {**_found("unsloth/Kimi-K3-GGUF", *parts), "gguf": first}
+    # Somebody's toy of that name says nothing about it either.
+    toy = {**_found("somebody/Kimi-K3-GGUF", "Kimi-K3-Q4_K_M.gguf"), "gguf": first}
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: [giant, toy])
+    rows = model_hub.find("kimi k3", here=lambda: BIG_PC)["results"]
+    found = {row["author"]: row["fit"] for r in rows for row in (r, *r["variants"])}
+    assert found == {"unsloth": "unknown", "somebody": "good"}
+    # With its size in the name there is something to hold against what was read.
+    named = [f"Qwen4-32B-Q4_K_M-{n:05}-of-00002.gguf" for n in (1, 2)]
+    known = {**first, "total": 32_000_000_000, "architecture": "llama"}
+    repo = {**_found("bartowski/Qwen4-32B-GGUF", *named), "gguf": known}
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: [repo])
+    assert model_hub.find("qwen4", here=lambda: BIG_PC)["results"][0]["fit"] == "slow"
+
+
+def test_the_parts_of_a_model_that_cannot_run_are_not_said_to_run_well(monkeypatch):
+    # Baekpica/MiniMax-M3.1-Flash-VQ-GGUF: two parts of a kind that no Ollama knows. Its page says
+    # that, and once it had been open the row beside it said "Runs well".
+    eyes = {"architecture": "minimax_m3_vq", "total": 900_000_000}
+    repo = {**_found("a/MiniMax-M3.1-Flash-VQ-GGUF", "vision-bf16.gguf"), "gguf": eyes}
+    tree = _tree(("vision-bf16.gguf", 1.7), ("embed-tokens-bf16.gguf", 2.5), unit=GB)
+    says = lambda path, params=None: tree if "/tree/" in path else [repo]  # noqa: E731
+    monkeypatch.setattr(model_hub, "_hf_get", says)
+
+    def fit(cannot_run) -> str:
+        here = BIG_PC._replace(cannot_run=lambda kind, _repo: cannot_run)
+        return model_hub.find("minimax", here=lambda: here)["results"][0]["fit"]
+
+    model_hub.hf_files(repo["id"])
+    assert fit("Ollama can't run this model yet") == "unknown"
+    assert fit("") == "good"  # of a kind that it does know
 
 
 def test_what_cannot_run_is_marked_and_comes_last(monkeypatch):

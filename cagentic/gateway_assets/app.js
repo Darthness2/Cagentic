@@ -8625,7 +8625,7 @@ async function mbLoadFiles(repo,wait=1500){
   r.raw=JSON.stringify(r); mb.files[repo]=r;
   // Its row couldn't tell from the search alone. For whoever goes down the list and compares.
   const row=mb.results.flatMap(mbGroupRepos).find(m=>m.id===repo), best=(r.quants||[]).find(q=>q.model===r.recommended);
-  if(mb.tab==='hf'&&row&&row.fit==='unknown'&&!row.unsupported&&best&&FIT[best.fit]){ Object.assign(row,{fit:best.fit,fit_note:best.fit_note}); mbRenderHfList(); }
+  if(mb.tab==='hf'&&row&&row.fit==='unknown'&&!row.unsupported&&best&&FIT[best.fit]){ Object.assign(row,{fit:best.fit,fit_note:best.fit_note,unsupported:r.unsupported||''}); mbRenderHfList(); }
   if(mb.selected===repo&&(!had||had.raw!==r.raw)) mbShowFiles(repo);
   // Ollama was busy, and hasn't said yet whether it can run this kind of model.
   if(r.asking&&wait<30000) setTimeout(()=>{ if(seq===mb.fileSeq&&mbIsOpen()&&mb.tab==='hf'&&mb.selected===repo) mbLoadFiles(repo,wait*2); },wait);

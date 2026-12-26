@@ -971,10 +971,12 @@ def test_the_results_say_what_runs_well(dialog: Dialog) -> None:
     """Only what can't run was marked. What one looks for took a click on every row."""
     page, expect = dialog.page, sync_api.expect
     good = repo("acme/Tiny-GGUF", fit="good", fit_note="Fits your graphics card")
-    dialog.says[SEARCH] = {"results": [good, repo("other/Big-GGUF", fit="unknown", fit_note="")]}
+    odd = [repo(name, fit="unknown", fit_note="") for name in ("other/Big-GGUF", "b/Parts-GGUF")]
+    dialog.says[SEARCH] = {"results": [good, *odd]}
     dialog.says[FILES] = lambda q: {
         "quants": [file(q["repo"], "Q4_K_M", fit="slow", fit_note="Bigger than your card")],
         "recommended": f"hf.co/{q['repo']}:Q4_K_M",
+        "unsupported": "Ollama can't run this model yet." if "Parts" in q["repo"] else "",
     }
     dialog.open("Hf")
     rows = page.locator("#mbList .mb-row")
@@ -984,6 +986,9 @@ def test_the_results_say_what_runs_well(dialog: Dialog) -> None:
     rows.nth(1).click()
     expect(rows.nth(1)).to_contain_text("Runs slowly")
     expect(rows.nth(1)).to_be_focused()
+    # The page said "can't run", and its row said how well it does.
+    rows.nth(2).click()
+    expect(rows.nth(2)).to_contain_text("Can’t run yet")
 
 
 def test_labels_that_are_still_to_come_survive_a_look_at_another_tab(dialog: Dialog) -> None:
