@@ -1700,10 +1700,12 @@ class StreamingToolExecutor:
             yield dispatch(name, args, ctx)
 
         spin_label = running_label(tool) + (f"  {summary[:60]}" if summary else "")
-        with ui.Spinner(spin_label) as spinner:
+        with ui.Spinner(spin_label, shown=not self.state.unattended) as spinner:
 
             def progress(text: str) -> None:
-                spinner.set_label(f"{spin_label} \u00b7 {text}")
+                # What it is at counts for more than the whole of what it was asked.
+                about = f"  {ui.truncate(summary, 30)}" if summary else ""
+                spinner.set_label(f"{running_label(tool)}{about} \u00b7 {text}")
                 if self.progress is not None:
                     self.progress(tid, text)
 
@@ -2860,6 +2862,8 @@ class QueryEngine:
                 (30.0, "still thinking · check VRAM in /diag"),
                 (60.0, "still thinking · Ctrl+C to abort"),
             ],
+            # A helper's stood over the reply of its chat, and over the prompt after that.
+            shown=not self.state.unattended,
         )
         spinner.start()
         watchdog = ui.SilenceWatchdog()
@@ -3033,7 +3037,7 @@ class QueryEngine:
                 options=self._reply_options(),
             )
 
-        with ui.Spinner("thinking"):
+        with ui.Spinner("thinking", shown=not self.state.unattended):
             (msg,) = self._until_stopped(whole())
         # Providers that report usage on the non-streaming path (Anthropic)
         # attach it to the message; the streaming path gets it from the 'done'
@@ -3085,7 +3089,7 @@ class QueryEngine:
                     _log.warning("the model could not sum up the older messages", exc_info=True)
 
         worker = threading.Thread(target=work, name="cagentic-summary", daemon=True)
-        with ui.Spinner("summing up older messages"):
+        with ui.Spinner("summing up older messages", shown=not self.state.unattended):
             worker.start()
             while worker.is_alive():
                 if self.stopping():

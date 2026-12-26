@@ -17,6 +17,7 @@ from . import ui
 from .engine import STOPPED, Message, QueryEngine
 from .ollama_client import OllamaClient
 from .state import AppState
+from .steps import HELPER_DID
 from .tools import ToolContext, ask_at_the_terminal, last_truncated, was_cut
 
 
@@ -369,6 +370,7 @@ def _show_printed(lines: list[str], ctrl_o: bool) -> None:
 
 def _outcome(result: str) -> str:
     """What came of a call, for the end of its row: "203 lines", "+4 -1", the reason it failed."""
+    result = result.partition(HELPER_DID)[0]  # Ctrl-O shows that, too
     first, _, rest = result.removeprefix("OK: the helper's answer:\n").partition("\n")
     failed = first.startswith("ERROR:")
     first = re.sub(
@@ -489,7 +491,11 @@ def _render_result(call: dict, result: str, first_line: str, ok: bool, rs: _Rend
         _print_tool_line("✓", many, ", ".join(named), "", ui.OK)
         return
     rs.run = _ToolRun(name, [about])
-    outcome = _outcome(result)
+    # What starts something in the background answers the model alone, with a number to ask by.
+    beside = name.endswith("_async")
+    outcome = str(call.get("outcome") or "") if beside else _outcome(result)
+    if name in ("agent_call", "helper_report") and call.get("outcome"):  # "1 step not done"
+        outcome = f"{call['outcome']} · {outcome}"
     if was_cut(result) and rs.prompt_follows:
         outcome = "Ctrl-O shows all of it" + (f" · {outcome}" if outcome else "")
     _print_tool_line("✓", heading, about, outcome, ui.OK)

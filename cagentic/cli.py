@@ -903,7 +903,7 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
     from .agent import _RenderState, render_event
     from .engine import Message, _extract_plan, _summarize_args, _tidy_calls
     from .services.compact import is_turn_start
-    from .steps import reported
+    from .steps import reported, told
     from .tool_labels import label_pair, permission_label
 
     convo = [m for m in messages if m.get("role") != "system"]
@@ -960,6 +960,7 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
                 "result": content,
                 "first_line": content.split("\n", 1)[0],
                 "ok": not content.startswith("ERROR"),
+                **told(answered["name"], answered["args"], content, answered["summary"]),
             }
             render_event(Message("tool_result", result), shown)
     last = convo[-1]

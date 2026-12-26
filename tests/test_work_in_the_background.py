@@ -184,6 +184,18 @@ def test_the_terminal_says_it_as_well(capsys, status, result, words) -> None:
     assert "without an answer" not in said
 
 
+def test_the_terminal_says_what_was_started_in_words_for_a_person(tmp_path, capsys) -> None:
+    # "a helper has started on it in the background (dea10952c). Its answer comes to this ..."
+    _, events = reply_with("The second one is wrong.", tmp_path)
+    screen = _RenderState()
+    for event in events:
+        render_event(event, screen)
+    [started] = [row for row in capsys.readouterr().out.splitlines() if "Started a helper" in row]
+    assert (
+        started.split() == "✓ Started a helper Check the notes It goes on in the background".split()
+    )
+
+
 def test_what_the_model_has_read_itself_is_not_told_again(tmp_path) -> None:
     jobs = BackgroundExecutor()
     ctx = ToolContext(root=tmp_path, background=jobs)

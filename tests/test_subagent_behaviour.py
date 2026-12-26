@@ -20,8 +20,15 @@ from pathlib import Path
 
 import pytest
 
+from cagentic import ui
+from cagentic.agent import _RenderState, render_event
 from cagentic.coding_tools import _requested_groups
-from cagentic.engine import QueryEngine, StreamingToolExecutor, _call_is_concurrent_safe
+from cagentic.engine import (
+    Message,
+    QueryEngine,
+    StreamingToolExecutor,
+    _call_is_concurrent_safe,
+)
 from cagentic.ollama_client import OllamaError
 from cagentic.permissions import auto_deny_resolver, describe_request
 from cagentic.providers import parse_model
@@ -154,7 +161,7 @@ def test_an_answer_may_begin_like_an_error(workspace):
     assert step["body"]["text"] == "ERROR 1042 is in the log three times."
 
 
-def test_what_a_helper_was_not_allowed_to_do_was_not_done(workspace):
+def test_what_a_helper_was_not_allowed_to_do_was_not_done(workspace, capsys):
     """The list of what it did said "Wrote file  out.txt". There was no such file."""
     writes = ("write_file", {"path": "out.txt", "content": "x"})
     step = ask_a_helper(workspace, [writes], "I could not save it.")
@@ -167,6 +174,9 @@ def test_what_a_helper_was_not_allowed_to_do_was_not_done(workspace):
         "text": "I could not save it.",
         "note": f"What it did:\n{undone}",
     }
+    render_event(Message("tool_result", step), _RenderState())
+    row = "✓ Asked a helper  1 step not done · I could not save it.\n"
+    assert capsys.readouterr().out.endswith(row)  # not "· 3 more lines", which are its steps
 
 
 def test_who_waits_for_a_helper_hears_what_it_is_at(workspace):
@@ -191,6 +201,21 @@ def test_who_waits_for_a_helper_hears_what_it_is_at(workspace):
         "Writing a file: a.txt",
         "Not done: write a file a.txt. Nobody could be asked for a yes.",
     ]
+
+
+def test_a_helper_does_not_write_into_the_terminal_itself(workspace, monkeypatch):
+    """Its "thinking..." stood over the reply of its chat, and over the prompt after that."""
+    shown = []
+
+    class Watched(list):
+        def append(self, spinner):
+            shown.append(spinner.label)
+            super().append(spinner)
+
+    monkeypatch.setattr(ui, "motion_enabled", lambda: True)
+    monkeypatch.setattr(ui, "_active_spinners", Watched())
+    ask_a_helper(workspace, [("read_file", {"path": "f0.txt"})], "Found it.")
+    assert shown == ["Asking a helper  look"]
 
 
 def test_a_long_list_of_steps_keeps_what_was_not_done(workspace):
