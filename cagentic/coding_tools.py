@@ -667,7 +667,7 @@ def t_agent_call(args: dict, ctx: ToolContext) -> str:
     engine = getattr(ctx, "engine", None)
     if engine is None:
         return "ERROR: engine not available for sub-agent"
-    from .subagent import fork_subagent
+    from .subagent import Trace, fork_subagent
 
     prompt = args["prompt"]
     model = args.get("model")
@@ -679,33 +679,22 @@ def t_agent_call(args: dict, ctx: ToolContext) -> str:
     # What the child did, not just what it concluded. A sub-agent used to report
     # a paragraph of prose with no way to tell whether it had read the right
     # files, run anything, or simply made the answer up.
-    trace: list[str] = []
-
-    def _watch(kind: str, data: dict) -> None:
-        if kind != "tool_call":
-            return
-        summary = str(data.get("summary") or "").strip()
-        label = str(data.get("label") or data.get("name") or "").strip()
-        trace.append(f"  {label}  {summary}".rstrip())
-
+    trace = Trace()
     answer = fork_subagent(
         engine,
         prompt,
         model=model,
         title=args.get("title", "subagent"),
         tool_groups=groups,
-        on_event=_watch,
+        on_event=trace.note,
         # It ran on to its own end after Stop, and the chat took no message until then.
         stop_asked=getattr(engine, "stopping", None),
     )
-    parts = [f"[sub-agent answer]\n{answer}"]
-    if trace:
-        shown = trace[:20]
-        more = len(trace) - len(shown)
-        parts.append(
-            "\n[what it did]\n" + "\n".join(shown) + (f"\n  … {more} more" if more > 0 else "")
-        )
-    return _truncate("\n".join(parts))
+    if not answer.startswith("ERROR: "):
+        # A line of its own, because an answer can begin in any way, also with "ERROR".
+        answer = f"OK: the helper's answer:\n{answer}"
+    did = str(trace)
+    return _truncate(answer) + (f"\n\n{did}" if did else "")
 
 
 def t_agent_call_async(args: dict, ctx: ToolContext) -> str:

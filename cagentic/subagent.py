@@ -26,13 +26,74 @@ import logging
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import hang_up
-from .permissions import auto_deny_resolver, session_rules
+from .permissions import NOBODY_TO_ASK, auto_deny_resolver, session_rules
 from .state import AppState
+from .steps import HELPER_DID, STOPPED
 
 if TYPE_CHECKING:  # pragma: no cover
     from .engine import QueryEngine
 
 logger = logging.getLogger(__name__)
+
+_STEPS_TOLD = 20
+# Said about its answer to the chat that sent it. The texts of the engine speak to a person, who
+# can say "continue".
+_ENDED = {
+    "length": "The answer reached its length limit, and the rest is missing.",
+    "cut": "The connection closed before the answer was finished.",
+}
+_TOO_LONG = (
+    "The job was more than the model can read at once. Give it in smaller parts, or give the "
+    "model a longer context length."
+)
+
+
+class Trace:
+    """What a helper did, a line for each step, from its events.
+
+    It says how each step ended. It used to name the calls alone, so a file that the helper was
+    not allowed to write stood there as "Wrote file out.txt", and the chat went by that.
+    """
+
+    def __init__(self) -> None:
+        self.steps: list[str] = []
+        self._about: dict[str, str] = {}
+        self._undone: set[int] = set()
+        self._for_the_chat = False
+
+    def note(self, kind: str, data: dict) -> None:
+        if kind == "tool_call":
+            self._about[str(data.get("id"))] = str(data.get("summary") or "")
+        elif kind == "tool_denied":
+            self._for_the_chat |= data.get("reason") == NOBODY_TO_ASK
+        elif kind == "tool_result":
+            step, outcome = str(data.get("step") or ""), str(data.get("outcome") or "")
+            about = " ".join(self._about.pop(str(data.get("id")), "").split())
+            what = f"{step} {about}".strip()
+            if data.get("went") == "ok":
+                what += f", {outcome}" if outcome else ""
+            else:
+                if data.get("went") == "unrun":
+                    self._undone.add(len(self.steps))
+                    what = f"Not done: {what[:1].lower()}{what[1:]}"
+                what += f". {outcome.rstrip('.')}." if outcome else ""
+            self.steps.append(what)
+
+    def __str__(self) -> str:
+        """For the chat that sent it, after the answer. Empty when it used no tools."""
+        if not self.steps:
+            return ""
+        # Not more than a screen of them, and what was not done is among them in any case.
+        order = sorted(range(len(self.steps)), key=lambda i: (i not in self._undone, i))
+        lines = [self.steps[i] for i in sorted(order[:_STEPS_TOLD])]
+        if left := len(self.steps) - len(lines):
+            lines.append(f"\u2026 and {left} more step{'' if left == 1 else 's'}")
+        if self._for_the_chat:
+            lines.append(
+                "[A helper can't ask the user for a yes, and you can: if a step that was not done "
+                "is needed, take it yourself.]"
+            )
+        return "\n".join([HELPER_DID, *lines])
 
 
 def parallel_safe_groups() -> frozenset[str]:
@@ -155,7 +216,7 @@ def fork_subagent(
     on_event: "Callable[[str, dict], None] | None" = None,
     stop_asked: "Callable[[], bool] | None" = None,
 ) -> str:
-    """Run a sub-agent and return its final answer.
+    """Run a sub-agent and return its final answer, or "ERROR: " and why there is none.
 
     `role` (optional) is appended to the system prompt — used by the team
     coordinator to give each teammate a persistent persona without
@@ -214,6 +275,7 @@ def fork_subagent(
             else (None if parent.state.tool_groups is None else set(parent.state.tool_groups))
         ),
         tool_allowlist=parent.state.tool_allowlist,
+        unattended=True,
         # Fresh permission cache — a black-box sub-agent must not inherit or
         # mutate the parent's approvals. Unlike the fields above this one is a
         # record of answers already given, not a restriction, so starting empty
@@ -248,7 +310,7 @@ def fork_subagent(
     call = hang_up.current() or hang_up.turns.get(parent)
     if call is not None:
         hang_up.turns[sub] = call
-    final = ""
+    final = failed = cut = ""
     try:
         with hang_up.on(call):
             for ev in sub.submit_message(prompt):
@@ -259,15 +321,22 @@ def fork_subagent(
                         # Reporting progress must never be what kills the child.
                         logger.debug("sub-agent '%s' on_event raised", title, exc_info=True)
                 if ev.kind in ("assistant", "done"):
-                    text = ev.data.get("text") or ""
-                    if text:
-                        final = text
-                elif ev.kind == "error":
-                    return f"sub-agent error: {ev.data.get('text', '')}"
+                    final = ev.data.get("text") or final
+                if ev.kind == "error":
+                    too_long = ev.data.get("code") == "too_long"
+                    failed = _TOO_LONG if too_long else str(ev.data.get("text") or "")
+                elif ending := ev.kind == "done" and ev.data.get("ending"):
+                    cut = _ENDED.get(ending["how"], "")
+                    failed = "" if cut else ending["text"]
     except Exception as e:
         # A raised provider/engine exception must not crash the parent turn —
         # the caller only handles a returned string.
         logger.warning("sub-agent '%s' crashed", title, exc_info=True)
-        return f"sub-agent error: {type(e).__name__}: {e}"
-    answer = final or "(sub-agent returned no answer)"
+        failed = f"{type(e).__name__}: {e}"
+    if failed or not final:
+        # Without "ERROR:" it read as an answer, and the model told the person that all was well.
+        if not failed and (call is not None and call.ended or stop_asked and stop_asked()):
+            return f"ERROR: {STOPPED}"
+        return f"ERROR: the helper ended without an answer: {failed or 'It said nothing.'}"
+    answer = f"{final}\n\n[{cut}]" if cut else final
     return f"({instead})\n\n{answer}" if instead else answer

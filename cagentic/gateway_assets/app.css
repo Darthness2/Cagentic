@@ -3070,7 +3070,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .tool-view.prose pre { font-family: var(--ui); white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-view .cmd { color: var(--text); font-weight: 500; white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-view .dm { color: var(--text-dim); }
-.tool-view .step-note { display: block; margin-top: var(--s-2); color: var(--text-dim); font: var(--fs-xs)/1.5 var(--ui); white-space: normal; }
+.tool-view .step-note { display: block; margin-top: var(--s-2); color: var(--text-dim); font: var(--fs-xs)/1.5 var(--ui); white-space: pre-line; }
 .tool-view .cb-lang { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cb-acts { display: flex; gap: var(--s-4); flex-shrink: 0; margin-left: var(--s-3); }
 .cb-act { padding: 0; border: 0; background: none; color: var(--text-2); font: var(--fs-xs) var(--ui); text-decoration: none; cursor: pointer; transition: color var(--t-fast) var(--ease); }

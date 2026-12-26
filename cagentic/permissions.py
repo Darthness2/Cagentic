@@ -966,7 +966,7 @@ def can_use_tool(
     if answer == "yes":
         return True, "user approved"
     if answer == "unanswered":
-        return False, NOT_ANSWERED
+        return False, NOBODY_TO_ASK if state.unattended else NOT_ANSWERED
     return False, USER_DENIED
 
 
@@ -975,6 +975,7 @@ USER_DENIED = "denied by the user"
 NEVER_ALLOWED = "denied by the user, who said never"
 ALREADY_DENIED = "denied by the user a moment ago"
 NOT_ANSWERED = "not approved, because nobody answered"
+NOBODY_TO_ASK = "not approved, because nobody can be asked here"
 PLAN_MODE = "plan mode is on, so nothing can be changed yet"
 DRY_RUN = "dry run is on, so nothing is changed"
 
@@ -999,6 +1000,8 @@ def denial_text(reason: str, tool: str = "") -> str:
         advice = (
             "Do not try this again now. Say what you wanted to do and why, and let the user decide."
         )
+    elif reason == NOBODY_TO_ASK:
+        advice = "Do not try it another way. Go on without it, and say in your answer what is left."
     elif reason == PLAN_MODE:
         advice = (
             "Read what you need, then call exit_plan_mode with your plan for the user to approve."
@@ -1080,7 +1083,7 @@ def change_target(name: str, args: dict, workspace: Path) -> dict[str, str]:
 REQUEST_MAX_CHARS = 4000
 
 # Alone, one of these needs no name in front: "Open this page?", then the address.
-_SAYS_IT_ALL = frozenset("url path text title message name query content question".split())
+_SAYS_IT_ALL = frozenset("url path text title message name query content question prompt".split())
 _SECRET_ARG = re.compile(r"password|passwd|secret|token|api_?key", re.IGNORECASE)
 # Direction marks and zero-width characters can make a command read as another one.
 _INVISIBLE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
@@ -1109,6 +1112,9 @@ def describe_request(name: str, args: dict) -> str:
     elif name == "exit_plan_mode":
         text = str(args.get("plan") or "")
     else:
+        if name in ("agent_call", "agent_call_async") and args.get("prompt"):
+            # A name for the job and a narrower set of tools give nobody more to decide.
+            args = {k: v for k, v in args.items() if k not in ("title", "tools")}
         lines = []
         for key, value in _in_words(name, args).items():
             if value in (None, "", [], {}):

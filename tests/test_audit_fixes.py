@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from cagentic import projects, reminders, sessions, storage
 from cagentic.background import BackgroundExecutor
 from cagentic.browser import BrowserBridge
@@ -94,7 +96,11 @@ def test_browser_result_delivery_round_trip():
     assert bridge._results[7] == {"ok": True, "result": {"title": "ok"}}
 
 
-def test_coordinator_marks_subagent_errors_failed(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "answer, status",
+    [("ERROR: the helper ended without an answer: boom", "failed"), ("Errors? None.", "done")],
+)
+def test_coordinator_marks_subagent_errors_failed(tmp_path, monkeypatch, answer, status):
     import cagentic.coordinator as coordinator
 
     tasks = TaskGraph(root=tmp_path / "tasks")
@@ -102,9 +108,7 @@ def test_coordinator_marks_subagent_errors_failed(tmp_path, monkeypatch):
     teams = TeamRegistry(root=tmp_path / "teams")
     teams.add_teammate("audit", "worker")
     engine = SimpleNamespace(teams=teams, task_graph=tasks)
-    monkeypatch.setattr(
-        coordinator, "fork_subagent", lambda *_args, **_kwargs: "sub-agent error: boom"
-    )
+    monkeypatch.setattr(coordinator, "fork_subagent", lambda *_args, **_kwargs: answer)
     results = tick(engine, team="audit", auto_claim=True, max_per_teammate=0)
     assert len(results) == 1
-    assert tasks.get(task.id).status == "failed"
+    assert tasks.get(task.id).status == status

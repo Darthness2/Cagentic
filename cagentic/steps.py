@@ -68,6 +68,7 @@ _NOT_RUN: tuple[tuple[str, str], ...] = (
     (r"denied by the user, who said never|permission cache: never", "You said never for this tool"),
     (r"user denied|denied by the user|the user did not approve", "You said no"),
     (r"not approved, because nobody answered", "Nobody answered in time"),
+    (r"not approved, because nobody can be asked", "Nobody could be asked for a yes"),
     (r"(?:not finished, because )?the reply was stopped", "Stopped"),
     (r"plan mode is on", "Plan mode is on"),
     (r"dry run is on", "Dry run is on"),
@@ -78,6 +79,11 @@ _NOT_RUN: tuple[tuple[str, str], ...] = (
 
 # What the model reads of a call that Stop came before.
 STOPPED = "not finished, because the reply was stopped."
+
+# Stands between a helper's answer and what it did, in the result of `agent_call`. The second one
+# is how chats from before Dec 26 2026 have it.
+HELPER_DID = "[What the helper did]"
+_HELPER_DID = re.compile(rf"\n+(?:{re.escape(HELPER_DID)}|\[what it did\])\n")
 
 _WRONG_WAY = "The model used this tool the wrong way"
 _UNREACHED = "The page couldn\u2019t be reached"
@@ -91,6 +97,7 @@ _FAILED: tuple[tuple[str, str], ...] = (
         r"connection|chat with id|task|background job|skill|memory|team(?:mate)?)\b",
         "It isn\u2019t there",
     ),
+    (r"the helper ended without an answer: (?P<why>.+)", "{why}"),
     (r"nothing was saved: no time could be read", "It didn\u2019t understand the time"),
     (r"nothing was saved: a reminder can't repeat", "A reminder can\u2019t repeat like that"),
     (r"nothing was saved: .+ is over\b", "That time is already over"),
@@ -153,6 +160,8 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
     if refused:
         body = {"command": str(args.get("command") or "")} if tool in SHELL_TOOLS else None
         return _step(tool, "unrun", "unrun", about, refused, body)
+    if tool == "agent_call" and (not failed or error.startswith("the helper ")):
+        return _helped(about, failed, error, result)
     exit_code, http = _EXIT.match(first), _HTTP.match(first)
     if exit_code and exit_code[1] != "0":
         # It did run. Only what it ran went wrong.
@@ -169,6 +178,23 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
     return _step(
         tool, "bad" if failed else "ok", name, about, outcome, _body(tool, args, result, outcome)
     )
+
+
+def _helped(about: str, failed: bool, error: str, result: str) -> dict[str, Any]:
+    """A helper's step: its answer opens under it, and below that what it did."""
+    answer, *did = _HELPER_DID.split(result, maxsplit=1)
+    steps = [line.strip() for line in "\n".join(did).splitlines() if not line.startswith("[")]
+    undone = sum(line.startswith("Not done: ") for line in steps)
+    outcome = _count(undone, "step") + " not done" if undone else ""
+    body = {"prose": True, "text": "" if failed else answer.partition("\n")[2].strip()}
+    if failed:
+        outcome = _reason(_FAILED, error)
+        if len(whole := error.partition(": ")[2]) > len(outcome) + 1:
+            body |= {"error": True, "text": whole}
+    if steps:
+        body["note"] = "\n".join(["What it did:", *steps])
+    shown = body if body["text"] or steps else None
+    return _step("agent_call", "bad" if failed else "ok", "ok", about, outcome, shown)
 
 
 def _step(

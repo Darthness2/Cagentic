@@ -458,8 +458,8 @@ _ASKS: dict[str, str] = {
     "set_workspace": "Change the working folder",
     "config_set": "Change a setting",
     "mcp_call": "Use a connected tool",
-    "agent_call": "Start a helper agent",
-    "agent_call_async": "Start a helper agent",
+    "agent_call": "Ask a helper",
+    "agent_call_async": "Start a helper",
 }
 
 # "Deleted a goal" is asked as "Delete a goal". It used to be "Use goal delete".
@@ -516,6 +516,8 @@ _ASK_TITLES: dict[str, str] = {
     "note_delete": "Delete this note?",
     "git_commit": "Commit this to git?",
     "exit_plan_mode": "Start on this plan?",
+    "agent_call": "Start a helper for this?",
+    "agent_call_async": "Start a helper for this in the background?",
 }
 
 

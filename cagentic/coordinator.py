@@ -133,7 +133,7 @@ def tick(
                 if claimed_id:
                     t = tasks.get(claimed_id)
                     if t:
-                        failed = answer.lower().startswith(("error", "sub-agent error"))
+                        failed = answer.startswith("ERROR: ")
                         status = "failed" if failed else "done"
                         tasks.update(claimed_id, status=status, result=answer[:2000])
             finally:

@@ -302,6 +302,7 @@ _NOT_RUN = re.compile(
 _WHY_NOT_RUN = (
     (r"denied by the user, who said never|permission cache: never", "you said never for this tool"),
     (r".*nobody answered", "nobody answered in time"),
+    (r".*nobody can be asked", "nobody could be asked for a yes"),
     (r"plan mode", "plan mode is on"),
     (r"dry run", "dry run is on"),
     (r".*not in an enabled tool group", "this tool is turned off"),
@@ -368,7 +369,7 @@ def _show_printed(lines: list[str], ctrl_o: bool) -> None:
 
 def _outcome(result: str) -> str:
     """What came of a call, for the end of its row: "203 lines", "+4 -1", the reason it failed."""
-    first, _, rest = result.partition("\n")
+    first, _, rest = result.removeprefix("OK: the helper's answer:\n").partition("\n")
     failed = first.startswith("ERROR:")
     first = re.sub(r"^(?:ERROR|OK):\s*", "", first).strip()
     if size := re.fullmatch(r"(?:.+ {2})?\(([^()]+)\)(?: {2}(.+))?", first):
