@@ -111,7 +111,10 @@ the Chrome extension's side panel, a browser tab at `http://localhost:8700`, and
 - **Windows, no Python needed:** download `Cagentic-Setup-<version>.exe` from
   the [releases](https://github.com/Darthness2/Cagentic/releases) (or the
   `cagentic-windows` artifact of the latest *Desktop* workflow run) and run it.
-  It installs for your user only, so it never asks for an administrator.
+  It installs for your user only, so it never asks for an administrator. The
+  installer isn't signed with a certificate Windows knows yet, so Windows may
+  say that it protected your PC: click **More info**, then **Run anyway**.
+  In-app updates don't ask that.
 - **Mac, no Python needed:** download `Cagentic-<version>-mac-apple-silicon.dmg`
   (M1 or later) or `…-mac-intel.dmg` from the releases, open it and drag
   Cagentic to Applications. The app isn't signed by Apple yet, so the first
@@ -141,13 +144,13 @@ Linux desktop without a tray, closing the window quits. If the app won't start,
 its log is `~/.config/cagentic/logs/desktop.log`.
 
 The installed app updates itself, on Windows and on a Mac. It checks GitHub for a new release
-when it opens and every six hours; when there is one, a card in the corner says
+when it opens and every six hours; when there is one, a card in the window says
 **Cagentic 0.2.0 is available** with an **Update and restart** button, which
 downloads the installer (on a Mac, the new app), checks it, installs it and
 reopens Cagentic. A Mac app can only replace itself from the Applications folder
-of an account that can write there; otherwise the card links to the download. **Later** hides the card until the next version; Settings →
-Updates and the tray menu both have **Check for updates**. The installer isn't code-signed, so each release
-is signed with the project's own key instead, and the app runs nothing that
+of an account that can write there; otherwise the card links to the download. **Remind me later** puts it
+off for three days; Settings → Updates and the tray menu both have **Check for updates**. The installer isn't
+code-signed, so each release is signed with the project's own key instead, and the app runs nothing that
 doesn't carry that signature. Releasing is in
 [`packaging/release/README.md`](packaging/release/README.md).
 
