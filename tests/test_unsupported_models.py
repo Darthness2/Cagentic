@@ -46,7 +46,7 @@ def _body(text):
         (500, _body("error loading model: " + "x" * 900)[:500], "couldn't load"),
         (400, _body(_body("request too odd")), "request too odd"),
         (404, _body("model 'x' not found"), "isn't installed"),
-        (400, _body("max_tokens must be positive"), "num_predict"),
+        (400, _body("max_tokens must be positive"), "“Longest reply” in Settings > Tuning"),
     ],
 )
 def test_no_error_shows_ollamas_json(status, body, words):

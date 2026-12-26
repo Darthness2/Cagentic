@@ -759,7 +759,7 @@ def test_quitting_ends_a_big_download_and_the_next_start_says_so(gateway, engine
     engine.shown = [coming(3 * GB, 9 * GB)]
     gateway.start_pull(BIG, "Qwen4")
     until(lambda: pull(gateway, "running")["completed"])
-    assert gateway.quit_warning().startswith("Qwen4 is still downloading: 33%")
+    assert gateway.quit_warning().startswith("Qwen4 35B A3B is still downloading: 33%")
     gateway.big_pulls.stop()
     assert engine.thrown_away == [BIG_ID]
     for sign in pull_records._signs.values():  # the process ends
