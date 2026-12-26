@@ -392,8 +392,8 @@ class Downloads(model_hub.PullManager):
             seen = time.monotonic()
             if row["state"] != "downloading":
                 if row["short_of"]:
-                    whole = run.layers.get(model, (0, 0))[1]
-                    raise magnitude.MagnitudeError(*magnitude.no_room(*row["short_of"], whole))
+                    (need, free), whole = row["short_of"], run.layers.get(model, (0, 0))[1]
+                    raise magnitude.MagnitudeError(*magnitude.no_room(need, free, whole))
                 if row["problem"] is not None:
                     raise magnitude.MagnitudeError(*row["problem"])
                 self._update(run, **run.all_here())
