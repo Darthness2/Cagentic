@@ -8,16 +8,18 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable
 
 import pytest
 
-from cagentic import inbox, reminders
+from cagentic import agent, cli, inbox, reminders, sessions, ui
 from cagentic.background import BackgroundExecutor
-from cagentic.engine import _summarize_args
+from cagentic.engine import Message, _summarize_args
 from cagentic.state import AppState
 from cagentic.steps import told
 from cagentic.tasks import TaskGraph
+from cagentic.tool_labels import label_pair
 from cagentic.tools import ToolContext, dispatch, tidy_arguments, times_and_names
 
 Call = Callable[..., str]
@@ -134,6 +136,33 @@ def test_a_person_reads_of_a_task_what_it_is_and_how_it_stands(call: Call) -> No
     assert call("task_update", id="nothing like it", status="done").startswith("ERROR: no task")
 
 
+def test_the_terminal_says_it_in_the_same_words(
+    call: Call, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # "Started a task  Buy milk  created t9f3e2c1  [pending ] Buy milk", "3 todo(s): · 3 more lines".
+    monkeypatch.setenv("NO_COLOR", "1")
+    seen = agent._RenderState()
+
+    def row(name: str, **args) -> str:
+        result, args = call(name, **args), tidy_arguments(name, args)
+        about = _summarize_args(name, args)
+        one, many = label_pair(name)
+        event = {"name": name, "args": args, "summary": about, "label": one, "label_plural": many}
+        event |= {"result": result, "first_line": result.split("\n")[0], "ok": True}
+        event |= told(name, args, result, about)
+        capsys.readouterr()
+        agent.render_event(Message("tool_result", event), seen)
+        seen.run = None
+        return " ".join(ui._strip_ansi(capsys.readouterr().out).split())
+
+    assert row("task_create", title="Buy milk") == "✓ Added a task Buy milk"
+    assert row("todo_write", items=["Read it", "Change it"]) == "✓ Updated its checklist 2 steps"
+    assert row("task_list") == "✓ Listed tasks 1 task"
+    # Ctrl-O shows the list itself, without the numbers.
+    assert agent.step_results[-1] == ("Listed tasks", "Buy milk")
+    assert row("task_update", id="milk", status="done") == "✓ Updated a task Buy milk, done"
+
+
 # ------------------------------------------------------------ checklist ----
 
 
@@ -183,6 +212,20 @@ def test_what_the_person_put_on_the_checklist_stays_there(ctx: ToolContext, call
     call("todo_write", items=["Read it", {"text": "call mum", "status": "done"}])
     call("todo_write", items=["Read it"])
     assert [todo["text"] for todo in ctx.state.todos] == ["Read it"]
+
+
+def test_the_checklist_is_there_when_a_chat_is_opened_again_in_the_terminal(
+    ctx: ToolContext,
+) -> None:
+    session = sessions.make("test")
+    said = [{"role": "user", "content": "hello"}]
+    at_work = SimpleNamespace(state=ctx.state, model="test", messages=said)
+    ctx.state.update(todos=[{"text": "Call mum", "status": "pending", "by": "user"}])
+    cli._autosave(session, at_work)
+    assert sessions.checklist_of(sessions.load(session["id"])) == ctx.state.todos
+    ctx.state.update(todos=[])
+    cli._autosave(session, at_work)
+    assert sessions.checklist_of(sessions.load(session["id"])) == []
 
 
 # ---------------------------------------------------------------- inbox ----

@@ -638,6 +638,21 @@ def test_a_chat_is_put_away_when_nobody_needs_it_and_comes_back_as_it_was(gw, mo
     ]
 
 
+def test_the_checklist_of_a_chat_is_still_there_after_a_restart(gw, model) -> None:
+    chat, page = gw.session["id"], send(gw, "tell me a story")
+    page.first("user")
+    todos = [{"text": "find an ending", "status": "pending", "by": "user"}]
+    gw.engine.state.update(todos=todos)
+    model.say("Once upon a time.", None)
+    page.ends()
+    new_chat(gw)
+    until(lambda: not gw.is_busy())
+    ask(gw, "/api/bootstrap")
+    gw._left.clear()  # it was only kept in memory
+    open_chat(gw, chat)
+    assert gw.engine.state.todos == todos
+
+
 def test_a_chat_is_in_memory_once_however_many_ask_for_it(gw) -> None:
     # Two copies would each know half of what is said in it, and the later one saved would win.
     kept = sessions.make("test")

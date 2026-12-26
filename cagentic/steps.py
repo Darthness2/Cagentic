@@ -28,7 +28,10 @@ _SHOWN_ELSEWHERE = frozenset(
     "show_widget ask_user_question enter_plan_mode exit_plan_mode memory skill_save".split()
 )
 # These answer with something to read. The rest is code or a list, and keeps its columns.
-_PROSE = re.compile(r"web_|agent_|chat_|note_|browser_read|personal_|skill$|mcp_|task_|memory$")
+_PROSE = re.compile(
+    r"web_|agent_|chat_|note_|browser_read|skill$|mcp_|memory$|"
+    r"personal_|task_|inbox_|reminder_|goal_|calendar_|routine_"
+)
 
 _EXIT = re.compile(r"(?:PASS|FAIL) \(exit code (-?\d+)\)")
 _HTTP = re.compile(r"HTTP (\d{3})\b")
@@ -146,6 +149,12 @@ _FAILED: tuple[tuple[str, str], ...] = (
         _WRONG_WAY,
     ),
 )
+
+
+def in_a_persons_words(tool: str) -> bool:
+    """Whether only `told` can say what came of this tool: its own answer is full of numbers to ask
+    by, or the list as the model wrote it."""
+    return bool(_HAS_IDS.match(tool)) or tool == "todo_write"
 
 
 def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:

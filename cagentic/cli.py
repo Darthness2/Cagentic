@@ -729,6 +729,7 @@ def _autosave(session: dict, agent: Agent) -> None:
     talked = messages != session.get("messages")
     session["model"] = agent.state.active_model_spec or agent.model
     session["messages"] = messages
+    sessions.keep_checklist(session, agent.state.todos)
     if talked:
         # The app opens a chat in the folder it was held in, and so does /resume.
         session["workspace"] = str(agent.state.workspace)
@@ -748,6 +749,7 @@ def _catch_up(session: dict, agent: Agent) -> None:
     session.clear()
     session.update(newer)
     agent.load_messages(newer["messages"])
+    agent.state.update(todos=sessions.checklist_of(newer))
     ui.meta("this chat was continued in the app; what was said there is included")
 
 
@@ -1150,6 +1152,11 @@ def repl(
                 "the session file and index may differ, so reload before retrying"
             )
             return False
+
+    def _keep_todos(todos: list[dict]) -> None:
+        agent.state.update(todos=todos)
+        if len(agent.messages) > 1:  # a chat in which nothing was said isn't stored
+            _persist_session()
 
     ui.banner(
         _active_name(),
@@ -1967,20 +1974,20 @@ def repl(
                         ui.warn("usage: /todo add <text>")
                         continue
                     todos.append({"text": text, "status": "pending", "by": "user"})
-                    agent.state.update(todos=todos)
+                    _keep_todos(todos)
                     ui.info(f"added: {text}")
                     continue
                 if todo_action == "done" and arg2.isdigit():
                     i = int(arg2) - 1
                     if 0 <= i < len(todos):
                         todos[i]["status"] = "done"
-                        agent.state.update(todos=todos)
+                        _keep_todos(todos)
                         ui.info(f"done: {todos[i]['text']}")
                     else:
                         ui.warn(f"no todo {arg2}; choose a number from /todo")
                     continue
                 if todo_action == "clear":
-                    agent.state.update(todos=[])
+                    _keep_todos([])
                     ui.info("cleared todos")
                     continue
                 ui.warn("usage: /todo  |  /todo add <text>  |  /todo done <n>  |  /todo clear")
@@ -2507,7 +2514,7 @@ def repl(
                 session.update(data)
                 saved_messages = data.get("messages", [])
                 agent.load_messages(saved_messages)
-                agent.state.update(todos=[])
+                agent.state.update(todos=sessions.checklist_of(data))
                 agent.on_turn_complete = _on_turn
                 agent.engine.session_id = session["id"]
                 last_user_input = ""
@@ -2961,6 +2968,7 @@ def _resume_session(agent: Agent, args: RuntimeOptions) -> dict | None:
     if not args.model:
         _use_model_of(agent, agent.engine.config or {}, loaded)
     agent.load_messages(loaded.get("messages", []))
+    agent.state.update(todos=sessions.checklist_of(loaded))
     agent.engine.session_id = loaded["id"]
     if folder := _chat_folder(agent, loaded, stay=args.cwd is not None):
         agent.state.update(workspace=folder)

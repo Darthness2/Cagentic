@@ -1901,6 +1901,7 @@ class Gateway:
         state = self._left.pop(session["id"], None)
         if state is None:
             state = ChatState(self.agent.state, self._default_workspace)
+            state.todos = sessions.checklist_of(session)
         state.active_model_spec = spec
         engine = QueryEngine(
             client=client,
@@ -2071,7 +2072,7 @@ class Gateway:
     def _chat_mark(self, chat: _Chat) -> tuple[list[str], str]:
         """What was said in a chat, and everything else that is stored with it."""
         messages = self._stored_messages(chat.engine)
-        kept = ("model", "title", "project_id", "project", "chat_config", "uploads")
+        kept = ("model", "title", "project_id", "project", "chat_config", "uploads", "todos")
         setup = [chat.session.get(key) for key in kept]
         rest = json.dumps([*setup, messages], default=str)
         return sessions.said(messages), rest
@@ -2094,6 +2095,7 @@ class Gateway:
             messages = self._stored_messages(engine)
             if not messages and not allow_empty:
                 return  # don't persist empty chats
+            sessions.keep_checklist(session, engine.state.todos)
             mark = self._chat_mark(chat)
             if mark == chat.saved_mark or (chat.emit is not None and sessions.newer(session)):
                 return
