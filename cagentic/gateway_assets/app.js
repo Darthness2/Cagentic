@@ -931,7 +931,7 @@ function labelThinkBox(box){
 function paintThoughts(box){
   clearTimeout(box._paint); box._paint=0;
   const body=box.lastElementChild, done=!box._from, follow=box.open&&body.scrollHeight-body.scrollTop-body.clientHeight<24;
-  paintBlocks(body,mdBlocks(completeStreamingMarkdown(box._said,done),!done));
+  paintBlocks(body,mdBlocks(cutOff(box._said),!done));
   if(follow) body.scrollTop=body.scrollHeight;
 }
 function addThinking(row,text,ms){
@@ -2651,6 +2651,7 @@ function endingText(text,ways){
 }
 function addEnding(e){
   if(!e||!e.text) return null;
+  if(live.row&&!live.body) closeLastLine(live.row);
   const failed=e.how==='failed', n=document.createElement('div');
   n.className='note-row ending'+(failed?' err':''); n.setAttribute('role',failed?'alert':'status'); n.ending=e;
   n.innerHTML=(failed?'<svg class="ico" aria-hidden="true"><use href="#i-warning"/></svg>':'')+'<div class="note-text"></div><div class="note-acts"></div>';
@@ -3086,6 +3087,13 @@ function completeStreamingMarkdown(src,final){
   const open=[['\\[','\\]'],['\\(','\\)']].find(([a,b])=>tail.lastIndexOf(a)>tail.lastIndexOf(b));
   if(open) return all.trimEnd()+open[1];
   return tail.split('$$').length%2?all:all.trimEnd()+'$$';
+}
+// What ended in the middle keeps the look it had on its way. Stopped in a bold word, a reply turned
+// into "**Day 2: Bel". A number in brackets is whole, though: only on its way can it become a link.
+function cutOff(said){ return completeStreamingMarkdown(said,/\]\s*$/.test(said)); }
+function closeLastLine(row){
+  const said=(row._rawParts||[]).at(-1), body=said&&[...row.querySelectorAll('.assistant-content > .msg-body')].at(-1);
+  if(body&&body.nextElementSibling?.matches('.msg-actions,.thinking-row')!==false) paintBlocks(body,mdBlocks(cutOff(shownText(said))));
 }
 // Only from the first block that changed. Drawing the whole reply again for every piece of text
 // threw away the reader's selection and any click on a code block's Copy, and made a long reply

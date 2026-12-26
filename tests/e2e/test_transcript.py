@@ -64,6 +64,7 @@ CASES: dict[str, list[tuple]] = {
             [],
         )
     ],
+    "bold": [("", "Two days.\n\n- one [1]\n\n**Day 2: Belem, the river and back at night**", [])],
     "advice": [("", "**B** is best:\n\n- *240 euros* less\n- in stock, by its o", [])],
     "helper": [
         ("", "", [call("agent_call", prompt="case advice", title="Read the offers")]),
@@ -380,6 +381,21 @@ def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> No
     assert page.evaluate(
         "document.querySelector('.assistant-content > .note-row.ending').nextElementSibling.className"
     ).startswith("msg-actions")
+
+
+def test_a_reply_stopped_in_a_bold_word_keeps_its_look(app, page) -> None:
+    """The bold line turned into "**Day 2: Bel" the moment it was stopped."""
+    app[1].pace = 0.15
+    say(page, "bold")
+    bold = page.locator(".msg-body strong")
+    until(lambda: "Day 2: Bel" in "".join(bold.all_inner_texts()))
+    page.click("#stopBtn")
+    page.wait_for_selector(".note-row")
+    until(lambda: not app[0].is_busy())
+    for _ in range(2):
+        assert "*" not in page.inner_text(".msg-body")
+        assert bold.inner_text().startswith("Day 2: Bel")
+        reloaded(page)
 
 
 def test_a_pause_of_a_cloud_service_counts_down_and_leaves_nothing(app, page) -> None:

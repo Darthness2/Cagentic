@@ -303,6 +303,7 @@ publishes a release.
 - **What a model thinks is as readable as its answer.** Most think in lists and headings now, and
   all of it stood there as "1.  **Analyze the Request:**", with its marks. A helper's answer, a web
   page and a note open under their step the same way.
+- A reply that you stop in the middle of a bold word stays bold there. It turned into "**Day 2: Bel".
 - **Replies are easier to read:** even distances, lists with air between the points, headings that
   can be told apart, numbers that line up in tables, and no jump when the reply is done.
 - The Copy button of long code stays in view, and a long web address no longer runs out of the
