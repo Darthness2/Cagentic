@@ -1347,10 +1347,10 @@ def rule_title(rule: str) -> str:
     if tool in SHELL_TOOLS:
         return f"{pattern[:-2]} …" if pattern.endswith(" *") else pattern
     place = pattern[:-2] if pattern.endswith("/*") else pattern
-    if tool in EDIT_TOOLS:
-        return f"changes to files in {place}"
-    if tool == "read_file":
-        return f"reading files in {place}"
+    if tool in EDIT_TOOLS or tool == "read_file":
+        what = "reading" if tool == "read_file" else "changes to"
+        folder = place.replace("/", os.sep)  # as the rest of the card writes it on Windows
+        return f"{what} files in {folder}"
     if tool in FETCH_TOOLS:
         return f"pages on {place.split('://')[-1]}"
     if tool == "mcp_call":
