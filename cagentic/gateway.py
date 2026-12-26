@@ -1551,11 +1551,13 @@ class Gateway:
         question that has already gone away must not silently answer the next one.
         """
         with self._ask_cv:
-            if prompt_id not in self._ask_pending:
+            engine = self._ask_pending.pop(prompt_id, None)
+            if engine is None:
                 return False
             self._ask_answers[prompt_id] = str(answer)
             self._ask_cv.notify_all()
-            return True
+        self._tell_answered(engine, prompt_id, str(answer))
+        return True
 
     def deliver_permission(self, answer: str, prompt_id: str, rule: str | None = None) -> bool:
         """Hand an answer to the turn waiting on that prompt. False when none is.
@@ -1567,7 +1569,8 @@ class Gateway:
         /rules call so a single click can't silently edit config on disk.
         """
         with self._perm_cv:
-            if prompt_id not in self._perm_pending:
+            engine = self._perm_pending.pop(prompt_id, None)
+            if engine is None:
                 _log.warning("ignoring permission answer for stale/unknown prompt id")
                 return False
             if answer == "rule" and rule != self._perm_rules.get(prompt_id):
@@ -1579,7 +1582,16 @@ class Gateway:
                 answer = "no"
             self._perm_answers[prompt_id] = answer
             self._perm_cv.notify_all()
-            return True
+        self._tell_answered(engine, prompt_id, answer)
+        return True
+
+    def _tell_answered(self, engine: object, prompt_id: str, answer: str) -> None:
+        """Have it known before the page that answered hears that it has. The turn said so once it
+        was awake: until then a second window could answer as well, and one that was just opened
+        asked again."""
+        emit = next((chat.emit for chat in self._all_chats() if chat.engine is engine), None)
+        if isinstance(emit, Reply):
+            emit.answered(prompt_id, answer)
 
     @property
     def panels_enabled(self) -> bool:

@@ -433,6 +433,29 @@ def test_a_question_that_was_answered_is_shown_with_its_answer(gw, model) -> Non
     late.ends()
 
 
+def test_what_is_answered_is_known_before_the_turn_that_asked_is_awake(gw, model) -> None:
+    # Two windows had the question on the screen. One said "Blue", and the model got "Red" of the
+    # other. A window that was opened just then asked it again.
+    page, chat = send(gw, "paint it"), gw.session["id"]
+    model.say([{"name": "ask_user_question", "arguments": {"question": "Which colour?"}}])
+    asked = page.first("question")["id"]
+    with gw._ask_cv:  # the turn can't wake up as long as this is held
+        assert gw.deliver_answer("Blue", asked) and not gw.deliver_answer("Red", asked)
+        assert join(gw, chat).first("question")["answer"] == "Blue"
+        assert gw.waiting() == {} and gw.chat_marks()[chat] == "answering"
+    model.say([{"name": "write_file", "arguments": {"path": "a.txt", "content": "blue"}}])
+    prompt = page.first("permission")["id"]
+    with gw._perm_cv:
+        assert gw.deliver_permission("no", prompt) and not gw.deliver_permission("yes", prompt)
+        late = join(gw, chat)
+        assert late.first("answered")["answer"] == "Blue"
+    model.say("Blue it is, on paper only.", None)
+    for window in (page, late):
+        window.ends()
+    assert [e["data"]["result"] for e in page.events if e["kind"] == "tool_result"][0] == "Blue"
+    assert page.kinds().count("answered") == 2 and "permission" not in late.kinds()
+
+
 # -- several chats ----------------------------------------------------------------------------
 
 
