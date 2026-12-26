@@ -3470,12 +3470,30 @@ log.addEventListener('click',e=>{
 let voices=[];
 function loadVoices(){ voices=window.speechSynthesis ? speechSynthesis.getVoices() : []; populateVoiceSelect(); }
 if(window.speechSynthesis){ speechSynthesis.onvoiceschanged=loadVoices; loadVoices(); }
-function pickVoice(){
-  if(!voices.length) return null;
+// Auto was one British voice for everything, so a reply in Turkish or German was read out as if it
+// were English. The letters tell the language, or else its commonest words, or else this device.
+const _LETTERS=[['ja',/[\u3040-\u30ff]/],['ko',/[\uac00-\ud7af]/],['zh',/[\u4e00-\u9fff]/],['ru',/[\u0400-\u04ff]/],['el',/[\u0370-\u03ff]/],
+  ['ar',/[\u0600-\u06ff]/],['he',/[\u0590-\u05ff]/],['hi',/[\u0900-\u097f]/],['th',/[\u0e00-\u0e7f]/]];
+const _COMMON={en:'the and you is of to that with for this are can it in',de:'der die das und ist nicht ich sie mit ein eine für auf zu den',
+  fr:'le la les et est vous que pour dans un une des pas sur je',es:'el la los y es que para con una por no las del en se',it:'il la che di e per una sono con non del le si in è',
+  pt:'o a os e que para com uma não do da em se um são',nl:'de het een en van is dat je niet met voor op zijn te ook',tr:'ve bir bu için ile da de çok daha ne gibi olarak var değil mi',
+  pl:'i w na z że się nie do jest to jak o od przez dla',sv:'och att det är en som på för med inte jag av ett den du'};
+function languageOf(text){
+  const some=String(text||'').slice(0,1500), letters=(some.match(/\p{L}/gu)||[]).length;
+  for(const [lang,re] of _LETTERS) if((some.match(new RegExp(re.source,'g'))||[]).length>letters*.3) return lang;
+  const words=some.toLowerCase().match(/\p{L}+/gu)||[]; let best='', most=1;
+  for(const lang in _COMMON){ const set=new Set(_COMMON[lang].split(' ')), n=words.filter(w=>set.has(w)).length; if(n>most&&n>words.length*.1){ best=lang; most=n; } }
+  return best||voiceHome();
+}
+function voiceHome(){ return (navigator.language||'en').slice(0,2).toLowerCase(); }
+function speaks(v){ return v.lang.slice(0,2).toLowerCase(); }
+// An online voice sends what it reads to the company that makes it, so it is never picked by itself.
+function isOnlineVoice(v){ return v.localService===false; }
+function pickVoice(text){
   if(state.voiceName){ const v=voices.find(v=>v.name===state.voiceName); if(v) return v; }
-  // prefer a deep/UK English voice
-  return voices.find(v=>/en-GB/i.test(v.lang)&&/male|daniel|arthur/i.test(v.name))
-      || voices.find(v=>/en-GB/i.test(v.lang)) || voices.find(v=>/^en/i.test(v.lang)) || voices[0];
+  const own=voices.filter(v=>!isOnlineVoice(v)), lang=languageOf(text), fits=own.filter(v=>speaks(v)===lang);
+  if(lang==='en'){ const uk=fits.filter(v=>/en.GB/i.test(v.lang)); if(uk.length) return uk.find(v=>/\bmale|daniel|arthur|george/i.test(v.name))||uk[0]; }
+  return fits.find(v=>v.lang===navigator.language)||fits.find(v=>v.default)||fits[0]||own.find(v=>v.default)||own.find(v=>speaks(v)===voiceHome())||own[0]||null;
 }
 function speak(text){
   if(!window.speechSynthesis) return;
@@ -3487,7 +3505,8 @@ function speak(text){
     if(cut<rest.length){ const boundary=Math.max(rest.lastIndexOf('. ',cut),rest.lastIndexOf(' ',cut)); if(boundary>240) cut=boundary+1; }
     chunks.push(rest.slice(0,cut).trim()); rest=rest.slice(cut).trim();
   }
-  const voice=pickVoice(); let at=0;
+  const voice=pickVoice(text); let at=0;
+  if(!voice&&voices.length) return;   // only online ones, and none of them was chosen
   const next=()=>{
     if(run!==_speechRun||at>=chunks.length){ window.__jSpeak=false; return; }
     const u=new SpeechSynthesisUtterance(chunks[at++]); if(voice) u.voice=voice;
@@ -3504,10 +3523,15 @@ function populateVoiceSelect(){
   const sel=$('#setVoice'); if(!sel) return;
   // Every voice, this device's language first. Only the English ones used to be listed, so
   // someone who chats in Dutch could not pick the Dutch voice they have.
-  const mine=(navigator.language||'en').slice(0,2).toLowerCase(), rank=v=>{ const l=v.lang.slice(0,2).toLowerCase(); return l===mine?0:l==='en'?1:2; };
+  const mine=voiceHome(), rank=v=>speaks(v)===mine?0:speaks(v)==='en'?1:2, groups=new Map();
+  let named=null; try{ named=new Intl.DisplayNames(['en'],{type:'language',languageDisplay:'standard'}); }catch(e){}
+  const inWords=tag=>{ try{ return named.of(tag.replace('_','-'))||tag; }catch(e){ return tag; } };
+  for(const v of voices){ const k=inWords(v.lang); if(!groups.has(k)) groups.set(k,[]); groups.get(k).push(v); }
   sel.innerHTML='<option value="">Auto</option>'+
-    [...voices].sort((a,b)=>rank(a)-rank(b)||a.lang.localeCompare(b.lang)||a.name.localeCompare(b.name))
-      .map(v=>'<option value="'+esc(v.name)+'">'+esc(v.name+' — '+v.lang)+'</option>').join('');
+    [...groups].sort((a,b)=>rank(a[1][0])-rank(b[1][0])||a[0].localeCompare(b[0]))
+      .map(([k,list])=>'<optgroup label="'+esc(k)+'">'+list.sort((a,b)=>isOnlineVoice(a)-isOnlineVoice(b)||a.name.localeCompare(b.name))
+        .map(v=>'<option value="'+esc(v.name)+'">'+esc(v.name+(isOnlineVoice(v)?', online':''))+'</option>').join('')+'</optgroup>').join('');
+  $('#stVoiceOnline').hidden=!voices.some(isOnlineVoice);
   sel.value=state.voiceName||'';
 }
 
@@ -7143,8 +7167,9 @@ $('#stBrowseModels').onclick=()=>{ closeSettings(); openModels('recommended'); }
 // Without a voice on the device nothing is spoken and nothing said so.
 function stHasVoice(){
   if(!voices.length) loadVoices();
-  if(!voices.length) stStatus('This device has no voices to read with.',true);
-  return !!voices.length;
+  const some=voices.length&&(state.voiceName||voices.some(v=>!isOnlineVoice(v)));
+  if(!some) stStatus(voices.length?'This computer has only online voices. Choose one under Voice to use it.':'This device has no voices to read with.',true);
+  return !!some;
 }
 $('#prefVoiceOut').onchange=()=>{ toggleVoiceOut(); if(!state.voiceOut||stHasVoice()) stStatus('Saved'); };
 $('#setVoice').addEventListener('change',e=>{

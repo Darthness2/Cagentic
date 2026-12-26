@@ -245,15 +245,33 @@ def test_what_a_switch_says_is_what_happens(gw, pg):
     pg.evaluate("voices=[]; speechSynthesis.onvoiceschanged=null; loadVoices=()=>{}")
     pg.click("#stVoiceTest")
     pg.wait_for_selector("#settingsStatus.error:has-text('no voices')", timeout=5000)
-    # Every voice can be picked, not only the English ones.
+    # Every voice can be picked, not only the English ones, and the list says which ones send what
+    # they read to a company.
     pg.evaluate(
-        "voices=[{name:'Xander',lang:'nl-NL'},{name:'David',lang:'en-US'}]; populateVoiceSelect()"
+        "voices=[{name:'Google Deutsch',lang:'de-DE',localService:false},"
+        "{name:'Anna',lang:'de-DE',localService:true},{name:'Xander',lang:'nl-NL',localService:true},"
+        "{name:'Google UK English Female',lang:'en-GB',localService:false},"
+        "{name:'David',lang:'en-US',localService:true}]; populateVoiceSelect()"
     )
     assert pg.locator("#setVoice option").all_inner_texts() == [
         "Auto",
-        "David \u2014 en-US",
-        "Xander \u2014 nl-NL",
+        "Google UK English Female, online",
+        "David",
+        "Xander",
+        "Anna",
+        "Google Deutsch, online",
     ]
+    sync_api.expect(pg.locator("#stVoiceOnline")).to_be_visible()
+    # Auto speaks the language of the reply, with a voice that keeps the text on this computer.
+    picked = pg.evaluate("""() => ['The weather is fine and you can go for a walk.',
+        'Das Wetter ist schön und du kannst mit dem Hund auf die Wiese.',
+        'Het weer is mooi en je kunt met de hond naar het park.',
+        'Hava çok güzel ve bugün bir yürüyüş için uygun.', 'OK'].map(t => pickVoice(t).name)""")
+    assert picked == ["David", "Anna", "Xander", "David", "David"]
+    pg.evaluate("voices=voices.filter(isOnlineVoice); populateVoiceSelect()")
+    assert pg.evaluate("pickVoice('The weather is fine and you can go.')") is None
+    pg.click("#stVoiceTest")
+    pg.wait_for_selector("#settingsStatus.error:has-text('only online voices')", timeout=5000)
     # Without suggestions the empty chat doesn't point at any.
     pg.click("#closeSettings")
     sync_api.expect(pg.locator("#starterPromptsTitle")).to_be_visible()
