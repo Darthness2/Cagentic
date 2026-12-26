@@ -480,6 +480,9 @@ def _repo_summary(item: dict) -> dict | None:
         "vision": "image-text-to-text" == item.get("pipeline_tag")
         or any(t in ("vision", "image-text-to-text", "multimodal") for t in tags),
         "cannot_chat": cannot_chat(item, files),
+        # What Hugging Face read of a split model can be its first part, which holds next to nothing,
+        # and without a size in the name nothing tells: Kimi K3 "ran well" here, with 541 GB.
+        "read_whole": not any(map(_SHARD_RX.search, files or [])) or bool(_sizes_in(name)),
         # Only asked for the rows that are shown: it takes as long as all the rest of a row.
         "weight": partial(_weight, name, gguf, files or []),
     }
@@ -677,7 +680,8 @@ def group_repos(results: list[dict], first: str = "") -> list[dict]:
     entry with the rest under `variants`, most downloaded first, so nothing is hidden for good.
     The model's own maker leads when they publish a GGUF, then who packs everybody's models, then
     the most downloaded upload. One for which Hugging Face wants an account never does while there
-    is another, and neither does one that can't run on this computer.
+    is another, and neither does one that can't run on this computer, or slowly where another runs
+    well: what the row says is taken for the model.
     *first*, a repository somebody asked for by name, always leads. Groups keep the position of
     their first member, so the order of *results* survives.
     """
@@ -688,14 +692,16 @@ def group_repos(results: list[dict], first: str = "") -> list[dict]:
     for key, members in groups.items():
         bases = [str(member.get("base") or "") for member in members]
         maker = next(filter(None, [key if "/" in key else "", *bases]), "").partition("/")[0]
+        well = any(member.get("fit") == "good" for member in members)
 
-        def rank(member: dict) -> tuple[bool, bool, bool, bool, bool, int]:
+        def rank(member: dict) -> tuple[bool, bool, bool, bool, bool, bool, int]:
             author = str(member.get("author") or "").lower()
             asked = bool(first) and str(member.get("id") or "").lower() == first.lower()
             loads = int(member.get("downloads") or 0)
             known = author in _MAKERS or author in _PACKERS
             gated, hopeless = bool(member.get("gated")), is_hopeless(member)
-            return not asked, gated, hopeless, author != maker.lower(), not known, -loads
+            slow = well and member.get("fit") == "slow"
+            return not asked, gated, hopeless, slow, author != maker.lower(), not known, -loads
 
         ordered = sorted(members, key=rank)
         out.append({**ordered[0], "variants": [dict(m) for m in ordered[1:]]})
@@ -1062,12 +1068,23 @@ class Listings:
                 self._open = [other for other in self._open if other != repo]
 
 
+def _advice(repo: str, hw: hardware.Hardware, model: dict[str, Any]) -> dict:
+    """The file that the page of *repo* recommends, if its files have been listed lately."""
+    with _cache_lock:
+        listed = _cache.get(f"files\0{repo}")
+    if not listed:
+        return {}
+    info = fit_quants(listed[1], hw, **model)
+    return next((q for q in info["quants"] if q["model"] == info["recommended"]), {})
+
+
 def _judged(rows: list[dict], here: Here) -> list[dict]:
-    """*rows* with what speaks against each on this computer, as far as one can tell from a search.
+    """*rows* with how each does on this computer, as far as one can tell from a search.
 
     `fit` and `fit_note` (see `hardware.verdict`) say "no" when even the smallest file is too big,
-    and "none" when there is no file to download; more than that takes a look at the files (see
-    `Listings`). `unsupported` is why it can't run.
+    and "none" when there is no file to download. "good" and "slow" are only said where every file
+    of that size comes to it, or where the files have been listed already (see `Listings`): then it
+    is what the page of the model will say. `unsupported` is why it can't run.
     `fit_guess` is how a decent copy of it probably does, which is only good for an order, and
     `fit_doubt` whether the files could still turn out to be too big.
     """
@@ -1098,7 +1115,20 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
         guess = "no" if why else hardware.fit(here.hw, size, **model)
         # The guess is parameters times bits. A real file holds more, up to half as much again:
         # Muse Glimmer 1.5 30B "fitted" with 10 GB on a computer with 16, and begins at 14.6.
-        doubt = not likely or hardware.fit(here.hw, size * 3 // 2, **model) in ("no", "unknown")
+        most = hardware.verdict(here.hw, size * 3 // 2, **model)
+        doubt = not likely or most["fit"] in ("no", "unknown")
+        if fit == "unknown" and not why:
+            # A size that was read from a part which only goes with the model is not the model's,
+            # and neither is that of another upload of the same name.
+            whole = likely and row["read_whole"] and row["context_length"]
+            sure = most if whole and most["fit"] == guess else {}
+            told = _advice(row["id"], here.hw, model) or sure
+            # What holds no model but parts of one, of a kind that Ollama doesn't know: "Runs well"
+            # stood beside a page that says it can't run.
+            part = told and kind and not row["context_length"]
+            odd = here.cannot_run(kind, row["id"]) if part else ""
+            if told.get("fit") in ("good", "slow") and not odd:
+                fit, note = told["fit"], told["fit_note"]
         marks = {"fit": fit, "fit_note": note, "unsupported": why, "fit_guess": guess}
         judged.append({**row, **marks, "fit_doubt": doubt})
     return judged
@@ -1123,7 +1153,10 @@ def _shown(
         else:
             chat.sort(key=lambda r: _place(r, fits[r["id"]], list(words)))
         chat.sort(key=lambda r: r["id"] != repo)
-    return {"results": group_repos(chat, repo)[:30], "left_out": len(rows) - len(chat)}
+    shown = group_repos(chat, repo)[:30]
+    for row in shown:
+        row["identity"] = which_model("hf.co/" + row["id"])
+    return {"results": shown, "left_out": len(rows) - len(chat)}
 
 
 def find(query: str = "", sort: str = "trending", here: Callable[[], Here] | None = None) -> dict:
@@ -1363,6 +1396,7 @@ def _is_helper_file(path: str) -> bool:
         or _HELPER_WORDS.intersection(_words(_stem(name)))
         # What a quantizer worked from. "X-Q4_K_M-imatrix.gguf" is a model made with it.
         or re.search(r"(^|[._])imatrix$", _stem(name))
+        or re.search(r"(^|[-._])(tokenizer|vocab)$", _stem(name))  # the words, without the model
         or _is_table_file(path)
     )
 
@@ -2318,6 +2352,10 @@ def _name_parts(name: str) -> tuple[list[str], str]:
     return [word for word in words if word], size
 
 
+# What the makers of a model call it on Hugging Face, and everybody else.
+_BETTER_KNOWN_AS = {"nemochonknano": "mistral5nano"}
+
+
 def identity(name: str) -> tuple[str, str]:
     """A model's family and size, whoever packed it and whichever engine has it.
 
@@ -2326,25 +2364,29 @@ def identity(name: str) -> tuple[str, str]:
     doesn't tell it. A changed model ("…-abliterated") is a family of its own.
     """
     words, size = _name_parts(name)
-    return "".join(words), size
+    family = "".join(words)
+    return _BETTER_KNOWN_AS.get(family, family), size
+
+
+def which_model(name: str, size: int = 0) -> str:
+    """`identity` in one word, for the rows of every list: rows with the same one are one model.
+
+    *size* in bytes tells which one "gemma4:latest" is, for the families of the library.
+    """
+    family, its_size = identity(name)
+    if size and not its_size:
+        for entry in OLLAMA_LIBRARY:
+            if identity(entry["name"])[0] == family:
+                nearest = min(entry["sizes"], key=lambda s: abs(_about(entry, s) - size))
+                its_size = identity(_library_name(entry, nearest))[1]
+    return f"{family} {its_size}".strip()
 
 
 def _installed(entry: dict, size: str, have: Iterable[dict]) -> str:
     """What a size of a library family is called on this computer; "" if it isn't here."""
-    family, wanted = identity(_library_name(entry, size))
-    for model in have:
-        name = str(model["name"])
-        found, its_size = identity(name)
-        if found != family:
-            continue
-        if not its_size:  # "gemma4:latest" is the one it is as large as
-            bytes_ = int(model.get("size") or 0)
-            same = size == min(entry["sizes"], key=lambda s: abs(_about(entry, s) - bytes_))
-        else:
-            same = its_size == wanted
-        if same:
-            return name
-    return ""
+    wanted = which_model(_library_name(entry, size))
+    here = (m for m in have if which_model(str(m["name"]), int(m.get("size") or 1)) == wanted)
+    return str(next(here, {"name": ""})["name"])
 
 
 # With nothing read from the machine, suggest what an 8 GB laptop without a graphics card
@@ -2463,8 +2505,23 @@ def is_published(name: str) -> bool:
     return "/" in name or name.partition(":")[0] in {entry["name"] for entry in OLLAMA_LIBRARY}
 
 
-def _library_matches(query: str) -> list[dict]:
-    """The library families that somebody can mean by *query*, the likeliest first.
+def _in_name(word: str, name: str) -> bool:
+    """Whether *word*, as somebody types it, is in the name of a library family."""
+    parts = re.findall(r"[a-z]+|\d+", name)
+    # "llama31", "31", "1": how the name goes on from the beginning of each word.
+    rest = ["".join(parts[i:]) for i in range(len(parts))]
+    inside = len(word) > 2 and any(word in part for part in parts)
+    stem = _ENDING_RX.sub("", word)
+    return (
+        inside
+        or any(r.startswith(word) for r in rest)
+        or any(w.startswith(stem) for w in _stems(name))
+    )
+
+
+def _library_matches(query: str) -> tuple[list[dict], bool]:
+    """The library families that somebody can mean by *query*, the likeliest first, and whether the
+    model that it names is one of them, if it names one.
 
     People remember "gpt oss", "Deep Seek R1" or "llama 3.1 8b" and paste commands and addresses,
     and each of those found nothing while the text had to stand in a name as it was typed.
@@ -2475,27 +2532,22 @@ def _library_matches(query: str) -> list[dict]:
     if not words and not size:  # words like "chat" and "google" say nothing about which it is
         words = _words(text)
         if text and not words:  # in letters that no model's name has
-            return []
+            return [], False
     typed = "".join(words)
 
     def rank(entry: dict) -> int | None:
         """How well *entry* fits, 0 for the very name; None when it doesn't."""
-        parts = re.findall(r"[a-z]+|\d+", entry["name"])
-        # "llama31", "31", "1": how the name goes on from the beginning of each word.
-        rest = ["".join(parts[i:]) for i in range(len(parts))]
-        own, about = _stems(entry["name"]), _stems(" ".join([entry["desc"], *entry["caps"]]))
+        name = re.sub(r"[^a-z0-9]", "", entry["name"])
+        about = _stems(" ".join([entry["desc"], *entry["caps"]]))
 
-        def begins(word: str, among: list[str]) -> bool:
+        def described(word: str) -> bool:
             stem = _ENDING_RX.sub("", word)
-            return any(other.startswith(stem) for other in among)
+            return any(other.startswith(stem) for other in about)
 
-        def named(word: str) -> bool:
-            inside = len(word) > 2 and any(word in part for part in parts)
-            return inside or any(r.startswith(word) for r in rest) or begins(word, own)
-
-        if words and all(map(named, words)):
-            return 0 if rest[0] == typed else 1 if rest[0].startswith(typed) else 2
-        return 3 if all(named(word) or begins(word, about) for word in words) else None
+        if words and all(_in_name(word, entry["name"]) for word in words):
+            return 0 if name == typed else 1 if name.startswith(typed) else 2
+        fits = all(_in_name(word, entry["name"]) or described(word) for word in words)
+        return 3 if fits else None
 
     def other_size(entry: dict) -> bool:
         sizes = [identity(_library_name(entry, s))[1] for s in entry["sizes"]]
@@ -2507,11 +2559,17 @@ def _library_matches(query: str) -> list[dict]:
     if not found and words:  # a version that there isn't: "llama 4"
         family = re.match(r"[a-z]{3,}", words[0])
         found = [e for e in OLLAMA_LIBRARY if family and e["name"].startswith(family[0])]
+    # "mistral small" was answered with two others, whose descriptions have both words, as if there
+    # were no Mistral Small at all.
+    says = [word for word in words if _names_a_model(word)]
+    named = [e for e in found if all(_in_name(w, e["name"]) for w in says) and not other_size(e)]
+    listed = bool(named) or not says and not size
     if not found:  # a slip of the finger: "qwem3"
         names = {re.sub(r"[^a-z0-9]", "", e["name"]): e for e in OLLAMA_LIBRARY}
         found = [names[n] for n in difflib.get_close_matches(typed, names, n=3, cutoff=0.75)]
+        listed = bool(found)
     # Nobody can chat with an embedding model: they are for who asks for nothing else.
-    return [entry for entry in found if "embedding" not in entry["caps"]] or found
+    return [entry for entry in found if "embedding" not in entry["caps"]] or found, listed
 
 
 def search_library(
@@ -2523,12 +2581,14 @@ def search_library(
 
     `about` (bytes), `fits` and `fit_notes` have an answer for every size, under "" for a family
     without named ones, `best` is the largest model that runs well, and `asked` the size that
-    *query* names.
+    *query* names. `only_close` says that *query* names a model which isn't in the list, and that
+    these come closest.
     """
     at = read_pasted(query)
     size = _name_parts(at.get("name") or at.get("words") or "")[1]
     out = []
-    for entry in _library_matches(query):
+    found, listed = _library_matches(query)
+    for entry in found:
         verdicts = {
             s: library_verdict(entry, s, hw or hardware.Hardware(), context) for s in entry["sizes"]
         }
@@ -2537,6 +2597,7 @@ def search_library(
             {
                 **{key: entry[key] for key in ("name", "desc", "caps")},
                 "sizes": [size for size in entry["sizes"] if size],
+                "identities": {s: which_model(_library_name(entry, s)) for s in entry["sizes"]},
                 "about": {size: _about(entry, size) for size in entry["sizes"]},
                 "fits": {size: verdict["fit"] for size, verdict in verdicts.items()},
                 "fit_notes": {size: verdict["fit_note"] for size, verdict in verdicts.items()},
@@ -2546,6 +2607,7 @@ def search_library(
                 )
                 if size
                 else "",
+                "only_close": not listed,
                 "url": f"https://ollama.com/library/{entry['name']}",
             }
         )

@@ -498,6 +498,26 @@ def test_no_model_is_suggested_twice_or_when_it_is_here(gateway, engine, roomy):
     assert ("qwen4", "35b") in names and ("mistral5nano", "95b") not in names
 
 
+def test_the_library_names_the_file_of_a_model_that_runs_well_here(gateway, engine, monkeypatch):
+    # "Runs well, about 53.4 GB" on the first tab, "Runs slowly, about 58 GB" in the library: two
+    # files of Mistral 5 Nano, and nothing said so.
+    def nano(ram: int) -> dict:
+        machine = hardware.Hardware(ram=ram * GB, vram=16 * GB)
+        monkeypatch.setattr(hardware, "detect", lambda: machine)
+        (row,) = gateway.library_search("mistral 5 nano")["results"]
+        return row
+
+    row = nano(63)
+    assert row["fits"] == {"95b-a7b": "slow"} and row["best"] == ""
+    better = row["better"]["95b-a7b"]
+    assert better["model"].startswith("magnitude:hf:unsloth/NemoChonk-Nano-95B-A7B")
+    assert better["fit"] == "good" and better["size"] < row["about"]["95b-a7b"]
+    # On more memory Ollama's own runs well, and with less neither does.
+    assert nano(128)["better"] == nano(32)["better"] == {}
+    # Whoever has the one has the other, under the name its makers gave it on Hugging Face.
+    assert row["identities"]["95b-a7b"] == model_hub.which_model(better["model"])
+
+
 def test_a_slow_ollama_does_not_hold_up_the_suggestions(gateway, engine, monkeypatch):
     asked = threading.Event()
     monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: asked.wait(20) and [])
@@ -528,6 +548,8 @@ def test_both_engines_share_the_installed_list_and_the_menu(gateway, engine):
     assert list(rows) == [BIG, "magnitude:local:mine:cd34", "qwen3:8b"]
     assert rows[BIG]["title"] == f"{REPO}:UD-Q4_K_M" and rows[BIG]["params"] == "35B"
     assert rows["magnitude:local:mine:cd34"]["external"]
+    # What the search results go by, to say of a model that it is here already.
+    assert [m["identity"] for m in rows.values()] == ["qwen4 35b", "mine", "qwen3 8b"]
     (group,) = gateway.model_catalog()["groups"]
     assert group["id"] == "local" and [m["spec"] for m in group["models"]] == list(rows)
     named = group["models"][0]

@@ -767,6 +767,36 @@ def test_a_shorter_context_is_no_advice_where_there_is_little_room_already(gw, p
         assert ("A shorter context leaves more room on the card." in local.says()) is helps
 
 
+def test_a_context_length_is_judged_while_it_is_typed(gw, pg):
+    # 32768 was typed, and neither the slider nor the words under the label moved until the keyboard
+    # left the field. Whether it counts could only be guessed.
+    local = Local(pg)
+    local.tuning |= {"limits": {"context": 262144, "parameters": {}}}
+    pg.evaluate("openSettings('tuning')")
+    until(lambda: "supports up to 256K" in pg.inner_text("#tnCtxHint"))
+    pg.click("#tn-num_ctx")
+
+    def shown() -> tuple[str, int]:
+        return pg.inner_text("#tnCtxHint"), pg.evaluate("tnStops()[+$('#tnCtxRange').value]")
+
+    pg.keyboard.type("4096")
+    until(lambda: "leaves little room" in shown()[0] and shown()[1] == 4096)
+    # An answer to something else doesn't put the saved one back.
+    pg.evaluate("tnFill()")
+    assert "leaves little room" in shown()[0] and shown()[1] == 4096
+    pg.keyboard.press("Control+a")
+    pg.keyboard.type("131072", delay=20)
+    until(lambda: "How much of the chat" in shown()[0] and shown()[1] == 131072)
+    assert pg.evaluate("document.activeElement.id") == "tn-num_ctx"
+    # Emptied, it is automatic again. What is no length at all changes nothing until it is left.
+    pg.keyboard.press("Control+a")
+    pg.keyboard.press("Delete")
+    until(lambda: "Automatic is" in shown()[0] and shown()[1] == 32768)
+    pg.keyboard.type("12")
+    pg.wait_for_timeout(500)
+    assert "Automatic is" in shown()[0] and shown()[1] == 32768
+
+
 def test_a_context_length_that_is_too_much_says_so_before_it_is_loaded(gw, pg):
     # 256K on a model that hardly fits said only "Saved", and minutes later the load failed.
     local = Local(pg)

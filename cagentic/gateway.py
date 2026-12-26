@@ -4038,6 +4038,8 @@ class Gateway:
             }
             for m in found.magnitude
         ]
+        for m in models:
+            m["identity"] = model_hub.which_model(m["name"], m["size"])
         host = self._ollama_client().host
         for m in found.ollama:
             raw_details = m.get("details")
@@ -4064,6 +4066,8 @@ class Gateway:
                     "source": "huggingface" if name.startswith(_HF_PREFIXES) else "ollama",
                     # Nobody else has a model that was made here, from another one or from a file.
                     "again": not details.get("parent_model") and model_hub.is_published(name),
+                    # The search results say the same word of the same model from anybody else.
+                    "identity": model_hub.which_model(name, size),
                     "unsupported": m.get("unsupported") or "",
                     **(
                         {"fit": "", "fit_note": ""}
@@ -4305,7 +4309,15 @@ class Gateway:
         }
 
     def library_search(self, query: str) -> dict:
-        return {"results": model_hub.search_library(query, *self._computer())}
+        """The library families for *query*. `better` has, by size, another file of the model that
+        runs well here where the library's own doesn't."""
+        hw, context = self._computer()
+        rows = model_hub.search_library(query, hw, context)
+        for row in rows:
+            slow = [size for size, fit in row["fits"].items() if fit in ("slow", "no")]
+            found = {s: local_models.runs_better(row["identities"][s], hw, context) for s in slow}
+            row["better"] = {size: better for size, better in found.items() if better}
+        return {"results": rows}
 
     def _memory_unused(self, besides: str = "") -> bool:
         """Whether nothing but *besides* is in memory or on its way there, in either engine, and
@@ -6431,6 +6443,8 @@ class Gateway:
                 if waiting and state == "error":
                     raise _NoReply(row["error"], row["code"])
                 if waiting and known and not row:
+                    if call.ended:
+                        break  # by the person's own Stop, which is no failure to tell in red
                     if self._memory_of(spec).was_cancelled(_parse_model(spec)[1]):
                         name = self._called(spec)
                         raise _NoReply(f"Loading {name} was cancelled, so there is no answer.")

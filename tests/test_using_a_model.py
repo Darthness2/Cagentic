@@ -473,6 +473,8 @@ _STATES = (
     "memKey",
     "memRow",
     "memSince",
+    "loadHeld",
+    "loadHeldBy",
     "loadSince",
     "isBig",
     "memCan",
@@ -522,6 +524,41 @@ def test_the_dot_beside_the_model_is_about_the_model() -> None:
     assert look("", pulls=[{**first, "total": 9, "completed": 3}]) == ("busy", "Downloading 33%")
     assert look("", pulls=[{**first, "total": 9, "waiting": True}]) == ("busy", "Waiting")
     assert look("", pulls=[{**first, "state": "error"}]) == ("", "")
+
+
+@needs_node
+def test_the_clock_of_a_load_starts_when_the_load_does() -> None:
+    """ "Loading Gemma 3 12B into memory 1m 21s", and for a minute of that it had waited until the
+    reply in another chat was done. It looked like a load that takes four times as long as usual."""
+    gemma = "gemma3:12b"
+
+    def header(row: dict, *, waiting: str = "null") -> str:
+        setup = _STATE.replace("MODELS", "[]").replace("PULLS", "[]").replace("OLLAMA", "true")
+        setup = setup.replace("ROWS", json.dumps([[gemma, {"name": gemma, **row}]]))
+        clocks = (
+            f"mem.since.set('{gemma}',Date.now()-81000), loadHeld.set('{gemma}',Date.now()-21000)"
+        )
+        return page(
+            f"(state.chats=[], {clocks}, Object.assign(wait,{waiting}), describeModel('{gemma}').text)",
+            *_STATES,
+            before=setup,
+        )
+
+    loading = {"state": "loading", "waits_for": ""}
+    assert header(loading) == "Loading 21s"
+    assert header({**loading, "waits_for": "reply"}) == "Waiting 1m 21s"  # all of it so far
+    # The message that waits for the model hears of it before the list does, which is asked once a
+    # second: the header said "Waiting 6s" above a chat that said "Loading".
+    told = "{phase:'loading',spec:'gemma3:12b',told:true,waitsFor:'',since:Date.now()-81000}"
+    assert header({**loading, "waits_for": "reply"}, waiting=told) == "Loading 21s"
+
+
+def test_thinking_and_taking_a_model_have_one_name_each() -> None:
+    """A model "Reasons first" on its page, was to "Think before answering" in Tuning, and was
+    "Thinking" in the chat. And one button had four texts: Use, Use it, Use now, Start using it."""
+    assert "thinking:'Thinks first'" in JS and '<label for="tn-think">Thinking</label>' in HTML
+    for other in ("Reasons first", "Think before", "Use it'", "Use now", "Start using it"):
+        assert other not in JS + HTML, other
 
 
 def test_the_corner_only_speaks_up_when_something_is_wrong() -> None:
