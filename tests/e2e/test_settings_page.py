@@ -521,4 +521,17 @@ def test_a_provider_row_says_what_is_known_about_its_key(gw, pg, monkeypatch):
     assert boxes[0] > boxes[1]
     row.locator("[data-act=remove-key]").click()
     until(lambda: says.inner_text() == "Not connected")
-    assert problem.inner_text() == "" and not row.locator("[data-act=check]").is_visible()
+    assert "To use router.example, paste its key" in problem.inner_text()
+    assert not row.locator("[data-act=check]").is_visible()
+
+    # LM Studio takes no key: its address is enough. It was saved without a word, "Not connected".
+    asked.clear()
+    lm_studio = ("openai:qwen/qwen3-8b", "openai:google/gemma-3-12b")
+    known["http://localhost:1234/v1"] = providers.Cloud("works", models=lm_studio)
+    pg.fill("#setOpenaiBase", "localhost:1234/v1")
+    row.locator("[data-act=save-base]").click()
+    until(lambda: says.inner_text() == "Connected \u00b7 2 models")
+    assert asked == [("", "http://localhost:1234/v1")] and problem.inner_text() == ""
+    assert not row.locator("[data-act=remove-key]").is_visible()
+    # Switched off while it is checked, the button dropped the keyboard on the way.
+    assert pg.evaluate("document.activeElement.dataset.act") == "save-base"

@@ -78,6 +78,7 @@ from .providers import (
     check_cloud,
     cloud_key,
     cloud_status,
+    connected,
     is_public,
     look_again,
     takes_tools,
@@ -2843,14 +2844,15 @@ class Gateway:
         for provider, (_name, variable) in CLOUD.items():
             key, known = cloud_key(cfg, provider), cloud_status(cfg, provider)
             out[provider] = {
-                "configured": bool(key),
+                "configured": connected(cfg, provider),
+                "has_key": bool(key),  # a program of one's own is there without one
                 "key_hint": self._key_hint(key),
                 "from_env": bool(os.environ.get(variable)),
                 "models": len(known.models),
                 # Only what is known: see `providers.Cloud`. The page words the good ones itself.
-                "status": known.status if key else "",
-                "problem": known.problem if key else "",
-                "problem_field": known.field if key else "",
+                "status": known.status,
+                "problem": known.problem,
+                "problem_field": known.field,
             }
         base_url = _config.get_value(cfg, "providers.openai.base_url", "")
         out["openai"]["base_url"] = (
@@ -4526,7 +4528,7 @@ class Gateway:
                 # Without a key none of its models can answer, as if this one had been deleted.
                 self._go_on_with(self._model_after(chosen, self.installed_models()["models"]))
         provider = _parse_model(self.default_model)[0]
-        if self._model_spec and provider in CLOUD and not cloud_key(self.config, provider):
+        if self._model_spec and provider in CLOUD and not connected(self.config, provider):
             # The open chat has another model, but new ones would begin with one of these.
             following = self._model_after(self.default_model, self.installed_models()["models"])
             self._set_default(following)

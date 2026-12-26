@@ -201,6 +201,7 @@ def test_a_saved_key_is_never_sent_back(gw) -> None:
     assert secret not in json.dumps(gw.bootstrap())
     assert result["providers"]["openai"] == {
         "configured": True,
+        "has_key": True,
         "key_hint": "WXYZ",
         "from_env": False,
         "models": 0,
@@ -454,6 +455,33 @@ def test_a_service_of_its_own_gets_its_own_key_and_no_other(gw, cloud) -> None:
     assert row["providers"]["openai"]["base_url"] == router
     assert "sk-ant-" in gw.update_settings({"anthropic_api_key": "sk-0123456789"})["error"]
     assert cloud.asked == []
+
+
+def test_a_program_of_ones_own_needs_no_key(gw, cloud) -> None:
+    # LM Studio, llama.cpp's server and vLLM take none. With only their address saved, the row
+    # said "Not connected" and nobody had been asked anything.
+    lm_studio = "http://localhost:1234"
+    cloud[f"{lm_studio}/models"] = {"": _Answer(200, {"error": "Unexpected endpoint or method."})}
+    cloud[f"{lm_studio}/v1/models"] = {"": _list("qwen/qwen3-8b", "text-embedding-nomic-v1.5")}
+    row = gw.update_settings({"openai_base_url": "localhost:1234"})["providers"]["openai"]
+    assert (row["configured"], row["has_key"], row["base_url"]) == (True, False, f"{lm_studio}/v1")
+    assert (row["status"], row["models"], row["problem"]) == ("works", 1, "")
+    assert "error" not in gw.set_model("openai:qwen/qwen3-8b")
+    assert "Authorization" not in gw.agent.client._session.headers
+
+    cloud["http://localhost:8000/v1/models"] = {"sk-mine": _list("mine")}
+    row = gw.update_settings({"openai_base_url": "localhost:8000/v1"})["providers"]["openai"]
+    assert (row["status"], row["problem_field"]) == ("refused", "key")
+    assert row["problem"] == "localhost:8000 needs a key, and none is saved."
+    # A service on the internet does, also when it names its models to anybody.
+    cloud["https://router.example/v1/models"] = {"": _list("some/model")}
+    cloud.asked.clear()
+    row = gw.update_settings({"openai_base_url": "https://router.example/v1"})["providers"]
+    assert (row["openai"]["configured"], row["openai"]["models"], cloud.asked) == (False, 0, [])
+    assert "To use router.example, paste its key above" in row["openai"]["problem"]
+
+    row = gw.update_settings({"openai_base_url": ""})["providers"]["openai"]
+    assert (row["configured"], row["problem"], row["models"]) == (False, "", 0)
 
 
 @pytest.mark.parametrize(

@@ -314,10 +314,8 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
     if provider == "openai":
         from .openai_client import OpenAIClient  # noqa: F401
 
-        api_key = os.environ.get("OPENAI_API_KEY") or _config.get_value(
-            cfg, "providers.openai.api_key"
-        )
-        if not isinstance(api_key, str) or not api_key.strip():
+        api_key = cloud_key(cfg, provider)
+        if not connected(cfg, provider):
             raise MissingKeyError(
                 "OpenAI API key not set.\n"
                 "  Option 1: export OPENAI_API_KEY=sk-...\n"
@@ -328,6 +326,8 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
             _log.warning("ignoring invalid providers.openai.base_url=%r", base_url)
             base_url = OPENAI_URL
         client = OpenAIClient(api_key=api_key, base_url=base_url)
+        if not api_key:
+            del client._session.headers["Authorization"]
         heard = _hear_reply(_cloud_mark(cfg, provider), client._service)
         client._session.hooks["response"].append(heard)
         return client
@@ -535,6 +535,31 @@ def cloud_key(cfg: dict, provider: str) -> str:
     return key.strip() if isinstance(key, str) else ""
 
 
+def own_service(cfg: dict) -> str:
+    """The address that stands in for OpenAI's, "" without one: LM Studio, llama.cpp's server or
+    vLLM on this computer or another one in the house, or a service such as OpenRouter."""
+    url = _config.get_value(cfg, "providers.openai.base_url")
+    url = url.strip().rstrip("/") if isinstance(url, str) else ""
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return ""
+    return "" if not host or f".{host}".endswith(".openai.com") else url
+
+
+def connected(cfg: dict, provider: str) -> bool:
+    """Whether there is somebody to ask: a provider there is a key for, or a program of one's own
+    on this computer or in the house.
+
+    Most of those take no key. Until Dec 2026 they were asked nothing without one: an LM Studio
+    whose address had been saved stayed "Not connected", without a word about why.
+    """
+    if cloud_key(cfg, provider):
+        return True
+    own = own_service(cfg) if provider == "openai" else ""
+    return bool(own) and not is_public(own)
+
+
 def _cloud_mark(cfg: dict, provider: str) -> tuple[str, str, str]:
     url = _config.get_value(cfg, "providers.openai.base_url") if provider == "openai" else ""
     url = url.strip().rstrip("/") if isinstance(url, str) else ""
@@ -543,7 +568,17 @@ def _cloud_mark(cfg: dict, provider: str) -> tuple[str, str, str]:
 
 def cloud_status(cfg: dict, provider: str) -> Cloud:
     """What is known about the key there is now. Asks nobody."""
+    if not connected(cfg, provider):
+        own = own_service(cfg) if provider == "openai" else ""
+        wants = f"To use {_at(own)}, paste its key above. If it takes none, any word will do."
+        return Cloud("", wants if own else "")
     return _CLOUDS.get(_cloud_mark(cfg, provider)) or Cloud()
+
+
+def _at(base: str) -> str:
+    """An address as a person says it: "localhost:1234"."""
+    where = urlparse(base)
+    return f"{where.hostname}:{where.port}" if where.port else where.hostname or base
 
 
 def check_cloud(cfg: dict, provider: str) -> Cloud:
@@ -551,10 +586,10 @@ def check_cloud(cfg: dict, provider: str) -> Cloud:
 
     The clients answer with a few names they know when they can't get a list, so a mistyped key
     looked connected, and so did any key without internet: "Connected, 7 models" (Dec 2026).
-    Raises MissingKeyError without a key.
+    Raises MissingKeyError without a key, where one is needed.
     """
     global _MODEL_CACHE
-    if not cloud_key(cfg, provider):
+    if not connected(cfg, provider):
         with _MODEL_CACHE_LOCK:
             _MODEL_CACHE = {name: rows for name, rows in _MODEL_CACHE.items() if name != provider}
     client = build_client(cfg, provider)
@@ -621,7 +656,7 @@ def _read_list(client: Any, service: str, provider: str, base: str, more: str = 
     if r.status_code == 403 and re.search(r"country|region|territory", body, re.IGNORECASE):
         return Cloud("refused", f"{service} doesn't offer its models where you are.")
     if r.status_code in (401, 403):
-        return _refused(service, provider)
+        return _refused(service, provider, client.api_key)
     if _is_unpaid(r.status_code, body):
         return _no_credit(service)
     if r.status_code == 429 or r.status_code >= 500:
@@ -652,7 +687,9 @@ def _service(client: Any, provider: str) -> str:
     return client._service if provider == "openai" else CLOUD[provider][0]
 
 
-def _refused(service: str, provider: str) -> Cloud:
+def _refused(service: str, provider: str, key: str) -> Cloud:
+    if not key:
+        return Cloud("refused", f"{service} needs a key, and none is saved.", "key")
     variable = CLOUD[provider][1]
     if os.environ.get(variable):
         return Cloud(
@@ -695,7 +732,14 @@ def is_public(base: str) -> bool:
     try:
         return ipaddress.ip_address(host).is_global
     except ValueError:
-        return "." in host and not host.endswith((".local", ".lan", ".internal", ".localhost"))
+        return "." in host and not host.endswith(_IN_THE_HOUSE)
+
+
+# Names that routers, Tailscale and the computers themselves give inside one's own network.
+_IN_THE_HOUSE = (
+    *(".local", ".lan", ".internal", ".localhost", ".localdomain"),
+    *(".home", ".home.arpa", ".fritz.box", ".ts.net"),
+)
 
 
 def _not_reached(service: str, base: str, exc: Exception) -> Cloud:
@@ -741,7 +785,7 @@ def _hear_reply(mark: tuple[str, str, str], service: str) -> Callable[..., None]
                 _CLOUDS[mark] = known._replace(status="works", problem="", field="")
             return
         if r.status_code == 401:
-            _CLOUDS[mark] = _refused(service, mark[0])._replace(models=known.models)
+            _CLOUDS[mark] = _refused(service, *mark[:2])._replace(models=known.models)
         elif _is_unpaid(r.status_code, r.text[:2000]):
             _CLOUDS[mark] = _no_credit(service, known.models)
 
@@ -760,7 +804,7 @@ def look_again(cfg: dict) -> None:
 
     for provider in CLOUD:
         waited = time.monotonic() - _LOOKED_AT.get(provider, -math.inf)
-        if waited < 10 or not cloud_key(cfg, provider):
+        if waited < 10 or not connected(cfg, provider):
             continue
         if cloud_status(cfg, provider).status in ("unchecked", "unreachable"):
             _LOOKED_AT[provider] = time.monotonic()
@@ -781,7 +825,7 @@ def list_all_models(
     """Return a dict of provider → [model, …] for every configured provider.
 
     Ollama models are always included (if Ollama is reachable).
-    Cloud providers are included when their API key is set.
+    Cloud providers are included when they are `connected`.
     """
     global _MODEL_CACHE, _MODEL_CACHE_AT
     with _MODEL_CACHE_LOCK:
@@ -795,7 +839,7 @@ def list_all_models(
     result: dict[str, list[str]] = {}
 
     for provider in CLOUD:
-        if cloud_key(cfg, provider):
+        if connected(cfg, provider):
             try:
                 result[provider] = _cloud_models(cfg, provider)
             except Exception:
