@@ -18,6 +18,7 @@ from cagentic import (
     local_models,
     magnitude,
     model_hub,
+    model_memory,
     ollama_support,
     providers,
     pull_progress,
@@ -26,7 +27,7 @@ from cagentic import (
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.model_memory import Answer, Latest
-from cagentic.ollama_client import OllamaClient
+from cagentic.ollama_client import ModelMissingError, OllamaClient
 
 GB = 1024**3
 REPO = "unsloth/Qwen4-35B-A3B-GGUF"
@@ -1048,6 +1049,36 @@ def test_a_load_of_a_model_whose_files_are_gone_ends(gateway, engine, monkeypatc
     failed = until(lambda: _big_row(gateway)["state"] == "error" and _big_row(gateway))
     assert failed["error"].startswith("This model isn't installed. Download it")
     assert failed["code"] == "not_installed"
+
+
+def test_a_model_that_is_here_again_is_no_longer_said_to_be_missing(gateway, engine, monkeypatch):
+    # Deleted elsewhere, loaded, and downloaded again as the row advised: "This model isn't
+    # installed" stood over it in the menu for another half an hour, with either engine.
+    monkeypatch.setattr(local_models.Memory, "SETTLE", 0.3)
+    monkeypatch.setattr(model_memory.ModelMemory, "SETTLE", 0.3)
+    here = [{"name": "qwen3:8b", "size": 5 * GB}]
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: list(here))
+
+    def gone(*_a, **_k):
+        raise ModelMissingError("It isn't installed.")
+
+    def missing():
+        gateway.model_catalog()  # what the page asks for as the menu opens, and after a download
+        return {m["name"] for m in gateway.memory_status()["models"] if m["state"] == "error"}
+
+    monkeypatch.setattr(OllamaClient, "load", gone)
+    monkeypatch.setattr(engine, "act", gone)
+    engine.shown = []
+    here.clear()
+    gateway.load_model("qwen3:8b")
+    gateway.load_model(BIG)
+    until(lambda: missing() == {"qwen3:8b", BIG})
+    time.sleep(0.4)
+    assert missing() == {"qwen3:8b", BIG}
+    here.append({"name": "qwen3:8b", "size": 5 * GB})
+    until(lambda: missing() == {BIG})
+    engine.shown = [row()]
+    until(lambda: missing() == set())
 
 
 @pytest.mark.parametrize("code", ["no_service_running", "service_unavailable"])

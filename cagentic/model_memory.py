@@ -21,7 +21,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
@@ -211,6 +211,19 @@ class ModelMemory:
         with self._lock:
             op = self._ops.get(model_key(model)) or {}
             return op["turn"] if op.get("state") == "loading" else None
+
+    SETTLE = 3.0  # seconds after a failure in which a list may still be from before it
+
+    def are_here(self, models: Iterable[str]) -> None:
+        """These are installed. One that wasn't when it was loaded has come back since, mostly
+        because somebody downloaded it as its row advised; that said "isn't installed" for another
+        half an hour."""
+        now = time.monotonic()
+        with self._lock:
+            for key in {model_key(m) for m in models}.intersection(self._ops):
+                op = self._ops[key]
+                if op.get("code") == "not_installed" and now - op["since"] > self.SETTLE:
+                    del self._ops[key]
 
     def was_cancelled(self, model: str) -> bool:
         """Whether *model* isn't there because somebody ended its last load."""

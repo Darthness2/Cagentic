@@ -730,15 +730,18 @@ class Memory:
                     else:
                         del self._ops[model]
             for model, op in list(self._ops.items()):
+                here = not answer.late and states.get(model, "available") != "available"
+                if here and op.get("code") == "not_installed" and now - op["since"] > self.SETTLE:
+                    del self._ops[model]  # downloaded since, as its row advised
+                    continue
                 watched_for = now - op["since"] if op["state"] == "watched" else 0
                 if gone and watched_for > self.SETTLE:
                     op.update(state="error", error=_CLOSED, code="crashed", since=now)
-                elif watched_for > self.LOST and listed and not answer.late:
+                elif watched_for > self.LOST and listed and not here and not answer.late:
                     # It takes the order to load a model whose files were deleted by hand, too, and
                     # that was "Loading" for ever.
-                    if states.get(model, "available") == "available":
-                        lost, code = explain({"code": "model_not_installed"})
-                        op.update(state="error", error=lost, code=code, since=now)
+                    lost, code = explain({"code": "model_not_installed"})
+                    op.update(state="error", error=lost, code=code, since=now)
                 state, inside = op["state"], model in rows
                 if state in ("error", "kept") and now - op["since"] > ERROR_TTL:
                     del self._ops[model]

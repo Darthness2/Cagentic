@@ -3328,6 +3328,8 @@ class Gateway:
     def _listed_models(self, found: OnThisComputer) -> list[dict]:
         """The models of both engines, each with what any list says about it."""
         hw, context = self._computer()
+        if not found.problem:
+            self.model_memory.are_here(str(m["name"]) for m in found.ollama)
 
         def fits(size: int, name: str, architecture: str = "", longest: int = 0) -> dict[str, str]:
             return hardware.verdict(
