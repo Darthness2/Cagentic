@@ -5292,9 +5292,10 @@ function warmModel(){
 // Choosing a model means wanting to use it, so it goes into memory at once and the first message
 // doesn't wait for it. (It took two clicks, Use and then Load, and the difference was a riddle.)
 // Null when another choice came after this one, else {error} with what went wrong, if anything did.
-async function takeModel(m){
+// *again*: the message that is being answered is answered again by this one, so nothing is for later.
+async function takeModel(m,again=false){
   const before=state.settings.model; let later=false;
-  if(m!==before||mm.switching){ const r=await chooseModel(m); if(!r||r.error||r.left) return r; later=r.later; }
+  if(m!==before||mm.switching){ const r=await chooseModel(m); if(!r||r.error||r.left) return r; later=r.later&&!again; }
   // Two models at once would fight over the memory in the middle of a reply. A message that still waits
   // for its model gets this one, and the gateway loads it.
   if(state.busy){ if(later) toast(modelTitle(state.settings.model)+' will answer your next message'); return {}; }
@@ -5308,7 +5309,7 @@ async function switchModel(m){
   if((catalogRow(m)||{}).unsupported&&modelMenuOpen()&&m!==state.settings.model){ mm.why=m; refreshModelMenu(); return; }
   const then=mm.then;
   closeModelMenu(); input.focus();
-  const r=await takeModel(m);
+  const r=await takeModel(m,!!then);
   if(r&&r.error) toast(r.error.message||'Couldn’t switch the model. Try again.',true);
   else if(r&&!r.left&&then) then();
 }

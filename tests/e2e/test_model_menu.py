@@ -395,6 +395,18 @@ def test_another_model_chosen_while_a_message_waits_answers_that_message(
     assert asked == [LLAMA]
 
 
+def test_a_model_that_answers_again_at_once_is_not_said_to_wait(gw, pg) -> None:
+    # "Choose one that can", under a picture the model couldn't see, has the message answered again.
+    # "SmolVLM will answer your next message" stood over it while that was already going on.
+    pg.evaluate("""() => { state.busy=true; loadModel=()=>{}; chooseModel=async()=>({later:true});
+      mm.then=()=>{ window._again=true; }; }""")
+    pg.evaluate("m => switchModel(m)", LLAMA)
+    assert pg.evaluate("window._again") is True
+    assert not pg.locator("#appToast.show").count()
+    pg.evaluate("m => switchModel(m)", LLAMA)  # chosen in the menu, for what is asked next
+    expect(pg.locator("#appToast.show")).to_contain_text("will answer your next message")
+
+
 def test_the_header_and_the_chat_count_the_same_seconds(gw, pg, ollama) -> None:
     # One load, two clocks: "Loading 7s" at the top and "8s" beside the message that waited for it.
     ollama.loading = 3.5
