@@ -255,7 +255,11 @@ def test_what_a_step_did_to_a_file_can_be_undone(gateway, tmp_path) -> None:
     """Only the terminal had an /undo."""
     plan = tmp_path / "work" / "plan.md"
     model, (wrote, corrected) = _written(gateway, plan.parent)
+    left = gateway._open
+    gateway.new_chat()
+    gateway.load_chat(left.id)  # a look at another chat takes nothing away
     chat = gateway._open
+    assert chat is not left and [step.get("edit") for step in _steps(gateway)] == [wrote, corrected]
     assert "later step changed plan.md" in gateway.undo_edit(wrote, chat)["error"]
     assert plan.read_text() == "two\n"
     assert gateway.undo_edit(corrected, chat) == {"ok": True, "said": "plan.md is as it was before"}

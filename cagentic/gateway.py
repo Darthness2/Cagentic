@@ -2592,15 +2592,17 @@ class Gateway:
                 self._seen(chat_id)
         return out
 
-    def render_messages(self, messages: list[dict], uploads: dict | None = None) -> list[dict]:
+    def render_messages(
+        self, messages: list[dict], uploads: dict | None = None, edits: Collection[dict] = ()
+    ) -> list[dict]:
         """Turn stored messages into display items for the web UI. *uploads* is what the chat
-        keeps about the files that were attached in it."""
+        keeps about the files that were attached in it, and *edits* are its changes to files that
+        can still be undone."""
         out: list[dict] = []
         visible_users = _visible_user_indices(messages)
         summarised = summarised_turn(messages)
         uploads = uploads or {}
-        states = (*(c.engine.state for c in self._all_chats()), *self._left.values())
-        edits = {str(entry.get("id")) for state in states for entry in list(state.edit_history)}
+        undoable = {str(entry.get("id")) for entry in list(edits)}
         for i, m in enumerate(messages):
             role = m.get("role")
             if role == "system":
@@ -2667,7 +2669,7 @@ class Gateway:
                     if tool_calls:
                         # Rich per-call info (args summary + outcome) so
                         # clients can re-render tool chips after a reload.
-                        msg["tool_details"] = _tool_details(tool_calls, messages, i + 1, edits)
+                        msg["tool_details"] = _tool_details(tool_calls, messages, i + 1, undoable)
                     out.append(msg)
             # What the page said beside the text (see _ReplyRecord). A tool's result has no
             # item of its own, so what followed one goes with the message that called it.
@@ -2923,6 +2925,7 @@ class Gateway:
             "messages": self.render_messages(
                 messages if reply is None else _asked_so_far(messages, reply),
                 chat.session.get("uploads"),
+                chat.engine.state.edit_history,
             ),
             # A new chat isn't in the list yet, so nothing else says which project it was started in.
             "project_id": chat.session.get("project_id") or "",
