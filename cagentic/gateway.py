@@ -3173,10 +3173,13 @@ class Gateway:
             if not hang_up.stopped():
                 _log.warning("autotitle: model call failed, falling back", exc_info=True)
             return ""
-        # A small model can repeat what it was asked for: a chat was called "3-6 plain words".
+        # A small model can repeat what it was asked for: a chat was called "3-6 plain words". With a
+        # 3 in the message as well, the whole request was taken for a name.
         words, asked, said = (
             set(re.findall(r"\w+", text.casefold())) for text in (title, _NAME_IT, convo)
         )
+        if len(words) > 2 and title.casefold() in _NAME_IT.casefold():
+            return ""
         return title if words - asked or words & said else ""
 
     def _list_chat(self, engine, session: dict, emit, save) -> str:

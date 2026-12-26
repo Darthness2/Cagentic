@@ -391,6 +391,17 @@ def _watch(thread, done, seconds):
     return seen.most_common(8)
 
 
+def test_what_a_model_was_asked_for_is_no_name_also_with_a_number_in_the_message(monkeypatch):
+    # The 3 of the fruits was in both, so the whole request stood in the sidebar as the chat's name.
+    said = "Title: 3-6 plain words, no quotes, no trailing punctuation"
+    monkeypatch.setattr(gateway_module, "ask_briefly", lambda *_a, **_k: said)
+    asked = [{"role": "user", "content": "Make a small bar chart of 3 fruits"}]
+    assert gateway_module.Gateway._ask_title(None, "test", asked) == ""
+    said = "Title language"
+    asked = [{"role": "user", "content": "In which language is this title?"}]
+    assert gateway_module.Gateway._ask_title(None, "test", asked) == "Title language"
+
+
 def test_a_chat_that_begins_with_hi_is_named_when_it_is_about_something(tmp_path, monkeypatch):
     """It was called "Greeting" for good, after a request the first reply had to wait for. With a
     small model it was called "3-6 plain words", because that is what it had been asked for."""
