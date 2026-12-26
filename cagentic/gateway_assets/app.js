@@ -3532,6 +3532,12 @@ function micNotAllowed(){
     :/Win/.test(navigator.platform)?'in Windows Settings, under Privacy & security, Microphone':'in your computer’s settings';
   return 'Cagentic isn’t allowed to use the microphone. You can allow it '+where+'.';
 }
+const WINDOWS_APP=()=>IS_DESKTOP&&/Win/.test(navigator.platform);
+// Edge's own recognition mostly isn't there in the app's window, and "Voice input couldn’t reach the
+// speech service" was the end of it. What Windows has of its own writes into every text box.
+function noVoiceHere(){
+  return WINDOWS_APP()?'Voice input doesn’t work in this window. Press the Windows key and H to dictate instead.':'Voice input isn\u2019t available in this window.';
+}
 if(!SR){
   // No speech engine in this window (some desktop web views have none). Say so
   // on the button instead of offering a control that can only fail.
@@ -3545,7 +3551,8 @@ if(SR){
   recog.onerror=e=>{
     setVoiceInputState(false); if(e.error==='aborted') return;   // see dropDictation
     announceVoiceError({'not-allowed':micNotAllowed(),'audio-capture':'No microphone was found.','no-speech':'Nothing was heard. Try again.',
-      'service-not-allowed':'Voice input isn\u2019t available in this window.','network':'Voice input couldn’t reach the speech service.'}[e.error]||'Voice input stopped. You can keep typing.');
+      'service-not-allowed':noVoiceHere(),'language-not-supported':noVoiceHere(),'network':WINDOWS_APP()?noVoiceHere():'Voice input couldn’t reach the speech service.'}[e.error]||'Voice input stopped. You can keep typing.');
+    if(WINDOWS_APP()) input.focus();   // where the dictation of Windows writes to
   };
   recog.onresult=e=>{
     let txt=''; for(let i=0;i<e.results.length;i++) txt+=e.results[i][0].transcript;
@@ -3559,7 +3566,7 @@ if(SR){
 // left: they came back into the box after sending.
 function dropDictation(){ if(recognizing) recog.abort(); }
 function toggleMic(){
-  if(!SR){ toast('Voice input isn\u2019t available in this window.',true); return; }
+  if(!SR){ toast(noVoiceHere(),true); input.focus(); return; }
   if(recognizing){ recog.stop(); } else {
     _dictationBase=input.value; _dictationStart=input.selectionStart??input.value.length; _dictationEnd=input.selectionEnd??_dictationStart;
     // It always listened for English, whatever the person speaks.
