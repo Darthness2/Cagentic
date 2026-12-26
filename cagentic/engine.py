@@ -28,6 +28,7 @@ from . import (
     mcp_config,
     permissions,
     reasoning,
+    sandbox,
     text_files,
     tuning,
     ui,
@@ -86,6 +87,7 @@ from .tools import (
     call_problem,
     canonical_name,
     dispatch,
+    shell_goes_on,
     tidy_arguments,
 )
 
@@ -2189,7 +2191,16 @@ class QueryEngine:
     def _tool_schemas(self) -> list[dict]:
         """The schemas actually offered to the model this turn."""
         groups = self.tool_groups()
-        schemas = all_tool_schemas(groups, compact=self.compact_schemas) if groups else []
+        schemas = (
+            all_tool_schemas(
+                groups,
+                compact=self.compact_schemas,
+                confined=not sandbox.unconfined(self.config),
+                lasting=shell_goes_on(self.config),
+            )
+            if groups
+            else []
+        )
         allowlist = getattr(self.state, "tool_allowlist", None)
         if allowlist is not None:
             schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) in allowlist]
