@@ -6097,10 +6097,10 @@ function stRenderProviders(){
     } else {
       saved=!!p.configured; on=saved&&p.status==='works';
       const good=on||p.status==='listed', checking=saved&&_stChecking.has(name);
-      label=!saved?'Not connected':checking?'Checking…':[ST_CLOUD[p.status]||ST_CLOUD.unchecked,p.key_hint?'key ending '+p.key_hint:'',good?count:''].filter(Boolean).join(' · ');
+      label=!saved?'Not connected':checking?'Checking…':[p.status==='refused'&&!p.has_key?'Needs a key':ST_CLOUD[p.status]||ST_CLOUD.unchecked,p.key_hint?'key ending '+p.key_hint:'',good?count:''].filter(Boolean).join(' · ');
       const key=card.querySelector('input[type="password"]'), base=name==='openai'?$('#setOpenaiBase'):null;
       const wrong=card.querySelector('.st-problem'), at=p.problem_field==='address'&&base?base:key;
-      const says=saved&&!checking?p.problem||'':'';
+      const says=checking?'':p.problem||'';
       let again=card.querySelector('[data-act="check"]');
       if(!again){
         const row=document.createElement('div'); row.className='st-provider-note';
@@ -6110,13 +6110,13 @@ function stRenderProviders(){
       if(wrong.previousElementSibling!==at.closest('.st-inline')) at.closest('.st-inline').after(wrong,again.parentElement); // under the box it is about
       if(wrong.textContent!==says) wrong.textContent=says;
       // Asking again says nothing new about credit: only an answered message does.
-      again.parentElement.hidden=!says||/^(works|no_credit)$/.test(p.status);
+      again.parentElement.hidden=!saved||!says||/^(works|no_credit)$/.test(p.status);
       [key,base].forEach(box=>{ if(box) says&&box===at&&p.problem_field?box.setAttribute('aria-invalid','true'):box.removeAttribute('aria-invalid'); });
-      key.placeholder=p.from_env?'Set by an environment variable':(saved?'Enter a new key to replace it':(name==='openai'?'sk-...':'sk-ant-...'));
+      key.placeholder=p.from_env?'Set by an environment variable':p.has_key?'Enter a new key to replace it':saved?'None needed so far':name==='openai'?'sk-...':'sk-ant-...';
       key.disabled=!!p.from_env;
       card.querySelector('[data-act="save-key"]').disabled=!!p.from_env;
       const remove=card.querySelector('[data-act="remove-key"]');
-      remove.hidden=!saved||!!p.from_env;
+      remove.hidden=!p.has_key||!!p.from_env;
       if(base&&base!==document.activeElement) base.value=p.base_url||'';
     }
     stateEl.textContent=label; stateEl.title=label; dot.classList.toggle('on',!!on);
@@ -6405,7 +6405,7 @@ $('#stProviders').addEventListener('click',async e=>{
   // old address first, or the old key to the new one: to another company, either way.
   if(act==='save-base'&&key.value.trim()) patch.openai_api_key=key.value.trim();
   if(act==='save-key'&&base&&base.value.trim()!==(now().base_url||'')) patch.openai_base_url=base.value.trim();
-  const asks=act!=='save-host'&&act!=='remove-key';
+  const asks=act!=='save-host'&&act!=='remove-key', held=document.activeElement===btn;
   btn.disabled=true; if(asks){ _stChecking.add(provider); stRenderProviders(); }
   const ok=await saveSetting(patch);
   btn.disabled=false; _stChecking.delete(provider);
@@ -6413,11 +6413,13 @@ $('#stProviders').addEventListener('click',async e=>{
   if(key&&('openai_api_key' in patch||act==='save-key'||act==='remove-key')) key.value='';
   if(ok&&base) base.value=now().base_url||'';  // as it was understood
   stRenderProviders();
+  // A button that is switched off for a moment drops the keyboard, and the next Tab began at the top.
+  if(held&&document.activeElement===document.body) (btn.hidden?key:btn).focus();
   const works=now().models>0&&/^(works|listed)$/.test(now().status);
   if(ok&&asks&&now().configured&&!works){ stStatus(''); (now().problem_field==='address'?base:key).focus(); } // the line under it says what is wrong
   else if(ok) stStatus(act==='remove-key'?'Key removed':act==='save-key'?'Key saved':'Saved');
   // Somebody without a model came for this one's, so the next step is to choose it.
-  if(ok&&act==='save-key'&&!state.settings.model&&works){
+  if(ok&&asks&&!state.settings.model&&works){
     await loadModelCatalog(); closeSettings();
     requestAnimationFrame(()=>toggleModelMenuSoon()); // after the closing window gave the focus back
   } else if(ok) loadModelCatalog();
