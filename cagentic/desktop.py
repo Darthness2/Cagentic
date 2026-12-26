@@ -60,6 +60,7 @@ WEBVIEW2_DOWNLOAD_URL = (
 )
 
 PROMPT_LOOK = 1.0  # seconds between looks for a question that nobody has seen
+AWAKE_LOOK = 10.0  # and between those whether the computer may fall asleep
 LOG_BYTES = 2 * 1024 * 1024
 
 # The page's two backgrounds, so neither the native window nor the title bar flashes a colour the
@@ -1515,6 +1516,10 @@ class DesktopApp:
         threading.Thread(
             target=self._watch_prompts, args=(gateway,), name="cagentic-prompts", daemon=True
         ).start()
+        if sys.platform == "win32":
+            threading.Thread(
+                target=self._keep_awake, args=(gateway,), name="cagentic-awake", daemon=True
+            ).start()
 
     def _on_gateway(self, gateway: Any) -> None:
         # 127.0.0.1 rather than the gateway's own localhost URL: on Windows "localhost" can try
@@ -1612,6 +1617,18 @@ class DesktopApp:
             known = set(waiting)
             if new and gateway.proactive_monitor.desktop_notifications and not self.in_front():
                 self.announce(new[:1], clicked=self.bring_forward)
+
+    def _keep_awake(self, gateway: Any) -> None:
+        """Keep Windows from sending the computer to sleep while Cagentic works.
+
+        It does that when nobody has touched it for a while, whatever is going on: a model of
+        30 GB, left to download overnight, stood at a tenth in the morning.
+        """
+        awake = False
+        while not self._stop.wait(AWAKE_LOOK):
+            if gateway.works_alone() != awake:
+                awake = not awake
+                desktop_windows.stay_awake(awake)
 
     def _have_page_look(self) -> None:
         """Have the page ask again which models there are, and whether Ollama is on.

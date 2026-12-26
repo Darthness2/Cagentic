@@ -1918,6 +1918,16 @@ class Gateway:
         wants = {"title": "Waiting for your answer", "body": "Cagentic has a question for you."}
         return dict.fromkeys(approvals, asks) | dict.fromkeys(questions, wants)
 
+    def works_alone(self) -> bool:
+        """Is something going on that needs nobody, only a computer that stays awake?
+
+        Not a reply that waits for an answer, nor a download that nothing arrives for: both can
+        take all night.
+        """
+        if any(p["state"] == "running" and not p["waiting"] for p in self.list_pulls()):
+            return True
+        return self._answering() and not self.waiting()
+
     def _answering(self) -> bool:
         return self._routine_lock.locked() or self._replying()
 

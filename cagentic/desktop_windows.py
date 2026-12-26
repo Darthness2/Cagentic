@@ -9,6 +9,7 @@ lives in the tray:
   of the process, and pystray's comes before pywebview's;
 - a window that comes back the way it was: at a place that is on a screen today, in full view, and
   filling the screen if it did;
+- a computer that doesn't fall asleep in the middle of a download;
 - a page that can be right-clicked and made larger, and that comes back when its process ends;
 - a tray icon that is really there after sign-in, that lets Windows end, and whose messages do
   something when they are clicked.
@@ -43,6 +44,20 @@ def library_folder() -> str:
     folder = ctypes.create_unicode_buffer(1024)
     _dll("kernel32").GetDllDirectoryW(len(folder), folder)
     return folder.value
+
+
+def stay_awake(on: bool) -> None:
+    """Whether Windows leaves out sending the computer to sleep because nobody touches it.
+
+    That goes for the thread that asks, until it asks again or ends. The screen turns off as
+    always, and whoever chooses "Sleep" gets it.
+    """
+    if sys.platform == "win32":
+        try:
+            state = 0x80000001 if on else 0x80000000  # ES_CONTINUOUS, with ES_SYSTEM_REQUIRED
+            _dll("kernel32").SetThreadExecutionState(wintypes.DWORD(state))
+        except (AttributeError, OSError):
+            _log.debug("could not tell Windows about sleep", exc_info=True)
 
 
 # ---------------------------------------------------------------------------- the window ----

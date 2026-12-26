@@ -1861,6 +1861,67 @@ def test_a_reminder_comes_from_cagentic_and_a_click_opens_the_bell(tmp_path, mon
         app._stop.set()
 
 
+def test_the_computer_stays_awake_while_cagentic_works(tmp_path, monkeypatch):
+    """Windows sends it to sleep when nobody touches it, also in the middle of a download."""
+    from cagentic import desktop_windows
+    from cagentic.agent import Agent
+    from cagentic.gateway import Gateway
+    from cagentic.ollama_client import OllamaClient
+
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path))
+    gateway = Gateway(Agent(OllamaClient("http://127.0.0.1:1"), "test", tmp_path), {}, port=0)
+    works = gateway.works_alone
+    assert not works()
+    download = {"state": "running", "waiting": False}
+    monkeypatch.setattr(gateway, "list_pulls", lambda: [download])
+    assert works()
+    download["waiting"] = True  # for the internet, which may be gone until tomorrow
+    assert not works()
+    monkeypatch.setattr(gateway, "_answering", lambda: True)
+    assert works()
+    monkeypatch.setattr(gateway, "waiting", lambda: {"p1": {}})  # for the person
+    assert not works()
+    download["waiting"] = False
+    assert works()
+    download["state"] = "done"
+
+    asked: list[bool] = []
+    monkeypatch.setattr(desktop_windows, "stay_awake", asked.append)
+    monkeypatch.setattr(desktop, "AWAKE_LOOK", 0.01)
+    app, _ = app_in_the_corner(tmp_path, monkeypatch, gateway)
+
+    def wait_for(expected: list[bool]) -> None:
+        deadline = time.monotonic() + 5
+        while asked != expected and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.05)
+        assert asked == expected, "once each time"
+
+    try:
+        wait_for([])
+        download["state"] = "running"
+        wait_for([True])
+        download["state"] = "error"
+        wait_for([True, False])
+    finally:
+        app._stop.set()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' own answer")
+def test_windows_hears_that_the_computer_should_stay_awake():
+    import ctypes
+
+    from cagentic import desktop_windows
+
+    change = ctypes.WinDLL("kernel32").SetThreadExecutionState  # answers with what it was before
+    change.restype = ctypes.c_uint32
+    desktop_windows.stay_awake(True)
+    assert change(ctypes.c_uint32(0x80000000)) == 0x80000001
+    desktop_windows.stay_awake(True)
+    desktop_windows.stay_awake(False)
+    assert change(ctypes.c_uint32(0x80000000)) == 0x80000000
+
+
 def test_a_question_in_a_window_behind_others_is_said(tmp_path, monkeypatch):
     """A task waited at its first command for as long as the person did something else."""
     from cagentic.agent import Agent
