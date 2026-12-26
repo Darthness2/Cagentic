@@ -1095,6 +1095,7 @@ def test_a_repository_of_adapters_offers_none_to_chat_with(gw, monkeypatch) -> N
             [{**tree[0], "size": size["now"]}] if path.endswith("main") else said
         ),
     )
+    monkeypatch.setattr(model_hub, "_file_head", lambda repo, path: b"")
     assert model_hub.repository("a/Guardian-GGUF")["cannot_chat"].startswith("These files are only")
     model_hub.clear_cache()
     size["now"] = 700_000_000  # a model that somebody packed without that
