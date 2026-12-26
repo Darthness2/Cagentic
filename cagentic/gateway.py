@@ -948,6 +948,7 @@ class Gateway:
             on_ready=self._choose_if_first,
             ensure_ollama=self._ensure_ollama_running,
             unused=self._memory_unused,
+            first=lambda: not self._model_spec,
             closes="Cagentic",
         )
         self.pulls.recall()

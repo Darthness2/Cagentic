@@ -3362,6 +3362,32 @@ def test_the_check_after_a_download_makes_way_for_whoever_needs_a_model(gateway,
     assert stopped == [True]
 
 
+@pytest.mark.parametrize("chosen", ["", "ollama:x"])
+def test_a_first_model_is_tried_out_for_a_moment_only(gateway, monkeypatch, chosen):
+    # With no other model the first message waits for this one. A big one was read from the disk to
+    # its end to try it out, then thrown out of memory, and then loaded again for the message.
+    from cagentic import gateway as gateway_module
+
+    name, clock, stopped = "hf.co/a/b:Q4_K_M", SimpleNamespace(now=1000.0), []
+    client = _Downloaded(name)
+    monkeypatch.setattr(model_hub._UntilNeeded, "LOOK_EVERY", 0.0)
+    monkeypatch.setattr(model_hub._UntilNeeded, "_clock", lambda _self: clock.now)
+    monkeypatch.setattr(gateway_module, "_build_client", lambda *_a: client)
+    monkeypatch.setattr(gateway_module.ollama_support, "why_not", lambda *_a: "")
+    monkeypatch.setattr(gateway, "memory_status", lambda: {"models": []})
+    monkeypatch.setattr(gateway, "_model_spec", chosen)
+
+    def load_check(_model, cancel):
+        for seconds in (5, 60):
+            clock.now += seconds
+            stopped.append(cancel.is_set())
+        return None
+
+    client.load_check = load_check
+    assert gateway.pulls._load_check(name, threading.Event()) is None
+    assert stopped == [False, not chosen]
+
+
 def test_a_download_ollama_could_not_run_before_is_asked_about_first(gateway, monkeypatch):
     # Hours of downloading, "Ollama can't run it", Delete, and a week later the same again.
     from cagentic import gateway as gateway_module

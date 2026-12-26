@@ -3651,19 +3651,31 @@ class PullManager:
 
 
 class _UntilNeeded:
-    """The cancel of a check that also ends it when somebody needs the memory it takes."""
+    """The cancel of a check that also ends it when somebody needs the memory it takes.
+
+    A *first* model is what the person waits for, so it is tried out for a moment only: what can't
+    run says so at once or nearly, and a big one that can was read from the disk twice.
+    """
 
     LOOK_EVERY = 0.5
+    MOMENT = 8.0
 
-    def __init__(self, cancel: threading.Event, unused: Callable[[], bool]) -> None:
-        self._cancel, self._unused, self._looked = cancel, unused, time.monotonic()
+    def __init__(
+        self, cancel: threading.Event, unused: Callable[[], bool], first: bool = False
+    ) -> None:
+        self._cancel, self._unused, self._first = cancel, unused, first
+        self._began = self._looked = self._clock()
+
+    def _clock(self) -> float:
+        return time.monotonic()
 
     def is_set(self) -> bool:
-        if self._cancel.is_set():
+        now = self._clock()
+        if self._cancel.is_set() or self._first and now - self._began > self.MOMENT:
             return True
-        if time.monotonic() - self._looked < self.LOOK_EVERY:
+        if now - self._looked < self.LOOK_EVERY:
             return False
-        self._looked = time.monotonic()
+        self._looked = now
         return not self._unused()
 
 
@@ -3674,6 +3686,7 @@ def ollama_downloads(
     on_ready: Callable[[str], None] | None = None,
     ensure_ollama: Callable[[], str] | None = None,
     unused: Callable[[str], bool] | None = None,
+    first: Callable[[], bool] = lambda: False,
     closes: str = "its terminal",
 ) -> PullManager:
     """The downloads of the Ollama that *client* returns, with all the help they get.
@@ -3682,7 +3695,8 @@ def ollama_downloads(
     together for themselves, and each lacked something the others had learned.
 
     `unused(model)` says whether nothing but *model* is in memory, and nobody waits for one. A
-    model is only loaded to see that it runs while that holds.
+    model is only loaded to see that it runs while that holds, and for a moment only when it is the
+    `first()` one, which somebody is waiting for.
     *closes* is what somebody closed when a download didn't finish because of that.
     """
     from . import model_memory, ollama_support, split_models  # the last two import this module
@@ -3703,7 +3717,7 @@ def ollama_downloads(
         # background cost people the model they were chatting with. When something is in memory the
         # question stays open: whoever chooses the model has it loaded, and is told then.
         if not problem and pull_key(name).startswith("hf.co/") and free(""):
-            problem = ollama.load_check(name, _UntilNeeded(cancel, lambda: free(name)))
+            problem = ollama.load_check(name, _UntilNeeded(cancel, lambda: free(name), first()))
             if problem == "":
                 ollama_support.remember_failure(ollama, name, None)
         if problem:
