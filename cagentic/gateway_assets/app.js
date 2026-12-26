@@ -4794,10 +4794,16 @@ function memRow(name){ return mem.rows.get(memKey(name)); }
 function isBig(name){ return /^magnitude:/.test(name||''); }
 function memCan(name){ return isBig(name)?mem.big:mem.available||mem.ollama==='starting'||!!memRow(name); }
 function memSince(name){ return mem.since.get(memKey(name))||0; }
+// What a load waits for. The message that waits for it hears of a change before the list does.
+function loadHeldBy(spec){
+  return wait.told&&wait.phase==='loading'&&wait.spec===spec?wait.waitsFor:(memRow(spec)||{}).waits_for||'';
+}
 // Since when, for the header and for the message that waits for it: they stood there with 7 and 8 seconds.
+// "Loading Qwen3 into memory 1m 21s" had waited for the end of another answer for a minute of that.
 function loadSince(spec){
   const at=[memSince(spec),wait.phase==='loading'&&wait.spec===spec?wait.since:0].filter(Boolean);
-  return at.length?Math.min(...at):0;
+  if(!at.length||loadHeldBy(spec)) return at.length?Math.min(...at):0;
+  return Math.max(Math.min(...at),loadHeld.get(mbKey(spec))||0,loadHeld.get(memKey(spec))||0);
 }
 // -- what the model in use is doing --
 // The dot beside its name was green whenever this page could reach Cagentic: with the model not
@@ -4818,7 +4824,8 @@ function modelState(spec){
   const silent=ollamaSilent()&&!isBig(spec)&&!state.busy, old=row&&(row.state==='loaded'?silent:row.state==='error'&&waited);
   // Nothing is wrong with a model that Ollama wasn't there to load.
   if(row&&!old&&row.code==='not_running'&&ollamaOff()&&!isBig(spec)) return {kind:'off'};
-  if(row&&!old&&/^(loading|unloading|loaded|error)$/.test(row.state)) return {kind:row.state,row,since:loadSince(spec)};
+  if(row&&!old&&/^(loading|unloading|loaded|error)$/.test(row.state))
+    return {kind:row.state,row:row.state==='loading'?{...row,waits_for:loadHeldBy(spec)}:row,since:loadSince(spec)};
   // A message loads its model too, and Ollama says nothing about that until it is done.
   if(waited) return {kind:'loading',row:{waits_for:wait.waitsFor},since:loadSince(spec)};
   if(mem.ollama==='starting'&&!isBig(spec)) return {kind:'starting'};
