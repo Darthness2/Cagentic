@@ -28,6 +28,7 @@ The trades made here:
 from __future__ import annotations
 
 import difflib
+import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ from . import (
     local_models,
     magnitude,
     model_hub,
+    model_names,
     ollama_support,
     terminal_models,
     ui,
@@ -145,9 +147,7 @@ def _model(
     notes: tuple[str, ...] = (),
     row: dict | None = None,
 ) -> Model:
-    from .gateway import model_display_name
-
-    name, owner = model_display_name(spec)
+    name, owner = display_name(spec, ()), model_names.parts(spec).owner
     facts = " · ".join(filter(None, [owner, params, quant, size_text(size), where]))
     return Model(spec, name, facts, cant=cant, notes=notes, row=row or {})
 
@@ -348,6 +348,11 @@ def _wake_magnitude() -> None:
 # --------------------------------------------------------------------- naming one ----
 
 
+def _spaced(name: str) -> str:
+    """A name without what somebody leaves out or swaps: "Qwen3 8B", "qwen3:8b" and "qwen3-8b"."""
+    return re.sub(r"[-_:\s]+", " ", name).strip().casefold()
+
+
 def find(typed: str, models: list[Model]) -> list[Model]:
     """The models a name can mean: one when it is clear, more when it isn't, or none.
 
@@ -360,7 +365,7 @@ def find(typed: str, models: list[Model]) -> list[Model]:
     if name != text:  # it said which provider
         models = [m for m in models if parse_model(m.spec)[0] == provider]
     whole = [m for m in models if model_key(parse_model(m.spec)[1]) == model_key(name)]
-    whole = whole or [m for m in models if m.name.casefold() == name.casefold()]
+    whole = whole or [m for m in models if _spaced(m.name) == _spaced(name)]
     if whole:
         return whole[:1]
     words = name.casefold().split()
@@ -465,10 +470,13 @@ def _names(models: list[Model], lead: str, limit: int = 6) -> str:
 def _not_installed(typed: str, models: list[Model]) -> Unusable:
     provider, name = parse_model(clean_model_name(typed))
     message = f"{name if provider == 'ollama' else display_name(typed)} isn't installed."
+    # By what it is called and by what is typed for it: "Phi 4 14B" and "phi4:14b".
+    names = {
+        _spaced(said): m for m in models if not m.cant for said in (m.name, parse_model(m.spec)[1])
+    }
     # Wide enough for a slip of the finger, and too narrow to offer 8b for 14b.
-    names = {m.name.casefold(): m.name for m in models if not m.cant}
-    near = difflib.get_close_matches(name.casefold(), names, n=1, cutoff=0.85)
-    meant = next((m for m in models if near and m.name == names[near[0]]), None)
+    near = difflib.get_close_matches(_spaced(name), names, n=1, cutoff=0.85)
+    meant = names[near[0]] if near else None
     if meant:
         message += f" Did you mean {meant.name}?"
     # A single word is somebody looking for an installed model, unless it names one of Ollama's.

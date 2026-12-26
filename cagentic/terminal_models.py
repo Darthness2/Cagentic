@@ -34,6 +34,7 @@ from . import (
     magnitude,
     model_hub,
     model_memory,
+    model_names,
     ollama_support,
     tuning,
     typeahead,
@@ -54,34 +55,22 @@ EMBEDS = "It only makes embeddings, which are for searching, so it can't chat."
 
 
 def display_name(spec: str, others: Iterable[str] | None = None) -> str:
-    """What a model is called here: "Qwen3-0.6B" for `hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M`.
+    """What a model is called here: "Qwen3 0.6B" for `hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M`.
 
-    With another build of it among *others* it is "Qwen3-0.6B (Q4_K_M)", as in the app. Those are
+    With another build of it among *others* it is "Qwen3 0.6B (Q4_K_M)", as in the app. Those are
     the models that were last seen on this computer, unless somebody has a list at hand.
     """
-    from .gateway import model_display_name
-
     if others is None:
         others = [m for group in list_all_models({}, cached_only=True).values() for m in group]
-    name, owner = model_display_name(spec)
-    key = model_memory.model_key(spec)
-    twins = [
-        other
-        for other in others
-        if model_display_name(other)[0] == name and model_memory.model_key(other) != key
-    ]
-    if not twins:
-        return name
-    build = _build_of(spec)
-    apart = [build, owner if any(_build_of(other) == build for other in twins) else ""]
-    return f"{name} ({', '.join(filter(None, apart))})" if any(apart) else name
+    return model_names.title(spec, others)
 
 
-def _build_of(spec: str) -> str:
-    """Which build of a model a name means: "Q4_K_M"."""
-    if local_models.is_big(spec):
-        return model_hub.quant_of(spec.rsplit("/", 1)[-1])
-    return spec.rpartition("/")[2].partition(":")[2]
+def name_to_type(spec: str) -> str:
+    """What to type for a model: "llama3.2:3b" as it is, and what it is called for the 80 letters of
+    a Hugging Face file, which `/model` takes as well."""
+    if "/" in spec or local_models.is_big(spec):
+        return display_name(spec)
+    return spec.removesuffix(":latest")
 
 
 def size_text(size: float) -> str:
@@ -630,7 +619,7 @@ class Engines:
             self._stop(model)
         row = self._row(model) or row
         if row["state"] == "error" and "file does not exist" in row["detail"]:
-            raise NoSuchModel(f"There is no {display_name(model)} to download.")
+            raise NoSuchModel(f"There is no {model} to download.")
         self._say_how_it_ended(row)
         if row["state"] == "done" and row["warning"]:
             self._offer_to_delete(row)

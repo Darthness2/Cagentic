@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from cagentic import model_names
 from cagentic.engine import QueryEngine, normalize_messages_for_api
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient
@@ -125,6 +126,78 @@ def test_two_builds_of_one_model_can_be_told_apart() -> None:
         "Qwen4 35B A3B (Q4_K_M, unsloth)",
         "Qwen4 35B A3B (Q4_K_M, bartowski)",
     ]
+    # Two rows of the menu read the same, letter for letter.
+    assert titles("qwen3:8b", "qwen3-8b:latest", installed=("qwen3:8b", "qwen3-8b:latest")) == [
+        "Qwen3 8B (qwen3:8b)",
+        "Qwen3 8B (qwen3-8b)",
+    ]
+
+
+# As the two engines, Hugging Face, OpenAI, Anthropic and the services in their place spell names.
+_SPELLINGS = [
+    *("qwen4:35b-a3b", "ollama:qwen4:35b-a3b", "llama3.2", "llama3.2:latest", "gemma4:e4b-it-qat"),
+    *("llama3.1:8b-instruct-q4_K_M", "llama3.2:3b-text-fp16", "mixtral:8x7b", "command-r7b"),
+    *("phi4-mini-reasoning:3.8b", "deepseek-coder-v2:16b", "gpt-oss:120b-cloud", "me/my-model:v2"),
+    *(
+        "registry.ollama.ai/library/qwen3:8b",
+        "localhost:5000/me/qwen3:8b",
+        "rnj-1:8b",
+        "constructor:7b",
+    ),
+    *("hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL", "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XXS"),
+    *("hf.co/x/Some_Model-1.5B-GGUF:IQ4_XS", "hf.co/x/model-BF16-GGUF:BF16", "hf.co/x/y:MXFP4_MOE"),
+    *("huggingface.co/ggml-org/SmolVLM-256M-Instruct-GGUF:Q8_0", "hf.co/odd", "hf.co/a/b/c:Q4_0"),
+    *("hf.co/bartowski/Qwen_Qwen3-0.6B-GGUF:Q4_K_M", "hf.co/mradermacher/Foo-7B-i1-GGUF:i1-Q4_K_M"),
+    *(
+        "hf.co/Triangle104/Foo-7B-Instruct-Q4_K_M-GGUF",
+        "hf.co/Triangle104/Foo-7B-Q5_K_M-GGUF:Q5_K_M",
+    ),
+    "hf.co/DavidAU/Llama-3.2-8X3B-MOE-Dark-Champion-Instruct-uncensored-abliterated-18.4B-GGUF:Q8_0",
+    "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf",
+    "magnitude:hf:unsloth/GLM-5-GGUF/UD-Q2_K_XL/GLM-5-UD-Q2_K_XL-00001-of-00007.gguf",
+    *("magnitude:hf:a/b", "magnitude:local:My model:ab12", "magnitude:local:qwen3-8b-q4_0:ab12"),
+    *("anthropic:claude-haiku-4-5-20251001", "anthropic:claude-3-5-sonnet-latest", "openai:o3"),
+    *("openai:gpt-4.1-nano-2025-04-14", "openai:chatgpt-4o-latest", "openai:gpt-5.5-codex-mini"),
+    *("openai:qwen/qwen3-8b", "openai:anthropic/claude-opus-4.6", "openai:qwen3-8b@q4_k_m"),
+    *("openai:/models/qwen3 8b.gguf", "openai:C:\\models\\qwen3-8b-q4_k_m.gguf", "openai:/a/"),
+    *(
+        "\u0646\u0645\u0648\u0630\u062c-\u0639\u0631\u0628\u064a:7b",
+        "\u6a21\u578b-7b",
+        "\u00fcber-\u00e4hnlich:7b",
+    ),
+    *("---", "a__b", "7b", "Q4_K_M", "it", "latest", "openai:", "magnitude:", "hf.co/", " ", ""),
+]
+
+
+@needs_node
+def test_the_page_and_the_gateway_call_a_model_the_same() -> None:
+    """ "Loading SmolLM2-135M-Instruct was cancelled, so there is no answer." stood under a header
+    that says "SmolLM2 135M Instruct": the page and Python each had a way to name a model."""
+    # Alone, with the others beside them, and with another build of the same one.
+    builds = [f"{s}-q8_0" for s in _SPELLINGS if s and not s.startswith("magnitude:")]
+    for known in ([], _SPELLINGS, builds):
+        ours = [model_names.title(spec, known) for spec in _SPELLINGS]
+        theirs = titles(*_SPELLINGS, installed=tuple(known))
+        assert dict(zip(_SPELLINGS, ours)) == dict(zip(_SPELLINGS, theirs))
+    who = page(
+        f"{json.dumps(_SPELLINGS)}.map(s=>[modelParts(s).owner, modelParts(s).build])", *_NAMING
+    )
+    assert [[p.owner, p.build] for p in map(model_names.parts, _SPELLINGS)] == who
+
+
+@needs_node
+def test_a_name_is_read_right_however_it_is_put_together() -> None:
+    """ "Foo 7B Instruct Q4 K M" for a repository made by Hugging Face's own converter, "Qwen3
+    8b@q4 K M" for one of LM Studio's, and "function Object() { [native code] } 7B"."""
+    names = {
+        "hf.co/Triangle104/Foo-7B-Instruct-Q4_K_M-GGUF:Q4_K_M": "Foo 7B Instruct",
+        "hf.co/x/Foo-7B-IQ4_XS-GGUF": "Foo 7B",
+        "openai:qwen3-8b@q4_k_m": "Qwen3 8B",
+        "constructor:7b": "Constructor 7B",
+        "lfm2.5:8b": "LFM2.5 8B",  # as Hugging Face's copy of it reads
+        "gemma4:12b-it-qat": "Gemma 4 12B QAT",
+    }
+    assert dict(zip(names, titles(*names))) == names
 
 
 @needs_node

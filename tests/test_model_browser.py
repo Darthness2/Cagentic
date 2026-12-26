@@ -2893,7 +2893,11 @@ def test_the_model_command_knows_the_models_of_the_menu(gateway, installed, monk
 
     several = gateway.handle_cmd("model", "qwen")
     assert not several["ok"] and several["models"] == ["qwen3:latest", "qwen3:8b"]
-    assert "Type more of the name" in several["text"] and "3. qwen3:8b" in several["text"]
+    assert "Type more of the name" in several["text"] and "3. Qwen3 8B" in several["text"]
+    # Named as the menu names them, and by that name they are found.
+    assert "2. Qwen3\n  3. Qwen3 8B" in gateway.handle_cmd("models")["text"]
+    assert chosen("Qwen3 8B") == "qwen3:8b" and chosen("Llama 3.2 3B") == "llama3.2:3b"
+    assert "Llama 3.2 3B" in gateway.handle_cmd("model")["text"]
     assert "isn't on this computer" in gateway.handle_cmd("model", "mistral")["text"]
     assert "no model 9" in gateway.handle_cmd("model", "9")["text"]
     assert gateway._model_spec == "llama3.2:3b"

@@ -55,6 +55,7 @@ from . import (
     magnitude,
     model_hub,
     model_memory,
+    model_names,
     ollama_support,
     paired_devices,
     permissions,
@@ -257,33 +258,6 @@ _MODEL_GROUP_LABELS = (
     ("anthropic", "Anthropic"),
 )
 _HF_PREFIXES = ("hf.co/", "huggingface.co/")
-
-
-def model_display_name(spec: str) -> tuple[str, str]:
-    """What the picker shows for a model spec: ``(name, owner)``.
-
-    A provider prefix is dropped because the group heading already says it. A Hugging Face tag
-    (`hf.co/<owner>/<repo>-GGUF:<quant>`) is named by its repository, with the owner returned
-    separately: the full tag is too long for a menu row and its quantization is shown as a
-    fact beside the name. Anything that doesn't have that shape is shown as it is spelled.
-    """
-    name = re.sub(r"^(anthropic|openai|ollama):", "", spec or "")
-    if name.startswith("magnitude:"):
-        # `hf:<owner>/<repo>/<file>.gguf` or `local:<label>:<hash>`. The first is named like the
-        # same repository in Ollama, below.
-        repo = local_models.hub_parts(name)[0]
-        if not repo:
-            return name.split(":", 2)[-1].rsplit(":", 1)[0], ""
-        name = f"hf.co/{repo}"
-    for prefix in _HF_PREFIXES:
-        if name.startswith(prefix):
-            parts = name[len(prefix) :].split("/")
-            if len(parts) != 2 or not all(parts):
-                return name, ""
-            repo = parts[1].split(":", 1)[0]
-            repo = re.sub(r"[-_.]gguf$", "", repo, flags=re.IGNORECASE) or repo
-            return repo, parts[0]
-    return name, ""
 
 
 def ollama_address(typed: str) -> str:
@@ -3002,7 +2976,7 @@ class Gateway:
         if time.time() - self._routine_waits.setdefault(routine, time.time()) < ROUTINE_PATIENCE:
             return False
         del self._routine_waits[routine]
-        there, wanted = (model_display_name(m)[0] for m in (inside[0]["name"], spec))
+        there, wanted = map(self._called, (inside[0]["name"], spec))
         raise routine_agent.RoutineFailed(
             f"{there} stayed in memory, so {wanted} wasn't loaded for it."
         )
@@ -3418,17 +3392,17 @@ class Gateway:
             specs[prefix if prefix in specs else "local"].insert(0, current)
 
         groups = []
+        everything = [spec for group in specs.values() for spec in group]
         for group_id, label in _MODEL_GROUP_LABELS:
             rows = []
             for spec in specs[group_id]:
-                name, owner = model_display_name(spec)
                 bare = re.sub(r"^ollama:", "", spec)
                 known = facts.get(bare) or {}
                 rows.append(
                     {
                         "spec": spec,
-                        "name": name,
-                        "owner": owner,
+                        "name": model_names.title(spec, everything),
+                        "owner": model_names.parts(spec).owner,
                         "source": "huggingface"
                         if bare.startswith((*_HF_PREFIXES, "magnitude:hf:"))
                         else group_id
@@ -3853,6 +3827,11 @@ class Gateway:
             return spec
         key = self._model_id(spec)
         return next((name for name in names if self._model_id(name) == key), spec)
+
+    def _called(self, spec: str) -> str:
+        """*spec* as the page names it: with its build while another build of it is here too."""
+        here = [m for group in _all_models(self.config, cached_only=True).values() for m in group]
+        return model_names.title(spec, [*here, *(row["model"] for row in self.list_pulls())])
 
     @staticmethod
     def _model_id(spec: str) -> str:
@@ -4962,13 +4941,13 @@ class Gateway:
             return client_problem(provider, exc, self.config)
         if provider in CLOUD:
             return ""
-        name, key = model_display_name(spec)[0], self._model_id(spec)
+        name, key = self._called(spec), self._model_id(spec)
         found = _on_this_computer(self.config, patience=self.GLANCE)
         listed = {self._model_id(m["name"]): m for m in (*found.ollama, *found.magnitude)}
         if key in listed:
             if not can_chat(listed[key]):
                 return f"{name} is made for searching texts, so it can't chat."
-            return re.sub(r"^It\b", name, str(listed[key].get("unsupported") or ""))
+            return re.sub(r"^It\b", lambda _: name, str(listed[key].get("unsupported") or ""))
         if not self._is_gone(spec, set(), ollama_answered=not found.problem):
             return ""
         arriving = [row["model"] for row in self.list_pulls() if row["state"] == "running"]
@@ -5617,7 +5596,7 @@ class Gateway:
 
         def tell(state: str, waits_for: str = "", size: int = 0) -> None:
             nonlocal told
-            name = model_display_name(spec)[0]
+            name = self._called(spec)
             now: dict[str, Any] = {"state": state, "waits_for": waits_for, "model": spec}
             now["name"] = name
             now["size"] = size or (told.get("size", 0) if told.get("model") == spec else 0)
@@ -5660,7 +5639,7 @@ class Gateway:
                     raise _NoReply(row["error"], row["code"])
                 if waiting and known and not row:
                     if self._memory_of(spec).was_cancelled(_parse_model(spec)[1]):
-                        name = model_display_name(spec)[0]
+                        name = self._called(spec)
                         raise _NoReply(f"Loading {name} was cancelled, so there is no answer.")
                     if pushed_out:
                         break  # its engine keeps a model for as long as it answers, so just ask
@@ -5929,17 +5908,18 @@ class Gateway:
         groups = self.model_catalog()["groups"]
         rows = [Model(m["spec"], m["name"], m["owner"]) for g in groups for m in g["models"]]
         if typed == "":
-            return {"ok": True, "text": f"This chat is with {self._model_spec or 'no model yet'}."}
+            chosen = self._called(self._model_spec) if self._model_spec else "no model yet"
+            return {"ok": True, "text": f"This chat is with {chosen}."}
 
         def lines(shown: list[Model]) -> list[str]:
             return [
-                f"  {rows.index(m) + 1}. {m.spec}" + ("  (active)" if m.spec == current else "")
+                f"  {rows.index(m) + 1}. {m.name}" + ("  (selected)" if m.spec == current else "")
                 for m in shown
             ]
 
         current = self._as_listed(self._model_spec)
         if typed is None:
-            text = "\n".join(["available models:", *lines(rows)]) if rows else "no models yet"
+            text = "\n".join(["Models you can use:", *lines(rows)]) if rows else "No models yet."
             return {"ok": True, "text": text, "models": [m.spec for m in rows]}
         number = typed.removeprefix("#")
         if number.isdecimal():
@@ -5959,7 +5939,7 @@ class Gateway:
         result = self.set_model(spec)
         if "error" in result:
             return {"ok": False, "text": result["error"]}
-        name = model_display_name(result["model"])[0]
+        name = self._called(result["model"])
         return {"ok": True, "text": f"{name} answers from here on.", "model": result["model"]}
 
     def _handle_cmd(self, cmd: str, arg1: str = "", arg2: str = "") -> dict:
