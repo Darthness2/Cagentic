@@ -19,10 +19,11 @@ from pathlib import Path
 
 import pytest
 
-from cagentic import cli, sessions, storage
+from cagentic import cli, projects, sessions, storage
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
+from cagentic.tasks import TaskGraph
 
 
 class ScriptedClient:
@@ -843,3 +844,24 @@ def test_a_chat_whose_file_is_locked_is_not_half_deleted(home, monkeypatch):
 
     assert "Another program" in result["error"]
     assert said(chat_id) == ["one", "1"]
+
+
+def test_a_project_or_a_task_whose_file_is_locked_is_not_half_deleted(home, monkeypatch):
+    """Gone from the list, with its file left behind, it was imported again at the next start."""
+    gw = make_gateway(home)
+    project = projects.create("Paint")["id"]
+    graph = TaskGraph()
+    task = graph.create("Buy a brush").id
+
+    def locked(*_args, **_kwargs):
+        raise PermissionError("in use by another process")
+
+    monkeypatch.setattr(projects.Path, "unlink", locked)
+    assert "Another program" in gw.delete_project(project)["error"]
+    assert not graph.delete(task)
+    assert projects.load(project) and graph.get(task)
+    monkeypatch.undo()
+    os.environ["XDG_CONFIG_HOME"] = str(home / "config")
+    assert "error" not in gw.delete_project(project) and graph.delete(task)
+    storage._MIGRATED.clear()  # as after a restart
+    assert not projects.list_all() and not TaskGraph().list()

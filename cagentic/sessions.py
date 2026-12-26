@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from . import projects, reasoning, storage
-from .config import config_dir
+from .config import _patiently, config_dir
 from .fmt import fmt_ago
 from .services import transcript
 from .services.compact import is_turn_start
@@ -198,7 +198,7 @@ def _write_file(p: Path, session: dict) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_name, p)
+        _patiently(lambda: os.replace(tmp_name, p))
     except OSError:
         logger.warning("session file not written: %s", p, exc_info=True)
         try:
@@ -337,7 +337,7 @@ def delete(session_id: str) -> bool:
     # The file first: were it left behind (Windows won't delete one that is open elsewhere), the
     # next start would import it again and the deleted chat would be back.
     existed = p.exists()
-    p.unlink(missing_ok=True)
+    _patiently(lambda: p.unlink(missing_ok=True))
     # The engine's own log of the chat holds every word of it.
     transcript.forget(session_id)
     return storage.delete("sessions", session_id) or existed

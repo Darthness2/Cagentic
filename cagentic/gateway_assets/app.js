@@ -3683,7 +3683,7 @@ document.addEventListener('click',e=>{
           const r=await api('/api/projects/delete',{id:projId});
           state.projects=r.projects; state.activeProjectId=null; renderSessions();
           toast('Project deleted');
-        }catch(e){ toast('Couldn’t delete the project. Try again.',true); }
+        }catch(e){ toast(e.message||'Couldn’t delete the project. Try again.',true); }
       },{title:'Delete \u201c'+(p?p.name:'this project')+'\u201d?',ok:'Delete project'});
     }
     else if(action==='proj-config'){ showProjectConfig(projId); }

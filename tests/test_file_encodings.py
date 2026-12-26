@@ -158,6 +158,32 @@ def test_a_hidden_file_can_be_changed_on_windows(ctx, monkeypatch):
     assert path.read_bytes() == b"MODE=two\n"
 
 
+def test_a_file_that_another_program_opens_for_a_moment_is_still_changed(ctx, monkeypatch):
+    """OneDrive and virus scanners look at a file that was just saved, and Windows lets nobody
+    write it meanwhile: the model's second edit of a file failed, and it told the person to close
+    a program that nobody had opened."""
+    monkeypatch.setattr(text_files, "_IN_USE", (0.01, 0.01, 0.01))
+    path = ctx.root / "notes.txt"
+    path.write_bytes(b"one\n")
+    refusals = ["OneDrive", "OneDrive"]
+    really = open
+
+    def held(file, mode="r", *args, **kwargs):
+        if "+" in mode and str(file).endswith("notes.txt") and refusals:
+            refusals.pop()
+            raise PermissionError(13, "Permission denied", str(file))
+        return really(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", held)
+    text_files.save(path, "two\n")
+    assert path.read_bytes() == b"two\n" and not refusals
+    refusals += ["Word"] * 9  # one that keeps it is still said
+    with pytest.raises(PermissionError):
+        text_files.save(path, "three\n")
+    monkeypatch.undo()
+    assert path.read_bytes() == b"two\n"
+
+
 def test_a_file_is_changed_in_place(ctx, tmp_path):
     """A shorter text leaves nothing of the longer one, and a link stays a link."""
     path = ctx.root / "real.txt"

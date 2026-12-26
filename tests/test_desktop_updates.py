@@ -489,6 +489,17 @@ def test_update_and_restart_downloads_runs_the_installer_then_quits(monkeypatch,
     assert steps[-1] == "restarting" and "downloading" in steps
 
 
+def test_an_installer_that_windows_does_not_start_is_said(monkeypatch, tmp_path):
+    """The card said only that something went wrong, and to look into the log."""
+
+    def refused(*_args, **_kwargs):
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(updater.subprocess, "Popen", refused)
+    with pytest.raises(updater.UpdateError, match="virus scanner"):
+        updater.launch_installer(tmp_path / "Cagentic-Setup.exe")
+
+
 def test_a_failed_install_shows_try_again_and_does_not_quit(monkeypatch):
     update = updater.parse_manifest(signed(), KEY)
 

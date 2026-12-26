@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import __version__, ed25519
+from .config import _patiently
 
 _log = logging.getLogger("cagentic.updater")
 
@@ -347,7 +348,7 @@ def download(
         _log.warning("the update has %s bytes, %s", done, digest.hexdigest())
         partial.unlink(missing_ok=True)
         raise UpdateError(DAMAGED)
-    os.replace(partial, target)
+    _patiently(lambda: os.replace(partial, target))  # a virus scanner looks at each new program
     return target
 
 
@@ -379,9 +380,16 @@ def launch_installer(installer: Path) -> None:
     flags = 0
     for name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP"):
         flags |= getattr(subprocess, name, 0)
-    started = subprocess.Popen(  # noqa: S603 - verified above
-        installer_command(installer), close_fds=True, creationflags=flags
-    )
+    command = installer_command(installer)
+    try:
+        started = _patiently(
+            lambda: subprocess.Popen(command, close_fds=True, creationflags=flags)  # noqa: S603
+        )
+    except OSError as exc:
+        _log.warning("the installer didn't start", exc_info=True)
+        raise UpdateError(
+            "Windows didn't let the installer start. That may be your virus scanner."
+        ) from exc
     try:
         code = started.wait(INSTALLER_LOOK)
     except subprocess.TimeoutExpired:

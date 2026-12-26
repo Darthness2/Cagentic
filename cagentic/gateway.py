@@ -3315,7 +3315,11 @@ class Gateway:
         return {"project": proj, "projects": self.list_projects()}
 
     def delete_project(self, project_id: str) -> dict:
-        projects.delete(project_id)
+        try:
+            projects.delete(project_id)
+        except OSError:
+            _log.warning("could not delete project %s", project_id, exc_info=True)
+            return {"error": "Another program is using its file. Try again in a moment."}
         self._apply_project_texts()
         return {"projects": self.list_projects()}
 

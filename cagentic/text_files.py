@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import codecs
 import locale
+import os
+import time
 from pathlib import Path
 from typing import Iterator, NamedTuple
 
@@ -168,6 +170,11 @@ def save(path: Path, text: str, encoding: Encoding | None = None) -> str:
     return note
 
 
+# On Windows another program's open file can't be written. OneDrive and virus scanners open each one
+# that was just saved, for a moment, and that is when a model changes it for the second time.
+_IN_USE = (0.05, 0.15, 0.4) if os.name == "nt" else ()
+
+
 def _put(path: Path, data: bytes, exists: bool) -> None:
     """Write into the file itself, not into a new one that takes its place: that keeps links,
     permissions and what an editor has open.
@@ -175,6 +182,13 @@ def _put(path: Path, data: bytes, exists: bool) -> None:
     Windows refuses "wb" for a hidden file, and on a drive shared by a NAS or a Linux server every
     file whose name starts with a dot (.env, .gitignore) is hidden.
     """
-    with open(path, "r+b" if exists else "wb") as f:
-        f.write(data)
-        f.truncate()
+    for wait in (*_IN_USE, None):
+        try:
+            with open(path, "r+b" if exists else "wb") as f:
+                f.write(data)
+                f.truncate()
+            return
+        except PermissionError:
+            if wait is None:
+                raise
+            time.sleep(wait)

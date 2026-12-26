@@ -389,7 +389,7 @@ def save_prefs(prefs: dict) -> None:
             path = _desktop_dir() / "window.json"
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(prefs.copy(), indent=2), encoding="utf-8")
-            os.replace(tmp, path)
+            config._patiently(lambda: os.replace(tmp, path))
     except OSError:
         _log.debug("could not save window preferences", exc_info=True)
 

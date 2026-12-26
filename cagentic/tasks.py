@@ -18,7 +18,7 @@ from enum import Enum
 from pathlib import Path
 
 from . import storage, when
-from .config import config_dir
+from .config import _patiently, config_dir
 
 
 class TaskKind(str, Enum):
@@ -266,17 +266,18 @@ class TaskGraph:
         task = self.get(task_id)
         if not task:
             return False
-        deleted = storage.delete("tasks", task.id) if self._sqlite else False
         try:
-            self._path(task.id).unlink()
-            return True
+            _patiently(lambda: self._path(task.id).unlink(missing_ok=True))
         except OSError:
-            return deleted
+            return False  # it would be imported again, and the task back, at the next start
+        if self._sqlite:
+            storage.delete("tasks", task.id)
+        return True
 
     def _write(self, task: Task) -> None:
         p = self._path(task.id)
         tmp = p.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(task.to_dict(), indent=2), encoding="utf-8")
-        tmp.replace(p)
+        _patiently(lambda: tmp.replace(p))
         if self._sqlite:
             storage.put("tasks", task.id, task.to_dict(), task.updated_at)
