@@ -130,6 +130,7 @@ publishes a release.
 - **A step says what it was about and what came of it, once:** "Read notes.md · 5 lines", "Couldn't
   read plan.md · It isn't there". A command that ended in an error no longer gets a tick, and a
   step you said no to isn't told as if it had happened.
+- Why a step didn't work can be read to its last word. It ended in "…" with half of the window empty.
 - **Every step opens to what came of it:** what a command printed, the lines that changed in a file,
   what was found, the text of a page. All you could see before was one line, cut off.
 - **A file the model wrote stands at the end of the reply,** with Open and Show in folder. Open is

@@ -72,6 +72,7 @@ CASES: dict[str, list[tuple]] = {
     # A name the model knows from elsewhere: the card says run_bash, the call says bash.
     "alias": [("", "Running it.", [call("bash", command="touch new.txt")]), ("", "Ran.", [])],
     "prints": [("", "", [call("run_bash", command="echo hi")]), ("", "It said hi.", [])],
+    "misused": [("", "", [call("list_files", path=".")]), ("", "I couldn't look.", [])],
     "ask": [
         (
             "",
@@ -335,6 +336,17 @@ def test_what_was_remembered_is_said_and_can_be_taken_back(page, case, said, kep
     assert kept() == []
     live = page.evaluate(DUMP)
     assert "Undo" not in live and reloaded(page) == live
+
+
+def test_why_a_step_did_not_work_is_there_to_its_last_word(page) -> None:
+    """It had six tenths of its line, which is only as long as its words: "the wron…"."""
+    say(page, "misused")
+    finish(page)
+    assert page.inner_text(".tool-summary .tres") == "The model used this tool the wrong way"
+    for width in (1280, 360):
+        page.set_viewport_size({"width": width, "height": 800})
+        cut = "(said) => said.scrollWidth - said.clientWidth"
+        until(lambda: page.eval_on_selector(".tool-summary .tres", cut) <= 0)
 
 
 def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> None:

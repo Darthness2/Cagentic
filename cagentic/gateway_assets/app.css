@@ -3113,8 +3113,9 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .tsum, .tres { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tsum { flex: 0 1000 auto; font-weight: 400; color: var(--text-2); }
 .tsum.code { font: var(--fs-xs) var(--code); }
-/* What it was about gives way first: the end of a sentence says how it went. */
-.tres { flex: 0 1 auto; max-width: 60%; font-weight: 400; color: var(--text-dim); }
+/* What it was about gives way first: the end of a sentence says how it went. A share alone would be
+   one of the line, which is as long as its words, and cut them with room to spare. */
+.tres { flex: 0 1 auto; max-width: max(60%, 38em); font-weight: 400; color: var(--text-dim); }
 .tres:not(:empty)::before { content: "\00b7"; margin-right: var(--s-2); }
 /* A narrow screen gives it a line of its own when it needs one: cut off, nobody could read there why
    a step didn't work. The dot lies in the gap before it, so at the start of a line it is out of view. */
