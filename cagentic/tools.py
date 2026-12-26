@@ -1581,12 +1581,20 @@ def _calendar_items() -> _Items:
     ]
 
 
+def _mailbox_items() -> _Items:
+    return [
+        (c["id"], c["name"], f"{c['name']} (at {c['endpoint']})", True)
+        for c in _inbox.list_email_connections()
+    ]
+
+
 _KINDS: dict[str, Callable[[], _Items]] = {
     "reminder": _reminder_items,
     "goal": _goal_items,
     "event": _event_items,
     "routine": _routine_items,
     "calendar": _calendar_items,
+    "mailbox": _mailbox_items,
 }
 
 
@@ -1594,6 +1602,8 @@ def _kind_of(tool: str) -> str:
     """What a tool is about, as `_KINDS` has it."""
     if tool.startswith("calendar_connection_"):
         return "calendar"
+    if tool.startswith("email_connection_"):
+        return "mailbox"
     return tool.removeprefix("calendar_").split("_")[0]
 
 
@@ -1986,6 +1996,7 @@ def t_calendar_connection_create(args: dict, ctx: ToolContext) -> str:
             direction=args.get("direction") or None,
             auto_sync=bool(args.get("auto_sync", True)),
             sync_interval=args.get("sync_interval"),
+            insecure=ctx.insecure_ssl,
         )
     except ValueError as e:
         return f"ERROR: {str(e).rstrip('.')}. Nothing was connected."
@@ -2032,7 +2043,7 @@ def t_calendar_connection_sync(args: dict, ctx: ToolContext) -> str:
     if problem:
         return problem
     try:
-        result = _integrations.sync_connection(connection_id)
+        result = _integrations.sync_connection(connection_id, insecure=ctx.insecure_ssl)
     except ValueError as e:
         return f"ERROR: {e}"
     name = result["connection"]["name"]
@@ -2107,12 +2118,19 @@ def t_inbox_list(args: dict, ctx: ToolContext) -> str:
         include_archived=bool(args.get("include_archived", False)),
         limit=args.get("limit", 100),
     )
+    about = "".join(f"\n[{line}]" for line in _inbox.about_mail())
     if not items:
-        return "(inbox is empty)"
-    return "\n".join(
+        return "(inbox is empty)" + about
+    return "\n".join(_inbox_line(item) for item in items) + about
+
+
+def _inbox_line(item: dict) -> str:
+    came = item.get("kind") == "email" and item.get("received_at")
+    return (
         f"{item['id']}  [{item.get('status', 'new')}/{item.get('kind', 'item')}]  "
-        f"{item['title']}" + (f" — {item['sender']}" if item.get("sender") else "")
-        for item in items
+        f"{item['title']}"
+        + (f" — {item['sender']}" if item.get("sender") else "")
+        + (f" ({when.say(float(came))})" if came else "")
     )
 
 
@@ -2136,51 +2154,72 @@ def t_inbox_delete(args: dict, ctx: ToolContext) -> str:
     return "OK: deleted" if _inbox.delete_item(item_id) else f"ERROR: no inbox item {item_id}"
 
 
+_MAILBOX = ("username", "password", "host")
+
+
 def t_email_connection_create(args: dict, ctx: ToolContext) -> str:
-    if not args.get("name") or not args.get("host") or not args.get("username"):
-        return "ERROR: email_connection_create requires name, host, and username"
-    connection = _inbox.create_email_connection(
-        args["name"],
-        args["host"],
-        args["username"],
-        args.get("password", ""),
-        port=args.get("port", 993),
-        use_ssl=bool(args.get("use_ssl", True)),
-        folder=args.get("folder", "INBOX"),
-        auto_sync=bool(args.get("auto_sync", True)),
-        sync_interval=args.get("sync_interval", 900),
-    )
-    return f"OK: {connection['id']} — {connection['name']}"
+    try:
+        result = _inbox.connect(
+            *(str(args.get(key) or "") for key in _MAILBOX[:2]),
+            host=str(args.get("host") or ""),
+            name=str(args.get("name") or ""),
+            port=args.get("port"),
+            folder=str(args.get("folder") or ""),
+            auto_sync=bool(args.get("auto_sync", True)),
+            sync_interval=args.get("sync_interval"),
+            insecure=ctx.insecure_ssl,
+        )
+    except ValueError as e:
+        return f"ERROR: {str(e).rstrip('.')}. Nothing was connected."
+    made, shown = result["connection"], result["imported"] + result["updated"]
+    was = "read again" if result["again"] else "connected"
+    lines = [f"OK: {was} {made['name']}: {made['unread'] or 'nothing'} unread"]
+    if shown < made["unread"]:
+        lines.append(f"The newest {shown} are in the inbox.")
+    if made["auto_sync"]:
+        lines.append(f"It is read again every {made['sync_interval'] // 60} minutes.")
+    lines.append("Who wrote, when and about what is read, never the text of a mail.")
+    return "\n".join(lines)
 
 
 def t_email_connection_list(args: dict, ctx: ToolContext) -> str:
     connections = _inbox.list_email_connections()
     if not connections:
-        return "(no email connections)"
+        return "(no mailboxes are connected)"
     return "\n".join(
-        f"{item['id']}  [{item['status']}]  {item['name']}  {item['detail']}"
+        f"{item['id']}  {item['name']}  ({item['endpoint']}: {item['detail']})"
         for item in connections
     )
 
 
 def t_email_connection_sync(args: dict, ctx: ToolContext) -> str:
-    connection_id = str(args.get("id", ""))
-    if not connection_id:
-        return "ERROR: email_connection_sync requires 'id'"
-    result = _inbox.sync_email_connection(connection_id)
-    if not result.get("ok"):
-        return f"ERROR: {result.get('error', 'sync failed')}"
-    return f"OK: imported {result['imported']}, updated {result['updated']}"
+    connection_id, problem = _which("mailbox", args)
+    if problem:
+        return problem
+    try:
+        result = _inbox.sync_email_connection(connection_id, insecure=ctx.insecure_ssl)
+    except ValueError as e:
+        return f"ERROR: {e}"
+    if not result["ok"]:
+        return f"ERROR: {result['error']}"
+    made = result["connection"]
+    return f"OK: {made['name']}: {result['imported'] or 'nothing'} new, {made['unread']} unread"
 
 
 def t_email_connection_delete(args: dict, ctx: ToolContext) -> str:
-    connection_id = str(args.get("id", ""))
-    if not connection_id:
-        return "ERROR: email_connection_delete requires 'id'"
-    deleted = _inbox.delete_email_connection(
-        connection_id, remove_items=bool(args.get("remove_items", False))
+    connection_id, problem = _which("mailbox", args)
+    if problem:
+        return problem
+    # Its mails stayed behind by themselves: "new" for ever, with nothing to say they were read.
+    remove = args.get("remove_items") is not False
+    named = {c["id"]: c["name"] for c in _inbox.list_email_connections()}
+    if not _inbox.delete_email_connection(connection_id, remove_items=remove):
+        return f"ERROR: there is no mailbox '{connection_id}'"
+    what = "Its mails are gone from the inbox here" if remove else "Its mails stay in the inbox"
+    return (
+        f"OK: disconnected {named.get(connection_id, connection_id)}\n"
+        f"{what}. The mailbox itself is as it was."
     )
-    return "OK: deleted" if deleted else f"ERROR: no email connection {connection_id}"
 
 
 def _routine_line(routine: dict) -> str:
@@ -2394,6 +2433,9 @@ def call_problem(name: str, args: dict, ctx: ToolContext) -> str:
     name = TOOL_ALIASES.get(name.lower(), name)
     if name in ("calendar_event_update", "calendar_event_delete"):
         return _event_to_change(args)[1]
+    if name == "email_connection_create":
+        problem = _inbox.not_possible(*(str(args.get(key) or "") for key in _MAILBOX))
+        return f"ERROR: {problem}" if problem else ""
     if name != "mcp_call":
         return change_problem(name, args, ctx)
 
@@ -4682,21 +4724,29 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "email_connection_create",
-            "description": "Connect an email inbox over IMAP. Credentials remain local and sync fetches headers only.",
+            "description": (
+                "Connect the user's mailbox (IMAP), so that inbox_list shows their unread mail: who "
+                "wrote, when and about what, not the text. Needs their e-mail address and a "
+                "password. Gmail, iCloud and Yahoo want an app password, made on their website. "
+                "Outlook.com and Hotmail can't be connected."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string"},
-                    "host": {"type": "string"},
-                    "port": {"type": "integer"},
-                    "username": {"type": "string"},
+                    "username": {"type": "string", "description": "The e-mail address."},
                     "password": {"type": "string"},
-                    "use_ssl": {"type": "boolean"},
-                    "folder": {"type": "string"},
+                    "host": {
+                        "type": "string",
+                        "description": "The IMAP server. Found by the address, so only when the "
+                        "user names one.",
+                    },
+                    "port": {"type": "integer"},
+                    "name": {"type": "string", "description": "What to call it here."},
+                    "folder": {"type": "string", "description": "INBOX unless said otherwise."},
                     "auto_sync": {"type": "boolean"},
-                    "sync_interval": {"type": "integer"},
+                    "sync_interval": {"type": "integer", "description": "In seconds."},
                 },
-                "required": ["name", "host", "username"],
+                "required": ["username", "password"],
             },
         },
     },
@@ -4704,7 +4754,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "email_connection_list",
-            "description": "List email connections and sync state without exposing credentials.",
+            "description": "The mailboxes that are connected: their ids, how many mails are unread, and whether they can be read.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -4712,10 +4762,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "email_connection_sync",
-            "description": "Synchronize unread email headers from one IMAP connection now.",
+            "description": "Look into a connected mailbox now. It is done every 15 minutes by itself.",
             "parameters": {
                 "type": "object",
-                "properties": {"id": {"type": "string"}},
+                "properties": {"id": {"type": "string", "description": "Its id or its name."}},
                 "required": ["id"],
             },
         },
@@ -4724,12 +4774,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "email_connection_delete",
-            "description": "Delete an email connection, optionally removing its imported inbox items.",
+            "description": "Disconnect a mailbox. Its mails leave the inbox here; the mailbox itself isn't touched.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "id": {"type": "string"},
-                    "remove_items": {"type": "boolean"},
+                    "id": {"type": "string", "description": "Its id or its name."},
+                    "remove_items": {
+                        "type": "boolean",
+                        "description": "false keeps its mails in the inbox here.",
+                    },
                 },
                 "required": ["id"],
             },

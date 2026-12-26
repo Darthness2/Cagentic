@@ -211,6 +211,26 @@ def edit(
             db.execute(_UPSERT, (namespace, name, payload, updated_at))
 
 
+def amend(namespace: str, key: str, fields: dict, *, forget: tuple[str, ...] = ()) -> dict | None:
+    """Set some fields of a record and leave the others to whoever else changes them. None when it is
+    not there any more: what was still working on it wrote it back, and it had been deleted."""
+    after: list[dict] = []
+
+    def change(stored: str | None) -> list[tuple[str, str, float]]:
+        after.clear()
+        if stored is None:
+            return []
+        now = time.time()
+        item = {**json.loads(stored), **fields, "updated_at": now}
+        for name in forget:
+            item.pop(name, None)
+        after.append(item)
+        return [(key, json.dumps(item, ensure_ascii=False), now)]
+
+    edit(namespace, key, change)
+    return after[0] if after else None
+
+
 @_survives_damage
 def edit_all(
     namespace: str,

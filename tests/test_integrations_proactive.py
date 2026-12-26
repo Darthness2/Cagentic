@@ -186,6 +186,9 @@ class FakeIMAP:
         assert readonly is True
         return "OK", []
 
+    def response(self, code):
+        return code, [None]
+
     def uid(self, operation, *args):
         if operation == "search":
             return "OK", [b"41"]

@@ -63,7 +63,7 @@ class Problem(ValueError):
     """Why a calendar can't be read, in words for the person."""
 
 
-class _Stopped(Problem):
+class Stopped(Problem):
     """The person ended the reply this was for."""
 
     def __init__(self) -> None:
@@ -192,7 +192,7 @@ def create_connection(
 ) -> dict:
     """Note a calendar down. `connect` also looks whether it can be read."""
     address, its_user, its_password = _parted(url)
-    username, password = str(username or its_user), str(password or its_password)
+    username, password = str(username or its_user).strip(), clean(password or its_password)
     clean_kind = _kind(kind, address, password)
     if clean_kind not in KINDS:
         raise ValueError(f"a calendar is 'ical' (a feed) or 'caldav', not '{clean_kind}'")
@@ -226,7 +226,15 @@ def create_connection(
     return _public(connection)
 
 
-def connect(name: str, url: str, *, kind: str = "", session: Any = None, **more: Any) -> dict:
+def connect(
+    name: str,
+    url: str,
+    *,
+    kind: str = "",
+    session: Any = None,
+    insecure: bool = False,
+    **more: Any,
+) -> dict:
     """Connect a calendar and read it at once. One that can't be read isn't kept.
 
     It was only noted down, under a cheerful "OK", and nobody heard that the password was wrong.
@@ -235,11 +243,14 @@ def connect(name: str, url: str, *, kind: str = "", session: Any = None, **more:
     user = str(more.get("username") or user).strip()
     for item in storage.list_values(_NS):
         if isinstance(item, dict) and (_address(item), item.get("username")) == (address, user):
-            raise Problem(f"This calendar is already connected, as '{item.get('name')}'.")
+            password = clean(more.get("password"))
+            if password in ("", secret_store.unprotect(item.get("password"))):
+                raise Problem(f"This calendar is already connected, as '{item.get('name')}'.")
+            return _with_new_password(item, password, session, insecure)
     made = create_connection(name, kind, url, **more)
     try:
         _no_way_in(made)
-        result = sync_connection(str(made["id"]), session=session)
+        result = sync_connection(str(made["id"]), session=session, insecure=insecure)
     except BaseException:
         delete_connection(str(made["id"]), remove_imported_events=True)
         raise
@@ -249,6 +260,23 @@ def connect(name: str, url: str, *, kind: str = "", session: Any = None, **more:
     if not str(name or "").strip() and result["called"]:
         update_connection(str(made["id"]), name=result["called"])
     return {**result, "connection": _public(_match(str(made["id"])) or {})}
+
+
+def _with_new_password(known: dict, password: str, session: Any, insecure: bool) -> dict:
+    """The same calendar connected once more, because its password has changed."""
+    cid = str(known["id"])
+    update_connection(cid, password=password)
+    result = sync_connection(cid, session=session, insecure=insecure)
+    if not result["ok"]:
+        _note(cid, password=known.get("password"))
+        raise Problem(str(result["error"]))
+    return result
+
+
+def clean(typed: Any) -> str:
+    """What was typed, without what is copied along with it: a line break at the end of a password.
+    In the name of a mail folder one would begin a command of its own."""
+    return re.sub(r"[\x00-\x1f\x7f\u200b-\u200f\ufeff]", "", str(typed or "")).strip()
 
 
 def _no_way_in(made: dict) -> None:
@@ -297,7 +325,7 @@ def update_connection(connection_id: str, **changes: Any) -> dict | None:
     if changes.get("username") is not None:
         new["username"] = str(changes["username"])[:240]
     if changes.get("password") is not None:
-        new["password"] = secret_store.protect(str(changes["password"])[:2000])
+        new["password"] = secret_store.protect(clean(changes["password"])[:2000])
     if "direction" in changes:
         new["direction"] = str(changes["direction"] or "pull").lower()
         if new["direction"] not in DIRECTIONS:
@@ -314,22 +342,8 @@ def update_connection(connection_id: str, **changes: Any) -> dict | None:
 
 
 def _note(connection_id: str, **new: Any) -> dict | None:
-    """Change some fields of a connection. None when somebody disconnected it meanwhile: an update
-    that was still running wrote it back, and the calendar was there again."""
-    after: list[dict] = []
-
-    def change(stored: str | None) -> list[tuple[str, str, float]]:
-        after.clear()
-        if stored is None:
-            return []
-        now = time.time()
-        item = {**json.loads(stored), **new, "updated_at": now}
-        item.pop("last_error", None)  # an older version kept the whole address in there
-        after.append(item)
-        return [(connection_id, json.dumps(item, ensure_ascii=False), now)]
-
-    storage.edit(_NS, connection_id, change)
-    return after[0] if after else None
+    # An older version kept the whole address in "last_error".
+    return storage.amend(_NS, connection_id, new, forget=("last_error",))
 
 
 def delete_connection(connection_id: str, *, remove_imported_events: bool = False) -> bool:
@@ -615,26 +629,32 @@ class _Exchange:
 
 
 @contextlib.contextmanager
-def _alone(connection_id: str) -> Iterator[None]:
+def alone(
+    connection_id: str, busy: str = "Another update of this calendar is still running."
+) -> Iterator[None]:
     """The update by itself and the one somebody asks for can meet: one after the other."""
     lock, reply = _LOCKS.setdefault(connection_id, threading.Lock()), hang_up.current()
     until = time.monotonic() + _SECONDS
     while not lock.acquire(timeout=0.2):
         if (reply is not None and reply.ended) or time.monotonic() > until:
-            raise Problem("Another update of this calendar is still running.")
+            raise Problem(busy)
     try:
         yield
     finally:
         lock.release()
 
 
-def sync_connection(connection_id: str, *, session: Any = None) -> dict:
+def sync_connection(connection_id: str, *, session: Any = None, insecure: bool = False) -> dict:
+    """*insecure*: the person has switched off the check of certificates, for everything."""
     connection = _match(connection_id)
     if connection is None:
         raise ValueError("there is no such calendar")
-    with _alone(str(connection["id"])):
+    with alone(str(connection["id"])):
         # As it is now: the update we waited for has changed it.
-        return _sync_connection(_match(str(connection["id"])) or connection, session)
+        connection = _match(str(connection["id"])) or connection
+        if insecure:
+            connection = {**connection, "verify_ssl": False}
+        return _sync_connection(connection, session)
 
 
 def _sync_connection(connection: dict, session: Any) -> dict:
@@ -649,7 +669,7 @@ def _sync_connection(connection: dict, session: Any) -> dict:
             got.remember["events"] = len(got.events)
     except Exception as exc:  # noqa: BLE001 - one calendar must not keep the others from being read
         problem = _why(exc, connection)
-        if isinstance(exc, _Stopped):
+        if isinstance(exc, Stopped):
             stored = _note(cid, status=connection.get("status"))
         else:
             stored = _note(cid, status="error", problem=problem)
@@ -694,7 +714,7 @@ def _read(connection: dict, session: Any, now: float) -> _Read:
             return read(connection, session, now)
         except requests.RequestException:
             if reply is not None and reply.ended:
-                raise _Stopped from None
+                raise Stopped from None
             if call.ended:
                 raise Problem(f"The answer of {host_of(connection)} took too long.") from None
             raise
@@ -730,7 +750,8 @@ def _why(exc: Exception, connection: dict) -> str:
         return (
             f"The certificate of {host} was not accepted, so nothing was read. The address may be "
             "wrong, or a program on this network opens secure connections with a certificate of "
-            "its own."
+            "its own. `/set insecure_ssl true` switches the check off, and makes every connection "
+            "less safe."
         )
     if type(exc) in _SAID_BY_WEB:
         return _capital(web.describe_request_error(exc, _address(connection))[len("ERROR: ") :])
@@ -796,9 +817,9 @@ def due_connections(now: float | None = None) -> list[dict]:
     return due
 
 
-def sync_due(*, session: Any = None) -> list[dict]:
+def sync_due(*, session: Any = None, insecure: bool = False) -> list[dict]:
     results = []
     for item in due_connections():
         with contextlib.suppress(ValueError):  # disconnected, or somebody is reading it already
-            results.append(sync_connection(str(item["id"]), session=session))
+            results.append(sync_connection(str(item["id"]), session=session, insecure=insecure))
     return results

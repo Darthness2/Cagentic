@@ -426,6 +426,7 @@ class Cloud:
         self.objects: dict[str, str] = {}
         self.log: list[tuple[str, str]] = []
         self.writable, self.scheme, self.wrong = writable, scheme, False
+        self.password = b"abcd-efgh"
 
     def phone(self, name: str, text: str | None) -> None:
         """Somebody adds, changes or deletes an event on another device."""
@@ -442,7 +443,8 @@ class Cloud:
         path = urlsplit(url).path
         self.log.append((method, path))
         basic = isinstance(auth, tuple)
-        if self.wrong or not auth or basic != (self.scheme == "Basic"):
+        other = basic and auth[1] != self.password
+        if self.wrong or other or not auth or basic != (self.scheme == "Basic"):
             return Answer(401, WWW_Authenticate=f'{self.scheme} realm="cal", nonce="1"')
         if method == "PROPFIND":
             return self._about(path, headers["Depth"])
@@ -697,6 +699,29 @@ def test_a_wrong_password_is_said_and_nothing_is_kept():
     assert integrations.list_connections() == [] and storage.list_values("os_integrations") == []
 
 
+def test_a_new_password_goes_to_the_calendar_that_is_there():
+    # "This calendar is already connected" was the only answer, and the old password stayed.
+    cloud = Cloud()
+    _cloud(cloud)
+    cloud.password = "wxyz-şifre".encode()
+    assert not integrations.sync_connection("iCloud", session=cloud)["ok"]
+    with pytest.raises(ValueError, match="password was not accepted"):
+        _cloud(cloud, password="a third one")
+    with pytest.raises(ValueError, match="already connected, as 'iCloud'"):
+        _cloud(cloud)
+    assert _cloud(cloud, password="wxyz-şifre\n")["ok"]
+    assert len(integrations.list_connections()) == 1
+    _again(cloud)
+
+
+def test_the_switch_for_certificates_counts_for_calendars_too():
+    feed = Feed(_calendar(_one("a", "Standup", _soon(1))))
+    integrations.connect("Work", PRIVATE, session=feed)
+    integrations.sync_connection("Work", session=feed, insecure=True)
+    integrations.sync_connection("Work", session=feed)
+    assert [asked["verify"] for asked in feed.asked] == [True, False, True]
+
+
 def test_what_can_not_work_is_said_with_what_does():
     for url, helps in (
         ("https://apidata.googleusercontent.com/caldav/v2/me/events", "Secret address in iCal"),
@@ -787,7 +812,7 @@ def test_connecting_says_what_came_or_why_not(monkeypatch):
     sessions = iter([Feed(_calendar(_one("a", "Standup", _soon(1)))), Feed(Answer(404))])
     real = integrations.sync_connection
     monkeypatch.setattr(
-        integrations, "sync_connection", lambda cid, session=None: real(cid, session=next(sessions))
+        integrations, "sync_connection", lambda cid, **_: real(cid, session=next(sessions))
     )
     args = {"name": "Work", "url": PRIVATE}
     said = tools.dispatch("calendar_connection_create", args, _context())
