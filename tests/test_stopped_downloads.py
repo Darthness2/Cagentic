@@ -592,6 +592,31 @@ def test_an_update_that_was_cut_off_is_called_one(blobs, process):
         time.sleep(0.02)
 
 
+def test_starting_again_during_the_check_of_the_cancelled_one_is_written_down(blobs, process):
+    # Download, Cancel, Download: once the check of the first came back, it ended the record of the
+    # second. Closed after that, the next start knew nothing of a download that had not finished.
+    ollama, asked, answer = _Ollama(blobs), threading.Event(), threading.Event()
+
+    def check(_name):
+        if not asked.is_set():
+            asked.set()
+            answer.wait(5)
+        return ""
+
+    app = _app(ollama, check=check)
+    app.start(MODEL)
+    assert asked.wait(5)
+    first = app._runs[model_hub.pull_key(MODEL)].thread
+    app.cancel(MODEL)
+    app.start(MODEL)
+    assert ollama.started.wait(5)
+    answer.set()
+    first.join(5)
+    app.stop()
+    process()()
+    assert [row["interrupted"] for row in _app(ollama).list()] == [True]
+
+
 def test_a_complete_file_goes_too_unless_an_installed_model_uses_it(blobs):
     def leave(digest):
         seen = pull_cleanup.Unfinished(_Ollama(blobs), MODEL)
