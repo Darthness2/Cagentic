@@ -541,15 +541,17 @@ def _ending(
     fixed: bool = False,
     others: tuple[str, ...] = (),
     longer: bool = True,
+    at_home: bool = False,
 ):
     """What the page shows for a reply that ended like this: the sentence, then its buttons.
 
     *fixed*: it has looked since, and what was missing is there. *others* are in memory too.
-    *longer*: this model can read more at once than it does now."""
+    *longer*: this model can read more at once than it does now. *at_home*: LM Studio runs it."""
     if isinstance(error, Exception):
         error = {"how": "failed", "text": str(error), "code": getattr(error, "code", "other")}
     setup = (
-        f"const state={{settings:{{models:[],model:{json.dumps(model)}}}}}, mm={{catalog:null}},"
+        f"const state={{settings:{{models:[],model:{json.dumps(model)},"
+        f"providers:{{openai:{{at_home:{json.dumps(at_home)}}}}}}}}}, mm={{catalog:null}},"
         f"mem={{available:true,rows:new Map()}}, _ctxUsage={{adjustable:{json.dumps(longer)}}};"
         f"{json.dumps(others)}.forEach(name=>mem.rows.set(name,{{name,state:'loaded'}}));"
         "function modelState(){ return {kind:'idle'}; } function getOllama(){}"
@@ -564,6 +566,7 @@ def _ending(
         "memOthers",
         "providerOf",
         "providerName",
+        "atHome",
         "BILLING",
         "waysOut",
         before=setup,
@@ -658,6 +661,9 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
     ]
     # One made for 2,048 tokens can't be given more, and in a new chat it may be too much as well.
     assert _ending(full_chat, longer=False)[1:] == ["Ask in a new chat", "Try another model"]
+    # LM Studio loads it with a length that is set there, so there the advice helps.
+    said, *ways = _ending(full_chat, model="openai:qwen/qwen3-8b", longer=False, at_home=True)
+    assert said == engine.TOO_LONG and ways == ["Ask in a new chat", "Try another model"]
     # "Add some on their website", and where that is was left to find out.
     unpaid, _again = openai_client.explain_refusal("OpenAI", 429, "insufficient_quota", "gpt-9")
     assert _ending(RuntimeError(unpaid), model="openai:gpt-9")[1:] == [

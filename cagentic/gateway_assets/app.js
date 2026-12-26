@@ -2765,7 +2765,8 @@ function closeCard(row,t){ const close=row._closeCard; row._closeCard=null; row.
 // says what a button here does is left out.
 const SAID_BY_BUTTON=/ (?:Start Ollama, then send|Download it under Models|Unload other models|Lower the context length in|Delete the model and download it again|Turn thinking off, or raise|Then send your message again\.$|Give the model a longer context length|Say "continue"|Pick another model\.$|Try again, or pick another model\.$)[^]*$/;
 function endingText(text,ways){
-  if(!ways.length) return text;
+  // LM Studio and its like load a model with a length that is set there, so no button here says that.
+  if(!ways.length||atHome(state.settings.model)&&text.includes('a longer context length')) return text;
   return text.replace(SAID_BY_BUTTON,'').replace(/^"([^"]+)"(?= isn't installed)/,(all,name)=>modelTitle(name));
 }
 function addEnding(e){
