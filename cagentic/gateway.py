@@ -3591,7 +3591,9 @@ class Gateway:
         if running:
             state = "Running now…"
         elif routines.is_asked(rid):
-            state = "Starting…"
+            # Models on this computer answer one after the other.
+            waits = self._model_in_use() and _parse_model(self._model_spec)[0] not in CLOUD
+            state = "It starts when the reply is done." if waits else "Starting…"
         elif failing:
             state = f"It couldn't run yet, and is tried again in a few minutes. {failing[2]}"
         elif routines.is_due(routine):
@@ -3634,6 +3636,7 @@ class Gateway:
         elif action in ("on", "off"):
             found = routines.update_routine(item, enabled=action == "on")
         elif action in ("stop", "delete"):
+            routines.not_now(item)
             if self._routine_id == item:
                 self._routine_stop.set()
                 self._routine_call.hang_up()
