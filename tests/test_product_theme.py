@@ -135,14 +135,14 @@ def test_cli_palette_is_the_terminal_mapping_of_the_product_roles() -> None:
     # Weight, not hue: the accent is the terminal's own foreground set bold, so it survives a
     # light terminal where a fixed white would disappear.
     assert ui.ACCENT == "\033[1;39m"
-    assert ui.ACCENT_BRIGHT == "\033[1;97m"
+    assert ui.ACCENT_BRIGHT == ui.ACCENT
     assert ui.STRUCTURE == "\033[38;5;240m"
-    assert ui.PRIMARY_TEXT == "\033[38;5;255m"
-    assert ui.SECONDARY_TEXT == "\033[38;5;248m"
-    assert ui.TERTIARY_TEXT == "\033[38;5;245m"
-    assert ui.WARNING == "\033[38;5;179m"
-    assert ui.ERROR == "\033[38;5;174m"
-    assert ui.SUCCESS == "\033[38;5;114m"
+    assert ui.PRIMARY_TEXT == "\033[39m"
+    assert ui.SECONDARY_TEXT == "\033[38;5;245m"
+    assert ui.TERTIARY_TEXT == "\033[38;5;244m"
+    assert ui.WARNING == "\033[38;5;136m"
+    assert ui.ERROR == "\033[38;5;167m"
+    assert ui.SUCCESS == "\033[38;5;35m"
 
     assert ui.DUSK == ui.ACCENT
     assert ui.GLOW == ui.ACCENT_BRIGHT
@@ -154,6 +154,34 @@ def test_cli_palette_is_the_terminal_mapping_of_the_product_roles() -> None:
     assert ui.WARN == ui.WARNING
     assert ui.ERR == ui.ERROR
     assert ui.OK == ui.SUCCESS
+
+
+def _contrast(one: float, other: float) -> float:
+    return (max(one, other) + 0.05) / (min(one, other) + 0.05)
+
+
+def _luminance(red: int, green: int, blue: int) -> float:
+    linear = [
+        c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+        for c in (red / 255, green / 255, blue / 255)
+    ]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def _of_256(number: int) -> float:
+    """The luminance of a colour of the 256 that every terminal draws alike."""
+    if number >= 232:
+        return _luminance(*[8 + (number - 232) * 10] * 3)
+    steps, number = (0, 95, 135, 175, 215, 255), number - 16
+    return _luminance(steps[number // 36], steps[number // 6 % 6], steps[number % 6])
+
+
+def test_cli_colours_are_readable_on_a_light_and_on_a_dark_terminal() -> None:
+    """On white the name, the model, headings and most messages could not be seen at all."""
+    for name in ("STRUCTURE", "SECONDARY_TEXT", "TERTIARY_TEXT", "WARNING", "ERROR", "SUCCESS"):
+        colour = _of_256(int(getattr(ui, name).removeprefix("\033[38;5;").removesuffix("m")))
+        for background in (_luminance(255, 255, 255), _luminance(12, 12, 12)):
+            assert _contrast(colour, background) > 2.7, name
 
 
 def test_cli_headings_keep_product_sentence_case(monkeypatch, capsys) -> None:

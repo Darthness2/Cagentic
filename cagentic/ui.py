@@ -27,9 +27,11 @@ from .terminal_markdown import split_styled as _split_visible
 # Windows Terminal without needing colorama.
 
 
-def _enable_windows_ansi() -> None:
+def _enable_windows_ansi() -> bool:
+    """False if this console can't: its "legacy" mode shows every code as text."""
     if os.name != "nt":
-        return
+        return True
+    understood = True
     try:
         import ctypes
 
@@ -41,12 +43,14 @@ def _enable_windows_ansi() -> None:
                 continue
             mode = ctypes.c_ulong()
             if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-                kernel32.SetConsoleMode(
+                if not kernel32.SetConsoleMode(
                     handle,
                     mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-                )
+                ):
+                    understood = False
     except Exception:
         pass
+    return understood
 
 
 def _ensure_utf8_output() -> None:
@@ -69,7 +73,7 @@ def _ensure_utf8_output() -> None:
             pass
 
 
-_enable_windows_ansi()
+_CODES_UNDERSTOOD = _enable_windows_ansi()
 _ensure_utf8_output()
 
 
@@ -88,21 +92,20 @@ MAGENTA = "\033[35m"
 CYAN = "\033[36m"
 GRAY = "\033[90m"
 
-# Semantic 256-color mapping of the live gateway theme. Terminals control their
-# own background and font, so the CLI carries the black-and-white identity through
-# weight rather than hue: the accent is the terminal's own foreground, set bold, which
-# stays legible on a light terminal where a fixed white would vanish. Historical
-# names remain public aliases because other modules and third-party tools import
-# them directly.
+# Terminal mapping of the app's theme. A terminal has its own background, and nothing says
+# reliably whether it is dark or light, so each colour has to be readable on both. Text is the
+# terminal's own: a fixed near-white made the name, the model, every heading and most messages
+# vanish on a white one. Emphasis is weight, not hue. Historical names remain public aliases
+# because other modules and third-party tools import them directly.
 ACCENT = "\033[1;39m"  # bold default foreground: the brand has no hue of its own
-ACCENT_BRIGHT = "\033[1;97m"  # bold bright white, for the few marks that must lead
+ACCENT_BRIGHT = ACCENT  # for the few marks that must lead
 STRUCTURE = "\033[38;5;240m"  # neutral grey for rails and separators
-PRIMARY_TEXT = "\033[38;5;255m"
-SECONDARY_TEXT = "\033[38;5;248m"
-TERTIARY_TEXT = "\033[38;5;245m"
-WARNING = "\033[38;5;179m"
-ERROR = "\033[38;5;174m"
-SUCCESS = "\033[38;5;114m"
+PRIMARY_TEXT = "\033[39m"
+SECONDARY_TEXT = "\033[38;5;245m"
+TERTIARY_TEXT = "\033[38;5;244m"
+WARNING = "\033[38;5;136m"
+ERROR = "\033[38;5;167m"
+SUCCESS = "\033[38;5;35m"
 
 DUSK = ACCENT
 GLOW = ACCENT_BRIGHT
@@ -128,7 +131,7 @@ def _supports_color(stream=None) -> bool:
     if mode in {"always", "1", "true", "on"} or os.environ.get("CLICOLOR_FORCE"):
         return True
     target = stream or sys.stdout
-    return bool(getattr(target, "isatty", lambda: False)())
+    return _CODES_UNDERSTOOD and bool(getattr(target, "isatty", lambda: False)())
 
 
 def supports_cursor_control(stream=None) -> bool:
@@ -141,7 +144,7 @@ def supports_cursor_control(stream=None) -> bool:
     target = stream or sys.stdout
     if not bool(getattr(target, "isatty", lambda: False)()):
         return False
-    if os.environ.get("TERM", "").strip().lower() == "dumb":
+    if os.environ.get("TERM", "").strip().lower() == "dumb" or not _CODES_UNDERSTOOD:
         return False
     configured = os.environ.get("CAGENTIC_CURSOR_CONTROL", "auto").strip().lower()
     return configured not in {"never", "off", "0", "false", "no"}
@@ -342,7 +345,10 @@ def _highlight_code(body: str, lang: str) -> list[str] | None:
     if lexer is False:
         return None
     try:
-        rendered = highlight(body, lexer, Terminal256Formatter(style="native"))
+        # The colours of this style are made for dark and light backgrounds alike; its grey for
+        # everything else is not, so that is the terminal's own.
+        rendered = highlight(body, lexer, Terminal256Formatter(style="solarized-dark"))
+        rendered = rendered.replace("\x1b[38;5;245m", "\x1b[39m")
     except Exception:
         # A lexer that chokes on a half-streamed block must not lose the block.
         return None

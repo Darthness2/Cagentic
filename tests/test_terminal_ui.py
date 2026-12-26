@@ -382,3 +382,30 @@ def test_core_render_matrix_fits_viewport(monkeypatch, capsys, columns, colored)
     output = capsys.readouterr().out
     _assert_fits(output, columns)
     assert ("\x1b[" in output) is colored
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_console_that_knows_no_codes_gets_none(monkeypatch, legacy):
+    """In the "legacy" mode of the Windows console every colour and every move of the cursor
+    stood on the screen as text."""
+    import ctypes
+    import types
+
+    kernel32 = types.SimpleNamespace(
+        GetStdHandle=lambda _which: 7,
+        GetConsoleMode=lambda _handle, _mode: 1,
+        SetConsoleMode=lambda _handle, _mode: 0 if legacy else 1,
+    )
+    monkeypatch.setattr(ctypes, "windll", types.SimpleNamespace(kernel32=kernel32), raising=False)
+    with monkeypatch.context() as on_windows:
+        on_windows.setattr(ui.os, "name", "nt")
+        understood = ui._enable_windows_ansi()
+    assert understood is not legacy
+
+    for name in ("NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "CAGENTIC_COLOR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setattr(ui, "_CODES_UNDERSTOOD", understood)
+    console = types.SimpleNamespace(isatty=lambda: True)
+    assert ui._supports_color(console) is not legacy
+    assert ui.supports_cursor_control(console) is not legacy
