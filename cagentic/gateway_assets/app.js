@@ -1714,8 +1714,10 @@ function drawCards(cards){
 }
 function waysToAModel(){
   const have=readyModels().length, picks=(mb.rec&&mb.rec.picks)||[], small=picks.find(p=>p.role==='fast');
-  // The best one for a strong computer is a download of an hour on a slow line.
-  const pull=firstPull(), quick=small&&!have&&!ollamaOff()&&picks[0].size>8e9&&(!pull||pull.state==='error'&&mbKey(pull.model)!==mbKey(small.model));
+  // The best one for a strong computer is a download of an hour on a slow line, so the smaller one
+  // stays on offer while that runs.
+  const pull=firstPull(), size=pull&&((picks.find(p=>mbKey(p.model)===mbKey(pull.model))||{}).size||pull.total); // known before the first byte
+  const quick=small&&!have&&!ollamaOff()&&picks[0].size>8e9&&(!pull||!mbPull(small.model)&&(pull.state==='error'||size>small.size*2));
   return [
     ...(have?[{icon:'i-check',title:'Pick one you already have',sub:have===1?'1 model is ready':have+' models are ready',run:()=>toggleModelMenuSoon()}]:[]),
     ...(quick?[{icon:'i-arrow-down',title:'Start with a smaller one',sub:modelTitle(small.model)+', about '+fmtSize(small.size)+'. Quicker to download and to answer',run:()=>getFirst(small.model)}]:[]),
@@ -1731,11 +1733,11 @@ function drawFirstModel(){
   const pull=firstPull(), going=pull&&pull.state!=='error'&&!pull.warning, name=pull?modelTitle(pull.model):'';
   const without=going&&pull.ollama==='stopped'?ollamaAway(pull.problem):null; // nothing is on its way then
   const say=(el,text)=>{ if(el.textContent!==text) el.textContent=text; };
-  say(box.parentElement.querySelector('.j-empty-title'),without?without.title:going?'Your model is on its way':'Choose a model to start');
+  say(box.parentElement.querySelector('.j-empty-title'),without?without.title:mb.pulls.filter(p=>p.state==='running').length>1?'Your models are on their way':going?'Your model is on its way':'Choose a model to start');
   say(box.parentElement.querySelector('.j-empty-sub'),without?without.text:going?'Write your first message now if you like. It is sent when '+name+' is ready.'
     :'A model is what answers you. It can run on this computer or in the cloud.');
   drawCards(waysToAModel());
-  if(pull){ mbDraw(box,mbDownloadRow(pull)); mbBindDownloads(box); return; }
+  if(pull){ mbDraw(box,mb.pulls.filter(isFirstPull).map(mbDownloadRow).join('')); mbBindDownloads(box); askForPicks(); return; }
   // Models to choose from make a download the second-best idea; the list below leads with them.
   if(mmModels().some(m=>!isCloudModel(m.spec)&&!m.missing)){ box.innerHTML=''; return; }
   if(ollamaOff()){
@@ -1754,9 +1756,21 @@ function drawFirstModel(){
   }
   if(mb.rec||mb.recError){ box.innerHTML=''; return; } // nothing to suggest: the ways below remain
   box.innerHTML='<div class="first-card" aria-hidden="true"><div class="mb-skel-lines"><i></i><i></i></div></div>';
-  mbFetchRecommended().catch(()=>{}).then(drawFirstModel);
+  askForPicks();
 }
-function firstPull(){ return mb.pulls.find(p=>p.state==='running')||mb.pulls.find(p=>p.state==='error'||p.warning||mb.settling.has(mbKey(p.model))); }
+let _picksAsked=false;
+function askForPicks(){
+  if(mb.rec||mb.recError||_picksAsked) return;
+  _picksAsked=true; mbFetchRecommended().catch(()=>{}).then(()=>{ _picksAsked=false; drawFirstModel(); });
+}
+// The rows of the first screen: what runs, and what went wrong, also while another one still runs.
+function isFirstPull(p){ return p.state==='running'||p.state==='error'||!!p.warning||mb.settling.has(mbKey(p.model)); }
+// Of several that run, the one with the least still to come: whichever is ready first is the one that
+// answers what was written meanwhile.
+function firstPull(){
+  const left=p=>p.usable?0:p.total?p.total-p.completed:Infinity, running=mb.pulls.filter(p=>p.state==='running');
+  return running.sort((a,b)=>left(a)-left(b)||0)[0]||mb.pulls.find(isFirstPull);
+}
 // "Ask Cagentic\u2026" with nobody there to ask.
 function syncModelNeed(){
   input.placeholder=state.settings.model?'Ask Cagentic\u2026':mb.pulls.some(p=>p.state==='running')?'Write your first message\u2026':'Choose a model first';
@@ -4613,7 +4627,9 @@ function renderModelMenu(){
     // The one in use leads its group: it is what most visits here are about.
     [...g.models].sort((a,b)=>(b.spec===active)-(a.spec===active)).forEach(m=>{
       const on=m.spec===active, local=g.id==='local'&&!m.remote, facts=modelFacts(m);
-      const tip=[m.spec.replace(/^ollama:/,''),m.params?m.params+' parameters':'',m.quant,m.unsupported||m.fit_note].filter(Boolean).join('\n');
+      // Ollama counts all that is in the file, a table of n-grams too: "56B" under Qwen4 35B.
+      const size=m.params&&!/\d[BM]\b/.test(modelTitle(m.spec))?m.params+' parameters':'';
+      const tip=[m.spec.replace(/^ollama:/,''),size,m.quant,m.unsupported||m.fit_note].filter(Boolean).join('\n');
       html+='<div class="mm-row" role="presentation"><button class="mm-item'+(on?' active':'')+(m.unsupported?' cant':'')+'" type="button" role="option" tabindex="-1" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(tip)+'">'+
         '<span class="mm-tick" aria-hidden="true">'+(on?'<svg class="ico sm"><use href="#i-check"/></svg>':'')+'</span>'+
         '<span class="mm-text"><span class="mm-name">'+esc(modelTitle(m.spec))+'</span>'+
@@ -7049,6 +7065,11 @@ function mbBringBack(kept){
 function mbSkeleton(n){
   return Array.from({length:n},()=>'<div class="mb-row mb-skel" aria-hidden="true"><span class="mb-skel-lines"><i></i><i></i></span></div>').join('');
 }
+// Grey boxes say that something is coming. After a few seconds of them people want to know from where.
+function mbIfSlow(box){
+  const first=box.querySelector('.mb-skel');
+  setTimeout(()=>{ if(first&&first.isConnected) first.insertAdjacentHTML('beforebegin','<div class="mb-callout" role="status"><svg class="ico sm" aria-hidden="true"><use href="#i-info"/></svg><span>Hugging Face is slow to answer. Still waiting…</span></div>'); },3000);
+}
 // Lists here are drawn again while somebody is in them: a download moves on, a model is deleted. The
 // buttons are thrown away with that, and the keyboard focus went with them, back to the top of the
 // page. It stays on the same button of the same row now, or on that row's first one.
@@ -7149,7 +7170,7 @@ async function mbSearchHf(){
   // The words are noted now: by the time the answer comes, more may have been typed, and what was
   // found for "" was then kept as what "qwen" had found.
   const seq=++mb.seq, words=mb.query.hf, at=mbRead(words), sort=mb.sort; mb.loading=true; mb.error=''; mb.later=null;
-  $('#mbList').innerHTML=mbSkeleton(7);
+  $('#mbList').innerHTML=mbSkeleton(7); mbIfSlow($('#mbList'));
   if(!mb.selected) $('#mbDetail').innerHTML=mbHfIntro();
   let later=null;
   const ask=async q=>{
@@ -7299,7 +7320,7 @@ async function mbOpenRepo(m,group,want,byKey){
   box.querySelectorAll('[data-all]').forEach(b=>b.onclick=()=>{
     mb.more.add('uploads'); b.remove(); const more=box.querySelectorAll('.mb-variant.hidden'); more.forEach(v=>v.classList.remove('hidden')); more[0]?.focus();
   });
-  mbLoadFiles(m.id);
+  mbIfSlow($('#mbQuants')); mbLoadFiles(m.id);
 }
 // The files known from last time are shown at once and asked for again. Which engine a file goes to
 // and whether this Ollama can run it change with Ollama's version, with what is installed and with
@@ -7309,7 +7330,7 @@ async function mbLoadFiles(repo,wait=1500){
   if(had) mbShowFiles(repo);
   try{ r=await apiNewest('files','/api/models/hf/files?repo='+encodeURIComponent(repo)); }
   catch(e){
-    if(mb.selected===repo&&seq===mb.fileSeq&&!had) mbFail($('#mbQuants'),'Files couldn’t be listed',mbWhy(e),()=>{ $('#mbQuants').innerHTML=mbSkeleton(4); mbLoadFiles(repo); });
+    if(mb.selected===repo&&seq===mb.fileSeq&&!had) mbFail($('#mbQuants'),'Files couldn’t be listed',mbWhy(e),()=>{ $('#mbQuants').innerHTML=mbSkeleton(4); mbIfSlow($('#mbQuants')); mbLoadFiles(repo); });
     return;
   }
   if(mb.selected===repo&&seq!==mb.fileSeq) return; // asked again meanwhile, and that answer is newer
@@ -7403,31 +7424,47 @@ function mbLibraryIntro(){ return '<p class="mb-intro">Choose a model to see its
 // {name} for one of Ollama's, or {words} to search for, which is all a text naming neither can be.
 const MB_HUB_PAGES=/^(?:api|blog|chat|collections|datasets|docs|enterprise|join|learn|login|models|new|organizations|papers|posts|pricing|search|settings|spaces|tasks)$/i;
 const MB_OLLAMA_PAGES=/^(?:about|blog|cloud|connect|contact|docs|download|library|models|pricing|privacy|public|search|settings|signin|signup|terms|turbo)$/i;
+const MB_HUB_PAGE=/^(?:hf:(?:\/\/)?|(?:https?:\/\/)?(?:www\.)?(?:huggingface\.co|hf\.co)(?=[/?#]|$)\/?)([^?#]*)\??([^#]*)/i;
+const MB_OLLAMA_PAGE=/^(?:https?:\/\/)?(?:www\.)?(?:registry\.)?ollama\.(?:com|ai)(?=[/?#]|$)\/?([^?#]*)\??([^#]*)/i;
+// Line by line what `read_pasted` in model_hub.py does; a test compares the two.
 function mbRead(text){
-  const words=(text||'').trim().split(/\s+/).map(w=>w.replace(/^[`"'“”‘’(<[]+|[`"'“”‘’)>\],;]+$/g,'')).filter(Boolean);
-  const file=w=>/\.gguf$/i.test(w||'')?w:'';
+  const plain=(text||'').normalize('NFKC').replace(/[\u200b-\u200d\u2060\ufeff]/g,'').replace(/[\u2010-\u2015\u2212]/g,'-').replace(/\]\(/g,' ');
+  const words=plain.split(/\s+/).map(w=>w.replace(/^[`"'“”‘’(<[]+|[`"'“”‘’)>\],;.!?]+$/g,'')).filter(Boolean);
+  const file=names=>names.find(n=>/\.gguf$/i.test(n||'')&&!n.includes('*'))||'';
+  const address=(at,pages)=>{
+    let path=at[1]; try{ path=decodeURIComponent(path); }catch(e){} // a lone % is a % then
+    path=path.split('/').filter(Boolean);
+    return {path,owner:path.length&&!pages.test(path[0])?path[0]:'',asks:new URLSearchParams(at[2])};
+  };
   for(let i=0;i<words.length;i++){
     // `-hf` and `download` are how llama.cpp and Hugging Face's own tool name a repository.
-    const bare=words.length===1?/^([^/:]+\/[^/:]+-gguf)(?::([^/:]+))?$/i.exec(words[i])
-      :/^(?:-hfr?|--hf-repo|download)$/.test(words[i-1])&&/^([^/:]+\/[^/:]+)(?::([^/:]+))?$/.exec(words[i]);
-    if(bare) return {hub:bare[1],file:bare[2]||file(words[i+1])};
-    const at=/^(?:hf:\/\/|(?:https?:\/\/)?(?:www\.)?(?:huggingface\.co|hf\.co)\/)([^?#]*)\??([^#]*)/i.exec(words[i]); if(!at) continue;
-    const path=at[1].split('/').filter(Boolean), asked=new URLSearchParams(at[2]);
-    if(path.length<2||MB_HUB_PAGES.test(path[0])) return {words:asked.get('search')||(path.length===1&&!MB_HUB_PAGES.test(path[0])?path[0]:'')};
-    const [name,tag]=path[1].split(':'), inside=/^(?:blob|resolve|raw)$/i.test(path[2])?path.slice(4):path.slice(2);
-    return {hub:path[0]+'/'+name,file:tag||file(inside.join('/'))||file(asked.get('show_file_info'))};
+    const repo=/^([^/:]+\/[^/:]+?(-gguf)?)(?::([^/:]+))?$/i.exec(words[i]), told=i&&/^(?:-hfr?|--hf-repo|download)$/.test(words[i-1]);
+    if(repo&&(repo[2]||told)) return {hub:repo[1],file:repo[3]||file(words.slice(i+1))};
+    const at=MB_HUB_PAGE.exec(words[i]); if(!at) continue;
+    const {path,owner,asks}=address(at,MB_HUB_PAGES);
+    if(!owner||path.length<2) return {words:asks.get('search')||owner};
+    const [name,tag]=path[1].split(':'), inside=/^(?:blob|resolve|raw)$/.test(path[2])?path.slice(4):path.slice(2);
+    return {hub:owner+'/'+name,file:tag||file([inside.join('/'),asks.get('show_file_info')])};
   }
-  const run=words.findIndex((w,i)=>/^(?:run|pull|show)$/i.test(w)&&/^ollama(?:\.exe)?$/i.test(words[i-1]));
-  let name=words.length===1?words[0]:run<0?'':words.slice(run+1).find((w,i,all)=>!w.startsWith('-')&&!/^--(?:keepalive|format)$/.test(all[i-1]))||'';
-  const at=/^(?:https?:\/\/)?(?:www\.)?(?:registry\.)?ollama\.(?:com|ai)(?:\/([^?#]*))?\??([^#]*)/i.exec(name);
+  let name=words.length===1?words[0]:'';
+  for(let i=1;i<words.length;i++){
+    // "C:\Users\me>ollama run qwen3:8b", as it stands in a terminal.
+    if(!/^(?:run|pull|show|launch)$/i.test(words[i])||!/^(?:.*[\\/>])?ollama(?:\.exe)?$/i.test(words[i-1])) continue;
+    const launch=/^launch$/i.test(words[i]); // another program, with a model of Ollama's
+    const given=words.find((w,k)=>k>i&&(launch?words[k-1]==='--model':!w.startsWith('-')&&!/^--(?:keepalive|format|dimensions)$/.test(words[k-1])));
+    if(!given) return {words:''};
+    name=given; break;
+  }
+  const at=MB_OLLAMA_PAGE.exec(name);
   if(at){
-    const path=(at[1]||'').split('/').filter(Boolean);
+    const {path,owner,asks}=address(at,MB_OLLAMA_PAGES);
     if(path.length>1&&/^library$/i.test(path[0])) name=path[1];
-    else if(path.length>1&&!MB_OLLAMA_PAGES.test(path[0])) name=path[0]+'/'+path[1];
-    else return {words:new URLSearchParams(at[2]).get('q')||(path.length&&!MB_OLLAMA_PAGES.test(path[0])?path[0]:'')};
+    else if(path.length>1&&owner) name=owner+'/'+path[1];
+    else return {words:asks.get('q')||owner};
   }
+  if(/^https?:\//i.test(name)) return {words:''}; // a page of some other site
   name=name.replace(/^library\//i,'');
-  return name?{name}:{words:run<0?words.join(' '):''};
+  return name?{name}:{words:words.join(' ')};
 }
 // Ollama has said that there is no such model, so its name isn't offered for download again.
 function mbNoSuch(name){ const p=mbPull(name); return !!p&&p.state==='error'&&/file does not exist/.test(p.detail||''); }
@@ -7751,8 +7788,9 @@ async function mbEnded(p){
 function mbPercent(p){ return p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0; }
 function mbLeft(seconds){
   if(!(seconds>0)) return '';
-  const min=Math.round(seconds/60), tens=Math.round(min/10)*10;
-  return min<1?'less than a minute left':'about '+(min<60?min+' min':Math.floor(tens/60)+' h'+(tens%60?' '+tens%60+' min':''))+' left';
+  // In steps of five minutes, then ten: to the minute, it said another number every few seconds.
+  const min=Math.round(seconds/60), step=min<10?1:min<58?5:10, about=Math.round(min/step)*step;
+  return min<1?'less than a minute left':'about '+(about<60?about+' min':Math.floor(about/60)+' h'+(about%60?' '+about%60+' min':''))+' left';
 }
 // What a download is doing: how far it is, how fast, how much longer. Before its size is known, and
 // once everything has arrived, it is the step it is at; while it waits (for the internet, for its next

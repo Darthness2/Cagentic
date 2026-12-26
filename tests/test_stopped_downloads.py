@@ -206,6 +206,30 @@ def test_a_registry_that_stays_silent_is_asked_again(blobs, monkeypatch):
     mute.server.close()
 
 
+def test_try_now_opens_a_new_line_when_the_old_one_is_dead(blobs, monkeypatch):
+    # "No data is coming in. Still trying…" has a "Try now", which ended the wait between two tries.
+    # On a silent line there is no such wait, so the button did nothing until Ollama gave up on it.
+    mute = _Mute()
+    ollama = _Silent(blobs)
+    ollama.pull_stream = OllamaClient(mute.host).pull_stream
+    monkeypatch.setattr(model_hub.PullManager, "QUIET", 1)
+    monkeypatch.setattr(model_hub.pull_progress, "_BREATH", 0.5)
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+    monkeypatch.delenv("http_proxy", raising=False)
+    manager = _manager(ollama)
+    manager._delays = (60.0,)
+    manager.start(MODEL)
+    conn = mute.asked()
+    manager.start(MODEL)  # the same press while all is well: a second click on Download
+    assert not manager._runs[model_hub.pull_key(MODEL)].call.ended
+    _until(lambda: manager.list()[0]["waiting"])
+    manager.start(MODEL)
+    assert mute.hung_up(conn)
+    mute.asked().close()  # at once, not a minute later
+    manager.cancel(MODEL)
+    mute.server.close()
+
+
 def test_cancelling_removes_the_half_model_and_says_so(blobs):
     ollama = _Ollama(blobs)
     manager = _manager(ollama)

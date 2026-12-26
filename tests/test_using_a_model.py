@@ -522,6 +522,9 @@ def test_a_download_says_how_far_how_fast_and_how_long() -> None:
     assert says() == "7.8 of 22.8 GB"
     assert says(rate=90_000_000, eta=167) == "7.8 of 22.8 GB · 90 MB/s · about 3 min left"
     assert says(rate=2_500_000, eta=6000) == "7.8 of 22.8 GB · 3 MB/s · about 1 h 40 min left"
+    # Not to the minute: "37 min" was "41 min" and "36 min" within the next few seconds.
+    assert says(rate=6_800_000, eta=2210) == "7.8 of 22.8 GB · 7 MB/s · about 35 min left"
+    assert says(rate=4_200_000, eta=3530) == "7.8 of 22.8 GB · 4 MB/s · about 1 h left"
     assert says(rate=90_000_000, eta=12) == "7.8 of 22.8 GB · 90 MB/s · less than a minute left"
     assert says(completed=560_000_000) == "560 MB of 22.8 GB"
     # No connection for a while: a speed and a time from before would be guesses.

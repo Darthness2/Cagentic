@@ -21,6 +21,7 @@ import pytest
 sync_api = pytest.importorskip("playwright.sync_api")
 
 from cagentic import gateway as gateway_module  # noqa: E402
+from cagentic import model_hub  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 
@@ -283,6 +284,51 @@ def test_an_answer_that_comes_while_somebody_types_is_not_kept_for_the_new_words
     dialog.page.click("#mbTabInstalled")
     dialog.page.click("#mbTabHf")
     dialog.until(lambda: (SEARCH, {"q": "qwen", "sort": "trending"}) in dialog.asked, "the search")
+
+
+def test_grey_boxes_say_what_they_wait_for(dialog: Dialog) -> None:
+    """With Hugging Face slow the window was seven grey bars for up to half a minute, without a word
+    about whom it waits for, or whether it still does."""
+    page, slow = dialog.page, "Hugging Face is slow to answer"
+    dialog.hold(SEARCH)
+    dialog.open("Hf")
+    dialog.wait_held(SEARCH)
+    page.wait_for_timeout(1000)
+    assert slow not in page.inner_text("#mbList")  # a moment is nothing to talk about
+    sync_api.expect(page.locator("#mbList")).to_contain_text(slow)
+    dialog.hold(FILES)
+    dialog.let_go(SEARCH)
+    page.click("#mbList .mb-row:has-text('Tiny')")
+    assert slow not in page.inner_text("#mbList")
+    sync_api.expect(page.locator("#mbQuants")).to_contain_text(slow)
+    dialog.let_go(FILES)
+    sync_api.expect(page.locator("#mbQuants [data-pull]")).to_be_visible()
+    assert slow not in page.inner_text("#mbDetail")
+
+
+def test_the_menu_does_not_give_a_model_a_second_size(dialog: Dialog) -> None:
+    """ "Qwen4 35B A3B" said "56B parameters" under the pointer: its file holds a table beside the
+    model, and Ollama counts all of it. The name says how big a model is; most people know no other
+    number, and two of them read like a mistake."""
+    rows = [
+        {
+            "spec": "ollama:qwen4:35b-a3b",
+            "name": "qwen4:35b-a3b",
+            "params": "56B",
+            "quant": "Q4_K_M",
+        },
+        {"spec": "ollama:phi4:latest", "name": "phi4:latest", "params": "14.7B", "quant": "Q4_K_M"},
+    ]
+    dialog.says[CATALOG] = {
+        "active": "ollama:phi4:latest",
+        "groups": [{"id": "local", "label": "On this computer", "models": rows}],
+    }
+    dialog.page.click("#modelSwitch")
+    row = dialog.page.locator("#mmList .mm-item")
+    sync_api.expect(row).to_have_count(2)
+    tips = {tip.split("\n")[0]: tip for tip in (r.get_attribute("title") for r in row.all())}
+    assert "56B" not in tips["qwen4:35b-a3b"] and "Q4_K_M" in tips["qwen4:35b-a3b"]
+    assert "14.7B parameters" in tips["phi4:latest"]
 
 
 def test_a_tab_whose_answer_is_late_shows_nothing_of_the_tab_before(dialog: Dialog) -> None:
@@ -990,6 +1036,41 @@ def test_what_a_pasted_text_names(dialog: Dialog) -> None:
     assert dict(zip(PASTED, read)) == PASTED
 
 
+def test_the_page_reads_a_pasted_text_as_the_gateway_does(dialog: Dialog) -> None:
+    """The same rules are written down twice, and the page's had stayed behind: it offered to
+    download "qwen3:8b." with the full stop of the sentence that the name was copied from."""
+    texts = [
+        *PASTED,
+        *("Try qwen3:8b.", "qwen3:8b.", "acme/Tiny-GGUF.", "qwen3:8b!", "hf.co/acme/Tiny-GGUF)."),
+        *(
+            "C:\\Users\\me>ollama run qwen3:8b",
+            "$ ollama run qwen3:8b --verbose",
+            "ollama show x:1b",
+        ),
+        *("ollama launch claude --model qwen4:35b-a3b", "ollama launch claude", "ollama run"),
+        *(
+            "\uff51wen3\uff1a8b",
+            "qwen3\u200b:8b",
+            "llama\u20113.2:3b",
+            "[Tiny](https://hf.co/acme/Tiny-GGUF)",
+        ),
+        *(
+            "https://huggingface.co",
+            "https://hf.co?search=x",
+            "https://ollama.com?q=x",
+            "ollama.com",
+        ),
+        *("https://ollama.com/library/qwen3%3A8b", "https://github.com/ggml-org/llama.cpp"),
+        *(
+            "hf:acme/Tiny-GGUF/Tiny-Q8_0.gguf",
+            "magnitude models pull hf:acme/Tiny-GGUF/Tiny-Q8_0.gguf",
+        ),
+        *("hf download acme/Tiny --include *.gguf Tiny-Q8_0.gguf", "lms get acme/Tiny-GGUF:Q8_0"),
+    ]
+    read = dialog.page.evaluate("texts => texts.map(mbRead)", texts)
+    assert dict(zip(texts, read)) == {text: model_hub.read_pasted(text) for text in texts}
+
+
 def test_a_pasted_link_opens_its_repository_at_the_file_it_names(dialog: Dialog) -> None:
     """A Hugging Face link found "No GGUF models" in the Hugging Face search, and in the other tabs
     it was looked up in Ollama's library or among the installed models."""
@@ -1624,6 +1705,39 @@ def test_a_first_model_is_one_click_away_and_the_first_message_can_wait_for_it(
     dialog.says[PULLS] = {"pulls": [{**row, "state": "done", "status": "Ready"}]}
     dialog.until(lambda: sent == ["Hello there"], "the message that waited")
     assert page.inner_text("#msName") == "Qwen3 30B"
+
+
+def test_of_two_first_downloads_the_sooner_one_is_waited_for(dialog: Dialog) -> None:
+    """An hour is long, and the smaller model that had been on offer went away with the click on the
+    big one. Whoever found it again saw only the download asked for last, and read that the message
+    goes out when that one is ready. It goes out with the first of them."""
+    big = pull("qwen3:30b", total=19 * GB, completed=GB, status="Downloading…")
+    dialog.says[PULLS] = {"pulls": [big]}
+    _without_a_model(dialog, "#firstModel .mb-dl")
+    page = dialog.page
+    page.fill("#input", "Hello there")
+    page.keyboard.press("Enter")
+    sync_api.expect(page.locator("#queueHead")).to_have_text("Sent when Qwen3 30B is ready")
+    small = pull("qwen3:4b", total=3 * GB, completed=GB // 2, status="Downloading…")
+    both = {"pulls": [big, small]}
+    dialog.says[PULL] = dialog.says[PULLS] = both
+    page.click("#starterPromptList .qcard:has-text('Start with a smaller one')")
+    names = page.locator("#firstModel .mb-dl-name")
+    sync_api.expect(names).to_have_text(["Qwen3 30B", "Qwen3 4B"])
+    assert [asked["model"] for path, asked in dialog.asked if path == PULL] == ["qwen3:4b"]
+    sync_api.expect(page.locator("#queueHead")).to_have_text("Sent when Qwen3 4B is ready")
+    assert page.inner_text(".j-empty-title") == "Your models are on their way"
+    assert "when Qwen3 4B is ready" in page.inner_text(".j-empty-sub")
+    assert "smaller" not in page.inner_text("#starterPromptList")
+    boxes = [row.bounding_box() for row in page.locator("#firstModel .mb-dl").all()]
+    assert boxes[1]["y"] > boxes[0]["y"] + boxes[0]["height"]  # two cards, not one on the other
+    # One that fails beside the other says so here too: only the one still running was shown.
+    failed = pull("qwen3:4b", state="error", error="The disk is full.", status="Failed")
+    dialog.says[PULL] = dialog.says[PULLS] = {"pulls": [big, failed]}
+    sync_api.expect(page.locator("#firstModel")).to_contain_text("The disk is full.")
+    sync_api.expect(names).to_have_text(["Qwen3 30B", "Qwen3 4B"])
+    assert page.inner_text(".j-empty-title") == "Your model is on its way"
+    sync_api.expect(page.locator("#queueHead")).to_have_text("Sent when Qwen3 30B is ready")
 
 
 def test_a_double_click_is_one_click(dialog: Dialog) -> None:

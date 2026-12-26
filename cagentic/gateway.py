@@ -1040,6 +1040,7 @@ class Gateway:
             on_ready=self._choose_if_first,
             ensure_ollama=self._ensure_ollama_running,
             unused=self._memory_unused,
+            first=lambda: not self._model_spec,
             closes="Cagentic",
         )
         self.pulls.recall()
@@ -1060,6 +1061,7 @@ class Gateway:
         self._asking = ollama_support.Asking(
             lambda: _build_client(self.config, "ollama"), self._ollama_rests
         )
+        self._listings = model_hub.Listings()  # the same for how big the files of a search are
         self.big_pulls = local_models.Downloads(
             on_change=self._refresh_model_list,
             on_ready=self._choose_if_first,
@@ -3477,7 +3479,8 @@ class Gateway:
 
     def hub_search(self, query: str, sort: str) -> dict:
         """What Hugging Face has for *query*. With `asking`, the same question has more to say in a
-        moment: Ollama is being asked whether it runs the kinds of model that were found."""
+        moment: Ollama is being asked whether it runs the kinds of model that were found, and
+        Hugging Face how big the files are where nothing said so."""
         # Ollama is asked for its version while Hugging Face searches, so that a slow one keeps
         # nobody waiting. Without an answer in time nothing is said against a model.
         before = self._kinds.mark()
@@ -3504,8 +3507,9 @@ class Gateway:
             found = model_hub.find(query, sort, here)
         except model_hub.HubError as exc:
             return {"error": str(exc), "results": []}
+        sizes = self._listings.about(found["results"], self._computer()[0])
         if known().late or known().error:
-            return {**found, "asking": known().late}
+            return {**found, "asking": known().late or sizes}
         kinds = [
             row["architecture"]
             for shown in found["results"]
@@ -3513,7 +3517,7 @@ class Gateway:
             if for_ollama(row["architecture"], row["id"])
         ]
         new = [kind for kind in kinds if model_hub.is_kind(kind) and kind not in known().value]
-        return {**found, "asking": self._asking.about(new)}
+        return {**found, "asking": self._asking.about(new) or sizes}
 
     def hub_files(self, repo: str) -> dict:
         """What can be downloaded of one repository. With `asking`, Ollama hasn't said yet whether

@@ -638,6 +638,15 @@ def test_only_the_first_page_of_a_search_is_read(monkeypatch):
     assert len(asked) == 1
 
 
+def test_the_layers_of_a_model_are_not_offered_one_by_one(monkeypatch):
+    layers = [(f"layers/layer-{n:03}.gguf", 1_400_000_000) for n in range(48)]
+    rows, recommended = _rows(monkeypatch, "a/GLM-layers", ("shared/metadata.gguf", 9), *layers)
+    assert (rows, recommended) == ({}, "")
+    # Somebody's whole model beside them is one.
+    rows, _ = _rows(monkeypatch, "a/GLM-b", ("GLM-Q4_K_M.gguf", 60_000_000_000), *layers)
+    assert list(rows) == ["Q4_K_M"]
+
+
 def test_only_a_set_with_a_missing_part_cannot_be_downloaded(monkeypatch):
     rows, recommended = _rows(
         monkeypatch,
@@ -797,6 +806,7 @@ CHATS = [
     _found("a/L3-8B-Stheno-GGUF", "L3-8B-Stheno-Q4_K_M.gguf"),
     _found("a/Voice-Actor-12B-GGUF", "v-Q4_K_M.gguf", tags=["conversational"], context=9),
     _found("a/genesis", "g-00001-of-00002.gguf", purpose="text-generation", architecture="qwen35"),
+    _found("a/Layer-8B-GGUF", "layer-8b-Q4_K_M.gguf", "layer-8b-Q8_0.gguf", context=9),
 ]
 CANNOT_CHAT = [
     (_found("a/neutts-mini-1", "n-Q4_0.gguf", purpose="text-to-speech"), "speech"),
@@ -827,6 +837,23 @@ CANNOT_CHAT = [
         "part",
     ),
     (_found("a/X-loom", purpose="text-generation"), "no GGUF"),
+    # Kimi K3 in 93 pieces, for programs that spread it over several computers. "Runs well" stood
+    # at its layer 10 of 16 GB, with a button to download it (Dec 2026).
+    (
+        _found(
+            "meshllm/Kimi-K3-UD-Q4_K_XL-layers",
+            *("shared/common.gguf", "shared/metadata.gguf", "projectors/projector-00000.gguf"),
+            *(f"layers/layer-{n:05}.gguf" for n in range(93)),
+            purpose="text-generation",
+            context=9,
+        ),
+        "layer by layer",
+    ),
+    (_found("a/G.LAYR", "o.gguf", *(f"blk-{n:05}.gguf" for n in range(48))), "layer by layer"),
+    (
+        _found("a/G-VQ", "body.gguf", *(f"layer-{n:02}-experts.gguf" for n in range(3, 78))),
+        "layer by layer",
+    ),
     # What guesses the next words for a larger model has that one's name, and its template.
     (
         _found(
@@ -1236,6 +1263,8 @@ PASTED: dict[str, dict] = {
     "[Tiny, 4 bits](https://huggingface.co/acme/Tiny-GGUF)": {"hub": TINY, "file": ""},
     "huggingface.co/acme/Tiny-GGUF:Q4_K_M": {"hub": TINY, "file": "Q4_K_M"},
     "hf://acme/Tiny-GGUF/Tiny-Q8_0.gguf": {"hub": TINY, "file": "Tiny-Q8_0.gguf"},
+    # Magnitude's name for a file there.
+    "hf:acme/Tiny-GGUF/Tiny-Q8_0.gguf": {"hub": TINY, "file": "Tiny-Q8_0.gguf"},
     "https://huggingface.co/acme/Tiny-GGUF/resolve/main/Tiny-Q8_0.gguf?download=true": {
         "hub": TINY,
         "file": "Tiny-Q8_0.gguf",
@@ -1744,6 +1773,25 @@ def test_the_time_left_does_not_jump_with_every_gust():
     assert before < after < before * 1.1
 
 
+def test_an_hour_stays_an_hour_when_the_line_is_slow_for_half_a_minute():
+    """A line that others use too: "about 50 min left" was "about 1 h 20 min" a moment later, and
+    back again."""
+    line = _Line(total=36_000 * MB)
+    line.run(400, 11 * MB)
+    before = line.look()["eta"]
+    after = line.run(30, 2.5 * MB)["eta"]
+    assert before < after < before * 1.15
+    assert line.look()["rate"] == pytest.approx(2.5 * MB, rel=0.05)  # that is what comes in now
+    # One that lasts is believed within minutes, and near the end the last minute counts alone.
+    slow = line.run(300, 2.5 * MB)["eta"]
+    assert slow == pytest.approx((line.total - line.completed) / (2.5 * MB), rel=0.05)
+    line.completed = line.total - 1_000 * MB
+    line.meter.count(line.completed)
+    line.run(61, 5 * MB)
+    left = (line.total - line.completed) / (5 * MB)
+    assert line.look()["eta"] == pytest.approx(left, rel=0.05)
+
+
 def test_a_download_that_gets_nothing_grows_older_by_itself():
     line = _Line()
     line.run(20, 2 * MB)
@@ -1961,6 +2009,30 @@ def test_a_download_without_data_says_so(monkeypatch):
     assert "Check your internet connection" in manager.list()[0]["status"]
     gate.set()
     assert _wait(manager, "phi4", "done")["stalled"] == 0
+
+
+def test_what_came_before_the_download_is_no_silence_of_its_server(monkeypatch):
+    # "The download server isn't answering. Still trying…" and "Try now", right after Cagentic had
+    # waited half a minute for a busy Ollama. Nobody had asked that server anything yet.
+    gate, clock = threading.Event(), SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(
+        model_hub.pull_progress, "Meter", lambda real=pull_progress.Meter: real(lambda: clock.now)
+    )
+
+    def check(_name):
+        clock.now += 25
+        return ""
+
+    client = _FakeClient([{"status": "pulling manifest"}, _some(40), {"status": "success"}], gate)
+    manager = model_hub.PullManager(lambda: client, check=check)
+    manager.start("phi4")
+    _until(lambda: "Checking" not in manager.list()[0]["status"] and clock.now > 1000)
+    row = manager.list()[0]
+    assert (row["status"], row["waiting"]) == ("Looking up its files…", False)
+    clock.now += 20
+    assert "isn't answering" in manager.list()[0]["status"]  # now it is its own
+    gate.set()
+    _wait(manager, "phi4", "done")
 
 
 def test_the_last_byte_is_a_hundred_percent_and_what_follows_has_a_name():
@@ -3307,6 +3379,32 @@ def test_the_check_after_a_download_makes_way_for_whoever_needs_a_model(gateway,
     client.load_check = load_check
     assert gateway.pulls._load_check(name, threading.Event()) is None
     assert stopped == [True]
+
+
+@pytest.mark.parametrize("chosen", ["", "ollama:x"])
+def test_a_first_model_is_tried_out_for_a_moment_only(gateway, monkeypatch, chosen):
+    # With no other model the first message waits for this one. A big one was read from the disk to
+    # its end to try it out, then thrown out of memory, and then loaded again for the message.
+    from cagentic import gateway as gateway_module
+
+    name, clock, stopped = "hf.co/a/b:Q4_K_M", SimpleNamespace(now=1000.0), []
+    client = _Downloaded(name)
+    monkeypatch.setattr(model_hub._UntilNeeded, "LOOK_EVERY", 0.0)
+    monkeypatch.setattr(model_hub._UntilNeeded, "_clock", lambda _self: clock.now)
+    monkeypatch.setattr(gateway_module, "_build_client", lambda *_a: client)
+    monkeypatch.setattr(gateway_module.ollama_support, "why_not", lambda *_a: "")
+    monkeypatch.setattr(gateway, "memory_status", lambda: {"models": []})
+    monkeypatch.setattr(gateway, "_model_spec", chosen)
+
+    def load_check(_model, cancel):
+        for seconds in (5, 60):
+            clock.now += seconds
+            stopped.append(cancel.is_set())
+        return None
+
+    client.load_check = load_check
+    assert gateway.pulls._load_check(name, threading.Event()) is None
+    assert stopped == [False, not chosen]
 
 
 def test_a_download_ollama_could_not_run_before_is_asked_about_first(gateway, monkeypatch):

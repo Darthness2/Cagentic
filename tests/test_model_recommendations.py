@@ -954,6 +954,71 @@ def test_a_question_without_a_clear_answer_is_not_repeated_at_once(gw, monkeypat
     assert not gw.hub_search("", "trending")["asking"] and asked == ["dory2"]
 
 
+def _without_sizes(monkeypatch, lists: dict[str, list[int]], asked: list[str]) -> None:
+    """A search whose rows don't say how big their files are; *lists* has that, in GB. For a 0
+    Hugging Face takes no more questions."""
+    read = {"architecture": "deepseek4", "context_length": 4096, "bos_token": "<s>"}
+    rows = [
+        {
+            "id": repo,
+            "downloads": 9,
+            "gguf": read,
+            "siblings": [{"rfilename": f"x-Q{4 + 4 * n}_K.gguf"} for n in range(len(sizes))],
+            "pipeline_tag": "text-generation",
+        }
+        for repo, sizes in lists.items()
+    ]
+
+    def answer(path, params=None):
+        repo = path.removeprefix("/models/").removesuffix("/tree/main")
+        if repo not in lists:
+            return rows
+        asked.append(repo)
+        if not lists[repo][0]:
+            raise model_hub.HubError("Hugging Face has had too many requests.")
+        return [
+            {"type": "file", "path": f"x-Q{4 + 4 * n}_K.gguf", "size": size * 10**9}
+            for n, size in enumerate(lists[repo])
+        ]
+
+    monkeypatch.setattr(model_hub, "_cache", {})
+    monkeypatch.setattr(model_hub, "_smallest", {})
+    monkeypatch.setattr(model_hub, "_hf_get", answer)
+
+
+def _fits(gw) -> dict[str, str]:
+    deadline = time.monotonic() + 5
+    while (found := gw.hub_search("", "trending"))["asking"]:
+        assert time.monotonic() < deadline, "it never said"
+        time.sleep(0.01)
+    return {row["id"]: row["fit_note"] for row in found["results"] if row["fit"] == "no"}
+
+
+def test_a_row_says_that_nothing_in_it_fits_before_it_is_opened(gw, monkeypatch) -> None:
+    """Eighth and ninth in Trending were models that begin at 105 GB. Neither their names nor what
+    a search says gives a size, so they looked like all the others until somebody opened them."""
+    asked: list[str] = []
+    lists = {"a/Flash-GGUF": [105, 140], "a/Lite-GGUF": [9, 140], "a/Lite-7B-GGUF": [4]}
+    _without_sizes(monkeypatch, lists, asked)
+    first = gw.hub_search("", "trending")
+    assert first["asking"] and {row["fit"] for row in first["results"]} == {"unknown"}
+    said = _fits(gw)
+    assert list(said) == ["a/Flash-GGUF"] and "at least 111 GB" in said["a/Flash-GGUF"]
+    # Each once, and only those that a search can't tell about.
+    assert _fits(gw) == said and sorted(asked) == ["a/Flash-GGUF", "a/Lite-GGUF"]
+
+
+def test_looking_into_the_rows_of_a_search_stays_polite(gw, monkeypatch) -> None:
+    """Hugging Face takes 500 questions in five minutes, from everybody behind one address."""
+    asked: list[str] = []
+    _without_sizes(monkeypatch, {f"a/M{n:02}-GGUF": [200] for n in range(30)}, asked)
+    assert len(_fits(gw)) == len(asked) == model_hub.Listings.MOST < 15
+    # Refused, it stops at once and asks nothing for a while.
+    asked.clear()
+    _without_sizes(monkeypatch, {f"b/M{n:02}-GGUF": [0] for n in range(9)}, asked)
+    assert _fits(gw) == _fits(gw) == {} and len(asked) == 1
+
+
 @pytest.mark.parametrize("fault", ["silent", "off"])
 def test_a_search_does_not_wait_for_ollama(gw, monkeypatch, fault) -> None:
     _dory(monkeypatch)

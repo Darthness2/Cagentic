@@ -9,8 +9,9 @@ So the bytes are noted as they come, and the figures are worked out whenever som
 download that gets nothing has to grow older by itself.
 
   * **The speed is that of the last seconds**, which is what a person compares with their line.
-  * **The time left uses the average of the last minute.** It follows a real change more slowly,
-    and doesn't jump from ten minutes to an hour because of one slow moment.
+  * **The time left uses the average of the last minute**, and of up to five for a download of
+    hours. It follows a real change more slowly, and doesn't jump from ten minutes to an hour
+    because of one slow moment, or from 50 minutes to 80 because of a slow half minute.
   * **Unknown is None**: in the first seconds, after a wait, and when the end isn't known.
 """
 
@@ -22,7 +23,8 @@ from collections import deque
 from collections.abc import Callable
 
 _LATELY = 8.0  # seconds the speed is taken over
-_MINUTE = 60.0  # and the time left
+_MINUTE = 60.0  # and the time left, when that is short
+_LONG = 300.0  # and at most: a tenth of the time left in between
 _SOON = 1.0  # the shortest stretch that says something about the speed
 _SURE = 3.0  # and about the time left, which a slow first second would make hours
 _STEP = 0.5  # between two marks
@@ -56,8 +58,13 @@ class Meter:
             self._last = now
             if not self._marks or now - self._marks[-1][0] >= _STEP:
                 self._marks.append((now, self._arrived))
-            while now - self._marks[0][0] > _MINUTE:
+            while now - self._marks[0][0] > _LONG:
                 self._marks.popleft()
+
+    def begin(self) -> None:
+        """From here on the line is needed. What was done before that is no silence of it."""
+        with self._lock:
+            self._last = self._clock()
 
     def fresh(self) -> None:
         """After a wait or a new connection: its first number is a new starting point."""
@@ -72,6 +79,9 @@ class Meter:
             silent = now - self._last
             rate = self._speed(now, _LATELY, _SOON)
             average = self._speed(now, _MINUTE, _SURE)
+            if average and (total - completed) / average > 10 * _MINUTE:
+                span = min(_LONG, (total - completed) / average / 10)
+                average = self._speed(now, span, _SURE)
         eta = None
         if average and total > completed and silent < _LATELY:
             eta = max(1, round((total - completed) / average))
