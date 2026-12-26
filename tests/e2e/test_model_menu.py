@@ -238,6 +238,40 @@ def test_the_last_of_two_quick_choices_is_the_one_in_use(gw, pg) -> None:
     assert pg.evaluate("state.settings.model") == GEMMA
 
 
+def test_the_new_name_never_stands_beside_the_old_models_state(gw, pg, ollama) -> None:
+    # Until the gateway had answered, the header showed the model just chosen with what the one before
+    # it was doing: a green dot, "ready", for a model that wasn't in memory.
+    ollama.load(QWEN)
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+    slowly(pg, "**/api/model", 0.6)
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    expect(pg.locator("#msName")).to_have_text("Llama 3.2 3B")
+    assert "ready" not in pg.get_attribute("#msDot", "class")
+    assert "Llama 3.2 3B" in pg.get_attribute("#modelSwitch", "title")
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+    assert LLAMA in ollama.inside
+
+
+def test_the_header_and_the_chat_count_the_same_seconds(gw, pg, ollama) -> None:
+    # One load, two clocks: "Loading 7s" at the top and "8s" beside the message that waited for it.
+    ollama.loading = 3.5
+    pg.fill("#input", "hi")
+    pg.press("#input", "Enter")
+    until(pg, "/ [1-9]s/.test(msState.textContent)")
+    seen = pg.evaluate(
+        """async () => { const seen = [];
+          for (let i = 0; i < 40; i++) { const line = document.querySelector('.thinking-timer');
+            const top = /(\\d+)s/.exec(msState.textContent), here = line && /^(\\d+)s/.exec(line.textContent);
+            if (top && here) seen.push([top[1], here[1]]);
+            await new Promise(r => setTimeout(r, 40)); }
+          return seen; }"""
+    )
+    assert len(seen) > 10
+    assert [pair for pair in seen if pair[0] != pair[1]] == []
+
+
 def test_a_choice_that_fails_goes_back_and_says_why(gw, pg, monkeypatch) -> None:
     pg.evaluate("switchModel('openai:gpt-5')")  # no key
 
@@ -425,6 +459,43 @@ def test_a_reply_that_ends_leaves_the_open_menu_alone(gw, pg, ollama) -> None:
     assert pg.input_value("#input") == ""
 
 
+def test_what_is_typed_in_the_open_menu_looks_for_a_model(gw, pg, ollama) -> None:
+    # After a click on Unload the keyboard was on that button: the words of a sentence went nowhere,
+    # and each space in it pressed the button, which by then said Load, then Cancel, then Load.
+    ollama.load(QWEN)
+    pg.click("#modelSwitch")
+    button = pg.locator(f'#mmList [data-mem="{QWEN}"]')
+    expect(button).to_have_text("Unload")
+    button.click()
+    expect(button).to_have_text("Load")
+
+    pg.keyboard.type("gemma 3 4b")
+
+    expect(pg.locator("#mmSearch")).to_have_value("gemma 3 4b")
+    assert marked(pg) == GEMMA
+    assert not ollama.inside
+
+
+def test_enter_held_in_the_menu_sends_no_message(gw, pg) -> None:
+    # The menu was gone after the first Enter and the cursor in the message box, so the key that was
+    # still down sent what stood there, half written.
+    pg.fill("#input", "Write a poem about")
+    pg.click("#modelSwitch")
+    until(pg, "document.querySelectorAll('#mmList .mm-item').length === 3")
+    pg.keyboard.press("ArrowDown")
+    chosen = marked(pg)
+    for _ in range(4):
+        pg.keyboard.down("Enter")
+    pg.keyboard.up("Enter")
+
+    until(pg, f"!mm.switching && state.settings.model === {chosen!r}")
+    assert pg.input_value("#input") == "Write a poem about"
+    assert pg.locator(".msg-row.user").count() == 0
+    pg.keyboard.type(" Berlin")
+    pg.keyboard.press("Enter")
+    expect(pg.locator(".user-message-text")).to_have_text("Write a poem about Berlin")
+
+
 def test_a_missing_model_is_replaced_or_fetched_from_the_reply_that_missed_it(gw, pg, ollama):
     """A model can be deleted in a terminal. The chat said "Download it under Models" and the rest,
     finding it there and sending the message again, was up to you."""
@@ -480,6 +551,9 @@ def test_a_model_typed_as_a_command_is_looked_up_in_the_menu(gw, pg, ollama) -> 
     expect(pg.locator(".mm-item")).to_have_count(2)
     pg.locator("#mmSearch").press("Enter")
     expect(pg.locator("#msName")).to_contain_text("Llama 3.2")
+    until(
+        pg, "!mm.switching"
+    )  # the name is there from the first moment, the gateway's word follows
     assert gw._model_spec in (LLAMA, "llama3.2:1b")
     expect(pg.locator(".j-thread")).not_to_contain_text("model →")
 
@@ -877,3 +951,53 @@ def test_a_page_from_before_a_restart_offers_to_load_itself_again(gw, pg) -> Non
     expect(pg.locator("#gatewayStatusText")).to_have_text("")
     assert pg.input_value("#input") == "half a question"
     assert old != gw.token
+
+
+# -- two answers that cross --------------------------------------------------------------------
+
+
+def test_the_last_effort_pressed_is_the_one_that_stands(gw, pg) -> None:
+    # High, then Low a moment later: the answer to the first came last, and the page said High from
+    # then on while Low was what the next message got.
+    slowly(pg, "**/api/effort", 0.5)
+    pg.click("#modelSwitch")
+    pg.click("#mmEffort [data-effort=high]")
+    pg.click("#mmEffort [data-effort=low]")
+    pg.wait_for_timeout(1000)
+
+    chosen = pg.locator("#mmEffort [aria-checked=true]")
+    assert gw.agent.state.effort == "low"
+    assert pg.evaluate("state.settings.effort") == "low"
+    expect(chosen).to_have_text("Low")
+    pg.keyboard.press("Escape")
+    slowly(pg, "**/api/models/catalog", 0.5)
+    pg.click("#modelSwitch")
+    expect(chosen).to_have_text("Low", timeout=200)  # drawn before the new list is there
+
+
+def test_a_list_asked_for_before_a_choice_does_not_undo_it(gw, pg) -> None:
+    # The menu asks for its list when it opens. Pressed before that came, High went back to Medium
+    # on the screen, for as long as the menu stayed open.
+    slowly(pg, "**/api/models/catalog", 0.7)
+    pg.click("#modelSwitch")
+    pg.click("#mmEffort [data-effort=high]")
+    pg.wait_for_timeout(1200)
+
+    assert gw.agent.state.effort == "high"
+    expect(pg.locator("#mmEffort [aria-checked=true]")).to_have_text("High", timeout=100)
+
+    # The same for the settings, asked for when Settings opens or a download ends.
+    slowly(pg, "**/api/settings", 0.7)
+    pg.evaluate("mbRefreshSettings()")
+    pg.click("#mmEffort [data-effort=low]")
+    pg.wait_for_timeout(1200)
+    assert pg.evaluate("state.settings.effort") == "low"
+
+
+def test_an_effort_that_was_refused_goes_back(gw, pg) -> None:
+    pg.route("**/api/effort", lambda route: route.fulfill(status=500, json={"error": "Not now."}))
+    pg.click("#modelSwitch")
+    pg.click("#mmEffort [data-effort=high]")
+
+    expect(pg.locator("#appToast.show")).to_contain_text("Not now.")
+    expect(pg.locator("#mmEffort [aria-checked=true]")).to_have_text("Medium")

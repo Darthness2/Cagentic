@@ -116,6 +116,17 @@ def never_frees(keep_alive: Any) -> bool:
     return isinstance(keep_alive, (int, float)) and keep_alive < 0
 
 
+def in_seconds(keep_alive: Any) -> float | None:
+    """How long *keep_alive* is; infinity for "until Ollama quits", None when it says nothing."""
+    if never_frees(keep_alive):
+        return float("inf")
+    if isinstance(keep_alive, str):
+        units = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
+        parts = re.findall(r"(\d+(?:\.\d+)?)(ms|s|m|h)", keep_alive)
+        return sum(float(n) * units[unit] for n, unit in parts) if parts else None
+    return None if keep_alive is None else float(keep_alive)
+
+
 def problem(dial: Dial, value: Any) -> str | None:
     """Why *value* can't be used for *dial*, or None when it can."""
     if value is None and dial.default is None:

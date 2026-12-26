@@ -273,6 +273,7 @@ _STATES = (
     "fmtSeconds",
     "memRow",
     "memSince",
+    "loadSince",
     "isBig",
     "memCan",
     "catalogRow",

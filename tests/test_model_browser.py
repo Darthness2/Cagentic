@@ -1764,6 +1764,9 @@ def test_after_a_break_the_speed_starts_over():
     assert line.look()["rate"] is None and line.look()["stalled"] == 30
     line.meter.count(0)
     line.completed = 0
+    # It has begun, so what went before is no standstill: twenty seconds without Ollama, and the
+    # first moments of the download said "waiting for the connection".
+    assert line.look()["stalled"] == 0
     assert line.run(4, 1 * MB)["rate"] == pytest.approx(1 * MB, rel=0.1)
 
 
@@ -2006,10 +2009,87 @@ def test_an_ollama_that_stopped_is_started_again():
 
     started = []
     script = _Script(OllamaUnreachableError("nothing is listening at http://127.0.0.1:11434"))
-    manager = _manager(script, ensure_ollama=lambda: started.append(1) or True)
+    manager = _manager(script, ensure_ollama=lambda: started.append(1) or "")
     manager.start("llama3.2")
     _wait(manager, "llama3.2", "done")
     assert started == [1]
+
+
+def _no_ollama(monkeypatch, **hooks):
+    """A manager on a computer where nothing answers until `there` is set."""
+    from cagentic.ollama_client import OllamaUnreachableError
+
+    monkeypatch.setattr(model_hub.PullManager, "SOON", 0.02)
+    there = threading.Event()
+
+    def client():
+        if not there.is_set():
+            raise OllamaUnreachableError("nothing is listening at http://127.0.0.1:11434")
+        return _FakeClient([{"status": "success"}])
+
+    return model_hub.PullManager(client, retry_delays=(60.0,) * 4, **hooks), there
+
+
+def test_a_computer_without_ollama_is_told_what_is_missing(monkeypatch):
+    # "Ollama isn't running. If it doesn't start by itself, open it.", and that for ever, to somebody
+    # who has no Ollama to open.
+    monkeypatch.setattr(model_hub.PullManager, "SETS_UP", 0.3)
+    started, missing = [], ["Ollama isn't installed on this computer."]
+    manager, there = _no_ollama(
+        monkeypatch,
+        ensure_ollama=lambda: started.append(time.monotonic()) or "Ollama was started, but it …",
+        cannot_start=lambda: missing[0],
+    )
+    row = manager.start("llama3.2")
+    assert row["ollama"] == ""  # nobody has looked yet
+    _until(lambda: manager.list()[0]["ollama"] == "stopped")
+    row = manager.list()[0]
+    assert row["waiting"] and row["problem"] == missing[0]
+    said = "Ollama isn't installed on this computer. The download starts by itself once it is."
+    assert row["status"] == said  # and no counting down to a try that can't help
+
+    # Installed now. Its own setup starts it when it is done, and started into the middle of that it
+    # would come up without half of its files.
+    missing[0], installed = "", time.monotonic()
+    _until(lambda: manager.list()[0]["problem"] == "")
+    assert manager.list()[0]["status"].startswith("Ollama isn't running. If it doesn't start by")
+    _until(lambda: started)
+    assert started[0] - installed >= 0.3
+    there.set()
+    assert _wait(manager, "llama3.2", "done")["ollama"] == ""
+    assert len(started) == 1
+
+
+def test_why_ollama_did_not_start_is_in_the_row_of_the_download(monkeypatch):
+    why = "Ollama was started but stopped again. Open it yourself to see what it says."
+    manager, _ = _no_ollama(monkeypatch, ensure_ollama=lambda: why, cannot_start=lambda: "")
+    manager.start("llama3.2")
+    _until(lambda: why in manager.list()[0]["status"])
+    assert manager.list()[0]["status"] == f"{why} The download starts as soon as it can."
+    manager.cancel("llama3.2")
+    # On another computer it can't be started from here, and it is no use telling people to "try
+    # again" when the download does that by itself.
+    away = "Ollama can't be reached at http://nas:11434. Check that it is running there, then try again."
+    manager, _ = _no_ollama(monkeypatch, ensure_ollama=lambda: why, cannot_start=lambda: away)
+    manager.start("llama3.2")
+    _until(lambda: manager.list()[0]["problem"] == away)
+    assert manager.list()[0]["status"] == (
+        "Ollama can't be reached at http://nas:11434. Check that it is running there. "
+        "The download starts as soon as it can."
+    )
+    manager.cancel("llama3.2")
+
+
+def test_the_downloader_of_the_app_knows_whether_ollama_is_installed(monkeypatch):
+    from cagentic import desktop
+
+    client = SimpleNamespace(host="http://127.0.0.1:11434")
+    monkeypatch.setattr(desktop, "_is_a_service", lambda host: False)
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    downloads = model_hub.ollama_downloads(lambda: client)
+    assert downloads._cannot_start() == "Ollama isn't installed on this computer."
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: ["ollama", "serve"])
+    assert downloads._cannot_start() == ""
 
 
 def test_an_ollama_that_goes_away_mid_download_gets_the_time_to_come_back_by_itself(monkeypatch):
@@ -2027,7 +2107,7 @@ def test_an_ollama_that_goes_away_mid_download_gets_the_time_to_come_back_by_its
     manager = model_hub.PullManager(
         script,
         retry_delays=(60.0,),
-        ensure_ollama=lambda: started.append(time.monotonic()) and False,
+        ensure_ollama=lambda: started.append(time.monotonic()) or "Ollama couldn't be started.",
     )
     manager.start("llama3.2")
     _until(lambda: started)
@@ -2892,6 +2972,35 @@ def test_after_a_delete_the_most_useful_model_answers(gateway, installed, monkey
 
     result, status = gateway.delete_local_model("llama3.2:3b")
     assert status == 200 and result["model"] == gateway.default_model == "gemma4:12b"
+
+
+def test_a_look_at_the_installed_models_does_not_read_every_chat(gateway, installed, monkeypatch):
+    # They were all read for the model of the last one, every 20 seconds and with the tab waiting:
+    # with fifty long chats a second and a half each time.
+    from cagentic import storage
+
+    read: list[str] = []
+    one, every = storage.text, storage.texts
+
+    def text(namespace, key):
+        read.extend([key] if namespace == "sessions" else [])
+        return one(namespace, key)
+
+    def texts(namespace):
+        read.extend(key for key, _ in every(namespace) if namespace == "sessions")
+        return every(namespace)
+
+    monkeypatch.setattr(storage, "text", text)
+    monkeypatch.setattr(storage, "texts", texts)
+    installed.names = ["llama3.2:3b", "qwen3:8b", "gemma4:12b"]
+    for date, model in ((300.0, "openai:gpt-5"), (200.0, "gemma4:12b"), (100.0, "qwen3:8b")):
+        _said_with(model, date)
+    assert gateway.installed_models()["after_delete"] == "gemma4:12b"
+    assert len(read) == 2, "the last chat first, and none beyond the one that will do"
+    assert gateway.installed_models()["after_delete"] == "gemma4:12b"
+    assert len(read) == 2, "and none of them twice"
+    _said_with("qwen3:8b", 400.0)
+    assert gateway.installed_models()["after_delete"] == "qwen3:8b"
 
 
 def test_a_delete_keeps_to_the_model_the_question_named(gateway, installed):

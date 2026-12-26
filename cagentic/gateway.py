@@ -82,8 +82,11 @@ from .providers import (
     check_cloud,
     cloud_key,
     cloud_status,
+    connected,
+    env_key,
     is_public,
     look_again,
+    save_cloud,
     takes_tools,
 )
 from .providers import (
@@ -943,6 +946,7 @@ class Gateway:
         if self._model_spec and not configured_model:
             _config.set_for_this_run(config, "model", self._model_spec)
         self._model_seen_on_file = _model_on_file()
+        self._answered_by: dict[str, tuple[float, str]] = {}  # by chat: see _models_used
         _warm_model_cache(config)
 
         # Per-process secret required on every /api/* request. Bound to
@@ -3227,17 +3231,18 @@ class Gateway:
                 "models": len(models.get("ollama") or []),
             }
         }
-        for provider, (_name, variable) in CLOUD.items():
+        for provider in CLOUD:
             key, known = cloud_key(cfg, provider), cloud_status(cfg, provider)
             out[provider] = {
-                "configured": bool(key),
+                "configured": connected(cfg, provider),
+                "has_key": bool(key),  # a program of one's own is there without one
                 "key_hint": self._key_hint(key),
-                "from_env": bool(os.environ.get(variable)),
+                "from_env": bool(env_key(cfg, provider)),
                 "models": len(known.models),
                 # Only what is known: see `providers.Cloud`. The page words the good ones itself.
-                "status": known.status if key else "",
-                "problem": known.problem if key else "",
-                "problem_field": known.field if key else "",
+                "status": known.status,
+                "problem": known.problem,
+                "problem_field": known.field,
             }
         base_url = _config.get_value(cfg, "providers.openai.base_url", "")
         out["openai"]["base_url"] = (
@@ -3267,15 +3272,16 @@ class Gateway:
 
     # -- model browser --------------------------------------------------------
 
-    def _ensure_ollama_running(self) -> bool:
+    def _ensure_ollama_running(self) -> str:
         """Start a local, installed Ollama that isn't answering, and wait for it.
 
         A download or a load is where nothing answering has an obvious fix: Ollama's tray app
-        quits, or restarts to update itself, in the middle of it.
+        quits, or restarts to update itself, in the middle of it. Returns "" once it answers, else
+        why it doesn't, for the row of the download.
         """
         from . import desktop
 
-        return desktop.wake_ollama(_build_client(self.config, "ollama")) == ""
+        return desktop.wake_ollama(_build_client(self.config, "ollama"))
 
     def start_ollama(self) -> str:
         """Start the Ollama this chat uses, for a load, a message or the button on the page.
@@ -3891,9 +3897,9 @@ class Gateway:
         ]
         able = {key: able[key] for key in inside if key in able} or able
         if len(able) > 1:
-            for chat in sessions.list_all():  # the last one first
-                if self._model_id(chat["model"]) in able:
-                    return able[self._model_id(chat["model"])]["name"]
+            for model in self._models_used():
+                if self._model_id(model) in able:
+                    return able[self._model_id(model)]["name"]
 
         def rank(m: dict) -> tuple[int, int]:
             if m["fit"] == "good":
@@ -3901,6 +3907,20 @@ class Gateway:
             return {"no": 2}.get(m["fit"], 1), m["size"]
 
         return min(able.values(), key=rank)["name"] if able else ""
+
+    def _models_used(self) -> Iterator[str]:
+        """The models of the saved chats, that of the last one first.
+
+        Each chat is read when it is its turn, and once. All of them, at every look at the list of
+        installed models, took a second and a half with fifty long ones.
+        """
+        for chat_id, date in storage.dates("sessions"):
+            when, model = self._answered_by.get(chat_id, (None, ""))
+            if when != date:
+                chat = storage.get("sessions", chat_id)
+                model = str(chat.get("model") or "") if isinstance(chat, dict) else ""
+                self._answered_by[chat_id] = date, model
+            yield model
 
     def _select_no_model(self) -> None:
         """The last model is gone. An empty choice is one the app opens with, where the deleted
@@ -4374,9 +4394,8 @@ class Gateway:
             cloud[f"{provider}.api_key"] = pasted or None
         if len(errors) > before:
             cloud.clear()  # one without the other would send a key to a company it isn't for
-        for place, new in cloud.items():
-            _config.set_value(cfg, f"providers.{place}", new)
         if cloud:
+            save_cloud(cfg, cloud)
             # Asked now, so that the answer says whether the key works and its models are in the
             # menu by then. Only these: a frozen Ollama held "Save" back for twelve seconds.
             for provider in sorted({place.partition(".")[0] for place in cloud}):
@@ -4958,7 +4977,7 @@ class Gateway:
                 # Without a key none of its models can answer, as if this one had been deleted.
                 self._go_on_with(self._model_after(chosen, self.installed_models()["models"]))
         provider = _parse_model(self.default_model)[0]
-        if self._model_spec and provider in CLOUD and not cloud_key(self.config, provider):
+        if self._model_spec and provider in CLOUD and not connected(self.config, provider):
             # The open chat has another model, but new ones would begin with one of these.
             following = self._model_after(self.default_model, self.installed_models()["models"])
             self._set_default(following)
@@ -6270,6 +6289,9 @@ class Gateway:
 
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # An answer goes out in two pieces, head and body. The system kept the second back until the
+    # browser had confirmed the first, which it does after 40 ms: that was the time of every answer.
+    disable_nagle_algorithm = True
 
     def log_message(self, *args) -> None:
         pass

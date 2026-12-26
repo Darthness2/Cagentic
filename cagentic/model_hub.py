@@ -2547,6 +2547,9 @@ class _Run:
         self.damaged: Counter[str] = Counter()  # by file, how often it arrived damaged
         self.next_try = 0.0
         self.away_since = 0.0  # when Ollama stopped answering
+        self.missing = ""  # why Cagentic can't start it: it isn't installed, or runs elsewhere
+        self.no_start = ""  # why it isn't there although it was started
+        self.left_alone = 0.0  # until when it may be on its way by itself
         self.woke_ollama = False
         # Whether the model was installed before this download; None if Ollama can't say.
         self.had: bool | None = None
@@ -2603,7 +2606,9 @@ class PullManager:
     (no such model, a full disk, an Ollama too old for the model) fails at once with a
     sentence saying what to do. `pull_problem` tells one from the other.
     A download that was cancelled or has failed leaves nothing on the disk.
-    `ensure_ollama`, when given, is asked to start Ollama when nothing answers.
+    `ensure_ollama`, when given, is asked to start Ollama when nothing answers. It returns "" once
+    Ollama does, else why it doesn't, as a sentence for the person. `cannot_start` only looks, and
+    says why there is nothing to start: Ollama isn't installed, or runs on another computer.
     `plan` says what a model is made of before any of it is fetched, and `repair` is called when
     Ollama trips over its own damaged leftovers (it returns whether it fixed any): see
     `pull_repair`.
@@ -2632,6 +2637,8 @@ class PullManager:
     SOON = 3.0
     # Seconds one that was here a moment ago gets to come back by itself. It restarts to update.
     COMES_BACK = 25.0
+    # And one that has only just been installed: its setup is still unpacking, and starts it at the end.
+    SETS_UP = 120.0
     # Waits between tries at deleting files Ollama (or antivirus) still has open.
     CLEANUP_DELAYS: tuple[float, ...] = (1.0, 3.0, 10.0, 30.0, 60.0)
     # A registry that takes this long to name a model's files isn't going to. Ollama asks it
@@ -2644,7 +2651,8 @@ class PullManager:
         client_factory: Callable[[], Any],
         on_change: Callable[[], None] | None = None,
         *,
-        ensure_ollama: Callable[[], bool] | None = None,
+        ensure_ollama: Callable[[], str] | None = None,
+        cannot_start: Callable[[], str] | None = None,
         retry_delays: tuple[float, ...] | None = None,
         load_check: Callable[[str, threading.Event], str | None] | None = None,
         plan: Callable[[str], pull_repair.Plan | None] | None = None,
@@ -2659,6 +2667,7 @@ class PullManager:
         self._on_change = on_change
         self._on_ready = on_ready
         self._ensure_ollama = ensure_ollama
+        self._cannot_start = cannot_start or (lambda: "")
         # After a download: can Ollama actually start it? (None = yes, else why not.) It is
         # given the cancel event, because loading a big model can take longer than anyone waits.
         self._load_check = load_check
@@ -2831,6 +2840,9 @@ class PullManager:
         # Installed, so it can be chosen, also while it is still being tried out.
         ready = entry["state"] == "done" or entry["state"] == "running" and run.installed
         row["usable"] = ready and not entry["warning"]
+        # As in /api/models/loaded: "stopped" while it waits for Ollama, and why Cagentic can't
+        # start that itself, or "".
+        row["ollama"] = row["problem"] = ""
         if entry["state"] != "running" or run.at == BUSY:
             return row
         figures = run.meter.figures(row["completed"], row["total"] if run.whole else 0)
@@ -2838,6 +2850,8 @@ class PullManager:
         if run.at == MOVING:
             row.update(rate=figures["rate"], eta=figures["eta"])
         row["waiting"] = run.problem is not None or silent >= self.QUIET
+        if run.away_since and run.problem is not None:
+            row.update(ollama="stopped", problem=run.missing)
         row["status"] = self._words(run, silent)
         return row
 
@@ -2849,6 +2863,13 @@ class PullManager:
             else "The download starts as soon as it can."
         )
         problem = run.problem
+        if problem is not None and run.away_since:
+            # Looked for every few seconds, so there is no counting down to the next look. And the
+            # download begins by itself, so nobody is told to "try again".
+            said = (run.missing or run.no_start or problem.text).replace(", then try again.", ".")
+            if "isn't installed" in said and not run.here:
+                goes_on = "The download starts by itself once it is."
+            return f"{said} {goes_on}" if said.endswith(".") else f"{goes_on} {said}"
         if problem is not None:
             if run.failures > len(self._delays):  # not over in a minute: no more counting down
                 return f"{problem.text} {goes_on}"
@@ -2917,9 +2938,12 @@ class PullManager:
         try:
             if not run.anyway and self._blocked(run):
                 return
-            self._records.begin(run.key, run.model, self._look_up(run).get("label") or run.model)
-            if run.cancel.is_set() and not run.cut_off:
-                self._records.end(run.key)
+            with self._files:  # so that a new start of it writes its record after this one
+                if self._owns(run):
+                    label = self._look_up(run).get("label") or run.model
+                    self._records.begin(run.key, run.model, label)
+                    if run.cancel.is_set() and not run.cut_off:
+                        self._records.end(run.key)
             self._end(run, *self._download(run))
         finally:
             run.over = True
@@ -2988,19 +3012,30 @@ class PullManager:
         """Start an Ollama that doesn't answer; whether it does now.
 
         Not at once when it was here a moment ago: an old one started into its own update gets in
-        the way of that. And once only, because somebody may have closed it on purpose.
+        the way of that, and so does a new one that is started while its setup is still at work.
+        And once only, because somebody may have closed it on purpose.
         """
+        try:
+            run.missing = self._cannot_start()
+        except Exception:
+            _log.debug("couldn't look for Ollama", exc_info=True)
+        if run.missing:
+            run.left_alone = time.monotonic() + self.SETS_UP
+            return False
         if self._ensure_ollama is None or run.woke_ollama:
             return False
-        if run.had is not None and time.monotonic() - run.away_since < self.COMES_BACK:
+        if run.had is not None:
+            run.left_alone = max(run.left_alone, run.away_since + self.COMES_BACK)
+        if time.monotonic() < run.left_alone:
             return False
         run.woke_ollama = True
         self._busy(run, "Starting Ollama…")
         try:
-            return bool(self._ensure_ollama())
+            run.no_start = self._ensure_ollama()
         except Exception:
             _log.debug("starting Ollama for a download failed", exc_info=True)
             return False
+        return not run.no_start
 
     def _busy(self, run: _Run, status: str) -> None:
         run.at = BUSY
@@ -3177,8 +3212,12 @@ class PullManager:
     def _forget(self, run: _Run) -> None:
         """The files belong to an installed model now, or are gone with it."""
         tracked = self._tracked.pop(run.key, None)
-        if tracked is not None:
+        if tracked is None:
+            return
+        try:
             tracked.finished()
+        except Exception:  # its disk may be full now. The next start finds out whose they are.
+            _log.warning("could not clear the notes of %s", run.model, exc_info=True)
 
     def _owns(self, run: _Run) -> bool:
         with self._lock:
@@ -3461,6 +3500,8 @@ class PullManager:
                 stream = parts.download(client, cancel, self._promised(run))
             silence.start()
             for event in stream:
+                if run.away_since:  # Ollama is there now, whatever its registry says
+                    run.away_since, run.problem = 0.0, None
                 status = str(event.get("status") or "")
                 if status.startswith(("verifying", "writing", "removing")):
                     run.finishing = True
@@ -3541,7 +3582,7 @@ def ollama_downloads(
     *,
     on_change: Callable[[], None] | None = None,
     on_ready: Callable[[str], None] | None = None,
-    ensure_ollama: Callable[[], bool] | None = None,
+    ensure_ollama: Callable[[], str] | None = None,
     unused: Callable[[str], bool] | None = None,
     closes: str = "its terminal",
 ) -> PullManager:
@@ -3554,7 +3595,7 @@ def ollama_downloads(
     model is only loaded to see that it runs while that holds.
     *closes* is what somebody closed when a download didn't finish because of that.
     """
-    from . import ollama_support, split_models  # both import this module
+    from . import model_memory, ollama_support, split_models  # the last two import this module
 
     def repair() -> int:
         ollama = client()
@@ -3584,6 +3625,7 @@ def ollama_downloads(
         on_change,
         on_ready=on_ready,
         ensure_ollama=ensure_ollama,
+        cannot_start=lambda: model_memory._cannot_start(client().host),
         load_check=runs,
         # Also what an earlier download of it came to. Nobody should wait for that one twice.
         check=lambda name: ollama_support.installed_problem(client(), name, architecture(name)),
