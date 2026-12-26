@@ -392,6 +392,11 @@ def test_stop_closes_an_open_approval(app, page, case) -> None:
     what = "Write a file new.txt" if case == "approve" else "Run a command touch new.txt"
     assert page.text_content(".tool-summary") == f"{what} Stopped"
     assert page.text_content(".tool-row .tres") == "Stopped"
+    # Nothing is inside it, so a click does nothing. A search in the page opens what is closed all
+    # the same, and that was a script error.
+    page.evaluate("document.querySelector('.tool-activity').open = true")
+    page.wait_for_timeout(100)
+    assert page.locator(".tool-view").count() == 0
 
 
 def workspace_has(gw, name: str) -> bool:

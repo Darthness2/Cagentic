@@ -2373,6 +2373,7 @@ function stepButton(row,line){
 }
 // Built when it is opened: a long chat has hundreds of these, and most stay closed.
 function openStep(row,open){
+  if(!row._view) return;   // nothing came of it; a search in the page opens it all the same
   const line=row.querySelector('.tool-line'), view=row.querySelector('.tool-view')||(open?row.appendChild(row._view()):null);
   line.setAttribute('aria-expanded',open?'true':'false'); if(view) view.hidden=!open;
 }
