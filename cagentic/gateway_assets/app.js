@@ -4176,9 +4176,10 @@ function showBootState(kind){
 // typed here must not go into that one.
 function shownChat(){ return {chat:state.currentId,empty:!getThread().querySelector('.msg-row')}; }
 // *patience* is the longest to wait, for a question that is asked again and again: a connection can
-// die without a word (the computer slept), and one that waited for it for ever was the last.
-async function api(path,body,patience=0){
-  const stop=patience?new AbortController():null, timer=stop?setTimeout(()=>stop.abort(),patience):0;
+// die without a word (the computer slept), and one that waited for it for ever was the last. *stop*
+// ends the request from outside.
+async function api(path,body,patience=0,stop=patience?new AbortController():null){
+  const timer=patience?setTimeout(()=>stop.abort(),patience):0;
   let r, data, unreadable=false;
   try{
     r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:stop?stop.signal:undefined});
@@ -4189,12 +4190,12 @@ async function api(path,body,patience=0){
     error.isNetworkError=true;
     throw error;
   }finally{ clearTimeout(timer); }
-  if(unreadable){
+  if(unreadable||!data){
     // Every start of the app hands out a new key, so a browser tab from before a restart (an update,
     // say) is refused from then on. "Unreadable response" gave no hint that a reload is all it takes.
     const error=new Error(r.status===403
       ?'This page isn\'t connected to Cagentic any more, most likely because the app was restarted. Reload the page.'
-      :'The gateway returned an unreadable response.');
+      :'Cagentic\u2019s answer couldn\u2019t be read. If this stays, quit Cagentic and open it again.');
     error.status=r.status; throw error;
   }
   if(!r.ok||(data&&data.error)){
@@ -4203,6 +4204,15 @@ async function api(path,body,patience=0){
   }
   return data;
 }
+// A question of which only the newest counts: asked again, it takes the place of the one before. The
+// browser has six connections to the app. A search typed letter by letter, while Hugging Face took ten
+// seconds to answer, held all of them, and the next message waited for answers nobody wanted any more.
+const _asking=new Map();
+function apiNewest(kind,path,patience=0){
+  const stop=new AbortController(); apiStop(kind); _asking.set(kind,stop);
+  return api(path,undefined,patience,stop).finally(()=>{ if(_asking.get(kind)===stop) _asking.delete(kind); });
+}
+function apiStop(kind){ _asking.get(kind)?.abort(); }
 // For what the person asked for and didn't get. A request the gateway turned down proves that it is
 // there, so only one without any answer makes it "unavailable".
 function noteFailure(what,e){
@@ -4354,9 +4364,8 @@ function adoptModel(spec,since=mm.changes){
 }
 // The gateway's settings, as a request sent at *since* got them.
 function adoptSettings(settings,since){
-  const model=state.settings&&state.settings.model;
-  state.settings={...settings,model:model===undefined?settings.model:model};
-  if(mm.catalog&&settings.effort) mm.catalog.effort=settings.effort;
+  const {model=settings.model,effort}=state.settings||{};
+  state.settings={...settings,model,effort:since===mm.changes?settings.effort:effort};
   adoptModel(settings.model,since); paintFree();
 }
 async function boot(){
@@ -4470,7 +4479,7 @@ window.addEventListener('focus',()=>setTimeout(catchUp,300));
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,wish:'',why:''};
+const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,wish:'',effort:'',why:''};
 const MM_GROUPS=[['local','On this computer'],['openai','OpenAI'],['anthropic','Anthropic']];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -4478,7 +4487,7 @@ function fallbackCatalog(){
     const p=/^(openai|anthropic):/.exec(m);
     by[p?p[1]:'local'].push({spec:m,name:modelTitle(m),owner:modelParts(m).owner,source:'',size:0,params:'',quant:''});
   });
-  return {active:state.settings.model,effort:state.settings.effort||'',local_available:true,
+  return {active:state.settings.model,local_available:true,
     groups:MM_GROUPS.filter(g=>by[g[0]].length).map(g=>({id:g[0],label:g[1],models:by[g[0]]}))};
 }
 // Ollama lists its cloud models with the rest, but they aren't "On this computer".
@@ -4492,10 +4501,10 @@ function cloudApart(groups){
 async function loadModelCatalog(){
   const seq=++mm.seq, since=mm.changes;
   try{
-    const c=await api('/api/models/catalog');
+    const c=await apiNewest('catalog','/api/models/catalog');
     if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
     c.groups=cloudApart(c.groups); mm.catalog=c;
-    state.settings.effort=c.effort||state.settings.effort;
+    if(since===mm.changes) state.settings.effort=c.effort||state.settings.effort;
     adoptModel(c.active,since); setModelBadge(state.settings.model); refreshModelMenu(); stFillModels(); drawFirstModel();
   }catch(e){}
 }
@@ -4743,7 +4752,7 @@ document.addEventListener('click',e=>{
 function getOllama(){ Object.assign(document.createElement('a'),{href:'https://ollama.com/download',target:'_blank',rel:'noopener noreferrer'}).click(); }
 async function memPoll(){
   clearTimeout(mem.timer); const seq=++mem.seq;
-  try{ const r=await api('/api/models/loaded',undefined,mem.patience); if(seq===mem.seq){ memFound(); memApply(r); } }
+  try{ const r=await apiNewest('loaded','/api/models/loaded',mem.patience); if(seq===mem.seq){ memFound(); memApply(r); } }
   catch(e){ if(seq===mem.seq) memLost(e); }
   if(seq===mem.seq) mem.timer=setTimeout(memPoll,memEvery());
 }
@@ -4784,14 +4793,15 @@ function memFound(){
 function memEvery(){
   if(mem.failed) return document.hidden?20000:Math.min(5000,mem.failed*1000);
   if(mem.stale||memPending()||mem.ollama==='starting'||(wait.phase&&wait.phase!=='thinking')) return 1000;
-  if(mem.ollama==='slow'&&!document.hidden) return 3000;
-  return memWatched()||!mem.known?4000:document.hidden?120000:20000;
+  if(document.hidden) return 120000;  // coming back asks at once, see lookAtModels
+  return mem.ollama==='slow'?3000:memWatched()||!mem.known?4000:20000;
 }
 // Back from another window, from the tray or from sleep: models may have come and gone meanwhile.
-let _modelsSeen=-1e9;
+let _modelsSeen=-1e9, _lookedAt=-1e9;
 function lookAtModels(){
-  if(document.hidden||!state.bootReady) return;
-  memPoll();
+  if(document.hidden||!state.bootReady||performance.now()-_lookedAt<300) return; // both events come together
+  _lookedAt=performance.now(); memPoll();
+  if(mbIsOpen()||mb.pulls.some(p=>p.state==='running')) mbPoll();
   if(performance.now()-_modelsSeen>3000){ _modelsSeen=performance.now(); loadModelCatalog(); }
 }
 document.addEventListener('visibilitychange',lookAtModels);
@@ -4895,7 +4905,7 @@ function renderModelMenu(){
   modelMenuMark(query||current<0?0:current,true);
   const cloud=catalog.groups.some(g=>g.id==='openai'||g.id==='anthropic');
   $('#mmProviders').textContent=cloud?'Cloud models':'Use ChatGPT or Claude';
-  stSetRadio($('#mmEffort'),catalog.effort||state.settings.effort||'');
+  stSetRadio($('#mmEffort'),state.settings.effort||'');
 }
 function modelMenuMark(i,scroll){
   if(!mm.rows.length){ mm.at=-1; $('#mmSearch').removeAttribute('aria-activedescendant'); return; }
@@ -4964,13 +4974,19 @@ async function switchModel(m){
   if(r&&r.error) toast(r.error.message||'The model could not be switched.',true);
   else if(r&&then) then();
 }
+// As with a model, the last of several quick choices is the one that stands, and a list that was asked
+// for before it doesn't put the old one back (the menu asks for one each time it opens).
 async function setMenuEffort(level){
-  const group=$('#mmEffort'), before=(mm.catalog&&mm.catalog.effort)||state.settings.effort||'';
-  stSetRadio(group,level);
-  try{
-    const r=await api('/api/effort',{effort:level});
-    state.settings.effort=r.effort; if(mm.catalog) mm.catalog.effort=r.effort;
-  }catch(e){ stSetRadio(group,before); toast(e.message||'Effort could not be changed.',true); }
+  const first=!mm.effort; let is=state.settings.effort||'', sent, error;
+  const show=now=>{ mm.changes++; state.settings.effort=now; stSetRadio($('#mmEffort'),now); };
+  mm.effort=level; show(level);
+  if(!first) return;
+  do{
+    sent=mm.effort; error=null;
+    try{ is=(await api('/api/effort',{effort:sent})).effort; }catch(e){ error=e; }
+  }while(mm.effort!==sent);
+  mm.effort=''; show(is); loadModelCatalog();  // the list on its way was from before this, also about the model
+  if(error) toast(error.message||'Effort could not be changed.',true);
 }
 function toggleModelMenu(open){
   if(!state.bootReady) return;
@@ -7069,7 +7085,9 @@ function findModel(text,exact){
   mb.query[tab]=name;
   if(mbIsOpen()) mbSelectTab(tab,{go:exact?'paste':''}); else openModels(tab,exact?'paste':'');
 }
-function closeModels(){ closeDialog('#modelsModal'); }
+function closeModels(){ mbStopSearch(); closeDialog('#modelsModal'); }
+// Nobody waits for it any more: another tab was opened, or the window closed.
+function mbStopSearch(){ clearTimeout(mb.searchTimer); ++mb.seq; ++mb.fileSeq; apiStop('search'); apiStop('files'); }
 // Each search tab comes back as it was left: what was found, what was open, how far down. A look at
 // another tab, or closing the window, used to empty it.
 function mbKeep(){
@@ -7081,7 +7099,7 @@ function mbSelectTab(tab,{focus=true,go=''}={}){
   // A search still in its pause belongs to the tab being left, which keeps the words in mb.query.
   // It ran on whatever tab was open by then: Installed listed the Ollama library as its own. So did
   // one that was already asked, when its answer came.
-  clearTimeout(mb.searchTimer); mbKeep(); ++mb.seq;
+  mbKeep(); mbStopSearch();
   const kept=go?null:mb.kept[tab];
   mb.tab=tab; mb.selected=null; mb.group=null; mb.error=''; mb.loading=false;
   mb.results=[]; mb.goTo=go; // what was found belongs to the tab it was found in
@@ -7217,7 +7235,7 @@ async function mbSearchHf(){
   if(!mb.selected) $('#mbDetail').innerHTML=mbHfIntro();
   let later=null;
   const ask=async q=>{
-    const again=()=>api('/api/models/hf/search?q='+encodeURIComponent(q)+'&sort='+encodeURIComponent(sort)), r=await again();
+    const again=()=>apiNewest('search','/api/models/hf/search?q='+encodeURIComponent(q)+'&sort='+encodeURIComponent(sort)), r=await again();
     later=r.asking?again:null; return r.results||[];
   };
   let exact=null, instead=false;
@@ -7371,7 +7389,7 @@ async function mbOpenRepo(m,group,want,byKey){
 async function mbLoadFiles(repo,wait=1500){
   const had=mb.files[repo], seq=++mb.fileSeq; let r=null;
   if(had) mbShowFiles(repo);
-  try{ r=await api('/api/models/hf/files?repo='+encodeURIComponent(repo)); }
+  try{ r=await apiNewest('files','/api/models/hf/files?repo='+encodeURIComponent(repo)); }
   catch(e){
     if(mb.selected===repo&&seq===mb.fileSeq&&!had) mbFail($('#mbQuants'),'Files couldn’t be listed',mbWhy(e),()=>{ $('#mbQuants').innerHTML=mbSkeleton(4); mbLoadFiles(repo); });
     return;
@@ -7442,7 +7460,7 @@ async function mbSearchLibrary(){
   if(mb.error){ mb.error=''; $('#mbList').innerHTML=mbSkeleton(7); }
   if(!mb.selected) $('#mbDetail').innerHTML=mbLibraryIntro();
   try{
-    const r=await api('/api/models/library?q='+encodeURIComponent(q));
+    const r=await apiNewest('search','/api/models/library?q='+encodeURIComponent(q));
     if(seq!==mb.seq) return;
     mb.results=r.results||[]; mb.shownFor=words;
   }catch(e){
@@ -7542,7 +7560,7 @@ function mbRenderFamily(){
 async function mbRefreshInstalled(){
   mb.askedAt=Date.now(); const seq=++mb.listSeq;
   try{
-    const r=await api('/api/models/installed');
+    const r=await apiNewest('installed','/api/models/installed');
     if(seq===mb.listSeq) mbTakeInstalled(r);
   }catch(e){
     // No news about Ollama or the models: what was known stands.
@@ -7736,7 +7754,7 @@ $('#mbSearchClear').onclick=()=>{
 // -- downloads --
 async function mbPoll(){
   clearTimeout(mb.pollTimer); const seq=++mb.pullSeq; let pulls=null;
-  try{ pulls=(await api('/api/models/pulls')).pulls; }catch(e){} // nothing new, so ask again later
+  try{ pulls=(await apiNewest('pulls','/api/models/pulls',mem.patience)).pulls; }catch(e){} // nothing new, so ask again later
   if(seq===mb.pullSeq) mbTakePulls(pulls);
 }
 // Download, Cancel and the cross show at once. With the app busy nothing changed for seconds, and
@@ -7775,7 +7793,9 @@ function mbTakePulls(pulls,asked=''){
     mbTellInterrupted(); mbLookAgain();
   }finally{
     const clearing=mb.said.some(p=>p.state==='cancelled'&&(/…$/.test(p.status)||Date.now()-mb.stoppedAt<10000));
-    if(running||clearing||mbIsOpen()) mb.pollTimer=setTimeout(mbPoll,running?700:clearing?1500:4000);
+    // In a window nobody sees, only a download is followed, and not every step of it (see lookAtModels).
+    const away=document.hidden;
+    if(running||clearing||mbIsOpen()&&!away) mb.pollTimer=setTimeout(mbPoll,away?5000:running?700:clearing?1500:4000);
   }
 }
 // "Ready to use" stops being true when the model is deleted, here or in a terminal; the server
