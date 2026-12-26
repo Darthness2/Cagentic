@@ -308,7 +308,7 @@ def test_panels_are_on_by_default(tmp_path, monkeypatch):
     gw = _gateway(tmp_path, monkeypatch)
 
     assert gw.panels_enabled is True
-    assert "Visual workspace" in gw._composed_suffix()
+    assert "Cards in your reply" in gw._composed_suffix()
     assert gw.get_settings()["panels"] is True
 
 
@@ -316,7 +316,7 @@ def test_a_model_with_a_small_window_is_not_told_about_panels(tmp_path, monkeypa
     # Panels and their tool are over a thousand tokens. In 8,192 that is room the chat needs.
     gw = _gateway(tmp_path, monkeypatch, cfg={"ollama": {"num_ctx": 8192}})
 
-    assert "Visual workspace" not in gw._composed_suffix()
+    assert "Cards in your reply" not in gw._composed_suffix()
     names = {(s.get("function") or {}).get("name") for s in gw.engine._tool_schemas()}
     assert "show_widget" not in names
     assert "read_file" in names
@@ -327,7 +327,7 @@ def test_turning_panels_off_takes_the_instructions_out_of_the_prompt(tmp_path, m
 
     assert gw.panels_enabled is False
     # The model should stop producing panels rather than produce them for nobody.
-    assert "Visual workspace" not in gw._composed_suffix()
+    assert "Cards in your reply" not in gw._composed_suffix()
     assert gw.get_settings()["panels"] is False
 
 
