@@ -15,6 +15,7 @@ made up from them.
 
 from __future__ import annotations
 
+import contextlib
 import posixpath
 import re
 import time
@@ -25,7 +26,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import IO, Callable, Iterable, Iterator
 
-from . import text_files
+from . import aes, text_files
 
 # Extensions this module knows how to turn into text.
 SUPPORTED = {".pdf", ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".odt", ".ods", ".odp"}
@@ -58,6 +59,8 @@ _INSTEAD = {
 }
 _NOT_TEXT = "There is no text in this file, so a model can't read it."
 _DAMAGED = "This file is damaged and can't be opened."
+_LOCKED = "This file is protected with a password. Save a copy without one and add that."
+_SEALED = "This PDF is encrypted, so its text can't be read. Print it as a new PDF and add that."
 _THE_REST = "read_file shows the rest of its lines]"
 _GOES_ON = f"… [the document goes on: {_THE_REST}"
 _NO_TEXT = "(the document has no readable text)"
@@ -182,11 +185,7 @@ def _open_zip(path: Path) -> zipfile.ZipFile:
         # A password turns an Office file into another kind of container altogether.
         with open(path, "rb") as f:
             locked = f.read(4) == b"\xd0\xcf\x11\xe0"
-        raise DocumentError(
-            "This file is protected with a password. Save a copy without one and add that."
-            if locked
-            else _DAMAGED
-        ) from e
+        raise DocumentError(_LOCKED if locked else _DAMAGED) from e
     except OSError as e:
         raise DocumentError(f"could not open '{path.name}': {e}") from e
 
@@ -471,6 +470,13 @@ def _open_document(zf: zipfile.ZipFile) -> Iterator[str]:
 # --------------------------------------------------------------- PDF --------
 
 
+def _pdf_problem(exc: Exception) -> DocumentError:
+    """What pypdf failed at, for the person who adds the file: "PdfStreamError: Stream has ended
+    unexpectedly" was no help with half a download, nor the name of a package to install."""
+    why = {"FileNotDecryptedError": _LOCKED, "DependencyError": _SEALED}
+    return DocumentError(why.get(type(exc).__name__, _DAMAGED))
+
+
 def _extract_pdf(path: Path, most: int | None) -> str:
     try:
         from pypdf import PdfReader
@@ -490,40 +496,35 @@ def _extract_pdf(path: Path, most: int | None) -> str:
             f"Try reinstalling it:  pip install --force-reinstall pypdf"
         ) from None
 
-    try:
-        reader = PdfReader(str(path))
-    except FileNotFoundError as e:
-        raise DocumentError(f"PDF not found: {e}") from e
-    except Exception as e:
-        raise DocumentError(f"could not open '{path.name}': {type(e).__name__}: {e}") from e
+    with contextlib.suppress(Exception):  # its private parts: without them such a PDF is refused
+        from pypdf import _encryption
 
-    # Many PDFs are 'encrypted' only with an empty user password — try that
-    # before giving up so ordinary protected-but-readable files still work.
-    if getattr(reader, "is_encrypted", False):
-        try:
-            reader.decrypt("")
-        except Exception:
-            pass
+        if _encryption.CryptAES.__module__.endswith("_fallback"):
+            for name in ("CryptAES", "aes_cbc_decrypt", "aes_cbc_encrypt", "aes_ecb_decrypt"):
+                setattr(_encryption, name, getattr(aes, name))
 
     try:
-        pages = list(reader.pages)
+        # Many PDFs are 'encrypted' only with an empty user password. pypdf tries that one by itself.
+        pages = list(PdfReader(str(path)).pages)
+    except OSError as e:
+        raise DocumentError(f"could not open '{path.name}': {e}") from e
     except Exception as e:
-        raise DocumentError(
-            f"'{path.name}' looks password-protected or damaged ({type(e).__name__}: {e})"
-        ) from e
+        raise _pdf_problem(e) from e
 
     if not pages:
-        return "(the PDF has no pages)"
+        return _NO_TEXT
 
     out: list[str] = []
     total = 0
     extracted_any = False
+    failed: Exception | None = None
     end = time.monotonic() + _EXTRACT_SECONDS
     for i, page in enumerate(pages, 1):
         try:
             txt = (page.extract_text() or "").strip()
         except Exception as e:
             txt = f"[page {i}: text extraction failed — {type(e).__name__}: {e}]"
+            failed = e
         if txt and not txt.startswith("[page "):
             extracted_any = True
         header = f"[page {i} of {len(pages)}]"
@@ -539,6 +540,8 @@ def _extract_pdf(path: Path, most: int | None) -> str:
             break
 
     if not extracted_any:
+        if failed:  # it may well have text: a bank's PDF was called a scan
+            raise _pdf_problem(failed) from failed
         # A PDF that's all scanned images yields no text layer.
         return _SCANNED
 
