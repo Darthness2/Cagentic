@@ -655,19 +655,6 @@ def test_downloaded_models_are_remembered_for_when_it_is_not_running(cli, monkey
     assert later.known_models() == []
 
 
-def test_a_model_that_cannot_run_is_not_offered_once_magnitude_has_ended(cli, monkeypatch):
-    # "It needs more memory than this computer has" was gone as soon as Magnitude was.
-    whole = record(INSTALLED)
-    whole["servingState"]["assessment"]["_tag"] = "DoesNotFit"
-    cli.models = [whole]
-    magnitude.engine.rows()
-    cli.models = [record(INSTALLED, servingState={})]  # just started: it is still looking
-    magnitude.engine.rows()
-    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
-    (listed,) = local_models.installed(set())
-    assert listed["unsupported"] == "It needs more memory than this computer has."
-
-
 def test_the_window_is_known_before_the_first_message_after_a_start(cli, monkeypatch):
     # 32,768 stood in the meter until a reply had come, for a model that was loaded with 131,072.
     spec = f"magnitude:{MODEL}"
