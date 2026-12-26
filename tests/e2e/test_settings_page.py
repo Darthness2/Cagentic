@@ -655,8 +655,57 @@ def test_a_provider_row_says_what_is_known_about_its_key(gw, pg, monkeypatch):
     known["http://localhost:1234/v1"] = providers.Cloud("works", models=lm_studio)
     pg.fill("#setOpenaiBase", "localhost:1234/v1")
     row.locator("[data-act=save-base]").click()
-    until(lambda: says.inner_text() == "Connected \u00b7 2 models")
+    until(lambda: says.inner_text() == "Connected to localhost:1234 \u00b7 2 models")
     assert asked == [("", "http://localhost:1234/v1")] and problem.inner_text() == ""
     assert not row.locator("[data-act=remove-key]").is_visible()
     # Switched off while it is checked, the button dropped the keyboard on the way.
     assert pg.evaluate("document.activeElement.dataset.act") == "save-base"
+
+
+def test_a_service_of_ones_own_is_called_by_its_name_everywhere(gw, pg, monkeypatch):
+    # LM Studio's address stood under "OpenAI", so the header, the menu and Tuning all said that
+    # what is written to it goes to OpenAI.
+    from cagentic import providers
+
+    known = {
+        "http://localhost:1234/v1": providers.Cloud("works", models=("openai:qwen/qwen3-8b",)),
+        providers.OPENAI_URL: providers.Cloud("works", models=("openai:gpt-5.6",)),
+    }
+    monkeypatch.setattr(providers, "_CLOUDS", {})
+    monkeypatch.setattr(providers, "_ask_cloud", lambda _client, _provider, base: known[base])
+    header, expect = pg.locator("#modelSwitch"), sync_api.expect
+    for change, spec, name, place, cloud, tuning in (
+        (
+            {"openai_base_url": "localhost:1234/v1"},
+            "openai:qwen/qwen3-8b",
+            "Qwen3 8B",
+            "localhost:1234",
+            "Use ChatGPT or Claude",
+            "This one runs at localhost:1234, which has settings of its own.",
+        ),
+        (
+            {"openai_base_url": "", "openai_api_key": "sk-mine-0123456789"},
+            "openai:gpt-5.6",
+            "GPT-5.6",
+            "OpenAI",
+            "Cloud models",
+            "This is a cloud model.",
+        ),
+    ):
+        gw.update_settings(change)
+        assert "error" not in gw.set_model(spec)
+        pg.reload()
+        until(lambda: pg.evaluate("state.bootReady"))
+        expect(header).to_contain_text(name)
+        assert place in header.get_attribute("title")
+        header.click()
+        expect(pg.locator(".mm-group", has_text=place)).to_have_count(1)
+        expect(pg.locator("#mmProviders")).to_have_text(cloud)
+        pg.keyboard.press("Escape")
+        pg.evaluate("openSettings('tuning')")
+        until(lambda: pg.inner_text("#tnLoaded").startswith(tuning))
+        # And which of two models with one name is the default, when one of them is a service's.
+        pg.evaluate("openSettings('models')")
+        groups = "[...document.querySelectorAll('#setModel optgroup')].map(g=>g.label)"
+        until(lambda: place in pg.evaluate(groups) or pg.evaluate(groups) == [])
+        pg.evaluate("closeSettings()")

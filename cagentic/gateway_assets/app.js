@@ -4234,9 +4234,8 @@ function requireCurrent(result){
 function noteStandIn(current){
   const own=current.stands_in_for, now=current.model;
   if(!own||state.currentId!==current.id||state.busy) return;
-  const who={openai:'OpenAI',anthropic:'Anthropic'}, cloud=modelParts(own.model).provider;
-  const by=now&&isCloudModel(now)&&!cloud?who[modelParts(now).provider]||'Ollama’s cloud':'';
-  const why=own.why==='no_key'?'which needs a key from '+who[cloud]:own.why==='gone'?'which isn’t on this computer any more':'which can’t be used here';
+  const cloud=modelParts(own.model).provider, by=now&&isCloudModel(now)&&!cloud?providerName(now)||'Ollama’s cloud':'';
+  const why=own.why==='no_key'?'which needs a key '+(cloud==='openai'&&providerName(own.model)!=='OpenAI'?'for ':'from ')+providerName(own.model):own.why==='gone'?'which isn’t on this computer any more':'which can’t be used here';
   addNote('This chat was with '+modelTitle(own.model)+', '+why+'. '+
     (now?modelTitle(now)+' answers from here on'+(by?', so '+by+' will read this chat':'')+'.':'Choose another model to go on.'),
     {once:true,actions:[
@@ -4282,16 +4281,18 @@ function modelParts(spec){
   const known=_modelParts.get(spec); if(known) return known;
   const parts={title:'',owner:'',build:'',provider:''};
   const cloud=/^(openai|anthropic):(.*)$/.exec(spec);
-  if(cloud){
-    parts.provider=cloud[1];
-    const dated=/^(.*?)-(\d{8}|\d{4}-\d{2}-\d{2}|latest)$/.exec(cloud[2]), id=dated?dated[1]:cloud[2];
+  if(cloud) parts.provider=cloud[1];
+  // A service in OpenAI's place has names of its own: "qwen/qwen3-8b", or the path of a file.
+  const way=cloud?cloud[2].replace(/\.gguf$/i,'').split(/[\\/]/):[], own=way.pop()||'';
+  if(/^(?:claude-|chatgpt|gpt-\d|o\d)/i.test(own)){
+    const dated=/^(.*?)-(\d{8}|\d{4}-\d{2}-\d{2}|latest)$/.exec(own), id=dated?dated[1]:own;
     if(dated&&dated[2]!=='latest') parts.build=dated[2];
-    parts.title=cloud[1]==='anthropic'
+    parts.title=/^claude-/i.test(own)
       // claude-haiku-4-5 is Claude Haiku 4.5, and claude-3-5-sonnet is Claude 3.5 Sonnet.
       ?id.replace(/(\d)-(\d)(?!\d)/g,'$1.$2').split('-').map(w=>w?w[0].toUpperCase()+w.slice(1):w).join(' ')
       :id.replace(/^(chat)?gpt-/i,(m,chat)=>chat?'ChatGPT-':'GPT-').replace(/^(\S*?\d\w*(?:\.\d+)?)-(.*)$/,(m,head,rest)=>head+' '+rest.replace(/-/g,' '));
   } else {
-    let name=spec.replace(/^ollama:/,''), tag='';
+    let name=cloud?own:spec.replace(/^ollama:/,''), tag='';
     const big=/^magnitude:hf:([^/]+)\/([^/]+)(?:\/(.*))?$/i.exec(name), found=/^magnitude:local:(.+):[^:]*$/i.exec(name);
     const hub=/^(?:hf\.co|huggingface\.co)\/([^/]+)\/([^/:]+)(?::(.*))?$/i.exec(name);
     if(big||hub){
@@ -4314,6 +4315,7 @@ function modelParts(spec){
     // "UD" says who squeezed it, which is not what tells two builds apart.
     parts.build=/^latest$/i.test(parts.build)?'':parts.build.replace(/^ud-/i,'').toUpperCase();
   }
+  if(way.length===1) parts.owner=way[0];
   _modelParts.set(spec,parts);
   return parts;
 }
@@ -4480,7 +4482,7 @@ window.addEventListener('focus',()=>setTimeout(catchUp,300));
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
 const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,wish:'',effort:'',why:''};
-const MM_GROUPS=[['local','On this computer'],['openai','OpenAI'],['anthropic','Anthropic']];
+const MM_GROUPS=['local','openai','anthropic'];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
   (state.settings.models||[]).forEach(m=>{
@@ -4488,7 +4490,7 @@ function fallbackCatalog(){
     by[p?p[1]:'local'].push({spec:m,name:modelTitle(m),owner:modelParts(m).owner,source:'',size:0,params:'',quant:''});
   });
   return {active:state.settings.model,local_available:true,
-    groups:MM_GROUPS.filter(g=>by[g[0]].length).map(g=>({id:g[0],label:g[1],models:by[g[0]]}))};
+    groups:MM_GROUPS.filter(id=>by[id].length).map(id=>({id,label:id==='local'?'On this computer':providerName(id+':'),models:by[id]}))};
 }
 // Ollama lists its cloud models with the rest, but they aren't "On this computer".
 function cloudApart(groups){
@@ -4549,11 +4551,18 @@ function modelState(spec){
   if(mem.known&&!memCan(spec)) return {kind:'off'};
   return {kind:'idle'};
 }
-const PROVIDER_NAMES={openai:'OpenAI',anthropic:'Anthropic'};
+// Who answers for a cloud model. OpenAI's place can be taken by a service with an address of its own,
+// and "Your messages are sent to OpenAI" was said of an LM Studio on the same desk. "" for Ollama's.
+function providerOf(spec){ return ((state.settings&&state.settings.providers)||{})[modelParts(spec).provider]||{}; }
+function providerName(spec){ return providerOf(spec).name||{openai:'OpenAI',anthropic:'Anthropic'}[modelParts(spec).provider]||''; }
+function atHome(spec){ return modelParts(spec).provider==='openai'&&!!providerOf(spec).at_home; }
 function describeModel(spec){
   const st=modelState(spec), name=modelTitle(spec), secs=st.since?Math.floor((Date.now()-st.since)/1000):0;
   if(st.kind==='none') return {dot:'',text:'',tip:'Choose a model to chat with'};
-  if(st.kind==='cloud') return {dot:'',text:'Cloud',tip:name+' runs on '+(PROVIDER_NAMES[modelParts(spec).provider]||'Ollama')+'’s servers. Your messages are sent there.'};
+  if(st.kind==='cloud'){
+    const who=providerName(spec)||'Ollama';
+    return {dot:'',text:atHome(spec)?who:'Cloud',tip:name+' runs '+(/[.:]/.test(who)?'at '+who:'on '+who+'’s servers')+'. Your messages are sent there.'};
+  }
   if(st.kind==='missing') return {dot:'bad',text:'Not installed',tip:name+' isn’t on this computer any more. Choose another model, or download it again.'};
   if(st.kind==='off') return {dot:'bad',text:isBig(spec)?'Can’t run':'Ollama is off',tip:isBig(spec)?name+' needs Magnitude, which isn’t installed.':mem.problem||'Ollama runs the models on this computer, and it isn’t running.'};
   if(st.kind==='silent') return {dot:'bad',text:'Ollama isn’t answering',tip:'Ollama is open but has stopped answering. If it stays like this, quit it and start it again.'};
@@ -4903,7 +4912,7 @@ function renderModelMenu(){
   memPaint();
   const current=mm.rows.findIndex(it=>it.dataset.m===active);
   modelMenuMark(query||current<0?0:current,true);
-  const cloud=catalog.groups.some(g=>g.id==='openai'||g.id==='anthropic');
+  const cloud=catalog.groups.some(g=>g.id==='anthropic'||g.id==='openai'&&!atHome('openai:'));
   $('#mmProviders').textContent=cloud?'Cloud models':'Use ChatGPT or Claude';
   stSetRadio($('#mmEffort'),state.settings.effort||'');
 }
@@ -6063,11 +6072,15 @@ function stFillModels(){
   const s=state.settings||{}, sel=$('#setModel'); if(!sel||sel===document.activeElement) return;
   // Always among them, also when it is gone or none is chosen: a list without it would show its
   // first model as the default.
-  const chosen=s.default_model||'', all=readyModels().map(m=>m.spec);
-  if(!all.includes(chosen)) all.unshift(chosen);
+  const chosen=s.default_model||'', groups=((mm.catalog||fallbackCatalog()).groups||[]).map(g=>[g.label,g.models.filter(canAnswer).map(m=>m.spec)]).filter(g=>g[1].length);
   sel.innerHTML='';
-  all.forEach(m=>{
-    const o=document.createElement('option'); o.value=m; o.textContent=m?modelTitle(m):'None chosen yet'; if(m===chosen) o.selected=true; sel.appendChild(o);
+  const add=(to,m)=>{ const o=document.createElement('option'); o.value=m; o.textContent=m?modelTitle(m):'None chosen yet'; if(m===chosen) o.selected=true; to.appendChild(o); };
+  if(!groups.some(g=>g[1].includes(chosen))) add(sel,chosen);
+  // The same model can be here and at a service, where the messages go somewhere else.
+  groups.forEach(([label,all])=>{
+    const box=groups.length>1?sel.appendChild(document.createElement('optgroup')):sel;
+    if(box!==sel) box.label=label;
+    all.forEach(m=>add(box,m));
   });
 }
 function stPromptCount(){
@@ -6097,7 +6110,8 @@ function stRenderProviders(){
     } else {
       saved=!!p.configured; on=saved&&p.status==='works';
       const good=on||p.status==='listed', checking=saved&&_stChecking.has(name);
-      label=!saved?'Not connected':checking?'Checking…':[p.status==='refused'&&!p.has_key?'Needs a key':ST_CLOUD[p.status]||ST_CLOUD.unchecked,p.key_hint?'key ending '+p.key_hint:'',good?count:''].filter(Boolean).join(' · ');
+      const own=name==='openai'&&p.name&&p.name!=='OpenAI';  // LM Studio's address was "OpenAI, Connected"
+      label=!saved?'Not connected':checking?'Checking…':[p.status==='refused'&&!p.has_key?'Needs a key':(ST_CLOUD[p.status]||ST_CLOUD.unchecked)+(own&&on?' to '+p.name:''),p.key_hint?'key ending '+p.key_hint:'',good?count:''].filter(Boolean).join(' · ');
       const key=card.querySelector('input[type="password"]'), base=name==='openai'?$('#setOpenaiBase'):null;
       const wrong=card.querySelector('.st-problem'), at=p.problem_field==='address'&&base?base:key;
       const says=checking?'':p.problem||'';
@@ -6609,7 +6623,7 @@ function tnPaintStatus(){
     (row.reload?' Your next message loads it again, with the settings you have now.':'');
   const text=st.kind==='none'?'No model is chosen yet.'
     :isBig(spec)?'Magnitude runs this one and manages its memory itself, so the context length and most of Memory and speed don\u2019t apply to it.'
-    :st.kind==='cloud'?'This is a cloud model. Only temperature, steps and how the chat is shortened affect it.'
+    :st.kind==='cloud'?(atHome(spec)?'This one runs at '+providerName(spec)+', which has settings of its own.':'This is a cloud model.')+' Only temperature, steps and how the chat is shortened affect it.'
     :appGone()?'Cagentic isn\u2019t responding, so how it is loaded isn\u2019t known.'
     :!mem.known?(mem.ollama==='slow'?'Ollama isn\u2019t answering right now, so how it is loaded isn\u2019t known.':'Checking how it is loaded\u2026')
     :st.kind==='loaded'?loaded()

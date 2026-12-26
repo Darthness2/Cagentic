@@ -280,7 +280,9 @@ _STATES = (
     "isCloudModel",
     "ollamaSilent",
     "modelState",
-    "PROVIDER_NAMES",
+    "providerOf",
+    "providerName",
+    "atHome",
     "loadWaits",
     "describeModel",
 )

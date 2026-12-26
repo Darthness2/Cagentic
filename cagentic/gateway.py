@@ -85,6 +85,7 @@ from .providers import (
     is_public,
     look_again,
     save_cloud,
+    service_name,
     takes_tools,
 )
 from .providers import (
@@ -232,7 +233,6 @@ _MODEL_GROUP_LABELS = (
     ("openai", "OpenAI"),
     ("anthropic", "Anthropic"),
 )
-_PROVIDER_NAMES = dict(_MODEL_GROUP_LABELS[1:])  # the ones that need a key
 _HF_PREFIXES = ("hf.co/", "huggingface.co/")
 
 
@@ -821,10 +821,10 @@ def _model_on_file() -> str | None:
     return str(stored.get("model") or "").strip() if isinstance(stored, dict) else None
 
 
-def client_problem(provider: str, exc: Exception) -> str:
+def client_problem(provider: str, exc: Exception, cfg: dict) -> str:
     """Why no model of *provider* can be used, as a sentence for the page."""
     if isinstance(exc, MissingKeyError):
-        return f"{_PROVIDER_NAMES[provider]} needs an API key. Add it in Settings > Models."
+        return f"{service_name(cfg, provider)} needs an API key. Add it in Settings > Models."
     return str(exc)
 
 
@@ -2974,6 +2974,7 @@ class Gateway:
         for provider in CLOUD:
             key, known = cloud_key(cfg, provider), cloud_status(cfg, provider)
             out[provider] = {
+                "name": service_name(cfg, provider),
                 "configured": connected(cfg, provider),
                 "has_key": bool(key),  # a program of one's own is there without one
                 "key_hint": self._key_hint(key),
@@ -2988,6 +2989,8 @@ class Gateway:
         out["openai"]["base_url"] = (
             base_url if isinstance(base_url, str) and base_url.strip() else OPENAI_URL
         )
+        # Not a company's: a program on this computer or on another one in the house.
+        out["openai"]["at_home"] = not is_public(out["openai"]["base_url"])
         return out
 
     def check_provider(self, provider: str) -> dict:
@@ -3171,6 +3174,8 @@ class Gateway:
                     }
                 )
             if rows:
+                if group_id in CLOUD:
+                    label = service_name(self.config, group_id)
                 groups.append({"id": group_id, "label": label, "models": rows})
         return {
             "active": current,
@@ -4632,8 +4637,8 @@ class Gateway:
         try:
             _build_client(self.config, provider)
         except RuntimeError as exc:
-            return client_problem(provider, exc)
-        if provider in _PROVIDER_NAMES:
+            return client_problem(provider, exc, self.config)
+        if provider in CLOUD:
             return ""
         name, key = model_display_name(spec)[0], self._model_id(spec)
         found = _on_this_computer(self.config, patience=self.GLANCE)
@@ -4658,7 +4663,7 @@ class Gateway:
         try:
             new_client = _build_client(self.config, provider)
         except RuntimeError as exc:
-            return client_problem(provider, exc)
+            return client_problem(provider, exc, self.config)
         with self._model_lock:
             self.agent.client = self.agent.engine.client = new_client
             self.agent.model = model_name

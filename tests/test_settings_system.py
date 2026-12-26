@@ -200,6 +200,7 @@ def test_a_saved_key_is_never_sent_back(gw) -> None:
     assert secret not in json.dumps(result)
     assert secret not in json.dumps(gw.bootstrap())
     assert result["providers"]["openai"] == {
+        "name": "OpenAI",
         "configured": True,
         "has_key": True,
         "key_hint": "WXYZ",
@@ -210,6 +211,7 @@ def test_a_saved_key_is_never_sent_back(gw) -> None:
         "Check your internet connection.",
         "problem_field": "",
         "base_url": "https://api.openai.com/v1",
+        "at_home": False,
     }
     assert gw.config["providers"]["openai"]["api_key"] == secret
 
@@ -516,6 +518,26 @@ def test_a_program_of_ones_own_needs_no_key(gw, cloud) -> None:
 
     row = gw.update_settings({"openai_base_url": ""})["providers"]["openai"]
     assert (row["configured"], row["problem"], row["models"]) == (False, "", 0)
+
+
+def test_a_service_in_openais_place_goes_by_its_own_name(gw, cloud) -> None:
+    # An LM Studio on the same desk was "OpenAI" in the menu, and its messages were "sent to
+    # OpenAI". A service whose key was missing said that OpenAI needed one.
+    def says(**address: str) -> tuple[str, bool, list[str]]:
+        row = gw.update_settings(address)["providers"]["openai"]
+        gw.set_model("openai:qwen/qwen3-8b")
+        groups = {g["id"]: g["label"] for g in gw.model_catalog()["groups"]}
+        assert groups.get("openai") in (row["name"], None)
+        return row["name"], row["at_home"], sorted(groups)
+
+    cloud["http://localhost:1234/v1/models"] = {"": _list("qwen/qwen3-8b")}
+    assert says(openai_base_url="localhost:1234/v1")[:2] == ("localhost:1234", True)
+    assert "openai" in says(openai_base_url="localhost:1234/v1")[2]
+    assert says(openai_base_url="https://router.example/v1")[:2] == ("router.example", False)
+    refused = gw.set_model("openai:qwen/qwen3-8b")["error"]
+    assert refused == "router.example needs an API key. Add it in Settings > Models."
+    assert says(openai_base_url="")[:2] == ("OpenAI", False)
+    assert gw.set_model("openai:gpt-5.6")["error"].startswith("OpenAI needs an API key.")
 
 
 @pytest.mark.parametrize(

@@ -318,7 +318,7 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
         api_key = cloud_key(cfg, provider)
         if not connected(cfg, provider):
             raise MissingKeyError(
-                "OpenAI API key not set.\n"
+                f"{service_name(cfg, provider)} API key not set.\n"
                 "  Option 1: export OPENAI_API_KEY=sk-...\n"
                 "  Option 2: run cagentic --login openai"
             )
@@ -551,6 +551,11 @@ def cloud_key(cfg: dict, provider: str) -> str:
     key = saved.strip() if isinstance(saved, str) else ""
     meant = _given_for(cfg, key) if provider == "openai" else ""
     return "" if meant and meant != _who(cfg) else key
+
+
+def service_name(cfg: dict, provider: str) -> str:
+    """Who answers under *provider*: the company, or the address of what stands in its place."""
+    return provider == "openai" and _at(own_service(cfg)) or CLOUD[provider][0]
 
 
 def _who(cfg: dict) -> str:
