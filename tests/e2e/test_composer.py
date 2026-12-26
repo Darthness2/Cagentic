@@ -620,6 +620,19 @@ def test_editing_an_earlier_question_loses_nothing(page, app):
     assert until(lambda: rows(page) == after)
 
 
+def test_a_stopped_edit_has_the_arrows_to_the_reply_before(page):
+    """They were there after a reload only: the good reply seemed to be gone for half a new one."""
+    say(page, "one")
+    act(page, 0, "edit")
+    page.fill(".edit-area", "slow")
+    page.press(".edit-area", "Enter")
+    assert until(lambda: "word3" in page.inner_text("#log"))
+    page.click("#stopBtn")
+    assert until(lambda: not busy(page) and versions(page)[:1] == ["2/2"])
+    page.click('.versions [aria-label="Earlier version of this message"]')
+    assert until(lambda: rows(page) == ["one", "re: one"])
+
+
 def test_leafing_through_versions_leaves_the_question_where_it_is(page, app):
     gw, _workspace = app
     say(page, "before it")
