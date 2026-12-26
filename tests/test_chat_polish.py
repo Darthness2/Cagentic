@@ -56,7 +56,12 @@ def test_slash_commands_come_from_the_gateways_own_catalogue(tmp_path, monkeypat
 
     commands = gw.bootstrap()["commands"]
 
-    assert [c["name"] for c in commands] == [name for name, _args, _hint in GATEWAY_COMMANDS]
+    catalog = [name for name, _args, _hint in GATEWAY_COMMANDS]
+    gw.lan = True
+    assert [c["name"] for c in gw.list_commands()] == catalog
+    gw.lan = False  # pairing a phone is paused, so the menu doesn't offer it
+    catalog.remove("token")
+    assert [c["name"] for c in commands] == catalog
     assert all(set(c) == {"name", "args", "hint"} for c in commands)
     assert "state.commands=b.commands||[]" in _JS
 

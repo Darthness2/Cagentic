@@ -5007,7 +5007,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "email_connection_create",
             "description": (
                 "Connect the user's mailbox (IMAP), so that inbox_list shows their unread mail: who "
-                "wrote, when and about what, not the text. Needs their e-mail address and a "
+                "wrote, when and about what, not the text. Needs their email address and a "
                 "password. Gmail, iCloud and Yahoo want an app password, made on their website. "
                 "Outlook.com and Hotmail can't be connected. Only for a password the user has typed "
                 "here by themselves: otherwise they connect it in the app, in Settings > Tools."
@@ -5015,7 +5015,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "username": {"type": "string", "description": "The e-mail address."},
+                    "username": {"type": "string", "description": "The email address."},
                     "password": {"type": "string"},
                     "host": {
                         "type": "string",

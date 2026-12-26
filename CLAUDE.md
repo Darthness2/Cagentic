@@ -425,7 +425,9 @@ Stop can end it. `hang_up.py` is how another thread ends a request: `requests` c
 interrupted, and Ollama drops a load only when the connection goes. A turn runs under one
 `hang_up.Call`, so Stop reaches whatever it is doing: a request, a load, a command, a page. What
 nobody is waiting for never pushes a model out and gives way to a message (`Gateway._go_first`):
-routines and helpers are `hang_up.Errand`s (`Gateway._errand`), and a learning pass just ends. Every
+routines and helpers are `hang_up.Errand`s (`Gateway._errand`), and a learning pass just ends. So does
+`read_ahead.py`: while somebody types, a model in memory reads what their message will come with, so
+`QueryEngine.next_request()` has to stay the same as what a turn sends. Every
 request to this computer goes through `loopback.py`: no proxy, and no two seconds per request on
 Windows for `localhost`.
 

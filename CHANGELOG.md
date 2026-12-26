@@ -59,6 +59,9 @@ publishes a release.
 - **Choosing a model loads it.** One click selects it and puts it into memory, and choosing another
   stops the first. It took Use and then Load before. A model also starts loading while you type
   your first words, so less of the wait is left when you send.
+- **The first word comes sooner.** Before a model answers it reads its instructions and the chat, and
+  it only began when you sent. Now it reads while you type. With a small model on a processor and
+  all the usual tools on, that was most of a minute.
 - **A clearer model menu:** the whole name on its own line, then the size and whether it runs well on
   this computer, the model in use on top, and Load only where it means something. If Ollama is off
   there is a button to start it, and a name you don't have leads to its download.
@@ -293,6 +296,10 @@ publishes a release.
 - What didn't work says what to type. It named pages of the app's settings.
 - `/set model`, `/set host` and `cagentic --setup` look at the model before they save it, and
   `cagentic --doctor` checks the one you chose.
+- **`/model` alone lists the models and asks which,** as the first start does. Enter keeps the one in
+  use. It took `/models` and then `/model 2`.
+- The line at the bottom names the folder again in a window of usual width, where only "…" was left
+  of it, and `/undo` says "notes.md is as it was" instead of "reverted edit on" and the whole path.
 
 ### Reading a reply
 

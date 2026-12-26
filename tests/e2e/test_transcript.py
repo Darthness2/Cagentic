@@ -69,6 +69,18 @@ CASES: dict[str, list[tuple]] = {
             [],
         )
     ],
+    # Twenty times the same passage; then it is asked for its answer, without thoughts.
+    "circles": [
+        (
+            "Three offers.\n\n"
+            + "I can't tell which is the best offer without knowing more about the office.\n\n"
+            "Actually, I should just give a general answer. Let me look at the prices again: 2130 "
+            "euros is the most, 1890 euros is the least, and 1990 euros has the delivery.\n\n" * 20,
+            "",
+            [],
+        ),
+        ("", "Take C.", []),
+    ],
     "bold": [("", "Two days.\n\n- one [1]\n\n**Day 2: Belem, the river and back at night**", [])],
     "advice": [("", "**B** is best:\n\n- *240 euros* less\n- in stock, by its o", [])],
     "helper": [
@@ -211,7 +223,7 @@ class CaseClient:
     def list_models(self):
         return [{"name": "test-model"}]
 
-    def _step(self, messages):
+    def _step(self, messages, options=None):
         asked = max(
             i
             for i, m in enumerate(messages)
@@ -219,6 +231,7 @@ class CaseClient:
         )
         steps = CASES[str(messages[asked]["content"]).split()[1]]
         done = sum(1 for m in messages[asked:] if m["role"] == "assistant")
+        done += (options or {}).get("think") is False  # thoughts in circles aren't sent
         return steps[min(done, len(steps) - 1)]
 
     def chat(self, model=None, messages=(), **_k):
@@ -229,8 +242,8 @@ class CaseClient:
             raise ends
         return {"role": "assistant", "content": text + "wer.", "thinking": thinking}
 
-    def chat_stream_assembled(self, model=None, messages=(), **_k):
-        thinking, text, calls = self._step(messages)
+    def chat_stream_assembled(self, model=None, messages=(), options=None, **_k):
+        thinking, text, calls = self._step(messages, options)
         for kind, whole in (("thinking", thinking), ("delta", text)):
             for i in range(0, len(whole), 5):
                 time.sleep(self.pace)
@@ -397,6 +410,18 @@ def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> No
     assert page.evaluate(
         "document.querySelector('.assistant-content > .note-row.ending').nextElementSibling.className"
     ).startswith("msg-actions")
+
+
+def test_a_model_that_thinks_in_circles_comes_to_its_answer(page) -> None:
+    """All there was to see was "Thinking", for as long as somebody waited."""
+    say(page, "circles")
+    finish(page)
+    parts = [part for part in page.inner_text(".assistant-content").splitlines() if part]
+    assert parts[0].startswith("Thought for")
+    assert parts[1] == (
+        "The model was thinking the same thing over and over, so Cagentic asked it for its answer."
+    )
+    assert parts[2] == "Take C."
 
 
 def test_a_reply_stopped_in_a_bold_word_keeps_its_look(app, page) -> None:
@@ -836,10 +861,12 @@ def test_a_change_to_a_file_is_undone_where_it_is_shown(app, page) -> None:
     for line in page.locator("button.tool-line").all():
         line.click()
     undo = page.get_by_role("button", name="Undo", exact=True)
-    assert undo.count() == 2
+    show = page.get_by_role("button", name="Show in folder", exact=True)
+    assert undo.count() == show.count() == 2
     undo.nth(0).click()
-    page.wait_for_selector("#appToast.show:has-text('a.txt is deleted again')")
+    page.wait_for_selector("#appToast.show:has-text('a.txt was deleted again')")
     assert undo.count() == 1 and not (work / "a.txt").exists() and (work / "b.txt").exists()
+    assert show.count() == 1  # there is nothing left to show, and it had moved to where Undo was
     (work / "b.txt").write_text("mine")
     undo.click()
     page.wait_for_selector("#appToast.show:has-text('b.txt changed after Cagentic')")
@@ -1238,6 +1265,11 @@ def test_odd_units_names_and_kinds_are_read_too(page) -> None:
     assert show(page, {"panels": [table, {"type": "list", "items": ["a"]}]}) == [
         "Offline \u2713 \u2717",
         "a",
+    ]
+    # The title beside the data, with an empty one where it belongs.
+    warning = {"level": "warn", "title": "Low battery", "text": "Plug it in."}
+    assert show(page, {"panel": "alert", "title": "", "data": warning}) == [
+        "Low battery Plug it in."
     ]
     # Without a kind, what is there says what it is.
     kinds = "[...document.querySelectorAll('.pn-card, .ix-panel')].map(e => e.dataset.kind || e.className)"

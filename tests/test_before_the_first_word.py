@@ -927,6 +927,162 @@ def test_a_pass_that_unload_ended_does_not_begin_again(gw, ollama, learning) -> 
     assert len(storage.list_values(learn.NAMESPACE)) == 1
 
 
+# -- reading ahead ------------------------------------------------------------------------------
+
+
+def _read_ahead(ollama) -> list[dict]:
+    """The requests that nobody has sent a message for."""
+    asked = [body for path, body in ollama.asked if path == "/api/chat"]
+    return [body for body in asked if body["options"].get("num_predict") == 1]
+
+
+def _in_memory(gw, ollama) -> None:
+    gw.load_model("big")
+    _until(lambda: ollama.loaded and gw.memory_status()["models"][0]["state"] == "loaded")
+
+
+def _has_been_read(ollama, times: int = 1) -> None:
+    _until(lambda: len(_read_ahead(ollama)) == times and ollama.frees_at)
+    time.sleep(0.05)
+
+
+def test_what_a_message_comes_with_is_read_before_it_is_sent(gw, ollama) -> None:
+    """With the first message after a load the model began to read its instructions: 7,500 tokens,
+    55 seconds on a processor. Only the message itself is left to read now."""
+    _in_memory(gw, ollama)
+    said = [dict(m) for m in gw.engine.messages]
+    gw.read_ahead(gw._open)
+    _has_been_read(ollama)
+    assert gw.engine.messages == said and not any(gw.engine._usage.values())
+    assert Turn(gw, "Which day is it?").ends_within(5)
+    [early], asked = _read_ahead(ollama), ollama.chats()[-1]
+    assert (
+        early["messages"][:-1] == asked["messages"][:-1] and asked["messages"][-1]["role"] == "user"
+    )
+    early["options"].pop("num_predict")
+    for part in ("tools", "options", "think", "truncate"):
+        assert early.get(part) == asked.get(part), part
+
+
+def test_the_last_answer_is_read_ahead_as_well(gw, ollama) -> None:
+    """The next message comes with it, and without the thoughts that led there."""
+    assert Turn(gw).ends_within(5)
+    gw.read_ahead(gw._open)
+    _has_been_read(ollama)
+    assert Turn(gw, "And now?").ends_within(5)
+    [early], asked = _read_ahead(ollama), ollama.chats()[-1]
+    assert [m["role"] for m in early["messages"]] == ["system", "user", "assistant", "user"]
+    assert early["messages"][:-1] == asked["messages"][:-1]
+
+
+def test_a_message_does_not_wait_for_it(gw, ollama) -> None:
+    ollama.one_at_a_time = True
+    _in_memory(gw, ollama)
+    ollama.can_answer.clear()  # it takes long to read all that
+    gw.read_ahead(gw._open)
+    _until(lambda: _read_ahead(ollama))
+    message = Turn(gw)
+    _until(lambda: ollama.hung_up == ["/api/chat"])
+    ollama.can_answer.set()
+    assert message.ends_within(5) and message.text("delta") == "Hello there."
+
+
+@pytest.mark.parametrize(
+    "need",
+    [
+        lambda gw: gw.unload_model("big"),
+        lambda gw: gw.load_model("small"),
+        lambda gw: gw.delete_local_model("big"),
+        lambda gw: gw.set_model("small"),
+        lambda gw: gw.stop(),
+    ],
+    ids=["unload", "load another", "delete", "choose another", "quit"],
+)
+def test_nothing_waits_for_it(gw, ollama, need) -> None:
+    _in_memory(gw, ollama)
+    ollama.can_answer.clear()
+    gw.read_ahead(gw._open)
+    _until(lambda: _read_ahead(ollama))
+    assert not gw._in_use("big")  # nor is anything refused because of it
+    began = time.monotonic()
+    need(gw)
+    _until(lambda: ollama.hung_up == ["/api/chat"])
+    assert time.monotonic() - began < 2
+
+
+def _nothing_is_read(gw, ollama) -> bool:
+    gw.read_ahead(gw._open)
+    _until(lambda: gw._ahead._call is None)
+    return not _read_ahead(ollama)
+
+
+def test_it_never_loads_a_model(gw, ollama) -> None:
+    assert _nothing_is_read(gw, ollama) and not ollama.loads
+    _in_memory(gw, ollama)
+    gw.update_settings({"tuning": {"num_ctx": 16384}})  # which the next message loads it again for
+    assert _nothing_is_read(gw, ollama) and ollama.loads == ["big"]
+
+
+def test_it_keeps_away_while_a_model_here_is_at_work(gw, ollama) -> None:
+    """A model keeps what it has read of one chat. Between two steps of a reply the other one's
+    would have been there, and the reply had to read its own again."""
+    ollama.can_answer.clear()
+    reply = Turn(gw)
+    _until(lambda: ollama.loaded)
+    shown = gw._open
+    gw.new_chat()
+    assert gw._open is not shown and _nothing_is_read(gw, ollama)
+    ollama.can_answer.set()
+    assert reply.ends_within(5)
+    assert not _nothing_is_read(gw, ollama)
+
+
+def test_nor_while_a_routine_is(gw, ollama) -> None:
+    _in_memory(gw, ollama)
+    ollama.can_work.clear()
+    routine = Routine(gw)
+    _until(lambda: ollama.worked())
+    assert _nothing_is_read(gw, ollama)
+    ollama.can_work.set()
+    assert routine.ends_within(5)
+
+
+def test_it_leaves_alone_how_long_the_model_stays(gw, ollama) -> None:
+    gw.update_settings({"tuning": {"keep_alive": -1}})
+    _in_memory(gw, ollama)
+    assert (ollama.url, "big") not in ollama_client.models_asked_for()  # quitting leaves it there
+    gw.read_ahead(gw._open)
+    _has_been_read(ollama)
+    assert "keep_alive" not in _read_ahead(ollama)[0]
+    assert (ollama.url, "big") not in ollama_client.models_asked_for()
+
+
+def test_a_chat_that_has_to_be_shortened_first_is_left(gw, ollama) -> None:
+    """What is sent of it depends on the message."""
+    assert Turn(gw).ends_within(5)
+    gw.engine.messages[1:1] = [
+        {"role": role, "content": "word " * 9000} for role in ("user", "assistant") * 4
+    ]
+    assert _nothing_is_read(gw, ollama)
+
+
+def test_the_newest_chat_is_the_one_that_is_read(gw, ollama) -> None:
+    _in_memory(gw, ollama)
+    ollama.can_answer.clear()
+    first = gw._open
+    gw.read_ahead(first)
+    _until(lambda: _read_ahead(ollama))
+    gw.read_ahead(first)  # the next key: it goes on
+    time.sleep(0.05)
+    assert not ollama.hung_up and len(_read_ahead(ollama)) == 1
+    gw.new_chat()
+    gw.engine.messages.append({"role": "user", "content": "In the other one"})
+    gw.read_ahead(gw._open)
+    _until(lambda: len(_read_ahead(ollama)) == 2)
+    _until(lambda: ollama.hung_up == ["/api/chat"])
+    assert "In the other one" in str(_read_ahead(ollama)[1])
+
+
 # -- what nobody sits waiting for --------------------------------------------------------------
 
 

@@ -98,6 +98,7 @@ STOPPED = "not finished, because the reply was stopped."
 # Added to the result of a step whose change to a file was taken back. The model would go on from a
 # file that isn't there any more, and the chat has to say so when it is opened again.
 UNDONE = "[The person has undone this change. The file is as it was before it.]"
+DELETED_AGAIN = "[The person has undone this step. The file it made is deleted again.]"
 
 _SPEAKS = ("mcp_", "calendar_connection_", "email_connection_", "gh_", "github_")
 # Stands between a helper's answer and what it did, in the result of `agent_call`. The second one
@@ -180,10 +181,15 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
     """
     args = args if isinstance(args, dict) else {}
     result = _ALIAS.sub("", str(result or ""))
-    if result.endswith(UNDONE):
-        step = told(tool, args, result.removesuffix(UNDONE).rstrip(), about)
+    if result.endswith((UNDONE, DELETED_AGAIN)):
+        gone = result.endswith(DELETED_AGAIN)
+        done = result.removesuffix(DELETED_AGAIN if gone else UNDONE).rstrip()
+        step = told(tool, args, done, about)
         step["outcome"] = ", ".join(filter(None, (step["outcome"], "undone")))
-        (step["body"] or {}).pop("wrote", None)  # so the reply doesn't list it as made
+        body = step["body"] or {}
+        body.pop("wrote", None)  # so the reply doesn't list it as made
+        if gone:
+            body["gone"] = True
         return step
     first = result.split("\n", 1)[0].strip()
     failed = first.startswith("ERROR")
@@ -350,9 +356,10 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
 
     `command` is what was run and `text` what came back. `diff` stands for `text` where a file was
     changed, and with `error` it is the tool's own message. `path` is the file that was read or,
-    with `wrote`, written, and with `opens` one that a click may open. `url` is a page, `note` a
-    word about how a command was run, and `more` counts the characters that are left out. With
-    `markdown` the text is drawn as a reply is.
+    with `wrote`, written, and with `opens` one that a click may open. It is `gone` if that was
+    undone and there was no such file before. `url` is a page, `note` a word about how a command was
+    run, and `more` counts the characters that are left out. With `markdown` the text is drawn as a
+    reply is.
     """
     if tool in _SHOWN_ELSEWHERE:
         return None

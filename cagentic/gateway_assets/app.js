@@ -1183,7 +1183,7 @@ const _short=n=>new Intl.NumberFormat('en-US',{notation:'compact',maximumFractio
 const _known=v=>isFinite(asNumber(v,NaN));
 
 // The data may stand in a field of its own, the way the tool show_widget has it.
-const _unpacked=p=>_isMap(p.data)?{...p.data,...p}:p;
+const _unpacked=p=>_isMap(p.data)?{...p.data,...p,title:p.title||p.data.title}:p;  // an empty title says nothing
 // What is counted. A currency and a per cent sign stand at every number, any other unit ("kg",
 // "steps") once, beside the title.
 const _SIGNS={eur:'\u20ac',euro:'\u20ac',euros:'\u20ac',usd:'$',dollar:'$',dollars:'$',gbp:'\u00a3',try:'\u20ba',tl:'\u20ba',lira:'\u20ba',jpy:'\u00a5',inr:'\u20b9',percent:'%',pct:'%'}, _SIGN=/^[$\u20ac\u00a3\u00a5\u20ba\u20b9\u20a9%]$/;
@@ -2336,8 +2336,8 @@ function stepView(d,undo){
   const acts=box.querySelector('.cb-acts'), act=(label,run)=>{
     const b=document.createElement('button'); b.type='button'; b.className='cb-act'; b.textContent=label; b.onclick=run; acts.append(b);
   };
-  if(d.opens) act('Open',()=>showFile(d.path,'open'));
-  if(d.path) act('Show in folder',()=>showFile(d.path,'folder'));
+  if(d.opens&&!d.gone) act('Open',()=>showFile(d.path,'open'));
+  if(d.path&&!d.gone) act('Show in folder',()=>showFile(d.path,'folder'));
   if(undo) act('Undo',e=>undo(e.currentTarget));
   if(/^https?:/.test(d.url||'')) acts.insertAdjacentHTML('beforeend','<a class="cb-act" target="_blank" rel="noopener noreferrer" href="'+esc(safeUrl(d.url))+'">Open page</a>');
   if(d.text){
@@ -2360,10 +2360,10 @@ function stepView(d,undo){
 }
 // Only the terminal had an /undo for what the model does to files.
 async function undoStep(row,edit,button){
-  button.disabled=true;
-  try{ toast((await api('/api/files/undo',{edit,...shownChat()})).said); }
+  button.disabled=true; let r;
+  try{ r=await api('/api/files/undo',{edit,...shownChat()}); toast(r.said); }
   catch(e){ button.disabled=false; toast(e.message||'Couldn\u2019t undo that. Try again.',true); return; }
-  button.remove(); row._made=null;
+  (r.gone?button.parentNode.querySelectorAll('.cb-act'):[button]).forEach(b=>b.remove()); row._made=null;
   row.closest('.tool-activity').querySelector('summary').focus({preventScroll:true});
   const done=row.querySelector('.tres'), reply=row.closest('.msg-row'), made=reply.querySelector('.made-files');
   done.textContent=[done.textContent,'undone'].filter(Boolean).join(', ');   // steps.told says it like this too
@@ -4916,6 +4916,8 @@ function memApply(r){
     else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is unloaded');
   }
   for(const key of [...mem.since.keys()]) if((mem.rows.get(key)||{}).state!=='loading') mem.since.delete(key);
+  const mine=state.settings.model;
+  if((before.get(memKey(mine))||{}).state==='loading'&&(memRow(mine)||{}).state==='loaded') readAhead();
   memPaint(); syncWait(); paintModelState();
   if(mem.ollama+mem.problem!==was) drawFirstModel();
   if(!mb.known&&!mb.listError&&mb.tab==='installed'&&mbIsOpen()&&ollamaSilent()) mbShowInstalled(); // grey bars for as long as it hung
@@ -5303,8 +5305,24 @@ function warmModel(){
   const spec=state.settings.model, text=input.value.trim();
   // Not while another one is being chosen: whoever typed right after the click loaded the model they had
   // just left, and the one they wanted had to wait until that was in memory.
-  if(mm.switching||!spec||!text||text.startsWith('/')||state.busy||_warmed===spec||!/^(idle|starting)$/.test(modelState(spec).kind)||!mem.known) return;
+  if(!text) _readFor='';
+  if(mm.switching||!spec||!text||text.startsWith('/')||state.busy) return;
+  const kind=modelState(spec).kind;
+  if(kind==='loaded'){ if(_readFor!==state.currentId+' '+spec) readAhead(); return; }
+  if(_warmed===spec||!/^(idle|starting)$/.test(kind)||!mem.known) return;
   _warmed=spec; loadModel(spec);
+}
+// Before its first word a model reads all that it is sent: its instructions, the tools and the chat so far.
+// On a slow computer that took longer than the answer did, and it only began with Send. It keeps what it has
+// read, so it begins as soon as the model is in memory, and with the first words of every message: another
+// chat, or a tool switched on in Settings, and it has other things to read. Whether the model is free for
+// that is for the gateway to know.
+let _readFor='';
+function readAhead(){
+  const spec=state.settings.model;
+  if(mm.switching||!spec||state.busy||modelState(spec).kind!=='loaded') return;
+  _readFor=state.currentId+' '+spec;
+  api('/api/models/ahead',shownChat()).catch(()=>{});
 }
 // Choosing a model means wanting to use it, so it goes into memory at once and the first message
 // doesn't wait for it. (It took two clicks, Use and then Load, and the difference was a riddle.)
@@ -5727,7 +5745,7 @@ function takeBackCursor(){
   input.focus({preventScroll:true});
 }
 function finishTurn(announce=true, refresh=true){
-  settleStaleTurnUI(); _warmed='';
+  settleStaleTurnUI(); _warmed=_readFor='';
   // What is said from here on is not part of this reply.
   setBusy(false); resetLive(); refreshContextMeter();
   lookBeside();
@@ -6508,7 +6526,7 @@ async function saveSetting(patch,refused){
       if(_stSaving){ state.settings.providers=saved.providers; return true; }
       saved=await api('/api/settings');
     }
-    adoptSettings(saved,since);
+    adoptSettings(saved,since); _readFor='';
     stAfterSave(); stStatus('Saved'); setConnectionState('online');
     return true;
   }catch(e){
@@ -6834,7 +6852,7 @@ const ST_JOIN={
     help:'<ul class="st-steps st-provider-note"><li>Google: open <a href="https://calendar.google.com/calendar/r/settings" target="_blank" rel="noopener noreferrer">your calendar\u2019s settings</a>, choose the calendar on the left, and copy \u201cSecret address in iCal format\u201d.</li>'+
       '<li>Outlook: in the browser, under Settings, Calendar, Shared calendars, publish the calendar and copy the ICS link.</li>'+
       '<li>iCloud: <code>caldav.icloud.com</code>, with your Apple account and an <a href="https://account.apple.com" target="_blank" rel="noopener noreferrer">app-specific password</a>.</li></ul>'},
-  mailbox:{add:'Add a mailbox',fields:[['address','E-mail','you@example.com'],['password','Password',''],['host','Mail server','Only if it isn\u2019t found']],
+  mailbox:{add:'Add a mailbox',fields:[['address','Email','you@example.com'],['password','Password',''],['host','Mail server','Only if it isn\u2019t found']],
     help:'<small class="st-provider-note">Gmail, iCloud and Yahoo want an app password, which you create in your account there (<a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener noreferrer">the page for Gmail</a>). Outlook.com and Hotmail can\u2019t be connected. Cagentic reads who wrote, when and about what, and changes nothing in the mailbox.</small>'},
 };
 let _stJoin={kind:'',error:'',busy:false}, _stAccountAt='';
@@ -6866,7 +6884,7 @@ async function stJoinNow(){
   if(_stJoin.busy) return;
   const change={do:'add',kind:_stJoin.kind};
   ST_JOIN[_stJoin.kind].fields.forEach(([key])=>{ change[key]=$('#join-'+key).value; });
-  if(!change.address.trim()){ $('#join-address').focus(); stStatus(change.kind==='mailbox'?'Type the e-mail address first.':'Paste the address first.',true); return; }
+  if(!change.address.trim()){ $('#join-address').focus(); stStatus(change.kind==='mailbox'?'Type the email address first.':'Paste the address first.',true); return; }
   const mine=_stJoin={..._stJoin,error:'',busy:true}, since=mm.changes;
   stStatus(''); stFillNeeds();
   try{

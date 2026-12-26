@@ -1210,6 +1210,19 @@ def repl(
             print()
         return None
 
+    def _choose_model() -> model_choice.Model | None:
+        """`/model` alone: the list and the question of a first start, where Enter keeps the model
+        in use. It said the name of that one and sent people to `/models`, then back again."""
+        try:
+            return model_choice.choose(cfg, current=_active_spec())
+        except model_choice.Unusable as exc:
+            ui.warn(str(exc))
+            if exc.in_chat:
+                ui.meta(exc.in_chat)
+        except (EOFError, KeyboardInterrupt):
+            print()
+        return None
+
     def _download_for(name: str) -> model_choice.Model | None:
         try:
             fetched = model_choice.fetch(name, cfg)
@@ -2266,12 +2279,16 @@ def repl(
                 ui.info(f"streaming: {'on' if agent.engine.stream else 'off'} (saved)")
                 continue
             if cmd == "model":
-                if not full_arg:
+                if not full_arg and not ui.keyboard_attached():
+                    # The next line of a script is its next command, not the answer.
                     ui.info(f"current model: {_active_name()}")
                     ui.meta("use /models, then /model <number|unique words>")
                     continue
-                picked = _pick_model(full_arg)
+                picked = _pick_model(full_arg) if full_arg else _choose_model()
                 if picked is None:
+                    continue
+                if not full_arg and model_choice.same(picked.spec, _active_spec()):
+                    ui.info(f"{picked.name} stays")
                     continue
                 try:
                     _activate_live_model(picked.spec)
@@ -2543,11 +2560,13 @@ def repl(
                 entry = hist[-1]
                 reverted, problems = _revert_edits([entry])
                 for problem in problems:
-                    ui.error(f"undo refused: {problem}")
+                    ui.error(f"not undone: {problem}")
                 if not reverted:
                     continue
                 agent.state.update(edit_history=hist[:-1])
-                ui.info(f"reverted {entry.get('op', 'edit')} on {Path(entry['path'])}")
+                was_new = entry.get("op") == "create"
+                name = _in_workspace(agent, str(entry["path"]))
+                ui.info(f"{name} {'was new, and is gone again' if was_new else 'is as it was'}")
                 continue
             if cmd == "rewind":
                 hist = list(agent.state.edit_history or [])

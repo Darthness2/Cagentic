@@ -813,16 +813,20 @@ def test_session_prefixes_must_be_unambiguous():
     assert "matches 2 sessions" in cli._session_miss("abc", listed)
 
 
-def test_created_file_undo_removes_the_file(tmp_path, monkeypatch):
+def test_created_file_undo_removes_the_file(tmp_path, monkeypatch, capsys):
     agent = _agent(tmp_path, monkeypatch)
     target = tmp_path / "new.txt"
     assert t_write_file({"path": "new.txt", "content": "hello\n"}, agent.ctx).startswith("OK:")
-    assert agent.state.edit_history[-1]["op"] == "create"
+    assert t_write_file({"path": "new.txt", "content": "bye\n"}, agent.ctx).startswith("OK:")
+    assert [e["op"] for e in agent.state.edit_history] == ["create", "write"]
 
-    prompt = _ScriptedPrompt("/undo", "/quit")
+    prompt = _ScriptedPrompt("/undo", "/undo", "/quit")
     monkeypatch.setattr(cli, "Prompt", lambda: prompt)
     assert cli.repl(agent, {}) == 0
     assert not target.exists()
+    # It said "reverted create on /home/me/work/new.txt".
+    said = capsys.readouterr().out
+    assert "new.txt is as it was" in said and "new.txt was new, and is gone again" in said
 
 
 def test_undo_refuses_to_destroy_newer_user_changes(tmp_path, monkeypatch):
@@ -1035,6 +1039,23 @@ def test_live_prompt_toolbar_prioritizes_state_and_fits(columns):
     assert "ask" in toolbar
     assert "/" in toolbar
     assert "\x1b" not in toolbar
+
+
+def test_the_toolbars_hints_give_way_to_where_you_are():
+    """At 110 columns the folder's place read "· …", with half the line full of hints."""
+    context = {
+        "model": "llama3.2:latest",
+        "workspace": "/home/me/work/notes",
+        "mode": "act",
+        "approval": "ask changes",
+        "tools": "tools on",
+    }
+    for columns in (72, 80, 104, 110, 140):
+        toolbar = _toolbar_text(context, columns)
+        assert "/home/me/work/notes  |  " in toolbar and "…" not in toolbar
+        assert len(toolbar) <= columns
+    assert "Esc+Enter newline" in _toolbar_text(context, 140)
+    assert "@ files" in _toolbar_text(context, 110)
 
 
 def test_repl_toolbar_context_tracks_live_workspace_and_mode(tmp_path, monkeypatch):
@@ -1896,6 +1917,7 @@ def test_commands_reject_ignored_extra_arguments(tmp_path, monkeypatch, capsys):
 
 def test_gateway_catalog_help_and_handlers_stay_in_sync(tmp_path, monkeypatch):
     gateway = _gateway(tmp_path, monkeypatch, client=_CommandClient())
+    gateway.lan = True  # where /token is offered: pairing is paused for everybody else
     gateway.agent.state.update(mcp=_MCPStub())
     monkeypatch.setattr(gateway_module._config, "save", lambda _cfg: None)
     monkeypatch.setattr(gateway_module.sessions, "save", lambda _session, **_: None)

@@ -537,7 +537,7 @@ const asked=[], said=[], input={value:TYPED,focus(){}};
 const state={settings:{model:'gemma3:12b',models:[]},currentId:'a',bootReady:true,busy:BUSY};
 const mm={catalog:null,changes:0,switching:false,wish:'',chosenAt:0}, wait={phase:'',spec:'',since:0};
 const mem={known:true,available:true,big:false,rows:new Map(ROWS),also:new Map(),since:new Map()};
-let _warmed='', _openingId='';
+let _warmed='', _readFor='', _openingId='';
 const shownChat=()=>({chat:state.currentId,empty:false});
 const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model,after_reply:LATER}; };
 const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
@@ -557,7 +557,8 @@ def _choosing(
     )
     wrapped = f"(async()=>{{ {expr}; return {{asked,said}}; }})()"
     choosing = ("mbPull", "adoptModel", "choosing", "chooseModel", "takeModel", "switchModel")
-    return page(wrapped, *_STATES, "loadModel", "warmModel", *choosing, before=setup)
+    warming = ("loadModel", "warmModel", "readAhead")
+    return page(wrapped, *_STATES, *warming, *choosing, before=setup)
 
 
 @needs_node
@@ -601,8 +602,18 @@ def test_the_model_loads_while_the_message_is_written() -> None:
     assert _choosing("warmModel()", typed="/mod")["asked"] == []
     assert _choosing("warmModel()", typed=" ")["asked"] == []
     assert _choosing("warmModel()", typed="hi", busy=True)["asked"] == []
+    # One that is there reads what it will be sent, once for every message, chat and model.
     there = [{"name": "gemma3:12b", "state": "loaded"}]
-    assert _choosing("warmModel()", typed="hi", rows=there)["asked"] == []
+
+    def asked(expr: str, **how) -> int:
+        calls = _choosing(expr, typed="hi", rows=there, **how)["asked"]
+        assert all(call.startswith("ahead") for call in calls)
+        return len(calls)
+
+    assert asked("warmModel(); warmModel()") == 1
+    assert asked("warmModel(); state.currentId='b'; warmModel()") == 2
+    assert asked("warmModel(); input.value=''; warmModel(); input.value='h'; warmModel()") == 2
+    assert asked("warmModel()", busy=True) == 0
 
 
 def test_the_menu_says_whether_a_model_suits_this_computer(home, monkeypatch) -> None:

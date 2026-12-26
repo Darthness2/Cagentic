@@ -434,6 +434,19 @@ class MagnitudeClient(OpenAIClient):
             },
         }
 
+    def read_ahead(
+        self, model: str, messages: list[dict], tools: list[dict] | None, options: dict | None
+    ) -> None:
+        """As `OllamaClient`'s, for a model that is in memory. Nothing begins with this: not
+        Magnitude, if it was closed a moment ago, and no other load for a limit to the context."""
+        body = self._body(model, messages, tools, {**(options or {}), "num_predict": 1})
+        url = f"{self.base_url}/chat/completions"
+        with self._session.post(
+            url, json={**body, "stream": True}, stream=True, timeout=self._timeouts
+        ) as r:
+            for _ in r.iter_lines():
+                pass
+
     def chat_stream_assembled(
         self,
         model: str,
