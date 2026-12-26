@@ -258,7 +258,8 @@ def test_a_model_that_is_loading_is_not_called_thinking() -> None:
     assert at("loading", 5)[1] == "The next messages won’t wait for this."
     assert at("loading", 70)[1] == "Large models can take a few minutes."
     assert at("reading", 2) == ["Reading your message", ""]
-    assert at("reading", 2, again=True)[0] == "Reading the result"
+    # After a step it goes on thinking, also while it reads what came back: one word, one clock.
+    assert at("reading", 2, again=True)[0] == "Thinking"
     assert at("thinking", 2)[0] == "Thinking"
 
 
@@ -670,24 +671,16 @@ def test_no_failure_sends_anybody_looking_for_a_setting() -> None:
 # -- what a reply did on the way ---------------------------------------------
 
 _ROW = """
-const row=(name,how,on='',said='')=>({_tool:TOOLS[name]&&{...TOOLS[name],summary:on},_asking:how==='asking',
-  classList:{contains:c=>c===(how==='asking'?'pending':how)||c==='bad'&&how==='unrun'},
-  querySelector:()=>({textContent:said})});
+const row=(name,how,on='')=>({_tool:{...TOOLS[name],summary:on},
+  classList:{contains:c=>c===how||c==='bad'&&how==='unrun'}});
 """
 
 
 def _activity(*rows: tuple[str, ...]) -> str:
-    """The one line over the steps of a reply, for steps of (tool, state, target, result)."""
-    from cagentic.tool_labels import activity_pair, permission_label, running_label
+    """The one line over several steps of a reply, for steps of (tool, state, target)."""
+    from cagentic.tool_labels import words
 
-    tools = {
-        name: {
-            "did": activity_pair(name),
-            "doing": running_label(name),
-            "ask": permission_label(name),
-        }
-        for name in {row[0] for row in rows}
-    }
+    tools = {name: words(name) for name in {row[0] for row in rows}}
     before = f"const TOOLS={json.dumps(tools)};{_ROW}"
     return page(
         f"toolActivityText({json.dumps(rows)}.map(r=>row(...r)))",
@@ -718,41 +711,32 @@ def test_the_steps_of_a_reply_are_named_not_counted() -> None:
 
 
 @needs_node
-def test_the_line_says_what_is_going_on_and_who_it_waits_for() -> None:
-    done = ("read_file", "ok", "a.md")
-    assert _activity(done, ("run_bash", "pending", "pytest")) == "Running a command\u2026"
-    assert _activity(done, ("run_bash", "asking", "pytest")) == "Waiting for your answer"
+def test_the_line_at_the_end_says_which_step_is_going_on() -> None:
+    """Three lines used to say it, one of them above the text. A step that waits for an answer is
+    not going on: its card says what it waits for."""
+    row = """const row=(how,doing,asking)=>({classList:{contains:c=>c===how},_tool:{doing},_asking:asking});
+    const wait={phase:'tool'}, said=rows=>{ live.toolRows=new Map(rows.map((r,i)=>[i,row(...r)])); return waitLabel(); };
+    const live={};"""
+
+    def said(*rows: tuple) -> str:
+        return page(f"said({json.dumps(rows)})", "waitLabel", "toolNow", before=row)
+
+    read = ("ok", "Reading a file", False)
+    assert said(read, ("pending", "Running a command", False)) == "Running a command"
+    first, second = ("pending", "Reading a file", False), ("pending", "Searching the web", False)
+    assert said(first, second) == "Reading a file"
+    assert said(("pending", "Running a command", True), second) == "Searching the web"
 
 
 @needs_node
-def test_a_step_that_failed_or_never_ran_is_not_told_as_done() -> None:
-    assert (
-        _activity(("web_search", "bad", "laptops", "no network")) == "Couldn\u2019t search the web"
-    )
-    refused = ("run_bash", "unrun", "rm x", "You said no")
-    assert _activity(refused) == "Run a command: you said no"
-    planning = ("write_file", "unrun", "a.md", "Not run: plan mode is on")
-    assert _activity(planning) == "Write a file: plan mode is on"
-    read = ("read_file", "ok", "a.md")
-    assert _activity(read, ("read_file", "bad", "b.md")) == "Read a file, 1 failed"
+def test_steps_that_failed_or_never_ran_are_not_told_as_done() -> None:
+    read, lost = ("read_file", "ok", "a.md"), ("read_file", "bad", "b.md")
+    refused = ("run_bash", "unrun", "rm x")
+    assert _activity(read, lost) == "Read a file, 1 failed"
     assert _activity(read, refused) == "Read a file, 1 not run"
     assert _activity(refused, refused) == "2 steps not run"
-
-
-@needs_node
-def test_a_steps_row_says_its_result_once() -> None:
-    """The tools answer the model, so a row read "notes.md  notes.md (5 lines)" and
-    "packing-list.md  OK: wrote packing-list.md +3 -0"."""
-    said = {
-        "notes.md  (5 lines)": "5 lines",
-        "C:\\My files\\a.pdf  (lines 1-40 of 90)  text taken out of the PDF": "lines 1-40 of 90, text taken out of the PDF",
-        ".  (12 items)": "12 items",
-        "OK: wrote packing-list.md +3 -0": "+3 \u22120",
-        "OK: edited my notes.md +1 -2 (2 places)": "+1 \u22122",
-        "ERROR: file not found: b.md": "file not found: b.md",
-        "notes.md:3: - Milk": "notes.md:3: - Milk",
-    }
-    assert page(f"{json.dumps(list(said))}.map(stepResult)", "stepResult") == list(said.values())
+    # Naming two of many beside "6 failed" left open which six of how many.
+    assert _activity(read, read, lost, lost, refused) == "5 steps, 2 failed, 1 not run"
 
 
 @needs_node

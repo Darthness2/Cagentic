@@ -202,11 +202,65 @@ def test_what_a_switch_says_is_what_happens(gw, pg):
         "David \u2014 en-US",
         "Xander \u2014 nl-NL",
     ]
-    # Without suggestions the empty chat no longer points at a "start with one of these".
+    # Without suggestions the empty chat doesn't point at any.
     pg.click("#closeSettings")
-    assert "start with one of these" in pg.inner_text(".j-empty")
+    sync_api.expect(pg.locator("#starterPromptsTitle")).to_be_visible()
     pg.evaluate("setPref('starters',false)")
-    assert "start with one of these" not in pg.inner_text(".j-empty")
+    sync_api.expect(pg.locator("#starterPromptsTitle")).to_be_hidden()
+
+
+def test_tuning_shows_four_settings_and_keeps_the_rest_folded(gw, pg):
+    pg.evaluate("openSettings('tuning')")
+    seen = pg.locator("#stPane-tuning :is([data-tune],[data-setting]):visible")
+    names = lambda: seen.evaluate_all("all=>all.map(e=>e.dataset.tune||e.dataset.setting)")  # noqa: E731
+    assert names() == ["num_ctx", "think", "temperature", "keep_alive"]
+    # What is folded away and was changed still counts, so the line says so.
+    note = pg.locator("#tnChanged")
+    assert note.inner_text() == ""
+    pg.click("#tnMore > summary")
+    assert len(names()) > 20
+    pg.fill("#tn-top_k", "20")
+    pg.press("#tn-top_k", "Tab")
+    sync_api.expect(note).to_have_text("1 changed")
+    # "Raise the limit" under a reply leads to a field in there: open, and ready to type in.
+    pg.click("#tnMore > summary")
+    pg.click("#closeSettings")
+    pg.evaluate("openSettings('tuning',{focus:'#tn-max_steps'})")
+    sync_api.expect(pg.locator("#tn-max_steps")).to_be_focused()
+
+
+def test_a_notice_stays_for_the_pointer_and_goes_with_a_click(pg):
+    notice = pg.locator("#appToast")
+    pg.evaluate("toast('The chat couldn\u2019t be copied.',true)")
+    sync_api.expect(notice).to_have_class("mb-toast app-toast err show")
+    notice.click()
+    sync_api.expect(notice).to_have_class("mb-toast app-toast err")
+    # The button in it does its work, and what that has to say isn't put away with it.
+    pg.evaluate("toast('Chat deleted.',false,{label:'Undo',run:()=>toast('It is back.')})")
+    notice.locator("button").click()
+    sync_api.expect(pg.locator("#appToast.show")).to_have_text("It is back.")
+
+
+def test_the_title_and_the_model_share_the_header_at_every_width(pg):
+    pg.emulate_media(reduced_motion="reduce")  # the sidebar slides away below 900
+    pg.evaluate("setCurrent({id:'x',title:'t',messages:[{role:'user',content:'hi'}]})")
+    for width in (1280, 1100, 960, 905, 880, 760):
+        pg.set_viewport_size({"width": width, "height": 600})
+        for title, model in (
+            ("Compare the three moving companies and put their prices in a table", "Gemma 3 4B"),
+            ("Compare the three moving companies", "Qwen4 35B A3B Instruct (UD-Q4_K_XL)"),
+        ):
+            left, name, end = pg.evaluate(
+                """([title,model])=>{
+                  conversationTitle.textContent=title; msName.textContent=model;
+                  const edge=s=>document.querySelector(s).getBoundingClientRect();
+                  return [edge('#modelSwitch').right,[edge('#conversationTitle').left,
+                    edge('#conversationTitle').right],edge('#headerMenuBtn').left];
+                }""",
+                [title, model],
+            )
+            assert left <= name[0] < name[1] <= end, (width, title)
+            assert name[1] - name[0] > 120, (width, title)
 
 
 def test_the_memory_list_talks_to_the_person_it_is_about(gw, pg):
@@ -357,6 +411,7 @@ def test_tuning_says_how_the_model_is_loaded_now(gw, pg):
     local.look()
     assert "isn\u2019t running" in local.says()
     # What somebody is typing isn't touched by any of that.
+    pg.click("#tnMore > summary")
     pg.fill("#tn-top_p", "3")
     pg.press("#tn-top_p", "Tab")
     pg.wait_for_selector(".st-field-error:has-text('from 0 to 1')", timeout=5000)

@@ -1,0 +1,273 @@
+"""A finished step says what came of it in plain words, and opens to the rest.
+
+A tool answers the model, and the chat showed the first line of that as it was: "Read file
+notes.md  file not found: notes.md. glob with **/part-of-the-name* finds files by name.". What a
+command had printed, or what had been written, could not be seen at all.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from cagentic import gateway as gateway_module
+from cagentic import open_file, paired_devices, permissions
+from cagentic.agent import Agent
+from cagentic.engine import _summarize_args
+from cagentic.gateway import Gateway, _tool_details
+from cagentic.state import AppState
+from cagentic.steps import LIMIT, told
+from cagentic.tools import ToolContext, command_result, dispatch
+
+
+def line(tool: str, args: dict, result: str) -> str:
+    """The step as it reads on the page: name, what it was about, what came of it."""
+    about = _summarize_args(tool, args)
+    step = told(tool, args, result, about)
+    return " ".join(part for part in (step["step"], about, step["outcome"]) if part)
+
+
+@pytest.fixture
+def run(tmp_path, monkeypatch):
+    """Runs a tool for real and gives its arguments and answer."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "notes.md").write_text("one\ntwo\nthree\n", encoding="utf-8")
+    state = AppState(workspace=work, home=tmp_path)
+    ctx = ToolContext(root=work, state=state)
+    ctx.read_cache = {}
+
+    def call(tool: str, **args) -> tuple[str, dict, str]:
+        return tool, args, dispatch(tool, args, ctx)
+
+    return call
+
+
+def test_a_step_reads_as_one_sentence(run) -> None:
+    assert line(*run("read_file", path="notes.md")) == "Read notes.md 3 lines"
+    assert line(*run("read_file", path="nope.md")) == "Couldn’t read nope.md It isn’t there"
+    assert line(*run("list_dir", path=".")) == "Looked in . 1 item"
+    assert line(*run("write_file", path="new.md", content="a\nb\n")) == "Wrote new.md 2 lines added"
+    again = run("write_file", path="new.md", content="a\nb\n")
+    assert line(*again) == "Wrote new.md Nothing to change"
+    changed = run("edit_file", path="new.md", old_string="b", new_string="c\nd")
+    assert line(*changed) == "Edited new.md +2 −1"
+    lost = run("edit_file", path="new.md", old_string="nowhere", new_string="x")
+    assert line(*lost) == "Couldn’t edit new.md It didn’t find the place to change"
+    assert line(*run("glob", pattern="*.md")) == "Looked for *.md 2 matches"
+    assert line(*run("grep", pattern="two")) == "Searched for two 1 line"
+    assert line(*run("grep", pattern="ninety")) == "Searched for ninety Nothing found"
+    assert line(*run("read_file", path="/etc/hostname")).endswith(
+        "Outside the folder Cagentic works in"
+    )
+
+
+def test_an_answer_without_the_things_meant_for_the_model(run) -> None:
+    """Ids, "OK:", "(s)" and advice on what to call next say nothing to a person."""
+    title = run("goal_create", title="Read more")
+    assert line(*title) == "Added a goal Read more"
+    assert line(*run("goal_list")) == "Listed goals 1 goal"
+    body = told(*run("goal_list"))["body"]
+    assert body["text"] == "[active]  Read more  0%"  # its id stood in front
+    items = [{"text": "Read it", "status": "completed"}, {"text": "Change it"}]
+    listed = run("todo_write", items=items)  # "[c] Read it"
+    assert line(*listed) == "Kept a checklist 1 of 2 done"
+    assert told(*listed)["body"]["text"] == "✓ Read it\n○ Change it"
+    reminder = run("reminder_add", text="Call mum", when="tomorrow 9am")
+    assert line(*reminder) == "Set a reminder Call mum tomorrow at 9:00"
+    assert line(*run("reminder_list")) == "Checked reminders 1 reminder"
+    run("read_file", path="notes.md")
+    wrong = run("replace_lines", path="notes.md")
+    assert line(*wrong) == "Couldn’t edit notes.md The model used this tool the wrong way"
+
+
+def test_a_command_opens_to_what_it_printed_and_nothing_else() -> None:
+    printed = command_result(0, [("output", "hello\n\nthere\n")], notes=["NOTE: NOT sandboxed (x)"])
+    step = told("run_bash", {"command": "echo hello"}, printed, "echo hello")
+    assert (step["went"], step["step"], step["outcome"]) == ("ok", "Ran", "")
+    assert step["body"] == {
+        "command": "echo hello",
+        "text": "hello\n\nthere",
+        "note": "Nothing limited what this command could reach.",
+    }
+    # It ran, so it isn't "couldn't run". Only what it ran went wrong.
+    broken = command_result(2, [("stdout", "a"), ("stderr", "EOFError: b")])
+    step = told("run_bash", {"command": "x"}, broken, "x")
+    assert (step["went"], step["step"]) == ("bad", "Ran")
+    assert step["outcome"] == "Ended with an error (code 2)"
+    assert step["body"]["text"] == "a\nEOFError: b"
+    late = command_result(1, [("output", "up")], ended="timed out after 60 seconds")
+    step = told("run_bash", {"command": "x"}, late, "x")
+    assert (step["step"], step["outcome"]) == ("Ran", "Stopped, because it took too long")
+    assert step["body"]["text"] == "up"
+    quiet = command_result(0, [("output", "")]) + "\n[note: 'bash' is an alias for 'run_bash']"
+    assert told("run_bash", {"command": "true"}, quiet, "true")["body"] == {"command": "true"}
+
+
+def test_a_long_answer_is_cut_and_says_so() -> None:
+    step = told("read_file", {"path": "a.txt"}, "a.txt  (1 line)\n" + "x" * (LIMIT + 5))
+    assert len(step["body"]["text"]) == LIMIT and step["body"]["more"] == 5
+    cut = command_result(0, [("output", "y" * 40_000)])
+    text = told("run_bash", {"command": "x"}, cut)["body"]["text"]
+    assert "characters left out …" in text and "ask for a smaller part" not in text
+
+
+def test_a_change_opens_as_the_lines_that_changed(run) -> None:
+    edits = [{"old_string": "one", "new_string": "1"}, {"old_string": "three", "new_string": "3"}]
+    run("read_file", path="notes.md")
+    step = told(*run("multi_edit", path="notes.md", edits=edits))
+    assert step["body"]["diff"] == "-one\n+1\n\n-three\n+3"
+    assert step["body"]["wrote"] and step["body"]["opens"]
+    # Arguments a model made up don't stop the reply.
+    assert told("multi_edit", {"edits": "all of it"}, "OK: edited a +1 -1")["body"] is None
+
+
+def test_a_step_that_was_not_run_says_who_or_what_stopped_it() -> None:
+    def why(reason: str, tool: str = "run_bash") -> tuple[str, str, str]:
+        step = told(tool, {"command": "rm x"}, permissions.denial_text(reason, tool), "rm x")
+        return step["went"], step["step"], step["outcome"]
+
+    asked = "Run a command"
+    assert why(permissions.USER_DENIED) == ("unrun", asked, "You said no")
+    assert why(permissions.ALREADY_DENIED) == ("unrun", asked, "You said no")
+    assert why(permissions.NEVER_ALLOWED) == ("unrun", asked, "You said never for this tool")
+    assert why(permissions.NOT_ANSWERED) == ("unrun", asked, "Nobody answered in time")
+    assert why(permissions.PLAN_MODE) == ("unrun", asked, "Plan mode is on")
+    assert why(permissions.DRY_RUN) == ("unrun", asked, "Dry run is on")
+    assert why("denied by rule Bash(rm:*)")[2] == "Your rule Bash(rm:*) forbids it"
+    assert why("tool 'x' is not in an enabled tool group")[2] == (
+        "This tool is turned off in Settings"
+    )
+    assert why("permission denied (user denied)")[2] == "You said no"  # chats from before
+    assert why(permissions.USER_DENIED, "exit_plan_mode")[2] == "You said no"
+    hook = told("write_file", {}, "ERROR: blocked by hook (no writing at night)")
+    assert (hook["went"], hook["outcome"]) == ("unrun", "Your hook stopped it: No writing at night")
+    # A file by that name is not a refusal.
+    lost = told("read_file", {}, "ERROR: file not found: denied by the user.txt")
+    assert (lost["went"], lost["outcome"]) == ("bad", "It isn’t there")
+
+
+def test_a_chat_opened_again_tells_a_step_like_the_live_reply(run) -> None:
+    for tool, args, result in (
+        run("read_file", path="notes.md"),
+        run("read_file", path="nope.md"),
+        run("write_file", path="a.html", content="<p>hi</p>\n"),
+        run("glob", pattern="*.zip"),
+        ("run_bash", {"command": "ls"}, command_result(1, [("output", "no")])),
+    ):
+        calls = [{"function": {"name": tool, "arguments": json.dumps(args)}}]
+        saved = [{"role": "tool", "name": tool, "content": result}]
+        [detail] = _tool_details(calls, saved, 0)
+        live = told(tool, args, result, _summarize_args(tool, args))
+        assert {key: detail[key] for key in live} == live
+    # A step that was cut off by Stop has no result, and nothing is made up for it.
+    [detail] = _tool_details(calls, [], 0)
+    assert detail["ok"] is None and "outcome" not in detail
+
+
+# ------------------------------------------------ opening a file, and its folder --
+
+
+def test_nothing_that_runs_is_opened_by_a_click() -> None:
+    for name in ("page.html", "notes.md", "C:\\My files\\report.PDF", "a/b.docx", "x.csv"):
+        assert open_file.opens(name), name
+    runs = "bat cmd com exe hta js jse lnk msi ps1 py reg scr sh vbs wsf jar app command docm xlsm"
+    for ending in runs.split():
+        assert not open_file.opens(f"thing.{ending}"), ending
+    # On Windows this is a stream inside the program, and what is opened is the program.
+    assert not open_file.opens("evil.exe:notes.txt")
+    assert not open_file.opens("Makefile") and not open_file.opens("")
+    with pytest.raises(ValueError):
+        open_file.open_file(Path("run.bat"))
+
+
+@pytest.mark.parametrize(
+    "system, wanted",
+    [
+        ("win32", 'explorer /select,"{file}"'),
+        ("darwin", ["open", "-R", "{file}"]),
+        ("linux", ["xdg-open", "{folder}"]),
+    ],
+)
+def test_the_folder_opens_with_the_file_selected(tmp_path, monkeypatch, system, wanted) -> None:
+    started: list = []
+    monkeypatch.setattr(open_file.sys, "platform", system)
+    monkeypatch.setattr(subprocess, "Popen", lambda command, **_kw: started.append(command))
+    file = tmp_path / "my report.pdf"
+    file.write_text("x")
+    open_file.show_in_folder(file)
+    names = {"file": file, "folder": tmp_path}
+    filled = (
+        wanted.format(**names) if isinstance(wanted, str) else [w.format(**names) for w in wanted]
+    )
+    assert started == [filled]
+
+
+class _NoModel:
+    host = "http://127.0.0.1:1"
+
+
+@pytest.fixture
+def gateway(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "page.html").write_text("<p>hi</p>")
+    (work / "run.bat").write_text("echo hi")
+    gw = Gateway(Agent(_NoModel(), "test-model", work, stream=True), {})
+    opened: list = []
+    monkeypatch.setattr(open_file, "_start", lambda path: opened.append(("open", path.name)))
+    monkeypatch.setattr(
+        open_file, "show_in_folder", lambda path: opened.append(("folder", path.name))
+    )
+    gw.opened = opened
+    return gw
+
+
+def test_only_files_of_the_folder_it_works_in_are_shown(gateway, tmp_path) -> None:
+    assert gateway.show_file("page.html", "open") == ({"ok": True}, 200)
+    assert gateway.show_file("page.html", "folder") == ({"ok": True}, 200)
+    assert gateway.show_file("run.bat", "folder") == ({"ok": True}, 200)
+    assert gateway.opened == [("open", "page.html"), ("folder", "page.html"), ("folder", "run.bat")]
+    (tmp_path / "secret.txt").write_text("x")
+    for path, how, status in (
+        ("run.bat", "open", 500),
+        ("../secret.txt", "open", 400),
+        (str(tmp_path / "secret.txt"), "folder", 400),
+        ("gone.html", "open", 404),
+        ("", "folder", 404),
+    ):
+        answer, code = gateway.show_file(path, how)
+        assert (code, bool(answer.get("error"))) == (status, True), path
+    assert len(gateway.opened) == 3
+
+
+def test_a_paired_phone_cannot_open_files_on_the_computer(gateway) -> None:
+    gateway.port = gateway.requested_port = 18993
+    assert gateway.start()
+    try:
+        phone, _device = paired_devices.pair("phone")
+
+        def ask(token: str) -> int:
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{gateway.port}/api/files/show",
+                data=json.dumps({"path": "page.html", "how": "open"}).encode(),
+                headers={"X-Cagentic-Token": token, "Content-Type": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=5) as answer:
+                    return answer.status
+            except urllib.error.HTTPError as error:
+                return error.code
+
+        assert ask(phone) == 403 and gateway.opened == []
+        assert ask(gateway.token) == 200 and gateway.opened == [("open", "page.html")]
+    finally:
+        gateway.stop()

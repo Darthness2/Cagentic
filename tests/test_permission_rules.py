@@ -594,12 +594,17 @@ class TestWhatAPromptShows(unittest.TestCase):
         for name, args, expected in (
             ("powershell", {"command": "Remove-Item x"}, "Remove-Item x"),
             ("config_set", {"key": "yolo", "value": True}, "value: true"),
-            ("git_commit", {"message": "Fix it"}, "message: Fix it"),
+            ("git_commit", {"message": "Fix it", "all": True}, "message: Fix it"),
             ("mcp_call", {"server": "s", "tool": "t", "arguments": {"a": 1}}, '{"a": 1}'),
             ("exit_plan_mode", {"plan": "1. Delete it"}, "1. Delete it"),
         ):
             with self.subTest(name=name):
                 self.assertIn(expected, describe_request(name, args))
+
+    def test_what_the_question_already_names_is_shown_alone(self) -> None:
+        # "Open this page?", then "url: https://...".
+        self.assertEqual(describe_request("web_fetch", {"url": "https://a.b/c"}), "https://a.b/c")
+        self.assertEqual(describe_request("goal_delete", {"goal_id": "3"}), "goal id: 3")
 
     def test_a_password_is_not_put_on_screen(self) -> None:
         shown = describe_request("email_connection_create", {"host": "h", "password": "hunter2"})

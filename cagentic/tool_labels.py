@@ -256,6 +256,74 @@ def activity_pair(name: str) -> tuple[str, str]:
     return _DID.get(str(name or "").strip()) or label_pair(name)
 
 
+# A step's own row has what it was about beside it, and reads as one sentence with it: "Read
+# notes.md", "Couldn't read notes.md". Whatever isn't here goes by the table above.
+_WITH_TARGET: dict[str, tuple[str, str]] = {
+    "list_dir": ("Looked in", "look in"),
+    "read_file": ("Read", "read"),
+    "write_file": ("Wrote", "write"),
+    "edit_file": ("Edited", "edit"),
+    "multi_edit": ("Edited", "edit"),
+    "replace_lines": ("Edited", "edit"),
+    "notebook_edit": ("Edited", "edit"),
+    "glob": ("Looked for", "look for"),
+    "grep": ("Searched for", "search for"),
+    "check_syntax": ("Checked", "check"),
+    "run_bash": ("Ran", "run"),
+    "powershell": ("Ran", "run"),
+    "bash_async": ("Started", "start"),
+    "web_search": ("Searched the web for", "search the web for"),
+    "web_fetch": ("Read", "open"),
+    "browser_open": ("Opened", "open"),
+    "browser_navigate": ("Opened", "open"),
+    "browser_click": ("Clicked", "click"),
+    "browser_fill": ("Filled in", "fill in"),
+    "browser_download": ("Downloaded", "download"),
+    "note_write": ("Saved the note", "save the note"),
+    "note_get": ("Read the note", "read the note"),
+    "note_delete": ("Deleted the note", "delete the note"),
+    "note_search": ("Searched your notes for", "search your notes for"),
+    "chat_search": ("Searched your chats for", "search your chats for"),
+    "set_workspace": ("Went to", "go to"),
+    "push_workspace": ("Went to", "go to"),
+    "skill": ("Used the skill", "use the skill"),
+    "mcp_call": ("Used", "use"),
+    "config_set": ("Changed the setting", "change the setting"),
+    "show_widget": ("Showed", "show"),
+    "tool_search": ("Looked for a tool for", "look for a tool for"),
+}
+
+
+def step_name(name: str, about: str = "", went: str = "ok") -> str:
+    """What a step is called once it is over: "Read", "Couldn't read" or, if it was not run,
+    "Read a file". *about* follows it on the screen, if there is one."""
+    key = str(name or "").strip()
+    asked = permission_label(key)
+    if went == "unrun":
+        return asked
+    done, undone = _WITH_TARGET.get(key, ("", "")) if about else ("", "")
+    if went == "bad":
+        return "Couldn\u2019t " + (undone or asked[:1].lower() + asked[1:])
+    return done or activity_pair(key)[0]
+
+
+def words(name: str) -> dict[str, object]:
+    """Every phrase for one step, as the events and the saved chats carry them.
+
+    Sent along so that the terminal, the page and the phone can't drift apart on wording. `label`
+    and `label_plural` name it once it is done, `ask` before it is ("Run a command"), `doing` while
+    it is, and `did` is for the one line over all the steps of a reply.
+    """
+    one, many = label_pair(name)
+    return {
+        "label": one,
+        "label_plural": many,
+        "ask": permission_label(name),
+        "did": activity_pair(name),
+        "doing": running_label(name),
+    }
+
+
 def is_known_tool(name: str) -> bool:
     """Whether the phrasing is curated rather than guessed."""
     return str(name or "") in _LABELS
@@ -385,6 +453,34 @@ def permission_label(name: str) -> str:
         return _ASKS[key]
     verb, space, rest = label_pair(key)[0].partition(" ")
     return _PRESENT.get(verb, verb) + space + rest
+
+
+# An approval card's heading is a question about the very thing shown under it, so that "Approve"
+# is an answer. Whatever isn't here asks its request: "Create a reminder?".
+_ASK_TITLES: dict[str, str] = {
+    "run_bash": "Run this command?",
+    "bash_async": "Run this command in the background?",
+    "powershell": "Run this command?",
+    "write_file": "Save this file?",
+    "edit_file": "Make this change?",
+    "multi_edit": "Make this change?",
+    "replace_lines": "Make this change?",
+    "notebook_edit": "Change this notebook?",
+    "web_fetch": "Open this page?",
+    "browser_navigate": "Open this page in the browser?",
+    "browser_eval": "Run this script in the page?",
+    "browser_download": "Download this file?",
+    "note_write": "Save this note?",
+    "note_delete": "Delete this note?",
+    "git_commit": "Commit this to git?",
+    "exit_plan_mode": "Start on this plan?",
+}
+
+
+def ask_title(name: str) -> str:
+    """The question an approval card puts to the person: "Run this command?"."""
+    key = str(name or "").strip()
+    return _ASK_TITLES.get(key) or permission_label(key) + "?"
 
 
 # Verbs whose last letter doubles; the rest follow the rule in `running_label`.

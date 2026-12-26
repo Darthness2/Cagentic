@@ -32,15 +32,67 @@ publishes a release.
   once more by hand.
 - Ollama's cloud models have their own heading in the menu. They stood under "On this computer".
 
+### One look
+
+- **Menus, dialogs and buttons are drawn once.** The "⋮" menus, the model menu and the list behind
+  "/" were four designs, and buttons came in three sizes. Dialogs open and close without a flash.
+- **The title of a chat makes room for the model's name.** With a long name the two were written on
+  top of each other.
+- The search window (Ctrl+K) leaves the chat behind it readable.
+- A notice stays as long as it takes to read and while the pointer is on it, and a click puts it
+  away. It stands over what it is about.
+
 ### When a model uses tools
 
 - **A reply says what it did,** "Read 2 files, ran a command", and what it is doing, "Running a
   command…". It said "Used 3 tools", and you had to open that to learn which.
-- **A step says what it was about and what came of it, once:** "Read file notes.md, 5 lines". A
-  long path shows its end, and a command that ended in an error no longer gets a tick.
+- **A step says what it was about and what came of it, once:** "Read notes.md · 5 lines", "Couldn't
+  read plan.md · It isn't there". A command that ended in an error no longer gets a tick, and a
+  step you said no to isn't told as if it had happened.
+- **Every step opens to what came of it:** what a command printed, the lines that changed in a file,
+  what was found, the text of a page. All you could see before was one line, cut off.
+- **A file the model wrote stands at the end of the reply,** with Open and Show in folder. Open is
+  there for documents, pictures and web pages, never for something that would run.
 - **Approving a change shows the text that changes,** not a patch's technical lines, and "Always
   allow" says what it covers: "Always allow writing any file".
 - The time under a reply leaves out the minutes it waited for your answer.
+- **An approval can no longer be given by accident.** The card took the cursor, so the first space
+  of what you were typing pressed Approve. Now the cursor stays where it is, and for its first
+  moment the card takes no answer: not from a second click, a key that is held down or half a word.
+- **It asks a question you can say yes to:** "Run this command?", "Save this file?" with the name
+  and the folder it goes to, and in one sentence what the command can reach.
+- With an empty message box, Enter approves and Esc says no. Esc used to end the whole reply on a
+  card that said "Deny Esc".
+- "Allow … until I quit" stands apart from Approve. What you allowed stays in the chat until your
+  next message, with Undo. It used to be on screen for a blink.
+- A plan you approved, or didn't, stays in the chat, also after you open it again.
+- A question from the model takes an answer in your own words first, and has a Skip button.
+
+### Reminders
+
+- **"Tomorrow at 9am" is understood,** and so are "friday 14:00", "in half an hour", "2 January at
+  noon" and many more. Only "tomorrow" alone was. Anything else was saved without its time, so it
+  never rang, and nothing told you.
+- A time that can't be read, or that is over, is no longer saved at all: the model hears why and
+  tries again, and the step says "Set a reminder call mum · tomorrow at 9:00".
+- **A reminder rings with its own words.** The notification said "1 overdue deadline" in the second
+  it was due, and with an older one still open the new one wasn't even named. One you leave open
+  comes back once a day in the morning. It came at midnight.
+- Calendar events take the same times, and an end like "16:00" or "2 hours".
+
+### Reading a reply
+
+- **The chat keeps still while you read.** Your question goes to the top when you send it, and the
+  reply fills the window under it without moving. Once it is longer than that the end stays in view,
+  until you scroll up or select something. "Latest" brings you back.
+- **One line at the end says what is going on:** loading, reading, thinking, or the command it is
+  running and for how long. There were three such lines in three places, and the text went up and
+  down with every step.
+- What a model did stands where it did it. All of it was above the first word of the reply.
+- **Replies are easier to read:** even distances, lists with air between the points, headings that
+  can be told apart, numbers that line up in tables, and no jump when the reply is done.
+- The Copy button of long code stays in view, and a long web address no longer runs out of the
+  column.
 
 ### Without a model yet
 
@@ -84,9 +136,12 @@ publishes a release.
 - The sidebar has one left edge, and the first line of code blocks is no longer indented.
 - The chat and the message box share their edges, with less empty space before a reply. The box
   no longer moves up when the first reply ends.
-- The context meter is a small ring until half of the window is used. "Context 23%" after one short
-  question read like a warning.
+- The context meter is a small bar until half of the window is used. "Context 23%" after one short
+  question read like a warning, and a ring looked like something was still loading.
 - A message that Cagentic refused, because it had been restarted, is still there after Reload.
+- **What you type lands in the message box**, wherever you clicked last. After a click on a reply or
+  on an empty spot the letters went nowhere. Page Up, Page Down and Ctrl+Home and End move the chat.
+- "/" anywhere opens the list of commands.
 
 ### Finding a chat
 
@@ -112,8 +167,11 @@ publishes a release.
   "Tools", with nothing to show that there was more.
 - Connecting OpenAI or Anthropic links to the page where you get a key and says that it is paid by
   use. A key that doesn't work says so under its field, and after a good one you choose a model.
-- Tuning has one "Reset this page" button at the top, and names the model as the rest of the app
-  does. A model that Magnitude runs is no longer called a cloud model there.
+- **Tuning starts with the four settings people come for:** context length, thinking, temperature
+  and how long the model stays loaded. The other 18 are under Advanced, which says how many of them
+  you changed.
+- Tuning has one "Reset this page" button, and names the model as the rest of the app does. A model
+  that Magnitude runs is no longer called a cloud model there.
 - Models says when Ollama isn't running, with a button to start it. It said "No models found".
 
 ### One place for all local models

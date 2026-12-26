@@ -393,9 +393,11 @@ def test_an_approval_prompt_says_what_it_is_asking_in_plain_words() -> None:
     for name in tool_labels._LABELS:
         assert tool_labels.permission_label(name).split()[0] not in done, name
     assert tool_labels.permission_label("") == "Use a tool"
-    prompt = _function("showPermission")
-    assert "d.label" in prompt and "focusCard(box);" in prompt
-    assert "if(e.key==='Escape')" in prompt
+    # The card asks a question that "Approve" is an answer to.
+    assert tool_labels.ask_title("run_bash") == "Run this command?"
+    assert tool_labels.ask_title("write_file") == "Save this file?"
+    assert tool_labels.ask_title("goal_delete") == "Delete a goal?"
+    assert "d.title" in _function("showPermission")
 
 
 def test_the_permission_event_carries_the_label_and_keeps_the_tool_id() -> None:
@@ -408,7 +410,8 @@ def test_the_permission_event_carries_the_label_and_keeps_the_tool_id() -> None:
 
 def test_reply_actions_wait_for_the_reply() -> None:
     assert "live.row.classList.add('live')" in _function("ensureLiveAssistant")
-    assert ".msg-row.assistant.live .msg-actions.reply { display: none; }" in _CSS
+    # Hidden, but with their room kept: the last lines went up by a row when the reply was done.
+    assert ".msg-row.assistant.live .msg-actions.reply { visibility: hidden; }" in _CSS
 
 
 def test_new_motion_is_css_so_reduced_motion_covers_it() -> None:
@@ -470,7 +473,8 @@ def test_a_saved_memory_shows_in_the_reply_with_a_way_to_the_list() -> None:
     chip = _function("memoryChipOf")
     assert "Memory updated" in chip and "Skill saved" in chip
     assert "memoryChipOf" in _function("finishToolRow")
-    assert "openSettings('personalization',{focus:'#stMemTitle'})" in _function("finishToolRow")
+    assert "memoryView(" in _function("finishToolRow")
+    assert "openSettings('personalization',{focus:'#stMemTitle'})" in _function("memoryView")
 
 
 def test_memory_motion_follows_the_in_app_reduce_motion_setting() -> None:

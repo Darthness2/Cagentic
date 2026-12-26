@@ -58,8 +58,17 @@ CASES: dict[str, list[tuple]] = {
     ],
     "approve": [("", "I will write it.", [call("write_file", path="new.txt", content="hi\n")])]
     + [("", "Written.", [])],
+    "twice": [
+        ("", "Two files.", [call("write_file", path=f"{n}.txt", content="hi\n") for n in "ab"]),
+        ("", "Written.", []),
+    ],
+    "proposal": [
+        ("", "This is how.", [call("exit_plan_mode", plan="## The move\n\n1. Pack\n2. Drive")]),
+        ("", "On it.", []),
+    ],
     # A name the model knows from elsewhere: the card says run_bash, the call says bash.
     "alias": [("", "Running it.", [call("bash", command="touch new.txt")]), ("", "Ran.", [])],
+    "prints": [("", "", [call("run_bash", command="echo hi")]), ("", "It said hi.", [])],
     "ask": [
         (
             "",
@@ -198,15 +207,18 @@ def say(pg, case: str) -> None:
 
 
 def finish(pg) -> None:
-    """Until the reply is over, saying yes to whatever it asks."""
+    """Until the reply is over, saying yes to whatever it asks, or the first answer it offers."""
+    card = ".perm-box:not(.decided):not(.fresh)"
 
     def over() -> bool:
-        button = pg.query_selector(".perm-box:not(.decided) .perm-btns .yes")
-        if button:
-            button.click()
+        pg.evaluate(
+            "card => document.querySelector(`${card} .ask-options button, ${card} .yes`)?.click()",
+            card,
+        )
         return pg.query_selector("#stopBtn.hidden") is not None
 
     until(over)
+    pg.wait_for_selector(".msg-row.arriving", state="detached")  # the question has moved in
 
 
 def reloaded(pg) -> str:
@@ -249,7 +261,7 @@ def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> No
     until(lambda: not app[0].is_busy())
     after = reloaded(page)
     assert "Reading them" in after and "This reply was stopped." in after
-    assert "Listed folder" in after
+    assert "Looked in" in after
 
 
 @pytest.mark.parametrize("case", ["approve", "alias"])
@@ -259,9 +271,94 @@ def test_stop_closes_an_open_approval(app, page, case) -> None:
     page.click("#stopBtn")
     page.wait_for_selector(".note-row")
     assert page.query_selector(".perm-box") is None
-    what = "Write a file" if case == "approve" else "Run a command"
-    assert page.inner_text(".tool-summary") == f"{what}: stopped"
+    what = "Write a file new.txt" if case == "approve" else "Run a command touch new.txt"
+    assert page.text_content(".tool-summary") == f"{what} Stopped"
     assert page.text_content(".tool-row .tres") == "Stopped"
+
+
+def workspace_has(gw, name: str) -> bool:
+    return (gw.engine.state.workspace / name).exists()
+
+
+def test_what_is_being_typed_does_not_answer_a_card(app, page) -> None:
+    """The card took the cursor: "no wait, not that" lost its first word, and the first space after
+    it pressed Approve."""
+    say(page, "approve")
+    page.keyboard.type("no wait, not that", delay=60)
+    page.wait_for_selector(".perm-box:not(.fresh)")
+    assert page.input_value("#input") == "no wait, not that"
+    assert not workspace_has(app[0], "new.txt")
+    # Esc is on the button that says no. It used to end the whole reply.
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".msg-body:has-text('Written.')")
+    assert page.query_selector(".note-row") is None and page.query_selector(".perm-box") is None
+    assert not workspace_has(app[0], "new.txt")
+    assert page.input_value("#input") == "no wait, not that"
+
+
+def test_one_key_and_one_click_answer_one_card(app, page) -> None:
+    # Enter that is still down from sending the message is no answer to what comes after it.
+    page.fill("#input", "case twice")
+    for _ in range(45):
+        page.keyboard.down("Enter")
+        time.sleep(0.03)
+    page.keyboard.up("Enter")
+    page.wait_for_selector(".perm-box:not(.fresh)")
+    assert not workspace_has(app[0], "a.txt")
+    # The next card comes where this one was, in time for the second half of a double click.
+    page.dblclick(".perm-box .yes")
+    until(lambda: "b.txt" in page.inner_text(".perm-box:not(.decided)"))
+    page.wait_for_selector(".perm-box:not(.fresh)")
+    assert workspace_has(app[0], "a.txt") and not workspace_has(app[0], "b.txt")
+    time.sleep(0.6)
+    page.keyboard.press("Enter")
+    until(lambda: workspace_has(app[0], "b.txt"))
+
+
+def test_a_standing_yes_can_be_taken_back_where_it_was_given(app, page) -> None:
+    say(page, "alias")
+    page.wait_for_selector(".perm-box:not(.fresh)")
+    page.click(".perm-standing button")
+    page.wait_for_selector(".msg-body:has-text('Ran.')")
+    # It was on the card, which goes with its step: after a quick command that took 14 ms.
+    assert page.inner_text(".allowed-note").startswith("Allowed until you quit: ")
+    page.click(".allowed-note button")
+    page.wait_for_selector(".allowed-note", state="detached")
+    say(page, "alias")
+    page.wait_for_selector(".perm-box")
+    finish(page)
+
+
+def test_a_plan_stays_after_it_was_approved(page) -> None:
+    say(page, "proposal")
+    page.wait_for_selector(".perm-box:not(.fresh)")
+    assert page.inner_text(".perm-box .no").startswith("Keep planning")
+    finish(page)
+    assert page.inner_text(".plan-kept-head span") == "Approved"
+    assert page.locator(".plan-kept li").all_inner_texts() == ["Pack", "Drive"]
+
+
+def test_the_page_is_typed_at_from_anywhere(app, page) -> None:
+    """After a click on a reply, or once Stop was gone, the letters went nowhere."""
+    say(page, "steps")
+    finish(page)
+    page.click(".msg-row.assistant .msg-body")
+    page.keyboard.type("and then")
+    assert page.input_value("#input") == "and then"
+    page.fill("#input", "")
+    page.click("#mainContent", position={"x": 4, "y": 300})
+    page.keyboard.type("/")
+    page.wait_for_selector("#slashMenu .slash-item")
+    assert page.input_value("#input") == "/"
+    page.fill("#input", "")
+    # What was selected in a reply is still selected when the reply ends.
+    app[1].pace = 0.05
+    page.fill("#input", "case steps")
+    page.press("#input", "Enter")
+    until(lambda: page.locator(".msg-row.assistant").count() == 2)
+    page.evaluate("getSelection().selectAllChildren(document.querySelector('.bubble'))")
+    finish(page)
+    assert page.evaluate("getSelection().toString()") == "case steps"
 
 
 def test_what_is_written_already_stays_put_while_the_reply_goes_on(app, page) -> None:
@@ -291,8 +388,9 @@ def test_what_is_written_already_stays_put_while_the_reply_goes_on(app, page) ->
 def view(pg) -> dict:
     return pg.evaluate(
         "(() => { const l=document.querySelector('#log'), p=document.querySelector('#jumpBtn');"
-        " return {top:l.scrollTop, below:Math.round(l.scrollHeight-l.scrollTop-l.clientHeight),"
-        " pill:p.classList.contains('hidden')?'':p.innerText.trim()}; })()"
+        # From the end of what was written: below a short answer there is free space.
+        " return {top:l.scrollTop, below:Math.max(0,Math.round(gapBelow())),"
+        " pill:p.classList.contains('hidden')?'':p.innerText.trim()||p.getAttribute('aria-label')}; })()"
     )
 
 
@@ -302,7 +400,7 @@ def test_reading_back_is_left_alone_while_the_reply_goes_on(app, page) -> None:
     app[1].pace = 0.03
     say(page, "long")
     until(lambda: view(page)["top"] > 100)
-    assert view(page)["below"] <= 1
+    assert view(page)["below"] < 100  # it glides, so it is a line or two behind
     page.mouse.move(640, 300)
     page.mouse.wheel(0, -3)
     until(lambda: view(page)["below"] > 60)
@@ -314,9 +412,10 @@ def test_reading_back_is_left_alone_while_the_reply_goes_on(app, page) -> None:
     assert view(page)["top"] == top and view(page)["pill"] == "Approval needed"
     assert page.evaluate("document.activeElement.closest('.perm-box')") is None
 
-    page.click("#jumpBtn")
+    page.keyboard.press("Enter")  # shows the question; it has not been seen yet
     until(lambda: view(page) == {**view(page), "below": 0, "pill": ""})
-    assert page.evaluate("document.activeElement.textContent").startswith("Approve")
+    assert page.is_visible(".perm-box .yes")
+    page.wait_for_selector(".perm-box:not(.fresh)")
     page.keyboard.press("Enter")
     finish(page)
     # Following again, down to the line under the reply and whatever changes size after it.
@@ -325,6 +424,63 @@ def test_reading_back_is_left_alone_while_the_reply_goes_on(app, page) -> None:
     until(lambda: view(page)["below"] <= 1)
     page.click(".tool-activity summary")
     page.wait_for_selector(".tool-row", state="visible")
+
+
+def test_the_question_goes_to_the_top_and_nothing_moves_after_that(app, page) -> None:
+    """A reply of three commands moved everything above it up and down eleven times: with each line
+    that came or went, the view jumped to the new end."""
+    app[1].pace = 0.01
+    say(page, "plain")
+    finish(page)
+    page.evaluate(
+        """() => { window.seen = []; const l = document.querySelector('#log'); (function look() {
+          const all = document.querySelectorAll('.msg-row.user'), row = all[all.length - 1];
+          if (all.length > 1) seen.push(row.offsetTop - l.offsetTop - l.scrollTop);
+          requestAnimationFrame(look); })(); }"""
+    )
+    page.fill("#input", "case steps")
+    page.press("#input", "Enter")
+    page.wait_for_selector(".msg-row.user >> nth=1")
+    finish(page)
+    seen = [round(top) for top in page.evaluate("seen")]
+    there = seen.index(24)
+    assert seen[:there] == sorted(seen[:there], reverse=True) and set(seen[there:]) == {24}
+    parts = "els => els.map(e => e.classList[0])"
+    reply = ".msg-row.assistant >> nth=1 >> .assistant-content > :not(.hidden)"
+    assert page.locator(reply).evaluate_all(parts) == [
+        *("think-box", "msg-body", "tool-activity"),
+        *("msg-body", "tool-activity"),
+        *("msg-body", "msg-actions"),
+    ]
+
+
+def test_nothing_moves_under_a_selection_or_a_reader(app, page) -> None:
+    app[1].pace = 0.02
+    say(page, "long")
+    until(lambda: view(page)["top"] > 100)
+    page.evaluate("getSelection().selectAllChildren(document.querySelector('.msg-body p'))")
+    until(lambda: view(page)["below"] > 100)
+    top = view(page)["top"]
+    until(lambda: view(page)["below"] > 200)
+    assert view(page)["top"] == top and view(page)["pill"] == "Jump to latest message"
+    page.evaluate("getSelection().removeAllRanges()")
+    until(lambda: view(page)["below"] < 100 and view(page)["pill"] == "")
+    # A message that waited its turn goes out by itself, while somebody reads further up.
+    page.fill("#input", "case plain")
+    page.press("#input", "Enter")
+    page.mouse.move(640, 300)
+    page.mouse.wheel(0, -200)
+    until(lambda: view(page)["pill"] == "Jump to latest message")
+    top = view(page)["top"]
+    app[1].pace = 0.0
+    page.wait_for_selector(".perm-box", state="attached")
+    finish(page)
+    until(lambda: "A plain answer." in page.inner_text(".j-thread"))
+    assert view(page)["top"] == top
+    # The first screen has no end to jump to: the button lay across its greeting.
+    page.evaluate("newChat()")
+    page.wait_for_selector(".msg-row", state="detached")
+    assert view(page)["pill"] == ""
 
 
 def test_a_command_answers_in_lines_below_the_reply(page) -> None:
@@ -338,19 +494,66 @@ def test_a_command_answers_in_lines_below_the_reply(page) -> None:
     assert any(line.startswith("Commands") for line in lines) and len(lines) > 20
 
 
-def test_a_call_that_was_refused_says_why_in_words(page) -> None:
-    said = {
-        "ERROR: permission denied (user denied)": "You said no",
-        "ERROR: denied by the user": "You said no",
-        "ERROR: denied by the user, who said never": "Not run: you said never for this tool",
-        "ERROR: not approved, because nobody answered": "Not run: nobody answered in time",
-        "ERROR: plan mode is on, so nothing can be changed yet": "Not run: plan mode is on",
-        "ERROR: tool 'x' is not in an enabled tool group": (
-            "Not run: this tool is turned off in Settings"
-        ),
-        "ERROR: no such file: denied by the user.txt": "",
-    }
-    assert {line: page.evaluate("line => unrunReason(line)", line) for line in said} == said
+def test_a_step_opens_to_what_came_of_it_live_and_after_a_reload(page) -> None:
+    """The row was the end of it: what a command had printed was nowhere to be seen."""
+    say(page, "prints")
+    finish(page)
+    steps = ".tool-activity > summary"
+
+    def opened() -> str:
+        # One step has no list around it: the line opens straight to what it printed.
+        assert page.locator(steps).count() == 1 and not page.is_visible(".tool-line")
+        page.focus(steps)
+        page.keyboard.press("Enter")
+        page.wait_for_selector(".tool-view", state="visible")
+        return page.inner_text(".tool-view pre")
+
+    live = opened()
+    assert live.startswith("$ echo hi\nhi")
+    assert "exit code" not in live and "--- " not in live
+    page.keyboard.press("Enter")
+    page.wait_for_selector(".tool-view", state="hidden")
+    reloaded(page)
+    assert opened() == live
+
+
+def test_each_of_several_steps_opens_by_itself(page) -> None:
+    say(page, "together")
+    finish(page)
+    page.click(".tool-activity > summary")
+    lines = page.locator("button.tool-line")
+    assert lines.count() == 3
+    lines.nth(1).click()
+    assert page.locator(".tool-view:visible").count() == 1
+    assert "missing.txt" in page.inner_text(".tool-view .cb-head + pre")
+    assert [lines.nth(i).get_attribute("aria-expanded") for i in range(3)] == [
+        *("false", "true", "false")
+    ]
+
+
+def test_a_file_a_reply_wrote_stands_at_its_end(app, page, monkeypatch) -> None:
+    """ "I've saved it as new.txt" left you to find out where."""
+    from cagentic import open_file
+
+    opened: list[tuple[str, str]] = []
+    monkeypatch.setattr(open_file, "open_file", lambda path: opened.append(("open", path.name)))
+    monkeypatch.setattr(
+        open_file, "show_in_folder", lambda path: opened.append(("folder", path.name))
+    )
+    say(page, "approve")
+    finish(page)
+    for _again in range(2):
+        chip = page.locator(".made-files .made-file button")
+        assert chip.count() == 2 and chip.nth(0).inner_text() == "new.txt"
+        chip.nth(0).click()
+        until(lambda: opened == [("open", "new.txt")])
+        chip.nth(1).click()
+        until(lambda: opened == [("open", "new.txt"), ("folder", "new.txt")])
+        opened.clear()
+        reloaded(page)
+    (app[0].agent.state.workspace / "new.txt").unlink()
+    page.locator(".made-files .made-file button").nth(0).click()
+    page.wait_for_selector("#appToast.show:has-text('new.txt isn’t there any more.')")
 
 
 def test_a_long_chat_opens_whole(page) -> None:

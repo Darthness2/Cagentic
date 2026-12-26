@@ -309,6 +309,9 @@ can't become a memory. Sub-agents and routines set `engine.learning = False`.
 
 ### The personal-OS layer
 
+Every time a person or a model says goes through `when.parse_when()`, which answers None unless it
+understood all of it. A tool refuses such a time: saved without one, a reminder never rings.
+
 `personal_os.py` (goals, calendar events, deadlines) backs the agent's `life`
 tool group. It used to also back a gateway dashboard; that dashboard and its
 ~25 `/api/os/*` routes were removed, so the *only* way in is now the tools —
@@ -418,6 +421,8 @@ switch directories, so this is a real boundary). `browser.py` runs an HTTP serve
 bound to `127.0.0.1` that the unpacked `extension/` long-polls; reads are
 unprompted, anything that acts goes through the permission gate. The gateway
 additionally requires a per-process token plus Host/Origin checks on `/api/*`.
+`/api/files/show` opens a file on this computer's own screen, so it answers only the app's window,
+never a paired phone, and opens only what can't run (`open_file.OPENS`).
 Paired devices each hold their own token (`paired_devices.py`, stored as a
 SHA-256 only) so one can be removed alone. LAN exposure is plain HTTP, so the
 app no longer offers to turn it on (`gateway.LAN_PAUSED`); a hand-set
@@ -435,7 +440,9 @@ before when only one of them did.
   `coding_tools.py`; schema registration; membership in a `TOOL_GROUPS` entry;
   a `READ_ONLY` listing if it is safe to run concurrently and without approval;
   a label in `tool_labels.py`. Paths through `_resolve_contained()`, errors as
-  `ERROR: …`.
+  `ERROR: …`. A person never sees that answer as it is: `steps.told()` turns it into the
+  line of the step and what opens under it, live and in a reopened chat alike, so look at
+  what it makes of the new tool's answers (`tests/test_steps_you_can_open.py`).
 - **New event kind** — `EventKind`, `agent.render_event`, the gateway's SSE
   mapping. All three, same commit.
 - **New terminal slash command** — an entry in `prompt.COMMAND_GROUPS` (the

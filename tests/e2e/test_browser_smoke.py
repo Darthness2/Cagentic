@@ -178,7 +178,8 @@ def test_a_tool_asks_and_runs_once_approved(page, app):
     pg, errors = page
     _gw, workspace = app
     send(pg, "please write the file")
-    box = pg.wait_for_selector(".perm-box", timeout=15000)
+    # A click in its first moment was meant for what stood there before.
+    box = pg.wait_for_selector(".perm-box:not(.fresh)", timeout=15000)
     box.query_selector("button:has-text('Approve')").click()
     pg.wait_for_selector(".msg-body:has-text('Wrote hello.txt.')", timeout=15000)
     assert (Path(workspace) / "hello.txt").read_text() == "hi from the browser\n"
@@ -203,7 +204,7 @@ def test_a_finished_tool_reads_used_with_its_plain_name(page):
     pg, errors = page
     send(pg, "please read the notes")
     pg.wait_for_selector(".msg-body:has-text('Wrote hello.txt.')", timeout=15000)
-    pg.wait_for_selector(".tool-summary:text-is('Read a file')", timeout=5000)
+    pg.wait_for_selector(".tool-summary .tname:text-is('Read')", timeout=5000)
     names = pg.eval_on_selector_all(".tool-row .tname", "els => els.map(e => e.textContent)")
     assert names and "read_file" not in names
     assert errors == []
@@ -235,7 +236,7 @@ def test_reasoning_and_tools_fold_into_the_reply_they_belong_to(page):
     assert "Check the folder first." in row.query_selector(".think-body").text_content()
     assert "<think" not in row.inner_text()
     assert "list_dir" not in row.query_selector(".tname").text_content()
-    assert row.query_selector(".tool-summary").text_content() == "Looked in a folder"
+    assert row.query_selector(".tool-summary").text_content().startswith("Looked in ")
     assert errors == []
 
 
@@ -287,6 +288,7 @@ def test_tuning_saves_each_dial_and_refuses_a_bad_one(page, app):
     pg, errors = page
     gw, _workspace = app
     pg.evaluate("openSettings('tuning')")
+    pg.click("#tnMore > summary")
     pg.fill("#tn-top_k", "25")
     pg.press("#tn-top_k", "Tab")
     pg.wait_for_selector("#settingsStatus:has-text('Saved')", timeout=5000)

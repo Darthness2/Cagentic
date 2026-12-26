@@ -268,7 +268,7 @@ Cagentic launches each server as a subprocess on first use and keeps a long-live
 | `/notes` | list saved notes |
 | `/note <name>` | show one note |
 | `/remind` | list active reminders |
-| `/remind add <text>` | add one (use `text @ in 2h` for time) |
+| `/remind add <text>` | add one (`text @ in 2h` or `text @ tomorrow 9am` rings then) |
 | `/remind done <id>` | mark done |
 | `/remind delete <id>` | delete |
 | `/remind all` | include completed reminders |
