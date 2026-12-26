@@ -38,6 +38,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -1015,7 +1016,14 @@ DIFFABLE: frozenset[str] = frozenset({"write_file", "edit_file", "replace_lines"
 PREVIEW_MAX_LINES = 24
 
 
-def describe_change(name: str, args: dict, state: AppState, *, colorize: bool = True) -> str:
+def describe_change(
+    name: str,
+    args: dict,
+    state: AppState,
+    *,
+    colorize: bool = True,
+    max_lines: int = PREVIEW_MAX_LINES,
+) -> str:
     """Rendered diff for a pending file change, or "" when there isn't one.
 
     Deliberately returns "" rather than raising or guessing: the approval
@@ -1034,9 +1042,11 @@ def describe_change(name: str, args: dict, state: AppState, *, colorize: bool = 
         path, before, after = planned
         if before == after:
             return "  (no change — the file already matches)"
-        body = _diff.render(before, after, path, max_lines=PREVIEW_MAX_LINES, colorize=colorize)
+        body = _diff.render(before, after, path, max_lines=max_lines, colorize=colorize)
         if not body:
             return ""
+        if colorize:
+            return _diff.title(path, before, after) + "\n" + body
         adds, dels = _diff.stats(before, after)
         header = f"  {path}  +{adds} -{dels}"
         return header + "\n" + body
@@ -1224,121 +1234,105 @@ def rule_title(rule: str) -> str:
 
 
 def terminal_resolver(name: str, args: dict, state: AppState) -> str:
-    """Interactive REPL resolver.
+    """Ask at the terminal, with the words and the choices of the app's card.
 
-    Choices (case-insensitive):
-        y, yes          → allow this one call
-        n, no, <Enter>  → deny this one call
-        rule            → allow, and always allow what suggest_rule() names
-        a, always       → always allow THIS tool
-        yolo, all       → flip yolo mode ON: allow EVERYTHING this session
-        never           → never allow THIS tool again
+    Ctrl-C stops the whole reply, like the Stop button next to that card. It used to count as a
+    no, and the model went on without the call.
     """
     from . import ui
-    from .tool_labels import permission_label
+    from .tool_labels import always_label, permission_label
 
     ui.prepare_for_input()
-
-    action = permission_label(name)
-    detail: object = ""
-    if name in SHELL_TOOLS:
-        action = "Run shell command"
-        if args.get("network"):
-            # The sandbox denies network by default, so a call asking for it is
-            # materially different from a normal command and must say so.
-            action = "Run shell command WITH NETWORK ACCESS"
-    elif name in EDIT_TOOLS:
-        detail = args.get("path", "")
-    elif name == "mcp_call":
-        action = "Call connected service"
-    elif name.startswith("browser_"):
-        action = "Control browser"
-    elif name.startswith("gh_") or name == "github_api":
-        action = "Change GitHub data"
-        detail = args.get("repo") or name
-    elif name == "git_commit":
-        action = "Commit to git"
-    elif name == "exit_plan_mode":
-        action = "Approve this plan and start making changes"
-    elif name in FETCH_TOOLS:
-        action = "Fetch a web address that isn't in this chat"
-
-    print()
-    ui.heading("Approval required")
-    print()
-    ui.list_item(action, detail=f"tool: {name}", marker="!")
-    # Show the actual patch, not just "replace 1 occurrence(s)" — approving a
-    # change you can't see was the biggest trust gap in the REPL.
-    patch = describe_change(name, args, state)
-    if patch:
-        print()
-        print(patch)
-    elif name == "exit_plan_mode":
-        # The plan is the thing being approved, so it goes on screen the same
-        # way a patch does — approving a plan you cannot see is the same trust
-        # gap that put the diff here.
-        plan_text = str(args.get("plan") or "").strip()
-        if plan_text:
-            print()
-            print(ui.render_markdown(plan_text))
-    else:
-        request = describe_request(name, args)
-        if request:
-            print()
-            ui.code_block(request)
-    if detail:
-        ui.field("target", detail)
-    ui.field("workspace", ui._short_path(str(state.workspace)))
     every_time = asks_every_time(name, args, state)
+    planned = name == "exit_plan_mode"
+    # The narrow standing approval comes before the blanket one: "always allow every command" is
+    # a much bigger grant than a person usually means when they approve `git status`.
+    rule = "" if every_time else suggest_rule(name, args, state.workspace)
+    covers = "any command" if name in SHELL_TOOLS else always_label(name)
+
+    print()
+    ui.heading(f"Approval needed · {permission_label(name)}")
+    # The actual patch, not just "replace 1 occurrence(s)": approving a change you can't see was
+    # the biggest trust gap in the REPL. As much of it as leaves the question on the screen.
+    rows = shutil.get_terminal_size((80, 24)).lines
+    patch = describe_change(name, args, state, max_lines=min(PREVIEW_MAX_LINES, max(8, rows - 10)))
+    request = "" if patch else describe_request(name, args)
+    if patch:
+        print(patch)
+    elif planned and request:
+        print()
+        print(ui.render_markdown(request))
+        print()
+    elif request:
+        ui.code_block(request)
+    if name in SHELL_TOOLS and args.get("network"):
+        # The sandbox denies the network by default, so a call that asks for it is another thing.
+        ui.warn("It asks for the network.")
     if name in FETCH_TOOLS:
         ui.meta(NOVEL_FETCH_NOTE)
-    elif every_time and name != "exit_plan_mode":
+    elif every_time and not planned:
         ui.meta(EVERY_TIME_NOTE)
-    print()
-    rule = "" if every_time else suggest_rule(name, args, state.workspace)
-    if every_time:
-        ui.meta("Enter or n deny · y allow")
-    else:
-        ui.meta(f"Enter or n deny · y allow once · a always allow {name}")
-        if rule:
-            # Offer the narrow standing approval before the blanket one — "always
-            # allow every shell command" is a much bigger grant than the user
-            # usually means when they approve `git status`.
-            ui.meta(f"rule: always allow {rule_title(rule)}")
-        ui.meta("advanced: never deny this tool going forward · yolo auto-approves all changes")
-    prompt_hint = "y/N" if every_time else "y/N/a/rule" if rule else "y/N/a"
-    choices = ("", "n", "no", "y", "yes", "a", "always", "r", "rule", "never", "yolo", "all")
-    ans = ""
-    for attempt in range(3):
+
+    choices = {"y": "approve", "n": "keep planning" if planned else "deny"}
+    if rule:
+        choices["r"] = f"always allow {rule_title(rule)}"
+    if not every_time:
+        choices["a"] = f"always allow {covers}"
+    line = ""
+    for part in [*(f"{key} {does}" for key, does in choices.items()), "? explains"]:
+        if line and ui._vlen(f"{line} · {part}") > ui.width() - 4:
+            ui.meta(line)
+            line = ""
+        line = f"{line} · {part}" if line else part
+    ui.meta(line)
+    hint = "/".join([*(key for key in choices if key != "n"), "N"])
+    known = {"": "n", "no": "n", "yes": "y", "rule": "r", "always": "a", "all": "yolo"}
+    for _attempt in range(3):
         try:
-            ans = ui.input_prompt("Decision", prompt_hint).strip().lower()
-        except (EOFError, KeyboardInterrupt):
+            answer = ui.input_prompt("Approve?", hint).strip().lower()
+        except EOFError:
             print()
-            ui.meta("approval cancelled · denied")
-            return "no"
-        if ans in choices:
+            if ui.keyboard_attached():
+                return "no"
+            ui.meta("nobody can answer here; --allowed-tools or --yolo approve beforehand")
+            return "unanswered"
+        except KeyboardInterrupt:
+            print()
+            raise
+        answer = known.get(answer, answer)
+        if answer in choices or answer in ("never", "yolo"):
             break
-        # A slip of the finger used to count as "no", and the model was told that
-        # the user had refused.
-        if attempt < 2:
-            ui.warn(f"{ans!r} is not one of the choices")
+        if answer != "?":
+            # A slip of the finger used to count as "no", and the model was told that the user had
+            # refused.
+            ui.warn(f"{ui.truncate(ui.single_line(answer), 30)!r} is not one of the choices")
+            continue
+        explained = {
+            "y": "approve this once",
+            "n": "deny this once, like Enter; the model goes on without it",
+            "r": f"approve, and don't ask again for {rule_title(rule)} until you quit"
+            if rule
+            else "",
+            "a": f"approve, and don't ask again for {covers} until you quit",
+            "never": f"deny {covers} until you quit",
+            "yolo": "approve everything until you quit",
+            "Ctrl-C": "stop the reply",
+        }
+        for key, does in explained.items():
+            if key in choices or len(key) > 1:
+                ui.field(key, does, label_width=8)
     else:
-        ui.warn(f"unknown approval choice {ans!r} · denied")
+        ui.warn("that was none of the choices, so it was denied")
         return "no"
 
-    if ans in ("r", "rule") and rule:
-        ui.info(
-            f"always allowed until you quit: {rule_title(rule)} · keep it with /rules allow {rule}"
-        )
-        return "rule"
-    if ans in ("yolo", "all"):
+    if answer == "r":
+        ui.info(f"won't ask again for {rule_title(rule)} until you quit")
+        ui.meta(f"/rules allow {rule} keeps it for good")
+    elif answer == "a":
+        ui.info(f"won't ask again for {covers} until you quit · /rules takes it back")
+    elif answer == "never":
+        ui.info(f"{covers} is denied until you quit · /rules takes it back")
+    elif answer == "yolo":
         state.update(yolo=True)
-        ui.warn("yolo mode enabled for this session · disable with /yolo off")
-        return "yes"
-    if ans in ("a", "always"):
-        return "always"
-    if ans == "never":
-        return "never"
-    if ans in ("y", "yes"):
-        return "yes"
-    return "no"
+        ui.warn("everything is approved until you quit · /yolo off ends it")
+    return {"y": "yes", "yolo": "yes", "r": "rule", "a": "always", "n": "no"}.get(answer, answer)

@@ -932,7 +932,7 @@ def input_prompt(label: str, default: str | None = None) -> str:
 
     if sys.stdin is None:  # started without any input: input() calls that a RuntimeError
         raise EOFError
-    with keyboard_for_prompt():
+    with keyboard_for_prompt(), waiting_for_the_person():
         answer = input(prompt)
     if not keyboard_attached():
         print(sanitize(answer))  # a terminal shows what is typed, a pipe doesn't
@@ -1174,6 +1174,26 @@ def _reserve_bottom_row_seq(rows: int, *, region_active: bool, reserve: int = 1)
 _RESIZE_SETTLE = 0.35
 
 
+_bar_on_screen: "StatusBar | None" = None
+
+
+@contextlib.contextmanager
+def waiting_for_the_person() -> Iterator[None]:
+    """While a question is open, the status bar says so and its clock stands still.
+
+    It said "working 4m 10s" for as long as somebody was away from an approval."""
+    bar = _bar_on_screen
+    if bar is None:
+        yield
+        return
+    began = bar.waiting_since = time.monotonic()
+    try:
+        yield
+    finally:
+        bar.waited += time.monotonic() - began
+        bar.waiting_since = None
+
+
 class StatusBar:
     """One-row status bar pinned to the terminal's last line via DECSTBM.
 
@@ -1211,6 +1231,8 @@ class StatusBar:
         # streamed output would scroll straight over it.
         self._reserve = 1 + max(0, int(extra_reserved_rows))
         self._t0 = time.monotonic()
+        self.waiting_since: float | None = None  # a question to the person is open
+        self.waited = 0.0
         self._tok = 0  # output chars seen this turn ÷ 4 ≈ tokens
         self._ctx = ctx_tokens  # running context estimate, updated on done
         self._step_n: int | None = None
@@ -1250,6 +1272,8 @@ class StatusBar:
             )
             sys.stdout.flush()
         self._active = True
+        global _bar_on_screen
+        _bar_on_screen = self
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -1278,6 +1302,8 @@ class StatusBar:
         self._thread.join()
         self._thread = None
         self._active = False
+        global _bar_on_screen
+        _bar_on_screen = None
         rows = shutil.get_terminal_size((80, 24)).lines
         # Reset the scroll region and clear the bar row, but leave the cursor
         # where the turn's output ended. Both DECSTBM reset (ESC [ r) and the
@@ -1329,13 +1355,16 @@ class StatusBar:
 
     def _compose(self) -> str:
         with self._lock:
-            elapsed = time.monotonic() - self._t0
+            waiting = self.waiting_since is not None
+            elapsed = time.monotonic() - self._t0 - self.waited
             tok = self._tok
             ctx = self._ctx
             step_n = self._step_n
             step_m = self._step_m
 
-        if elapsed < 60:
+        if waiting:
+            time_str = "waiting for your answer"
+        elif elapsed < 60:
             time_str = f"working {elapsed:.1f}s"
         else:
             mins = int(elapsed) // 60

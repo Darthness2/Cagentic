@@ -80,7 +80,11 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
             ("/plan", "[on|off]", "plan mode — read-only, no changes"),
             ("/accept", "[on|off]", "auto-approve file edits in the workspace"),
             ("/yolo", "[on|off]", "auto-approve tool calls"),
-            ("/rules", "[allow|deny <rule>|remove <rule>]", "pattern permission rules"),
+            (
+                "/rules",
+                "[allow|deny <rule>|remove <n>]",
+                "what runs, or never runs, without asking",
+            ),
         ],
     ),
     (

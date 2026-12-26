@@ -3311,59 +3311,47 @@ def t_task_output(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def t_ask_user_question(args: dict, ctx: ToolContext) -> str:
-    question = args.get("question") or args.get("prompt") or args.get("q")
-    if not question:
-        return "ERROR: missing argument 'question'"
-    options = args.get("options") or []
-
-    # This prompt reads the terminal's stdin, which only belongs to the REPL.
-    # The web gateway runs its own engine in this same process, on an HTTP
-    # worker thread: calling input() there either steals the line the REPL user
-    # is typing or blocks the request forever. The terminal resolver is what
-    # marks an engine as the one that owns the tty, so anything else gets told
-    # to ask in its reply instead.
-    engine = getattr(ctx, "engine", None)
-    if engine is not None:
-        from .permissions import terminal_resolver
-
-        if getattr(engine, "permission_resolver", None) is not terminal_resolver:
-            # Not the engine that owns the tty. A front end that can prompt some other way says
-            # so by supplying `ask_user`; it blocks this turn until somebody answers, exactly as
-            # an approval prompt does.
-            asker = getattr(ctx, "ask_user", None)
-            if asker is not None:
-                answer = str(asker(str(question), [str(o) for o in options])).strip()
-                return answer or "(empty)"
-            opts = ("  Options: " + " / ".join(str(o) for o in options)) if options else ""
-            return (
-                "ERROR: no terminal to prompt on. Ask the user directly in your "
-                f"reply and wait for their answer.\n  Question: {question}{opts}"
-            )
-
-    # Yolo mode skips APPROVAL prompts — but asking the user a question
-    # is a separate channel (the model needs information, not permission),
-    # so it's allowed regardless. EOFError still handles non-interactive runs.
-    ui.stop_all_spinners()
-    import sys as _sys
-
-    if _sys.stdout.isatty():
-        _sys.stdout.write("\033[?25h")
-        _sys.stdout.flush()
+def ask_at_the_terminal(question: str, options: list[str]) -> str:
+    """The question in the terminal, and what was typed or chosen there."""
+    ui.prepare_for_input()
     print()
     ui.heading("Question")
     ui.info(question)
     for i, opt in enumerate(options, 1):
         ui.list_item(opt, marker=str(i))
-    try:
-        ans = ui.input_prompt("Answer").strip()
-    except EOFError:
-        return "ERROR: no tty"
-    if options and ans.isdigit():
-        idx = int(ans) - 1
-        if 0 <= idx < len(options):
-            return options[idx]
-    return ans or "(empty)"
+    hint = f"1-{len(options)}, or your own words" if len(options) > 1 else ""
+    while True:
+        try:
+            ans = ui.input_prompt("Answer", hint).strip()
+        except EOFError:
+            return "ERROR: nobody answered. Ask in your reply instead, and end it there."
+        if ans:
+            break
+        # Enter alone was sent as the answer "(empty)", and the model guessed what that meant.
+        ui.meta("type an answer, or press Ctrl-C to stop")
+    return options[int(ans) - 1] if ans.isdigit() and 0 < int(ans) <= len(options) else ans
+
+
+def t_ask_user_question(args: dict, ctx: ToolContext) -> str:
+    question = args.get("question") or args.get("prompt") or args.get("q")
+    if not question:
+        return "ERROR: missing argument 'question'"
+    options = [str(o) for o in args.get("options") or []]
+    # The front end's way to ask, which blocks this turn until somebody answers, exactly as an
+    # approval prompt does. The terminal's own reads its input, which only belongs to the REPL: the
+    # web gateway runs its engine in the same process on an HTTP worker thread, where input() would
+    # steal the line the REPL user is typing or block the request for ever.
+    asker = getattr(ctx, "ask_user", None)
+    engine = getattr(ctx, "engine", None)
+    if asker is None and engine is not None:
+        opts = ("  Options: " + " / ".join(options)) if options else ""
+        return (
+            "ERROR: no terminal to prompt on. Ask the user directly in your "
+            f"reply and wait for their answer.\n  Question: {question}{opts}"
+        )
+    # Yolo mode skips APPROVAL prompts, but asking a question is a separate channel (the model
+    # needs information, not permission), so it's allowed regardless.
+    return str((asker or ask_at_the_terminal)(str(question), options)).strip() or "(empty)"
 
 
 def t_enter_plan_mode(args: dict, ctx: ToolContext) -> str:

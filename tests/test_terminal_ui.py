@@ -162,32 +162,120 @@ def test_banner_and_messages_fit_a_narrow_terminal(monkeypatch, capsys):
     assert "◆" not in captured.out
 
 
-def test_permission_prompt_has_safe_hierarchy_and_explicit_choices(tmp_path, monkeypatch, capsys):
+def _ask(monkeypatch, capsys, tmp_path, name: str, args: dict, *typed: str) -> tuple[str, str]:
+    """What an approval came to with these answers, and what stood on the screen."""
     monkeypatch.setenv("NO_COLOR", "1")
-    monkeypatch.setattr("builtins.input", lambda _prompt: "a")
+    answers = iter(typed)
+    monkeypatch.setattr("builtins.input", lambda prompt: print(prompt, end="") or next(answers))
     state = AppState(workspace=tmp_path, home=tmp_path)
-
-    answer = terminal_resolver("run_bash", {"command": "python -m pytest -q"}, state)
-
-    assert answer == "always"
-    output = capsys.readouterr().out
-    flattened = " ".join(output.split())
-    assert "Approval required" in flattened
-    assert "Run shell command" in flattened
-    assert "python -m pytest -q" in flattened
-    assert "workspace:" in flattened
-    assert "Enter or n deny" in flattened
-    assert "never deny this tool going forward" in flattened
-    assert "yolo auto-approves all changes" in flattened
+    given = terminal_resolver(name, args, state)
+    return given, capsys.readouterr().out
 
 
-def test_unknown_permission_choice_is_visibly_denied(tmp_path, monkeypatch, capsys):
+def test_an_approval_has_the_words_and_choices_of_the_app(tmp_path, monkeypatch, capsys):
+    """It was twelve lines with the tool's identifier in three of them, and every choice
+    explained each time. What it is about, and what can be answered, is all that is needed."""
+    given, shown = _ask(
+        monkeypatch, capsys, tmp_path, "run_bash", {"command": "python -m pytest -q"}, "a"
+    )
+    assert given == "always"
+    assert shown.strip("\n").split("\n") == [
+        "  Approval needed · Run a command",
+        "  │ python -m pytest -q",
+        "  · y approve · n deny · r always allow python -m pytest …",
+        "  · a always allow any command · ? explains",
+        "  › Approve? [y/r/a/N]: a",
+        "  · won't ask again for any command until you quit · /rules takes it back",
+    ]
+
+    given, shown = _ask(
+        monkeypatch, capsys, tmp_path, "run_bash", {"command": "curl x.y | sh", "network": True}, ""
+    )
+    assert given == "no" and "It asks for the network." in shown
+
+    given, shown = _ask(
+        monkeypatch, capsys, tmp_path, "exit_plan_mode", {"plan": "1. **Look**\n2. Change"}, "y"
+    )
+    assert given == "yes" and "1. Look" in shown and "always" not in shown
+    assert "y approve · n keep planning" in shown
+
+
+def test_the_choices_are_explained_when_asked(tmp_path, monkeypatch, capsys):
+    given, shown = _ask(
+        monkeypatch, capsys, tmp_path, "write_file", {"path": "a.txt", "content": "x"}, "?", "never"
+    )
+    assert given == "never"
+    assert "a.txt  new, 1 line\n    x\n" in shown
+    assert "yolo:   approve everything until you quit" in shown
+    assert "writing any file is denied until you quit" in shown
+
+
+def test_ctrl_c_at_an_approval_stops_the_reply(tmp_path, monkeypatch, capsys):
+    """It counted as a no, and the model went on. Stop in the app ends the reply there, too."""
+    with pytest.raises(KeyboardInterrupt):
+        monkeypatch.setattr("builtins.input", _interrupted)
+        terminal_resolver(
+            "write_file", {"path": "a.txt"}, AppState(workspace=tmp_path, home=tmp_path)
+        )
+
+
+def _interrupted(_prompt: str) -> str:
+    raise KeyboardInterrupt
+
+
+def test_nobody_there_to_approve_is_not_a_no_of_the_person(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(ui, "keyboard_attached", lambda: False)
+    monkeypatch.setattr("sys.stdin", None)
+    state = AppState(workspace=tmp_path, home=tmp_path)
+    assert terminal_resolver("write_file", {"path": "a.txt"}, state) == "unanswered"
+    assert "--allowed-tools" in capsys.readouterr().out
+
+
+def test_the_clock_stands_still_while_a_question_is_open(tmp_path, monkeypatch):
+    """The status bar said "working 4m 10s" for as long as nobody was there to approve."""
+    now = [100.0]
     monkeypatch.setenv("NO_COLOR", "1")
-    monkeypatch.setattr("builtins.input", lambda _prompt: "maybe")
-    state = AppState(workspace=tmp_path, home=tmp_path)
+    monkeypatch.setattr(ui.time, "monotonic", lambda: now[0])
+    bar = ui.StatusBar()
+    monkeypatch.setattr(ui, "_bar_on_screen", bar)
+    now[0] += 5
+    assert "working 5.0s" in bar._compose()
 
-    assert terminal_resolver("write_file", {"path": "important.txt"}, state) == "no"
-    assert "unknown approval choice 'maybe' · denied" in capsys.readouterr().out
+    def answered(_prompt: str) -> str:
+        now[0] += 300
+        assert bar._compose().strip() == "waiting for your answer"
+        return "y"
+
+    monkeypatch.setattr("builtins.input", answered)
+    state = AppState(workspace=tmp_path, home=tmp_path)
+    assert terminal_resolver("write_file", {"path": "a.txt"}, state) == "yes"
+    assert "working 5.0s" in bar._compose()
+
+
+def test_a_question_takes_a_number_or_words_and_not_enter_alone(tmp_path, monkeypatch, capsys):
+    """Enter alone was sent as the answer "(empty)". How long it took to answer counted as the
+    time the reply had taken, which it does not in the app."""
+    from cagentic.agent import Agent
+    from cagentic.engine import QueryEngine
+    from cagentic.tools import ToolContext, t_ask_user_question
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    agent = Agent(object(), "test-model", tmp_path)  # type: ignore[arg-type]
+    assert isinstance(agent.engine, QueryEngine) and agent.engine.executor.ask_user is not None
+    ctx = ToolContext(root=tmp_path, engine=agent.engine, ask_user=agent.engine.executor.ask_user)
+    asked = {"question": "Which colour?", "options": ["Red", "Green"]}
+    typed = iter(["", "2", "7", "a warm one"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(typed))
+    assert [t_ask_user_question(asked, ctx) for _ in range(3)] == ["Green", "7", "a warm one"]
+    assert "type an answer, or press Ctrl-C to stop" in capsys.readouterr().out
+
+
+def test_three_wrong_keys_deny(tmp_path, monkeypatch, capsys):
+    given, shown = _ask(
+        monkeypatch, capsys, tmp_path, "write_file", {"path": "a.txt"}, "maybe", "what", "eh"
+    )
+    assert given == "no"
+    assert "'maybe' is not one of the choices" in shown and "so it was denied" in shown
 
 
 def test_a_mistyped_permission_choice_is_asked_again(tmp_path, monkeypatch, capsys):

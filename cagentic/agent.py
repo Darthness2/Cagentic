@@ -14,10 +14,10 @@ from pathlib import Path
 from typing import Callable, Iterator, Optional
 
 from . import ui
-from .engine import Message, QueryEngine
+from .engine import STOPPED, Message, QueryEngine
 from .ollama_client import OllamaClient
 from .state import AppState
-from .tools import ToolContext, last_truncated, was_cut
+from .tools import ToolContext, ask_at_the_terminal, last_truncated, was_cut
 
 
 class Agent:
@@ -65,6 +65,7 @@ class Agent:
             stream=stream,
             compact_schemas=compact_schemas,
         )
+        self.engine.executor.ask_user = ask_at_the_terminal
         self.client = client
         self.on_turn_complete = on_turn_complete
         self.on_tools_disabled = on_tools_disabled
@@ -188,25 +189,16 @@ class Agent:
                     break
             # The engine hears it too, and ends by itself while the model is still silent.
             if interrupt_check is not None and interrupt_check() and not rs.completed:
-                ui.stop_all_spinners()
-                # Say so. The Windows path below prints this; here the turn
-                # simply stopped, so an interrupt with an empty type-ahead
-                # buffer looked exactly like the model going quiet.
-                print()
-                ui.warn("turn interrupted — back to prompt")
-                rs.failed = True
+                _say_stopped(rs)
         except KeyboardInterrupt:
-            # Windows path: Ctrl-C arrives here as a signal instead. Keep
-            # whatever was typed so it isn't lost with the interrupted turn.
+            # On Windows, and anywhere while a question is open, Ctrl-C arrives here as a signal
+            # instead. Keep whatever was typed so it isn't lost with the interrupted turn.
             if active_ta:
                 active_ta.capture_interrupt()
             close = getattr(gen, "close", None)
             if callable(close):
                 close()
-            ui.stop_all_spinners()
-            print()
-            ui.warn("turn interrupted — back to prompt")
-            rs.failed = True
+            _say_stopped(rs)
         finally:
             self.engine.stop_asked = None
             if active_ta:
@@ -496,6 +488,15 @@ def _render_result(call: dict, result: str, first_line: str, ok: bool, rs: _Rend
     if was_cut(result) and rs.prompt_follows:
         outcome = "Ctrl-O shows all of it" + (f" · {outcome}" if outcome else "")
     _print_tool_line("✓", heading, about, outcome, ui.OK)
+
+
+def _say_stopped(rs: _RenderState) -> None:
+    """What the chat says at this place when it is opened again, here and in the app. An interrupt
+    that said nothing looked exactly like the model going quiet."""
+    ui.stop_all_spinners()
+    _end_stream_line(rs)
+    ui.warn(STOPPED["text"])
+    rs.failed = True
 
 
 def render_event(event: Message, rs: _RenderState) -> None:

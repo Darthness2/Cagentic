@@ -1449,6 +1449,36 @@ def test_rules_are_saved_and_removed_from_the_terminal(tmp_path, monkeypatch, ca
     assert "usage:" not in capsys.readouterr().out
 
 
+def test_rules_are_listed_in_words_and_removed_by_their_number(tmp_path, monkeypatch, capsys):
+    """After a "never" the list was empty, a rule for no tool was saved and did nothing, and one
+    could only be removed by typing it once more."""
+    (tmp_path / ".cagentic").mkdir()
+    (tmp_path / ".cagentic" / "settings.json").write_text(
+        '{"permissions": {"deny": ["run_bash(rm *)"]}}', encoding="utf-8"
+    )
+    agent = _agent(tmp_path, monkeypatch)
+    agent.state.update(permissions={"write_file": "never", "run_bash(echo *)": "always"})
+    cfg: dict = {}
+    monkeypatch.setattr(cli.config, "save", lambda _c: None)
+
+    def said(*lines: str) -> str:
+        monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt(*lines, "/quit"))
+        capsys.readouterr()
+        assert cli.repl(agent, cfg) == 0
+        return " ".join(capsys.readouterr().out.split())
+
+    shown = said("/rules")
+    assert "Runs without asking 1 echo … run_bash(echo *) · until you quit" in shown
+    assert "Never runs 2 write a file write_file · until you quit 3 rm … run_bash(rm *)" in shown
+
+    assert "no tool called 'git status'" in said("/rules allow git status")
+    assert not cfg.get("permissions")
+    said("/rules remove 2")
+    assert agent.state.permissions == {"run_bash(echo *)": "always"}
+    assert "in its .cagentic folder" in said("/rules remove 2")
+    assert "no such rule: 7" in said("/rules remove 7")
+
+
 _AGENTS_MD = "# Demo\n\nRun the tests:\n\n```\npytest -q\n```\n\nKeep functions short."
 
 

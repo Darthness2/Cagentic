@@ -842,6 +842,96 @@ def _typed(message: dict) -> str:
     return (shown if isinstance(shown, str) else str(message.get("content") or "")).strip()
 
 
+def _change_rules(agent: Agent, cfg: dict, action: str, rule: str) -> bool:
+    """/rules: what runs, or never runs, without asking. True when the saved rules have changed."""
+    from .permissions import _split_rule, rule_title
+    from .tools import TOOL_GROUPS
+
+    example = "/rules allow run_bash(git status *)"
+    entries = [e for allowed in (True, False) for e in _sorted_rules(agent, allowed)]
+    if not action:
+        if not entries:
+            ui.info("no rules yet: what changes something is asked about each time")
+            ui.meta(f"add one with {example}")
+            return False
+        for number, entry in enumerate(entries, 1):
+            if number == 1 or entries[number - 2]["allowed"] != entry["allowed"]:
+                print()
+                ui.heading("Runs without asking" if entry["allowed"] else "Never runs")
+            ui.list_item(
+                entry["text"], detail=f"{entry['key']} · {entry['kept']}", marker=str(number)
+            )
+        print()
+        ui.meta(f"/rules remove <number> takes one back · {example} adds one")
+        return False
+
+    saved = cfg.get("permissions")
+    if not isinstance(saved, dict):
+        saved = cfg["permissions"] = {}
+    if action in ("allow", "deny") and rule:
+        tool = _split_rule(rule)[0]
+        if tool not in {name for names in TOOL_GROUPS.values() for name in names}:
+            # "/rules allow git status" was saved, and did nothing.
+            ui.warn(f"there is no tool called {tool!r}, so this would never apply")
+            ui.meta(f"a rule is a tool, or tool(what it may do), like {example}")
+            return False
+        bucket = saved.setdefault(action, [])
+        if rule not in bucket:
+            bucket.append(rule)
+        agent.state.update(permission_rules=copy.deepcopy(saved))
+        text = "any command" if rule == "run_bash" else rule_title(rule)
+        ui.info(
+            f"{text}: {'runs without asking' if action == 'allow' else 'never runs'} from now on"
+        )
+        return True
+    if action in ("remove", "rm", "delete") and rule:
+        number = int(rule) if rule.isdigit() else 0
+        if 0 < number <= len(entries):
+            rule = entries[number - 1]["key"]
+        named = [e for e in entries if e["key"] == rule]
+        if not named:
+            ui.warn(f"no such rule: {rule} · /rules lists them")
+            return False
+        entry = named[0]
+        if entry["kept"].startswith("from"):
+            ui.warn("this project brings that rule; it is in its .cagentic folder")
+            return False
+        agent.state.update(
+            permissions={k: v for k, v in agent.state.permissions.items() if k != rule}
+        )
+        ui.info(f"{entry['text']}: asked about again from now on")
+        was = any(rule in (saved.get(key) or []) for key in ("allow", "deny"))
+        for key in ("allow", "deny"):
+            saved[key] = [kept for kept in saved.get(key) or [] if kept != rule]
+        agent.state.update(permission_rules=copy.deepcopy(saved))
+        return was
+    ui.warn("usage: /rules [allow <rule> | deny <rule> | remove <number>]")
+    return False
+
+
+def _sorted_rules(agent: Agent, allowed: bool) -> list[dict]:
+    """The answers given at a prompt, the saved rules, and those that the project brings."""
+    from .permissions import effective_rules, rule_title, standing_answers
+
+    given = [e for e in standing_answers(agent.state) if e["allowed"] == allowed]
+    out = [{**e, "kept": "saved" if e["saved"] else "until you quit"} for e in given]
+    known = {e["key"] for e in out}
+    for key in effective_rules(agent.state)["allow" if allowed else "deny"]:
+        if key not in known:
+            known.add(key)
+            text = rule_title(key)
+            out.append({"key": key, "allowed": allowed, "text": text, "kept": "from this project"})
+    return out
+
+
+def _in_workspace(agent: Agent, path: str) -> str:
+    """The path of a file as a person says it: from the folder they work in, or from home."""
+    try:
+        return str(Path(path).relative_to(agent.state.workspace))
+    except ValueError:
+        return ui._short_path(path)
+
+
 def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
     """Show a saved chat the way it looked while it was held."""
     from .agent import _RenderState, render_event
@@ -2228,17 +2318,11 @@ def repl(
                     continue
                 limit = int(arg1) if arg1 else len(hist)
                 for entry in hist[-limit:]:
-                    path = entry.get("path", "?")
-                    op = entry.get("op", "edit")
-                    before = entry.get("before", "")
-                    after = entry.get("after", "")
-                    adds, dels = _diff.stats(before, after)
-                    line = ui.color(
-                        f"  {ui.single_line(op)}  {ui.single_line(path)}  ", ui.DUSK
-                    ) + ui.color(f"(+{adds} -{dels})", ui.MUTED)
-                    print(ui.truncate(line, ui.width()))
-                    rendered = _diff.render(before, after, path, max_lines=20)
-                    if rendered:
+                    path = _in_workspace(agent, str(entry.get("path") or "?"))
+                    before, after = entry.get("before", ""), entry.get("after", "")
+                    print()
+                    print(_diff.title(path, before, after))
+                    if rendered := _diff.render(before, after, path, max_lines=20):
                         print(rendered)
                 continue
             if cmd == "undo":
@@ -2461,61 +2545,8 @@ def repl(
                     ui.info("accept-edits: OFF — every change asks again")
                 continue
             if cmd == "rules":
-                from .permissions import effective_rules, session_rules
-
-                action, rule = arg1.lower(), arg2.strip()
-                cfg_rules = cfg.setdefault("permissions", {"allow": [], "deny": []})
-                if action in ("allow", "deny"):
-                    if not rule:
-                        ui.warn(f"usage: /rules {action} <tool> or <tool(glob)>")
-                        continue
-                    bucket = cfg_rules.setdefault(action, [])
-                    if rule not in bucket:
-                        bucket.append(rule)
-                    agent.state.update(permission_rules=copy.deepcopy(cfg_rules))
-                    if not _persist_config("permissions"):
-                        continue
-                    ui.info(f"{action}: {rule} (saved)")
-                    continue
-                if action == "remove":
-                    removed = False
-                    for key in ("allow", "deny"):
-                        bucket = cfg_rules.get(key) or []
-                        if rule in bucket:
-                            bucket.remove(rule)
-                            removed = True
-                    if rule in agent.state.permissions:
-                        kept = {k: v for k, v in agent.state.permissions.items() if k != rule}
-                        agent.state.update(permissions=kept)
-                        if not removed:
-                            ui.info(f"will ask again: {rule}")
-                            continue
-                    if not removed:
-                        ui.warn(f"no such rule: {rule}")
-                        continue
-                    agent.state.update(permission_rules=copy.deepcopy(cfg_rules))
-                    if not _persist_config("permissions"):
-                        continue
-                    ui.info(f"removed: {rule} (saved)")
-                    continue
-                if action:
-                    ui.warn("usage: /rules [allow|deny|remove <rule>]")
-                    continue
-                in_force = effective_rules(agent.state)
-                # "always" and "rule" at a prompt: in force, and listed nowhere before.
-                for given in sorted(
-                    {k for k, v in agent.state.permissions.items() if v == "always"}
-                    | set(session_rules(agent.state))
-                ):
-                    ui.list_item(given, detail="allow, until you quit", marker="✓")
-                if not in_force["allow"] and not in_force["deny"] and not agent.state.permissions:
-                    ui.info("no permission rules configured")
-                    ui.meta("example: /rules allow run_bash(git status*)")
-                    ui.meta("deny beats everything, including yolo")
-                    continue
-                for key, marker in (("deny", "✗"), ("allow", "✓")):
-                    for listed_rule in in_force[key]:
-                        ui.list_item(listed_rule, detail=key, marker=marker)
+                if _change_rules(agent, cfg, arg1.lower(), arg2.strip()):
+                    _persist_config("permissions")
                 continue
             if cmd == "yolo":
                 yolo_enabled = command_utils.switch_value(arg1, agent.state.yolo)
