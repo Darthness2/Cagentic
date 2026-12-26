@@ -1379,7 +1379,7 @@ class OllamaClient:
             payload["think"] = think
         self._apply_keep_alive(payload)
         try:
-            r = requests.post(
+            r = hang_up.post(
                 f"{self.host}/api/chat",
                 json=payload,
                 # Non-streaming: the read timeout is the whole-response

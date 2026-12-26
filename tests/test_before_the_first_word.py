@@ -9,6 +9,7 @@ hangs up on whom, and when, is most of the point.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import select
@@ -19,12 +20,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from cagentic import desktop, sessions
+from cagentic import desktop, hang_up, sessions
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.engine import STOPPED
 from cagentic.gateway import Gateway
-from cagentic.ollama_client import OllamaClient, OllamaUnreachableError
+from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
 
 
 class FakeOllama:
@@ -913,6 +914,25 @@ def test_stop_also_ends_helpers_that_work_side_by_side(gw, ollama) -> None:
     gw.abort_generation()
     assert turn.ends_within(3)
     assert len(ollama.worked()) == 2
+
+
+def test_whoever_ends_a_call_also_ends_a_reply_that_comes_in_one_piece(ollama) -> None:
+    # The summary of a long chat is asked for that way. After Stop, New chat or Quit, Ollama went on
+    # writing it for nobody, and the next message waited behind that.
+    ollama.can_answer.clear()
+    call, client = hang_up.Call(), OllamaClient(ollama.url)
+
+    def ask() -> None:
+        with hang_up.on(call), contextlib.suppress(OllamaError):
+            client.chat("big", [{"role": "user", "content": "Sum it up"}])
+
+    asking = threading.Thread(target=ask, daemon=True)
+    asking.start()
+    _until(lambda: len(ollama.chats()) == 1)
+    call.hang_up()
+    asking.join(3)
+    assert not asking.is_alive()
+    _until(lambda: ollama.hung_up == ["/api/chat"])
 
 
 def test_a_summary_is_not_worth_loading_a_model(gw, ollama) -> None:
