@@ -419,7 +419,7 @@ class TestModelCrashMidReply(unittest.TestCase):
         self.assertIn("an illegal memory access was encountered", text)
         self.assertIn("128K", text)
         self.assertIn("Settings > Tuning", text)
-        self.assertIn("/set ollama.num_ctx", text)
+        self.assertNotIn("/set", text)  # the terminal puts that in, see `ui._HERE`
         self.assertNotIn('{"error"', text)
 
     def test_a_small_context_does_not_blame_the_context(self) -> None:
@@ -701,7 +701,7 @@ def test_a_delete_that_fails_is_not_told_as_a_failed_chat(monkeypatch):
     with pytest.raises(OllamaError) as caught:
         OllamaClient().delete_model("qwen3:8b")
     text = str(caught.value)
-    assert "qwen3:8b" in text and "still in use" in text
+    assert "Qwen3 8B" in text and "still in use" in text
     assert "HTTP" not in text and "sha256" not in text
 
 

@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from . import hang_up, loopback
+from . import hang_up, loopback, model_names
 from .hang_up import Call
 from .tuning import BY_KEY, MEMORY_OPTIONS, frees_at_once, in_seconds, never_frees, problem
 
@@ -356,8 +356,7 @@ def _explain_crash(body: str, num_ctx: int | None = None) -> str:
     if num_ctx and num_ctx >= 32768:
         text += (
             f" A large context size is the usual cause, and yours is {num_ctx // 1024}K tokens. "
-            "Lower the context length in Settings > Tuning (in the terminal: "
-            "/set ollama.num_ctx 16384), or pick a smaller model."
+            "Lower the context length in Settings > Tuning, or pick a smaller model."
         )
     else:
         text += " Try a smaller model, or update Ollama if it keeps happening."
@@ -443,10 +442,7 @@ def _explain_bad_file(body: str) -> str:
 
 def _explain_missing(model: str = "") -> str:
     name = f'"{model}"' if model else "That model"
-    return (
-        f"{name} isn't installed. Download it under Models, or in a terminal with: "
-        f"ollama pull {model or '<model>'}"
-    )
+    return f"{name} isn't installed. Download it under Models, or pick another one."
 
 
 def _explain_http_error(status: int, body: str) -> str:
@@ -525,8 +521,8 @@ def _explain_known_error(status: int, body: str) -> str:
         )
     if status == 400 and "max_tokens" in b and ("positive" in b or "-1" in b):
         return (
-            "This cloud model needs a limit on how long a reply can be. Set one, for example "
-            "with  /set ollama.num_predict 4096"
+            "This cloud model needs a limit on how long a reply can be. Set “Longest reply” in "
+            "Settings > Tuning."
         )
     if status == 401:
         return (
@@ -1440,7 +1436,7 @@ class OllamaClient:
         why = str(said.get("error") or "no reason given").rsplit(": ", 1)[-1].rstrip(".")
         if "used by another process" in why or "user-mapped section" in why:
             why = "its file is still in use"
-        raise OllamaError(f"Ollama couldn't delete {model}: {why}.")
+        raise OllamaError(f"Ollama couldn't delete {model_names.title(model)}: {why}.")
 
     def load(self, model: str, call: Call | None = None) -> None:
         """Load *model* into memory and leave it there. Returns once it is ready.

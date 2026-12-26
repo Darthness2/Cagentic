@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -1168,6 +1169,17 @@ def sentences(module: str) -> list[str]:
     ]
 
 
+def test_no_failure_in_the_app_says_what_to_type_in_a_terminal() -> None:
+    """ "Set one, for example with /set ollama.num_predict 4096" and "or in a terminal with: ollama
+    pull …" stood in a window that has a box and a button for both."""
+    shared = "ollama_client openai_client anthropic_client magnitude magnitude_client model_hub"
+    shared += " model_memory ollama_support providers local_models hardware pull_repair"
+    typed = re.compile(r"/(?:set|host|pull|load|unload|model) |ollama pull|in the terminal|the app")
+    found = [s for name in shared.split() for s in sentences(f"{name}.py") if typed.search(s)]
+    # This one is never shown: `model_hub` and the memory go by it, and say it in other words.
+    assert [s for s in found if not s.startswith("nothing is listening")] == []
+
+
 def test_no_failure_sends_somebody_in_a_terminal_to_a_page_of_the_app(capsys) -> None:
     """ "Lower the context length in Settings > Tuning", "Check it in Settings > Models": the app
     and the terminal share these sentences, and a terminal has no settings to open."""
@@ -1190,7 +1202,7 @@ def test_no_failure_sends_somebody_in_a_terminal_to_a_page_of_the_app(capsys) ->
             "This model ran out of memory: it needs 21 GB and 15 GB is free. Unload other models, "
             "lower the context length in Settings > Tuning, or use a smaller model.",
             "This model ran out of memory: it needs 21 GB and 15 GB is free. Unload other models "
-            "(/unload), lower the context length (/set ollama.num_ctx 8192), or use a smaller "
+            "(/unload), lower the context length (/set ollama.num_ctx 16384), or use a smaller "
             "model.",
         ),
         (
@@ -1210,9 +1222,18 @@ def test_no_failure_sends_somebody_in_a_terminal_to_a_page_of_the_app(capsys) ->
             "address: /host.",
         ),
         (
-            '"qwen3:8b" isn\'t installed. Download it under Models, or in a terminal with: '
-            "ollama pull qwen3:8b",
-            '"qwen3:8b" isn\'t installed. Download it with: /pull qwen3:8b',
+            '"qwen3:8b" isn\'t installed. Download it under Models, or pick another one.',
+            '"qwen3:8b" isn\'t installed. /pull qwen3:8b downloads it, /model picks another.',
+        ),
+        (
+            '"hf:a/b/c.gguf" isn\'t installed. Download it under Models, or pick another one.',
+            '"hf:a/b/c.gguf" isn\'t installed. /pull downloads it, /model picks another.',
+        ),
+        (
+            "This cloud model needs a limit on how long a reply can be. Set “Longest reply” in "
+            "Settings > Tuning.",
+            "This cloud model needs a limit on how long a reply can be. Set one: /set "
+            "ollama.num_predict 4096.",
         ),
         (
             "Cancelled here. Another Cagentic, such as one in a terminal, is still downloading it.",

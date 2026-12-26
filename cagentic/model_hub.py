@@ -3950,7 +3950,7 @@ def pull_problem(message: str, model: str = "") -> PullProblem:
         )
     if _has(m, "not a valid quantization", "invalid quantization", "quantization scheme"):
         return said(
-            "That quantization isn't in this repository. Pick another size from the list.",
+            "That size isn't in this repository. Pick another one from the list.",
             can_retry=False,
         )
     if _has(m, "not gguf", "compatible with llama.cpp", "no gguf"):

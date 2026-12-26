@@ -724,6 +724,7 @@ def _ending(
         *_NAMING,
         "SAID_BY_BUTTON",
         "endingText",
+        "namedAsHere",
         "isBig",
         "memKey",
         "memOthers",

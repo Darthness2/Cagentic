@@ -2597,8 +2597,10 @@ const SAID_BY_BUTTON=/ (?:Start Ollama, then send|Download it under Models|Unloa
 function endingText(text,ways){
   // LM Studio and its like load a model with a length that is set there, so no button here says that.
   if(!ways.length||atHome(state.settings.model)&&text.includes('a longer context length')) return text;
-  return text.replace(SAID_BY_BUTTON,'').replace(/^"([^"]+)"(?= isn't installed)/,(all,name)=>modelTitle(name));
+  return namedAsHere(text.replace(SAID_BY_BUTTON,''));
 }
+// A reason has the exact name, which is what a terminal needs typed.
+function namedAsHere(text){ return text.replace(/^"([^"]+)"(?= isn't installed)/,(all,name)=>modelTitle(name)); }
 function addEnding(e){
   if(!e||!e.text) return null;
   const failed=e.how==='failed', n=document.createElement('div');
@@ -2660,6 +2662,7 @@ function waysOut({how,code,text},note){
   if(code==='no_memory') return isBig(spec)?[other,again]:[other,tune('Lower the context length','num_ctx'),again];
   if(code==='too_long') return [['Ask in a new chat',()=>askInNewChat(note)],says('context length')&&_ctxUsage?.adjustable?tune('Raise the context length','num_ctx'):other];
   if(says('Turn thinking off')) return [tune('Change it in Tuning','think'),again,other];
+  if(says('Set “Longest reply”')) return [tune('Change it in Tuning','num_predict'),again,other];
   if(says('"Give up after"')) return [again,other,tune('Wait longer','read_timeout')];
   if(says('has no credit left')&&BILLING[providerName(spec)]) return [['Add credit',()=>openSite(BILLING[providerName(spec)])],again,other];
   if(says('refused the API key')) return [setup('Change the key','#stProviders'),other];
@@ -4581,6 +4584,7 @@ function memApply(r){
   mem.ollama=r.ollama||(r.available?'running':'stopped'); mem.problem=r.problem||''; mem.available=!!r.available; mem.big=!!r.big; mem.unified=!!r.unified;
   mem.known=mem.available||mem.ollama!=='slow';  // slow to say anything at all isn't off
   mem.slowSince=mem.ollama==='slow'?mem.slowSince||Date.now():0;
+  for(const m of r.models) if(m.error) m.error=namedAsHere(m.error);
   mem.rows=new Map(r.models.map(m=>[mbKey(m.name),m]));
   mem.also=new Map(r.models.flatMap(m=>(m.also||[]).map(n=>[mbKey(n),mbKey(m.name)])));
   for(const [key,m] of mem.rows){
