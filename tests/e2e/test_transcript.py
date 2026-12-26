@@ -805,3 +805,38 @@ def test_one_message_that_can_not_be_drawn_does_not_keep_the_chat_shut(page) -> 
     shown = page.inner_text(".j-thread")
     assert "first" in shown and "second" in shown
     assert "Part of this chat can\u2019t be shown." in shown
+
+
+def test_a_reply_is_read_aloud_the_way_a_person_would(page) -> None:
+    """ "Prices rose 1 by 3% vertical bar A vertical bar": the marks of the text were read as well."""
+    said = {
+        "Prices **rose** [1](https://a.test/x) by 3% [2].\n\n[2]: https://b.test/y": "Prices rose by 3%.",
+        "| Shop | 2026 |\n|---|:-:|\n| Izmir | 14 |": "Shop, 2026. Izmir, 14.",
+        "# Plan\n- [ ] buy milk\n- pay\n\nSee https://www.example.com/a/long/path?x=1.": (
+            "Plan. buy milk. pay. See example.com."
+        ),
+        '```hud\n{"panel":"bar"}\n```\nRun it:\n```sh\nls\n```': "Run it: code block.",
+        "2 * 3 is 6, and 5 > 3": "2 * 3 is 6, and 5 > 3.",
+    }
+    for text, aloud in said.items():
+        assert page.evaluate("t => plain(t)", text) == aloud
+
+
+def test_the_voice_stops_when_the_person_goes_on(page) -> None:
+    """It read the last reply to its end through the next message, a new chat and Esc."""
+    page.evaluate(
+        """() => { window.said = []; speechSynthesis.speak = u => said.push(u.text);
+        speechSynthesis.cancel = () => said.push(''); toggleVoiceOut(); }"""
+    )
+    reading = "[window.__jSpeak === true, said.at(-1)]"
+    aloud = [True, "A plain answer. 1. one. 2. two."]
+    say(page, "plain")
+    finish(page)
+    assert page.evaluate(reading) == aloud
+    page.keyboard.press("Escape")
+    assert page.evaluate(reading) == [False, ""]
+    for go_on in ("addUser('next', {})", "newChat()", "toggleVoiceOut()"):
+        page.evaluate("speak('A plain answer. 1. one. 2. two.')")
+        assert page.evaluate(reading) == aloud
+        page.evaluate(go_on)
+        assert page.evaluate(reading) == [False, ""], go_on

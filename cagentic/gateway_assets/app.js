@@ -475,10 +475,16 @@ function _itemHTML(body){
   if(one) blocks[0]=blocks.length>1&&blocks[1].startsWith('<p>')?blocks[0]:one[1];
   return (task?'<input type="checkbox" disabled'+(task[1]===' '?'':' checked')+'> ':'')+blocks.join('');
 }
-// strip plain text of markdown/HUD for speech
+// strip plain text of markdown/HUD for speech. A table was read with every bar and dash of it, the
+// number of a source as part of the sentence ("rose 1 by 3%"), an address sign by sign, and a list
+// in one breath: the end of a line is a pause.
 function plain(text){
-  return shownText(text).replace(/```[\s\S]*?```/g,' code block ')
-    .replace(/[#*`>_]/g,'').replace(/\[([^\]]+)\]\([^)]+\)/g,'$1').replace(/\s+/g,' ').trim();
+  return shownText(text).replace(/```[\s\S]*?(?:```|$)/g,'\ncode block\n')
+    .replace(/^ {0,3}\[[^\]\n]+\]:\s+\S.*$/gm,'').replace(/\[(?:\d+|\^[^\]\n]+)\](?:\([^)\n]*\))?/g,'')
+    .replace(/!?\[([^\]]*)\]\([^)]+\)/g,'$1').replace(/<(?=https?:)([^\s>]+)>/g,'$1').replace(/https?:\/\/(?:www\.)?([^\s\/?#)]+)[^\s)]*?(?=[.,;:!?]*(?:[\s)]|$))/g,'$1')
+    .replace(/^[ \t|:-]*-[ \t|:-]*$/gm,'').replace(/^[ \t]*\|.*$/gm,row=>row.split('|').map(c=>c.trim()).filter(Boolean).join(', '))
+    .replace(/^\s*(?:#{1,6}|>|[-*+\u2022])\s+(?:\[[ xX]\]\s+)?/gm,'').replace(/\*+(?=\S)|(?<=\S)\*+|[`_]/g,'')
+    .split('\n').map(l=>l.replace(/\s+/g,' ').replace(/ (?=[.,;:!?])/g,'').trim()).filter(Boolean).map(l=>/[.,;:!?\u2026]["')\u201d]?$/.test(l)?l:l+'.').join(' ');
 }
 // The view follows the reply until the person moves up, by however little, and follows again once
 // they are back at the end. "Near the bottom" used to count as following, 80px of it: a touchpad
@@ -1531,6 +1537,7 @@ document.addEventListener('pointerdown',e=>{
   }
 });
 function clearViewport(){
+  hush();
   state.renderedPanels.clear();
   state.closedWindows=[];
   _winCascade=0;
@@ -1786,7 +1793,7 @@ function addUser(text,presentation={}){
   const message=displayText?'<div class="user-message-text">'+esc(displayText)+'</div>':'';
   r.innerHTML='<div class="bubble">'+message+_userAttachmentsHTML(parsed.attachments)+'</div><div class="msg-actions">'+MSG_ACTIONS_HTML+'</div>';
   wireMsgActions(r,idx,text,displayText); showPictures(r);
-  getThread().appendChild(r); if(!_drawing) syncAnswered();
+  getThread().appendChild(r); if(!_drawing){ syncAnswered(); hush(); }
   foldLong(r); trimThread(); scrollDown(true); return r;
 }
 // A pasted log or file filled several screens before the answer. It folds, and opens on request.
@@ -1809,7 +1816,7 @@ function truncateAfter(row, includeSelf){
     if(ch===row){ cutting=true; if(includeSelf) toRemove.push(ch); continue; }
     if(cutting) toRemove.push(ch);
   }
-  toRemove.forEach(ch=>ch.remove());
+  toRemove.forEach(ch=>ch.remove()); hush();
   // After what is done with them: an edit that came to nothing puts them back.
   requestAnimationFrame(()=>{ syncAnswered(); _syncWorkspacePane(); });
   // Backend edit/delete endpoints address visible user messages by their
@@ -2926,6 +2933,9 @@ function speak(text){
   next();
 }
 let _speechRun=0;
+// The voice went on with the last reply after the next message was sent, another chat was opened or
+// Esc was pressed. Only switching the whole setting off ended it.
+function hush(){ _speechRun++; window.__jSpeak=false; if(window.speechSynthesis) speechSynthesis.cancel(); }
 function populateVoiceSelect(){
   const sel=$('#setVoice'); if(!sel) return;
   // Every voice, this device's language first. Only the English ones used to be listed, so
@@ -4474,7 +4484,7 @@ function toggleVoiceOut(){
   vb.title='Read replies aloud: '+(state.voiceOut?'on':'off');
   const stateLabel=$('#voiceOutState'); if(stateLabel) stateLabel.textContent=state.voiceOut?'On':'Off';
   const pref=$('#prefVoiceOut'); if(pref) pref.checked=state.voiceOut;
-  if(!state.voiceOut && window.speechSynthesis){ _speechRun++; speechSynthesis.cancel(); window.__jSpeak=false; }
+  if(!state.voiceOut) hush();
   keepLook('cagentic_voiceout',state.voiceOut?'1':'0');
 }
 
@@ -5084,7 +5094,7 @@ document.addEventListener('keydown',e=>{
     else if($('#sessionsPanel').classList.contains('open')) closeSessions();
     // With nothing open, Escape mid-reply means "stop", as it does in the
     // other chat apps.
-    else if(state.busy) abortGeneration();
+    else { hush(); if(state.busy) abortGeneration(); }
   }
 });
 
