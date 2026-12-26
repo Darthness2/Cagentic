@@ -437,6 +437,25 @@ def test_a_question_hands_the_keyboard_back_to_settings(gw, pg):
     until(lambda: not pg.is_visible("#stTab-devices"))
 
 
+def test_a_switch_shows_its_state_in_a_contrast_theme(gw, pg):
+    # Windows takes every background away in those, and a switch that was on looked like one that was off.
+    browser = pg.context.browser.new_context(forced_colors="active")
+    page = browser.new_page()
+    page.goto(pg.url)
+    until(lambda: page.evaluate("state.bootReady"))
+    page.evaluate("openSettings('tools')")
+    drawn = [
+        page.evaluate(f"getComputedStyle(document.querySelector('{one} + span')).backgroundColor")
+        for one in ("#tg-files", "#setYolo")
+    ]
+    assert page.is_checked("#tg-files") and not page.is_checked("#setYolo")
+    assert drawn[0] != drawn[1]
+    chosen = "getComputedStyle(document.querySelector('.st-tab%s')).outlineStyle"
+    assert page.evaluate(chosen % ".active") == "solid"
+    assert page.evaluate(chosen % ":not(.active)") == "none"
+    browser.close()
+
+
 def test_a_look_chosen_in_one_tab_counts_in_the_other(gw, pg):
     # The other tab kept its own, and the next change there put the first one back for both.
     browser = pg.context.browser.new_context()

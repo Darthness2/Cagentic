@@ -3455,3 +3455,13 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
    same black to most eyes. */
 :is(.chat-item-j, .sess-project, .sidebar-new-chat, .sidebar-utility, .mb-row, .st-tab, .proj-item-j):hover { background: var(--row-hover); }
 :is(.chat-item-j, .mb-row, .st-tab, .pal-item, .slash-item).active { background: var(--row-on); }
+/* -- Contrast themes. Windows takes every background away in them, and with it whether a switch is on, what
+   is chosen and which row is the open one. */
+@media (forced-colors: active) {
+  .toggle span::after { background: ButtonText; forced-color-adjust: none; }
+  .toggle input:checked + span { background: Highlight; border-color: Highlight; forced-color-adjust: none; }
+  .toggle input:checked + span::after { background: HighlightText; }
+  :is(.chat-item-j, .mb-row, .st-tab, .pal-item, .slash-item).active, .mm-row.is-marked, .mb-tab[aria-selected="true"],
+  .seg [role="radio"][aria-checked="true"], .theme-tile[aria-checked="true"] .tt-art { outline: 2px solid Highlight; outline-offset: -2px; }
+  :is(.tt-art, .mb-fit, .mb-bar, .track) i, :is(.ctx-gauge, .ctx-bar) *, .ms-dot, .st-dot, .hdr-free-dot, .gateway-status-dot, .chat-mark { forced-color-adjust: none; }
+}
