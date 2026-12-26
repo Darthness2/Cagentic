@@ -7,8 +7,11 @@ save, text thrown away because saving failed.
 
 from __future__ import annotations
 
+import json
 import os
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -944,3 +947,99 @@ def test_a_service_chosen_in_another_window_is_named_in_this_one(gw, pg, monkeyp
     gw.update_settings({"openai_base_url": "localhost:1234/v1"})  # what the other window did
     pg.evaluate("loadModelCatalog()")  # as when this one gets the focus
     until(lambda: "runs at localhost:1234" in header.get_attribute("title"))
+
+
+class SmallOllama:
+    """An Ollama with one model, as far as Settings asks."""
+
+    def __enter__(self):
+        class Answers(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                body = {"version": "0.40.0", "models": []}
+                if self.path == "/api/tags":
+                    details = {"family": "llama", "quantization_level": "Q4_K_M"}
+                    body["models"] = [{"name": "small:1b", "size": 10**9, "details": details}]
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *_a):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Answers)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return f"127.0.0.1:{self.server.server_port}"
+
+    def __exit__(self, *_a):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_an_address_stays_as_it_was_typed_until_it_is_saved(gw, pg):
+    # The look at Ollama every few seconds put the saved address back as soon as the cursor was
+    # elsewhere: in the box for the key that belongs to it, which was then sent to the old address.
+    pg.evaluate("openSettings('models')")
+    pg.fill("#setOllamaHost", "192.168.1.50")
+    pg.fill("#setOpenaiBase", "router.example/v1")
+    pg.click("#setOpenaiKey")
+    pg.evaluate("memPoll()")
+    pg.evaluate("saveSetting({effort:'high'})")
+    assert pg.input_value("#setOpenaiBase") == "router.example/v1"
+    assert pg.input_value("#setOllamaHost") == "192.168.1.50"
+    # Opened again, the page shows what is saved.
+    pg.evaluate("closeSettings()")
+    pg.evaluate("openSettings('models')")
+    assert pg.input_value("#setOpenaiBase") == "https://api.openai.com/v1"
+    assert pg.input_value("#setOllamaHost") != "192.168.1.50"
+
+
+def test_an_address_that_cannot_be_used_can_be_corrected(gw, pg):
+    # The box went back to the old address, and what was wrong stood at the top of the window.
+    pg.evaluate("openSettings('models')")
+    for provider, box, act in (
+        ("ollama", "#setOllamaHost", "save-host"),
+        ("openai", "#setOpenaiBase", "save-base"),
+    ):
+        card = pg.locator(f'.st-provider[data-provider="{provider}"]')
+        problem = card.locator(".st-problem")
+        pg.fill(box, "htp://192.168.1.50:1234")
+        card.locator(f"[data-act={act}]").click()
+        sync_api.expect(problem).to_contain_text("That address can't be used")
+        pg.evaluate("memPoll()")
+        assert pg.input_value(box) == "htp://192.168.1.50:1234"
+        assert pg.get_attribute(box, "aria-invalid") == "true"
+        assert pg.evaluate("document.activeElement.id") == box[1:]
+        assert pg.inner_text("#settingsStatus") == ""
+        assert problem.bounding_box()["y"] > pg.locator(box).bounding_box()["y"]
+        pg.keyboard.press("End")
+        pg.keyboard.type("5")
+        assert problem.inner_text() == "" and pg.get_attribute(box, "aria-invalid") is None
+
+
+def test_a_saved_address_says_at_once_whether_ollama_is_there(gw, pg, monkeypatch):
+    # "Saved" and "No models yet" about an address where nothing answers; and after the right one,
+    # "Not running" and "Ollama is off" for up to twenty seconds, until the next look at it.
+    from cagentic import desktop
+
+    monkeypatch.setattr(desktop, "ollama_is_missing", lambda _host: False)
+    monkeypatch.setattr(desktop, "_can_start", lambda _host: True)
+    pg.evaluate("openSettings('models')")
+    pg.evaluate("""() => { window.said = [];
+      const at = document.querySelector('[data-provider=ollama] .st-provider-state');
+      new MutationObserver(() => said.push(at.textContent)).observe(at, {childList: true}); }""")
+    row = pg.locator("[data-provider=ollama]")
+    with SmallOllama() as there:
+        for typed, states in (
+            ("127.0.0.1:9", ["Checking\u2026", "Not running"]),
+            (there, ["Checking\u2026", "1 model"]),
+        ):
+            pg.evaluate("said.length = 0")
+            pg.fill("#setOllamaHost", typed)
+            pg.press("#setOllamaHost", "Enter")
+            sync_api.expect(row.locator(".st-provider-state")).to_have_text(states[-1])
+            sync_api.expect(row.locator("[data-act=save-host]")).to_be_enabled()
+            assert list(dict.fromkeys(pg.evaluate("said"))) == states
+            assert pg.input_value("#setOllamaHost") == f"http://{typed}"
+            assert pg.evaluate("ollamaOff()") == (typed != there)
