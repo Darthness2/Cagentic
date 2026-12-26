@@ -12,16 +12,11 @@ _CSS = (_ASSETS / "app.css").read_text(encoding="utf-8")
 _JS = (_ASSETS / "app.js").read_text(encoding="utf-8")
 
 
-def test_rich_outputs_use_a_responsive_accessible_workspace() -> None:
-    assert '<aside id="workspacePane"' in _HTML
-    assert 'aria-labelledby="workspaceTitle"' in _HTML
-    assert "body.workspace-open #app" in _CSS
-    assert "@media (max-width: 767px)" in _CSS
-    assert "workspaceOverlay" in _JS
-    assert "app.inert=dialogOpen||drawerOpen||workspaceOverlay" in _JS
-    assert "ownedFocus=win.contains(document.activeElement)" in _JS
-    assert "visible.length>0&&!(mobileSheet&&state.busy)" in _JS
-    assert "pane.setAttribute('role',mobileSheet?'dialog':'region')" in _JS
+def test_nothing_opens_beside_the_chat() -> None:
+    """A chart took a third of the window for itself. Cards stand in the reply (test_transcript.py)."""
+    for part in (_HTML, _CSS, _JS):
+        for gone in ("workspacePane", "workspace-open", "restorePill", "windowLayer", "hud-win"):
+            assert gone not in part, gone
 
 
 def test_compact_header_menu_exposes_state_and_keyboard_navigation() -> None:
@@ -194,7 +189,7 @@ def test_touch_layouts_keep_controls_at_least_44_pixels() -> None:
         part.split("\n}\n", 1)[0] for part in _CSS.split("@media (pointer: coarse) {")[1:]
     )
     assert ".icon-btn" in coarse
-    assert ".hud-win-close" in coarse
+    assert ".pn-copy" in coarse
     assert "min-width: 44px; min-height: 44px" in coarse
     assert "--row-h: 44px" in coarse  # chats, projects and their headings
     # A narrow window is not a finger: the smallest one showed the fewest, tallest rows.

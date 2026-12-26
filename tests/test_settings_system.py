@@ -711,7 +711,7 @@ def test_charts_have_one_switch_and_it_does_both_halves(gw, monkeypatch) -> None
     def drawing() -> tuple[bool, bool, bool]:
         row = next(g for g in gw.get_settings()["tool_groups"] if g["name"] == "widgets")
         offered = {s["function"]["name"] for s in gw.engine._tool_schemas()}
-        told = "Visual workspace" in gw.engine.messages[0]["content"]
+        told = "Cards in your reply" in gw.engine.messages[0]["content"]
         return row["enabled"], "show_widget" in offered, told
 
     assert drawing() == (True, True, True)

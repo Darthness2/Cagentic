@@ -3909,7 +3909,7 @@ def t_skill_save(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-# Every panel kind cagentic/gateway_assets/app.js:buildPanelInner can draw.
+# Every kind of card cagentic/gateway_assets/app.js:cardOf can draw.
 # Keep the two in step: a type missing here is a renderer the model can never
 # reach, and a type here with no case there renders nothing at all.
 _WIDGET_TYPES = {
@@ -3938,8 +3938,8 @@ _WIDGET_TYPES = {
 # The shape `data` must take, per type. Sent to the model in the schema so it
 # doesn't have to guess key names.
 _WIDGET_SHAPES = (
-    "bar/pie: {labels:[str], values:[num]} · "
-    "line: {labels:[str], datasets:[{label,values:[num]}]} · "
+    "bar/pie: {labels:[str], values:[num], unit} · "
+    "line: {labels:[str], datasets:[{label,values:[num]}], unit} · "
     "table: {columns:[str], rows:[[cell]]} · "
     "list: {items:[str]} · "
     "stats: {items:[{label,value}]} · "

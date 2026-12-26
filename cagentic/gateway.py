@@ -878,19 +878,19 @@ def _written_call(messages: list[dict], start: int, content: str) -> tuple[list[
     return [], content
 
 
-# Taught to the gateway's engine only — lets the model create visual output by
-# emitting fenced ```hud blocks of JSON. The web UI parses these out of the
-# reply, renders them in a dedicated workspace, and
-# strips them from the chat text. Purely optional sugar — plain replies still
-# work — but it makes the interface feel alive.
-_HUD_INSTRUCTIONS = """=== Visual workspace ===
-Besides your normal reply, you MAY render visual output in the workspace by emitting one or more
+# Taught to the gateway's engine only — lets the model draw a card by writing a
+# fenced ```hud block of JSON. The page draws it in the reply, where the block
+# stands, and strips the block from the text. Purely optional sugar — plain
+# replies still work — but it makes the interface feel alive.
+_HUD_INSTRUCTIONS = """=== Cards in your reply ===
+Besides your normal reply, you MAY draw cards by writing one or more
 fenced code blocks with the language tag `hud`, each containing a single JSON
-object. Use them when a visual would help — comparisons, status, search hits,
-images, locations, key numbers, charts. Keep prose short when you show a panel.
+object. A card appears in your reply at the place where you write its block.
+Use them when a visual would help — comparisons, status, search hits,
+images, locations, key numbers, charts. Keep prose short when you show a card.
 
-Panel schemas (pick the type that fits; all fields optional except shown):
-  {"panel":"stats","title":"...","items":[{"label":"...","value":"...","accent":"ok|warn|hot"}]}
+Card schemas (pick the type that fits; all fields optional except shown):
+  {"panel":"stats","title":"...","items":[{"label":"...","value":"..."}]}
   {"panel":"metric","title":"...","value":"42","unit":"%","sub":"...","trend":"up|down|flat"}
   {"panel":"list","title":"...","items":["...","..."]}
   {"panel":"table","title":"...","columns":["A","B"],"rows":[["1","2"],["3","4"]]}
@@ -899,33 +899,29 @@ Panel schemas (pick the type that fits; all fields optional except shown):
   {"panel":"alert","level":"info|warn|critical","title":"...","text":"..."}
   {"panel":"progress","title":"...","items":[{"label":"...","pct":75}]}
   {"panel":"map","title":"...","lat":34.05,"lon":-118.24,"label":"..."}
-  {"panel":"bar","title":"...","labels":["Jan","Feb"],"values":[42,87]}
-  {"panel":"line","title":"...","labels":["Mon","Tue"],"datasets":[{"label":"CPU","values":[30,80]}]}
+  {"panel":"bar","title":"...","unit":"...","labels":["Jan","Feb"],"values":[42,87]}
+  {"panel":"line","title":"...","unit":"...","labels":["Mon","Tue"],"datasets":[{"label":"CPU","values":[30,80]}]}
   {"panel":"pie","title":"...","labels":["A","B","C"],"values":[40,35,25]}
-  {"panel":"clear"}   ← clears the output workspace when you want a fresh display
 
-Interactive panels render INLINE in the conversation so the user can act on
-them in context; their choice is sent back to you as a reply:
+Interactive cards let the user answer with a click; their choice is sent
+back to you as a reply:
   {"panel":"actions","title":"...","buttons":[{"label":"Yes, proceed","prompt":"Yes, go ahead"},{"label":"Cancel","prompt":"Cancel that"}]}
   {"panel":"choices","title":"...","prompt":"I choose ","options":["Red","Green","Blue"]}
   {"panel":"form","title":"...","fields":[{"name":"city","label":"City","placeholder":"e.g. Paris"}],"submit":"What's the weather in {city}?","button":"Check"}
   {"panel":"checklist","title":"...","items":["First step","Second step","Third step"]}
 
 Rules:
-- Emit `hud` blocks ONLY for things worth visualizing. Don't wrap every reply.
+- Write `hud` blocks ONLY for things worth visualizing. Don't wrap every reply.
 - Each block = exactly one JSON object, valid JSON, double quotes.
 - Use charts (bar/line/pie) for numeric comparisons, trends, and distributions.
-  They have their own colors; add "color":"#rrggbb" only if the user asks for one.
-- Use interactive panels when you want the user to pick, confirm, or fill in
+  They are drawn in shades of grey; add "color":"#rrggbb" only if the user asks for one.
+- Use interactive cards when you want the user to pick, confirm, or fill in
   something — clicking a button/choice or submitting a form sends that text
   back to you as their next message, so phrase prompts as the user would reply.
 - For `form`, the `submit` string is a template; {name} placeholders are filled
   with the matching field values when the user submits.
-- Emit {"panel":"clear"} before new panels when replacing the previous display.
-- After tool calls that return structured data, a matching panel is a nice touch.
-- Still write a brief natural-language reply alongside the panels.
-- Data panels appear in the output workspace; interactive panels appear inline
-  in the chat so the user can act on them in context.
+- After tool calls that return structured data, a matching card is a nice touch.
+- Still write a brief natural-language reply alongside the cards.
 """
 
 

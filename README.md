@@ -18,7 +18,7 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
   you). The protocol revision is negotiated, falling back for older servers.
 - **Controls your browser** — a companion Chrome extension lets Cagentic read pages, open tabs, click links, and fill forms in your actual browser.
 - **Desktop app, and the gateway** — the full assistant in its own window, with tool approvals shown right in the conversation. While it runs (window open or in the tray) it is also the gateway the Chrome extension's side panel and paired phones connect to.
-- **Rich answers in the tab** — the assistant can draw bar/line/pie charts, tables, stat blocks and progress bars in a responsive output workspace instead of dumping an ASCII table into the chat.
+- **Charts and cards in the answer** — bar, line and pie charts, tables, key numbers, progress bars and the weather are drawn in the reply, where they belong, instead of as an ASCII table.
 - **Personal OS data** — goals, calendar events, deadlines, a unified inbox and scheduled AI routines are stored locally and available to the assistant as tools (the `life` group). Ask for them in chat; there is no separate dashboard to keep in sync.
 - **Conversations persist** — sessions auto-save to `~/.config/cagentic/sessions/`. `/resume` to come back to one.
 - **Background jobs** — slow shell commands run in the background; their output gets injected back into the conversation when they finish.
@@ -463,8 +463,8 @@ same local data through the `inbox_*`, `calendar_event_*`, `goal_*`,
 bridge to services such as Notion, Drive, and Slack.
 
 When an answer is easier to read as a picture, the assistant calls
-`show_widget` and the result opens in a responsive workspace beside the chat —
-bar, line and pie charts, tables, stat blocks, progress bars, metrics, and alerts.
+`show_widget` and the card stands in the answer, where it was asked for: bar, line
+and pie charts, tables, key numbers, progress bars, the weather and more.
 
 Calendars can synchronize directly:
 

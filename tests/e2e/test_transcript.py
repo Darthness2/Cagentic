@@ -10,6 +10,7 @@ Skipped unless Playwright is installed, like test_browser_smoke.py.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -46,6 +47,10 @@ def call(name: str, /, **args) -> dict:
 
 
 READ = call("read_file", path="notes.txt")
+WEIGHT = {
+    "labels": ["2026-10-01", "2026-11-01", "2026-12-01"],
+    "datasets": [{"label": "kg", "values": [84.2, 82.4, 80.8]}],
+}
 # case -> the steps of the reply: (thinking, text, tool calls). An exception ends the stream.
 CASES: dict[str, list[tuple]] = {
     "plain": [("", "A plain answer.\n\n1. one\n2. two", [])],
@@ -125,6 +130,17 @@ CASES: dict[str, list[tuple]] = {
             [],
         ),
         ("", "Noted.", []),
+    ],
+    # A chart in the middle of the text, and one that is asked for with the tool.
+    "cards": [
+        (
+            "",
+            "First the money.\n\n"
+            '```hud\n{"panel":"bar","title":"Spent","unit":"\u20ac","labels":["Rent","Food"],"values":[900,420]}\n```\n\n'
+            "Rent takes the most.",
+            [call("show_widget", type="line", title="Weight", data=WEIGHT)],
+        ),
+        ("", "It goes down.", []),
     ],
     "remember": [
         ("", "", [READ, call("memory", op="remember", text="Sam prefers tabs", kind="work")]),
@@ -809,14 +825,17 @@ def test_a_long_chat_opens_whole(page) -> None:
     assert view(page)["below"] <= 1
 
 
-def test_a_panel_shows_what_the_model_put_in_it(page) -> None:
+CARD = '.pn-card:not([data-kind="sent"])'
+
+
+def test_a_card_shows_what_the_model_put_in_it(page) -> None:
     # A year as the head of a column ended the reply with "Cagentic isn't responding", and the
     # chat, and with it the whole page, could not be opened again.
     say(page, "panels")
     finish(page)
     for _ in ("live", "opened again"):
         table, chart, mended = page.eval_on_selector_all(
-            ".hud-win-body", "all => all.map(e => e.innerText)"
+            f"{CARD} > .pn-body", "all => all.map(e => e.innerText)"
         )
         assert table.split() == ["Shop", "2026", "Izmir", "14"]
         # The words of the model, and not our reading of them.
@@ -826,19 +845,178 @@ def test_a_panel_shows_what_the_model_put_in_it(page) -> None:
             "2025",
             "2026",
         ]
-        # What can't be drawn is there as it was written.
+        # What can't be drawn says so, and is there as it was written.
+        assert page.inner_text('[data-kind="sent"] .pn-note').startswith("This card couldn\u2019t")
         assert page.inner_text(".msg-row.assistant pre") == '{"panel":"list","title":"Lost"}'
         assert page.query_selector(".note-row") is None
         reloaded(page)
 
 
+def block(panel: object) -> str:
+    return f"```hud\n{panel if isinstance(panel, str) else json.dumps(panel)}\n```"
+
+
 def show(pg, *panels: dict) -> list[str]:
-    """Each panel drawn in an empty pane: what its card says."""
-    pg.evaluate("clearViewport()")
-    for panel in panels:
-        pg.evaluate("p => renderPanels('```hud\\n' + JSON.stringify(p) + '\\n```')", panel)
+    """All of them in one reply: what each card says, without its title."""
+    pg.evaluate(
+        "text => { clearLog(); drawSaved([{role: 'assistant', content: text}]); }",
+        "\n\n".join(map(block, panels)),
+    )
     seen = "all => all.map(e => e.innerText.replace(/\\s+/g, ' ').trim())"
-    return pg.eval_on_selector_all(".hud-win-body", seen)
+    return pg.eval_on_selector_all(f"{CARD} > .pn-body", seen)
+
+
+# What stands in a reply, from top to bottom.
+ORDER = """() => [...document.querySelectorAll('.msg-row.assistant .msg-body > *')].map(e =>
+  e.matches('.card-slot') ? [...e.children].map(c => c.dataset.kind || c.className).join() : e.innerText)"""
+
+
+def test_a_card_stands_where_it_was_written(page) -> None:
+    """It opened a panel beside the chat, and every line of the text broke anew for it."""
+    column = "(r => [r.x, r.width])(document.querySelector('.msg-row.assistant p').getBoundingClientRect())"
+    say(page, "plain")
+    finish(page)
+    before = page.evaluate(column)
+    say(page, "cards")
+    finish(page)
+    for _ in ("live", "opened again"):
+        assert page.evaluate(ORDER) == [
+            "First the money.",
+            "bar",
+            "Rent takes the most.",
+            "line",
+            "It goes down.",
+        ]
+        card = page.locator(".pn-card").first.bounding_box()
+        assert page.evaluate(column) == before == [card["x"], card["width"]]
+        # The card says what the step did, so there is no line for it.
+        assert page.locator(".tool-activity").count() == 0
+        reloaded(page)
+    # The unit once, in the title, and an axis that fits the numbers.
+    assert page.locator(".pn-head").all_inner_texts() == ["Spent", "Weight, kg"]
+    ticks = page.locator('.pn-svg text[text-anchor="end"]').all_text_contents()
+    assert ticks == ["80", "81", "82", "83", "84", "85"]
+    under = page.locator('.pn-svg text[text-anchor="middle"]').all_text_contents()
+    assert under == ["Oct 1", "Nov 1", "Dec 1"]
+
+
+def test_a_card_is_made_once_while_the_reply_goes_on(app, page) -> None:
+    CASES["form"] = [
+        (
+            "",
+            "One moment.\n\n"
+            + block({"panel": "form", "fields": [{"name": "city", "label": "City"}]})
+            + "\n\n"
+            + block({"panel": "bar", "labels": ["A", "B"], "values": [1, 2]})
+            + "\n\n"
+            + "And more words after it. " * 8,
+            [],
+        )
+    ]
+    app[1].pace = 0.03
+    say(page, "form")
+    # While the numbers of the chart arrive, a line says what is going on, and the caret is gone.
+    until(lambda: page.locator(".thinking-label").all_inner_texts() == ["Drawing a chart"])
+    assert page.locator(".cursor").count() == 0
+    page.fill(".ix-form input", "Izm")
+    page.type(".ix-form input", "ir", delay=60)
+    page.evaluate("window.card = document.querySelector('.ix-panel')")
+    finish(page)
+    # What is typed into a card, and the cursor in it, outlast the rest of the reply.
+    assert page.input_value(".ix-form input") == "Izmir"
+    assert page.evaluate("card === document.querySelector('.ix-panel')")
+    assert page.evaluate("document.activeElement === card.querySelector('input')")
+    assert page.locator(".thinking-row").count() == 0
+
+
+def test_a_chart_is_black_and_white_and_as_large_as_its_text(page) -> None:
+    two = [{"label": "Income", "values": [2400, 2650]}, {"label": "Spent", "values": [1950, 1870]}]
+    show(
+        page,
+        {"panel": "bar", "unit": "EUR", "labels": ["Nov", "Dec"], "datasets": two},
+        {"panel": "pie", "labels": ["Rent", "Food", "Fun"], "values": [40, 35, 25]},
+        {"panel": "bar", "color": "#e5484d", "labels": ["A"], "values": [1]},
+    )
+    drawn = "all => all.map(e => getComputedStyle(e)[e.closest('.pn-ring') ? 'stroke' : 'fill'])"
+    shades = page.eval_on_selector_all(".pn-svg path, .pn-ring circle", drawn)
+    assert len(shades) == 7
+    for shade in shades:
+        red, green, blue = re.findall(r"\d+", shade)[:3]
+        assert red == green == blue, shades
+    # Another colour only when the person asked for one.
+    assert page.evaluate(
+        "getComputedStyle(document.querySelector('.pn-rows .lane i')).backgroundColor"
+    ) == ("rgb(229, 72, 77)")
+    ticks = page.locator('.pn-svg text[text-anchor="end"]').all_text_contents()
+    assert ticks == ["0 \u20ac", "1,000 \u20ac", "2,000 \u20ac", "3,000 \u20ac"]
+    # Drawn for the room there is: at half the width it is not half as large.
+    fits = """(() => { const [svg, area] = ['.pn-svg', '.pn-area'].map(q => document.querySelector(q));
+      return !document.getAnimations().length && svg.clientWidth === area.clientWidth && svg.clientWidth; })()"""
+    sizes, before = [], 0
+    for width in (1280, 420):
+        page.set_viewport_size({"width": width, "height": 800})
+        until(lambda: page.evaluate(fits) not in (False, before))
+        before = page.evaluate(fits)
+        sizes.append(
+            page.evaluate("getComputedStyle(document.querySelector('.pn-svg text')).fontSize")
+        )
+        assert page.evaluate("log.scrollWidth <= log.clientWidth")
+    assert sizes == ["12px", "12px"]
+
+
+def test_a_table_scrolls_in_its_card_and_no_amount_breaks(page) -> None:
+    rows = [
+        [f"Shop {n}", f"{20 + n},400 \u20ac", "a few words that go on for a while"]
+        for n in range(60)
+    ]
+    page.set_viewport_size({"width": 420, "height": 800})
+    show(
+        page,
+        {
+            "panel": "table",
+            "columns": ["Shop", "Price", "Notes", "More", "Else"],
+            "rows": [r + r[1:] for r in rows],
+        },
+    )
+    box = page.locator(".pn-scroll")
+    high, tall, wide, across = box.evaluate(
+        "e => [e.clientHeight, e.scrollHeight, e.clientWidth, e.scrollWidth]"
+    )
+    assert high <= 480 < tall and wide < across
+    top = page.locator(".pn-table th").first.bounding_box()["y"]
+    box.evaluate("e => { e.scrollTop = 900; }")
+    assert page.locator(".pn-table th").first.bounding_box()["y"] == top  # the names stay
+    assert page.evaluate("log.scrollWidth <= log.clientWidth")
+    lines = (
+        "all => Math.max(...all.map(e => e.getClientRects().length && Math.round(e.offsetHeight)))"
+    )
+    one = page.eval_on_selector_all(".pn-table th", lines)
+    # In an ordinary table of a reply as well.
+    page.evaluate(
+        "text => { clearLog(); drawSaved([{role: 'assistant', content: text}]); }",
+        "| What | Per year |\n|--|--|\n"
+        "| A long name that takes all the room there is in this narrow window | 21,400 \u20ac |\n"
+        "| `sleep 5 ms` | \u20ac 1 200 |",
+    )
+    cells = page.locator(".md-table td").all_text_contents()
+    assert cells[1] == "21,400\u00a0\u20ac" and cells[3] == "\u20ac\u00a01\u00a0200"
+    assert cells[2] == "sleep 5 ms"  # what is copied from code is what was written
+    assert one < 40
+
+
+def test_a_reply_is_copied_with_the_numbers_of_its_cards(page) -> None:
+    say(page, "cards")
+    finish(page)
+    said = (
+        "First the money.\n\nSpent\nRent\t900 \u20ac\nFood\t420 \u20ac\n\nRent takes the most.\n\n"
+        "Weight, kg\n2026-10-01\t84.2\n2026-11-01\t82.4\n2026-12-01\t80.8\n\nIt goes down."
+    )
+    assert page.evaluate("replyText(document.querySelector('.msg-row.assistant'))") == said
+    # For a document: a table for each.
+    html = page.evaluate("replyHTML(document.querySelector('.msg-row.assistant'))")
+    assert html.count("<table") == 2 and "<th" in html and "svg" not in html
+    reloaded(page)
+    assert page.evaluate("replyText(document.querySelector('.msg-row.assistant'))") == said
 
 
 def test_a_chart_never_makes_up_a_number(page) -> None:
@@ -847,13 +1025,15 @@ def test_a_chart_never_makes_up_a_number(page) -> None:
     values = [5, "n/a", 7]
     drawn = show(
         page,
-        {"panel": "bar", "values": values},
+        {"panel": "bar", "labels": ["Jan", "Feb", "Mar"], "values": values},
         {"panel": "pie", "values": values},
         {"panel": "line", "datasets": [{"values": values}]},
     )
     assert len(drawn) == 3 and all("n/a" in text for text in drawn)
-    marks = "[...document.querySelectorAll('.hud-win-body')].map((b,i) => b.querySelectorAll(%s[i]).length)"
-    assert page.evaluate(marks % "['path','circle','circle']") == [2, 2, 2]
+    marks = (
+        f"[...document.querySelectorAll('{CARD}')].map((b,i) => b.querySelectorAll(%s[i]).length)"
+    )
+    assert page.evaluate(marks % "['.pn-svg path','circle','circle']") == [2, 2, 2]
     # Nothing at all to draw: the way it was written.
     assert show(page, {"panel": "bar", "labels": ["A"], "values": ["soon"]}) == []
     assert '"soon"' in page.inner_text(".j-thread pre")
@@ -914,35 +1094,46 @@ def test_a_chart_is_read_in_every_shape_it_is_written_in(page) -> None:
 def test_odd_units_names_and_kinds_are_read_too(page) -> None:
     one = {"panel": "bar", "labels": ["Rent"], "values": [900]}
     drawn = show(page, *({**one, "unit": unit} for unit in ("\u20ac", "$", "%")))
-    assert [text.split(" Rent")[0] for text in drawn] == ["900 \u20ac", "$900", "900%"]
+    assert drawn == [
+        "Rent 900 \u20ac Rent 900 \u20ac",
+        "Rent $900 Rent $900",
+        "Rent 900% Rent 900%",
+    ]
     # Product names with a number in them were taken for dates: every second one was missing.
     phones = ["Pixel 9 Pro", "Pixel 9", "iPhone 16", "iPhone 16 Pro", "Galaxy S25", "Xiaomi 15"]
     show(page, {"panel": "bar", "labels": phones, "values": [1099, 899, 949, 1199, 899, 999]})
-    assert page.locator(".pn-bars .name").all_inner_texts() == phones
-    # Two names in another alphabet were the same name, and the one line had no legend.
-    [text] = show(
+    assert page.locator(".pn-rows > div > span").all_inner_texts() == phones
+    # Two names in another alphabet were the same name, and the lines had none.
+    cities = ["\u041c\u043e\u0441\u043a\u0432\u0430", "\u041a\u0430\u0437\u0430\u043d\u044c"]
+    show(
         page,
-        {"panel": "line", "title": "\u0426\u0435\u043d\u0430"}
-        | {"datasets": [{"label": "\u041c\u043e\u0441\u043a\u0432\u0430", "data": [1, 2]}]},
+        {"panel": "line", "datasets": [{"label": c, "data": [n, 5]} for n, c in enumerate(cities)]},
     )
-    assert text.startswith("\u041c\u043e\u0441\u043a\u0432\u0430")
+    assert page.locator(".pn-legend span").all_inner_texts() == cities
     # A word that is no colour was black on black. How high a chart is, isn't the model's to say.
     show(page, {**one, "color": "primary"}, {"panel": "line", "values": [1, 2], "high": 5000})
-    assert page.get_attribute(".pn-svg path", "fill") == "var(--series-1)"
+    bar = "getComputedStyle(document.querySelector('.pn-rows .lane i')).backgroundColor"
+    assert page.evaluate(bar) in ("rgb(237, 237, 237)", "rgb(10, 10, 10)")
     assert page.locator(".pn-svg").last.bounding_box()["height"] < 300
     # The shape of the tool, written into the answer, with a record where a word belongs.
     weather = {
         "location": {"name": "Berlin"},
         "current": {"temp_c": 3, "condition": {"text": "Snow"}},
     }
-    assert show(page, {"type": "weather", "data": weather}) == ["Berlin 3\u00b0C Snow"]
+    assert show(page, {"type": "weather", "data": weather}) == ["3\u00b0C Snow"]
+    assert page.inner_text(".pn-head") == "Berlin"
     table = {"panel": "table", "columns": ["Offline"], "rows": [[True], [False]]}
     assert show(page, {"panels": [table, {"type": "list", "items": ["a"]}]}) == [
         "Offline \u2713 \u2717",
         "a",
     ]
+    # Without a kind, what is there says what it is.
+    kinds = "[...document.querySelectorAll('.pn-card, .ix-panel')].map(e => e.dataset.kind || e.className)"
+    show(page, {"labels": ["A"], "values": [1]}, {"rows": [["a", "b"]]}, {"options": ["Yes", "No"]})
+    assert page.evaluate(kinds) == ["bar", "table", "ix-panel ix-choices"]
     # Nothing to draw, and a kind that every object has: as they were written, without an error.
     assert show(page, {"panel": "progress", "title": "Run"}, {"panel": "constructor"}) == []
+    assert page.evaluate(kinds) == ["sent", "sent"]
 
 
 def test_a_bar_below_zero_is_there(page) -> None:
@@ -958,7 +1149,7 @@ def test_a_bar_below_zero_is_there(page) -> None:
 def test_nothing_is_on_a_card_that_the_model_did_not_give(page) -> None:
     # "NYSE" for every short name, "● OPEN" by this computer's clock, tabs that did nothing.
     [shares] = show(page, {"panel": "stocks", "symbol": "AAPL", "price": 231.4, "change": 2.1})
-    assert shares == "AAPL 231.40 \u25b2 +2.10"
+    assert shares == "231.40 \u25b2 +2.10" and page.inner_text(".pn-head") == "AAPL"
     # A low that nobody gave was 0 degrees, and a wind without a unit blew in miles.
     [weather] = show(
         page,
@@ -977,56 +1168,30 @@ def test_nothing_is_on_a_card_that_the_model_did_not_give(page) -> None:
             "games": [{"home": "A", "away": "B", "status": "scheduled", "time": "18:30"}],
         },
     )
-    assert game == "18:30 A B"
+    assert game == "A B 18:30"
     # A share of 75% was a bar of 0%.
     [done] = show(page, {"panel": "progress", "items": [{"label": "Run", "pct": "75%"}]})
     assert done == "Run 75%"
 
 
-def test_the_same_panel_again_comes_back(page) -> None:
-    """ "Show me that chart again": the answer said here it is, and nothing came."""
-    chart = {"panel": "bar", "title": "Votes", "labels": ["Yes", "No"], "values": [12, 3]}
-    show(page, chart)
-    page.click(".hud-win-close")
-    assert page.is_hidden("#workspacePane")
-    page.evaluate("p => renderPanels('```hud\\n' + JSON.stringify(p) + '\\n```')", chart)
-    assert page.is_visible(".hud-window") and page.locator(".hud-window").count() == 1
-    assert page.is_hidden("#restorePill")
+def test_one_card_asked_for_twice_in_a_reply_is_there_once(page) -> None:
+    """With the tool, and once more in the text that follows it."""
+    chart = {"title": "Votes", "labels": ["Yes", "No"], "values": [12, 3]}
+    widget = {"type": "bar", "title": "Votes", "data": chart}
+    did = {"name": "show_widget", "ok": True, "first_line": "OK: displayed bar widget 'Votes'"}
+    reply = {"role": "assistant", "content": "", "tool_details": [{**did, "widget": widget}]}
+    again = {"role": "assistant", "content": "Here.\n\n" + block({"panel": "bar", **chart})}
+    asked = {"role": "user", "content": "Once more"}
+    page.evaluate("many => { clearLog(); drawSaved(many); }", [reply, again])
+    assert page.locator(".pn-card").count() == 1
+    # In the next reply it was asked for again, and comes again.
+    page.evaluate("many => { clearLog(); drawSaved(many); }", [reply, asked, again])
+    assert page.locator(".pn-card").count() == 2
 
 
-def test_a_few_panels_keep_their_height(page) -> None:
-    """They shared the height of the window: with four, the lower half of each chart was cut off."""
-    charts = [{"panel": "bar", "title": f"No. {n}", "values": [1, 2, n]} for n in range(5)]
-    show(page, *charts)
-    cut = "all => all.filter(e => e.scrollHeight > e.clientHeight + 1).length"
-    assert page.eval_on_selector_all(".hud-win-body", cut) == 0
-    # The newest is the one in view.
-    last = page.locator(".hud-window").last.bounding_box()
-    assert last["y"] + last["height"] <= page.viewport_size["height"]
-
-
-@pytest.mark.parametrize("width", (768, 960, 1100, 1300))
-def test_panels_stand_beside_the_chat_and_not_on_it(page, width) -> None:
-    """In a window of half a screen they lay over the end of every line and the Send button."""
-    page.set_viewport_size({"width": width, "height": 760})
-    show(page, {"panel": "bar", "values": [1, 2]})
-
-    def edges(part: str) -> tuple[int, int]:
-        box = page.locator(part).bounding_box()
-        return round(box["x"]), round(box["x"] + box["width"])
-
-    # The chat glides to its new width.
-    until(lambda: edges("#app")[1] == edges("#workspacePane")[0])
-    left, right = edges(".cmd-box")
-    assert right < edges("#workspacePane")[0] and right - left > 200
-    assert edges("#workspacePane")[1] == width
-
-
-def test_what_a_panel_shows_can_be_copied(page) -> None:
+def test_what_a_card_shows_can_be_copied(page) -> None:
     # A tab between the cells, so that it is a table again in a spreadsheet.
-    page.evaluate(
-        "navigator.clipboard.writeText = t => { window.copied = t; return Promise.resolve(); }"
-    )
+    page.evaluate(KEEP_COPIES)
     for panel, text in (
         ({"panel": "bar", "labels": ["Yes", "No"], "values": [12, 3]}, "Yes\t12\nNo\t3"),
         (
@@ -1037,8 +1202,9 @@ def test_what_a_panel_shows_can_be_copied(page) -> None:
         ({"panel": "list", "items": ["Bread", "Milk"]}, "Bread\nMilk"),
     ):
         show(page, panel)
-        page.click(".hud-win-copy")
-        assert page.evaluate("window.copied") == text
+        page.hover(".pn-card")
+        page.click(".pn-copy")
+        until(lambda: page.evaluate("window.copied") == text)
 
 
 ASKED = """[...document.querySelectorAll('.ix-panel')].map(p => [p.classList.contains('ix-used'),
@@ -1087,51 +1253,41 @@ def test_the_newest_question_gets_the_answer(page) -> None:
 
 
 def test_a_chart_belongs_to_its_answer(page) -> None:
-    cards = "_visibleWorkspaceWindows().map(w => w.querySelector('.hud-win-title').innerText)"
+    cards = "[...document.querySelectorAll('.pn-card')].map(c => c.getAttribute('aria-label'))"
     say(page, "asks")
     finish(page)
-    # The answer has a button to it, and what was closed stays closed until that is pressed.
-    page.click(".hud-win-close")
-    reloaded(page)
-    assert page.evaluate(cards) == []
-    page.click(".pn-chip")
     assert page.evaluate(cards) == ["Votes"]
     # Written again without a chart: the old one stood on beside the new answer.
     page.hover(".msg-row.user")
     page.click('.msg-row.user [data-act="edit"]')
     page.fill(".edit-area", "case panels")
     page.press(".edit-area", "Enter")
-    until(lambda: page.locator(".pn-chip").count() == 3)
+    until(lambda: len(page.evaluate(cards)) == 4)
     finish(page)
-    assert page.evaluate(cards) == ["Sales", "Won", "Won"]
-    reloaded(page)
-    assert page.evaluate(cards) == ["Sales", "Won", "Won"]
+    assert page.evaluate(cards) == ["Sales", "Won", "Won", "Lost"]
+    # The other version of the reply has its own.
+    page.click('.versions [aria-label="Earlier version of this message"]')
+    until(lambda: page.evaluate(cards) == ["Votes"])
 
 
 def test_an_answer_that_is_only_a_chart_is_not_an_empty_line(page) -> None:
-    page.evaluate(
-        "navigator.clipboard.writeText = t => { window.copied = t; return Promise.resolve(); }"
-    )
-    chart = '```hud\n{"panel":"bar","title":"Votes","labels":["Yes"],"values":[12]}\n```'
-    page.evaluate(
-        "many => { clearLog(); drawSaved(many); }", [{"role": "assistant", "content": chart}]
-    )
-    assert page.inner_text(".pn-chip") == "Votes"
+    page.evaluate(KEEP_COPIES)
+    show(page, {"panel": "bar", "title": "Votes", "labels": ["Yes"], "values": [12]})
+    assert page.is_visible(".pn-card")
     page.hover(".msg-row.assistant")
     page.click('.msg-row.assistant [data-act="copy"]')
-    assert page.evaluate("window.copied") == "Yes\t12"
+    until(lambda: page.evaluate("window.copied") == "Votes\nYes\t12")
 
 
-def test_half_a_panel_is_nothing_to_read(page) -> None:
-    """A reply stopped inside a panel ended in half of its JSON; one without the last fence in all of it."""
+def test_half_a_card_is_nothing_to_read(page) -> None:
+    """A reply stopped inside a card ended in half of its JSON; one without the last fence in all of it."""
     whole = '{"panel":"bar","title":"Votes","labels":["Yes"],"values":[12]}'
     for text, cards in ((whole[:30], 0), (whole, 1)):
-        page.evaluate("clearViewport()")
         chat = [{"role": "assistant", "content": f"Here it comes.\n\n```hud\n{text}"}]
         page.evaluate("many => { clearLog(); drawSaved(many); }", chat)
-        assert page.inner_text(".msg-body").strip() == "Here it comes."
+        assert page.inner_text(".msg-body > p").strip() == "Here it comes."
         assert page.locator(".j-thread pre").count() == 0
-        assert page.locator(".hud-window").count() == cards
+        assert page.locator(".pn-card").count() == cards
 
 
 HOSTILE = [
@@ -1158,19 +1314,17 @@ HOSTILE = [
 ]
 
 
-def test_a_panel_loads_nothing_and_stays_in_its_place(page) -> None:
+def test_a_card_loads_nothing_and_stays_in_its_place(page) -> None:
     # The address can hold what the model has just read, and nobody pressed anything.
     asked: list[str] = []
     page.route(
         "**/*evil.example/**", lambda route: (asked.append(route.request.url), route.abort())
     )
-    for panel in HOSTILE:
-        page.evaluate("p => renderPanels('```hud\\n' + JSON.stringify(p) + '\\n```')", panel)
-    assert page.locator(".hud-window").count() == len(HOSTILE)
-    assert page.locator(".hud-window img").count() == 0
+    assert len(show(page, *HOSTILE)) == len(HOSTILE)
+    assert page.locator(".pn-card img").count() == 0
     assert page.locator(".img-gate").count() == 1  # the picture waits for a click
     fixed = "all => all.filter(e => getComputedStyle(e).position === 'fixed').length"
-    assert page.eval_on_selector_all(".hud-win-body *", fixed) == 0
+    assert page.eval_on_selector_all(".pn-card *", fixed) == 0
     page.wait_for_timeout(200)
     assert asked == []
 
