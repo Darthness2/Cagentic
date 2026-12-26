@@ -349,7 +349,8 @@ const wait={phase:'loading',spec:'gemma3:12b',since:0,again:false};
 const LOAD_TIMES_KEY='k', localStorage={getItem:()=>SAVED,setItem(){}};
 const getThread=()=>({querySelectorAll:()=>({length:1})});
 """
-_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "waitLabel", "waitHint")
+_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "waitLabel")
+_WAITING += ("isBig", "firstLoad", "waitHint")
 
 
 @needs_node
@@ -377,6 +378,25 @@ def test_a_model_that_is_loading_is_not_called_thinking() -> None:
     # After a step it goes on thinking, also while it reads what came back: one word, one clock.
     assert at("reading", 2, again=True)[0] == "Thinking"
     assert at("thinking", 2)[0] == "Thinking"
+
+
+@needs_node
+def test_the_first_load_of_a_big_model_says_that_it_takes_minutes() -> None:
+    """The menu said so at every load, also at the tenth, and the chat, where somebody was waiting,
+    never: a model of 229 MB stood there as "Loading" for four minutes."""
+    model = "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf"
+    names = (*_WAITING, "memStays", "memSlow", "memDetail")
+
+    def said(times: dict) -> list[str]:
+        setup = _WAIT.replace("SAVED", json.dumps(json.dumps(times)))
+        setup = setup.replace("gemma3:12b", model) + "const mem={unified:false};"
+        row = json.dumps({"name": model, "state": "loading", "waits_for": ""})
+        return page(f"[waitHint(5), waitHint(70), memDetail({row})]", *names, before=setup)
+
+    first = "The first time takes a few minutes."
+    assert said({}) == [first, first, f"Loading. {first}"]
+    later = "The next messages won’t wait for this."
+    assert said({model.lower(): 40}) == [later, later, "Loading into memory…"]
 
 
 @needs_node

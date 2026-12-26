@@ -3028,6 +3028,8 @@ function noteLoadTime(spec,seconds){
   const keys=Object.keys(all); if(keys.length>30) delete all[keys[0]];
   try{ localStorage.setItem(LOAD_TIMES_KEY,JSON.stringify(all)); }catch(e){}
 }
+// Magnitude tries out what makes a model quickest here before it is used for the first time.
+function firstLoad(spec){ return isBig(spec)&&!usualLoadTime(spec); }
 function usualLoadTime(spec){ return loadTimes()[mbKey(String(spec||'').replace(/^ollama:/,''))]||0; }
 // What a load is held up by, in the same words here, in the header and in the lists; "" while the
 // model is on its way in.
@@ -3048,7 +3050,8 @@ function waitLabel(){
 function toolNow(){ return [...live.toolRows.values()].find(row=>row.classList.contains('pending')&&!row._asking); }
 function waitHint(seconds){
   if(wait.phase==='loading'&&wait.waitsFor==='silent') return 'It is open but doesn’t react. If it stays like this, quit Ollama and start it again.';
-  if(wait.phase==='loading'&&seconds>=4) return seconds>=60&&!usualLoadTime(wait.spec)?'Large models can take a few minutes.':'The next messages won’t wait for this.';
+  if(wait.phase==='loading'&&seconds>=4) return firstLoad(wait.spec)?'The first time takes a few minutes.'
+    :seconds>=60&&!usualLoadTime(wait.spec)?'Large models can take a few minutes.':'The next messages won’t wait for this.';
   if(wait.phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
     ?'It reads the whole chat before it answers.':'The first message takes longest: the model reads Cagentic’s instructions too.';
   return '';
@@ -4608,7 +4611,7 @@ function memApply(r){
 }
 function memDetail(row){
   if(!row) return '';
-  if(row.state==='loading') return row.waits_for?loadWaits(row.name,row.waits_for)+'…':isBig(row.name)?'Loading. The first time takes a few minutes.':'Loading into memory…';
+  if(row.state==='loading') return row.waits_for?loadWaits(row.name,row.waits_for)+'…':firstLoad(row.name)?'Loading. The first time takes a few minutes.':'Loading into memory…';
   if(row.state==='unloading') return 'Unloading…';
   if(row.state==='error'||row.error) return row.error||'It couldn’t be loaded.';
   if(row.state!=='loaded') return '';
