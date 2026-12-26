@@ -253,7 +253,9 @@ def _connected(server: Server, check: bool) -> imaplib.IMAP4:
         except ssl.SSLCertVerificationError:
             raise
         except ssl.SSLError as exc:
-            if exc.reason not in _TALKS_FIRST:
+            # By its words: Python before 3.13 has no `reason` for what newer OpenSSLs say here.
+            said = str(exc).upper().replace(" ", "_")
+            if not any(reason in said for reason in _TALKS_FIRST):
                 raise
     client = imaplib.IMAP4(server.host, server.port, timeout=wait)
     if "STARTTLS" in client.capabilities:
