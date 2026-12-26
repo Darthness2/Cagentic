@@ -132,6 +132,7 @@ def gw(tmp_path, monkeypatch, ollama):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))  # nor the last list for the next file
     workspace = tmp_path / "work"
     workspace.mkdir()
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(workspace))

@@ -294,7 +294,7 @@ def test_an_answer_that_comes_while_somebody_types_is_not_kept_for_the_new_words
 def test_home_and_end_go_to_the_first_and_the_last_tab(dialog: Dialog) -> None:
     # As in Settings, whose sections did that already.
     page = dialog.page
-    page.click("#mbTabLib")
+    dialog.open("Lib")
     page.focus("#mbTabLib")
     for key, tab in (
         ("End", "installed"),
