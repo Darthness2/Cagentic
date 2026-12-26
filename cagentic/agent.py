@@ -20,6 +20,8 @@ from .tools import ToolContext, was_cut
 
 
 class Agent:
+    answer_apart = False  # the answer is wanted by itself, not among what is drawn
+
     def __init__(
         self,
         client: OllamaClient,
@@ -151,7 +153,7 @@ class Agent:
         bar.start()
         if active_ta:
             active_ta.start_after_bar(bar)
-        rs = _RenderState()
+        rs = _RenderState(answer_apart=self.answer_apart)
         gen = self.engine.submit_message(user_input)
         interrupt_check = active_ta.make_interrupt_check() if active_ta else None
         # Asked between events below, and by the engine while the model is silent: Ctrl-C did
@@ -163,9 +165,9 @@ class Agent:
                     bar.on_delta(msg.data.get("text", ""))
                 elif msg.kind in ("context", "done"):
                     bar.on_done(self.engine.context_usage()["used"])
-                elif msg.kind == "tool_call":
-                    self._say_unconfined(msg.data.get("name", ""), rs)
                 render_event(msg, rs)
+                if msg.kind == "tool_call":
+                    self._say_unconfined(msg.data.get("name", ""), rs)
                 # POSIX Ctrl-C reaches the reader thread as \x03 rather than a
                 # signal (the reader disables ISIG), so the loop has to poll.
                 if interrupt_check is not None and interrupt_check():
@@ -252,6 +254,8 @@ class _RenderState:
     run: _ToolRun | None = None
     failed: bool = False
     completed: bool = False
+    # The answer goes into a file or to another program: what is drawn here is only the work.
+    answer_apart: bool = False
 
 
 def _short_path(p: str) -> str:
@@ -354,6 +358,12 @@ def _end_stream_line(rs: _RenderState) -> None:
 
 def render_event(event: Message, rs: _RenderState) -> None:
     k, d = event.kind, event.data
+    if rs.answer_apart:
+        if k in ("delta", "thinking"):
+            return
+        if k == "tool_call" and rs.final_text:  # it was not the answer yet
+            ui.assistant(rs.final_text)
+            rs.final_text = ""
 
     # Reasoning that arrives in pieces is part of the same running reply.
     streams = k == "delta" or (k == "thinking" and bool(d.get("delta")))
@@ -385,7 +395,9 @@ def render_event(event: Message, rs: _RenderState) -> None:
         ui.meta(d["text"])
     elif k == "assistant":
         rs.final_text = d["text"]
-        if rs.streamed_any and rs.streamed_visible:
+        if rs.answer_apart:
+            pass
+        elif rs.streamed_any and rs.streamed_visible:
             rs.streamed_any = False
             rs.streamed_visible = False
         else:
@@ -490,13 +502,10 @@ def render_event(event: Message, rs: _RenderState) -> None:
         rs.run = None
     elif k == "done":
         rs.completed = True
-        # Prefer the per-turn delta. `usage` is the session running total, so
-        # the old line grew every turn while reading like a per-turn cost.
-        usage = d.get("turn_usage") or d.get("usage", {})
-        if any(usage.values()):
-            from .fmt import fmt_usage_line
+        from .fmt import fmt_reply_line
 
-            ui.meta(fmt_usage_line(usage, d.get("cost")))
+        if line := fmt_reply_line(d.get("stats") or {}):
+            ui.meta(line)
         ending = d.get("ending")
         if ending:
             rs.failed = ending["how"] == "failed"

@@ -9,12 +9,13 @@ import io
 import json
 import logging
 import os
+import re
 import secrets
 import sys
 import textwrap
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -127,6 +128,8 @@ class RuntimeOptions:
     stream_json: bool = False
     # The real stdout, held while human-facing output is redirected to stderr.
     stream_sink: Any = None
+    # The answer to `prompt` is only in `result`, not among what is shown while working on it.
+    answer_apart: bool = False
     # Desktop mode only: the window that hosts the app. It is handed the
     # running gateway instead of the terminal parking on it, and owns the stop
     # event that ends the run when the app quits.
@@ -3208,7 +3211,9 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
             bridge.set_status(model=model, activity="idle")
             agent.state.update(browser=bridge)
         else:
-            ui.warn(f"browser bridge: {bridge.error}")
+            # Mostly the app that is open, too, so this stood above every terminal and every
+            # one-shot question. /browser and the browser tools try again and say it.
+            logger.info("browser bridge: %s", bridge.error)
 
     # The gateway, when this run is the desktop app (it is the gateway).
     gateway_holder: dict = {"server": None}
@@ -3320,6 +3325,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
 
     if args.prompt is not None:
         agent.on_turn_complete = _keep
+        agent.answer_apart = args.answer_apart
         response = agent.turn(args.prompt)
         if args.result is not None:
             args.result.update(
@@ -3451,20 +3457,54 @@ def _json(data: dict[str, Any]) -> None:
     click.echo(json.dumps(data, indent=2, sort_keys=True))
 
 
+@contextlib.contextmanager
+def _environment(name: str, value: str) -> Iterator[None]:
+    before = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = before
+
+
+# The sign and the indent of a message, which are for the eye.
+_MESSAGE_SIGN = re.compile(r"^ {2}[·!×→✓●] +")
+
+
 def _capture_operation(operation: Callable[[], int]) -> tuple[int, list[str], list[str]]:
+    """Run it for another program: what would be shown comes back, one message an entry."""
     stdout = io.StringIO()
     stderr = io.StringIO()
-    previous_no_color = os.environ.get("NO_COLOR")
-    os.environ["NO_COLOR"] = "1"
-    try:
+    with _environment("NO_COLOR", "1"), ui.unwrapped():
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = operation()
-    finally:
-        if previous_no_color is None:
-            os.environ.pop("NO_COLOR", None)
-        else:
-            os.environ["NO_COLOR"] = previous_no_color
-    return code, stdout.getvalue().splitlines(), stderr.getvalue().splitlines()
+    said, wrong = (
+        [_MESSAGE_SIGN.sub("", x).rstrip() for x in shown.getvalue().splitlines() if x.strip()]
+        for shown in (stdout, stderr)
+    )
+    return code, said, wrong
+
+
+def _run_text(options: RuntimeOptions) -> int:
+    """Ask one question. If the answer goes into a file or to another program, that gets the
+    text as the model wrote it, and what is shown while working on it goes to the error output.
+
+    Everything used to land in the file: the signs, the indent, the line breaks that were made
+    for a window, and the figures below the reply."""
+    if options.prompt is None or (sys.stdout and sys.stdout.isatty()):
+        return _run_runtime(options)
+    sink = sys.stdout
+    result: dict[str, Any] = {}
+    options.result, options.answer_apart = result, True
+    # No status line: the other program may be one that draws on the same screen, like a pager.
+    with _environment("CAGENTIC_CURSOR_CONTROL", "never"), contextlib.redirect_stdout(sys.stderr):
+        code = _run_runtime(options)
+    if answer := result.get("response"):
+        print(answer, file=sink)
+    return code
 
 
 def _run_stream_json(options: RuntimeOptions) -> int:
@@ -3483,7 +3523,7 @@ def _run_stream_json(options: RuntimeOptions) -> int:
 
 def _run_json(options: RuntimeOptions) -> int:
     result: dict[str, Any] = {}
-    options.result = result
+    options.result, options.answer_apart = result, True
     code, events, errors = _capture_operation(lambda: _run_runtime(options))
     result.setdefault("ok", code == 0)
     result["exit_code"] = code
@@ -3846,7 +3886,7 @@ def run_command(
     )
     if output_format == "stream-json":
         return _run_stream_json(options)
-    return _run_json(options) if output_format == "json" else _run_runtime(options)
+    return _run_json(options) if output_format == "json" else _run_text(options)
 
 
 @cli.command("doctor")
@@ -4393,7 +4433,7 @@ def _run_classic_cli(
         return _run_json(options)
     if prompt is None and selected_format == "json":
         raise click.UsageError("interactive mode cannot emit JSON; use -p PROMPT")
-    return _run_runtime(options)
+    return _run_text(options)
 
 
 def _json_requested(argv: list[str] | None) -> bool:

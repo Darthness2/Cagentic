@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import unittest
 
-from cagentic.fmt import fmt_cost, fmt_tokens, fmt_usage_line
+from cagentic.fmt import fmt_cost, fmt_reply_line, fmt_tokens
 from cagentic.providers import (
     CACHE_READ_RATE,
     CACHE_WRITE_RATE,
@@ -219,32 +219,37 @@ class TestFormatting(unittest.TestCase):
     def test_no_cost_renders_as_empty(self) -> None:
         self.assertEqual(fmt_cost(None), "")
 
-    def test_the_usage_line_reads_as_intended(self) -> None:
-        line = fmt_usage_line(
-            {"input": 1200, "output": 340, "cache_read": 11_100, "ms": 4200},
-            {"spent": 0.0113, "saved": 0.031},
+    def test_the_line_under_a_reply_says_what_the_app_says(self) -> None:
+        """The terminal had "↑1.2k ↓340 · 11.1k cached · $0.00 · 4s", the app speed and time."""
+        line = fmt_reply_line(
+            {
+                "input": 1200,
+                "output": 340,
+                "cache_read": 11_100,
+                "write_ms": 10_000,
+                "load_ms": 60_000,
+                "seconds": 72.4,
+                "cost": {"spent": 0.0113, "saved": 0.031},
+            }
         )
-        self.assertEqual(line, "↑1.2k ↓340 · 11.1k cached · $0.01 (saved $0.03) · 4s")
+        self.assertEqual(line, "34 tokens/s · 1m 12s · $0.01 (saved $0.03)")
 
-    def test_cache_gets_its_own_segment(self) -> None:
-        """Folded into the input count the cache hit would be invisible."""
-        self.assertIn("cached", fmt_usage_line({"input": 1, "output": 1, "cache_read": 900}))
+    def test_a_slow_model_keeps_a_decimal(self) -> None:
+        line = fmt_reply_line({"output": 45, "write_ms": 10_000, "seconds": 60})
+        self.assertEqual(line, "4.5 tokens/s · 1m")
 
-    def test_no_cache_means_no_cache_segment(self) -> None:
-        self.assertNotIn("cached", fmt_usage_line({"input": 100, "output": 20}))
-
-    def test_an_unpriced_model_shows_tokens_and_no_money(self) -> None:
-        line = fmt_usage_line({"input": 100, "output": 20}, {"spent": None})
-        self.assertIn("↑100", line)
-        self.assertNotIn("$", line)
+    def test_a_reply_that_cost_nothing_shows_no_money(self) -> None:
+        """ "$0.00" stood under every reply of a model on this computer."""
+        for cost in ({"spent": 0.0}, {"spent": None}, None):
+            self.assertNotIn("$", fmt_reply_line({"seconds": 3, "cost": cost}))
 
     def test_a_trivial_saving_is_not_advertised(self) -> None:
         """Rounding noise presented as a saving reads as spin."""
-        self.assertNotIn("saved", fmt_usage_line({"input": 1}, {"spent": 0.02, "saved": 0.0001}))
+        self.assertEqual(fmt_reply_line({"cost": {"spent": 0.02, "saved": 0.0001}}), "$0.02")
 
-    def test_sub_second_turns_omit_the_timing(self) -> None:
-        """fmt_duration renders '0s' below a second, which is noise."""
-        self.assertNotIn("0s", fmt_usage_line({"input": 100, "output": 5, "ms": 900}))
+    def test_a_short_quick_reply_has_no_line(self) -> None:
+        self.assertEqual(fmt_reply_line({"output": 3, "write_ms": 90, "seconds": 0.4}), "")
+        self.assertEqual(fmt_reply_line({}), "")
 
 
 class TestSurfacesAreWired(unittest.TestCase):
@@ -260,13 +265,21 @@ class TestSurfacesAreWired(unittest.TestCase):
         self.assertIn('"turn_usage"', source)
         self.assertIn('"cost"', source)
 
-    def test_the_terminal_prefers_the_delta_over_the_session_total(self) -> None:
-        import inspect
+    def test_the_terminal_shows_the_reply_and_not_the_whole_session(self) -> None:
+        import contextlib
+        import io
 
-        from cagentic import agent as agent_mod
+        from cagentic.agent import _RenderState, render_event
+        from cagentic.engine import Message
 
-        source = inspect.getsource(agent_mod.render_event)
-        self.assertIn('d.get("turn_usage")', source)
+        done = {
+            "usage": {"input": 90_000, "output": 9_000, "write_ms": 900_000},
+            "stats": {"output": 100, "write_ms": 2_000, "seconds": 3.2, "cost": {"spent": 0.0}},
+        }
+        shown = io.StringIO()
+        with contextlib.redirect_stdout(shown):
+            render_event(Message("done", done), _RenderState())
+        self.assertEqual(shown.getvalue(), "  · 50 tokens/s · 3s\n")
 
     def test_the_web_ui_prefers_the_delta_too(self) -> None:
         """Both front ends had the same session-total bug; fixing one would

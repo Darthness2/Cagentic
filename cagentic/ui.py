@@ -8,13 +8,14 @@ output is redirected to a file.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
 import sys
 import threading
 import time
-from typing import Callable
+from typing import Callable, Iterator
 
 from . import terminal_markdown
 from .terminal_markdown import char_width as _char_width
@@ -211,11 +212,27 @@ def clear_screen() -> None:
     sys.stdout.flush()
 
 
+_fixed_width = 0
+
+
 def width() -> int:
+    if _fixed_width:
+        return _fixed_width
     try:
         return max(1, min(shutil.get_terminal_size((80, 24)).columns, 120))
     except OSError:
         return 80
+
+
+@contextlib.contextmanager
+def unwrapped() -> Iterator[None]:
+    """For what a program reads: a message stays on one line, however long it is."""
+    global _fixed_width
+    before, _fixed_width = _fixed_width, 100_000
+    try:
+        yield
+    finally:
+        _fixed_width = before
 
 
 _ANSI_RX = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[()][A-Z0-9]|[0-~])")

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import io
+import json
 import os
 import signal
 import subprocess
@@ -178,3 +179,49 @@ def test_output_that_nobody_reads_any_more_is_no_error(monkeypatch, capsys):
 def test_the_prompt_shows_no_note_about_a_missing_menu_to_a_file(monkeypatch):
     piped(monkeypatch, b"")
     assert Prompt().status_note is None
+
+
+class _Worker(_Client):
+    """A model that says something, reads a folder, and then answers."""
+
+    def chat(self, *_args, **kwargs) -> dict:
+        if kwargs["messages"][-1]["role"] == "tool":
+            return {"role": "assistant", "content": "# Result\n\n- one **file**"}
+        call = {"id": "c1", "function": {"name": "list_dir", "arguments": {"path": "."}}}
+        return {"role": "assistant", "content": "Let me look.", "tool_calls": [call]}
+
+
+@pytest.fixture
+def one_shot(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("CAGENTIC_MODEL", "test-model")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_build_client", lambda *_a, **_k: _Worker())
+    return lambda *args: cli.main(["-p", "how many?", *args])
+
+
+def test_a_file_gets_the_answer_as_it_was_written_and_nothing_else(one_shot, capsys):
+    """It held the signs, the indent, "•" for "-", the tools that ran and the figures."""
+    assert one_shot() == 0
+    shown = capsys.readouterr()
+    assert shown.out == "# Result\n\n- one **file**\n"
+    # What it did meanwhile is on the screen, in the order it happened, without the answer.
+    assert "Let me look." in shown.err and "Result" not in shown.err
+    assert shown.err.index("Let me look.") < shown.err.index("Listed")
+
+
+def test_json_holds_whole_messages_without_signs(one_shot, capsys, monkeypatch):
+    long = "a sentence that is a good deal longer than any window would have room for " * 3
+    turn = Agent.turn
+
+    def warned(self, *args, **kwargs):
+        cli.ui.error(long)
+        return turn(self, *args, **kwargs)
+
+    monkeypatch.setattr(Agent, "turn", warned)
+    assert one_shot("--json") == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["response"] == "# Result\n\n- one **file**"
+    assert data["errors"] == [long.strip()]
+    assert data["events"][0] == "Let me look."
+    assert data["events"][1].startswith("Listed") and len(data["events"]) == 2
