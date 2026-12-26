@@ -283,11 +283,11 @@ def test_leaving_a_new_chat_before_it_has_a_title_keeps_the_message(home):
     assert [m["content"] for m in gw.current_chat()["messages"]] == said(chat_id)
 
     gw.new_chat()
-    turn.join(5)
     client.go.set()
+    turn.join(5)
     question, reply = gw.load_chat(chat_id)["messages"]
     assert question["content"] == "What is a monad, in plain words?"
-    assert (reply["content"], reply["ending"]["how"]) == ("", "stopped")
+    assert reply["content"] == "re: What is a monad, in plain words?" and "ending" not in reply
 
     say(gw, "And in one word?")
     kept = "\n".join(said(chat_id))
@@ -402,7 +402,7 @@ def post(gw: Gateway, path: str, body: dict) -> tuple[int, str]:
 
 
 def test_what_a_window_does_happens_in_the_chat_it_shows(home):
-    """The desktop app and the side panel in Chrome work on one open chat. A message typed in one
+    """The desktop app and the side panel in Chrome can show two chats. A message typed in one
     went into whatever chat the other had opened last, and Regenerate cut that one short."""
     gw = make_gateway(home)
     app, panel = seed("app", "1", "app again", "2"), seed("panel", "1")
@@ -433,9 +433,9 @@ def test_what_a_window_does_happens_in_the_chat_it_shows(home):
         status, answer = post(gw, "/api/chat", {"message": "hi", "chat": app})
         assert status == 409 and "deleted" in answer and said(panel) == ["panel", "1"]
 
-        with gw._turn_lock:  # the other window is being answered
-            status, answer = post(gw, "/api/chat", {"message": "hi", "chat": fresh["chat"]})
-        assert status == 409 and "another window" in answer
+        with gw._turn_lock:  # the other window is being answered, which is nothing to this one
+            assert post(gw, "/api/chat", {"message": "hi", "chat": fresh["chat"]})[0] == 200
+        assert said(fresh["chat"])[-2:] == ["hi", "re: hi"] and said(panel) == ["panel", "1"]
     finally:
         gw.stop()
 
@@ -757,5 +757,5 @@ def test_a_chat_whose_file_is_locked_is_not_half_deleted(home, monkeypatch):
     monkeypatch.setattr(sessions.Path, "unlink", locked)
     result = gw.delete_chat(chat_id)
 
-    assert "another program" in result["error"]
+    assert "Another program" in result["error"]
     assert said(chat_id) == ["one", "1"]

@@ -245,6 +245,22 @@ class TestOllamaLoadFailure(unittest.TestCase):
         self.assertIn("Update Ollama", text)
         self.assertNotIn("out of memory", text)
 
+    def test_a_load_ollama_gives_up_itself(self) -> None:
+        # Real words of 0.40.25, after five minutes in which the load got nowhere. They were shown
+        # as they are, "timed out waiting for llama-server to start -" and all.
+        from cagentic.ollama_client import _explain_http_error
+
+        for body in ("llama-server to start - ", "llama runner to start - progress 0.42 - "):
+            text = _explain_http_error(500, f'{{"error":"timed out waiting for {body}"}}')
+            self.assertIn("gave up loading this model", text)
+            self.assertNotIn("timed out", text)
+        short = (
+            "timed out waiting for llama-server to start - ggml_aligned_malloc: insufficient memory"
+        )
+        self.assertIn("ran out of memory", _explain_http_error(500, f'{{"error":"{short}"}}'))
+        busy = '{"error":"server busy, please try again.  maximum pending requests exceeded"}'
+        self.assertIn("too many requests waiting", _explain_http_error(503, busy))
+
     def test_the_chat_keeps_the_reason_after_restoring(self) -> None:
         js = (
             Path(__file__).resolve().parents[1] / "cagentic" / "gateway_assets" / "app.js"

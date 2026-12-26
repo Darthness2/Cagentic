@@ -115,7 +115,8 @@ def ollama(monkeypatch, tmp_path) -> Ollama:
     monkeypatch.setattr(magnitude, "executable", lambda: None)
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
     monkeypatch.setattr(desktop, "_starts", {})
-    monkeypatch.setattr("cagentic.ollama_client._FACTS", {})
+    for noted in ("_FACTS", "_LAST_ASKED", "_USES"):  # by the tests before this one
+        monkeypatch.setattr(f"cagentic.ollama_client.{noted}", {})
     machine = hardware.Hardware(ram=32 * 2**30, vram=16 * 2**30)
     monkeypatch.setattr(hardware, "detect", lambda *_a: machine)
     monkeypatch.setattr(model_choice, "_cloud_models", fake.cloud_models)
@@ -624,6 +625,7 @@ def test_a_download_that_waits_says_what_for_and_goes_on(registry, capsys) -> No
         ({"rate": 38e6, "eta": 79}, "42% · 2.2 of 5.2 GB · 38 MB/s · about 1 min left"),
         ({"rate": 38e6, "eta": 12}, "42% · 2.2 of 5.2 GB · 38 MB/s · less than a minute left"),
         ({"rate": 1e6, "eta": 8000}, "42% · 2.2 of 5.2 GB · 1 MB/s · about 2 h 10 min left"),
+        ({"rate": 2e6, "eta": 2210}, "42% · 2.2 of 5.2 GB · 2 MB/s · about 35 min left"),
         ({}, "42% · 2.2 of 5.2 GB"),
         ({"completed": 440e6}, "8% · 440 MB of 5.2 GB"),
         ({"stalled": 4}, "42% · 2.2 of 5.2 GB · waiting for the connection"),
@@ -1041,6 +1043,9 @@ def test_unload_right_away_does(chat, ollama, waits) -> None:
     talker = Talker(ollama)
     talker.keep_alive = 0
     chat("hello", client=talker)
+    end = time.monotonic() + 5
+    while ollama.inside and time.monotonic() < end:  # nothing in the chat waits for that
+        time.sleep(0.01)
     assert ollama.inside == []
 
 
@@ -1070,7 +1075,7 @@ def test_no_failure_sends_somebody_in_a_terminal_to_a_page_of_the_app(capsys) ->
     shared = "ollama_client openai_client anthropic_client magnitude magnitude_client engine"
     shared += " model_memory model_hub ollama_support desktop providers local_models hardware"
     found = [s for name in shared.split() for s in sentences(f"{name}.py")]
-    found = [s for s in found if any(page in s for page in pages) and "/groups in the" not in s]
+    found = [s for s in found if any(page in s for page in pages) and "in the terminal)" not in s]
     assert len(found) > 10
     for sentence in found:
         ui.error(sentence.replace("raise the X", "raise the longest reply"))
@@ -1087,6 +1092,11 @@ def test_no_failure_sends_somebody_in_a_terminal_to_a_page_of_the_app(capsys) ->
             "This model ran out of memory: it needs 21 GB and 15 GB is free. Unload other models "
             "(/unload), lower the context length (/set ollama.num_ctx 8192), or use a smaller "
             "model.",
+        ),
+        (
+            "notes is switched off. Settings > Tools > MCP servers has its switch.",
+            'notes is switched off. To use it, take "enabled": false or "disabled": true out of '
+            "the file that /config names.",
         ),
         (
             "OpenAI refused the API key. Check it in Settings > Models.",

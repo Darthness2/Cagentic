@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import http.server
+import io
 import json
 import queue
 import socket
@@ -203,6 +204,19 @@ def test_the_app_can_be_opened_without_ollama(tmp_path, monkeypatch, model):
     assert app._retry.is_set(), "a click on the start screen moves the start on"
     assert app._prepare() == model
     assert nobody_is("cagentic-ollama-watch")
+
+
+@pytest.mark.parametrize("host", ["http://127.0.0.1:11434", "http://nas:11434"])
+def test_use_chatgpt_or_claude_instead_leads_to_their_keys(tmp_path, monkeypatch, host):
+    """It opened a page that asked for Ollama once more. The button of the other screen, about an
+    Ollama somewhere else, says "Open Cagentic anyway", and that is all it does."""
+    app, window = make_app(tmp_path)
+    app._show_ollama_missing(host)
+    desktop.DesktopApi(app).skip_setup()
+    app._loaded.set()
+    app._on_gateway(Gateway("openai:gpt-5.2"))
+    page = "http://127.0.0.1:18765/?shell=desktop"
+    assert window.loaded_url == page + ("&open=keys" if "127" in host else "")
 
 
 def test_an_installed_ollama_is_not_waited_for(tmp_path, monkeypatch):
@@ -493,14 +507,51 @@ def test_ollama_set_up_as_a_linux_service_is_not_started_as_another_user(monkeyp
     assert desktop._can_start(down.host)
 
 
-def test_a_start_that_fails_at_once_is_not_waited_for(monkeypatch):
+def test_a_start_that_fails_at_once_is_not_waited_for(monkeypatch, caplog):
     class Ended:
+        stderr = io.BytesIO(b"Unable to find application named 'Ollama'")
+
         def poll(self):
             return 1
 
     ollama = Ollama(monkeypatch)
     monkeypatch.setattr(desktop, "start_ollama", lambda command, host="": Ended())
     assert "stopped again" in desktop.wake_ollama(ollama)
+    assert "Unable to find" in caplog.text, "the reason is in the log"
+
+
+def test_a_mac_that_asks_for_the_password_is_said(monkeypatch, tmp_path):
+    """Its first start waits for the password before there is a server: on a real Mac that was
+    "doesn't answer. Restart it", which only asks for the password again."""
+    monkeypatch.setattr(desktop, "OLLAMA_PATIENCE", 0.05)
+    monkeypatch.setattr(desktop, "_MAC_LINK", str(tmp_path / "ollama"))
+    first = Ollama(monkeypatch, comes_up=False)
+    monkeypatch.setattr(desktop.sys, "platform", "darwin")
+    assert "your Mac's password" in desktop.wake_ollama(first)
+
+    (tmp_path / "ollama").symlink_to(tmp_path / "app")
+    assert desktop.wake_ollama(first).endswith("Restart it, then try again.")
+
+
+def test_the_ollama_of_a_mac_is_found_and_opened_by_its_path(monkeypatch, tmp_path):
+    """By its name a Mac didn't know it yet right after it was installed ("Unable to find
+    application named 'Ollama'"), and one from Homebrew "wasn't installed" for an app that was
+    opened from the Dock."""
+    monkeypatch.setattr(desktop.sys, "platform", "darwin")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    monkeypatch.setattr(desktop, "_MAC_APP", tmp_path / "Ollama.app")
+    monkeypatch.setattr(desktop, "_MAC_FOLDERS", str(tmp_path / "brew"))
+    assert desktop.ollama_launch_command() is None
+
+    brewed = tmp_path / "brew" / "ollama"
+    brewed.parent.mkdir()
+    brewed.write_text("#!/bin/sh\n")
+    brewed.chmod(0o755)
+    assert desktop.ollama_launch_command() == [str(brewed), "serve"]
+
+    (tmp_path / "Ollama.app").mkdir()
+    command = desktop.ollama_launch_command()
+    assert command[0] == "open" and str(tmp_path / "Ollama.app") in command
 
 
 def test_starting_ollama_does_not_open_its_window(monkeypatch, tmp_path):
@@ -1700,6 +1751,38 @@ def test_a_quit_that_throws_a_download_away_asks_first(tmp_path, monkeypatch):
     assert app._stop.is_set() and app.window.destroyed
 
 
+def test_a_quit_in_the_middle_of_a_reply_asks_first(tmp_path, monkeypatch):
+    # It ended the reply without a word, also one in a chat that wasn't on the screen.
+    app = downloading_app(tmp_path, monkeypatch, answers=[False])
+    app.gateway.quit_warning = lambda: ""
+    unfinished = 'The reply in "Heat pump" isn\'t finished. If you quit now, it ends there.'
+    app.gateway.replies_warning = lambda: unfinished
+    app.quit()
+    [question] = app.window.questions
+    assert (question["message"], question["no"]) == (unfinished, "Not now")
+    assert not app.window.destroyed
+
+    # Both at once: the update waits for the download first, and the question names the two.
+    app.gateway.quit_warning = lambda: LOST
+    assert app._restart_cuts_off() == "download"
+    app.window.answers = [True]
+    app.quit()
+    assert app.window.questions[-1]["message"] == f"{LOST} {unfinished}"
+    assert app.window.questions[-1]["no"] == "Keep downloading"
+    assert app.window.destroyed
+
+
+def test_a_quit_that_ends_a_helper_asks_first(tmp_path, monkeypatch):
+    app = downloading_app(tmp_path, monkeypatch, answers=[False])
+    app.gateway.quit_warning = lambda: ""
+    app.gateway.background_warning = lambda: "A helper is still at work."
+    app.quit()
+    [question] = app.window.questions
+    assert (question["message"], question["no"]) == ("A helper is still at work.", "Not now")
+    app.gateway.quit_warning = lambda: LOST
+    assert app._lost_by_quitting() == f"{LOST} A helper is still at work."
+
+
 def test_nothing_is_asked_when_nothing_is_lost(tmp_path, monkeypatch):
     app = downloading_app(tmp_path, monkeypatch, answers=[False])
     app.gateway.quit_warning = lambda: ""
@@ -1960,9 +2043,10 @@ def test_the_computer_stays_awake_while_cagentic_works(tmp_path, monkeypatch):
     assert works()
     download["waiting"] = True  # for the internet, which may be gone until tomorrow
     assert not works()
-    monkeypatch.setattr(gateway, "_answering", lambda: True)
+    marks = {"a chat": "answering"}
+    monkeypatch.setattr(gateway, "chat_marks", lambda: marks)
     assert works()
-    monkeypatch.setattr(gateway, "waiting", lambda: {"p1": {}})  # for the person
+    marks["a chat"] = "waiting"  # for the person
     assert not works()
     download["waiting"] = False
     assert works()
@@ -2034,12 +2118,18 @@ def test_a_question_in_a_window_behind_others_is_said(tmp_path, monkeypatch):
         turn.join(5)
         assert not turn.is_alive() and not gateway.waiting()
 
+    left = gateway._open
+    left.session["title"] = "Paint"
     try:
-        ask("Red", gateway.ask_user, "Which colour?", ["Red", "Blue"])
+        with left.lock:  # its reply is being written, while the window shows another chat
+            gateway.new_chat()
+            ask("Red", gateway.ask_user, "Which colour?", ["Red", "Blue"], left)
         assert app.tray.titles == ["Waiting for your answer"]
+        assert app.tray.notes == ["Cagentic has a question in \u201cPaint\u201d."]
         app.tray.clicked()
-        assert opened == ["window"] and "openNotices" not in app.window.scripts[-1]
-        ask("", gateway._resolve, "run_bash", {"command": "ls"}, agent.state)
+        assert opened == ["window"] and app.window.scripts[-1] == f'loadChat("{left.id}")'
+        gateway._active_emit = left.emit
+        ask("", gateway._resolve, "run_bash", {"command": "ls"}, gateway.engine.state)
         assert app.tray.titles[1:] == ["Waiting for your OK"], "once, however long it waits"
         app.window.focused = True
         ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"])
@@ -2277,7 +2367,7 @@ def registry(monkeypatch):
             return False
 
     def missing_is_an_error(func):
-        def call(key, name):
+        def call(key, name, *_rest):
             try:
                 return func(key, name)
             except KeyError:
@@ -2285,14 +2375,16 @@ def registry(monkeypatch):
 
         return call
 
+    def short(path):
+        return "StartupApproved" if "StartupApproved" in path else "Run"
+
     keys = {"Run": Key(), "StartupApproved": Key()}
     fake = SimpleNamespace(
         HKEY_CURRENT_USER=object(),
         KEY_SET_VALUE=2,
         REG_SZ=1,
-        OpenKey=lambda _root, path, *_rest: keys[
-            "StartupApproved" if "StartupApproved" in path else "Run"
-        ],
+        OpenKey=missing_is_an_error(lambda _root, path: keys[short(path)]),
+        CreateKeyEx=lambda _root, path, *_rest: keys.setdefault(short(path), Key()),
         QueryValueEx=missing_is_an_error(lambda key, name: (key[name], 1)),
         SetValueEx=lambda key, name, _r, _t, value: key.__setitem__(name, value),
         DeleteValue=missing_is_an_error(lambda key, name: key.pop(name)),
@@ -2324,6 +2416,16 @@ def test_start_at_sign_in_is_off_when_task_manager_says_so(registry):
     assert bg.set_autostart(True) and bg.autostart_enabled()
     assert bg.set_autostart(False) and not bg.autostart_enabled()
     assert not run and not approved
+
+
+def test_start_at_sign_in_works_where_nothing_has_ever_started_with_windows(registry):
+    """A new account has no Run key, and the switch went back to "off" by itself."""
+    from cagentic import desktop_background as bg
+
+    registry.clear()
+    assert not bg.autostart_enabled()
+    assert bg.set_autostart(False)
+    assert bg.set_autostart(True) and bg.autostart_enabled()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows' own registry")

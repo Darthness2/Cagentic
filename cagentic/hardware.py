@@ -581,12 +581,14 @@ def _limits(hw: Hardware, any_kind: int, lean: int, mixture: int) -> str:
     def gb(size: int) -> str:
         return f"{size / 1e9:.0f}" if size >= 9.5e9 else f"{size / 1e9:.1f}".removesuffix(".0")
 
-    upto = gb(lean) if gb(any_kind) in ("0", gb(lean)) else f"{gb(any_kind)} to {gb(lean)}"
+    # "Models up to about 9.4 to 13 GB run well here, and mixtures of experts up to about 55 GB": two
+    # numbers are enough, and what kind a model is stands at the model.
+    upto, most = gb(any_kind or lean), gb(max(lean, mixture))
     if hw.unread:
         why = "even without the graphics card, whose memory couldn't be read"
         return f"Models up to about {upto} GB run well here {why}"
     models = "Models" if _rooms(hw)[0] else "Without a graphics card, models"
-    more = f", and mixtures of experts up to about {gb(mixture)} GB" if mixture > lean * 1.2 else ""
+    more = f", some kinds up to {most} GB" if most != upto else ""
     return f"{models} up to about {upto} GB run well here{more}"
 
 

@@ -145,6 +145,7 @@ def saved(gw) -> list[str]:
 
 
 def act(pg, row: int, name: str) -> None:
+    assert until(lambda: pg.evaluate("_glide.to === null"))  # the question has reached the top
     pg.locator(".msg-row").nth(row).locator(f'[data-act="{name}"]').click(force=True)
 
 
@@ -221,6 +222,34 @@ def attached(pg) -> str:
     return " ".join(pg.locator(".attach-chip").all_inner_texts())
 
 
+def test_several_lines_have_the_width_of_the_box(page, app):
+    """They ran in a column between the paper clip and the microphone. And Stop stood where Send had
+    been, so a click on Send during a reply was a Stop."""
+
+    def sides(selector: str) -> list[float]:
+        return page.evaluate(
+            "s => { const r = document.querySelector(s).getBoundingClientRect(); return [r.left, r.right]; }",
+            selector,
+        )
+
+    page.fill("#input", "one line")
+    beside, send, box = sides("#input"), sides("#send"), sides("#cmdBox")
+    page.fill("#input", "a good deal more than one line " * 6)
+    wide = sides("#input")
+    assert wide[0] - box[0] < 20 and box[1] - wide[1] < 20
+    assert wide[0] < beside[0] and beside[1] < wide[1]
+    assert sides("#send") == send
+    page.fill("#input", "one line")
+    assert sides("#input") == beside
+
+    start(page, "slow")
+    page.fill("#input", "next")
+    assert sides("#send") == send and sides("#stopBtn")[1] <= send[0]
+    page.fill("#input", "")
+    page.click("#stopBtn")
+    assert until(lambda: not busy(page))
+
+
 def test_everything_written_during_a_reply_is_sent(page, app):
     # A second message replaced the first one, and a file attached meanwhile was left behind.
     gw, _workspace = app
@@ -237,8 +266,8 @@ def test_everything_written_during_a_reply_is_sent(page, app):
 
 
 def test_a_waiting_message_never_goes_to_another_chat(page, app):
-    # Opening another chat ended the reply, and the message waiting for it was sent there.
-    gw, _workspace = app
+    # Opening another chat ended the reply, and the message waiting for it was sent there. The
+    # reply goes on now, and the message waits for it in its own chat.
     say(page, "chat one")
     one = page.evaluate("state.currentId")
     page.evaluate("newChat()")
@@ -253,18 +282,26 @@ def test_a_waiting_message_never_goes_to_another_chat(page, app):
     assert rows(page) == ["chat one", "re: chat one"]
     assert page.input_value("#input") == ""
     page.evaluate(f"loadChat('{two}')")
-    assert until(lambda: page.input_value("#input") == "for chat two")
+    assert until(lambda: rows(page)[-2:] == ["for chat two", "re: for chat two"])
+    assert len(rows(page)) == 6 and page.input_value("#input") == ""
 
 
-def test_what_was_not_sent_is_still_there_after_a_reload(page):
+def test_what_was_not_sent_is_still_there_after_a_reload(page, app):
+    gw, _workspace = app
     say(page, "hello")
     start(page, "slow")
     attach(page, "one.txt", b"what the file says")
     say(page, "waiting", wait=False)
+    attach(page, "two.txt", b"for later")
+    page.type("#input", "half a sentence")
     page.reload()
     page.wait_for_selector("#input:enabled")
-    assert until(lambda: page.input_value("#input") == "waiting")
-    assert "one.txt" in attached(page)
+    # The reply goes on, and so does the wait for it.
+    assert until(lambda: busy(page) and page.locator(".queue-row").count() == 1)
+    assert page.input_value("#input") == "half a sentence" and "two.txt" in attached(page)
+    assert until(lambda: len(saved(gw)) == 6 and not busy(page))
+    assert saved(gw)[4].startswith("waiting") and "what the file says" in saved(gw)[4]
+    assert page.input_value("#input") == "half a sentence" and "two.txt" in attached(page)
 
 
 def test_an_attached_file_stays_with_its_chat(page):
@@ -354,21 +391,96 @@ def test_a_refused_file_says_why_and_does_not_hold_up_the_message(page, app):
     assert saved(gw)[:2] == ["hello", "re: hello"]
 
 
+PIXEL = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
+
+
 def test_a_sent_picture_is_shown_now_and_after_a_reload(page):
-    pixel = base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-    )
     page.set_input_files(
         "#fileInput",
-        files=[{"name": "tatil fotoğrafı.png", "mimeType": "image/png", "buffer": pixel}],
+        files=[{"name": "tatil fotoğrafı.png", "mimeType": "image/png", "buffer": PIXEL}],
     )
     assert until(lambda: "tatil fotoğrafı.png" in attached(page) and "adding" not in attached(page))
     say(page, "look")
-    shown = "img.user-picture[alt='tatil fotoğrafı.png']"
+    shown = ".user-picture img[alt='tatil fotoğrafı.png']"
     assert until(lambda: page.query_selector(shown))
     page.reload()
     page.wait_for_selector("#input:enabled")
     assert until(lambda: page.query_selector(shown))
+
+
+def test_what_was_sent_can_be_opened_again(page):
+    """A sent file was a grey label, and a sent picture stayed 320 pixels wide."""
+    page.set_input_files(
+        "#fileInput",
+        files=[
+            {"name": "prices.csv", "mimeType": "text/csv", "buffer": b"lamp,12"},
+            {"name": "lamp.png", "mimeType": "image/png", "buffer": PIXEL},
+        ],
+    )
+    assert until(lambda: page.evaluate("_attachments.length==2&&_attachments.every(a=>!a.pending)"))
+    say(page, "look")
+    # The picture first, and the file on a line of its own under it.
+    lines = page.locator(".msg-row.user .user-attachments > div")
+    assert until(lambda: lines.nth(0).locator("img[alt='lamp.png']").count() == 1)
+    assert lines.nth(1).inner_text() == "prices.csv"
+
+    asked: list[dict] = []
+    page.route(
+        "**/api/files/show",
+        lambda route: (asked.append(route.request.post_data_json), route.fulfill(json={"ok": 1})),
+    )
+    page.click(".user-attachment")
+    assert until(lambda: asked)
+    assert Path(asked[0]["path"]).name.endswith("prices.csv") and asked[0]["how"] == "open"
+
+    page.click(".user-picture")
+    page.wait_for_selector("#pictureModal:not(.hidden) img[src^='blob:']")
+    page.keyboard.press("Escape")
+    assert page.evaluate("$('#pictureModal').classList.contains('hidden')")
+    assert until(lambda: page.evaluate("document.activeElement.className") == "user-picture")
+
+
+def test_the_files_of_a_message_are_there_when_it_is_edited(page, app):
+    # They went along unseen, and there was no way to leave one out.
+    gw, _workspace = app
+    attach(page, "wrong.txt", b"the wrong one")
+    attach(page, "right.txt", b"the right one")
+    say(page, "read these")
+    assert "the wrong one" in str(gw.engine.client.requests[-1][-1]["content"])
+
+    page.hover(".msg-row.user")
+    page.click('[data-act="edit"]')
+    chips = page.locator(".msg-row.editing .attach-chip")
+    assert until(lambda: chips.count() == 2)
+    chips.filter(has_text="wrong.txt").get_by_role("button").click()
+    assert page.evaluate("document.activeElement.className") == "edit-area"
+    page.keyboard.type(" again")
+    page.keyboard.press("Enter")
+    assert until(lambda: len(gw.engine.client.requests) == 2 and not busy(page))
+
+    assert rows(page)[0] == "read these again"
+    said = str(gw.engine.client.requests[-1][-1]["content"])
+    assert "the right one" in said and "the wrong one" not in said
+    assert page.inner_text(".msg-row.user .user-attachments") == "right.txt"
+
+
+def test_the_pencil_on_the_question_being_answered_stops_the_answer(page, app):
+    # It said to wait for the reply to end. What it means is: stop, I want to ask it differently.
+    gw, _workspace = app
+    say(page, "slow", wait=False)
+    assert until(lambda: "word3" in page.inner_text("#log"))
+    page.hover(".msg-row.user")
+    page.click('[data-act="edit"]')
+    page.wait_for_selector(".edit-area:focus")
+    assert not busy(page)
+    page.keyboard.press("Control+a")
+    page.keyboard.type("hello")
+    page.keyboard.press("Enter")
+    if page.is_visible("#confirmModal"):
+        page.click("#confirmOk")
+    assert until(lambda: rows(page) == ["hello", "re: hello"] and not busy(page))
 
 
 def test_a_message_too_long_for_the_model_is_asked_about_first(page, app):
@@ -570,6 +682,10 @@ def test_dictation_follows_the_browser_language_and_ends_with_the_message(app):
         page.evaluate("heard.say('merhaba dünya')")
         assert until(lambda: rows(page) == ["merhaba", "re: merhaba"])
         assert page.input_value("#input") == ""
+        # "Microphone access was denied." didn't say what to do about it.
+        page.evaluate("heard.onerror({error: 'not-allowed'})")
+        said = page.locator("#appToast.show")
+        sync_api.expect(said).to_contain_text("You can allow it in your browser")
         browser.close()
 
 
@@ -647,3 +763,26 @@ def test_a_link_from_another_program_lands_in_the_message(page) -> None:
     drop("#log", "text/plain", text="this page?")
     assert page.input_value("#input") == "What is on this page?"
     assert len(page.context.pages) == 1
+
+
+PASTE = """([html, text, name]) => {
+  const what = new DataTransfer();
+  if (html) what.setData('text/html', html);
+  if (text) what.setData('text/plain', text);
+  what.items.add(new File([new Uint8Array([137, 80, 78, 71])], name, {type: 'image/png'}));
+  const event = new ClipboardEvent('paste', {clipboardData: what, bubbles: true, cancelable: true});
+  document.querySelector('#input').dispatchEvent(event);
+  return event.defaultPrevented; // or else the browser puts the words in
+}"""
+
+
+def test_a_table_from_excel_is_pasted_as_its_words(page) -> None:
+    """Excel and Word put a picture of what was copied beside its words. The picture was taken, which
+    most models on a computer of one's own can't see."""
+    cells = ["<table><tr><td>Rent</td><td>900</td></tr></table>", "Rent\t900", "image.png"]
+    assert page.evaluate(PASTE, cells) is False
+    assert page.query_selector(".attach-chip") is None
+    # A picture copied from a page brings its address and no words, and a file its name.
+    assert page.evaluate(PASTE, ['<img src="https://example.com/cat.png">', "", "image.png"])
+    assert page.evaluate(PASTE, ["", "cat.png", "cat.png"])
+    until(lambda: len(page.query_selector_all("#attachBar .attach-chip")) == 2)

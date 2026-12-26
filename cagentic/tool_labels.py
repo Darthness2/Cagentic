@@ -293,6 +293,17 @@ _DID: dict[str, tuple[str, str]] = {
 }
 
 
+# What went on in the background and has ended is a step of its own, though nothing was called.
+# The last two are for the line over several steps.
+HELPER_ENDED = ("A helper finished", "{n} helpers finished")
+HELPER_UNFINISHED = ("A helper didn\u2019t finish", "{n} helpers didn\u2019t finish")
+COMMAND_ENDED = (
+    "Ran in the background",
+    "Ran a command in the background",
+    "Ran {n} commands in the background",
+)
+
+
 def activity_pair(name: str) -> tuple[str, str]:
     """How a finished step is told in the line over all of them: one, and `{n}` of them."""
     return _DID.get(str(name or "").strip()) or label_pair(name)
@@ -458,8 +469,8 @@ _ASKS: dict[str, str] = {
     "set_workspace": "Change the working folder",
     "config_set": "Change a setting",
     "mcp_call": "Use a connected tool",
-    "agent_call": "Start a helper agent",
-    "agent_call_async": "Start a helper agent",
+    "agent_call": "Ask a helper",
+    "agent_call_async": "Start a helper",
 }
 
 # "Deleted a goal" is asked as "Delete a goal". It used to be "Use goal delete".
@@ -516,6 +527,8 @@ _ASK_TITLES: dict[str, str] = {
     "note_delete": "Delete this note?",
     "git_commit": "Commit this to git?",
     "exit_plan_mode": "Start on this plan?",
+    "agent_call": "Start a helper for this?",
+    "agent_call_async": "Start a helper for this in the background?",
 }
 
 

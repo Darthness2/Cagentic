@@ -595,7 +595,7 @@ class TestWhatAPromptShows(unittest.TestCase):
             ("powershell", {"command": "Remove-Item x"}, "Remove-Item x"),
             ("config_set", {"key": "yolo", "value": True}, "value: true"),
             ("git_commit", {"message": "Fix it", "all": True}, "message: Fix it"),
-            ("mcp_call", {"server": "s", "tool": "t", "arguments": {"a": 1}}, '{"a": 1}'),
+            ("mcp_call", {"server": "s", "tool": "t", "arguments": {"a": 1}}, "t in s\n\na: 1"),
             ("exit_plan_mode", {"plan": "1. Delete it"}, "1. Delete it"),
         ):
             with self.subTest(name=name):

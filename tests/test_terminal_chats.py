@@ -114,7 +114,7 @@ def test_the_app_opens_a_chat_of_the_terminal_in_its_folder(folders, monkeypatch
     monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
     app = gateway_module.Gateway(_agent(two), {}, port=0)
     app.load_chat(sessions.list_all()[0]["id"])
-    assert app.agent.state.workspace == one
+    assert app.engine.state.workspace == one
 
 
 def test_a_chat_goes_on_with_its_own_model(folders, monkeypatch, capsys):

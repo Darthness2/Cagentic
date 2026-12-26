@@ -337,14 +337,12 @@ def show(models: list[Model], current: str = "") -> list[str]:
     return [m.spec for m in models]
 
 
-def _wake_magnitude(model: Model) -> None:
+def _wake_magnitude() -> None:
     with terminal_models.busy("starting Magnitude, which runs this model"):
         running = magnitude.engine.ensure()
     if not running:
-        raise Unusable(
-            f"Magnitude, which runs {model.name}, didn't start.",
-            in_chat="try again in a minute, or pick another model",
-        )
+        # It knows why, such as another program at its port.
+        raise Unusable(magnitude.engine.trouble)
 
 
 # --------------------------------------------------------------------- naming one ----
@@ -447,7 +445,7 @@ def resolve(
     if wake and parse_model(found[0].spec)[0] == "ollama" and trouble:
         raise trouble  # the list is an earlier one, and nothing runs the model
     if wake and local_models.is_big(found[0].spec):
-        _wake_magnitude(found[0])
+        _wake_magnitude()
     return found[0]
 
 
@@ -655,7 +653,7 @@ def choose(
         raise trouble
     if first and len(usable) == 1:
         if local_models.is_big(usable[0].spec):
-            _wake_magnitude(usable[0])
+            _wake_magnitude()
         ui.info(f"Using {usable[0].name}, the only model here.")
         return usable[0]
     print()

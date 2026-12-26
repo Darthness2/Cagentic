@@ -39,7 +39,7 @@ def test_connection_and_settings_failures_are_visible() -> None:
     assert 'id="settingsStatus"' in _HTML
     assert "setConnectionState('offline'" in _JS
     assert "showBootState('error',e)" in _JS
-    assert "Settings could not be saved" in _JS
+    assert "Couldn’t save your settings" in _JS
 
 
 def test_streaming_markdown_is_painted_on_a_timer_not_per_delta() -> None:
@@ -76,12 +76,14 @@ def test_user_facing_messages_hide_internal_upload_paths() -> None:
 
 
 def test_streams_require_a_terminal_event_and_keep_handler_failures_visible() -> None:
-    assert "if(!ended) throw new Error('Response stream ended before completion.')" in _JS
+    # Without its last event a reply isn't over: the page asks for the rest of it.
+    assert "if(chunk.done) throw new Error('The connection was cut.')" in _JS
+    assert "if(event.kind==='end'){" in _JS
     assert "onEvent(event);" in _JS
     assert "try{onEvent" not in _JS
     # Only a step that starts over drops what it had shown; other warnings leave the reply alone.
     assert "if(d.restart){ live.retrying=true;" in _JS
-    assert "return {hadError,errorText,refused}" in _JS
+    assert "out={ok:true,errorText:'',refused:false,undone:false}" in _JS
 
 
 def test_boot_gates_conversation_actions_and_restores_unsent_drafts() -> None:
@@ -91,22 +93,26 @@ def test_boot_gates_conversation_actions_and_restores_unsent_drafts() -> None:
     assert "if(state.busy||!state.bootReady) return;" in _JS
     assert "if(!state.bootReady) return;" in _JS
     assert "restoreComposerDraft(text,presentation)" in _JS
-    assert "Your draft was restored" in _JS
+    assert "Couldn’t send your message. " in _JS
 
 
-def test_new_chat_is_serialized_and_stops_an_active_turn_first() -> None:
+def test_new_chat_is_serialized_and_stops_nothing() -> None:
     assert "creatingChat: false" in _JS
     assert "if(!state.bootReady||state.creatingChat) return" in _JS
-    assert "await abortGeneration({announce:false,refresh:false})" in _JS
-    assert "e&&e.status===409" in _JS
+    # It ended the reply in the chat that was open, and waited for that.
+    for opens in ("newChat()", "loadChat(id)", "deleteChat(id)", "setCurrent(cur)"):
+        body = _JS[_JS.index(f"function {opens}") :]
+        assert "abort" not in body[: body.index("\n}\n")]
 
 
 def test_rejected_busy_send_restores_the_draft_and_optimistic_bubble() -> None:
     send = _JS[_JS.index("async function send(") : _JS.index("// ---- ATTACHMENTS")]
-    assert "detail=String((await res.json()).error||'')" in send
+    assert "no=await res.json()" in send
     assert "removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation)" in send
-    assert "Your message was not sent and your draft was restored" in send
-    assert "if(outcome.hadError)" in send
+    assert "Couldn’t send your message. " in send
+    # Another window's reply is what it has to wait for: then it waits above the box.
+    assert "if(no.code==='busy'" in send
+    assert "if(outcome.refused)" in send
     assert "await reconcileCurrent" in send
 
 

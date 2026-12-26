@@ -38,7 +38,8 @@ publishes a release.
 - **The dot beside the model is about the model:** green when it is in memory, hollow when it
   isn't, red when it is gone or its engine is off. It used to be green in all three cases.
 - **One readable name everywhere.** "Qwen4 35B A3B", not "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-
-  Q4_K_M" on one screen and "Qwen4-35B-A3B" on another. The exact tag is in the tooltip.
+  Q4_K_M" on one screen and "Qwen4-35B-A3B" on another. The exact tag is in the tooltip. Who packed
+  it ("bartowski") is only said where two would read the same.
 - **The speed under a reply is the model's.** It divided by loading and reading too, so a model
   that writes 28 tokens a second showed 3. The line also names the model that wrote the reply, and
   it is still there when a chat is opened again.
@@ -54,7 +55,33 @@ publishes a release.
   same question, download the missing model, lower the context length, change the key, continue, or
   try again. It ended with a sentence about where to go in Settings, and the message had to be sent
   once more by hand.
+- **A picture for a model that can't see pictures says so before you send it**, with a button to the
+  models that can. If it was sent already, the same button asks your question again there. The model
+  menu and the Models window name the ones that see pictures.
 - Ollama's cloud models have their own heading in the menu. They stood under "On this computer".
+- Buttons and states use the same words: Load and "Loaded", Unload and "Unloading…". It said "In
+  memory" and "Freeing its memory…".
+- **A message goes to the model you have just chosen,** however fast you type. It could still go to the
+  one before. If the chosen model can't be had, the message comes back to the box and goes to nobody.
+- **The top of the window follows the model during a chat too.** It says at once when Ollama stops, and
+  "Waiting for Ollama to answer" with what helps when it hangs. It went on saying "Loading".
+- **A model that can't be loaded comes with the step that helps:** a lower context length, room in
+  memory, starting the engine, or a fresh download of a file that is damaged.
+- **Two big models no longer load at the same time,** one in Ollama and one in Magnitude, on a
+  computer that has room for one. The second says what it waits for, and a model that another program
+  pushed out is loaded again.
+- **Cancel and Unload always end it.** Pressed twice, or just as the model had loaded, they left the
+  chat waiting for ever.
+- **Quitting frees the models that only Cagentic used.** One that another program is using stays, and
+  so does one that is to stay "Until Ollama quits". Closing the terminal took the app's model away.
+- **New chats start with the model you chose last.** Opening an old chat no longer changes that, and
+  "Default model" in Settings no longer switches a chat that has begun.
+- "About 40 s" beside a loading model is learned only from loads that were finished.
+- The arrow keys, Page Up and Down, Home and End work in the model menu and under Installed, and long
+  lists follow your typing two to three times faster.
+- A longer context length is only advised for models that can have one.
+- **What didn't work is said in one way:** "Couldn't delete the chat. Another program is using its
+  file. Try again in a moment." Some of these sentences were about a gateway or an event stream.
 
 ### One look
 
@@ -62,7 +89,12 @@ publishes a release.
   "/" were four designs, and buttons came in three sizes. Dialogs open and close without a flash.
 - **The title of a chat makes room for the model's name.** With a long name the two were written on
   top of each other.
+- **Notices stand in the top line** of the chat or the dialog. "Saved" and the rest came up over your
+  question, or across the line under a dialog's title. "Gemma 3 12B is ready" appears only after a
+  wait of ten seconds or more, and not while you write or a reply is coming.
 - The search window (Ctrl+K) leaves the chat behind it readable.
+- **The app works as narrow as Chrome's side panel.** Names of models have room there, and why a step
+  didn't work can be read to the end.
 - A notice stays as long as it takes to read and while the pointer is on it, and a click puts it
   away. It stands over what it is about.
 
@@ -152,7 +184,8 @@ publishes a release.
   Paste and spelling, Ctrl and +, - or 0 change the size of the text, and nothing leads back to the
   start screen.
 - **The tray icon is there after signing in,** sharp, and never in the way of a shutdown.
-- Start when I sign in agrees with the switch in Windows' Task Manager.
+- Start when I sign in agrees with the switch in Windows' Task Manager, and works on an account where
+  nothing has started by itself before. There it did nothing.
 - **An update can be cancelled and tried again,** keeps your choices, and is not blocked by an app in
   the tray. Uninstalling closes the app first.
 - A PC without WebView2 gets a sentence and a link instead of a white window, and the version from the
@@ -186,6 +219,13 @@ publishes a release.
   of choices. "Not sandboxed" is said once, not under every command.
 - `cagentic -p "…" > file` writes the answer and nothing else.
 - `/rewind`, `/delete` and `/resume` mean the chat you see, and deleting asks first.
+- **`/load` and `/unload` are there,** and a message says that its model is being loaded, how big it is,
+  and that Ctrl-C stops it.
+- **`/pull` says before the download** that a model can't chat or that your Ollama can't run it, and
+  shows what a name could have been that doesn't exist.
+- What didn't work says what to type. It named pages of the app's settings.
+- `/set model`, `/set host` and `cagentic --setup` look at the model before they save it, and
+  `cagentic --doctor` checks the one you chose.
 
 ### Reading a reply
 
@@ -200,6 +240,18 @@ publishes a release.
   can be told apart, numbers that line up in tables, and no jump when the reply is done.
 - The Copy button of long code stays in view, and a long web address no longer runs out of the
   column.
+- **A copied reply keeps its formatting.** A table arrives in Word, a mail or Notion as a table, not
+  as bars and dashes, and what you copy with the mouse no longer brings the app's colors along.
+- **Files and pictures you sent can be opened again** with a click, a picture in the full window.
+- H<sub>2</sub>O, x<sup>2</sup> and <kbd>Ctrl</kbd> are shown as meant when a model writes them in
+  HTML. The tags stood in the text.
+- **In code, words like `def` and `return` stand out,** and so do numbers like `0x8769`. They looked
+  like everything else, and names of functions were gray. Output without a language has no empty bar
+  over it any more, and ticked lists have the app's own boxes.
+- "This reply was stopped" stands under the last words, not under Copy and Regenerate. If it had only
+  been thinking, there is "Try again".
+- In a chat of more than 320 messages, sending one made the page go far back and race down again.
+  What went from the top is behind "Show earlier messages", and is found by Ctrl F as well.
 
 ### Without a model yet
 
@@ -207,9 +259,19 @@ publishes a release.
   button, a smaller one to start with if that is a big download, and how far it is. It used to lead
   to a window with four tabs.
 - **Write your first message while the model downloads.** It waits and is sent when the model is
-  ready, and the model is chosen by itself.
+  ready, and the model is chosen by itself. The top of the window names it and says how far it is,
+  instead of "Choose a model". A message written before there is any model waits in the same place;
+  Enter seemed to do nothing.
+- **"Use ChatGPT or Claude instead" opens the place where the key goes.** It opened a page that asked
+  for Ollama again. After the key you choose a model, with the newest first, and Ollama is not
+  asked for any more.
 - The start screen offers what helps: getting Ollama when it isn't there, and trying again when it is
   installed or on another computer but doesn't answer. It offered the download for all three.
+- **An Ollama you install while Cagentic is open is found and started.** Cagentic went on saying that it
+  was missing. On a Mac it says that Ollama is waiting for your password, and an Ollama from
+  Homebrew is found.
+- The first screen shows every model that is on its way, and keeps a smaller one on offer while a big
+  one downloads.
 
 ### Finding and downloading models
 
@@ -221,23 +283,45 @@ publishes a release.
 - **When it is done, one button starts using it,** also from the message that says so. A download
   you stop is gone from the list at once, and past one gigabyte Cancel asks first.
 - Installed is a plain list: name, size, and Use. Loading, deleting, the model's page and its
-  exact name are behind "⋮". It can be sorted by age, size or name.
+  exact name are behind "⋮". It can be sorted by age, size or name. The space models take up is said
+  without the cloud models, which take none.
+- "Models up to about 9.4 GB run well here, some kinds up to 55 GB" says in one line what this
+  computer is good for.
 - Each tab comes back as you left it, with your search and the model you had open.
 - Installed no longer turns into a list of search results when a slow search is answered after you
   have gone there.
 - Searching Hugging Face for "qwen3 8b" puts Qwen3 8B first, not whatever is trending.
 - A name that isn't in Ollama's list leads to Hugging Face, and an empty list to what runs well here.
 - On a small window an opened model takes the place of the list, and Esc goes back to it.
+- **"Runs well", "Too big" and "Can't run yet" stand in the list,** before you open a model, also where
+  its name says nothing about its size. A size you can't use is no longer the one suggested.
+- Uploads that aren't a model by themselves, such as one cut into layers for another program, are no
+  longer offered.
+- **When Hugging Face is slow or limits how often you may ask, the window says so.** A search asked
+  again with every letter, and held up everything else, a message too.
+- The time left of a download no longer jumps about, "Try now" works while nothing is coming in, and
+  suggested models no longer promise a speed your computer doesn't reach.
+- **Cancel removes the half model wherever your models are,** on another drive as well. Where Cagentic
+  can't reach the files, with Ollama in Docker or on another computer, it no longer says that nothing
+  was kept.
+- Names are understood as they are copied: with a full stop, or from a command in a Windows window.
 
 ### Writing messages
 
 - **Several messages can wait for a reply**, each with Edit and Don't send. The second used to
   replace the first without a word. They can have files too.
-- **Send stays available while a reply is written:** it appears beside Stop as soon as you type.
+- **Send stays available while a reply is written:** it appears beside Stop as soon as you type, in
+  its usual place. Stop stood there, so a click on Send ended the reply.
 - Stop puts a waiting message back into the box, and leaving the chat keeps it as a draft.
-- The message box grows to two fifths of the window, and a long message you sent folds.
+- The message box grows to two fifths of the window, and a long message you sent folds. **Several
+  lines have the whole width of the box,** with the buttons under them.
 - Opening a chat puts the cursor in the message box. Esc in the two "⋮" menus closes the menu
   without also stopping the reply. Enter waits for a file that is still uploading.
+- **What you copy in Excel or Word is pasted as text.** Both put a picture of it beside the words, and
+  the picture was attached.
+- A microphone that isn't allowed says where to allow it, instead of "Microphone access was denied."
+- Shortcuts work with Caps Lock on. Ctrl+Shift+M listened to the microphone instead of opening the
+  model menu.
 - The first screen suggests things anybody would ask.
 - "Older messages condensed" no longer appears in new chats where nothing was condensed.
 - The sidebar has one left edge, and the first line of code blocks is no longer indented.
@@ -248,13 +332,20 @@ publishes a release.
 - A message that Cagentic refused, because it had been restarted, is still there after Reload.
 - **What you type lands in the message box**, wherever you clicked last. After a click on a reply or
   on an empty spot the letters went nowhere. Page Up, Page Down and Ctrl+Home and End move the chat.
+- **Editing a message shows its files,** each with a way to leave it out. They went along unseen.
+- Edit works on the question being answered: it stops the answer first. It told you to wait.
 - "/" anywhere opens the list of commands.
 
 ### Finding a chat
 
-- **One search instead of two.** "Search chats" in the sidebar and Ctrl+K open the same window. It
-  finds chats by name and by what was said in them, models and actions, and shows when each chat
-  was last used. The box in the sidebar and that window used to find different things.
+- **One search instead of two.** "Search" in the sidebar and Ctrl K open the same window. It finds
+  chats by name and by what was said in them, and shows when each was last used. The box in the
+  sidebar and that window used to find different things.
+- **It finds the rest of the app too:** projects, models, actions for the open chat, and every
+  setting, also by other words for it ("font" finds Text size), and it opens right there. One slip
+  in a word is forgiven, and what comes closest stands under "Close matches".
+- **Ctrl F finds in the open chat.** It counts what it found, goes from one to the next with Enter
+  or F3, opens a folded thought or step that holds a match, and gives the cursor back at the end.
 - What was found in messages is added at the end, so nothing moves under the pointer, and Enter
   waits for it when nothing else matches.
 - Letters typed right after Ctrl+K all arrive. The first ones could get lost, and Enter then opened
@@ -265,7 +356,10 @@ publishes a release.
 - A project's chats are indented under it, with "New chat" one click away, and opening one from
   the search opens its project in the list.
 - More chats fit in the list, above all in a small window, which had the tallest rows.
-- Renaming selects the old name, and a new project says what a project is for.
+- **A chat or project is renamed right where its name stands,** with a double click, F2, or a click
+  on the title at the top. It took a window over the whole app.
+- A new project says what a project is for.
+- Shortcuts are written one way everywhere, "Ctrl Shift O", and "⌘ ⇧ O" on a Mac.
 - Weekdays and months are in English like the rest of the app, also on a German or Turkish computer.
 
 ### Projects
@@ -277,7 +371,14 @@ publishes a release.
   the project, and a click on it opens its settings.
 - **The sidebar stays as you left it.** What you folded is remembered, and projects are ordered by
   their last message. They changed places when one was renamed, and not when it was used.
-- A name that is cut off in the sidebar is shown whole when the pointer rests on it.
+- A new chat in a project could vanish from the list, and a new name turn back into the old one,
+  when an answer came in late.
+- **No two projects have the same name.** The window says so and keeps what you typed. "Add to
+  project" lists them in the order of the sidebar, and the arrow keys go through them.
+- **Names in the sidebar have the whole row.** Room was kept for buttons that only show under the
+  pointer. A name that is still cut off is shown whole when the pointer rests on it.
+- In a long list of chats the month stays at the top while you scroll, and the open chat no longer
+  looks the same as the one under the pointer.
 
 ### Settings
 
@@ -295,6 +396,7 @@ publishes a release.
   reminders and routines, and backups were kept for the last seven days you opened the app, which
   can be months. Now they go after 7 days, and a deleted chat is taken out of the file as well.
 - Every change says "Saved". Appearance, the voice and the send key changed without a word.
+- About says how an update is going in a sentence. The version stood there twice.
 - Notifications has a button that switches Reminders on when it is off, instead of a sentence about
   it. Devices is there when there is one.
 - **Every section is in reach in a small window.** The list became a row that was cut off after
@@ -307,6 +409,12 @@ publishes a release.
 - Tuning has one "Reset this page" button, and names the model as the rest of the app does. A model
   that Magnitude runs is no longer called a cloud model there.
 - Models says when Ollama isn't running, with a button to start it. It said "No models found".
+- **An OpenAI or Anthropic key says what is known about it:** it works, it was refused, no credit is
+  left, or the service can't be reached. Without internet a made-up key counted as connected, and a
+  right one as copied wrong. Key and address are saved together, so a key can't go to the wrong company.
+- LM Studio, OpenRouter and others that stand in OpenAI's place are called by their own name.
+- **Tuning says when a context length needs more memory than this computer has,** before a load fails.
+  Scrolling no longer changes the number you clicked last, and 0,7 is read as 0.7.
 
 ### One place for all local models
 
@@ -319,6 +427,12 @@ publishes a release.
 - For this PC suggests bigger models that should run on this computer, beside the usual ones.
 - If Magnitude can't run a model but Ollama can, the download moves to Ollama by itself.
 - A model that is in Ollama's folder is listed once, not once per engine.
+- **Load and Unload react at once for them too,** and say what a load waits for, how big the model is
+  and how long it has been loading.
+- **When such a model crashes, runs out of memory or is gone, the reply says so** in plain words, with a
+  way out, and Magnitude comes back by itself. If it can't start, Cagentic says why, and the next
+  download of a big model repairs it.
+- Pictures reach the models of Magnitude that can see them.
 
 ### Deleting models
 
@@ -328,6 +442,12 @@ publishes a release.
   this computer, never to a cloud model, or to none if it was the last.
 - Deleting a model that is still in memory frees it first.
 - A chat whose model was deleted opens with the selected model instead of a missing one.
+- **The question says which model answers next:** the one in memory, else the one used last, else the
+  best that runs well here. It was the newest, even one too big for this computer.
+- The chat of a deleted model, or of a service whose key you removed, says who answers instead, and
+  goes back to its own model when that is there again.
+- Deleting starts Ollama if it is off. If it doesn't answer, that is said after five seconds, and
+  nothing is deleted behind your back later.
 
 ## 0.7.0 — 2026-12-24
 

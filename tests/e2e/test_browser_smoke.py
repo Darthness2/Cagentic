@@ -253,7 +253,11 @@ def test_a_model_that_mentions_the_tags_does_not_think_out_loud(page, ask):
     def check() -> None:
         row = pg.query_selector_all(".msg-row.assistant")[-1]
         said = row.query_selector(".msg-body").inner_text().strip()
-        assert said == ("Hello! <b>How</b> can I help?" if ask == "quote the rules" else "Hello!")
+        # The model writes "<b>How</b>", which is another tag and means bold.
+        assert said == ("Hello! How can I help?" if ask == "quote the rules" else "Hello!")
+        assert [b.inner_text() for b in row.query_selector_all(".msg-body b")] == (
+            ["How"] if ask == "quote the rules" else []
+        )
         thought = row.query_selector(".think-body").text_content()
         # An engine that cut at the tag swallowed the tag; everything around it is there.
         assert thought.replace("</think>", "") == QUOTED_RULE.replace("</think>", "")
@@ -360,6 +364,37 @@ def test_every_settings_section_is_in_reach_in_a_small_window(page):
     assert errors == []
 
 
+def test_the_page_works_as_narrow_as_chromes_side_panel(page):
+    # The extension shows the whole app there. The chat's menu had fallen out of the top line, the
+    # buttons under an edited question had no words, and a tab of the Models window was out of sight.
+    pg, errors = page
+    pg.set_viewport_size({"width": 360, "height": 740})
+    send(pg, "hi")
+    pg.wait_for_selector(".msg-row.assistant [data-act=regen]")
+
+    def inside(inner, around: str) -> bool:
+        # Both in one look: a window grows a little while it opens.
+        return inner.evaluate(
+            "(n, around) => { const a = n.getBoundingClientRect(),"
+            " b = n.closest(around).getBoundingClientRect(); return a.width > 0 && b.left <= a.left"
+            " && a.right <= b.right && b.top <= a.top && a.bottom <= b.bottom; }",
+            around,
+        )
+
+    assert inside(pg.locator("#headerMenuBtn"), ".hud-header")
+    name = pg.locator("#msName")
+    assert name.evaluate("n => n.scrollWidth <= n.clientWidth"), "there is room for the whole name"
+    pg.locator(".msg-row.user [data-act=edit]").click()
+    for word in ("Cancel", "Send"):
+        words = pg.locator(".msg-act-btn span", has_text=word)
+        assert words.bounding_box()["width"] > 20
+    pg.keyboard.press("Escape")
+    pg.evaluate("() => openModels('installed')")
+    for tab in pg.locator(".mb-tab").all():
+        assert inside(tab, ".mb-tabs"), tab.text_content()
+    assert errors == []
+
+
 def test_a_cloud_key_leads_to_a_model_or_says_what_is_wrong_with_it(page, app, monkeypatch):
     # A refused key said "Check the…" in small gray letters, cut off, and after a good one the
     # person was left in Settings with no model chosen.
@@ -383,6 +418,11 @@ def test_a_cloud_key_leads_to_a_model_or_says_what_is_wrong_with_it(page, app, m
     pg.reload()
     pg.click(".qcard:has-text('Use ChatGPT or Claude')")
     pg.wait_for_selector("#setOpenaiKey:focus")
+    # The same words on the start screen lead here too, once (see DesktopApp.skip_setup). The page
+    # asked for Ollama again, and had this as its last line.
+    pg.goto(pg.url.split("?")[0] + "?shell=desktop&open=keys")
+    pg.wait_for_selector("#setOpenaiKey:focus")
+    assert pg.url.endswith("?shell=desktop")
     pg.keyboard.type("sk-half-a-k")
     pg.keyboard.press("Enter")
     pg.wait_for_selector("[data-provider=openai] .st-problem:has-text('Copy it again, all of it')")
@@ -667,7 +707,7 @@ def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) ->
     button.click()
     sync_api.expect(button).to_have_text("Cancel")
     sync_api.expect(button).to_have_text("Unload")
-    sync_api.expect(pg.locator("#mmList .mem-detail").first).to_contain_text("In memory · 6 GB")
+    sync_api.expect(pg.locator("#mmList .mem-detail").first).to_contain_text("Loaded · 6 GB")
     # Pressing Load is not choosing the model: the menu stays open.
     sync_api.expect(pg.locator("#modelMenu")).to_be_visible()
     # One model in memory has its own Unload; "Unload all" is for two or more.
@@ -713,12 +753,12 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     monkeypatch.setattr(engine, "act", act)
     monkeypatch.setattr(engine, "delete", lambda _model: shown.clear())
     monkeypatch.setattr(engine, "discard", lambda _model: True)
-    pick = {"id": big, "name": "Big <b>model</b>", "size": 22 * 1024**3, "desc": "", "speed": 12.3}
+    pick = {"id": big, "name": "Big <b>model</b>", "size": 22 * 1024**3, "desc": "Quick."}
     monkeypatch.setattr(engine, "picks", lambda: [pick])
 
     pg.click("#sidebarModelsBtn")
     card = pg.locator(".mb-pick", has_text="Big <b>70B A3B")
-    sync_api.expect(card).to_contain_text("Up to 12.3 tokens a second")
+    sync_api.expect(card).to_contain_text("Quick.")
     assert pg.locator(".mb-tab").count() == 4
     # The first one brings the program that runs it, and says so before installing anything.
     card.get_by_role("button", name="Download").click()
@@ -735,7 +775,7 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     listed.locator("[data-dots]").click()
     pg.click("#ctxMenu >> text=Load into memory")
     sync_api.expect(listed.locator("[data-mem]")).to_have_text("Unload")
-    sync_api.expect(listed).to_contain_text("In memory · 6 GB")
+    sync_api.expect(listed).to_contain_text("Loaded · 6 GB")
     listed.locator("[data-mem]").click()
     sync_api.expect(listed.locator("[data-mem]")).to_be_hidden()
     listed.locator("[data-dots]").click()
@@ -851,9 +891,9 @@ def test_the_selected_model_can_be_deleted_while_idle(page, app, monkeypatch):
     pg.click("#modelsModal [id$=Close]")
     pg.fill("#input", "hello")
     pg.keyboard.press("Enter")
-    # Sending without a model leads to the one suggested above, and the message stays in the box.
+    # Sending without a model leads to the one suggested above, and the message waits for it.
     pg.wait_for_selector("#firstModel [data-pull]:focus")
-    assert pg.input_value("#input") == "hello"
+    assert pg.inner_text("#queueBox").split("\n\n") == ["Sent when you have a model", "hello"]
     _shot(pg, "no-model")
     pg.click("#modelSwitch")
     pg.wait_for_selector("#modelMenu:not(.hidden) >> text=No models yet")

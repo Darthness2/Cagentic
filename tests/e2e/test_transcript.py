@@ -161,7 +161,8 @@ CASES: dict[str, list[tuple]] = {
             "",
             "# Title\n\nSome **bold** and `a*b*c`.\n\n```py\nif x < 1:\n    go('é')\n```\n\n"
             "1. one\n\n2. two\n   - deeper\n\n| a | b |\n|--|--|\n| `x|y` | 2 |\n\n"
-            "<b>not bold</b>, \\(x^2\\)\n\n" + "\n\n".join(f"Line {i}." for i in range(40)),
+            "<b title='x'>not bold</b>, H<sub>2</sub>O, \\(x^2\\)\n\n"
+            + "\n\n".join(f"Line {i}." for i in range(40)),
             [],
         )
     ],
@@ -288,6 +289,20 @@ def test_a_chat_opened_again_looks_as_it_did(page, case) -> None:
     assert reloaded(page) == live
 
 
+@pytest.mark.parametrize("case", CASES)
+def test_a_reply_looks_the_same_to_a_window_that_came_halfway(app, page, case) -> None:
+    app[1].pace = 0.03
+    say(page, case)
+    for _ in range(3):
+        time.sleep(0.1)
+        page.reload()
+        page.wait_for_selector(".msg-row.user")
+    app[1].pace = 0.0
+    finish(page)
+    joined = page.evaluate(DUMP)
+    assert reloaded(page) == joined
+
+
 def test_every_call_of_one_message_gets_its_own_result(page) -> None:
     say(page, "together")
     finish(page)
@@ -329,11 +344,15 @@ def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> No
     until(lambda: "Reading them" in page.inner_text(".j-thread"))
     page.click("#stopBtn")
     page.wait_for_selector(".note-row")
-    assert page.inner_text(".note-row") == "This reply was stopped."
+    assert page.inner_text(".assistant-content > .note-row") == "This reply was stopped."
     until(lambda: not app[0].is_busy())
     after = reloaded(page)
     assert "Reading them" in after and "This reply was stopped." in after
     assert "Looked in" in after
+    # It ends the words above it. It stood under their Copy and Regenerate.
+    assert page.evaluate(
+        "document.querySelector('.assistant-content > .note-row.ending').nextElementSibling.className"
+    ).startswith("msg-actions")
 
 
 def test_a_pause_of_a_cloud_service_counts_down_and_leaves_nothing(app, page) -> None:
@@ -464,9 +483,7 @@ def test_what_is_written_already_stays_put_while_the_reply_goes_on(app, page) ->
     """The whole reply was drawn again for every piece of text: a selection vanished under the
     mouse, and Copy on a code block did nothing if the next piece came during the click."""
     app[1].pace = 0.03
-    page.evaluate(
-        "navigator.clipboard.writeText = t => { window.copied = t; return Promise.resolve(); }"
-    )
+    page.evaluate(KEEP_COPIES)
     say(page, "markdown")
     page.wait_for_selector(".msg-row.assistant ol")
     page.evaluate(
@@ -482,6 +499,57 @@ def test_what_is_written_already_stays_put_while_the_reply_goes_on(app, page) ->
     assert page.evaluate("window.copied") == "if x < 1:\n    go('é')"
     page.click(".msg-actions.reply button")
     until(lambda: page.evaluate("window.copied") == CASES["markdown"][0][1])
+
+
+# What is copied, as text and with its formatting, in place of the computer's own clipboard.
+KEEP_COPIES = """() => {
+  navigator.clipboard.writeText = async t => { window.copied = t; window.formatted = ''; };
+  navigator.clipboard.write = async ([item]) => {
+    window.copied = await (await item.getType('text/plain')).text();
+    window.formatted = await (await item.getType('text/html')).text();
+  };
+}"""
+# As copying with the mouse and Ctrl+C does it.
+COPY_SELECTION = """() => {
+  const event = new ClipboardEvent('copy', {clipboardData: new DataTransfer(), bubbles: true, cancelable: true});
+  (getSelection().focusNode.parentElement || document.body).dispatchEvent(event);
+  return ['text/plain', 'text/html'].map(type => event.clipboardData.getData(type));
+}"""
+
+
+def test_what_is_copied_keeps_its_formatting_and_nothing_of_the_page(app, page) -> None:
+    """A table arrived in Word as bars and dashes, and what was copied with the mouse as white
+    text on black, with the "Copy" of every code block in between."""
+    page.evaluate(KEEP_COPIES)
+    say(page, "markdown")
+    finish(page)
+    page.click(".msg-actions.reply button")
+    until(lambda: page.evaluate("window.copied") == CASES["markdown"][0][1])
+    reply = page.evaluate("window.formatted")
+    assert "<h1>Title</h1>" in reply and "<strong>bold</strong>" in reply
+    assert "<table" in reply and "H<sub>2</sub>O" in reply
+    assert "class=" not in reply and "color" not in reply and "Copy" not in reply
+
+    page.click("#headerMenuBtn")
+    page.click("#hmCopy")
+    until(lambda: page.evaluate("window.copied").startswith("You:\ncase markdown\n\nCagentic:\n"))
+    chat = page.evaluate("window.formatted")
+    assert chat.startswith("<p><b>You</b></p><p>case markdown</p><p><b>Cagentic</b></p><h1>")
+
+    # The first two rows of the table, picked with the mouse.
+    page.evaluate(
+        "() => { const rows = document.querySelectorAll('.msg-body tr');"
+        " getSelection().setBaseAndExtent(rows[0], 0, rows[1], rows[1].children.length); }"
+    )
+    text, picked = page.evaluate(COPY_SELECTION)
+    assert "x|y" in text
+    assert picked.startswith("<table") and picked.count("<tr>") == 2 and "class=" not in picked
+    # Of code only the text: its lines ran together elsewhere.
+    page.evaluate(
+        "() => getSelection().selectAllChildren(document.querySelector('.codeblock code'))"
+    )
+    text, picked = page.evaluate(COPY_SELECTION)
+    assert text.strip() == "if x < 1:\n    go('é')" and picked == ""
 
 
 def view(pg) -> dict:
@@ -653,6 +721,83 @@ def test_a_file_a_reply_wrote_stands_at_its_end(app, page, monkeypatch) -> None:
     (app[0].agent.state.workspace / "new.txt").unlink()
     page.locator(".made-files .made-file button").nth(0).click()
     page.wait_for_selector("#appToast.show:has-text('new.txt isn’t there any more.')")
+
+
+def test_the_dot_stays_at_the_end_of_the_text_in_a_chat_that_has_scrolled(app, page) -> None:
+    """It was laid out against the window and not the message, so it hung in the empty space below
+    the reply, as far down as the chat had scrolled."""
+    say(page, "plain")
+    finish(page)
+    app[1].pace = 0.3
+    page.fill("#input", "case plain")
+    page.press("#input", "Enter")
+    page.wait_for_selector(".cursor > :last-child")
+    until(lambda: view(page)["top"] > 50)
+    # Whatever belongs to the line being written, but isn't where that line is.
+    astray = page.evaluate(
+        """() => {
+          const ends = '.cursor > :last-child, .cursor > ol > li:last-child';
+          const line = [...document.querySelectorAll(ends)].pop(), at = line.getBoundingClientRect();
+          const all = log.getBoundingClientRect(), found = [];
+          for (let y = all.top + 1; y < all.bottom; y += 4) for (let x = all.left + 1; x < all.right; x += 4)
+            if ((y < at.top || y > at.bottom) && document.elementFromPoint(x, y) === line) found.push([x, y]);
+          return found; }"""
+    )
+    assert astray == []
+    app[1].pace = 0.0
+    finish(page)
+
+
+def test_the_line_under_the_header_goes_with_the_chat_it_belongs_to(page) -> None:
+    """With Windows' animations off, a chat that is emptied is at its top without having scrolled
+    there: the first screen kept the line that says there is more above."""
+    page.emulate_media(reduced_motion="reduce")
+    line = "() => document.querySelector('#app').classList.contains('scrolled')"
+    many = [{"role": r, "content": f"{r} {i}"} for i in range(20) for r in ("user", "assistant")]
+    page.evaluate("many => { clearLog(); drawSaved(many); scrollDown(true); }", many)
+    until(lambda: page.evaluate(line))
+    page.evaluate("newChat()")
+    page.wait_for_selector(".j-empty")
+    until(lambda: not page.evaluate(line))
+
+
+def test_sending_in_a_long_chat_does_not_race_through_it(page) -> None:
+    """The rows at the top go once there are more than 320. The place in the chat was noted after
+    that, and the height of what had gone was taken off once more: with every message sent, the
+    page went back thousands of pixels and ran down again."""
+    many = [{"role": r, "content": f"{r} {i}"} for i in range(200) for r in ("user", "assistant")]
+    page.evaluate("many => { clearLog(); drawSaved(many); }", many)
+    page.evaluate(
+        "() => { window.seen = []; (function look() { seen.push(gapBelow());"
+        " requestAnimationFrame(look); })(); }"
+    )
+    page.fill("#input", "case plain")
+    page.press("#input", "Enter")
+    page.wait_for_selector(".thread-trimmed", state="attached")
+    finish(page)
+    assert max(page.evaluate("seen")) < page.evaluate("log.clientHeight")
+    # What went from the top is one click away, and what is in view stays where it is.
+    until(lambda: page.evaluate("_glide.to === null"))
+    asked = page.locator(".msg-row.user", has_text="case plain")
+    where = asked.bounding_box()["y"]
+    page.evaluate("showEarlier()")
+    assert page.locator(".msg-row").first.inner_text().startswith("user 0")
+    assert abs(asked.bounding_box()["y"] - where) < 2
+
+
+def test_finding_in_a_long_chat_looks_through_all_of_it(page) -> None:
+    many = [{"role": r, "content": f"{r} {i}"} for i in range(200) for r in ("user", "assistant")]
+    page.evaluate("many => { clearLog(); drawSaved(many); }", many)
+    page.fill("#input", "case plain")
+    page.press("#input", "Enter")
+    page.wait_for_selector(".thread-trimmed", state="attached")
+    finish(page)
+    assert page.locator(".thread-trimmed button").inner_text() == "Show earlier messages"
+    assert page.locator(".msg-row").nth(0).get_attribute("class").split()[1] == "user"
+    page.keyboard.press("Control+f")
+    page.keyboard.type("assistant 3")
+    # 3, 30 to 39
+    until(lambda: page.inner_text("#findCount").endswith("of 11"))
 
 
 def test_a_long_chat_opens_whole(page) -> None:

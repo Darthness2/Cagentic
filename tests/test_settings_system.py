@@ -87,7 +87,7 @@ def test_settings_apply_as_they_change_with_no_save_button() -> None:
     failure = _JS[
         _JS.index("async function saveSetting(patch)") : _JS.index("function stAfterSave")
     ]
-    assert "Settings could not be saved" in failure
+    assert "Couldn’t save your settings" in failure
     assert "stFill()" in failure
 
 
@@ -200,6 +200,7 @@ def test_a_saved_key_is_never_sent_back(gw) -> None:
     assert secret not in json.dumps(result)
     assert secret not in json.dumps(gw.bootstrap())
     assert result["providers"]["openai"] == {
+        "name": "OpenAI",
         "configured": True,
         "has_key": True,
         "key_hint": "WXYZ",
@@ -210,6 +211,7 @@ def test_a_saved_key_is_never_sent_back(gw) -> None:
         "Check your internet connection.",
         "problem_field": "",
         "base_url": "https://api.openai.com/v1",
+        "at_home": False,
     }
     assert gw.config["providers"]["openai"]["api_key"] == secret
 
@@ -434,6 +436,9 @@ def test_what_a_message_found_out_about_the_key_is_what_settings_says(gw, cloud)
     assert gw.check_provider("openai")["providers"]["openai"]["status"] == "no_credit"
     assert gw.check_provider("openai")["providers"]["openai"]["models"] == 1
     assert reply(200) == "works"
+    # DeepSeek's words for it, "Payment Required" by its number.
+    assert reply(402, '{"error": {"message": "Insufficient Balance"}}') == "no_credit"
+    assert reply(200) == "works"
 
 
 def test_a_service_of_its_own_gets_its_own_key_and_no_other(gw, cloud) -> None:
@@ -516,6 +521,26 @@ def test_a_program_of_ones_own_needs_no_key(gw, cloud) -> None:
 
     row = gw.update_settings({"openai_base_url": ""})["providers"]["openai"]
     assert (row["configured"], row["problem"], row["models"]) == (False, "", 0)
+
+
+def test_a_service_in_openais_place_goes_by_its_own_name(gw, cloud) -> None:
+    # An LM Studio on the same desk was "OpenAI" in the menu, and its messages were "sent to
+    # OpenAI". A service whose key was missing said that OpenAI needed one.
+    def says(**address: str) -> tuple[str, bool, list[str]]:
+        row = gw.update_settings(address)["providers"]["openai"]
+        gw.set_model("openai:qwen/qwen3-8b")
+        groups = {g["id"]: g["label"] for g in gw.model_catalog()["groups"]}
+        assert groups.get("openai") in (row["name"], None)
+        return row["name"], row["at_home"], sorted(groups)
+
+    cloud["http://localhost:1234/v1/models"] = {"": _list("qwen/qwen3-8b")}
+    assert says(openai_base_url="localhost:1234/v1")[:2] == ("localhost:1234", True)
+    assert "openai" in says(openai_base_url="localhost:1234/v1")[2]
+    assert says(openai_base_url="https://router.example/v1")[:2] == ("router.example", False)
+    refused = gw.set_model("openai:qwen/qwen3-8b")["error"]
+    assert refused == "router.example needs an API key. Add it in Settings > Models."
+    assert says(openai_base_url="")[:2] == ("OpenAI", False)
+    assert gw.set_model("openai:gpt-5.6")["error"].startswith("OpenAI needs an API key.")
 
 
 @pytest.mark.parametrize(
@@ -674,7 +699,7 @@ def test_every_tool_off_means_none_not_the_defaults(gw) -> None:
     assert not gw.engine.learning_allowed()
 
     chat = _save_chat("own engine")
-    assert gw._session_actor(chat)["engine"].state.tool_groups == set()
+    assert gw._find_chat(chat).engine.state.tool_groups == set()
 
 
 def test_charts_have_one_switch_and_it_does_both_halves(gw, monkeypatch) -> None:
