@@ -10,6 +10,7 @@ the prompt an untouched install sends.
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -410,6 +411,23 @@ def test_a_key_is_checked_again_and_keeps_its_models_meanwhile(gw, cloud) -> Non
     assert "error" in gw.check_provider("magnitude")
     # Another key is another matter.
     assert gw.update_settings({"openai_api_key": "sk-other"})["providers"]["openai"]["models"] == 0
+
+
+def test_a_key_that_was_just_checked_is_not_asked_about_again(gw, monkeypatch) -> None:
+    # The list of models that is read after a check looked at the key once more by itself.
+    asked: list[str] = []
+
+    def ask(_client, provider, base):
+        asked.append(provider)
+        return providers._not_reached("OpenAI", base, Exception())
+
+    monkeypatch.setattr(providers, "_ask_cloud", ask)
+    gw.update_settings({"openai_api_key": "sk-good"})
+    before = set(threading.enumerate())
+    providers.look_again(gw.config)
+    for looking in set(threading.enumerate()) - before:
+        looking.join(5)
+    assert asked == ["openai"]
 
 
 def test_what_a_message_found_out_about_the_key_is_what_settings_says(gw, cloud) -> None:
