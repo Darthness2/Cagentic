@@ -82,11 +82,8 @@ def test_every_section_has_a_tab_and_a_pane() -> None:
 
 def test_settings_apply_as_they_change_with_no_save_button() -> None:
     assert 'id="saveSettings"' not in _HTML
-    assert "async function saveSetting(patch)" in _JS
     # A failed save puts the control back to what the gateway last confirmed.
-    failure = _JS[
-        _JS.index("async function saveSetting(patch)") : _JS.index("function stAfterSave")
-    ]
+    failure = _JS[_JS.index("async function saveSetting(") : _JS.index("function stAfterSave")]
     assert "Couldn’t save your settings" in failure
     assert "stFill()" in failure
 
