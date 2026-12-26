@@ -6141,6 +6141,10 @@ function applyTheme(t){
   const tiles=document.querySelector('.theme-tiles'); if(tiles&&typeof stSetRadio==='function') stSetRadio(tiles,t);
   keepLook('cagentic_theme',t);
 }
+// White on black is grey on paper. The choice itself stays as it is.
+let _themeOnScreen='';
+window.addEventListener('beforeprint',()=>{ _themeOnScreen=document.documentElement.dataset.theme; document.documentElement.dataset.theme='light'; });
+window.addEventListener('afterprint',()=>{ if(_themeOnScreen) document.documentElement.dataset.theme=_themeOnScreen; _themeOnScreen=''; });
 (function initTheme(){
   let saved='auto';
   try{ saved=localStorage.getItem('cagentic_theme')||'auto'; }catch(e){}

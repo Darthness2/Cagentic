@@ -3469,3 +3469,28 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
   .seg [role="radio"][aria-checked="true"], .theme-tile[aria-checked="true"] .tt-art { outline: 2px solid Highlight; outline-offset: -2px; }
   :is(.tt-art, .mb-fit, .mb-bar, .track) i, :is(.ctx-gauge, .ctx-bar) *, .ms-dot, .st-dot, .hdr-free-dot, .gateway-status-dot, .chat-mark { forced-color-adjust: none; }
 }
+/* -- On paper a chat is its messages, all of them. What came out was the window: one page, cut off below,
+   pale grey, with the message box on it. The page puts the light colours on for as long as it prints. */
+@media print {
+  @page { margin: 16mm 14mm; }
+  body > :not(#app), #app > :not(.main-area), .chat-stage > :not(.center-stack), .center-stack > :not(.chat-log),
+  .msg-actions, .msg-act-btn, .cb-copy, .pn-copy, .done-stats, .note-acts { display: none !important; }
+  html, body, #app, .main-area, .chat-stage, .center-stack, .chat-log {
+    display: block; position: static; width: auto; height: auto; min-height: 0; max-height: none; margin: 0; padding: 0;
+    overflow: visible; background: none; -webkit-mask-image: none; mask-image: none;
+  }
+  .j-thread { max-width: none; padding: 0; }
+  /* The soft end above the message box: it lay over the last line of the first sheet. */
+  .center-stack::after { content: none !important; }
+  .msg-row.user .bubble { border: 1px solid var(--border-h); }
+  .codeblock pre, .codeblock code { overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; }
+  /* Nobody can scroll to the last columns there: a wide table is written smaller, and breaks a word if it must. */
+  .md-table-wrap { overflow: visible; }
+  .md-table th, .md-table td { padding: 5px 6px; white-space: normal; }
+  .md-table:has(th:nth-child(8)) { font-size: .75em; }
+  .md-table:has(th:nth-child(8)) :is(th, td) { font-size: inherit; overflow-wrap: anywhere; }
+  /* Printers leave backgrounds out, and with them the tick of a done task and the bars of a chart. */
+  li.task > input, .card-slot, .card-slot * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .bubble, .card-slot, tr, img, svg { break-inside: avoid; }
+  h1, h2, h3, h4, .cb-head { break-after: avoid; }
+}

@@ -10,12 +10,14 @@ Skipped unless Playwright is installed, like test_browser_smoke.py.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import time
 
 import pytest
+from pypdf import PdfReader
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
@@ -924,6 +926,30 @@ def test_finding_in_a_long_chat_looks_through_all_of_it(page) -> None:
     page.keyboard.type("assistant 3")
     # 3, 30 to 39
     until(lambda: page.inner_text("#findCount").endswith("of 11"))
+
+
+def test_a_chat_is_printed_whole_and_black_on_white(page) -> None:
+    """Ctrl+P gave one page: the window as it stood, pale grey, with the message box on it."""
+    said = [{"role": "user", "content": "My opening question"}]
+    for n in range(30):
+        said.append({"role": "assistant", "content": f"Answer {n}. " + "Some more words. " * 60})
+    wide = "|" + "|".join(f"c{n}" for n in range(12)) + "|\n|" + "---|" * 12
+    said.append({"role": "assistant", "content": f"{wide}\n|" + "value|" * 11 + "lastcell|"})
+    page.evaluate("said => { clearLog(); drawSaved(said); applyTheme('dark'); }", said)
+    page.evaluate(
+        "() => addEventListener('beforeprint', () => { window._ink = getComputedStyle("
+        "document.querySelector('.msg-row.assistant')).color; })"
+    )
+    page.fill("#input", "not sent yet")
+
+    pages = [p.extract_text() for p in PdfReader(io.BytesIO(page.pdf(format="A4"))).pages]
+
+    text = "\n".join(pages)
+    assert len(pages) > 5
+    assert "My opening question" in pages[0] and "Answer 29." in text and "lastcell" in text
+    assert "not sent yet" not in text and "New chat" not in text
+    assert page.evaluate("window._ink") == "rgb(10, 10, 10)"
+    assert page.get_attribute("html", "data-theme") == "dark"  # as it was before
 
 
 def test_a_long_chat_opens_whole(page) -> None:
