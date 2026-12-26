@@ -4731,7 +4731,7 @@ window.addEventListener('focus',()=>{
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,chat:'',settled:null,wish:'',effort:'',why:'',sees:false};
+const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,chat:'',whose:{},settled:null,wish:'',effort:'',why:'',sees:false};
 const MM_GROUPS=['local','openai','anthropic'];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -5246,26 +5246,29 @@ function refreshModelMenu(){
 // header shows the choice at once. One made while another is on its way is sent after it, never
 // beside it, so that the last choice is the one that stands.
 async function chooseModel(spec){
-  const under=mm.switching; mm.wish=spec; mm.switching=true; mm.chat=''; setModelBadge();
+  const under=mm.switching; mm.wish=spec; mm.switching=true;
+  // It is for the chat that was clicked last, else for the one on screen, whichever is there when it is sent.
+  mm.whose=state.creatingChat?{}:_openingId?{chat:_openingId}:shownChat(); mm.chat=mm.whose.chat||''; setModelBadge();
   if(under) return null;
   let sent, model, error, later, done, here; mm.settled=new Promise(r=>{ done=r; });
   do{
-    // Chosen right after a click on another chat, it is for that one.
     while(state.creatingChat||_openingId) await new Promise(r=>setTimeout(r,30));
-    sent=mm.wish; error=null; here=shownChat(); mm.chat=here.chat;
+    sent=mm.wish; error=null; here=mm.whose.chat?mm.whose:shownChat(); mm.chat=here.chat;
     // What somebody chooses is also what their new chats begin with.
     try{ const r=await api('/api/model',{model:sent,...here}); model=state.settings.default_model=r.model; later=!!r.after_reply; setConnectionState('online'); }
     catch(e){ error=e; if(e.isNetworkError) setConnectionState('offline'); }
-  }while(mm.wish!==sent);
+  }while(mm.wish!==sent||mm.chat!==here.chat);
   if(error) try{ const s=await api('/api/settings'); if(s.chat===here.chat) model=s.model; }catch(e){}
   mm.switching=false; mm.changes++;
   adoptModel(model===undefined?state.settings.model:model,mm.changes,here.chat);
+  // The gateway takes the chat of a choice for the one on screen, and new windows open with that.
+  if(here.chat!==state.currentId) api('/api/chats/shown',shownChat()).catch(()=>{});
   done(!error);
   return {error,later,left:here.chat!==state.currentId};
 }
 // Is the gateway still taking a choice for the chat on screen? Another chat can be opened meanwhile, and
 // that one had the name of the choice in its header while its own model answered.
-function choosing(){ return mm.switching&&(!mm.chat||mm.chat===state.currentId); }
+function choosing(){ return mm.switching&&(!mm.chat||mm.chat===state.currentId||mm.chat===_openingId); }
 // The model the header names: the one just chosen, also while the gateway is still taking the choice.
 function modelNamed(){ return choosing()?mm.wish:state.settings.model; }
 // A message sent right after a choice is for the model just chosen, so the gateway learns of that first.

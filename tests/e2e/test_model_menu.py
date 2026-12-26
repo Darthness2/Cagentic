@@ -531,6 +531,42 @@ def test_a_choice_right_after_a_click_on_another_chat_is_for_that_one(gw, pg, op
     assert (gw._model_spec, gw.shown_chat(two).spec) == (LLAMA, QWEN)
 
 
+def test_a_choice_goes_to_the_chat_it_was_made_for_when_somebody_clicks_on(gw, pg) -> None:
+    # It waits for its chat to arrive, and went to the one that was clicked after that.
+    one, two = two_chats(pg)
+    arrives = held(pg, "**/api/chats/load")
+    pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    pg.click(f'.chat-item-j[data-id="{two}"] .ci-title')
+    arrives()
+
+    until(pg, "!mm.switching&&!_openingId")
+    assert pg.evaluate("state.currentId") == two
+    assert pg.inner_text("#msName") == "Qwen3 0.6B"
+    assert (gw.shown_chat(one).spec, gw.shown_chat(two).spec) == (LLAMA, QWEN)
+    deadline = time.monotonic() + 5
+    while gw.current_chat()["id"] != two:  # what a new window would open with
+        assert time.monotonic() < deadline
+        pg.wait_for_timeout(30)
+
+
+def test_the_second_of_two_quick_choices_stays_with_its_chat_too(gw, pg) -> None:
+    # It is sent when the first one has been answered, and by then another chat was on the screen.
+    one, two = two_chats(pg)
+    taken = held(pg, "**/api/model")
+    for model in (LLAMA, GEMMA):
+        pg.click("#modelSwitch")
+        pg.click(f'#mmList [data-m="{model}"]')
+    pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
+    until(pg, f"state.currentId === '{one}'")
+    taken()
+
+    until(pg, "!mm.switching")
+    assert pg.inner_text("#msName") == "Qwen3 0.6B"
+    assert (gw.shown_chat(one).spec, gw.shown_chat(two).spec) == (QWEN, GEMMA)
+
+
 @pytest.mark.parametrize("opened", ["another chat", "a new chat"])
 def test_a_chat_that_arrives_late_leaves_the_open_menu_alone(gw, pg, opened) -> None:
     # The composer took the keyboard when the chat was there. That closed the menu under the pointer,
