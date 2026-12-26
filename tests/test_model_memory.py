@@ -149,7 +149,7 @@ def test_cancel_as_the_load_ends_leaves_nothing_in_memory(everything) -> None:
     _until(lambda: fake.inside == {} and _states(memory) == {})
 
 
-def test_cancel_and_then_load_again_as_the_load_ends_keeps_the_model() -> None:
+def test_cancel_and_then_load_again_as_the_load_ends_keeps_the_model(monkeypatch) -> None:
     class Done(FakeOllama):
         def load(self, model: str, call: Call | None = None) -> None:
             super().load(model)
@@ -157,14 +157,18 @@ def test_cancel_and_then_load_again_as_the_load_ends_keeps_the_model() -> None:
                 assert call is not None and call.wait(5)
                 raise OllamaError("Loading was cancelled.")
 
-    fake = Done()
+    fake, again = Done(), threading.Event()
     memory = ModelMemory(lambda: fake)
+    look = memory._inside  # the first load looks whether it left something when the second is over
+    monkeypatch.setattr(memory, "_inside", lambda *a, **kw: again.wait(5) and look(*a, **kw))
     memory.load("big")
     _until(lambda: "big" in fake.inside)
     memory.unload("big")
     memory.load("big")
-    _until(lambda: not _loading_threads() and _states(memory) == {"big": "loaded"})
-    assert "big" in fake.inside
+    _until(lambda: _states(memory) == {"big": "loaded"})
+    again.set()
+    _until(lambda: not _loading_threads())
+    assert _states(memory) == {"big": "loaded"} and fake.unloads == []
 
 
 def test_cancel_before_ollama_was_even_asked() -> None:

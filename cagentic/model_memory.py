@@ -239,7 +239,7 @@ class ModelMemory:
                     op["asked"] = None
                 else:
                     del self._ops[key]
-            elif current is None and inside:
+            elif current is None and inside and key in self._cancelled:  # and not loaded since
                 undo = {"model": op["model"], "state": "unloading", "since": time.monotonic()}
                 self._ops[key] = undo
         if undo is not None:
