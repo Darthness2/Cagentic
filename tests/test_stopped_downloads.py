@@ -15,7 +15,14 @@ from pathlib import Path
 
 import pytest
 
-from cagentic import model_hub, pull_cleanup, pull_records, pull_repair, storage
+from cagentic import (
+    model_hub,
+    pull_cleanup,
+    pull_progress,
+    pull_records,
+    pull_repair,
+    storage,
+)
 from cagentic.ollama_client import OllamaClient
 
 NEW, OLD, OTHER = "a" * 64, "b" * 64, "c" * 64
@@ -567,6 +574,50 @@ def test_cancel_never_deletes_a_model_that_another_cagentic_downloaded_as_well(b
     ollama.go_on.set()
     _until(lambda: app.list()[0]["state"] == "done")
     assert "had already finished" in app.list()[0]["status"] and ollama.installed == [MODEL]
+
+
+class _InATerminalToo(_Silent):
+    """`ollama pull` in a terminal fetches the same model, and goes on with it."""
+
+    def __init__(self, blobs):
+        super().__init__(blobs)
+        self.installed = []
+
+    def list_models_detailed(self):
+        return [{"name": name} for name in self.installed]
+
+    def delete_model(self, model):
+        self.installed.remove(model)
+
+    def pull_stream(self, model):
+        self.started.set()
+        while True:
+            time.sleep(0.005)
+            yield {"status": "pulling", "digest": f"sha256:{NEW}", "total": 900, "completed": 300}
+
+
+@pytest.mark.parametrize("rate, whose", [(50, "the terminal's"), (400, "this one's")])
+def test_cancel_never_deletes_what_ollama_pull_finished_in_a_terminal(
+    blobs, monkeypatch, rate, whose
+):
+    # Seen with a real Ollama: Cancel in the app at a third of it, "success" in the terminal nine
+    # seconds later, and the model was deleted in the same second. Being installed after a cancel
+    # was taken for a last byte that crossed with it. That holds only when hardly any was missing.
+    ollama = _InATerminalToo(blobs)
+    manager = _manager(ollama, plan=lambda _name: PLAN)
+    figures = {"rate": rate, "eta": None, "stalled": 0}
+    monkeypatch.setattr(pull_progress.Meter, "figures", lambda *_a: figures)
+    monkeypatch.setattr(manager, "_discard", lambda _run: ollama.installed.append(MODEL))
+    manager.start(MODEL)
+    _until(lambda: manager.list()[0]["completed"] >= 300)
+    manager.cancel(MODEL)
+    if whose == "this one's":
+        _until(lambda: "Nothing was kept" in manager.list()[0]["status"])
+        assert ollama.installed == []
+        return
+    _until(lambda: manager.list()[0]["state"] == "done")
+    assert ollama.installed == [MODEL]
+    assert "Another program" in manager.list()[0]["status"]
 
 
 @pytest.mark.parametrize("how", ["cancelled", "ready", "failed", "failed and dismissed"])
