@@ -819,6 +819,8 @@ class CloudServices:
         claude = "anthropic-version" in handler.headers
         names = CLAUDE if claude else GPT
         data = [{"id": n, "object": "model", "type": "model", "display_name": n} for n in names]
+        for row in data if claude else []:  # OpenAI doesn't say
+            row["max_input_tokens"] = 200_000 if "-4-5" in row["id"] else 1_000_000
         self._json(handler, 200, {"data": data, "has_more": False})
 
     def _json(self, handler: Any, status: int, data: dict, headers: dict | None = None) -> None:
@@ -1084,6 +1086,8 @@ class _ChatReply(_Reply):
             "completion_tokens": counts["output"],
             "prompt_tokens_details": {"cached_tokens": counts["read"]},
         }
+        if "cost" in counts:
+            usage["cost"] = counts["cost"]  # OpenRouter, in dollars
         if (self.request.body.get("stream_options") or {}).get("include_usage"):
             self.event({**head, "choices": [], "usage": usage})
         self.event("[DONE]")

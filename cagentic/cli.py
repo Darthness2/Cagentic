@@ -592,7 +592,7 @@ def _report_cost(agent: Agent) -> None:
         ui.info("no model calls yet this session")
         return
 
-    report = agent.engine.cost_report(usage)
+    report = agent.engine.cost_report()
     spec = report.get("model") or agent.model
     ui.info(f"session usage · {spec}")
     ui.list_item("input", detail=f"{int(usage.get('input', 0)):,} tokens")
@@ -610,11 +610,15 @@ def _report_cost(agent: Agent) -> None:
         ui.list_item("cost", detail="no published rate for this model")
         ui.meta(f"add one with:  /set models.{spec}.pricing <in_per_1M>,<out_per_1M>")
         return
-    ui.list_item("cost", detail=fmt_cost(spent))
+    # A chat can go from one model to another, and only some of them have a known price.
+    more = " and what the replies of models without a published rate cost"
+    ui.list_item("cost", detail=fmt_cost(spent) + (more if report["unpriced"] else ""))
     saved = report.get("saved") or 0.0
     if saved >= 0.005:
         ui.list_item("saved by caching", detail=fmt_cost(saved))
-    total_tokens = sum(int(usage.get(k, 0) or 0) for k in ("input", "output", "cache_read"))
+    total_tokens = sum(
+        int(usage.get(k, 0) or 0) for k in ("input", "output", "cache_read", "cache_write")
+    )
     if total_tokens:
         ui.meta(f"{fmt_tokens(total_tokens)} tokens billed across the session")
 

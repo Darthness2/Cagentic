@@ -375,7 +375,10 @@ def test_a_provider_says_only_what_is_known_about_its_key(gw, cloud, provider, u
 
     assert saved("no-internet") == ("unreachable", "", 0)
     cloud[url] = {
-        key + "good": _list("next-big-one", "text-embedding-3-small", "whisper-1", "gpt-9-pro"),
+        key + "good": _list(
+            *("next-big-one", "text-embedding-3-small", "whisper-1", "gpt-9-pro", "gpt-live-1.2"),
+            *("gpt-realtime-2.1", "gpt-image-2", "gpt-audio-1.5", "gpt-live-transcribe"),
+        ),
         key + "may-not-look": _Answer(403, "Missing scopes: api.model.read"),
         key + "elsewhere": _Answer(403, "Country, region, or territory not supported"),
         key + "unpaid": _Answer(429, "You exceeded your current quota, check your billing details"),
@@ -395,6 +398,26 @@ def test_a_provider_says_only_what_is_known_about_its_key(gw, cloud, provider, u
     assert saved("unpaid")[0] == "no_credit"
     assert saved("too-fast") == saved("their-fault") == ("unreachable", "", 0)
     assert name in gw.get_settings()["providers"][provider]["problem"]
+
+
+def test_how_much_a_model_reads_is_what_its_service_says(gw, cloud) -> None:
+    # A model that Cagentic doesn't know by heart counted as 128,000 tokens: OpenRouter's with a
+    # million had long documents cut, and a vLLM with 32,000 refused what was sent.
+    def reads(address: str, **said: object) -> int:
+        cloud[f"{address}/models"] = {"": _Answer(200, {"data": [{"id": "maker/new", **said}]})}
+        gw.update_settings({"openai_base_url": address, "openai_api_key": "key"})
+        return providers.context_window_for("openai:maker/new", gw.config)
+
+    assert reads("https://openrouter.ai/api/v1", context_length=1_000_000) == 1_000_000
+    assert reads("https://api.groq.com/openai/v1", context_window=262_144) == 262_144
+    assert reads("https://api.mistral.ai/v1", max_context_length=256_000) == 256_000
+    assert reads("http://localhost:8000/v1", max_model_len=32_768) == 32_768
+    assert reads("https://says.nothing/v1", context_length=None) == 128_000
+    # Without an answer, what it said last still counts.
+    assert reads("https://openrouter.ai/api/v1", context_length=1_000_000) == 1_000_000
+    del cloud["https://openrouter.ai/api/v1/models"]
+    gw.check_provider("openai")
+    assert providers.context_window_for("openai:maker/new", gw.config) == 1_000_000
 
 
 def test_a_key_is_checked_again_and_keeps_its_models_meanwhile(gw, cloud) -> None:

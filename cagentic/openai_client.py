@@ -490,15 +490,7 @@ def in_one_piece(pieces: Iterable[tuple[str, Any]]) -> dict:
     return {**done["message"], "usage": usage, **end}
 
 
-_BUILTIN_MODELS = [
-    "gpt-4o",
-    "gpt-4o-mini",
-    "gpt-4-turbo",
-    "gpt-3.5-turbo",
-    "o1",
-    "o1-mini",
-    "o3-mini",
-]
+_BUILTIN_MODELS = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"]
 
 
 def _make_call_id() -> str:
@@ -938,6 +930,22 @@ class OpenAIClient:
             return "OpenAI"
         return f"{host}:{port}" if port else host
 
+    def _used(self, raw: Any) -> dict[str, Any]:
+        """The counts in an answer's `usage`, with what it cost where the service says so.
+
+        OpenRouter does, in dollars and with every answer. For a request that went out on a key
+        of the person's own at one of the companies behind it, that is only OpenRouter's share.
+        """
+        raw = raw if isinstance(raw, dict) else {}
+        counts: dict[str, Any] = read_usage(raw)
+        if self._service == "openrouter.ai":
+            behind = raw.get("cost_details") if raw.get("is_byok") else None
+            both = [raw.get("cost"), (behind or {}).get("upstream_inference_cost")]
+            costs = [float(c) for c in both if isinstance(c, (int, float))]
+            if costs:
+                counts["charged"] = sum(costs)
+        return counts
+
     def _no_answer(self, exc: Exception, began: bool = False) -> OpenAIError:
         base = "" if self._service == "OpenAI" else self.base_url
         words, retry = explain_no_answer(self._service, exc, base, began)
@@ -1280,7 +1288,7 @@ class OpenAIClient:
             if data.get("error"):
                 raise refused_midway(OpenAIError, self._service, data["error"], model, "")
             message, end = self._reply_in(data, asked.name)
-            usage = read_usage(data.get("usage"))
+            usage = self._used(data.get("usage"))
         else:
             reply = _Reply()
             for _piece in self._pieces([data], reply, model):
@@ -1288,7 +1296,7 @@ class OpenAIClient:
             message, end, usage = (
                 self._ended(asked, model, reply),
                 reply.end,
-                read_usage(reply.usage),
+                self._used(reply.usage),
             )
         if end == "content_filter":
             raise declined(OpenAIError, self._service)
@@ -1297,6 +1305,7 @@ class OpenAIClient:
             "output": usage["eval_count"],
             "cache_read": usage["cache_read_count"],
             "cache_write": usage["cache_write_count"],
+            "charged": usage.get("charged"),
         }
         return {**message, **({"stop_reason": "length"} if end == "length" else {})}
 
@@ -1373,6 +1382,7 @@ class OpenAIClient:
                     "prompt_eval_count": used["input"],
                     "cache_read_count": used["cache_read"],
                     "cache_write_count": used["cache_write"],
+                    "charged": used["charged"],
                     "stop_reason": message.pop("stop_reason", "stop"),
                 }
             elif asked.responses:
@@ -1433,7 +1443,7 @@ class OpenAIClient:
             yield ("delta", message["content"])
         return {
             "message": {**message, "thinking": thinking or message["thinking"]},
-            **read_usage(whole.get("usage")),
+            **self._used(whole.get("usage")),
             "stop_reason": end,
             **({} if finished else {"truncated": True}),
         }
@@ -1455,7 +1465,7 @@ class OpenAIClient:
             raise self._no_answer(e, began=True) from e
         return {
             "message": self._ended(asked, model, reply),
-            **read_usage(reply.usage),
+            **self._used(reply.usage),
             "stop_reason": reply.end,
             **({} if reply.end or done else {"truncated": True}),
         }

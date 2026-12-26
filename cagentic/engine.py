@@ -91,6 +91,8 @@ _NO_USAGE = {
     "load_ms": 0,
     "write_ms": 0,
 }
+# What the requests came to in dollars, and how many went to a model whose price isn't known.
+_NO_BILL = {"spent": 0.0, "saved": 0.0, "unpriced": 0}
 
 # How many identical tool-call/result repeats to tolerate before steering
 # the model. Was 2 — far too eager: any innocent duplicate tripped a steer.
@@ -111,6 +113,11 @@ COMPACT_FRACTION = tuning.BY_NAME["compact_at"].default / 100
 # for the reply, and the conversation gets at least CHAT_SHARE of it.
 REPLY_SHARE = 0.25
 CHAT_SHARE = 0.2
+# Where every message is paid for by its length, a chat is condensed as if its model read no more
+# than this at once. At 60% of a million tokens, a "thanks" to Claude Opus would cost three dollars
+# before anything got condensed. This makes it 150,000, where Anthropic's own condensing starts,
+# too, and keeps a chat below the length from which OpenAI charges double.
+PAID_WINDOW = 250_000
 # What a long file or the model's own last answer may not use up: a reasoning model needs a few
 # thousand tokens before it writes the first word.
 LONG_REPLY_SHARE = 0.2
@@ -1908,6 +1915,8 @@ class QueryEngine:
         self._nudge = ""
         self._usage = dict(_NO_USAGE)
         self._usage_at_turn_start: dict = dict(self._usage)
+        self._bill: dict[str, float] = dict(_NO_BILL)
+        self._bill_at_turn_start: dict[str, float] = dict(self._bill)
         self._turn_started = time.monotonic()
         self._read_cache: dict = {}
         self._request_tokens = 0
@@ -1953,7 +1962,7 @@ class QueryEngine:
             "model": self.state.active_model_spec or self.model,
             "seconds": round(max(0.0, took), 1),
             **{k: v for k, v in usage.items() if v},
-            "cost": self.cost_report(usage),
+            "cost": self.cost_report(turn=True),
         }
 
     @property
@@ -1999,23 +2008,44 @@ class QueryEngine:
         self._own_window[spec] = (known, time.monotonic() + 60)
         return known
 
-    def cost_report(self, usage: dict | None = None) -> dict:
-        """Dollar figures for a usage record — computed here rather than in a
-        renderer so the terminal, the gateway and `/cost` all agree.
+    def _count(self, usage: dict) -> None:
+        """Adds what one request used, and what it cost.
 
-        `spent` is None (not 0.0) when the model has no known rate, so a
-        renderer can say "unknown" instead of implying the turn was free.
-        `saved` is what prompt caching took off the bill.
+        Priced here, by the model that was asked and the length of this request. All tokens of a
+        chat used to be priced as the model's it was on at the end: a chat begun on this computer
+        and continued with Claude was billed as Claude's from the first word.
         """
         from .providers import cost_without_cache, estimate_cost
 
-        u = self._usage if usage is None else usage
-        spec = self.state.active_model_spec or self.model
+        for key in _NO_USAGE:
+            self._usage[key] += usage.get(key, 0)
         cfg = self.config or {}
-        spent = estimate_cost(u, spec, cfg)
-        full = cost_without_cache(u, spec, cfg)
-        saved = None if (spent is None or full is None) else max(0.0, full - spent)
-        return {"spent": spent, "saved": saved, "model": spec}
+        spent = estimate_cost(usage, self._spec, cfg)
+        if spent is None:
+            self._bill["unpriced"] += 1
+            return
+        full = cost_without_cache(usage, self._spec, cfg)
+        self._bill["spent"] += spent
+        self._bill["saved"] += max(0.0, (full or 0.0) - spent)
+
+    def cost_report(self, *, turn: bool = False) -> dict:
+        """What the chat cost since it was opened, or with *turn* its current turn — computed here
+        rather than in a renderer so the terminal, the gateway and `/cost` all agree.
+
+        `spent` is None (not 0.0) when the model has no known rate, so a
+        renderer can say "unknown" instead of implying the turn was free.
+        `saved` is what prompt caching took off the bill. `unpriced` says that some of the
+        requests aren't in it.
+        """
+        base = self._bill_at_turn_start if turn else _NO_BILL
+        bill = {key: value - base[key] for key, value in self._bill.items()}
+        known = bill["spent"] > 0 or not bill["unpriced"]
+        return {
+            "spent": bill["spent"] if known else None,
+            "saved": bill["saved"] if known else None,
+            "unpriced": bill["unpriced"] > 0,
+            "model": self._spec,
+        }
 
     def tool_groups(self) -> set[str]:
         """The tool groups the model is given: the chosen ones, as far as its window has room."""
@@ -2118,9 +2148,14 @@ class QueryEngine:
         model and a 200k cloud model moves the threshold with it — mid-session,
         since `/model` changes `active_model_spec` and this is read per request.
         """
+        from .providers import is_paid, window_by_hand
+
         window = self.context_window()
         if window <= 0:
             return COMPACT_TOKENS
+        cfg = self.config or {}
+        if is_paid(self._spec, cfg) and not window_by_hand(self._spec, cfg):
+            window = min(window, PAID_WINDOW)
         chosen = int(window * tuning.read(self.config, "compact_at") / 100)
         scale = self._token_scale.get(self._spec, 1.0)
         fixed = estimate_tokens(self.messages[:1]) + self._tool_schema_tokens()
@@ -2383,6 +2418,7 @@ class QueryEngine:
         self._warned_window = 0
         self.learner.restart()
         self._usage = dict(_NO_USAGE)
+        self._bill = dict(_NO_BILL)
 
     def _record_transcript(self, role: str, content: Any, **extra: Any) -> None:
         if not self.state.dry_run:
@@ -2590,6 +2626,7 @@ class QueryEngine:
         # to be a delta against this snapshot. Without it the "tokens ... in"
         # line reported the running total while reading like a per-turn cost.
         self._usage_at_turn_start = dict(self._usage)
+        self._bill_at_turn_start = dict(self._bill)
         self._turn_started = time.monotonic()
         self.executor.waited = 0.0
         self._plan_shown_this_turn = False
@@ -2621,7 +2658,7 @@ class QueryEngine:
                     "text": "",
                     "usage": dict(self._usage),
                     "turn_usage": self.turn_usage(),
-                    "cost": self.cost_report(self.turn_usage()),
+                    "cost": self.cost_report(turn=True),
                     "session_id": self.session_id,
                 },
             )
@@ -2743,8 +2780,7 @@ class QueryEngine:
             self._refusals = 0
             self._learn_size(sum(int(usage.get(k) or 0) for k in _PROMPT_COUNTS))
             self._nudge = ""
-            for key in _NO_USAGE:
-                self._usage[key] += usage.get(key, 0)
+            self._count(usage)
 
             had_fakes, cleaned = _strip_fakes(msg.get("content") or "")
             thinking, cleaned = reasoning.split(cleaned, msg.pop("thinking", None) or "")
@@ -3005,6 +3041,7 @@ class QueryEngine:
                 "ms": final.get("total_duration_ns", 0) // 1_000_000,
                 "cache_read": final.get("cache_read_count", 0),
                 "cache_write": final.get("cache_write_count", 0),
+                "charged": final.get("charged"),
                 "load_ms": final.get("load_duration_ns", 0) // 1_000_000,
                 # Time spent writing, without loading the model and reading the
                 # chat. A 28 tokens/s model used to be shown as "3 tok/s" on its

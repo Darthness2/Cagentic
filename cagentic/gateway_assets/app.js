@@ -3287,7 +3287,7 @@ function statsRow(s){
   /* spent is null when the model has no known rate — show nothing rather than implying the
      turn was free. */
   if(s.cost&&s.cost.spent>0) parts.push(fmtCost(s.cost.spent)+(s.cost.saved>=0.005?' (saved '+fmtCost(s.cost.saved)+')':''));
-  const read=(+s.input||0)+(+s.cache_read||0);
+  const read=(+s.input||0)+(+s.cache_read||0)+(+s.cache_write||0);
   if(read) facts.push('Read '+read.toLocaleString(UI_LANG)+' tokens'+(s.cache_read?', '+(+s.cache_read).toLocaleString(UI_LANG)+' of them from the cache':''));
   if(out) facts.push('Wrote '+out.toLocaleString(UI_LANG)+' tokens'+(writing>=.2?' in '+writing.toFixed(1)+' s':''));
   if(s.load_ms>=1000) facts.push('Loading the model took '+fmtSeconds(s.load_ms));

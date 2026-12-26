@@ -55,11 +55,7 @@ class AnthropicError(CloudError):
     """Raised on Anthropic API errors."""
 
 
-_BUILTIN_MODELS = [
-    "claude-opus-4-8",
-    "claude-sonnet-4-6",
-    "claude-haiku-4-5-20251001",
-]
+_BUILTIN_MODELS = ["claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]
 
 _API_URL = "https://api.anthropic.com/v1/messages"
 _API_VERSION = "2023-06-01"

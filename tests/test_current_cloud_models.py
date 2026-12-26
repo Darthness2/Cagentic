@@ -38,7 +38,7 @@ from cloud_services import (
 from cagentic import anthropic_client, hang_up
 from cagentic.engine import QueryEngine
 from cagentic.ollama_client import OllamaError
-from cagentic.openai_client import OpenAIError
+from cagentic.openai_client import OpenAIClient, OpenAIError
 from cagentic.state import AppState
 
 READ_FILE = {
@@ -224,6 +224,20 @@ def test_what_a_reply_cost_is_counted(cloud):
         "cache_read_count": 3000,
         "cache_write_count": 400,
     }
+
+
+def test_what_openrouter_charged_is_what_is_said(cloud, agent, monkeypatch):
+    # Its models have no price here, so nothing was said, though every answer has it in it.
+    monkeypatch.setattr(OpenAIClient, "_service", "openrouter.ai")
+    engine = agent("gpt-5.4")
+    engine.client = cloud.compatible()
+    cloud.usage |= {"cost": 0.0123}
+    cloud.replies = [list(reply) for reply in ROUND_TRIP]
+    done = [e.data for e in engine.submit_message("What is in a.txt?") if e.kind == "done"]
+    assert done[-1]["stats"]["cost"]["spent"] == pytest.approx(0.0246)
+    # With a key of one's own at the company behind it, the two bill apart.
+    both = {"cost": 0.001, "is_byok": True, "cost_details": {"upstream_inference_cost": 0.02}}
+    assert engine.client._used(both)["charged"] == pytest.approx(0.021)
 
 
 def test_an_answer_in_one_piece_is_the_same_answer(cloud):
