@@ -835,14 +835,15 @@ class OllamaClient:
             with _uses:
                 use.running -= 1
 
-    def _look_for_others(self, rows: list[dict], before: dict[tuple[str, str], _Use]) -> None:
-        """Note which of *rows*, the models in memory, another program has used since we did.
-        *before* is what was known when Ollama was asked for them."""
+    @staticmethod
+    def _look_for_others(host: str, rows: list[dict], before: dict[tuple[str, str], _Use]) -> None:
+        """Note which of *rows*, the models in memory at *host*, another program has used since we
+        did. *before* is what was known when Ollama was asked for them."""
         from .model_memory import _FOREVER, seconds_left
 
         now = time.time()
         for m in rows:
-            used = (self.host, model_key(str(m.get("name") or m.get("model") or "")))
+            used = (host, model_key(str(m.get("name") or m.get("model") or "")))
             left = seconds_left(m.get("expires_at"))
             with _uses:
                 use = _USES.get(used)
@@ -949,17 +950,18 @@ class OllamaClient:
         server can't be reached, so the caller can tell "nothing installed" from
         "Ollama isn't running".
         """
+        host = self.host  # which can change in the settings meanwhile, see `loaded_models`
         try:
-            r = requests.get(f"{self.host}/api/tags", timeout=10)
+            r = requests.get(f"{host}/api/tags", timeout=10)
         except requests.ReadTimeout as e:
-            raise OllamaError(f"Ollama at {self.host} is taking too long to answer.") from e
+            raise OllamaError(f"Ollama at {host} is taking too long to answer.") from e
         except requests.ConnectionError as e:
-            raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
+            raise OllamaUnreachableError(_explain_connection_error(host, e)) from e
         except requests.RequestException as e:
-            raise OllamaError(_explain_connection_error(self.host, e)) from e
+            raise OllamaError(_explain_connection_error(host, e)) from e
         said = self._said(r)
         if r.status_code != 200 and said.get("error"):
-            raise OllamaError(f"Ollama at {self.host} couldn't list its models: {_reason(r.text)}")
+            raise OllamaError(f"Ollama at {host} couldn't list its models: {_reason(r.text)}")
         models = said.get("models", "")
         if r.status_code != 200 or not isinstance(models, (list, type(None))):
             raise self._not_ollama()
@@ -967,7 +969,7 @@ class OllamaClient:
         # is skipped rather than crashing the whole listing.
         rows = [m for m in models or [] if _is_listed(m)]
         for m in rows:
-            key, details = (self.host, model_key(str(m["name"]))), m.get("details")
+            key, details = (host, model_key(str(m["name"]))), m.get("details")
             told = _facts_of(
                 m.get("capabilities"),
                 details.get("context_length") if isinstance(details, dict) else 0,
@@ -1348,20 +1350,23 @@ class OllamaClient:
         for a caller that has to tell "nothing loaded" from "Ollama isn't running"
         (OllamaUnreachableError) and from "it is there but doesn't answer".
         """
+        # The address can change in the settings while this one answers. Its models then counted as
+        # the next Ollama's, used there by somebody else, and stayed in memory when Cagentic quit.
+        host = self.host
         with _uses:
             before = {used: replace(use) for used, use in _USES.items()}
         try:
-            r = requests.get(f"{self.host}/api/ps", timeout=timeout)
+            r = requests.get(f"{host}/api/ps", timeout=timeout)
             r.raise_for_status()
             rows = r.json().get("models", []) or []
-            self._look_for_others(rows, before)
-            return [_shared_out(m, self.host) for m in rows]
+            self._look_for_others(host, rows, before)
+            return [_shared_out(m, host) for m in rows]
         except (requests.RequestException, ValueError, AttributeError) as e:
             if not strict:
                 return []
             gone = isinstance(e, requests.ConnectionError) and not isinstance(e, requests.Timeout)
             error = OllamaUnreachableError if gone else OllamaError
-            raise error(_explain_connection_error(self.host, e)) from e
+            raise error(_explain_connection_error(host, e)) from e
 
     def _show(self, model: str, timeout: float = 5) -> dict:
         """What `/api/show` says about one model; {} when it says nothing."""
@@ -1426,18 +1431,19 @@ class OllamaClient:
         window doesn't leave a 14B model resident in your GPU, hence the short
         *timeout*.
         """
+        host = self.host
         try:
             r = requests.post(
-                f"{self.host}/api/generate",
+                f"{host}/api/generate",
                 json={"model": model, "keep_alive": 0},
                 timeout=timeout,
             )
         except requests.RequestException:
             return False
         if r.status_code == 200:
-            _LAST_ASKED.pop((self.host, model_key(model)), None)
+            _LAST_ASKED.pop((host, model_key(model)), None)
             with _uses:  # it is listed for as long as it takes to leave, as one that is overdue
-                _USES[(self.host, model_key(model))] = _Use(until=time.time())
+                _USES[(host, model_key(model))] = _Use(until=time.time())
         return r.status_code == 200
 
     def let_go(self, model: str, patience: float) -> None:

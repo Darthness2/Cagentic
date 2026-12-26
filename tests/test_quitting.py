@@ -166,12 +166,34 @@ def test_a_look_that_was_slow_does_not_take_our_model_for_another_programs(ollam
     client = OllamaClient("http://h:1")
     rows = [{"name": "big", "expires_at": (datetime.now(timezone.utc)).isoformat()}]
     with client._noted({"model": "big", "keep_alive": "30m"}) as answered:
-        client._look_for_others(rows, {})
+        client._look_for_others(client.host, rows, {})
         answered()
-    client._look_for_others(rows, {})
+    client._look_for_others(client.host, rows, {})
     assert not used_elsewhere(client.host, "big")
-    client._look_for_others(rows, {(client.host, "big"): ollama_client._USES[client.host, "big"]})
+    known = {(client.host, "big"): ollama_client._USES[client.host, "big"]}
+    client._look_for_others(client.host, rows, known)
     assert used_elsewhere(client.host, "big")
+
+
+def test_what_one_ollama_has_in_memory_is_not_noted_for_the_next(ollamas, monkeypatch):
+    # The address was changed while the old one answered, and its models counted as somebody
+    # else's at the new one, where they then stayed in memory after a quit.
+    here, there = ollamas
+    here.loaded = {"big": 32768}
+    client, get = OllamaClient(here.url), requests.get
+
+    def moved_meanwhile(url, **kw):
+        answer = get(url, **kw)
+        client.host = there.url
+        return answer
+
+    monkeypatch.setattr(requests, "get", moved_meanwhile)
+    assert [m["name"] for m in client.loaded_models()] == ["big"]
+    monkeypatch.setattr(requests, "get", get)
+    assert used_elsewhere(here.url, "big") and not used_elsewhere(there.url, "big")
+    client.load("big")
+    client.let_go("big", 4)
+    assert there.loaded == {} and here.loaded == {"big": 32768}
 
 
 def test_a_model_a_reply_asks_for_during_the_quit_is_freed_too(tmp_path, ollamas, monkeypatch):
