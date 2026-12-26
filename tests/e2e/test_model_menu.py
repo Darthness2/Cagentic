@@ -132,6 +132,9 @@ def gw(tmp_path, monkeypatch, ollama):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(
+        providers, "_OLLAMA_LIST", ("", None)
+    )  # nor the last list for the next file
     workspace = tmp_path / "work"
     workspace.mkdir()
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(workspace))
@@ -541,6 +544,73 @@ def test_a_choice_right_after_a_click_on_another_chat_is_for_that_one(gw, pg, op
     assert now == one if opened == "another chat" else now not in (one, two)
     assert pg.inner_text("#msName") == "Llama 3.2 3B"
     assert (gw._model_spec, gw.shown_chat(two).spec) == (LLAMA, QWEN)
+
+
+def test_a_choice_goes_to_the_chat_it_was_made_for_when_somebody_clicks_on(gw, pg) -> None:
+    # It waits for its chat to arrive, and went to the one that was clicked after that.
+    one, two = two_chats(pg)
+    arrives = held(pg, "**/api/chats/load")
+    pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    pg.click(f'.chat-item-j[data-id="{two}"] .ci-title')
+    arrives()
+
+    until(pg, "!mm.switching&&!_openingId")
+    assert pg.evaluate("state.currentId") == two
+    assert pg.inner_text("#msName") == "Qwen3 0.6B"
+    assert (gw.shown_chat(one).spec, gw.shown_chat(two).spec) == (LLAMA, QWEN)
+    deadline = time.monotonic() + 5
+    while gw.current_chat()["id"] != two:  # what a new window would open with
+        assert time.monotonic() < deadline
+        pg.wait_for_timeout(30)
+
+
+def test_the_second_of_two_quick_choices_stays_with_its_chat_too(gw, pg) -> None:
+    # It is sent when the first one has been answered, and by then another chat was on the screen.
+    one, two = two_chats(pg)
+    taken = held(pg, "**/api/model")
+    for model in (LLAMA, GEMMA):
+        pg.click("#modelSwitch")
+        pg.click(f'#mmList [data-m="{model}"]')
+    pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
+    until(pg, f"state.currentId === '{one}'")
+    taken()
+
+    until(pg, "!mm.switching")
+    assert pg.inner_text("#msName") == "Qwen3 0.6B"
+    assert (gw.shown_chat(one).spec, gw.shown_chat(two).spec) == (QWEN, GEMMA)
+
+
+def test_a_click_on_the_open_chat_right_after_a_choice_doesnt_bring_the_old_name_back(
+    gw, pg
+) -> None:
+    # The chat was read before the gateway had taken the choice, and its answer came after that. The
+    # header went back to the old name while the new model answered, and choosing the old one again
+    # did nothing: it looked chosen.
+    _one, two = two_chats(pg)
+    read: list[bool] = []
+
+    def choose(route):
+        while not read:
+            pg.wait_for_timeout(20)
+        route.fulfill(response=route.fetch())
+
+    def load(route):
+        answer = route.fetch()
+        read.append(True)
+        until(pg, "!mm.switching")
+        route.fulfill(response=answer)
+
+    pg.route("**/api/model", choose)
+    pg.route("**/api/chats/load", load)
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    pg.click(f'.chat-item-j[data-id="{two}"] .ci-title')
+
+    until(pg, "!mm.switching&&!_openingId")
+    assert gw.shown_chat(two).spec == LLAMA
+    assert pg.inner_text("#msName") == "Llama 3.2 3B"
 
 
 @pytest.mark.parametrize("opened", ["another chat", "a new chat"])
@@ -1600,6 +1670,19 @@ def test_a_notice_covers_neither_the_question_nor_a_button(gw, pg, width) -> Non
     )
     box = pg.locator("#appToast.show").bounding_box()
     assert box["x"] >= 0 and box["x"] + box["width"] <= width and box["y"] > 0
+
+
+def test_the_smallest_window_at_a_high_zoom_still_shows_models(gw, pg) -> None:
+    # What is pinned around the two lists took all of their room: the menu of models had none in it.
+    pg.set_viewport_size({"width": 434, "height": 297})  # 760 x 520 at 175 %
+    seen = """box => { const list = document.querySelector(box).getBoundingClientRect();
+      return Math.min(list.bottom, innerHeight - 12) - list.top; }"""
+    pg.click("#modelSwitch")
+    assert pg.evaluate(seen, "#mmList") >= 100
+    pg.click("#mmBrowse")
+    pg.evaluate("mbSelectTab('installed')")
+    pg.wait_for_selector("#mbList .mb-row")
+    assert pg.evaluate(seen, "#mbList") >= 100
 
 
 def test_a_notice_makes_way_for_a_window_that_opens_under_it(gw, pg) -> None:

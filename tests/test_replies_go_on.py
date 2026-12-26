@@ -843,6 +843,42 @@ def test_two_windows_send_a_waiting_message_in_the_same_moment(
     until(lambda: not gw._turn_lock.locked())  # it is given back
 
 
+def test_a_model_is_for_the_chat_it_was_chosen_in_although_that_is_left_at_once(
+    gw, model, monkeypatch
+) -> None:
+    # Looking the model up takes a moment, and the choice went to the chat that was open by then: that
+    # window named one model and another one answered, and the chat it was for kept its old one.
+    first = gw.session["id"]
+    model.say("Once upon a time.", None)
+    send(gw, "tell me a story").ends()
+    second = new_chat(gw)
+    model.say("Hi.", None)
+    send(gw, "hello").ends()
+    ask(gw, "/api/chats/load", {"id": first})
+    looking, found = threading.Event(), threading.Event()
+
+    def why_not(_spec):
+        looking.set()
+        assert found.wait(10)
+        return ""
+
+    monkeypatch.setattr(gw, "_why_not", why_not)
+    said: list = []
+    wish = {"model": "other:1b", "chat": first}
+    choice = threading.Thread(target=lambda: said.append(ask(gw, "/api/model", wish)))
+    choice.start()
+    assert looking.wait(5)
+    ask(gw, "/api/chats/load", {"id": second})
+    found.set()
+    choice.join(10)
+
+    assert said == [(200, {"model": "other:1b"})]
+    now = [ask(gw, f"/api/bootstrap?chat={chat}")[1]["model"] for chat in (first, second)]
+    assert now == ["other:1b", "test"]
+    assert gw.session["id"] == second
+    assert (sessions.load(first) or {})["model"] == "other:1b", "also after a restart"
+
+
 def test_a_window_says_which_chat_it_shows(gw, model, tmp_path) -> None:
     # With two windows, a reload came back with the other one's chat, and so did the meter, a file
     # that was added and the model that was chosen.

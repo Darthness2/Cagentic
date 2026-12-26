@@ -3173,10 +3173,13 @@ class Gateway:
             if not hang_up.stopped():
                 _log.warning("autotitle: model call failed, falling back", exc_info=True)
             return ""
-        # A small model can repeat what it was asked for: a chat was called "3-6 plain words".
+        # A small model can repeat what it was asked for: a chat was called "3-6 plain words". With a
+        # 3 in the message as well, the whole request was taken for a name.
         words, asked, said = (
             set(re.findall(r"\w+", text.casefold())) for text in (title, _NAME_IT, convo)
         )
+        if len(words) > 2 and title.casefold() in _NAME_IT.casefold():
+            return ""
         return title if words - asked or words & said else ""
 
     def _list_chat(self, engine, session: dict, emit, save) -> str:
@@ -5600,34 +5603,43 @@ class Gateway:
                 "projects": self.list_projects(),
             }
 
-    def set_model(self, model: str) -> dict:
-        """Choose the model of the open chat, and with it of the new chats from now on.
+    def set_model(self, model: str, chat: _Chat | None = None) -> dict:
+        """Choose the model of a chat, the open one if none is named, and with it of the new chats
+        from now on.
 
         Accepts plain model names (Ollama) or 'provider:model' strings
         (e.g. 'openai:gpt-4o', 'anthropic:claude-opus-4-8'). One that can't answer is refused, and
         the model there is stays.
         """
-        model = (model or "").strip()
+        model, chat = (model or "").strip(), chat or self._open
         if not model:
-            return {"model": self._model_spec}
+            return {"model": chat.spec}
         problem = self._why_not(model)
         if problem:
-            return {"error": problem, "model": self._model_spec}
-        return self._choose(model)
+            return {"error": problem, "model": chat.spec}
+        return self._choose(model, chat)
 
-    def _choose(self, model: str) -> dict:
+    def _choose(self, model: str, chat: _Chat | None = None) -> dict:
         with self._model_lock:  # so that chat, default and client are of one choice
-            error = self._activate_model(model)
+            chat = chat or self._open
+            with self._chat_lock:
+                # Looking the model up took a moment, in which another chat may have been opened and
+                # this one put away. The choice went to the one that was open by then (Dec 2026).
+                if chat.deleted:
+                    raise _Refused(409, _CHAT_GONE, "gone")
+                chat = self._chats.setdefault(chat.id, chat)
+            error = self._activate_model(model, chat)
             if error:
-                return {"error": error, "model": self._model_spec}
-            self.session["model"] = self._model_spec
-            save_error = self._set_default(self._model_spec)
+                return {"error": error, "model": chat.spec}
+            chat.session["model"] = chat.spec
+            save_error = self._set_default(chat.spec)
+        self._let_go(chat)  # stored, unless it is the open one or being answered
         if save_error:
-            return {"error": save_error, "model": self._model_spec}
-        if self._open.emit is not None and (self._open.asked or not self._open.waiting):
+            return {"error": save_error, "model": chat.spec}
+        if chat.emit is not None and (chat.asked or not chat.waiting):
             # The reply on screen is still the other model's, so the page can say from when on.
-            return {"model": self._model_spec, "after_reply": True}
-        return {"model": self._model_spec}
+            return {"model": chat.spec, "after_reply": True}
+        return {"model": chat.spec}
 
     def _set_default_model(self, model: str) -> str | None:
         """Choose the model of new chats alone (Settings). The open chat keeps the one it has,
@@ -5667,8 +5679,9 @@ class Gateway:
             return f"{name} is still being downloaded."
         return f"{name} isn't on this computer. Download it under Models, or choose another one."
 
-    def _activate_model(self, model_spec: str) -> str | None:
-        """Have the open chat answered by this model, from the next message on."""
+    def _activate_model(self, model_spec: str, chat: _Chat | None = None) -> str | None:
+        """Have a chat, the open one if none is named, answered by this model, from the next
+        message on."""
         model_spec = self._as_listed(str(model_spec or "").strip())
         provider, model_name = _parse_model(model_spec)
         if not model_name:
@@ -5678,9 +5691,11 @@ class Gateway:
         except RuntimeError as exc:
             return client_problem(provider, exc, self.config)
         with self._model_lock:
-            chat = self._open
-            self.agent.client = self.agent.engine.client = chat.client = new_client
-            self.agent.model = chat.model = model_name
+            chat = chat or self._open
+            chat.client, chat.model = new_client, model_name
+            if chat is self._open:
+                self.agent.client = self.agent.engine.client = new_client
+                self.agent.model = model_name
             chat.spec = model_spec if provider != "ollama" else model_name
             if chat.emit is None:
                 self._use_chosen_model(chat)
@@ -7822,8 +7837,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/model":
             data = self._body()
-            self._shown_chat(data)  # the choice is for that one
-            self._json(gw.set_model(str(data.get("model", ""))))
+            self._json(gw.set_model(str(data.get("model", "")), self._shown_chat(data)))
             return
         if path == "/api/projects/create":
             b = self._body()
