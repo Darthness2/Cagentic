@@ -5612,7 +5612,8 @@ input.addEventListener('blur',()=>syncHint());
 function sendsMessage(e){
   return e.key==='Enter'&&!e.isComposing&&(prefs.sendKey==='mod'?(e.ctrlKey||e.metaKey):!e.shiftKey);
 }
-input.addEventListener('keydown', e=>{ if(sendsMessage(e)){ e.preventDefault(); if(!approveByKey(e)) submit(); } });
+// Held down since it chose a model in the menu, it sent what stood here, half written.
+input.addEventListener('keydown', e=>{ if(sendsMessage(e)){ e.preventDefault(); if(!approveByKey(e)&&!e.repeat) submit(); } });
 // Up in an empty composer edits your last message, as in the other chat apps.
 input.addEventListener('keydown',e=>{
   if(e.key!=='ArrowUp'||input.value||state.busy||e.isComposing) return;

@@ -425,6 +425,43 @@ def test_a_reply_that_ends_leaves_the_open_menu_alone(gw, pg, ollama) -> None:
     assert pg.input_value("#input") == ""
 
 
+def test_what_is_typed_in_the_open_menu_looks_for_a_model(gw, pg, ollama) -> None:
+    # After a click on Unload the keyboard was on that button: the words of a sentence went nowhere,
+    # and each space in it pressed the button, which by then said Load, then Cancel, then Load.
+    ollama.load(QWEN)
+    pg.click("#modelSwitch")
+    button = pg.locator(f'#mmList [data-mem="{QWEN}"]')
+    expect(button).to_have_text("Unload")
+    button.click()
+    expect(button).to_have_text("Load")
+
+    pg.keyboard.type("gemma 3 4b")
+
+    expect(pg.locator("#mmSearch")).to_have_value("gemma 3 4b")
+    assert marked(pg) == GEMMA
+    assert not ollama.inside
+
+
+def test_enter_held_in_the_menu_sends_no_message(gw, pg) -> None:
+    # The menu was gone after the first Enter and the cursor in the message box, so the key that was
+    # still down sent what stood there, half written.
+    pg.fill("#input", "Write a poem about")
+    pg.click("#modelSwitch")
+    until(pg, "document.querySelectorAll('#mmList .mm-item').length === 3")
+    pg.keyboard.press("ArrowDown")
+    chosen = marked(pg)
+    for _ in range(4):
+        pg.keyboard.down("Enter")
+    pg.keyboard.up("Enter")
+
+    until(pg, f"!mm.switching && state.settings.model === {chosen!r}")
+    assert pg.input_value("#input") == "Write a poem about"
+    assert pg.locator(".msg-row.user").count() == 0
+    pg.keyboard.type(" Berlin")
+    pg.keyboard.press("Enter")
+    expect(pg.locator(".user-message-text")).to_have_text("Write a poem about Berlin")
+
+
 def test_a_missing_model_is_replaced_or_fetched_from_the_reply_that_missed_it(gw, pg, ollama):
     """A model can be deleted in a terminal. The chat said "Download it under Models" and the rest,
     finding it there and sending the message again, was up to you."""
