@@ -123,8 +123,9 @@ def _moment(value: object) -> float | None:
             value = datetime.fromisoformat(value.strip()).timestamp()
         except (ValueError, OverflowError, OSError):
             return None
-    usable = isinstance(value, (int, float)) and not isinstance(value, bool)
-    return float(value) if usable and 0 < float(value) < 4e9 else None  # 4e9: the year 2096
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    return float(value) if 0 < value < 4e9 else None  # 4e9: the year 2096
 
 
 def _stored_file() -> object:

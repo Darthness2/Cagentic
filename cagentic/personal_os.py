@@ -172,11 +172,17 @@ def say_span(event: dict, now: float | None = None, *, fixed: bool = False) -> s
     return said + (", all day" if all_day else "")
 
 
-def _readable(item: Any, *times: str) -> bool:
-    """One entry of another version, with a time that is no number, ended every list it was in."""
-    if not isinstance(item, dict) or not item.get("id") or not isinstance(item.get("title"), str):
-        return False
-    return all(isinstance(item.get(name) or 0.0, (int, float)) for name in times)
+def _readable(namespace: str, *times: str) -> list[dict]:
+    """The entries stored there, but for those that can't be read. One of another version, with a
+    time that is no number, ended every list it was in."""
+    return [
+        item
+        for item in storage.list_values(namespace)
+        if isinstance(item, dict)
+        and item.get("id")
+        and isinstance(item.get("title"), str)
+        and all(isinstance(item.get(name) or 0.0, (int, float)) for name in times)
+    ]
 
 
 def _match(namespace: str, item_id: str) -> dict | None:
@@ -262,7 +268,7 @@ def create_goal(
 
 
 def list_goals(*, include_completed: bool = True) -> list[dict]:
-    goals = [g for g in storage.list_values("os_goals") if _readable(g, "target_at", "updated_at")]
+    goals = _readable("os_goals", "target_at", "updated_at")
     if not include_completed:
         goals = [g for g in goals if g.get("status") not in ("completed", "cancelled")]
     status_order = {"active": 0, "paused": 1, "completed": 2, "cancelled": 3}
@@ -375,7 +381,7 @@ def create_event(
 def list_events(
     *, start_at: float | None = None, end_at: float | None = None, include_cancelled: bool = False
 ) -> list[dict]:
-    events = [e for e in storage.list_values("os_events") if _readable(e, "start_at", "end_at")]
+    events = _readable("os_events", "start_at", "end_at")
     if not include_cancelled:
         events = [event for event in events if event.get("status") != "cancelled"]
     if start_at is not None:
