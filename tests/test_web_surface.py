@@ -242,7 +242,8 @@ class TestUploads(_GatewayCase):
 
     def test_a_file_a_model_can_not_read_is_refused_and_not_kept(self) -> None:
         for name, data, why in (
-            ("photo.heic", b"\0\0\0 ftypheic", "PNG or JPEG"),
+            ("photo.heic", b"\0\0\0 ftypheic", "save it as a JPEG"),
+            ("scan.tiff", b"II*\0", "PNG or JPEG"),
             ("old.xls", b"\xd0\xcf\x11\xe0" + b"\0" * 40, "save it as .xlsx"),
             ("locked.xlsx", b"\xd0\xcf\x11\xe0" + b"\0" * 40, "password"),
             ("cut.docx", _docx("hello")[:50], "damaged"),

@@ -38,13 +38,18 @@ _EXTRACT_SECONDS = 30.0
 _MAX_PART_BYTES = 200 * 1024 * 1024
 
 _PICTURE = "This kind of picture can't be read. Save it as a PNG or JPEG and add that."
+_IPHONE = (
+    "This is an iPhone photo (HEIC), which can't be read here. Open it, save it as a JPEG and "
+    "add that."
+)
 _EXPORT = "This file can't be read. Export it as a PDF and add that."
 # What people attach that has no reader in the standard library, and the way to get its text in.
 _INSTEAD = {
     ".doc": "This is the old Word format. Open it in Word, save it as .docx and add that.",
     ".xls": "This is the old Excel format. Open it in Excel, save it as .xlsx and add that.",
     ".ppt": "This is the old PowerPoint format. Open it in PowerPoint, save it as .pptx and add that.",
-    **dict.fromkeys((".heic", ".heif", ".avif", ".tif", ".tiff", ".ico", ".psd"), _PICTURE),
+    **dict.fromkeys((".heic", ".heif"), _IPHONE),
+    **dict.fromkeys((".avif", ".tif", ".tiff", ".ico", ".psd"), _PICTURE),
     **dict.fromkeys((".pages", ".numbers", ".key", ".epub", ".one", ".vsdx", ".pub"), _EXPORT),
     **dict.fromkeys(
         (".zip", ".rar", ".7z", ".gz", ".tar", ".tgz"),

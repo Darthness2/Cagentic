@@ -5760,6 +5760,26 @@ async function send(text,presentation={}){
 // image-to-vision plumbing come for free instead of being reimplemented here.
 const MAX_ATTACH_BYTES=16*1024*1024;
 let _attachments=[];
+// A photo straight from a phone was refused for its size, and no model sees more than four
+// megapixels of it. No model knows HEIC or BMP either. Where this window can read a picture like
+// that, it goes along as a JPEG that is large enough to see everything a model can.
+const OTHER_PICTURE=/\.(heic|heif|avif|tiff?|bmp|jfif)$/i, BIG_PICTURE=4*1024*1024, SEEN_PIXELS=3.75e6;
+const isPicture=file=>/\.(jpe?g|png|webp|gif)$/i.test(file.name)||OTHER_PICTURE.test(file.name);
+async function fitPicture(file){
+  if(!isPicture(file)||(file.size<=BIG_PICTURE&&!OTHER_PICTURE.test(file.name))) return file;
+  const img=new Image(), url=URL.createObjectURL(file);
+  try{
+    img.src=url; await img.decode();
+    const {naturalWidth:w,naturalHeight:h}=img, scale=Math.min(1,Math.sqrt(SEEN_PIXELS/(w*h)));
+    const c=document.createElement('canvas'), g=c.getContext('2d');
+    c.width=Math.ceil(w*scale); c.height=Math.ceil(h*scale);
+    g.fillStyle='#fff'; g.fillRect(0,0,c.width,c.height); g.imageSmoothingQuality='high';
+    g.drawImage(img,0,0,c.width,c.height);   // the way up that the photo says, which a JPEG from here can't
+    const blob=await new Promise(done=>c.toBlob(done,'image/jpeg',.9));
+    return blob?new File([blob],file.name.replace(/\.\w+$/,'.jpg'),{type:'image/jpeg'}):file;
+  }catch(e){ return file; }   // the gateway says what is wrong with it, and what to do
+  finally{ URL.revokeObjectURL(url); }
+}
 function fmtBytes(n){
   if(n<1024) return '';   // "340 B" helps nobody
   if(n<1024*1024) return (n/1024).toFixed(0)+' KB';
@@ -5809,9 +5829,10 @@ function _readAsBase64(file){
 }
 async function addFiles(files){
   // Every file at once: they appeared one by one, each after the one before it had been read.
+  const tooLarge='This file is larger than '+MAX_ATTACH_BYTES/1048576+' MB.';
   const home=_draftKey, shown=shownChat(), added=Array.from(files||[]).map(file=>{
     const entry={file,name:file.name,size:file.size,kind:'text',pending:true,path:null,thumb:null};
-    if(file.size>MAX_ATTACH_BYTES){ entry.pending=false; entry.error='This file is larger than '+MAX_ATTACH_BYTES/1048576+' MB.'; }
+    if(file.size>MAX_ATTACH_BYTES&&!isPicture(file)){ entry.pending=false; entry.error=tooLarge; }
     else if(/^image\//.test(file.type)){
       entry.kind='image';
       try{ entry.thumb=URL.createObjectURL(file); }catch(e){}
@@ -5820,7 +5841,12 @@ async function addFiles(files){
   });
   _attachments.push(...added); renderAttachments();
   for(const entry of added){
-    if(!entry.error&&!entry.removed) await _added(entry,home,async()=>api('/api/upload',{name:entry.name,data:await _readAsBase64(entry.file),...shown}));
+    if(!entry.error&&!entry.removed) await _added(entry,home,async()=>{
+      const file=await fitPicture(entry.file);
+      if(file!==entry.file){ if(entry.thumb) URL.revokeObjectURL(entry.thumb); entry.thumb=URL.createObjectURL(file); }
+      if(file.size>MAX_ATTACH_BYTES) throw Object.assign(new Error(tooLarge),{status:413});
+      return api('/api/upload',{name:file.name,data:await _readAsBase64(file),...shown});
+    });
   }
 }
 async function _added(entry,home,send){
