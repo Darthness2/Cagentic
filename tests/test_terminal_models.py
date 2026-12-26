@@ -465,6 +465,19 @@ def test_what_a_new_address_has_is_said_at_once(chat, ollama) -> None:
     assert "Ollama can't be reached at http://10.0.0.3:11434." in said
 
 
+def test_models_on_another_computer_are_not_on_this_one(chat, ollama, monkeypatch) -> None:
+    """`/models` had all of them "On this computer", where the app says whose they are."""
+    ollama.models = [tag("qwen3:8b")]
+    said, _ = chat("/host 10.0.0.2", "/models")
+    assert "On another computer" in said and "On this computer" not in said
+    big = {"name": BIG, "params": "35B", "quant": "Q4_K_M", "size": 35 * GB, "unsupported": ""}
+    monkeypatch.setattr(local_models, "installed", lambda *_a: [big])
+    said, _ = chat("/host 10.0.0.2", "/models")
+    assert "On your computers" in said and "On this computer" not in said
+    said, _ = chat("/host localhost", "/models")
+    assert "On this computer" in said and "On your computers" not in said
+
+
 @pytest.mark.parametrize("typed", ["localhost:not-a-port", "localhost:99999", "ftp://x"])
 def test_what_cannot_be_an_address_is_not_taken(chat, ollama, typed) -> None:
     said, _ = chat(f"/host {typed}")

@@ -3916,12 +3916,7 @@ class Gateway:
         return _is_local_host(ollama_host(self.config))
 
     def _where(self, models: Iterable[str]) -> str:
-        """The heading over models that aren't in the cloud. Ollama's can be on another computer,
-        Magnitude's are always on this one."""
-        big = {local_models.is_big(name) for name in models}
-        if big == {True} or self._ollama_is_here():
-            return "On this computer"
-        return "On your computers" if True in big else "On another computer"
+        return local_models.whereabouts(models, ollama_host(self.config))
 
     def model_recommendations(self) -> dict:
         """This machine and the library models picked for it, for the browser's first tab."""

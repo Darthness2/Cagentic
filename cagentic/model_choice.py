@@ -60,7 +60,6 @@ from .providers import (
 from .terminal_models import EMBEDS, display_name, size_text
 
 _LIST = "/models shows what there is"
-LOCAL = "On this computer"
 
 
 @dataclass(frozen=True)
@@ -68,7 +67,7 @@ class Model:
     spec: str  # what `-m` and `/model` take, and what is saved
     name: str  # what the app calls it
     facts: str = ""  # "unsloth · 0.6B · Q4_K_M · 397 MB"
-    group: str = LOCAL
+    group: str = "On this computer"  # the heading it stands under
     cant: str = ""  # why it can't be talked to, "" when it can
     # What sets it apart: "in memory", "runs slowly", "too big for this computer".
     notes: tuple[str, ...] = field(default=(), compare=False)
@@ -198,7 +197,10 @@ def local(cfg: dict, *, wake: bool = False) -> tuple[list[Model], Unusable | Non
             *_ollamas(client, here.ollama, about),
         ]
         specs = [m.spec for m in models]
-        models = [replace(m, name=display_name(m.spec, specs)) for m in models]
+        where = local_models.whereabouts(
+            (m.spec for m in models if not m.row.get("remote_host")), client.host
+        )
+        models = [replace(m, name=display_name(m.spec, specs), group=where) for m in models]
     return models, _trouble(client.host, problem, stopped) if problem else None
 
 

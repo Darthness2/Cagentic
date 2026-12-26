@@ -50,6 +50,17 @@ def is_big(spec: str) -> bool:
     return (spec or "").strip().startswith(PREFIX)
 
 
+def whereabouts(models: Iterable[str], ollama_host: str) -> str:
+    """The heading over models that aren't in the cloud. Ollama's can be on another computer,
+    Magnitude's are always on this one."""
+    from .desktop import _is_local_host
+
+    big = {is_big(name) for name in models}
+    if big == {True} or _is_local_host(ollama_host):
+        return "On this computer"
+    return "On your computers" if True in big else "On another computer"
+
+
 def bare(spec: str) -> str:
     return (spec or "").strip().removeprefix(PREFIX)
 
