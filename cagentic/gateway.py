@@ -1005,6 +1005,7 @@ class Gateway:
         self._lent_flags: dict[str, bool] | None = None
         self._thread_context = threading.local()
         self._active_emit = None
+        self._late_dials: set[str] = set()  # changed during a reply, for the end of it
         # Holds a chosen model together with its client, and with the start and end of a reply.
         self._model_lock = threading.RLock()
         self._default_workspace = agent.state.workspace.resolve()
@@ -4465,7 +4466,13 @@ class Gateway:
                 errors.append(wrong)
                 continue
             tuning.store(self.config, dial.name, value)
-            self._apply_shared_runtime_setting(dial.key, tuning.read(self.config, dial.name))
+            with self._model_lock:
+                if self._active_emit is not None and dial.name in tuning.MEMORY_OPTIONS:
+                    self._late_dials.add(dial.name)
+                else:
+                    self._apply_shared_runtime_setting(
+                        dial.key, tuning.read(self.config, dial.name)
+                    )
         if tuning.read(self.config, "keep_alive") != stay:
             self.model_memory.keep_as_set()
         return errors
@@ -5022,6 +5029,13 @@ class Gateway:
         a reply that was using tools carried on with the new model after its next one, and what
         the first model couldn't do was saved as the second one's shortcoming (Dec 2026).
         """
+        # The same goes for what makes Ollama load the model again: between two steps of a reply
+        # that was minutes of nothing.
+        late, self._late_dials = self._late_dials, set()
+        for name in late:
+            self._apply_shared_runtime_setting(
+                tuning.BY_NAME[name].key, tuning.read(self.config, name)
+            )
         before = str(self.agent.state.active_model_spec or "")
         if self.engine.client is self.agent.client and before == self._model_spec:
             self.engine.model = self.agent.model
