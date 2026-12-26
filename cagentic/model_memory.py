@@ -44,6 +44,8 @@ UNLOAD_GRACE = 20.0
 ERROR_TTL = 30 * 60.0
 # How long a look or a click waits for an engine that is slow to answer.
 PATIENCE = 1.0
+# After so long without a word it isn't slow, it hangs. The page's header goes by the same.
+SILENT_AFTER = 8.0
 # Why a model that was to go is still there.
 _NOT_FREED = "Ollama didn't free this model. Try again, or restart Ollama."
 _USED_ELSEWHERE = "Another program is using this model, so it stays in memory."
@@ -89,6 +91,7 @@ class Latest:
         self._ask = ask
         self._news = threading.Condition()
         self._asked = 0
+        self._owed = 0.0  # since when an answer has been missing
         self._last = Answer(0, None, None)
 
     def mark(self) -> int:
@@ -104,6 +107,11 @@ class Latest:
         with self._news:
             return self._asked > self._last.number
 
+    def is_silent(self) -> bool:
+        """Has it said nothing for a while, not even that something is wrong?"""
+        with self._news:
+            return bool(self._owed) and time.monotonic() - self._owed > SILENT_AFTER
+
     def look(self, patience: float, after: int = 0) -> Answer:
         """Ask, and wait up to *patience* seconds for an answer newer than *after*."""
         deadline = time.monotonic() + patience
@@ -112,6 +120,7 @@ class Latest:
             while self._last.number < wanted:
                 if self._asked == self._last.number:
                     self._asked += 1
+                    self._owed = self._owed or time.monotonic()
                     threading.Thread(target=self._run, name="cagentic-look", daemon=True).start()
                 left = deadline - time.monotonic()
                 if left <= 0 or not self._news.wait(left):
@@ -119,7 +128,7 @@ class Latest:
             return self._last
 
     def _run(self) -> None:
-        value, error = None, None
+        value, error, began = None, None, time.monotonic()
         try:
             value = self._ask()
         except Exception as exc:
@@ -127,6 +136,8 @@ class Latest:
         with self._news:
             if error is not None:
                 value = self._last.value
+            if error is None or time.monotonic() - began < SILENT_AFTER:
+                self._owed = 0.0  # and not when it was the asking that was given up
             self._last = Answer(self._asked, value, error)
             self._news.notify_all()
 
@@ -156,6 +167,7 @@ class ModelMemory:
         self._freeing: list[str] = []  # what Ollama was asked to free and hasn't answered yet
         self._ollama = Latest(self._ask)
         self.still_asking = self._ollama.still_asking
+        self.is_silent = self._ollama.is_silent
 
     def _host(self) -> str:
         return getattr(self._client(), "host", "")
@@ -453,6 +465,8 @@ class ModelMemory:
                 )
                 if op.get("asked") and op["asked"] > min(loading):
                     row["waits_for"] = "load"  # Ollama brings in one model at a time
+                if op.get("asked") and self.is_silent():
+                    row["waits_for"] = "silent"  # whether it is loading at all nobody can tell
                 if op["state"] == "unloading" and inside:
                     # It is all Ollama waits for once it has said yes, another program's too.
                     if self._answering(op["model"]) or now - op.get("agreed", now) > 3:
@@ -506,8 +520,8 @@ def blank_row(name: str) -> dict:
         "state": "loaded",
         "since": None,  # how many seconds that has been so; None for a model that is simply there
         # What an in-between state is held up by: "reply", the answer being written; "room", the
-        # other engine freeing memory; "engine", the program that runs the model starting; or
-        # "load", another model being loaded first.
+        # other engine freeing memory; "engine", the program that runs the model starting; "load",
+        # another model being loaded first; or "silent", an Ollama that has stopped answering.
         "waits_for": "",
         "file_size": 0,  # on disk, known while it is loading
         "reload": False,  # loaded with other memory settings than the next message asks for

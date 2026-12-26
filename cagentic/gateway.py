@@ -72,7 +72,7 @@ from . import learn as _learn
 from .browser import bridge_from, extension_folder
 from .fmt import fmt_bytes
 from .github import whose_token
-from .ollama_client import OllamaError, can_chat
+from .ollama_client import OllamaError, can_chat, known_facts
 from .providers import (
     CLOUD,
     OPENAI_URL,
@@ -1537,8 +1537,10 @@ class Gateway:
         if panels is not None:
             state.update(panels_enabled=panels)
         # Asks a model that is used for the first time how much it can read, before the prompt
-        # is written for it.
-        engine.context_window()
+        # is written for it. Not when the list of models has told: an Ollama that hangs kept the
+        # message out of its own chat for five seconds.
+        if not known_facts(getattr(engine.client, "host", ""), engine.model)["context"]:
+            engine.context_window()
         engine.system_suffix = self._composed_suffix(
             system_prompt=profile["system_prompt"] or None,
             panels=panels,
@@ -5336,6 +5338,8 @@ class Gateway:
                     self._memory_of(spec).load(_parse_model(spec)[1])
                     since = since or time.monotonic()
                     continue
+                elif known is None and self.model_memory.is_silent():
+                    tell("loading", "silent")
                 since = since or time.monotonic()
                 call.wait(1.0 if local_models.is_big(spec) else 0.25)
         except _ClientGone:

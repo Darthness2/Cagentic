@@ -3197,7 +3197,8 @@ function loadWaits(spec,why){
   return why==='engine'?'Starting '+(isBig(spec)?'Magnitude':'Ollama')
     :why==='room'?'Making room in memory'
     :why==='load'?'Waiting for another model to finish loading'
-    :why==='reply'?'Waiting for an answer to finish':'';
+    :why==='reply'?'Waiting for an answer to finish'
+    :why==='silent'?'Waiting for Ollama to answer':'';
 }
 function waitLabel(){
   if(wait.phase==='loading') return loadWaits(wait.spec,wait.waitsFor)
@@ -3208,6 +3209,7 @@ function waitLabel(){
 }
 function toolNow(){ return [...live.toolRows.values()].find(row=>row.classList.contains('pending')&&!row._asking); }
 function waitHint(seconds){
+  if(wait.phase==='loading'&&wait.waitsFor==='silent') return 'It is open but doesn’t react. If it stays like this, quit Ollama and start it again.';
   if(wait.phase==='loading'&&seconds>=4) return seconds>=60&&!usualLoadTime(wait.spec)?'Large models can take a few minutes.':'The next messages won’t wait for this.';
   if(wait.phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
     ?'It reads the whole chat before it answers.':'The first message takes longest: the model reads Cagentic’s instructions too.';
