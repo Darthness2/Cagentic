@@ -53,12 +53,16 @@ _NETWORK_DENIAL_MARKERS = (
     "could not resolve host",
     "temporary failure in name resolution",
     "network is unreachable",
-    "operation not permitted",
     "nodename nor servname provided",
     "connection refused",
     "name or service not known",
     "failed to establish a new connection",
 )
+
+
+# The Mac's word for a file outside the workspace, a connection, and a folder the person hasn't let
+# the app into; and Linux's for the first of them. On their own they don't say which.
+REFUSALS = ("operation not permitted", "read-only file system")
 
 
 def windows_sandbox_enabled(config: object = None) -> bool:

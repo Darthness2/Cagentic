@@ -222,6 +222,23 @@ def test_the_cli_link_starts_the_cli_not_the_window(tmp_path):
     assert entry.is_cli(r"C:\Program Files\Cagentic\cagentic.com")
 
 
+def test_what_macos_keeps_back_is_said_with_where_to_allow_it(tmp_path, monkeypatch):
+    """After one "Don't Allow" macOS never asks again, and the app spoke of a file open in Word."""
+    from cagentic import tools
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    refused = PermissionError(1, "Operation not permitted", str(tmp_path))
+    assert "Privacy & Security > Files and Folders" in tools._blocked("~/Documents", refused)
+    theirs = PermissionError(13, "Permission denied", str(tmp_path))
+    assert "another user" in tools._blocked("~/Documents", theirs)
+    said = "execution error: Not authorised to send Apple events to Reminders. (-1743)"
+    assert "> Automation" in tools.command_result(1, [("stderr", said)])
+    said = "System Events hat einen Fehler erhalten: … (-25211)"
+    assert "> Accessibility" in tools.command_result(1, [("stderr", said)])
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert "NOTE" not in tools.command_result(1, [("stderr", "(-1743)")])
+
+
 # ------------------------------------------------------------------------ the bundle -------
 
 
@@ -234,6 +251,7 @@ def test_the_bundle_keeps_its_dock_icon_and_asks_before_listening():
     assert plist["CFBundleShortVersionString"] == "0.6.0"
     assert plist["NSMicrophoneUsageDescription"]
     assert plist["NSSpeechRecognitionUsageDescription"]
+    assert "reminders" in plist["NSAppleEventsUsageDescription"], "else macOS refuses, unasked"
     assert build.artifact_name("0.6.0", "dmg", "arm64") == "Cagentic-0.6.0-mac-apple-silicon.dmg"
     assert build.artifact_name("0.6.0", "zip", "x86_64") == "Cagentic-0.6.0-mac-intel.zip"
 

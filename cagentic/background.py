@@ -381,6 +381,7 @@ class BackgroundExecutor:
             pid = running.proc.pid
             _write_down(job, process=[pid, processes.born(pid)])
 
+        held_by = _sandbox.backend(config) if sandbox else "none"
         try:
             run_cmd, use_shell, variables = _shell_run_invocation(command)
             # A backgrounded command is the same command — confining the foreground
@@ -401,7 +402,8 @@ class BackgroundExecutor:
             text = command_result(
                 proc.returncode,
                 [("stdout", proc.stdout), ("stderr", proc.stderr)],
-                network=network,
+                network=network or held_by == "none",
+                confined=held_by != "none",
             )
             self._finish(job.id, "done" if proc.returncode == 0 else "failed", _truncate_ends(text))
         except processes.Stopped as exc:
@@ -409,8 +411,7 @@ class BackgroundExecutor:
         except subprocess.TimeoutExpired as exc:
             self._finish(job.id, "failed", _truncate_ends(ended_result(exc)))
         except OSError as exc:
-            confined = _sandbox.backend(config) if sandbox else "none"
-            self._finish(job.id, "failed", not_started(exc, command, cwd, confined))
+            self._finish(job.id, "failed", not_started(exc, command, cwd, held_by))
         except Exception as e:
             logger.warning("background bash job %s failed", job.id, exc_info=True)
             self._finish(job.id, "failed", f"ERROR: {type(e).__name__}: {e}")

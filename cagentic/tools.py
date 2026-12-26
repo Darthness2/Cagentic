@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import functools
 import itertools
 import json
@@ -325,6 +326,12 @@ def _find_file(path: Any, root: Path) -> Path:
     raise ToolError(_not_found(path, p, root))
 
 
+_ALLOWED_IN = (
+    "The user can allow it in System Settings > Privacy & Security > {}, for Cagentic or for the "
+    "terminal it runs in."
+)
+
+
 def _blocked(path: str, exc: OSError) -> str:
     """Why the system refused, in words that say what to do about it."""
     with contextlib.suppress(OSError, TypeError, ValueError):
@@ -333,6 +340,10 @@ def _blocked(path: str, exc: OSError) -> str:
                 f"{path} is only online (OneDrive or iCloud) and could not be downloaded now. Ask "
                 "the person to check the internet connection, and that OneDrive or iCloud is on."
             )
+    if sys.platform == "darwin" and exc.errno == errno.EPERM:
+        # Not "access denied" (EACCES), which is about whose file it is. This is the answer when
+        # the person said "Don't Allow" once: macOS never asks again.
+        return f"macOS keeps {path} back. {_ALLOWED_IN.format('Files and Folders')}"
     if isinstance(exc, PermissionError):
         # What Windows answers for a file that Word or Excel has open, as well as for one that
         # is read-only or somebody else's.
@@ -3474,18 +3485,33 @@ _WANTED_INPUT = re.compile(
 )
 
 
+def _refused(network: bool, confined: bool) -> list[str]:
+    """Why the system may have said no to a command. `mkdir` outside the workspace was told on a
+    Mac that it had no network, asked for it, and failed again."""
+    said = ""
+    if confined:
+        said = " A command may only change files inside the workspace"
+        said += "." if network else ", and has no network unless you pass network=true."
+        said += " set_workspace switches to another folder."
+    if sys.platform == "darwin":
+        said += f" macOS also keeps some folders back. {_ALLOWED_IN.format('Files and Folders')}"
+    return [f"NOTE:{said}"] if said else []
+
+
 def command_result(
     code: int,
     streams: list[tuple[str, str]],
     *,
     ended: str = "",
     network: bool = True,
+    confined: bool = False,
     notes: "list[str] | None" = None,
 ) -> str:
     """What the model, and the person who opens the row, reads about a command.
 
     `ended` says why it was cut off, if it was. What it printed until then is kept:
     "timed out after 60s" alone told nobody that the server had been up all along.
+    `network` and `confined` say what it was allowed: to connect, and to change files anywhere.
     """
     from . import sandbox as _sandbox
 
@@ -3509,11 +3535,18 @@ def command_result(
                 "command genuinely needs the network, call run_bash again with "
                 "network=true — the user will be shown that it wants network access."
             )
+        elif any(word in printed.lower() for word in _sandbox.REFUSALS):
+            parts.extend(_refused(network, confined))
         if _WANTED_INPUT.search(printed):
             parts.append(
                 "NOTE: nobody can type into a command here. Put the answer in the command "
                 "itself, for example with -y, -Force or `echo y | …`."
             )
+        if sys.platform == "darwin":
+            # The text is in the language of the Mac, the numbers are not.
+            for sign, where in (("(-1743)", "Automation"), ("(-25211)", "Accessibility")):
+                if sign in printed:
+                    parts.append(f"NOTE: macOS doesn't let it. {_ALLOWED_IN.format(where)}")
         if "Python was not found" in printed:
             parts.append(
                 "NOTE: Python isn't installed on this PC. This `python` is only Windows' link "
@@ -3569,6 +3602,8 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
     if str(shell_cfg.get("session", "auto")).lower() == "off":
         return None
     enabled, network = shell_sandbox_settings(ctx, args)
+    confined = enabled and _sandbox.backend(cfg) != "none"
+    network = network or not confined  # nothing takes it away
     # The sandbox profile is baked into the shell at launch, so a call whose
     # confinement differs from the session's cannot reuse it.
     # A chat has a shell of its own, or one chat's `cd` moved the next one's commands.
@@ -3604,6 +3639,7 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
         [("output", output)],
         ended=ended,
         network=network,
+        confined=confined,
         notes=[*notes, *_confinement_note(ctx)],
     )
 
@@ -3628,6 +3664,7 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
     run_cmd, use_shell, variables = _shell_run_invocation(cmd)
     enabled, network = shell_sandbox_settings(ctx, args)
     config = getattr(getattr(ctx, "engine", None), "config", None)
+    confined = enabled and _sandbox.backend(config) != "none"
     try:
         # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
         # bubblewrap) or a launch inside the Windows AppContainer.
@@ -3653,7 +3690,10 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
     return command_result(
         code,
         [("stdout", proc.stdout), ("stderr", proc.stderr)],
-        network=network,
+        # Without a sandbox there is a network. A server that wasn't up yet was "the shell sandbox
+        # denies network access" on Windows, and the model asked for what it had.
+        network=network or not confined,
+        confined=confined,
         notes=[*said, *left_open(proc), *_confinement_note(ctx)],
     )
 
