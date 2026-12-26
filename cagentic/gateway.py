@@ -104,6 +104,7 @@ from .providers import (
     cloud_status,
     connected,
     env_key,
+    is_paid,
     is_public,
     look_again,
     looks_like_a_key,
@@ -3119,7 +3120,7 @@ class Gateway:
         from . import subagent
 
         engine, client, spec = chat.engine, chat.engine.client, self._spec_of(chat.engine)
-        model, meanwhile = engine.model, not self._runs_here(engine) and not engine.own_server()
+        model = engine.model
         if spec in self._slow_to_name:
             return
         # An attachment by its name. Its whole path ended up in the sidebar.
@@ -3136,9 +3137,10 @@ class Gateway:
                 chat.session["title"] = title
                 self._show_title(chat.session, emit, save)
 
-        if meanwhile:
-            client = subagent.own_client(engine)
+        if is_paid(spec, engine.config or {}) or re.search(r"[:-]cloud$", model):
             # From its own thread: a model can think for a minute before the reply has its next event.
+            # The reply stores its chat with every step, and the name with it.
+            client, save = subagent.own_client(engine), lambda: None
             chat.naming = _Naming(ask, give)
             return
         naming = _Naming(ask)
