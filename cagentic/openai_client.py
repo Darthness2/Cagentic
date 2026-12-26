@@ -88,7 +88,9 @@ def explain_no_answer(service: str, exc: Exception, began: bool = False) -> tupl
         return f"The secure connection to {service} failed. Check your network, then try again.", (
             False
         )
-    if service.partition(":")[0] in ("localhost", "127.0.0.1", "::1"):
+    from .providers import CLOUD, is_public
+
+    if service not in [company for company, _ in CLOUD.values()] and not is_public(f"//{service}"):
         return (
             f"Nothing answers at {service}. Start the program that runs there, or change the "
             "address in Settings > Models.",
