@@ -293,3 +293,18 @@ def test_a_file_that_the_system_keeps_back_is_not_called_unknown_errors(ctx, tmp
     monkeypatch.setattr(text_files, "elsewhere", lambda info: True)
     said = t_read_file({"path": "costs.xlsx"}, ctx)
     assert "costs.xlsx is only online" in said and "internet" in said and "argument" not in said
+
+
+def test_what_windows_calls_not_found_when_a_file_is_saved(ctx, monkeypatch):
+    """A name that is too long, and a folder it guards against ransomware."""
+    import cagentic.tools as tools
+
+    def put(path, data, exists):
+        raise FileNotFoundError(2, "No such file or directory", str(path))
+
+    monkeypatch.setattr(tools, "_WINDOWS", True)
+    monkeypatch.setattr(text_files, "_put", put)
+    said = t_write_file({"path": "plan.md", "content": "x"}, ctx)
+    assert "Controlled folder access" in said and "No such file" not in said
+    said = t_write_file({"path": "a" * 200 + "/" + "b" * 200 + ".md", "content": "x"}, ctx)
+    assert "too long for Windows" in said

@@ -27,9 +27,9 @@ from .tools import (
     ToolContext,
     ToolError,
     _as_tag_list,
-    _blocked,
     _find_file,
     _loose_note,
+    _not_saved,
     _note_file_version,
     _plan_edit,
     _read_text_robust,
@@ -561,7 +561,7 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
     try:
         _write_text_raw(p, rendered)
     except OSError as exc:
-        return f"ERROR: {_blocked(path, exc)}"
+        return f"ERROR: {_not_saved(path, p, exc)}"
     _record_edit(ctx, p, raw, rendered, "edit" if existed else "create")
     return f"OK: {op} on {path} (now {len(cells)} cells)"
 

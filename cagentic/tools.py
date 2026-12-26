@@ -331,6 +331,24 @@ def _blocked(path: str, exc: OSError) -> str:
     return f"could not open {path}: {exc.strerror or exc}"
 
 
+def _not_saved(path: str, p: Path, exc: OSError) -> str:
+    """Why a file could not be written. Windows calls two things "not found" that are something
+    else, and a model then looked for a folder that was there all along."""
+    if _WINDOWS and isinstance(exc, FileNotFoundError):
+        if len(str(p)) > 259:
+            return (
+                f"{path} is too long for Windows: {len(str(p))} characters with all its folders, "
+                "and it takes 259. Use shorter names."
+            )
+        if p.parent.is_dir():
+            return (
+                f'Windows did not let {path} be saved. "Controlled folder access" may be on, in '
+                "Windows Security under Ransomware protection. Ask the person to allow Cagentic "
+                "there, or save it outside Documents, Desktop and Pictures."
+            )
+    return _blocked(path, exc)
+
+
 def _numbered(lines: list[str], first: int) -> tuple[str, int]:
     """As many whole lines as fit, numbered, and the number of the last one shown."""
     rows: list[str] = []
@@ -1168,7 +1186,7 @@ def apply_change(name: str, args: dict, ctx: ToolContext) -> str:
         p.parent.mkdir(parents=True, exist_ok=True)
         recoded = _write_text_raw(p, after, change.encoding)
     except OSError as exc:
-        return f"ERROR: {_blocked(change.path, exc)}"
+        return f"ERROR: {_not_saved(change.path, p, exc)}"
     _record_edit(ctx, p, before, after, change.op, change.encoding)
     adds, dels = _diff.stats(before, after)
     notes = "".join(f"\n{note}" for note in (change.note, recoded and f"NOTE: {recoded}") if note)
