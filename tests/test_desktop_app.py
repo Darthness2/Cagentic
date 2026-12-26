@@ -1471,6 +1471,7 @@ def test_closing_the_window_hides_it_to_the_tray(tmp_path):
     assert app.window.hidden.wait(2)
     assert not app._stop.is_set(), "the gateway keeps running"
     assert len(app.tray.notes) == 1
+    assert "next to the clock" in app.tray.notes[0], "where to find it, in words anybody uses"
     app.on_closing()
     assert len(app.tray.notes) == 1, "the hint is shown once, not at every close"
 

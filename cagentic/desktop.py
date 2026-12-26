@@ -1180,10 +1180,12 @@ class DesktopApp:
             # Once, the first time: a window that vanishes without a word reads as a crash.
             self.prefs["tray_hint_shown"] = True
             save_prefs(self.prefs)
-            where = "menu bar" if sys.platform == "darwin" else "tray"
+            # Windows 11 puts a new icon behind the arrow, where nobody looks for it.
+            hidden = ". If you don't see it, click the ^ there" if sys.platform == "win32" else ""
             self.tray.notify(
-                "Cagentic is still running, so routines and the browser extension keep "
-                f"working. Open or quit it from the {where} icon."
+                "Reminders, routines and the browser extension keep working. Open or quit it with "
+                f"its icon next to the clock{hidden}.",
+                "Cagentic is still running",
             )
         return False
 
