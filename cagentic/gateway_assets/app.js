@@ -5994,7 +5994,9 @@ function withMentions(text,attachments){
   const mentions=attachments.map(a=>/^[~\w./\\-]+$/.test(a.path)?'@'+a.path:'@"'+a.path+'"').join(' ');
   return [text,mentions].filter(Boolean).join('\n\n');
 }
-$('#attachBtn').onclick=()=>$('#fileInput').click();
+// The keyboard goes back to where it was before the file window: on the paper clip, Enter opened that
+// window once more instead of sending.
+$('#attachBtn').onclick=()=>{ input.focus({preventScroll:true}); $('#fileInput').click(); };
 $('#fileInput').addEventListener('change',e=>{
   if(_fileQuestion&&e.target.files.length&&!input.value.trim()) startWith('Summarize this file');
   _fileQuestion=false; addFiles(e.target.files); e.target.value='';
