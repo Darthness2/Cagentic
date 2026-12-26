@@ -29,6 +29,7 @@ from .ollama_client import (
     OllamaError,
     ToolsUnsupportedError,
 )
+from .openai_client import CloudError
 from .permissions import (
     CONCURRENT_SAFE,
     FETCH_TOOLS,
@@ -236,7 +237,7 @@ class _Reply:
 
 
 def _reply_end(stop_reason: Any, truncated: Any) -> str:
-    if stop_reason in ("length", "max_tokens"):
+    if stop_reason in ("length", "max_tokens", "model_context_window_exceeded"):
         return "length"
     return "cut" if truncated else ""
 
@@ -1297,20 +1298,23 @@ def event_payload(event: "Message") -> dict:
     return payload
 
 
-def normalize_messages_for_api(messages: list[dict]) -> list[dict]:
-    """The chat as a request: the part the model still sees, in a shape every model accepts.
+def normalize_messages_for_api(
+    messages: list[dict], model: str = "", old_thoughts: bool = False
+) -> list[dict]:
+    """The chat as a request: the part *model* still sees, in a shape every model accepts.
 
     All of it on copies. Merging and dropping used to be done to the chat itself, so two
     messages sent while a model wouldn't load became one bubble, and Edit and Delete then
     acted on the wrong message.
     """
     keep_keys = {"role", "tool_calls", "name", "tool_call_id"}
-    shown = view(messages)
+    shown = view(messages, model)
     # A model that is part-way through a request (it called a tool) picks up where its reasoning
     # left off. For an answered request the reasoning is spent: chat templates drop it, and
     # sending it anyway fills a small window with thoughts about old questions. A client whose
-    # provider has no field for it leaves it out.
-    request = max((i for i, m in enumerate(shown) if m.get("role") == "user"), default=-1)
+    # provider has no field for it leaves it out, and one that must have all of it says so.
+    asked = (i for i, m in enumerate(shown) if m.get("role") == "user" and not old_thoughts)
+    request = max(asked, default=-1)
     out: list[dict] = []
     for i, m in enumerate(shown):
         cleaned = {k: v for k, v in m.items() if k in keep_keys}
@@ -1783,7 +1787,7 @@ class QueryEngine:
         # What this turn's requests go over, so that a stop ends the one that is open.
         self._call = hang_up.Call()
         self._partial = _PartialReply()
-        self._turn_open = False
+        self._turn_open = self._declined = False
         self._plan_shown_this_turn = False
         self._nudge = ""
         self._usage = dict(_NO_USAGE)
@@ -1926,7 +1930,7 @@ class QueryEngine:
 
         # A copy: the gateway asks from another thread while a turn may be appending.
         parts = {"instructions": 0, "tools": 0, "conversation": 0, "results": 0}
-        for message in normalize_messages_for_api(list(self.messages)):
+        for message in normalize_messages_for_api(list(self.messages), self.model):
             if is_result(message):
                 part = "results"
             elif message.get("role") == "system":
@@ -2111,13 +2115,16 @@ class QueryEngine:
         The refusal says how long the request really was and how much fits. With those numbers
         `_make_room` shortens it before the next attempt.
         """
-        overflow = _context_overflow(str(error))
-        if overflow is None or self._refusals >= MAX_REFUSALS:
+        if self._refusals >= MAX_REFUSALS:
             return False
         from .providers import context_window_for
 
         self._refusals += 1
-        counted, limit = overflow
+        # LM Studio and OpenAI's newer API don't say by how much. A good part shorter, then, and
+        # shorter again if that wasn't enough.
+        sent = int(self._request_tokens * self._token_scale.get(self._spec, 1.0))
+        guess = sent, int(min(sent, self.context_window() or sent) * 0.7)
+        counted, limit = _context_overflow(str(error)) or guess
         self._learn_size(counted)
         self._refused_window[self._spec] = (
             limit,
@@ -2290,7 +2297,7 @@ class QueryEngine:
         start = len(self.messages)
         turn = self._submit_message(prompt, display_prompt=display_prompt)
         ending: dict | None = STOPPED
-        self._turn_open = False
+        self._turn_open = self._declined = False
         learn.passes.reply_begins()
         try:
             for event in turn:
@@ -2299,6 +2306,8 @@ class QueryEngine:
                 elif event.kind == "error":
                     event.data.setdefault("code", "other")
                     ending = _failed(event.data["text"], event.data["code"])
+                    if self._declined:
+                        ending["declined"] = self.model  # see `compact.view`
                 yield event
         except Exception as exc:
             _log.warning("a turn failed", exc_info=True)
@@ -2552,7 +2561,7 @@ class QueryEngine:
                 },
             )
             try:
-                reply = yield from self._one_reply()
+                reply = yield from self._one_reply(patient=step > 0)
             except _Stopped:
                 return
             except ToolsUnsupportedError:
@@ -2577,8 +2586,12 @@ class QueryEngine:
                     )
                 continue
             except OllamaError as e:
-                if _context_overflow(str(e)) is None:
-                    yield Message("error", {"text": str(e), "code": e.code})
+                if e.code != "too_long" and _context_overflow(str(e)) is None:
+                    text = str(e)
+                    if isinstance(e, CloudError):
+                        self._declined = e.declined
+                        text = e.after_some_steps() if step else text
+                    yield Message("error", {"text": text, "code": e.code})
                     return
                 # The refusal says how much too long the request was, so the next one is shorter.
                 if self._too_long(e):
@@ -2715,6 +2728,14 @@ class QueryEngine:
         the middle of a sentence, and nothing said why or how to get the rest."""
         if reply.end == "length":
             if not answered:
+                if getattr(self.client, "takes_effort", False) and not hasattr(
+                    self.client, "num_predict"
+                ):
+                    # OpenAI and Anthropic set the limit, not the person.
+                    return _failed(
+                        "The model ran out of room while it was still thinking, so there is no "
+                        "answer. Turn thinking off in Settings > Tuning, or choose a lower effort."
+                    )
                 # Only Ollama lets a reply run until its context is full.
                 capped = tuning.read(self.config, "num_predict") > 0
                 room = "context length" if hasattr(self.client, "num_ctx") and not capped else ""
@@ -2731,24 +2752,50 @@ class QueryEngine:
             return _failed(NO_ANSWER)
         return dict(CUT_OFF) if reply.end == "cut" else None
 
-    def _one_reply(self) -> Generator[Message, None, _Reply]:
-        """Ask the model once. The reply's pieces are yielded as they come."""
-        self._partial.forget()
-        answer, usage = self._chat_once(yield_deltas=self.stream)
-        if not isinstance(answer, _StreamGen):
-            return self._whole_reply(answer, usage)
-        try:
-            return (yield from self._stream_reply(answer))
-        except ToolsUnsupportedError:
-            raise
-        except OllamaError as e:
-            # What is on screen stays there. It used to be wiped, for a second try that said
-            # nothing for as long as the whole reply took and then said something else.
-            if not e.retry or self._partial.answer.strip() or _context_overflow(str(e)):
+    def _one_reply(self, patient: bool = False) -> Generator[Message, None, _Reply]:
+        """Ask the model, and again where that can help, for longer when *patient*. The reply's
+        pieces are yielded as they come."""
+        streamed, tried = self.stream, 0
+        while True:
+            self._partial.forget()
+            try:
+                answer, usage = self._chat_once(yield_deltas=streamed)
+                if isinstance(answer, _StreamGen):
+                    return (yield from self._stream_reply(answer))
+                return self._whole_reply(answer, usage)
+            except ToolsUnsupportedError:
                 raise
+            except OllamaError as e:
+                # What is on screen stays there. It used to be wiped, for a second try that said
+                # nothing for as long as the whole reply took and then said something else.
+                if not e.retry or self._partial.answer.strip() or _context_overflow(str(e)):
+                    raise
+                if isinstance(e, CloudError):
+                    yield from self._sit_out(e, tried, patient)
+                    tried += 1
+                    continue
+                if not streamed:
+                    raise
+            streamed = False
+            text = "no answer came back; trying once more."
+            yield Message("warn", {"text": text, "restart": True})
+
+    def _sit_out(self, error: CloudError, tried: int, patient: bool) -> Iterator[Message]:
+        """Wait until a service may answer the same request, or raise *error* where that is not
+        worth it. A limit per minute used to end a job of thirty steps in the middle."""
+        seconds = error.pause(tried, patient)
+        if seconds is None:
+            raise error
         self._partial.forget()
-        yield Message("warn", {"text": "no answer came back; trying once more.", "restart": True})
-        return self._whole_reply(*self._chat_once(yield_deltas=False))
+        text = error.in_the_meantime(seconds)
+        yield Message("warn", {"text": text, "restart": True, "wait": seconds})
+        until = time.monotonic() + seconds
+        while not self.stopping():
+            left = until - time.monotonic()
+            if left <= 0:
+                return
+            self._call.wait(min(left, 0.1))
+        raise _Stopped
 
     @staticmethod
     def _whole_reply(message: dict, usage: dict) -> _Reply:
@@ -2900,10 +2947,18 @@ class QueryEngine:
     def _reply_options(self) -> dict:
         """Sampling for a reply. Read from the config each time, so a change in Settings
         reaches the next reply, sub-agents included. Cloud clients take what they know."""
-        return {**tuning.sample_options(self.config), "temperature": self.temperature}
+        options = {**tuning.sample_options(self.config), "temperature": self.temperature}
+        if getattr(self.client, "takes_effort", False):
+            # What these models have of their own. The dial was only told to them in words, and
+            # the switch in Settings did nothing.
+            options["effort"] = self.state.effort or "medium"
+            options["think"] = tuning.read(self.config, "think")
+        return options
 
     def _request_messages(self) -> list[dict]:
-        messages = normalize_messages_for_api(self.messages)
+        insists = getattr(self.client, "wants_old_thoughts", None)
+        old = insists is not None and insists(self.model)
+        messages = normalize_messages_for_api(self.messages, self.model, old_thoughts=old)
         if any(m.get("images") for m in messages) and self.sees_pictures() is False:
             # Ollama drops the picture without a word, and the model describes one it never saw.
             for m in messages:
@@ -2974,11 +3029,13 @@ class QueryEngine:
 
         def work() -> None:
             try:
-                # Only the Ollama client takes `think`. A reasoning model would otherwise spend
-                # its whole answer thinking about the summary.
+                # A reasoning model would otherwise spend its whole answer thinking about the
+                # summary.
                 if "think" in inspect.signature(self.client.chat).parameters:
                     extra["think"] = False
                     options["num_predict"] = 700
+                elif getattr(self.client, "takes_effort", False):
+                    options.update(think=False, effort="low")
                 with hang_up.on(self._call):
                     reply = self.client.chat(
                         model=self.model, messages=ask, tools=None, options=options, **extra
