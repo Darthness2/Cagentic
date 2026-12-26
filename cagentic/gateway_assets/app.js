@@ -2336,8 +2336,8 @@ function stepView(d,undo){
   const acts=box.querySelector('.cb-acts'), act=(label,run)=>{
     const b=document.createElement('button'); b.type='button'; b.className='cb-act'; b.textContent=label; b.onclick=run; acts.append(b);
   };
-  if(d.opens) act('Open',()=>showFile(d.path,'open'));
-  if(d.path) act('Show in folder',()=>showFile(d.path,'folder'));
+  if(d.opens&&!d.gone) act('Open',()=>showFile(d.path,'open'));
+  if(d.path&&!d.gone) act('Show in folder',()=>showFile(d.path,'folder'));
   if(undo) act('Undo',e=>undo(e.currentTarget));
   if(/^https?:/.test(d.url||'')) acts.insertAdjacentHTML('beforeend','<a class="cb-act" target="_blank" rel="noopener noreferrer" href="'+esc(safeUrl(d.url))+'">Open page</a>');
   if(d.text){
@@ -2360,10 +2360,10 @@ function stepView(d,undo){
 }
 // Only the terminal had an /undo for what the model does to files.
 async function undoStep(row,edit,button){
-  button.disabled=true;
-  try{ toast((await api('/api/files/undo',{edit,...shownChat()})).said); }
+  button.disabled=true; let r;
+  try{ r=await api('/api/files/undo',{edit,...shownChat()}); toast(r.said); }
   catch(e){ button.disabled=false; toast(e.message||'Couldn\u2019t undo that. Try again.',true); return; }
-  button.remove(); row._made=null;
+  (r.gone?button.parentNode.querySelectorAll('.cb-act'):[button]).forEach(b=>b.remove()); row._made=null;
   row.closest('.tool-activity').querySelector('summary').focus({preventScroll:true});
   const done=row.querySelector('.tres'), reply=row.closest('.msg-row'), made=reply.querySelector('.made-files');
   done.textContent=[done.textContent,'undone'].filter(Boolean).join(', ');   // steps.told says it like this too

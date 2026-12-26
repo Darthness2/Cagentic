@@ -292,9 +292,11 @@ def test_what_a_step_did_to_a_file_can_be_undone(gateway, tmp_path) -> None:
     assert chat is not left and [step.get("edit") for step in _steps(gateway)] == [wrote, corrected]
     assert "later step changed plan.md" in gateway.undo_edit(wrote, chat)["error"]
     assert plan.read_text() == "two\n"
-    assert gateway.undo_edit(corrected, chat) == {"ok": True, "said": "plan.md is as it was before"}
+    undone = gateway.undo_edit(corrected, chat)
+    assert (undone["said"], undone["gone"]) == ("plan.md is as it was before", False)
     assert plan.read_text() == "one\n"
-    assert gateway.undo_edit(wrote, chat)["said"] == "plan.md is deleted again"
+    undone = gateway.undo_edit(wrote, chat)
+    assert (undone["said"], undone["gone"]) == ("plan.md was deleted again", True)
     assert not plan.exists()
     assert "can't be undone any more" in gateway.undo_edit(wrote, chat)["error"]
     # The chat says so, and lists no file that isn't there. So does the model hear it.
@@ -303,9 +305,10 @@ def test_what_a_step_did_to_a_file_can_be_undone(gateway, tmp_path) -> None:
     shown = _steps(gateway)
     assert [step["outcome"] for step in shown] == ["1 line added, undone", "+1 \u22121, undone"]
     assert not any("edit" in step or "wrote" in step["body"] for step in shown)
+    assert [bool(step["body"].get("gone")) for step in shown] == [True, False]
     gateway.run_turn("and now?", lambda *_: None)
     heard = [m["content"] for m in model.asked[-1] if m["role"] == "tool"]
-    assert len(heard) == 2 and all("undone this change" in content for content in heard)
+    assert "The file it made is deleted again" in heard[0] and "as it was before" in heard[1]
 
 
 def test_undo_leaves_a_file_alone_that_has_changed_since(gateway, tmp_path) -> None:

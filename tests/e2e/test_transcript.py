@@ -859,10 +859,12 @@ def test_a_change_to_a_file_is_undone_where_it_is_shown(app, page) -> None:
     for line in page.locator("button.tool-line").all():
         line.click()
     undo = page.get_by_role("button", name="Undo", exact=True)
-    assert undo.count() == 2
+    show = page.get_by_role("button", name="Show in folder", exact=True)
+    assert undo.count() == show.count() == 2
     undo.nth(0).click()
-    page.wait_for_selector("#appToast.show:has-text('a.txt is deleted again')")
+    page.wait_for_selector("#appToast.show:has-text('a.txt was deleted again')")
     assert undo.count() == 1 and not (work / "a.txt").exists() and (work / "b.txt").exists()
+    assert show.count() == 1  # there is nothing left to show, and it had moved to where Undo was
     (work / "b.txt").write_text("mine")
     undo.click()
     page.wait_for_selector("#appToast.show:has-text('b.txt changed after Cagentic')")

@@ -2728,13 +2728,14 @@ class Gateway:
             if not undone:
                 return {"error": problems[0].replace(path, name) + "."}
             state.update(edit_history=[e for e in state.edit_history if e is not change])
-            step["content"] = f"{step['content']}\n{steps.UNDONE}"
+            gone = change["op"] == "create"
+            step["content"] += f"\n{steps.DELETED_AGAIN if gone else steps.UNDONE}"
             step.pop("_sent", None)
             self._save_current(chat, touch=False)
         finally:
             chat.lock.release()
-        back = "is deleted again" if change["op"] == "create" else "is as it was before"
-        return {"ok": True, "said": f"{name} {back}"}
+        back = "was deleted again" if gone else "is as it was before"
+        return {"ok": True, "said": f"{name} {back}", "gone": gone}
 
     def add_page(self, page: dict, chat: _Chat | None = None) -> tuple[dict, int]:
         """Keep the page beside the extension's side panel as a file for the next message.
