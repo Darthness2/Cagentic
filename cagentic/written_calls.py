@@ -14,6 +14,7 @@ and nothing happened.
     <|tool_call|>[{"name": …}]                                     Granite 3, Phi
     <invoke name="NAME"><parameter name="KEY">…</parameter>        MiniMax
     <｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME {…}              DeepSeek
+    ```tool_code, and in the block NAME(KEY="…") or JSON           Gemma 3
 
 <tool>, with JSON in it, is our own, for a model that has no way of its own.
 
@@ -42,6 +43,7 @@ CALL_RX = re.compile(
     r"(?:(?=[{\[])|(?P<mistral>[\w.-]+)(?:\[CALL_ID\]\w+)?(?:\[ARGS\])?\s*(?=\{))"
     rf"|<{_BAR}tool▁call▁begin{_BAR}>\s*(?:function\s*<{_BAR}tool▁sep{_BAR}>\s*)?"
     rf"(?P<deepseek>[A-Za-z_][\w-]*)\s*(?:<{_BAR}tool▁sep{_BAR}>)?\s*(?:```(?:json)?)?\s*(?=\{{)"
+    r"|```(?P<block>tool_(?:code|call|use))\b\s*"
 )
 # What begins a call, for the screen, and what ends it. "" is the end of the reply.
 BLOCKS = {
@@ -59,6 +61,9 @@ BLOCKS = {
     "<|tool▁call▁begin|>": "<|tool▁call▁end|>",
     "<｜tool▁calls▁begin｜>": "<｜tool▁calls▁end｜>",
     "<｜tool▁call▁begin｜>": "<｜tool▁call▁end｜>",
+    "```tool_code": "```",
+    "```tool_call": "```",
+    "```tool_use": "```",
 }
 # What stands around one that shows itself by what is inside. Some models forget the first of them.
 WRAPS = (
@@ -173,6 +178,7 @@ def read(text: str, m: re.Match) -> tuple[list[Call], int]:
     is not to be written because the reply was cut off in the middle of it.
     """
     at = m.end()
+    calls: list[Call]
     if name := m["xml"] or m["glm"]:
         closing = _XML_END_RX.search(text, at)
         if closing is None:
@@ -184,10 +190,22 @@ def read(text: str, m: re.Match) -> tuple[list[Call], int]:
     if name := m["gemma"]:
         end = text.find("<tool_call|>", at)
         return ([(name, _gemma(text[at:end]))], end) if end >= 0 else ([], at)
+    if m["block"]:
+        end = text.find("```", at)
+        body = text[at : end if end >= 0 else len(text)].strip()
+        if body[:1] in ("{", "["):
+            objects = arguments(f'{{"calls": {body}}}').get("calls")
+            found = [as_call(o) for o in (objects if isinstance(objects, list) else [objects])]
+            calls = [call for call in found if call]
+        else:
+            # Each on a line of its own, and some in a print().
+            lines = (re.sub(r"^print\((.*)\)$", r"\1", line.strip()) for line in body.splitlines())
+            calls = _python(f"[{', '.join(filter(None, lines))}]")
+        return calls, end + 3 if end >= 0 else len(text)
     if m["python"] is not None:
         end = text.find("<|tool_call_end|>", at)
         return _python(text[at : end if end >= 0 else len(text)]), end if end >= 0 else len(text)
-    calls: list[Call] = []
+    calls = []
     while text[at : at + 1] in ("{", "["):
         try:
             found, at = JSON.raw_decode(text, at)

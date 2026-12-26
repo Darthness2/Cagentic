@@ -334,7 +334,9 @@ class _PartialReply:
 _PANEL_TOOLS = frozenset({"show_widget"})
 
 _PLAN_RX = re.compile(r"<plan>(.*?)</plan>", re.DOTALL | re.IGNORECASE)
-_FENCE_RX = re.compile(r"```(?:json|JSON)?\s*\n?(.*?)\n?\s*```", re.DOTALL)
+_FENCE_RX = re.compile(r"```[\w-]*\s*\n?(.*?)\n?\s*```", re.DOTALL)
+# What is left of a code block, or of a pair of backticks, that had only a call in it.
+_EMPTY_CODE_RX = re.compile(r"```[\w-]*\s*```|(?<!`)`\s*`(?!`)")
 _DS_BAR = r"[｜|]"
 _DEEPSEEK_OUTPUTS_BLOCK_RX = re.compile(
     rf"<{_DS_BAR}tool▁outputs?▁begin{_DS_BAR}>.*?<{_DS_BAR}tool▁outputs?▁end{_DS_BAR}>",
@@ -347,25 +349,27 @@ def _is_tool(name: str) -> bool:
     return canonical_name(name) in _all_tools()
 
 
-def _json_calls(content: str) -> Iterator[tuple[str, dict, int, int]]:
-    """Every JSON object in an answer, fenced ones first, that calls one of our tools by name.
+def _json_calls(content: str) -> Iterator[tuple[list[tuple[str, dict]], int, int]]:
+    """Every JSON object in an answer, or list of them, that calls our tools by name; those in a
+    code block first.
 
     An object with a name is not a call: {"name": "Ada", "age": 36} was run, and the person who
     had asked for an example got "unknown tool 'Ada'" instead.
     """
     fenced = [(m.start(1), m.end(1), m.start(), m.end()) for m in _FENCE_RX.finditer(content)]
-    bare = ((m.start(), 0, m.start(), 0) for m in re.finditer("{", content))
+    bare = ((m.start(), 0, m.start(), 0) for m in re.finditer(r"\[\s*(?=\{)|\{", content))
     for at, limit, start, end in (*fenced, *bare):
         try:
             obj, stop = written_calls.JSON.raw_decode(content, at)
         except ValueError:
             continue
-        call = written_calls.as_call(obj)
-        if call is None or not _is_tool(call[0]) or content[stop:limit].strip():
+        objects = obj if isinstance(obj, list) else [obj]
+        calls = [call for o in objects if (call := written_calls.as_call(o)) and _is_tool(call[0])]
+        if not calls or len(calls) < len(objects) or content[stop:limit].strip():
             continue
-        if not {"arguments", "args", "parameters"} & set(obj) and len(obj) > 1:
+        if any(not {"arguments", "args", "parameters"} & set(o) and len(o) > 1 for o in objects):
             continue
-        yield call[0], call[1], start, end or stop
+        yield calls, start, end or stop
 
 
 def _text_calls(content: str, native: bool) -> tuple[list[tuple[str, dict]], str]:
@@ -390,13 +394,24 @@ def _text_calls(content: str, native: bool) -> tuple[list[tuple[str, dict]], str
             kept.append(content[at : m.start()])
             at = end
     if calls:
-        return calls, written_calls.WRAP_RX.sub("", "".join([*kept, content[at:]])).strip()
-    if not native or content.lstrip()[:1] in ("{", "`"):
-        for name, args, start, end in _json_calls(content):
-            rest = (content[:start] + content[end:]).strip()
-            if not native or not rest:
-                return [(name, args)], rest
-    return [], content
+        words = written_calls.WRAP_RX.sub("", "".join([*kept, content[at:]]))
+        content = _EMPTY_CODE_RX.sub("", words).strip()
+    if native:
+        if not calls and content.lstrip()[:1] in ("{", "[", "`"):
+            for found, start, end in _json_calls(content):
+                if not _EMPTY_CODE_RX.sub("", content[:start] + content[end:]).strip():
+                    return found, ""
+        return calls, content
+    # Each of them, in the order they stand in. The others were left over as the answer.
+    kept, at = [], 0
+    for found, start, end in sorted(_json_calls(content), key=lambda call: call[1]):
+        if start >= at:  # or it is a part of the one before
+            calls += found
+            kept.append(content[at:start])
+            at = end
+    if at:
+        content = _EMPTY_CODE_RX.sub("", "".join([*kept, content[at:]])).strip()
+    return calls, content
 
 
 def _in_code(text: str, at: int) -> bool:
@@ -457,12 +472,10 @@ _TURN_MARK_RX = re.compile("(?:" + "|".join(map(re.escape, _TURN_MARKS)) + r")(?
 _BLOCKS = {"<plan>": "</plan>", **written_calls.BLOCKS}
 _MARKS = (*_BLOCKS, *written_calls.WRAPS, *_TURN_MARKS)
 # A call in plain JSON, which a model without tool support is told to write (see `_TEXT_TOOLS`).
-_JSON_CALL = r'(?P<json>(?:```(?:json)?\s*)?\{\s*"(?:name|tool|function)"\s*:\s*")'
-_JSON_BEGINS = tuple(
-    f'{fence}{{"{key}":"'
-    for fence in ("", "```", "```json")
-    for key in ("name", "tool", "function")
-)
+_JSON_CALL = r'(?P<json>(?:```[\w-]*\s*)?\[?\s*\{\s*"(?:name|tool|function)"\s*:\s*")'
+_JSON_BEGINS = tuple(f'{a}{{"{key}":"' for a in ("", "[") for key in ("name", "tool", "function"))
+_FENCE_BEGINS_RX = re.compile(r"`{1,2}$|```[\w-]*")
+_FENCE_BEFORE_RX = re.compile(r"```[\w-]*\s*$")
 _LONGEST_JSON = 60  # characters, with the spaces and line ends that may stand in it
 _MARKUP_RX = re.compile("|".join((*map(re.escape, _MARKS), _JSON_CALL)), re.IGNORECASE)
 _LONGEST_MARK = max(map(len, _MARKS))
@@ -490,6 +503,7 @@ class _Markup:
         self._at = 0  # how much of it has been shown or put away
         self._looked = 0  # how far the end of an open block has been looked for
         self._put_away = False  # a call, so what stands around it goes as well
+        self._in_fence = False  # the last one stood in a code block, whose end is still to come
 
     def feed(self, piece: str, final: bool = False) -> list[tuple[str, Any]]:
         self.text += piece
@@ -503,6 +517,12 @@ class _Markup:
 
         search = self._at
         while not self.over:
+            if self._in_fence:
+                fence = re.compile(r"\s*```").match(text, self._at)
+                if not fence and not final and not text[self._at :].strip(" \n`"):
+                    break
+                self._in_fence = False
+                search = self._at = fence.end() if fence else self._at
             mark = _MARKUP_RX.search(text, search)
             if mark is None:
                 show(len(text) - (0 if final else _begun_mark(text, self._at, self._native)))
@@ -536,7 +556,9 @@ class _Markup:
                     self.over = True
                 search = mark.end()
                 continue
-            show(start)
+            # A code block around the call goes with it.
+            fence = None if self._native else _FENCE_BEFORE_RX.search(text, self._at, start)
+            show(fence.start() if fence else start)
             closing = _BLOCKS[kind]
             found = closing and re.compile(re.escape(closing), re.IGNORECASE).search(
                 text, max(mark.end(), self._looked)
@@ -564,7 +586,7 @@ class _Markup:
                 out.append(("plan", _plan_steps(text[mark.end() : found.start()])))
                 self._at = end
             elif _text_calls(text[start:end], self._native)[0]:
-                self._at, self._put_away = end, True
+                self._at, self._put_away, self._in_fence = end, True, bool(fence)
             search = end
         return out
 
@@ -574,15 +596,15 @@ class _Markup:
         text = self.text
         name, quote, _ = text[named : named + 80].partition('"')
         if (
-            self._put_away
-            or (self._native and text[:start].strip())
+            (self._native and (self._put_away or text[:start].strip()))
             or (_in_code(text, start) and not text.startswith("```", start))
             or (quote and not _is_tool(name))
         ):
             return 0
         waits = 0 if final else None
+        begins = re.compile(r"[\[{]").search(text, start)
         try:
-            _call, stop = written_calls.JSON.raw_decode(text, text.index("{", start))
+            _call, stop = written_calls.JSON.raw_decode(text, begins.start() if begins else start)
         except ValueError:
             return waits
         if text.startswith("```", start):
@@ -602,12 +624,13 @@ class _Markup:
 def _begun_mark(text: str, start: int, native: bool) -> int:
     """How much of the end of `text` could still turn into one of our marks."""
     for at in range(max(start, len(text) - _LONGEST_JSON), len(text)):
-        if text[at] in "`{" and not (native and text[:at].strip()):
-            begun = "".join(text[at:].split()).lower()
-            if any(b.startswith(begun) for b in _JSON_BEGINS):
+        if text[at] in "`{[" and not (native and text[:at].strip()):
+            fence = _FENCE_BEGINS_RX.match(text, at)
+            begun = "".join(text[fence.end() if fence else at :].split()).lower()
+            if any(b.startswith(begun) for b in (*_JSON_BEGINS, *(_MARKS if fence else ()))):
                 return len(text) - at
     for at in range(max(start, len(text) - _LONGEST_MARK), len(text)):
-        if text[at] in "<[" and any(m.startswith(text[at:].lower()) for m in _MARKS):
+        if text[at] in "<[`" and any(m.startswith(text[at:].lower()) for m in _MARKS):
             return len(text) - at
     return 0
 

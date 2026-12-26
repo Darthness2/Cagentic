@@ -364,7 +364,9 @@ def _left_off(messages: list[dict]) -> dict | None:
 
     Every other end is in the chat, as an answer or as an `ending`. This one was a question with
     nothing below it, or a job that looked done after its second step."""
-    last = next((m for m in reversed(messages) if m.get("role") not in ("system", "tool")), {})
+    last: dict = next(
+        (m for m in reversed(messages) if m.get("role") not in ("system", "tool")), {}
+    )
     if last.get("ending") or last.get("_job"):
         return None
     if is_turn_start(last):

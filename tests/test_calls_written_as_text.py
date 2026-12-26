@@ -95,6 +95,49 @@ def test_every_way_to_write_a_call_is_one_and_never_on_the_screen(how, native) -
             assert _shown(before + text, native, size).strip() == before.strip(), (before, size)
 
 
+CALL = '{"name": "read_file", "arguments": {"path": "notes.txt"}}'
+GEMMA = "```tool_code\n{}\n```"
+IN_A_BLOCK = {
+    "gemma 3": GEMMA.format('read_file(path="notes.txt")'),
+    "gemma 3, as its guide has it": GEMMA.format('print(read_file(path="notes.txt"))'),
+    "gemma 3, with json": GEMMA.format(CALL),
+    "json in a list": f"[{CALL}]",
+    "json in a list in a block": f"```json\n[{CALL}]\n```",
+    "a block of another name": f"```python\n{CALL}\n```",
+}
+
+
+@pytest.mark.parametrize("how", IN_A_BLOCK)
+@pytest.mark.parametrize("native", [True, False])
+def test_a_call_in_a_code_block_leaves_no_empty_one_behind(how, native) -> None:
+    """Models without tools of their own put it there. The JSON was typed out, and when it had run
+    an empty code block, or "[]", stood in its place."""
+    text = IN_A_BLOCK[how]
+    assert _text_calls(text, native) == ([("read_file", NOTES)], "")
+    for size in (1, 7, len(text)):
+        assert _shown(text, native, size) == "", size
+
+
+def test_a_block_around_our_own_tags_goes_with_the_call() -> None:
+    text = f"Let me look.\n\n```xml\n<tool>{CALL}</tool>\n```"
+    assert _text_calls(text, native=False) == ([("read_file", NOTES)], "Let me look.")
+    for size in (1, 7, len(text)):
+        assert _shown(text, False, size).strip() == "Let me look.", size
+    # One that can call tools shows how it is done.
+    assert _text_calls(text, native=True) == ([], text) and _shown(text, True, 7) == text
+
+
+def test_every_call_in_plain_json_counts() -> None:
+    """Only the first did, and the others were what the person got as the answer."""
+    write = '{"name": "write_file", "arguments": {"path": "b.txt", "content": "hi"}}'
+    both = [("read_file", NOTES), ("write_file", {"path": "b.txt", "content": "hi"})]
+    assert _text_calls(f"[{CALL}, {write}]", native=False) == (both, "")
+    assert _text_calls(f"First:\n{CALL}\n\nThen:\n{write}", native=False)[0] == both
+    # A list with something else in it is an example.
+    mixed = f'[{CALL}, {{"name": "Ada"}}]'
+    assert _text_calls(mixed, native=True) == ([], mixed)
+
+
 def test_two_calls_in_one_message_are_both_there() -> None:
     text = "\n".join([WRITTEN["qwen 3.5"][0], WRITTEN["hermes"][0]])
     calls, rest = _text_calls(text, native=True)
@@ -179,10 +222,14 @@ def test_what_is_shown_is_what_is_kept_however_it_arrives() -> None:
     first, and words behind "[TOOL_CALLS]…" were in the chat but never on the screen."""
     dice = random.Random(7)
     call = '{"name": "read_file", "arguments": {"path": "a.py"}}'
-    ways = [text for text, _args in WRITTEN.values()]
+    ways = [*(text for text, _args in WRITTEN.values()), *IN_A_BLOCK.values()]
     ways += [
         call,
         f"```json\n{call}\n```",
+        f"```xml\n<tool>{call}</tool>\n```",
+        f"{call}\n{call}",
+        "[1]: a, [x](y) and [{}]",
+        "```sh\nls\n```",
         'Use `{"a": 1}`.',
         "```py\nd = {1: 2}\n```",
         "1 < 2 [x]",
