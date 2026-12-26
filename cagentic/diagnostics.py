@@ -9,7 +9,7 @@ import sqlite3
 from pathlib import Path
 
 from . import __version__, command_utils, config, sessions, storage
-from .providers import context_window_for, parse_model
+from .providers import CLOUD, context_window_for, parse_model, service_name
 
 # How much of the window the uncompactable floor may take before this is a finding rather than a
 # note. The chat still works above it (the engine always leaves it a fifth of the window), but with
@@ -33,9 +33,10 @@ def _chosen_model(cfg: dict, spec: str) -> tuple[bool, str]:
 
     try:
         model = model_choice.resolve(spec, cfg, exact=True, wake=False)
-        label = model_choice.CLOUD.get(parse_model(spec)[0], "")
-        if not label:
+        provider = parse_model(spec)[0]
+        if provider not in CLOUD:
             return True, f"{model.name} is installed"
+        label = service_name(cfg, provider)
         for refused in model_choice.cloud(cfg)[1]:
             if str(refused).startswith(label):
                 raise refused

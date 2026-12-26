@@ -34,6 +34,7 @@ from cagentic import (
 )
 from cagentic.agent import Agent
 from cagentic.ollama_client import CANT_RUN, OllamaClient, OllamaError, OllamaUnreachableError
+from cagentic.openai_client import OpenAIClient
 
 GB = 10**9
 QWEN = "hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M"
@@ -300,8 +301,6 @@ def test_what_is_not_there_is_not_taken(ollama, typed: str) -> None:
 def test_the_terminal_switches_to_any_model_from_any_engine(chat, ollama) -> None:
     """With a Magnitude or cloud model in use, `/model ollama:qwen` looked through that engine's
     list, found nothing and saved the unfinished name."""
-    from cagentic.openai_client import OpenAIClient
-
     ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b")]
     said, agent = chat("/model llama", model="openai:gpt-4o", client=OpenAIClient("sk"))
     assert agent.model == "llama3.2:3b"
@@ -376,6 +375,37 @@ def test_a_key_that_is_refused_is_said(chat, ollama) -> None:
     ollama.cloud["openai"] = []
     said, _ = chat("/models", cfg={"providers": {"openai": {"api_key": "sk-old"}}})
     assert "OpenAI doesn't accept the saved key. · put in a new one with /login openai" in said
+
+
+def test_what_stands_in_openais_place_has_its_own_name(chat, ollama, monkeypatch) -> None:
+    """LM Studio, or OpenRouter: the app calls it "localhost:1234". Here it was all "OpenAI", which
+    is the one who has nothing to do with it."""
+    ollama.models = [tag("qwen3:8b")]
+    monkeypatch.setattr(OpenAIClient, "list_models", lambda _self: ["openai:gemma-4"])
+    monkeypatch.setattr("getpass.getpass", lambda _prompt: "any")
+    ollama.cloud["openai"] = ["gemma-4"]
+    cfg = config.load()
+    config.set_value(cfg, "providers.openai.base_url", "http://localhost:1234/v1")
+    lines = ("/login openai", "/models", "/model openai:gemma-4", "/models", "/logout openai")
+    said, _ = chat(*lines, cfg=cfg)
+    assert "localhost:1234 2 gemma-4" in said and "● 2 gemma-4" in said
+    assert "localhost:1234 key saved" in said and "localhost:1234 key removed" in said
+    assert "OpenAI" not in said
+
+    # Its newest model isn't in its list, and a key it refuses.
+    said, _ = chat("/models", model="openai:gemma-5", cfg=cfg, client=OpenAIClient("any"))
+    assert "localhost:1234 ● 2 gemma-5 current" in said
+    config.set_value(cfg, "providers.openai.base_url", "https://router.example/v1")
+    said, _ = chat("/model openai:gemma-4", cfg=cfg)
+    assert "gemma-4 runs at router.example, and there is no router.example key yet" in said
+    config.set_value(cfg, "providers.openai.api_key", "sk-old")
+    ollama.cloud["openai"] = []
+    said, _ = chat("/models", cfg=cfg)
+    assert "router.example doesn't accept the saved key" in said
+    config.set_value(cfg, "providers.openai.base_url", "http://localhost:1234/v1")
+    config.set_value(cfg, "providers.openai.api_key", None)
+    said, _ = chat("/models", cfg=cfg)
+    assert "localhost:1234 needs a key, and there is none yet" in said
 
 
 def test_a_start_does_not_ask_for_the_models_twice(ollama, monkeypatch, capsys, tmp_path) -> None:
@@ -843,6 +873,62 @@ def test_the_first_question_takes_words_too(ollama, hub, registry, answers) -> N
     assert asked == [("Number or name to download", "")] * 2
 
 
+def test_a_size_that_there_is_not_leads_to_those_there_are(
+    chat, hub, ollama, registry, answers, monkeypatch
+) -> None:
+    """`/pull qwen3:8`, one letter short, offered qwen3.8:27b and Hugging Face's
+    "qwen-38-27b-surgery-patient". And "qwen3 comes in 8 sizes" didn't say which."""
+    monkeypatch.setattr(model_hub, "find", lambda *_a, **_kw: {"results": []})
+    registry.steps.insert(0, NO_SUCH)
+    answers("4")
+    said, _ = chat("/pull qwen3:8", model="llama3.2:3b")
+    assert "There is no qwen3:8 to download." in said
+    assert "about 523 MB 2" in said and "8 qwen3:235b about 142 GB" in said
+    assert ollama.models[-1]["name"] == "qwen3:8b"
+
+    answers("n", "n")
+    hub["unsloth/Qwen3-8B-GGUF"] = repository("unsloth/Qwen3-8B-GGUF", ("Q2_K", 3), ("Q4_K_M", 5))
+    said, _ = chat("/pull gemma4", f"/pull {HUB}")
+    assert "comes as e2b, e4b, 12b, 26b, 31b, and 26b suits this computer best" in said
+    assert "comes as Q2_K, Q4_K_M, and Q4_K_M suits this computer best" in said
+    ollama.models.append(tag("gemma4:26b"))
+    said, _ = chat("/pull gemma4")
+    assert "and 26b suits this computer best" in said  # and nothing was asked
+
+
+def test_a_suggested_download_is_not_missing(ollama, hub, registry, answers, capsys) -> None:
+    """ "! qwen3.5:4b isn't installed." was the answer to picking it from what can be downloaded."""
+    answers("1")
+    model_choice.prepare({}, ask=True)
+    assert "isn't installed" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("word", ["quit", "Exit", "q", "/quit"])
+def test_the_first_question_can_be_left(ollama, hub, registry, answers, monkeypatch, word) -> None:
+    """ "quit" was looked up: "There is no quit to download", and then a list with
+    "plan-quit-smoking" from Hugging Face."""
+    monkeypatch.setattr(model_hub, "find", lambda *_a, **_kw: found("a/plan-quit-smoking-GGUF"))
+    for models in ([], [tag("qwen3:8b"), tag("llama3.2:3b")]):
+        ollama.models = models
+        answers(word)
+        with pytest.raises(KeyboardInterrupt):
+            model_choice.prepare({}, ask=True)
+
+
+def test_a_question_before_the_chat_names_none_of_its_commands(ollama, answers, capsys) -> None:
+    """ "/models shows what there is", where typing that is an answer to the question: it was
+    looked up as a model, too."""
+    embeds = tag(EMBED, capabilities=["embedding"])
+    ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b"), embeds]
+    answers("9", EMBED, "/models", "1")
+    assert model_choice.prepare({}, ask=True) == ("qwen3:8b", True)
+    said = " ".join(capsys.readouterr().out.split())
+    assert "There is no number 9 in the list: it has 2." in said
+    assert "/models shows" not in said
+    assert "/models isn't installed" not in said
+    assert "/models is a command, not a model" in said
+
+
 def test_pull_without_ollama_says_what_to_do(chat, hub, ollama, registry, answers) -> None:
     """It waited for one to appear, for ever, on a computer that has none."""
     ollama.down = OllamaUnreachableError("no")
@@ -1128,6 +1214,10 @@ def test_no_failure_sends_somebody_in_a_terminal_to_a_page_of_the_app(capsys) ->
             "ollama pull qwen3:8b",
             '"qwen3:8b" isn\'t installed. Download it with: /pull qwen3:8b',
         ),
+        (
+            "Cancelled here. Another Cagentic, such as one in a terminal, is still downloading it.",
+            "Cancelled here. The app, or another terminal, is still downloading it.",
+        ),
     ],
 )
 def test_a_failure_says_what_to_type(capsys, said: str, here: str) -> None:
@@ -1276,6 +1366,60 @@ def test_the_saved_effort_is_used_the_next_time(ollama, tmp_path) -> None:
     cli._apply_automation_options(agent, cli.RuntimeOptions(mode="chat"))
     assert agent.state.effort == "high"
     assert "EFFORT LEVEL: HIGH" in agent.messages[0]["content"]
+
+
+class Meanwhile(Lines):
+    """Types its lines, and does what is no line: what happens in the app in between."""
+
+    def ask(self, _prefix: str, default: str = "") -> str:
+        while callable(step := next(self._lines)):
+            step()
+        return step
+
+
+def test_what_the_app_changes_counts_in_an_open_terminal(ollama, chat, monkeypatch) -> None:
+    """A key put in there: "there is no OpenAI key yet", until the next start. And after another
+    address or context length, each of the two had its own idea of where the models are and how
+    they are loaded, so a large one was loaded again with every change between them."""
+
+    def in_the_app(**changes) -> None:
+        saved = config.load()
+        for key, value in changes.items():
+            config.set_value(saved, key.replace("__", "."), value)
+        config.save(saved)
+
+    monkeypatch.setattr(sys.modules[__name__], "Lines", Meanwhile)
+    monkeypatch.setattr(OpenAIClient, "list_models", lambda _self: ["openai:gpt-5.6"])
+    ollama.models = [tag("qwen3:8b")]
+    key = {"providers__openai__api_key": "sk-new"}
+    said, agent = chat(
+        lambda: in_the_app(**key),
+        "/model openai:gpt-5.6",
+        "/model qwen3:8b",
+        "/set ollama.num_predict 500",
+        lambda: in_the_app(host="http://10.0.0.7:11434", ollama__num_ctx=8192),
+        "/help",
+        cfg=config.load(),
+    )
+    assert "there is no OpenAI key yet" not in said and "switched to gpt-5.6" in said
+    assert "Ollama's address is http://10.0.0.7:11434 now" in said
+    assert (agent.client.host, agent.client.num_ctx) == ("http://10.0.0.7:11434", 8192)
+    assert agent.client.num_predict == 500  # and what was changed here stays
+
+    # What is meant for this run only isn't undone by whatever else the app saves.
+    monkeypatch.setenv("OLLAMA_HOST", "http://10.0.0.9:11434")
+    said, agent = chat(lambda: in_the_app(host="http://10.0.0.8:11434"), "/host", cfg=config.load())
+    assert "Ollama's address is http://10.0.0.9:11434" in said and "10.0.0.8" not in said
+
+    # The key goes from an open chat, too.
+    said, agent = chat(
+        lambda: in_the_app(providers__openai__api_key=None),
+        "/help",
+        cfg=config.load(),
+        model="openai:gpt-5.6",
+        client=providers.build_client(config.load(), "openai"),
+    )
+    assert "the OpenAI key was removed" in said and not agent.client.api_key
 
 
 # ------------------------------------------------------- /set, the setup and the doctor ----

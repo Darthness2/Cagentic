@@ -49,6 +49,7 @@ from . import (
 from .agent import Agent
 from .ollama_client import OllamaClient, OllamaError, _is_apple_silicon, _normalize_host
 from .prompt import ALL_COMMANDS, LEAVE_WORDS, Prompt, leave_open_prompt
+from .providers import CLOUD, service_name
 from .providers import (
     build_client as _build_client,
 )
@@ -655,6 +656,54 @@ def _activate_model(agent: Agent, cfg: dict, model_spec: str) -> None:
     agent.state.update(active_model_spec=model_spec if provider != "ollama" else model_name)
 
 
+class _SharedSettings:
+    """What the app, or another terminal, changes in the settings while this one is open.
+
+    Where the models are, the keys, and how a model is loaded count for all of them. A key put in
+    there "wasn't there yet" here before the next start, and with another context length on each
+    side, a large model was loaded again with every change between the two.
+    """
+
+    GROUPS = ("host", "providers", "ollama")
+
+    def __init__(self) -> None:
+        self._stamp = self._when()
+        self._then = config.load()
+
+    @staticmethod
+    def _when() -> tuple[int, int] | None:
+        try:
+            file = config.config_path().stat()
+        except OSError:
+            return None
+        return file.st_mtime_ns, file.st_size
+
+    def take(self, agent: Agent, cfg: dict) -> None:
+        """Put what has changed in the file since the last look into *cfg* and the client.
+
+        Only that: *cfg* also holds what is meant for this run alone.
+        """
+        stamp = self._when()
+        if stamp in (None, self._stamp):
+            return
+        then, self._then, self._stamp = self._then, config.load(), stamp
+        old = {key: then[key] for key in self.GROUPS}
+        new = {key: self._then[key] for key in self.GROUPS}
+        if new == old:
+            return
+        spec, before = agent.state.active_model_spec or agent.model, _ollama_host(cfg)
+        cfg.update(config._with_changes({k: cfg.get(k) for k in self.GROUPS}, old, new))
+        if _ollama_host(cfg) != before:
+            ui.meta(f"Ollama's address is {_ollama_host(cfg)} now, changed in another window")
+        try:
+            _activate_model(agent, cfg, spec)
+        except (RuntimeError, ValueError):
+            provider = _client_provider(agent.client)
+            if provider in CLOUD and _set_live_provider_key(agent, provider, None):
+                ui.warn(f"the {service_name(cfg, provider)} key was removed in another window")
+                ui.meta(f"/login {provider} adds one, /model picks another model")
+
+
 def _agreed(question: str) -> bool:
     """Ask before something that can't be undone. Anything but a yes is a no."""
     try:
@@ -1079,7 +1128,7 @@ def repl(
         except model_choice.Unusable as exc:
             ui.warn(str(exc))
             if exc.choices:
-                shown_models = model_choice.show(exc.choices, _active_spec())
+                shown_models = model_choice.show(exc.choices, _active_spec(), cfg)
                 print()
                 ui.meta("pick one with /model <number>, or add another word")
             elif exc.missing:
@@ -1245,6 +1294,7 @@ def repl(
     from .typeahead import TypeAhead
 
     typeahead = TypeAhead()
+    shared_settings = _SharedSettings()
     queued: str | None = None
     # A line the user was mid-typing when a turn ended. Held across any
     # type-ahead-queued turns that run first, and cleared once a prompt has
@@ -1305,6 +1355,7 @@ def repl(
 
         if line.lower() in LEAVE_WORDS:
             return 0
+        shared_settings.take(agent, cfg)
 
         # A project command (.cagentic/commands/*.md) runs as an ordinary turn, and the engine
         # fills it in. Looked up every time, so that a file counts as soon as it is there; the
@@ -2119,7 +2170,7 @@ def repl(
                     continue
                 print()
                 ui.heading("Models")
-                shown_models = model_choice.show(models, _active_spec())
+                shown_models = model_choice.show(models, _active_spec(), cfg)
                 print()
                 for trouble in troubles:
                     ui.warn(str(trouble))
@@ -2269,23 +2320,13 @@ def repl(
                         continue
                     _apply_to_agent(agent, cfg)
                     ui.info("GitHub token saved.")
-                elif svc == "openai":
-                    config.set_value(cfg, "providers.openai.api_key", secret)
-                    if not _persist_config("providers.openai.api_key"):
-                        continue
-                    live = _set_live_provider_key(agent, svc, secret)
-                    ui.info(
-                        "OpenAI API key saved"
-                        + (" and applied to the current model." if live else ".")
-                        + " /models lists its models."
-                    )
                 else:
-                    config.set_value(cfg, "providers.anthropic.api_key", secret)
-                    if not _persist_config("providers.anthropic.api_key"):
+                    config.set_value(cfg, _CREDENTIAL_KEYS[svc], secret)
+                    if not _persist_config(_CREDENTIAL_KEYS[svc]):
                         continue
                     live = _set_live_provider_key(agent, svc, secret)
                     ui.info(
-                        "Anthropic API key saved"
+                        f"{service_name(cfg, svc)} key saved"
                         + (" and applied to the current model." if live else ".")
                         + " /models lists its models."
                     )
@@ -2299,22 +2340,13 @@ def repl(
                         continue
                     _apply_to_agent(agent, cfg)
                     ui.info("GitHub token removed.")
-                elif svc == "openai":
-                    config.set_value(cfg, "providers.openai.api_key", None)
-                    if not _persist_config("providers.openai.api_key"):
+                elif svc in CLOUD:
+                    config.set_value(cfg, _CREDENTIAL_KEYS[svc], None)
+                    if not _persist_config(_CREDENTIAL_KEYS[svc]):
                         continue
                     live = _set_live_provider_key(agent, svc, None)
                     ui.info(
-                        "OpenAI API key removed"
-                        + ("; the current client is signed out." if live else ".")
-                    )
-                elif svc == "anthropic":
-                    config.set_value(cfg, "providers.anthropic.api_key", None)
-                    if not _persist_config("providers.anthropic.api_key"):
-                        continue
-                    live = _set_live_provider_key(agent, svc, None)
-                    ui.info(
-                        "Anthropic API key removed"
+                        f"{service_name(cfg, svc)} key removed"
                         + ("; the current client is signed out." if live else ".")
                     )
                 else:

@@ -279,6 +279,11 @@ def _closing_is_ctrl_c() -> Iterator[None]:
             signal.signal(number, handler)
 
 
+def _best_of(name: str, sizes: list[str], best: str) -> str:
+    """Why *best* is asked about, and what else there is: it said "comes in 8 sizes" and not which."""
+    return f"{name} comes as {', '.join(filter(None, sizes))}, and {best} suits this computer best"
+
+
 def _tags_of(q: dict) -> set[str]:
     """Everything a file of a repository goes by: Ollama's tag for it, its label, its name."""
     files = [str(file).rpartition("/")[2] for file in q.get("files") or ()]
@@ -495,6 +500,8 @@ class Engines:
 
     def _agreed(self, offer: Offer, ask: bool) -> bool:
         if offer.here:
+            if offer.chosen:
+                ui.meta(offer.chosen)  # another one may have been meant
             return True
         if offer.cant:
             ui.warn(f"{display_name(offer.model, ())} can't be used here. {offer.cant}")
@@ -540,11 +547,9 @@ class Engines:
             # The largest that runs well; else one that runs at all; else the smallest there is.
             size = row["best"] or next((s for s in row["sizes"] if fits[s] != "no"), "")
             size = size or min(row["sizes"], key=lambda s: row["about"][s])
-            name, others = f"{family}:{size}", len(row["sizes"]) - 1
-            if others and fits[size] != "no":
-                chosen = (
-                    f"{family} comes in {others + 1} sizes, and this one suits this computer best"
-                )
+            name = f"{family}:{size}"
+            if len(row["sizes"]) > 1 and fits[size] != "no":
+                chosen = _best_of(family, row["sizes"], size)
         cant = EMBEDS if "embedding" in row["caps"] else ""
         fit, why = row["fits"][size], row["fit_notes"][size]
         return Offer(name, row["about"][size], fit, why, chosen, cant)
@@ -577,26 +582,24 @@ class Engines:
                 "" if local_models.is_big(model) else ollama_support.unreadable(ollama, model)
             ),
         )
-        quants = info["quants"]
+        quants, title = info["quants"], display_name(name, ())
+        sizes = [q["label"] or q["quant"] for q in quants]
         if tag and tag.casefold() != "latest":
             named = [q for q, known in zip(quants, tags, strict=True) if tag.casefold() in known]
         else:
             tag = ""
             named = [q for q in quants if q["model"] == info["recommended"]]
         if named:
-            q = named[0]
-            chosen = ""
+            q, chosen = named[0], ""
             if not tag and len(quants) > 1:
-                chosen = (
-                    f"{q['label'] or 'this file'} suits this computer best, of {len(quants)} sizes"
-                )
+                chosen = _best_of(title, sizes, q["label"] or q["quant"] or "this one")
             return Offer(q["model"], q["size"], q["fit"], q["fit_note"], chosen)
-        title = display_name(name, ())
         if not quants:
             raise ValueError(f"There is nothing in {title} that can be downloaded and run here.")
         if tag:
-            listed = ", ".join(q["label"] or q["quant"] for q in quants)
-            raise ValueError(f"{title} doesn't come as {tag}. It comes as: {listed}")
+            raise ValueError(
+                f"{title} doesn't come as {tag}. It comes as: {', '.join(filter(None, sizes))}"
+            )
         least = min(quants, key=lambda q: q["size"] or 0)
         raise ValueError(f"No size of {title} runs on this computer. {least['fit_note']}.")
 

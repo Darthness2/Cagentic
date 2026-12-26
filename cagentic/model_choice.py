@@ -48,17 +48,19 @@ from .model_hub import clean_model_name
 from .model_memory import model_key
 from .ollama_client import can_chat
 from .providers import (
+    CLOUD,
     _cloud_models,
     build_client,
+    cloud_key,
     cloud_status,
     on_this_computer,
     parse_model,
+    service_name,
 )
 from .terminal_models import EMBEDS, display_name, size_text
 
 _LIST = "/models shows what there is"
 LOCAL = "On this computer"
-CLOUD = {"openai": "OpenAI", "anthropic": "Anthropic"}
 
 
 @dataclass(frozen=True)
@@ -261,22 +263,26 @@ def cloud(cfg: dict) -> tuple[list[Model], list[Unusable]]:
     """The chat models of every provider there is a key for, and each key that isn't accepted."""
     models, refused = [], []
     with terminal_models.busy("looking at your cloud providers"):
-        for provider, label in CLOUD.items():
+        for provider in CLOUD:
             try:
                 listed = _cloud_models(cfg, provider)
             except RuntimeError:  # no key
                 continue
+            label = service_name(cfg, provider)
             models += [Model(spec, parse_model(spec)[1], group=label) for spec in listed]
             known = cloud_status(cfg, provider)
             if known.problem and known.status != "refused":
                 # Without internet, or with an address where something else answers.
                 refused.append(Unusable(known.problem))
             elif not listed:
+                wrong, step = "needs a key, and there is none yet", "add one"
+                if cloud_key(cfg, provider):
+                    wrong, step = "doesn't accept the saved key", "put in a new one"
                 refused.append(
                     Unusable(
-                        f"{label} doesn't accept the saved key.",
-                        in_chat=f"put in a new one with /login {provider}",
-                        outside=f"put in a new one with: cagentic --login {provider}",
+                        f"{label} {wrong}.",
+                        in_chat=f"{step} with /login {provider}",
+                        outside=f"{step} with: cagentic --login {provider}",
                     )
                 )
     return models, refused
@@ -289,12 +295,13 @@ def everything(cfg: dict, *, wake: bool = False) -> tuple[list[Model], list[Unus
     return models + clouds, [trouble, *refused] if trouble else refused
 
 
-def show(models: list[Model], current: str = "") -> list[str]:
+def show(models: list[Model], current: str = "", cfg: dict | None = None) -> list[str]:
     """Print the numbered list, grouped as in the app's menu, and below it what can't be chosen.
 
     Answers the specs in the order shown, so that a number keeps meaning the row it stood beside.
     """
-    label = CLOUD.get(parse_model(current)[0], "")
+    provider = parse_model(current)[0]
+    label = service_name(cfg or {}, provider) if provider in CLOUD else ""
     if label and not any(same(m.spec, current) for m in models):
         # A provider's newest models aren't always in its list, and this one is being used.
         ours = Model(current, parse_model(current)[1], group=label)
@@ -446,7 +453,11 @@ def resolve(
     if not found:
         raise trouble or _not_installed(typed, models)
     if found[0].cant:
-        raise Unusable(f"{found[0].name} can't be used here. {found[0].cant}", in_chat=_LIST)
+        raise Unusable(
+            f"{found[0].name} can't be used here. {found[0].cant}",
+            in_chat=_LIST,
+            outside=_names(models, "installed"),
+        )
     if wake and parse_model(found[0].spec)[0] == "ollama" and trouble:
         raise trouble  # the list is an earlier one, and nothing runs the model
     if wake and local_models.is_big(found[0].spec):
@@ -458,7 +469,11 @@ def _row(number: int, shown: list[str]) -> str:
     if 1 <= number <= len(shown):
         return shown[number - 1]
     count = f"it has {len(shown)}" if shown else "it's empty"
-    raise Unusable(f"There is no number {number} in the list: {count}.", in_chat=_LIST)
+    raise Unusable(
+        f"There is no number {number} in the list: {count}.",
+        in_chat=_LIST,
+        outside=_names([Model(spec, display_name(spec, shown)) for spec in shown], "installed"),
+    )
 
 
 def _names(models: list[Model], lead: str, limit: int = 6) -> str:
@@ -495,7 +510,7 @@ def _not_installed(typed: str, models: list[Model]) -> Unusable:
 
 
 def _cloud_model(provider: str, name: str, cfg: dict, *, look: bool = True) -> Model:
-    label = CLOUD[provider]
+    label = service_name(cfg, provider)
     try:
         client = build_client(cfg, provider)
     except RuntimeError:
@@ -545,8 +560,10 @@ def _found(typed: str, cfg: dict) -> list[Model]:
     shows."""
     machine, context = terminal_models.this_computer(cfg)
     trouble, repos = "", []
+    family, _, size = clean_model_name(typed).casefold().partition(":")
     with terminal_models.busy(f"looking for {typed}"):
         families = model_hub.search_library(typed, machine, context)[:4]
+        named = model_hub.search_library(family, machine, context) if size else []
         try:
             here = model_hub.Here(machine, context)
             repos = model_hub.find(typed, here=lambda: here)["results"]
@@ -554,18 +571,39 @@ def _found(typed: str, cfg: dict) -> list[Model]:
             trouble = str(exc)
     if trouble:
         ui.warn(trouble)
+    # With the right name and a size that there isn't, as in "qwen3:9b", it is one of its sizes that
+    # was meant, or that size of a family with almost the same name.
+    its = [(row, s, "") for row in named if row["name"] == family for s in row["about"]]
+    others = [row for row in families if not its or row["name"] != family and size in row["about"]]
+    picks = [(row, size if size in row["about"] else row["best"], row["desc"]) for row in others]
     found = []
-    for row in families:
-        size = row["best"] or next(iter(row["about"]))
+    for row, size, desc in [*its, *picks]:
+        size = size or next(iter(row["about"]))
         spec = f"{row['name']}:{size}" if size else row["name"]
-        facts = f"about {size_text(row['about'][size])} · {row['desc']}"
+        facts = " · ".join(filter(None, [f"about {size_text(row['about'][size])}", desc]))
         notes = tuple(filter(None, [_Here.FIT.get(row["fits"][size])]))
         found.append(Model(spec, spec, facts, group="Ollama's library", notes=notes))
-    for repo in [r for r in repos if not r["cannot_chat"] and r["fit"] != "no"][:6]:
+    for repo in [r for r in repos if not r["cannot_chat"] and r["fit"] != "no"][: 3 if its else 6]:
         spec, by = f"hf.co/{repo['id']}", repo["author"]
         facts = f"{by} · {repo['downloads']:,} downloads"
         found.append(Model(spec, display_name(spec, ()), facts, group="Hugging Face"))
     return found
+
+
+def _which(question: str, default: str = "") -> str:
+    """The answer to "Number or name", where the chat's commands don't work.
+
+    "quit" was looked up as a model, and then Hugging Face's models of that name were offered.
+    """
+    from .prompt import LEAVE_WORDS
+
+    while True:
+        answer = terminal_models.ask(question, default)
+        if answer.casefold().removeprefix("/") in {*LEAVE_WORDS, "q", "bye"}:
+            raise KeyboardInterrupt
+        if not answer.startswith("/"):
+            return answer
+        ui.meta(f"{answer.split()[0]} is a command, not a model; Ctrl+C leaves this question")
 
 
 def _pick_download(typed: str, cfg: dict) -> str:
@@ -580,7 +618,7 @@ def _pick_download(typed: str, cfg: dict) -> str:
     shown = show(offers)
     print()
     ui.meta("or any other name from ollama.com/library or huggingface.co")
-    typed = terminal_models.ask("Number or name to download")
+    typed = _which("Number or name to download")
     number = _number(typed)
     try:
         return typed if number is None else _row(number, shown)
@@ -671,7 +709,7 @@ def choose(
     offers = [] if usable else _suggested(cfg)
     if not usable:
         ui.info("There is no model here to chat with yet, so the first step is a download.")
-    shown = show([*models, *offers], current)
+    shown = show([*models, *offers], current, cfg)
     print()
     default = ""
     if usable:
@@ -684,24 +722,24 @@ def choose(
         ui.meta("or any other name from ollama.com/library or huggingface.co")
     label = "Number or name" if usable else "Number or name to download"
     while True:
-        answer = terminal_models.ask(label, default) or default
+        answer = _which(label, default) or default
         if not answer:
             ui.meta("type one of the numbers, or Ctrl+C to leave")
             continue
         try:
             return resolve(answer, cfg, shown=shown)
         except Unusable as exc:
-            missing = exc.missing
-            if offers and not (exc.choices or exc.asked) and _number(answer) is None:
+            missing, number = exc.missing, _number(answer)
+            if offers and not (exc.choices or exc.asked) and (missing or number is None):
                 missing = missing or answer  # nothing is here, so it is a download or a search
             else:
                 ui.warn(str(exc))
             if exc.choices:
-                shown, default = show(exc.choices, current), ""
+                shown, default = show(exc.choices, current, cfg), ""
                 print()
             elif exc.near in shown:
                 default = str(shown.index(exc.near) + 1)  # Enter is a yes to "Did you mean"
-            elif not missing and exc.outside:
+            elif not missing and exc.outside and number is None:  # the list stands above
                 ui.meta(exc.outside)
         # Asked for a download, a name is an answer. Asked for a model, it may be a slip.
         fetched = missing and fetch(missing, cfg, ask=not offers)
