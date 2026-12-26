@@ -998,11 +998,78 @@ class Here(NamedTuple):
     cannot_run: Callable[[str, str], str] = lambda architecture, repo: ""
 
 
+# The smallest model of each repository whose files were listed, in bytes; 0 for one without any.
+_smallest: dict[str, int] = {}
+
+
+class Listings:
+    """Looks into the repositories of a search that doesn't tell whether anything in them fits.
+
+    A search gives no sizes. Where a name has none either ("DeepSeek-V4.1-Flash"), the row looked
+    like any other, and whoever opened it found that nothing in it is under 100 GB. So the files of
+    such rows are listed on a thread, one after the other and only the first few: Hugging Face
+    counts 500 questions in five minutes for everybody behind one address.
+    """
+
+    MOST = 12
+    REST = 300.0  # seconds without a question, after one that went wrong
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._open: list[str] = []  # what to look into, the next one first
+        self._at_it = False
+        self._rests_until = 0.0
+
+    def about(self, rows: Iterable[dict], hw: hardware.Hardware) -> bool:
+        """Look into those of *rows* (see `find`) that need it; they replace the ones of the search
+        before. Whether there may be more to say about them in a moment."""
+        if hardware.fit(hw, 10**15) != "no":
+            return False  # nothing is known about the computer, so sizes would say nothing
+        # With those that are known by now: else each answer would bring the next dozen.
+        doubtful = [
+            row
+            for row in rows
+            if row["fit_guess"] in ("no", "unknown")
+            and not row["unsupported"]
+            and (row["fit"] == "unknown" or row["id"] in _smallest)
+        ]
+        doubtful.sort(key=lambda r: r["fit_guess"] != "no")
+        first = [row["id"] for row in doubtful][: self.MOST]
+        with self._lock:
+            self._open = [repo for repo in first if repo not in _smallest]
+            if time.monotonic() < self._rests_until:
+                self._open = []
+            if self._open and not self._at_it:
+                self._at_it = True
+                threading.Thread(target=self._work, name="cagentic-sizes", daemon=True).start()
+            return bool(self._open)
+
+    def _work(self) -> None:
+        while True:
+            with self._lock:
+                if not self._open:
+                    self._at_it = False
+                    return
+                repo = self._open[0]
+            try:
+                hf_files(repo)
+            except NoSuchRepo:
+                _smallest[repo] = 0
+            except Exception:  # too many questions, or no internet: the labels can wait
+                _log.info("could not look into %s", repo, exc_info=True)
+                with self._lock:
+                    self._open, self._rests_until = [], time.monotonic() + self.REST
+                continue
+            with self._lock:
+                self._open = [other for other in self._open if other != repo]
+
+
 def _judged(rows: list[dict], here: Here) -> list[dict]:
     """*rows* with what speaks against each on this computer, as far as one can tell from a search.
 
     `fit` and `fit_note` (see `hardware.verdict`) say "no" when even the smallest file is too big,
-    and nothing else: more than that takes a look at the files. `unsupported` is why it can't run.
+    and nothing else: more than that takes a look at the files (see `Listings`). `unsupported` is
+    why it can't run.
     `fit_guess` is how a decent copy of it probably does, which is only good for an order.
     """
     keys = [_model_key(row) for row in rows]
@@ -1023,7 +1090,7 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
         why = here.cannot_run(kind, row["id"]) if kind and row["context_length"] else ""
         # What is too big stays that, also when an update of Ollama brings support for its kind.
         fit, note = "unknown", why
-        verdict = hardware.verdict(here.hw, least, **model)
+        verdict = hardware.verdict(here.hw, _smallest.get(row["id"]) or least, **model)
         if verdict["fit"] == "no":
             fit, note = "no", re.sub(r"(?<=eeds )about", "at least", verdict["fit_note"])
         guess = "no" if why else hardware.fit(here.hw, likely or known.get(key, 0), **model)
@@ -1840,6 +1907,9 @@ def hf_files(repo: str) -> dict:
         for model in models:
             model["size"] += projector["size"]
         quants = sorted(models, key=lambda m: (m["size"], m["label"]))
+        if len(_smallest) > 2000:
+            _smallest.clear()
+        _smallest[repo] = next((q["size"] for q in quants if q["downloadable"]), 0)
         return {
             "repo": repo,
             "url": f"https://huggingface.co/{repo}",
