@@ -1928,8 +1928,9 @@ function waysToAModel(){
     ...(quick?[{icon:'i-arrow-down',title:'Start with a smaller one',sub:modelTitle(small.model)+', about '+fmtSize(small.size)+'. Quicker to download and to answer',run:()=>getFirst(small.model)}]:[]),
     ...NO_MODEL];
 }
-// The next thing to do is to write, so the message box gets the focus and not the Cancel button.
-async function getFirst(model){ await mbStartPull(model,modelTitle(model)); if(!_visibleDialog()) input.focus(); }
+// The next thing to do is to write, so the message box has the focus at once. Until the gateway had
+// answered it was on the Cancel button, whose space bar stopped the download at the first word.
+function getFirst(model){ mbStartPull(model,modelTitle(model)); input.focus(); }
 // The way to a first model, on the first screen itself: what to download, how far it is, and what
 // went wrong if it did. It led to a window with four tabs, and the wait was spent looking at it.
 function drawFirstModel(){
@@ -4717,6 +4718,18 @@ function closeModelMenu(){
 for(const type of ['mousedown','mouseup','click','dblclick']) document.addEventListener(type,e=>{
   if(e.detail>1&&performance.now()-mm.chosenAt<600){ e.preventDefault(); e.stopPropagation(); }
 },true);
+// Many people double-click everything. Where the first click had put another button under the pointer,
+// the second one pressed that: Download became Cancel, and the download was gone before it began.
+// The same for a button that says the opposite now, and for a menu that would open and close.
+let _pressed='';
+document.addEventListener('click',e=>{
+  const b=e.target.closest('button,a,[role="button"]');
+  const says=b?[b.textContent.trim()||b.title,...['expanded','pressed','checked'].map(is=>b.getAttribute('aria-'+is))].join():'';
+  if(e.detail===2&&b&&says!==_pressed){ e.preventDefault(); e.stopPropagation(); }
+  if(e.detail<2) _pressed=says;
+},true);
+// And Enter held a moment too long is one press.
+document.addEventListener('keydown',e=>{ if(e.repeat&&e.key==='Enter'&&e.target.closest('button,a')) e.preventDefault(); },true);
 // The menu belongs to whoever is in it: Tab past its end, or a shortcut leading elsewhere, closes it.
 document.addEventListener('focusin',e=>{
   if(modelMenuOpen()&&!e.target.closest('#modelMenu,#modelSwitch')) closeModelMenu();
@@ -6612,7 +6625,8 @@ function mbDraw(box,html){
   // A bar takes the place of the Download that was pressed. The row keeps the focus then, and Tab
   // goes on from there; without the row it is the search box, or the message box on the first screen.
   if(!next&&again&&again.tabIndex<0) again.tabIndex=-1; // a row that is a button can have it already
-  (next||again||$(box.id==='firstModel'?'#input':mb.tab==='recommended'?'#mbTabRec':'#mbSearch')).focus({preventScroll:true});
+  const first=box.id==='firstModel', write=first&&had.matches('[data-pull]'); // see getFirst
+  (!write&&(next||again)||$(first?'#input':mb.tab==='recommended'?'#mbTabRec':'#mbSearch')).focus({preventScroll:true});
 }
 function mbEmpty(title,body,action){
   return '<div class="mb-empty"><strong>'+esc(title)+'</strong><p>'+esc(body)+'</p>'+(action||'')+'</div>';

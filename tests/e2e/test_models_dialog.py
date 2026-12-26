@@ -1298,6 +1298,7 @@ def test_a_model_that_is_still_being_tried_out_can_be_used_already(dialog: Dialo
     sync_api.expect(page.locator("#mbTabInstalled")).to_contain_text("2")
     dialog.says[USE] = lambda asked: {"model": asked["model"]}
     dialog.says[LOAD] = {"models": []}
+    dialog.says[CATALOG] = {"active": name, "groups": []}  # what the page asks for after a choice
     row.get_by_role("button", name="Use now").click()
     page.wait_for_selector("#modelsModal", state="hidden")
     assert page.inner_text("#msName") == "Tiny"
@@ -1508,16 +1509,18 @@ def test_a_first_model_is_one_click_away_and_the_first_message_can_wait_for_it(
 
     row = pull("qwen3:30b", total=19 * GB, completed=2 * GB, status="Downloading…")
     dialog.says[PULL] = dialog.says[PULLS] = {"pulls": [row]}
+    dialog.hold(PULL)
     page.click("#firstModel [data-pull]")
     page.wait_for_selector("#firstModel .mb-bar")
-    assert (
-        PULL,
-        {"model": "qwen3:30b", "label": "Qwen3 30B", "anyway": False, "setup": False},
-    ) in (dialog.asked)
-    # The next thing to do is to write, so that is where the keyboard is.
+    # The next thing to do is to write, so that is where the keyboard is, before the gateway has said
+    # a word. It was on Cancel until then, and the first space bar stopped the download.
     page.keyboard.type("Hello there")
     page.keyboard.press("Enter")
     assert "Sent when Qwen3 30B is ready" in page.inner_text("#queueBox")
+    dialog.wait_held(PULL)
+    dialog.let_go(PULL)
+    asked = {"model": "qwen3:30b", "label": "Qwen3 30B", "anyway": False, "setup": False}
+    assert [a for a in dialog.asked if a[0].startswith(PULL) and a[0] != PULLS] == [(PULL, asked)]
 
     sent: list[str] = []
 
@@ -1535,6 +1538,43 @@ def test_a_first_model_is_one_click_away_and_the_first_message_can_wait_for_it(
     dialog.says[PULLS] = {"pulls": [{**row, "state": "done", "status": "Ready"}]}
     dialog.until(lambda: sent == ["Hello there"], "the message that waited")
     assert page.inner_text("#msName") == "Qwen3 30B"
+
+
+def test_a_double_click_is_one_click(dialog: Dialog) -> None:
+    """Many people double-click everything. Cancel had taken the place of Download by the second click,
+    so the first model never began to arrive."""
+    _without_a_model(dialog)
+    page = dialog.page
+    row = pull("qwen3:30b", total=19 * GB, completed=GB // 2, status="Downloading…")
+    dialog.says[PULL] = {"pulls": [row]}
+    dialog.says["/api/models/pull/cancel"] = {"pulls": []}
+
+    def pressed() -> list[str]:
+        page.wait_for_timeout(200)
+        return [path.rpartition("/")[2] for path, _ in dialog.asked if path.startswith(PULL + "/")]
+
+    dialog.says[PULLS] = {"pulls": [row]}
+    page.locator("#firstModel [data-pull]").dblclick()
+    page.wait_for_selector("#firstModel [data-cancel]")
+    assert pressed() == []
+    # The same with a download that failed, where Cancel comes in the place of "Try again".
+    dialog.says[PULLS] = {"pulls": [{**row, "state": "error", "can_retry": True}]}
+    again = page.locator("#firstModel").get_by_role("button", name="Try again")
+    again.focus()
+    dialog.says[PULLS] = {"pulls": [row]}
+    page.keyboard.press("Enter")
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#firstModel [data-cancel]")
+    assert pressed() == []
+
+    # Two clicks with a moment between them are two.
+    cancel = page.locator("#firstModel [data-cancel]")
+    cancel.click()
+    dialog.until(lambda: pressed() == ["cancel"], "the download that was cancelled")
+    # A menu doesn't open and close.
+    page.locator("#modelSwitch").dblclick()
+    page.wait_for_timeout(100)
+    assert page.locator("#modelMenu").is_visible()
 
 
 def test_a_first_download_that_failed_says_why_and_can_be_tried_again(dialog: Dialog) -> None:

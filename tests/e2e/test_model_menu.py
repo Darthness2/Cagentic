@@ -256,8 +256,9 @@ def test_the_page_follows_a_switch_made_somewhere_else(gw, pg) -> None:
     assert ticked(pg) == [LLAMA]
     assert marked(pg) == LLAMA  # what Enter would choose
     pg.click(f'#mmList [data-m="{QWEN}"]')
-    expect(pg.locator("#msName")).to_have_text("Qwen3 0.6B")
+    until(pg, f"state.settings.model === '{QWEN}'")  # the header says it before the gateway does
     assert gw._model_spec == QWEN
+    assert pg.inner_text("#msName") == "Qwen3 0.6B"
 
     gw.set_model(GEMMA)
     pg.fill("#input", "hi there")
