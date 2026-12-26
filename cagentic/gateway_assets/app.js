@@ -2616,19 +2616,21 @@ function toast(text,isErr,action){
   t.setAttribute('role',isErr?'alert':'status');
   t.textContent=text||''; t.classList.toggle('err',!!isErr);
   t.classList.toggle('has-action',!!action);
-  const away=()=>{ clearTimeout(t._h); t.classList.remove('show'); };
+  const away=()=>{ clearTimeout(t._h); t.classList.remove('show'); t.inert=true; };
   if(action){
     const b=document.createElement('button'); b.type='button'; b.className='toast-act'; b.textContent=action.label;
     // Not on to the notice behind it: what the button does may have put up the next one.
-    b.onclick=e=>{ e.stopPropagation(); away(); action.run(); };
+    b.onclick=e=>{ e.stopPropagation(); away(); if(document.activeElement===b){ b.blur(); takeBackCursor(); } action.run(); };
     t.appendChild(b);
   }
+  // The cursor stays in the message box. On a button that is gone, Enter pressed that and sent nothing.
+  t.onmousedown=e=>e.preventDefault();
   t.onclick=away; t.onmouseenter=()=>clearTimeout(t._h); t.onmouseleave=()=>{ clearTimeout(t._h); t._h=setTimeout(away,1500); };
   // Over what it is about: the open dialog, or else the chat. The window's middle is neither.
   const over=(document.querySelector('.modal:not(.hidden) .modal-card')||$('#mainContent')).getBoundingClientRect();
   t.style.left=over.left+over.width/2+'px';
   const time=toastTime(t,isErr?8000:action?6400:3200);
-  t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
+  t.classList.remove('show'); void t.offsetWidth; t.classList.add('show'); t.inert=false;
   clearTimeout(t._h); t._h=setTimeout(away,time);
 }
 // Three seconds are enough for "Deleted Gemma 3 4B." and not for why a model couldn't be loaded.
@@ -3213,7 +3215,8 @@ function waitHint(seconds){
 }
 function paintWait(){
   const row=live.thinking; if(!row) return;
-  const seconds=(Date.now()-wait.since)/1000, usual=wait.phase==='loading'?usualLoadTime(wait.spec):0;
+  const loads=wait.phase==='loading', seconds=(Date.now()-(loads&&loadSince(wait.spec)||wait.since))/1000, usual=loads?usualLoadTime(wait.spec):0;
+  if(loads) paintModelState();
   const label=row.querySelector('.thinking-label'), text=waitLabel();
   if(label.textContent!==text){
     // A step that is done in a blink is not announced: with many of them the line flickered.
@@ -3221,7 +3224,7 @@ function paintWait(){
     label.textContent=text;
     const busy=$('#busyLabel'); if(busy) busy.textContent=text+'…';
   }
-  row.querySelector('.thinking-timer').textContent=seconds<1?'':fmtSeconds(seconds*1000)+(usual>seconds?' of about '+fmtSeconds(usual*1000):'');
+  row.querySelector('.thinking-timer').textContent=seconds<1?'':fmtSeconds(Math.floor(seconds)*1000)+(usual>seconds?' of about '+fmtSeconds(usual*1000):'');
   // What a step is about: "Running a command", then the command.
   const about=row.querySelector('.thinking-about'), what=wait.phase==='tool'?toolNow()?.querySelector('.tsum')?.textContent||'':'';
   if(about.textContent!==what) about.textContent=what;
@@ -4467,7 +4470,7 @@ window.addEventListener('focus',()=>setTimeout(catchUp,300));
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,wish:'',chosenAt:-1e9,why:''};
+const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,wish:'',why:''};
 const MM_GROUPS=[['local','On this computer'],['openai','OpenAI'],['anthropic','Anthropic']];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -4508,6 +4511,11 @@ function memRow(name){ return mem.rows.get(mbKey(String(name||'').replace(/^olla
 function isBig(name){ return /^magnitude:/.test(name||''); }
 function memCan(name){ return isBig(name)?mem.big:mem.available||mem.ollama==='starting'||!!memRow(name); }
 function memSince(name){ return mem.since.get(mbKey(String(name||'').replace(/^ollama:/,'')))||0; }
+// Since when, for the header and for the message that waits for it: they stood there with 7 and 8 seconds.
+function loadSince(spec){
+  const at=[memSince(spec),wait.phase==='loading'&&wait.spec===spec?wait.since:0].filter(Boolean);
+  return at.length?Math.min(...at):0;
+}
 // -- what the model in use is doing --
 // The dot beside its name was green whenever this page could reach Cagentic: with the model not
 // loaded, during a minute of loading, after it was deleted, and with Ollama stopped. It is about the
@@ -4524,9 +4532,9 @@ function modelState(spec){
   const row=memRow(spec);
   // What was in memory when it last answered is no news any more once it has been silent for a while.
   const silent=ollamaSilent()&&!isBig(spec)&&!state.busy;
-  if(row&&/^(loading|unloading|loaded|error)$/.test(row.state)&&!(silent&&row.state==='loaded')) return {kind:row.state,row,since:memSince(spec)};
+  if(row&&/^(loading|unloading|loaded|error)$/.test(row.state)&&!(silent&&row.state==='loaded')) return {kind:row.state,row,since:loadSince(spec)};
   // A message loads its model too, and Ollama says nothing about that until it is done.
-  if(wait.phase==='loading'&&wait.spec===spec) return {kind:'loading',row:{waits_for:wait.waitsFor},since:wait.since};
+  if(wait.phase==='loading'&&wait.spec===spec) return {kind:'loading',row:{waits_for:wait.waitsFor},since:loadSince(spec)};
   if(mem.ollama==='starting'&&!isBig(spec)) return {kind:'starting'};
   if(silent) return {kind:'silent'};
   if(mem.known&&!memCan(spec)) return {kind:'off'};
@@ -4551,7 +4559,7 @@ function describeModel(spec){
 }
 function paintModelState(){
   const sw=$('#modelSwitch'), dot=$('#msDot'), text=$('#msState'); if(!sw||!dot||!text||!state.settings) return;
-  const spec=state.settings.model;
+  const spec=mm.switching?mm.wish:state.settings.model; // the one it names, not the one before it
   const now=appGone()?{dot:'bad',text:'',tip:'Cagentic isn’t responding'}:describeModel(spec);
   dot.className='ms-dot '+now.dot; dot.classList.toggle('hidden',!now.dot);
   if(text.textContent!==now.text) text.textContent=now.text;
@@ -4911,9 +4919,8 @@ function refreshModelMenu(){
 // header shows the choice at once. One made while another is on its way is sent after it, never
 // beside it, so that the last choice is the one that stands.
 async function chooseModel(spec){
-  mm.wish=spec; setModelBadge(spec);
-  if(mm.switching) return null;
-  mm.switching=true;
+  const under=mm.switching; mm.wish=spec; mm.switching=true; setModelBadge(spec);
+  if(under) return null;
   let sent, model, error;
   do{
     sent=mm.wish; error=null;
@@ -4952,7 +4959,7 @@ async function switchModel(m){
   // The gateway would refuse it. Why is said in its row, and the menu stays open for another one.
   if((catalogRow(m)||{}).unsupported&&modelMenuOpen()&&m!==state.settings.model){ mm.why=m; refreshModelMenu(); return; }
   const then=mm.then;
-  closeModelMenu(); input.focus(); mm.chosenAt=performance.now();
+  closeModelMenu(); input.focus();
   const r=await takeModel(m);
   if(r&&r.error) toast(r.error.message||'The model could not be switched.',true);
   else if(r&&then) then();
@@ -4997,20 +5004,32 @@ function closeModelMenu(){
   $('#modelMenu').classList.add('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','false');
 }
-// A model is chosen with the first click of a double click and the menu is gone. The second one
-// would press what lay under it, such as a suggestion that writes itself into the message box.
-for(const type of ['mousedown','mouseup','click','dblclick']) document.addEventListener(type,e=>{
-  if(e.detail>1&&performance.now()-mm.chosenAt<600){ e.preventDefault(); e.stopPropagation(); }
-},true);
 // Many people double-click everything. Where the first click had put something else under the pointer,
-// the second one pressed that: Download became Cancel, and the download was gone before it began.
-// The same for a button that says the opposite now, and for a menu that would open and close.
-let _firstPress='';
+// the second one pressed that: Download became Cancel, and the download was gone before it began. The
+// same for a switch or a menu that says the opposite now, and for what lay under a menu that closed.
+// The words alone don't tell two buttons apart: the menu's "Delete" and the one in the question after
+// it, or the crosses of two rows. A number in a button with a name of its own may change by itself.
+const PRESSABLE='button,a,summary,label,input,[role="button"]';
+function pressOf(el){
+  const b=el.closest&&el.closest(PRESSABLE); if(!b) return '';
+  const says=b.getAttribute('aria-label')||b.textContent.trim()||b.title, box=b.control||b;
+  return [b.closest('[id]')?.id,b.closest('[data-row]')?.dataset.row,b.id?says.replace(/ ?\d+/g,''):says,box.checked,b.parentElement.open,
+    ...['expanded','pressed','checked'].map(is=>b.getAttribute('aria-'+is))].join('\n');
+}
+let _firstPress='', _begun=null;
 for(const type of ['mousedown','click']) document.addEventListener(type,e=>{
-  const b=e.target.closest('button,a,[role="button"]');
-  const says=b?[b.textContent.trim()||b.title,...['expanded','pressed','checked'].map(is=>b.getAttribute('aria-'+is))].join():'';
-  if(e.detail>1&&says!==_firstPress){ e.preventDefault(); e.stopPropagation(); } // nor does it take the focus
-  if(type==='click'&&e.detail<2) _firstPress=says;
+  const is=pressOf(e.target), other=e.detail>1&&is!==_firstPress;
+  if(other){ e.preventDefault(); e.stopPropagation(); } // nor does it take the focus
+  if(type==='click') return;
+  if(e.detail<2) _firstPress=is;
+  _begun=e.button||other||!is?null:{is,b:e.target.closest(PRESSABLE)};
+},true);
+// A list can be drawn again between the press and the release. The browser drops such a click, and
+// people press again: the same button in the same row has it after all.
+document.addEventListener('mouseup',e=>{
+  const was=_begun; _begun=null;
+  if(!was||was.b.isConnected||e.button||pressOf(e.target)!==was.is) return;
+  e.target.closest(PRESSABLE).dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window,detail:1,clientX:e.clientX,clientY:e.clientY}));
 },true);
 // And Enter held a moment too long is one press.
 document.addEventListener('keydown',e=>{ if(e.repeat&&e.key==='Enter'&&e.target.closest('button,a')) e.preventDefault(); },true);
@@ -5039,7 +5058,13 @@ $('#mmSearch').addEventListener('keydown',e=>{
   }
 });
 $('#modelMenu').addEventListener('keydown',e=>{
-  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); mm.from.focus(); }
+  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); mm.from.focus(); return; }
+  // A click on Unload leaves the keyboard on it: a word went nowhere, and the space after it pressed
+  // the button again. It looks for a model, and the arrows go through the list.
+  if(inUse(e.target,FIELDS)) return;
+  const by={ArrowDown:1,ArrowUp:-1}[e.key];
+  if(by||typesText(e)) $('#mmSearch').focus();
+  if(by){ e.preventDefault(); modelMenuMark(mm.at+by,true); }
 });
 $('#mmEffort').addEventListener('click',e=>{
   const b=e.target.closest('[data-effort]'); if(b&&b.getAttribute('aria-checked')!=='true') setMenuEffort(b.dataset.effort);
@@ -5667,7 +5692,8 @@ input.addEventListener('blur',()=>syncHint());
 function sendsMessage(e){
   return e.key==='Enter'&&!e.isComposing&&(prefs.sendKey==='mod'?(e.ctrlKey||e.metaKey):!e.shiftKey);
 }
-input.addEventListener('keydown', e=>{ if(sendsMessage(e)){ e.preventDefault(); if(!approveByKey(e)) submit(); } });
+// Held down since it chose a model in the menu, it sent what stood here, half written.
+input.addEventListener('keydown', e=>{ if(sendsMessage(e)){ e.preventDefault(); if(!approveByKey(e)&&!e.repeat) submit(); } });
 // Up in an empty composer edits your last message, as in the other chat apps.
 input.addEventListener('keydown',e=>{
   if(e.key!=='ArrowUp'||input.value||state.busy||e.isComposing) return;
@@ -7923,6 +7949,10 @@ $('#mbSearch').addEventListener('input',e=>{
   clearTimeout(mb.searchTimer); mb.goTo='';
   if(pasted) mbSearchNow('paste');
   else mb.searchTimer=setTimeout(mbSearchNow, mb.tab==='hf'?350:80);
+});
+// As in the menu: wherever one clicked last, what is typed looks for a model.
+$('#modelsModal').addEventListener('keydown',e=>{
+  if(mb.tab!=='recommended'&&!inUse(e.target,FIELDS)&&typesText(e)) $('#mbSearch').focus();
 });
 $('#mbSearch').addEventListener('keydown',e=>{
   if(e.key==='Escape') e.preventDefault(); // the browser would empty the box on the way out

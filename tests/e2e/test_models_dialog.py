@@ -1585,6 +1585,114 @@ def test_a_double_click_is_one_click(dialog: Dialog) -> None:
     assert page.evaluate("document.activeElement.closest('#modelsModal') !== null")
 
 
+def _press(page: Any, spot: dict, times: int = 1) -> None:
+    """A real mouse on *spot*, pressing the same place *times* times, whatever is there by then."""
+    x, y = spot["x"] + spot["width"] / 2, spot["y"] + spot["height"] / 2
+    page.mouse.move(x, y)
+    for n in range(1, times + 1):
+        page.mouse.down(click_count=n)
+        page.mouse.up(click_count=n)
+        page.wait_for_timeout(60)
+
+
+def test_a_double_click_on_delete_does_not_answer_the_question_too(dialog: Dialog) -> None:
+    """In a tall, narrow window the question's Delete comes up under the menu's. Both say "Delete",
+    so the second click counted, and a model of 36 GB was gone without anybody having been asked."""
+    page = dialog.page
+    dialog.open("Installed")
+    page.click("#mbList [data-dots]")
+    page.click("#ctxMenu [data-do=delete]")
+    yes = page.locator("#confirmOk").bounding_box()
+    page.click("#confirmCancel")
+    page.click("#mbList [data-dots]")
+    item = page.locator("#ctxMenu [data-do=delete]")
+    at = item.bounding_box()
+    page.evaluate(
+        """([x, y]) => { const m = document.querySelector('#ctxMenu');
+          m.style.left = m.offsetLeft + x + 'px'; m.style.top = m.offsetTop + y + 'px'; }""",
+        [yes["x"] - at["x"], yes["y"] - at["y"]],
+    )
+    _press(page, {**item.bounding_box(), "width": yes["width"]}, 2)
+    assert page.locator("#confirmModal").is_visible()
+    assert not [path for path, _ in dialog.asked if path.endswith("/delete")]
+
+
+def test_a_double_click_puts_one_download_away_and_not_the_next(dialog: Dialog) -> None:
+    """The rows move up when one is gone, so the second click hit the cross of the next one."""
+    rows = [pull(n, "error", error="It didn’t arrive.") for n in ("qwen3:4b", "qwen3:8b", "a:1b")]
+    dialog.says[PULLS] = {"pulls": rows}
+
+    def dismiss(asked: dict) -> dict:
+        dialog.says[PULLS] = {
+            "pulls": [r for r in dialog.says[PULLS]["pulls"] if r["model"] != asked["model"]]
+        }
+        return dialog.says[PULLS]
+
+    dialog.says[PULL + "/dismiss"] = dismiss
+    dialog.open()
+    cross = dialog.page.locator("#mbDownloads [data-dismiss]").nth(1)
+    _press(dialog.page, cross.bounding_box(), 2)
+    dialog.page.wait_for_timeout(200)
+    assert [r["model"] for r in dialog.says[PULLS]["pulls"]] == ["qwen3:4b", "a:1b"]
+
+
+def test_a_press_counts_when_the_list_is_drawn_again_under_it(dialog: Dialog) -> None:
+    """A poll drew the list between press and release: the browser drops such a click, and the one
+    pressed right after it was taken for the second half of a double click."""
+    page = dialog.page
+    dialog.says["/api/model"] = {"model": "llama3.2:3b"}
+    dialog.says[LOAD] = {"models": []}
+    dialog.open("Installed")
+    use = page.locator("#mbList [data-use]").bounding_box()
+    page.mouse.move(use["x"] + use["width"] / 2, use["y"] + use["height"] / 2)
+    page.mouse.down()
+    page.evaluate("mbRenderInstalled()")
+    page.mouse.up()
+    dialog.wait_for_request("/api/model")
+    # A press that slides off its button is still none, and neither is one whose row is gone.
+    dialog.says["/api/model"] = 500
+    dialog.open("Installed")
+    del dialog.asked[:]
+    dots = page.locator("#mbList [data-dots]").bounding_box()
+    page.mouse.move(dots["x"] + 5, dots["y"] + 5)
+    page.mouse.down()
+    page.evaluate("mb.installed=[]; mbRenderInstalled()")
+    page.mouse.up()
+    page.wait_for_timeout(100)
+    assert not page.locator("#ctxMenu").is_visible()
+
+
+def test_what_is_typed_in_the_window_looks_for_a_model(dialog: Dialog) -> None:
+    """It went nowhere after a click on anything but the search box, and a space in it pressed the
+    button that had the keyboard: the three dots, and then the first thing in their menu."""
+    page = dialog.page
+    dialog.open("Installed")
+    page.click("#mbList [data-dots]")
+    page.keyboard.press("Escape")
+    page.keyboard.type("llama 3")
+    assert page.input_value("#mbSearch") == "llama 3"
+    assert not page.locator("#ctxMenu").is_visible()
+    # A model that was opened covers no letters either: they are the next search.
+    page.click("#mbTabLib")
+    page.click("#mbList .mb-row")
+    page.keyboard.type("gem")
+    dialog.until(lambda: dialog.rows() == ["Gemma 3"], "the search for what was typed")
+
+
+def test_a_switch_pressed_twice_is_switched_once(dialog: Dialog) -> None:
+    """On and off again within a double click: it looked as if the switch didn't work."""
+    page = dialog.page
+    page.evaluate("openSettings('general')")
+    switch = page.locator("#prefStarters")
+    was = switch.is_checked()
+    _press(page, page.locator("label:has(#prefStarters)").bounding_box(), 2)
+    assert switch.is_checked() is not was
+    # What is folded away opens, and doesn't close again.
+    page.evaluate("openSettings('tuning')")
+    _press(page, page.locator("#tnMore > summary").bounding_box(), 2)
+    assert page.evaluate("document.querySelector('#tnMore').open")
+
+
 def test_a_first_download_that_failed_says_why_and_can_be_tried_again(dialog: Dialog) -> None:
     _without_a_model(dialog)
     page = dialog.page
