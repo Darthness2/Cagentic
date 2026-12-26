@@ -327,6 +327,9 @@ def test_an_answer_that_comes_in_late_does_not_bring_back_an_old_list(app, windo
 def test_coming_back_to_the_window_shows_what_was_added_elsewhere(app, window):
     page = window()
     say(page, "one about some trees")
+    back = "window.dispatchEvent(new Event('focus'))"
+    page.evaluate(back)
+    page.wait_for_timeout(600)
     shared = sessions.load(app.session["id"])  # opened in the terminal too
     shared["messages"].append({"role": "user", "content": "asked in the terminal"})
     sessions.save(shared)
@@ -334,8 +337,8 @@ def test_coming_back_to_the_window_shows_what_was_added_elsewhere(app, window):
         {**sessions.make("test-model", title="Terminal chat"), "messages": shared["messages"][:1]}
     )
 
-    time.sleep(3)  # not again right after the last time
-    page.evaluate("window.dispatchEvent(new Event('focus'))")
+    # Back again a moment after the last time: that look was left out, and what is new was missing.
+    page.evaluate(back)
     until(lambda: listed(page), ["Terminal chat", "About one about some trees"])
     until(
         lambda: page.locator(".user-message-text").all_inner_texts(),

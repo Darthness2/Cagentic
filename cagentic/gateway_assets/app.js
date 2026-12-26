@@ -4733,9 +4733,13 @@ async function refreshChats(){
 
 // Coming back to the window. It stays open for days in the tray, and the terminal and the side panel
 // in Chrome write chats too: "Today" was yesterday, and their chats showed up only after a message.
-let _caughtUpAt=0;
+let _caughtUpAt=0, _catchLater=0;
 async function catchUp(){
-  if(!state.bootReady||state.busy||state.creatingChat||Date.now()-_caughtUpAt<3000) return;
+  // Back again within moments: once they are over. Going to and fro between two windows, the last
+  // look was the one that counted for nothing, and the old chat stood there.
+  clearTimeout(_catchLater); const soon=_caughtUpAt+3000-Date.now();
+  if(soon>0){ _catchLater=setTimeout(()=>{ if(!document.hidden) catchUp(); },soon); return; }
+  if(!state.bootReady||state.busy||state.creatingChat) return;
   _caughtUpAt=Date.now();
   let b;
   try{ b=await api(forChat('/api/bootstrap')); requireCurrent(b); }catch(e){ return; }
