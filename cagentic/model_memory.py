@@ -252,6 +252,8 @@ class ModelMemory:
                 pass
             if self._make_room is not None:
                 self._make_room(hold, op["turn"])
+            while (first := self._goes_first(key, op)) and hold(first):
+                op["call"].wait(0.25)
             self._bring_in(op)
             if not op["call"].ended:
                 file_is_bad = False
@@ -288,6 +290,45 @@ class ModelMemory:
             ollama_support.remember_failure(
                 self._client(), op["model"], error if file_is_bad else None
             )
+
+    def _goes_first(self, key: str, op: dict) -> str:
+        """What a load has to wait for among Ollama's own models: "reply" while another one writes
+        an answer of ours and there is no room for both, "load" while one that such an answer waits
+        for comes in, or "".
+
+        Ollama has it wait for the request under way and no longer, and never says that it does. So
+        a model chosen in a second chat was "Loading" for as long as the first one's step took, and
+        then pushed out the model between two steps of its reply: with tools, two loads of a big
+        one for nothing (Dec 2026).
+        """
+        inside = self._listed(self._ollama.look(PATIENCE))
+        if key in inside:
+            return ""  # there is nothing to make room for
+        with self._lock:
+            coming = {k: o for k, o in self._ops.items() if o["state"] == "loading" and k != key}
+        loads = [o for o in coming.values() if self._answering(o["model"])]
+        if any(o["turn"] < op["turn"] for o in loads) or loads and not self._answering(op["model"]):
+            return "" if self._fits_beside(op, inside) else "load"
+        there = [str(m.get("name") or m.get("model")) for k, m in inside.items() if k not in coming]
+        writes = any(self._answering(name) for name in there)
+        return "reply" if writes and not self._fits_beside(op, inside) else ""
+
+    def _fits_beside(self, op: dict, inside: dict[str, dict]) -> bool:
+        """Can Ollama hold this model and the ones it has? An estimate, and no if in doubt."""
+        from . import hardware
+        from .desktop import _is_local_host
+
+        client = self._client()
+        if not _is_local_host(getattr(client, "host", "")):
+            return False
+        if "file_size" not in op:
+            self._weigh(op)
+            op.setdefault("file_size", 0)  # once is enough
+        loaded = [(int(m.get("size") or 0), int(m.get("size_vram") or 0)) for m in inside.values()]
+        context = getattr(client, "num_ctx", None) or hardware.DEFAULT_CONTEXT
+        return hardware.has_room_beside(
+            hardware.detect(), op.get("file_size", 0), loaded, name=op["model"], context=context
+        )
 
     def _bring_in(self, op: dict) -> None:
         """Load the model, and once more if Ollama went away under it: its tray app quits, or
