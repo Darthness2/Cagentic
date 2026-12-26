@@ -1045,7 +1045,7 @@ class Gateway:
         self.pulls.recall()
         self.model_memory = model_memory.ModelMemory(
             self._ollama_client,
-            make_room=lambda hold: self._make_room("ollama", hold),
+            make_room=lambda hold, since: self._make_room("ollama", hold, since),
             answering=self._in_use,
             start_ollama=self.start_ollama,
         )
@@ -1068,7 +1068,8 @@ class Gateway:
         )
         self.big_pulls.recall()
         self.big_memory = local_models.Memory(
-            make_room=lambda hold: self._make_room("magnitude", hold), answering=self._in_use
+            make_room=lambda hold, since: self._make_room("magnitude", hold, since),
+            answering=self._in_use,
         )
         self._what_runs = model_memory.Latest(self._ask_what_runs)
 
@@ -3582,12 +3583,13 @@ class Gateway:
         """Download a model with the engine its name belongs to.
 
         `needs_setup` in the answer means nothing was started: this model needs Magnitude, which
-        isn't here yet, and a second program is only installed after somebody said yes (`setup`).
+        isn't here yet or can't start as it is, and a second program is only installed after
+        somebody said yes (`setup`).
         """
         try:
             if not local_models.is_big(model):
                 entry = self.pulls.start(model, label, anyway)
-            elif magnitude.executable() is None and not setup:
+            elif magnitude.missing() and not setup:
                 return {"needs_setup": True, "pulls": self.list_pulls()}, 200
             else:
                 entry = self.big_pulls.start(model, label)
@@ -3708,27 +3710,32 @@ class Gateway:
             return {"error": str(exc)}, 502
         return self.memory_status(wait=False), 200
 
-    def _make_room(self, engine: str, hold: Callable[[str], bool] = lambda why: True) -> None:
+    def _make_room(self, engine: str, hold: Callable[[str], bool], began: float) -> None:
         """Before a load by *engine*: have the other one free what it holds, as Ollama does among
         its own models, and wait until it has.
 
         Each engine sizes a model against the memory that is free, and neither can ask the other
         to move over: 12 GB still in Ollama would push most of a big model to the SSD for as long
-        as it stays loaded. A model that is answering somebody finishes first, as in Ollama. *hold*
-        is told what the load waits for, and says whether it is still wanted.
+        as it stays loaded. A model that is answering somebody finishes first, as in Ollama. Of two
+        loads that are both waited for, the one that *began* first goes first and gives its answer;
+        until Dec 2026 both went ahead, 36 and 35 GB on a computer of 63. *hold* is told what the
+        load waits for, and says whether it is still wanted.
         """
         other: Any = self.model_memory if engine == "magnitude" else self.big_memory
         asked: set[str] = set()
         why = ""  # nothing yet: only looking whether there is anything to free
         patience = time.monotonic() + model_memory.UNLOAD_GRACE
         while hold(why):
-            inside = answering = False
+            answering = coming = False
+            inside = engine != "magnitude" and self.big_memory.leaving()
             for row in other.rows():
                 needed = self._at_work(row["name"])
                 if row["state"] not in ("loaded", "loading", "unloading"):
                     continue
                 if needed and row["state"] == "loading":
-                    continue  # for somebody else's message; waiting for each other would never end
+                    if (other.loading_since(_parse_model(row["name"])[1]) or 0) > began:
+                        continue  # that one waits for us
+                    coming = True
                 inside, answering = True, answering or needed
                 if needed or row["name"] in asked:
                     continue
@@ -3741,7 +3748,7 @@ class Gateway:
                 patience = time.monotonic() + model_memory.UNLOAD_GRACE
             if not inside or time.monotonic() > patience:
                 return
-            why = "reply" if answering else "room"
+            why = "load" if coming else "reply" if answering else "room"
             time.sleep(0.1)
 
     def delete_local_model(self, model: str, then: str = "") -> tuple[dict, int]:
@@ -3760,7 +3767,7 @@ class Gateway:
             if big:
                 # Only it knows which files are the model's, so it has to be running.
                 if not magnitude.engine.ensure():
-                    raise OllamaError("Magnitude, which runs this model, didn't start. Try again.")
+                    raise OllamaError(f"Nothing was deleted. {magnitude.engine.trouble}")
                 magnitude.engine.delete(local_models.bare(model))
                 return
             client = _build_client(self.config, "ollama")
@@ -5596,11 +5603,11 @@ class Gateway:
                 if waiting and state == "error":
                     raise _NoReply(row["error"], row["code"])
                 if waiting and known and not row:
-                    if local_models.is_big(spec) or self.model_memory.was_cancelled(engine.model):
+                    if self._memory_of(spec).was_cancelled(_parse_model(spec)[1]):
                         name = model_display_name(spec)[0]
                         raise _NoReply(f"Loading {name} was cancelled, so there is no answer.")
                     if pushed_out:
-                        break  # Ollama keeps a model for as long as it answers, so just ask
+                        break  # its engine keeps a model for as long as it answers, so just ask
                     # Another program's model needed the room, and took it between two looks.
                     pushed_out, waiting = True, ""
                 if state == "loading":

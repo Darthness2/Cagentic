@@ -4375,7 +4375,8 @@ function memTip(row){
   if(!row||row.state!=='loaded') return '';
   const slow=memSlow(row), stays=memStays(row);
   return [slow?memWhy(row.cpu_percent):'',
-    stays?'It '+stays+' if you don’t use it. The next message loads it again.':'It stays in memory until you unload it.'].filter(Boolean).join('\n');
+    stays?'It '+stays+' if you don’t use it. The next message loads it again.':row.idle_minutes
+      ?'It goes after '+(row.idle_minutes===60?'an hour':row.idle_minutes+' minutes')+' without use, or when memory runs short. The next message loads it again.':'It stays in memory until you unload it.'].filter(Boolean).join('\n');
 }
 // What helps with a model that couldn’t be loaded, by the `code` of its row: [what the button says,
 // what it does], or null when nothing here does. "Try again" stood beside every reason, also beside a
@@ -7126,7 +7127,7 @@ function mbRenderRecommended(){
     return '<div class="mb-pick'+(i||best?'':' lead')+'" data-row="'+esc(p.model)+'">'+
       '<div class="mb-pick-head"><span class="mb-eyebrow">'+esc(says)+'</span>'+mbFit(p.fit,p.fit_note)+'</div>'+
       '<h4 title="'+esc(p.model)+'">'+esc(modelTitle(p.model))+'</h4>'+
-      '<p>'+esc([why,p.desc,p.speed?'Up to '+p.speed+' tokens a second, by estimate.':''].filter(Boolean).join(' '))+'</p>'+
+      '<p>'+esc([why,p.desc].filter(Boolean).join(' '))+'</p>'+
       '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([p.size?'About '+fmtSize(p.size):'',...mbCaps((p.caps||[]).filter(c=>c==='vision'))])+'</span>'+
       mbActionButton(p.model,{primary:!i&&!best,fit:p.fit})+'</div></div>';
   }).join('');
