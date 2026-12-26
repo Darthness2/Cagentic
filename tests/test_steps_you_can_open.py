@@ -121,6 +121,33 @@ def test_a_command_opens_to_what_it_printed_and_nothing_else() -> None:
     assert told("run_bash", {"command": "true"}, quiet, "true")["body"] == {"command": "true"}
 
 
+@pytest.mark.parametrize(
+    ("tool", "args", "answer", "drawn"),
+    [
+        ("web_fetch", {"url": "https://a.test/b"}, "Bread\nhttps://a.test/b\n\n# Flour", True),
+        ("web_fetch", {"view": "source"}, "Bread\nhttps://a.test/b\n\n<h1>Flour</h1>", False),
+        (
+            "web_fetch",
+            {"url": "https://a.test/b.py"},
+            "b.py (12 KB)\nhttps://a.test/b.py\n\n# 1",
+            False,
+        ),
+        ("web_fetch", {}, "ERROR: fetch failed: no such **host**\nTry another.", False),
+        ("web_search", {"query": "bread"}, "- [Bread](https://a.test/b)", False),
+        ("note_get", {"name": "plan"}, "--- plan (/n/plan.md) ---\n# Plan", True),
+        ("skill", {"op": "use", "name": "tidy"}, "OK: these are the steps\n\n1. **Look**", True),
+        ("skill", {"op": "list"}, "- tidy  (yours)\n- pack  (yours)", False),
+        ("skill", {"name": "tidy", "file": "run.sh"}, "# not a heading\nls", False),
+        ("agent_call", {}, "[The helper's answer]\n**B** is best.", True),
+        ("agent_call", {}, "ERROR: the helper failed: it ran out of **steps** and time", False),
+    ],
+)
+def test_what_is_written_like_a_reply_is_drawn_like_one(tool, args, answer, drawn) -> None:
+    """A helper's answer and a page that was read stood there with their "**" and "##"."""
+    body = told(tool, args, answer, "")["body"]
+    assert body["text"] and bool(body.get("markdown")) is drawn
+
+
 def test_a_long_answer_is_cut_and_says_so() -> None:
     step = told("read_file", {"path": "a.txt"}, "a.txt  (1 line)\n" + "x" * (LIMIT + 5))
     assert len(step["body"]["text"]) == LIMIT and step["body"]["more"] == 5

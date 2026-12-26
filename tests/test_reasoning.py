@@ -109,9 +109,10 @@ class TestWebUIReasoning(unittest.TestCase):
         apart from the answer, so markup in an answer is the answer."""
         self.assertNotIn("think(?:ing)?>", self.js)
 
-    def test_reasoning_is_added_as_text_not_markup(self) -> None:
-        """Model output is untrusted; the renderer is careful elsewhere and this must match."""
-        self.assertIn("box._text.appendData(text)", self.js)
+    def test_reasoning_is_drawn_by_the_renderer_that_escapes(self) -> None:
+        """Model output is untrusted. That an <img> in it stays text is shown by the case "thinks"
+        in tests/e2e/test_transcript.py."""
+        self.assertIn("mdBlocks(completeStreamingMarkdown(box._said,done),!done)", self.js)
 
     def test_the_reasoning_block_has_styling(self) -> None:
         css = (_APP_JS.parent / "app.css").read_text(encoding="utf-8")

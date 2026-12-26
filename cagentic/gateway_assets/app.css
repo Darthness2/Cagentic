@@ -517,32 +517,38 @@ body {
    the last block of a reply that is still being written has no space under it to lose. */
 .msg-body { --md-gap: 12px; --md-near: 8px; --md-apart: 20px; --md-part: 28px; --md-point: 6px; }
 :root[data-density="compact"] .msg-body { --md-gap: 8px; --md-near: 6px; --md-apart: 14px; --md-part: 20px; --md-point: 4px; }
-.msg-body { overflow-wrap: break-word; }
+/* The same in a small box: what a model thinks, what a helper answered, a page that was read. */
+.md-small { --md-gap: 8px; --md-near: 4px; --md-apart: 12px; --md-part: 16px; --md-point: 2px; }
+:is(.msg-body, .md-small) { overflow-wrap: break-word; }
 /* `:where` counts for nothing, so of two that fit the later one holds. */
-.msg-body :where(p, ul, ol, h1, h2, h3, h4, h5, h6, blockquote, hr) { margin: 0; }
-.msg-body :where(blockquote, li) > * + * { margin-top: var(--md-near); }
-.msg-body > * + * { margin-top: var(--md-gap); }
-.msg-body > p + :where(ul, ol) { margin-top: var(--md-near); }
-.msg-body > :where(ul, ol, .codeblock, .md-table-wrap, blockquote, hr) + *, .msg-body > * + :where(hr) { margin-top: var(--md-apart); }
-.msg-body > * + :where(h1, h2, h3, h4, h5, h6) { margin-top: var(--md-part); }
-.msg-body > :where(h1, h2, h3, h4, h5, h6) + * { margin-top: var(--md-near); }
-.msg-body :is(h1, h2, h3, h4, h5, h6) { color: var(--text-hi); font-size: 1em; line-height: 1.5; font-weight: 600; }
-.msg-body h1 { font-size: 1.5em; line-height: 1.33; }
-.msg-body h2 { font-size: 1.25em; line-height: 1.4; }
-.msg-body h3 { font-size: 1.0625em; line-height: 1.42; }
+:is(.msg-body, .md-small) :where(p, ul, ol, h1, h2, h3, h4, h5, h6, blockquote, hr) { margin: 0; }
+:is(.msg-body, .md-small) :where(blockquote, li) > * + * { margin-top: var(--md-near); }
+:is(.msg-body, .md-small) > * + * { margin-top: var(--md-gap); }
+:is(.msg-body, .md-small) > p + :where(ul, ol) { margin-top: var(--md-near); }
+:is(.msg-body, .md-small) > :where(ul, ol, .codeblock, .md-table-wrap, blockquote, hr) + *, :is(.msg-body, .md-small) > * + :where(hr) { margin-top: var(--md-apart); }
+:is(.msg-body, .md-small) > * + :where(h1, h2, h3, h4, h5, h6) { margin-top: var(--md-part); }
+:is(.msg-body, .md-small) > :where(h1, h2, h3, h4, h5, h6) + * { margin-top: var(--md-near); }
+:is(.msg-body, .md-small) :is(h1, h2, h3, h4, h5, h6) { color: var(--text-hi); font-size: 1em; line-height: 1.5; font-weight: 600; }
+:is(.msg-body, .md-small) h1 { font-size: 1.5em; line-height: 1.33; }
+:is(.msg-body, .md-small) h2 { font-size: 1.25em; line-height: 1.4; }
+:is(.msg-body, .md-small) h3 { font-size: 1.0625em; line-height: 1.42; }
+.md-small h1 { font-size: 1.25em; }
+.md-small h2 { font-size: 1.125em; }
+.md-small h3 { font-size: 1em; }
 /* Every level of a list moves in by the same step, wide enough for "10.", and its points have air
    between them: when each ran over two lines they melted into one block. */
-.msg-body :is(ul, ol) { padding-left: 1.625em; }
-.msg-body li + li, .msg-body li > :is(ul, ol, .codeblock, .md-table-wrap, blockquote) { margin-top: var(--md-point); }
-.msg-body code { color: var(--accent); background: var(--accent-dim); padding: 1px 5px; border-radius: var(--r-control); font: var(--fs-sm) var(--code); }
-.msg-body strong { color: var(--text-hi); }
+:is(.msg-body, .md-small) :is(ul, ol) { padding-left: 1.625em; }
+:is(.msg-body, .md-small) li + li, :is(.msg-body, .md-small) li > :is(ul, ol, .codeblock, .md-table-wrap, blockquote) { margin-top: var(--md-point); }
+:is(.msg-body, .md-small) code { color: var(--accent); background: var(--accent-dim); padding: 1px 5px; border-radius: var(--r-control); font: var(--fs-sm) var(--code); }
+.md-small code { font-size: var(--fs-xs); }
+:is(.msg-body, .md-small) strong { color: var(--text-hi); }
 /* Underlined at rest: with no brand hue the accent is the text colour, so colour alone no longer
    tells a link from the sentence around it. */
-:is(.msg-body, .tool-view pre, .pn-table, .pn-list, .pn-stat, .pn-alert, .snip) a { color: var(--accent); text-decoration: underline; text-decoration-color: var(--text-dim); text-underline-offset: 3px; }
-:is(.msg-body, .tool-view pre) a:hover { text-decoration-color: currentColor; }
+:is(.msg-body, .md-small, .tool-view pre, .pn-table, .pn-list, .pn-stat, .pn-alert, .snip) a { color: var(--accent); text-decoration: underline; text-decoration-color: var(--text-dim); text-underline-offset: 3px; }
+:is(.msg-body, .md-small, .tool-view pre) a:hover { text-decoration-color: currentColor; }
 /* Secondary, as the app draws them. Accent markers made every list read as a call to action and
    put the loudest colour on the page next to ordinary prose. */
-.msg-body li::marker { color: var(--text-2); font-variant-numeric: tabular-nums; }
+:is(.msg-body, .md-small) li::marker { color: var(--text-2); font-variant-numeric: tabular-nums; }
 /* The caret rides the end of the last line. As a bare ::after on the body it
    was inline content after a block child, so it formed its own anonymous
    block — a whole extra line that existed only while streaming and vanished
@@ -619,8 +625,7 @@ body {
 .think-box > summary::before { content: "\25e6"; }
 .think-box[open] > summary { margin-bottom: var(--s-2); }
 .think-body {
-  font-size: var(--fs-sm); line-height: 1.6; color: var(--text-dim);
-  white-space: pre-wrap; overflow-wrap: anywhere;
+  font-size: var(--fs-sm); line-height: 1.6; color: var(--text-dim); overflow-wrap: anywhere;
 }
 .note-row { font-size: var(--fs-xs); color: var(--text-dim); padding: 3px 0; }
 /* The answers of /help, /models and /diag are lists. They ran together into one paragraph. */
@@ -671,28 +676,28 @@ body {
 }
 .md-table tbody tr:last-child td { border-bottom: 0; }
 .md-table tbody tr:hover { background: var(--surface); }
-.msg-body blockquote {
+:is(.msg-body, .md-small) blockquote {
   padding: 2px 0 2px 12px;
   border-left: 2px solid var(--border-h); color: var(--text-2);
 }
 /* Maths as text. It scrolls by itself: a wide formula must not widen the chat. */
-.msg-body div.tex { overflow-x: auto; text-align: center; font-size: 1.05em; line-height: 1.8; }
-.msg-body span.tex { white-space: nowrap; }
-.msg-body sup, .msg-body sub { font-size: .75em; line-height: 0; }
-.msg-body li.task { list-style: none; }
+:is(.msg-body, .md-small) div.tex { overflow-x: auto; text-align: center; font-size: 1.05em; line-height: 1.8; }
+:is(.msg-body, .md-small) span.tex { white-space: nowrap; }
+:is(.msg-body, .md-small) sup, :is(.msg-body, .md-small) sub { font-size: .75em; line-height: 0; }
+:is(.msg-body, .md-small) li.task { list-style: none; }
 /* The app's own box, not the browser's: that one is grey, because nobody can click it here. */
-.msg-body li.task > input {
+:is(.msg-body, .md-small) li.task > input {
   appearance: none; display: inline-block; position: relative; width: 14px; height: 14px; margin: 0 8px 0 -22px; vertical-align: -1.5px;
   border: 1px solid var(--text-dim); border-radius: calc(var(--r-control) - 2px);
 }
-.msg-body li.task > input:checked { background: var(--accent); border-color: var(--accent); }
-.msg-body li.task > input:checked::after {
+:is(.msg-body, .md-small) li.task > input:checked { background: var(--accent); border-color: var(--accent); }
+:is(.msg-body, .md-small) li.task > input:checked::after {
   content: ''; position: absolute; left: 4px; top: 1px; width: 3px; height: 7px;
   border: solid var(--on-accent); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg);
 }
-.msg-body hr { border: 0; border-top: 1px solid var(--border); }
-.msg-body del { color: var(--text-dim); }
-.msg-body mark { background: var(--surface-2); color: inherit; border-radius: calc(var(--r-control) / 2); padding: 0 2px; }
+:is(.msg-body, .md-small) hr { border: 0; border-top: 1px solid var(--border); }
+:is(.msg-body, .md-small) del { color: var(--text-dim); }
+:is(.msg-body, .md-small) mark { background: var(--surface-2); color: inherit; border-radius: calc(var(--r-control) / 2); padding: 0 2px; }
 .cb-head { user-select: none; }
 .md-img { max-width: 100%; height: auto; border-radius: var(--r-card); margin: 8px 0; border: 1px solid var(--border); display: block; }
 
@@ -3145,8 +3150,16 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .tool-activity.plain .tool-disclosure { display: none; }
 
 .tool-view { margin: var(--s-1) 0 var(--s-2); }
-.tool-view pre { max-height: 260px; margin: 0; padding: 10px 12px; border: 0; background: none; overflow: auto; font: var(--fs-sm)/1.55 var(--code); color: var(--code-fg); }
-.tool-view.prose pre { font-family: var(--ui); white-space: pre-wrap; overflow-wrap: anywhere; }
+.tool-view > :is(pre, .md-small) { max-height: 260px; margin: 0; padding: 10px 12px; border: 0; background: none; overflow: auto; font: var(--fs-sm)/1.55 var(--code); color: var(--code-fg); }
+.tool-view.prose > pre { font-family: var(--ui); white-space: pre-wrap; overflow-wrap: anywhere; }
+.tool-view > .md-small { font-family: var(--reading); line-height: 1.6; }
+/* The box is one for code, whose words have no ground of their own. These stand in sentences. */
+.tool-view > .md-small :not(pre) > code { color: var(--accent); background: var(--accent-dim); font: var(--fs-xs) var(--code); }
+.md-small .codeblock pre { font-size: var(--fs-xs); }
+/* What scrolls in the box stays below the head of the box, and stops at the box's own edge. */
+#log .tool-view > .cb-head { z-index: 2; }
+#log .tool-view > .md-small .cb-head { top: -10px; }
+#log .think-body .cb-head { top: -2px; }
 .tool-view .cmd { color: var(--text); font-weight: 500; white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-view .dm { color: var(--text-dim); }
 .tool-view .step-note { display: block; margin-top: var(--s-2); color: var(--text-dim); font: var(--fs-xs)/1.5 var(--ui); white-space: pre-line; }

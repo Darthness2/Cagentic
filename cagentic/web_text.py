@@ -110,6 +110,7 @@ _SKIP = _words(
     "script style noscript template svg iframe object canvas video audio select button textarea "
     "datalist map"
 )
+_COPY_RX = re.compile(r"copy|clipboard", re.IGNORECASE)
 _BLOCK = _words(
     "address article aside blockquote body caption center dd details dialog div dl dt fieldset "
     "figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr li main menu nav ol p pre "
@@ -151,7 +152,7 @@ class Tree(HTMLParser):
             self._nested += tag == self._skipping
             return
         named = {k: v or "" for k, v in attrs}
-        if tag in _SKIP and not (tag == "template" and "shadowrootmode" in named):
+        if tag in _SKIP and not self._is_read(tag, named):
             self._skipping, self._nested = tag, 1
             self.scripts += tag == "script"
             if tag == "script" and "ld+json" in named.get("type", ""):
@@ -217,6 +218,16 @@ class Tree(HTMLParser):
         elif text:
             self.data.append(text)
         self._skipping, self._data = "", None
+
+    def _is_read(self, tag: str, named: dict[str, str]) -> bool:
+        if tag == "template":
+            return "shadowrootmode" in named
+        # A name in the middle of code that explains itself under the mouse is a button on
+        # nodejs.org and others: "const {  } = ('node:http');" was all a model got to read.
+        node: Node | None = self._at if tag == "button" else None
+        while node is not None and node.tag != "code":
+            node = node.up
+        return node is not None and not _COPY_RX.search(" ".join(named.values()))
 
     def _close(self, tags: Any, stop: frozenset[str]) -> None:
         """End the nearest open element that is one of `tags`, unless one of `stop` is nearer."""

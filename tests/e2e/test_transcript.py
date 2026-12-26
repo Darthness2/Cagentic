@@ -54,6 +54,21 @@ CASES: dict[str, list[tuple]] = {
         ("\n\nNow the notes.\n", "Reading them.", [READ]),
         ("Done.", "They say one and two.", []),
     ],
+    # The way Qwen3.5 and Gemma think.
+    "thinks": [
+        (
+            "A process: <img src=x>\n\n1.  **Analyze the Request:**\n    *   **Options:**\n"
+            "        *   A: 2130 euros\n        *   B: 1890 euros\n\n2.  **Compare:**\n"
+            + "".join(f"    *   *Point {i}* of many\n" for i in range(30)),
+            "Take B.",
+            [],
+        )
+    ],
+    "advice": [("", "**B** is best:\n\n- *240 euros* less\n- in stock, by its o", [])],
+    "helper": [
+        ("", "", [call("agent_call", prompt="case advice", title="Read the offers")]),
+        ("", "Take B.", []),
+    ],
     "silent": [("", "", [READ]), ("", "", [call("list_dir", path=".")]), ("", "Looked.", [])],
     "together": [
         ("", "Three at once.", [READ, call("read_file", path="missing.txt"), READ | {}]),
@@ -694,6 +709,39 @@ def test_a_step_opens_to_what_came_of_it_live_and_after_a_reload(page) -> None:
     page.wait_for_selector(".tool-view", state="hidden")
     reloaded(page)
     assert opened() == live
+
+
+def test_thoughts_are_drawn_like_an_answer(app, page) -> None:
+    """ "1.  **Analyze the Request:**", with all its marks, is how most models think."""
+    app[1].pace = 0.01
+    say(page, "thinks")
+    page.wait_for_selector(".think-box.live")
+    page.click(".think-box > summary")
+    until(lambda: "Point 25 of many" in page.inner_text(".think-body"))
+    # What it is at stays in view, also for whoever opens it now.
+    left = "el => el.scrollTop > 0 && el.scrollHeight - el.scrollTop - el.clientHeight"
+    assert page.eval_on_selector(".think-body", left) < 40
+    finish(page)
+    page.click(".think-box > summary")
+    page.click(".think-box > summary")  # and later it is read from the start
+    until(lambda: page.eval_on_selector(".think-body", "el => el.scrollTop") == 0)
+    assert not set("*#") & set(page.inner_text(".think-body"))
+    assert page.locator(".think-body > ol > li").count() == 2
+    assert page.locator(".think-body li li li").all_inner_texts() == [
+        "A: 2130 euros",
+        "B: 1890 euros",
+    ]
+
+
+def test_what_a_helper_answered_is_drawn_like_an_answer(page) -> None:
+    say(page, "helper")
+    finish(page)
+    for _ in range(2):  # live, and when the chat is opened again
+        page.click(".tool-activity > summary")
+        view = page.locator(".tool-view > .md-small")
+        assert view.locator("p > strong").inner_text() == "B"
+        assert view.locator("li").first.inner_text() == "240 euros less"
+        reloaded(page)
 
 
 def test_each_of_several_steps_opens_by_itself(page) -> None:

@@ -202,6 +202,8 @@ publishes a release.
 - **The model reads the article, not the page's source.** On 61 of 82 news pages we tried it got
   nothing of the article and made its summary up. Long pages are read in parts, PDF and Office files
   too, and a page that is blocked or gone is called that.
+- Code on a page comes whole. On nodejs.org and others the names in it were missing, and the model
+  read `const {  } = ('node:http');`.
 - **Search leaves out the ads and says so when it is blocked.** Without internet both ask whether
   this computer is online, and Stop ends them at once.
 - **Numbers like [1] in an answer lead to their source.**
@@ -298,6 +300,9 @@ publishes a release.
   running and for how long. There were three such lines in three places, and the text went up and
   down with every step.
 - What a model did stands where it did it. All of it was above the first word of the reply.
+- **What a model thinks is as readable as its answer.** Most think in lists and headings now, and
+  all of it stood there as "1.  **Analyze the Request:**", with its marks. A helper's answer, a web
+  page and a note open under their step the same way.
 - **Replies are easier to read:** even distances, lists with air between the points, headings that
   can be told apart, numbers that line up in tables, and no jump when the reply is done.
 - The Copy button of long code stays in view, and a long web address no longer runs out of the

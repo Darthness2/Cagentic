@@ -900,9 +900,14 @@ function rowThinkBox(row){
   let box=thinkBoxOf(row);
   if(!box){
     box=document.createElement('details'); box.className='think-box';
-    box.innerHTML='<summary><svg class="ico sm think-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="think-label">Thought process</span></summary><div class="think-body"></div>';
-    box._text=document.createTextNode(''); box.lastElementChild.appendChild(box._text);
-    box._ms=0; box._from=0; box._ended=0;
+    box.innerHTML='<summary><svg class="ico sm think-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="think-label">Thought process</span></summary><div class="think-body md-small"></div>';
+    box._said=''; box._ms=0; box._from=0; box._ended=0;
+    // Opened while it thinks, it shows what it is at. Later it is read from the start.
+    box.firstElementChild.addEventListener('click',()=>{
+      if(box.open) return;
+      paintThoughts(box);
+      requestAnimationFrame(()=>{ const body=box.lastElementChild; body.scrollTop=box._from?body.scrollHeight:0; });
+    });
     content.insertBefore(box,content.firstChild);
   }
   return box;
@@ -921,13 +926,20 @@ function labelThinkBox(box){
   const label=box.querySelector('.think-label');
   if(label.textContent!==text) label.textContent=text;
 }
+/* Drawn the way an answer is. Most models think in headings, lists and bold words, and all of it
+   stood there as "1.  **Analyze the Request:**", with its marks. */
+function paintThoughts(box){
+  clearTimeout(box._paint); box._paint=0;
+  const body=box.lastElementChild, done=!box._from, follow=box.open&&body.scrollHeight-body.scrollTop-body.clientHeight<24;
+  paintBlocks(body,mdBlocks(completeStreamingMarkdown(box._said,done),!done));
+  if(follow) body.scrollTop=body.scrollHeight;
+}
 function addThinking(row,text,ms){
   const box=text?rowThinkBox(row):null; if(!box) return null;
-  const body=box.lastElementChild, follow=!_drawing&&body.scrollHeight-body.scrollTop-body.clientHeight<24;
-  // A text node: what a model thinks is never read as markup.
-  box._text.appendData(text);
-  box._ms+=ms||0; labelThinkBox(box);
-  if(follow) body.scrollTop=body.scrollHeight;
+  box._said+=text; box._ms+=ms||0; labelThinkBox(box);
+  // Nobody reads along in a closed one: it is drawn when it opens and when the model is done.
+  if(!box._from) paintThoughts(box);
+  else if(box.open&&!box._paint) box._paint=setTimeout(()=>paintThoughts(box),LIVE_PAINT_MS);
   return box;
 }
 function liveThinking(d){
@@ -937,9 +949,9 @@ function liveThinking(d){
   // them in: those were on screen while it streamed and gone in the saved chat.
   if(!more) text=text.replace(/^\s+/,'');
   if(!text) return;
-  if(!more&&old&&old._text.length) text='\n\n'+text;
+  if(!more&&old&&old._said) text='\n\n'+text;
   const row=ensureLiveAssistant(), box=rowThinkBox(row);
-  if(!more&&!live.stepThoughts) live.stepThoughts={length:box._text.length,ms:box._ms};
+  if(!more&&!live.stepThoughts) live.stepThoughts={length:box._said.length,ms:box._ms};
   if(d.reclaim){
     // What this step had shown as its answer was still the model thinking, and so was the
     // time it took.
@@ -958,7 +970,7 @@ function partsBelow(box){ return [...box.parentElement.children].slice([...box.p
 function finishThinking(){
   const box=live.thinkBox; live.thinkBox=null; if(!box||!box._from) return;
   box._ended=clock(); box._ms+=Math.max(1,box._ended-box._from); box._from=0;
-  box._text.data=box._text.data.trimEnd();
+  box._said=box._said.trimEnd(); paintThoughts(box);
   box.classList.remove('live'); labelThinkBox(box);
 }
 // The plan of a reply, above the text it came with. One per reply, like the gateway's: a model
@@ -2393,13 +2405,14 @@ function stepView(d){
     box.dataset.raw=d.text;
     acts.insertAdjacentHTML('beforeend','<button type="button" class="cb-copy" title="Copy"><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>');
   }
-  const pre=d.diff?changeView(d.diff).view:document.createElement('pre'), say=(text,cls)=>{
+  const pre=d.diff?changeView(d.diff).view:document.createElement(d.markdown?'div':'pre'), say=(text,cls)=>{
     const s=document.createElement('span'); if(cls) s.className=cls; s.textContent=text; pre.append(s);
   };
   if(!d.diff){
     pre.tabIndex=0; pre.setAttribute('aria-label',name);
     if(d.command) say('$ '+d.command+'\n','cmd');
-    if(d.text) linked(pre,d.text+(d.more||d.note?'\n':'')); else if(d.command) say('It printed nothing.\n','dm');
+    if(d.markdown){ pre.className='md-small'; pre.innerHTML=md(d.text||''); }
+    else if(d.text) linked(pre,d.text+(d.more||d.note?'\n':'')); else if(d.command) say('It printed nothing.\n','dm');
     else if(d.path) say('The file is empty.','dm');
   }
   if(d.more) say('\u2026 and '+d.more.toLocaleString('en')+' more characters','step-note');
@@ -3130,7 +3143,7 @@ function dropStep(){
   live.retrying=false; finishThinking(); dropLiveBody();
   const row=live.row, box=row&&thinkBoxOf(row), before=live.stepThoughts; live.stepThoughts=null;
   if(box&&before){
-    box._text.data=box._text.data.slice(0,before.length); box._ms=before.ms;
+    box._said=box._said.slice(0,before.length); paintThoughts(box); box._ms=before.ms;
     if(before.length) labelThinkBox(box); else box.remove();
   }
   if(row&&[...row.querySelector('.assistant-content').children].every(el=>el.matches('.msg-actions,.thinking-row'))){ row.remove(); live.row=null; keepThinkingLast(); }
