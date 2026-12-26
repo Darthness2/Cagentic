@@ -20,6 +20,8 @@ What a Mac person expects from a resident app, and where each lives:
 - a message in the corner of the screen comes from Cagentic, and a click on it opens Cagentic
   (`notify`);
 - the Mac doesn't fall asleep in the middle of a download (`stay_awake`);
+- Undo and Redo in Edit, a Window menu (Cmd+M), and a right click that offers Copy, Paste and
+  better spellings, all of which pywebview leaves out (`install_menus`);
 - the `cagentic` terminal command, which a drag-to-Applications install has no installer step
   to set up: a link in /usr/local/bin into the app, made once on request after macOS's own
   administrator prompt. Being a link, every app update moves the command with it.
@@ -49,6 +51,7 @@ CLI_NAME = "cagentic-cli"  # beside the app's own executable in Contents/MacOS (
 
 _hooks: dict[str, Callable[[], None]] = {}
 _category: Any = None
+_menus = False
 
 
 # ---------------------------------------------------------------------------- the bundle ----
@@ -368,6 +371,118 @@ def install_app_hooks(
     except Exception:
         _log.warning("could not install the macOS app hooks", exc_info=True)
         return False
+
+
+# What WebKit's menu for a right click offers and this window has no use for. Most of it leads away
+# from the app's one page, and nothing but another start leads back. Its other entries stay, the
+# ones without a name too: those are for text, like cutting or a word spelled better.
+NOT_IN_THE_MENU = frozenset(
+    f"WKMenuItemIdentifier{name}"
+    for name in (
+        "GoBack GoForward Reload InspectElement OpenLink OpenLinkInNewWindow OpenFrameInNewWindow "
+        "OpenImageInNewWindow OpenMediaInNewWindow DownloadLinkedFile DownloadImage DownloadMedia"
+    ).split()
+)
+
+
+def install_menus() -> bool:
+    """What a Mac app's menus have and pywebview's don't, before webview.start().
+
+    Its Edit menu knows no Undo and no Redo, there is no Window menu, so Cmd+M did nothing, and a
+    right click opened nothing at all: no Copy, no Paste, no spelling. False when pywebview isn't
+    what this expects.
+    """
+    global _menus
+    if _menus:
+        return True
+    try:
+        import objc
+        from webview.platforms import cocoa
+
+        view, page = cocoa.BrowserView, cocoa.BrowserView.WebKitHost
+        build = view._recreate_menus
+
+        def _recreate_menus(self: Any, *args: Any) -> Any:
+            menu = build(self, *args)
+            try:
+                _complete_menus(menu, view.app)
+            except Exception:
+                _log.warning("the menus stay as pywebview makes them", exc_info=True)
+            return menu
+
+        @objc.typedSelector(b"v@:@@")
+        def willOpenMenu_withEvent_(self: Any, menu: Any, event: Any) -> None:
+            if not cocoa._state["debug"]:
+                _right_click(menu)
+
+        objc.classAddMethods(page, [willOpenMenu_withEvent_])
+        view._recreate_menus = _recreate_menus
+        _menus = True
+        return True
+    except Exception:
+        _log.warning("could not install the macOS menus", exc_info=True)
+        return False
+
+
+def _items(menu: Any) -> list[Any]:
+    return [menu.itemAtIndex_(i) for i in range(menu.numberOfItems())]
+
+
+def _complete_menus(main: Any, app: Any) -> None:
+    from AppKit import NSMenu, NSMenuItem
+
+    for item in _items(main):
+        edit = item.submenu()
+        keys = {str(entry.keyEquivalent()) for entry in _items(edit)} if edit is not None else set()
+        if "v" in keys and "z" not in keys:
+            for at, (title, action, key) in enumerate(
+                (("Undo", "undo:", "z"), ("Redo", "redo:", "Z"))
+            ):
+                edit.insertItemWithTitle_action_keyEquivalent_atIndex_(title, action, key, at)
+            edit.insertItem_atIndex_(NSMenuItem.separatorItem(), 2)
+    window = NSMenu.alloc().initWithTitle_("Window")
+    for title, action, key in (
+        ("Minimize", "performMiniaturize:", "m"),
+        ("Zoom", "performZoom:", ""),
+        ("Close Window", "performClose:", "w"),
+    ):
+        window.addItemWithTitle_action_keyEquivalent_(title, action, key)
+    main.addItemWithTitle_action_keyEquivalent_("Window", None, "").setSubmenu_(window)
+    app.setWindowsMenu_(window)  # macOS adds its own there, like the places on the screen
+
+
+def _right_click(menu: Any) -> None:
+    """Take out what doesn't fit, in the place where pywebview takes out everything."""
+    from .desktop_windows import menu_leaves_out
+
+    try:
+        entries = [
+            (str(item.identifier() or ""), "Separator" if item.isSeparatorItem() else "")
+            for item in _items(menu)
+        ]
+        for i in reversed(menu_leaves_out(entries, lambda name: name not in NOT_IN_THE_MENU)):
+            menu.removeItemAtIndex_(i)
+    except Exception:
+        _log.warning("no menu for a right click", exc_info=True)
+        menu.removeAllItems()
+
+
+def set_zoom(zoom: float) -> bool:
+    """How large the page is, as Cmd and + change it in a browser."""
+    try:
+        from webview.platforms import cocoa
+
+        pages = [view.webview for view in list(cocoa.BrowserView.instances.values())]
+    except Exception:
+        _log.warning("could not change the size of the page", exc_info=True)
+        return False
+
+    def apply() -> None:
+        for page in pages:
+            page.setPageZoom_(zoom)
+
+    on_main_thread(apply)
+    return bool(pages)
 
 
 def _call(name: str) -> None:

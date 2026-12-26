@@ -197,3 +197,16 @@ def test_the_zoom_keys_reach_the_window(pg):
     pg.keyboard.type("1-0=1")
     pg.keyboard.press("Control+Alt+0")  # AltGr writes a sign on many keyboards
     assert called(pg) == [] and pg.input_value("#input").startswith("1-0=1")
+
+
+def test_the_zoom_keys_on_a_mac_are_with_cmd(pg):
+    pg.add_init_script("Object.defineProperty(navigator, 'platform', {get: () => 'MacIntel'})")
+    pg.reload()
+    pg.wait_for_selector("#input:enabled")
+    pg.evaluate(desktop._asset_path("update.js").read_text(encoding="utf-8"))
+    pg.click("#input")
+    for key, step in (("Meta+Equal", 1), ("Meta+Minus", -1), ("Meta+0", 0)):
+        pg.keyboard.press(key)
+        assert called(pg) == [["zoom", step]]
+    pg.keyboard.press("Control+Minus")
+    assert called(pg) == []

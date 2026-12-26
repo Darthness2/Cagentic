@@ -1075,6 +1075,10 @@ class DesktopApp:
         native = getattr(self.window, "native", None)
         if sys.platform == "win32" and native is not None:
             desktop_windows.set_up_page(native, self._zoom(), self._page_lost)
+        elif sys.platform == "darwin" and self._zoom() != 1.0:
+            from . import desktop_macos
+
+            desktop_macos.set_zoom(self._zoom())
 
     def on_engine(self, renderer: str) -> bool:
         """Whether to open the window with what pywebview found to show it with.
@@ -1122,10 +1126,16 @@ class DesktopApp:
         return zoom if zoom in desktop_windows.ZOOMS else 1.0
 
     def zoom(self, step: int) -> int | None:
-        if sys.platform != "win32":
-            return None
         zoom = desktop_windows.next_zoom(self._zoom(), step)
-        if not desktop_windows.set_zoom(self.window.native, zoom):
+        if sys.platform == "win32":
+            done = desktop_windows.set_zoom(self.window.native, zoom)
+        elif sys.platform == "darwin":
+            from . import desktop_macos
+
+            done = desktop_macos.set_zoom(zoom)
+        else:
+            done = False
+        if not done:
             return None
         self._keep(zoom=zoom)
         return round(zoom * 100)
@@ -1885,6 +1895,8 @@ def self_test() -> int:
 
             if not desktop_macos.install_app_hooks(on_quit=lambda: None, on_reopen=lambda: None):
                 failures.append("the macOS app hooks (Cmd+Q, Dock reopen) did not install")
+            if not desktop_macos.install_menus():
+                failures.append("the Mac's menus (Undo, Window, a right click) did not install")
         except Exception as exc:
             failures.append(f"pywebview's Cocoa backend unavailable: {exc}")
         try:
@@ -2098,6 +2110,7 @@ def main(argv: list[str] | None = None) -> int:
         desktop_macos.install_app_hooks(
             on_quit=app.quit, on_reopen=app.bring_forward, on_session_end=app.end_with_the_session
         )
+        desktop_macos.install_menus()
         if app._window_hidden:
             desktop_macos.set_dock_visible(False)
 

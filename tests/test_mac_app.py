@@ -331,6 +331,183 @@ def test_a_logout_is_not_held_up_and_cmd_q_still_quits_in_order(monkeypatch):
 def test_the_app_hooks_install_on_a_real_mac():
     pytest.importorskip("webview")
     assert desktop_macos.install_app_hooks(on_quit=lambda: None, on_reopen=lambda: None)
+    assert desktop_macos.install_menus()
+
+
+class _Item:
+    def __init__(self, title="", action=None, key="", name=None, line=False) -> None:
+        self.title, self.does, self.key, self.name, self.line = title, action, key, name, line
+        self.below: _Menu | None = None
+
+    separatorItem = classmethod(lambda cls: cls(line=True))
+    keyEquivalent = lambda self: self.key  # noqa: E731
+    identifier = lambda self: self.name  # noqa: E731
+    isSeparatorItem = lambda self: self.line  # noqa: E731
+    submenu = lambda self: self.below  # noqa: E731
+
+    def setSubmenu_(self, menu: _Menu) -> None:
+        self.below = menu
+
+
+class _Menu:
+    """The part of AppKit's NSMenu that the app uses."""
+
+    def __init__(self, title: str = "", *items: _Item) -> None:
+        self.title, self.items = title, list(items)
+
+    alloc = classmethod(lambda cls: cls())
+    numberOfItems = lambda self: len(self.items)  # noqa: E731
+    itemAtIndex_ = lambda self, i: self.items[i]  # noqa: E731
+    removeAllItems = lambda self: self.items.clear()  # noqa: E731
+
+    def initWithTitle_(self, title: str) -> _Menu:
+        self.title = title
+        return self
+
+    def insertItem_atIndex_(self, item: _Item, at: int) -> None:
+        self.items.insert(at, item)
+
+    def insertItemWithTitle_action_keyEquivalent_atIndex_(self, title, action, key, at) -> _Item:
+        self.items.insert(at, item := _Item(title, action, key))
+        return item
+
+    def addItemWithTitle_action_keyEquivalent_(self, title, action, key) -> _Item:
+        return self.insertItemWithTitle_action_keyEquivalent_atIndex_(
+            title, action, key, len(self.items)
+        )
+
+    def removeItemAtIndex_(self, at: int) -> None:
+        del self.items[at]
+
+    def says(self) -> list[tuple[str, str]]:
+        return [("-", "") if i.line else (i.title, i.key) for i in self.items]
+
+
+@pytest.fixture
+def cocoa(monkeypatch):
+    """pywebview's Mac side, as far as its menus go."""
+
+    class WebKitHost:
+        def willOpenMenu_withEvent_(self, menu, event) -> None:
+            menu.removeAllItems()
+
+    class BrowserView:
+        app = SimpleNamespace(setWindowsMenu_=lambda menu: None)
+        instances: dict = {}
+
+        def _recreate_menus(self, user_menu):
+            main = _Menu()
+            for title, *entries in (
+                ("", ("Quit", "terminate:", "q")),
+                ("Edit", ("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v")),
+                ("View", ("Enter Fullscreen", "toggleFullScreen:", "f")),
+            ):
+                item = main.addItemWithTitle_action_keyEquivalent_(title, None, "")
+                item.setSubmenu_(_Menu(title, *(_Item(*entry) for entry in entries)))
+            return main
+
+    BrowserView.WebKitHost = WebKitHost
+    fake = SimpleNamespace(BrowserView=BrowserView, _state={"debug": False})
+    objc = type(sys)("objc")
+    objc.typedSelector = lambda signature: lambda method: method
+    objc.classAddMethods = lambda cls, methods: [setattr(cls, m.__name__, m) for m in methods]
+    appkit = type(sys)("AppKit")
+    appkit.NSMenu, appkit.NSMenuItem = _Menu, _Item
+    platforms = type(sys)("webview.platforms")
+    platforms.cocoa = fake
+    for name, module in (
+        ("objc", objc),
+        ("AppKit", appkit),
+        ("webview", type(sys)("webview")),
+        ("webview.platforms", platforms),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(desktop_macos, "_menus", False)
+    monkeypatch.setattr(desktop_macos, "on_main_thread", lambda do, *args: do(*args))
+    return fake
+
+
+def test_the_menus_have_what_every_mac_app_has(cocoa):
+    """No Undo and no Redo in Edit, and no Window menu: Cmd+M did nothing."""
+    windows: list[_Menu] = []
+    cocoa.BrowserView.app.setWindowsMenu_ = windows.append
+    assert (
+        desktop_macos.install_menus() and desktop_macos.install_menus()
+    )  # the second does nothing
+    main = cocoa.BrowserView()._recreate_menus([])
+    _, edit, view, window = (item.submenu() for item in main.items)
+    assert edit.says() == [
+        ("Undo", "z"),
+        ("Redo", "Z"),
+        ("-", ""),
+        ("Cut", "x"),
+        ("Copy", "c"),
+        ("Paste", "v"),
+    ]
+    assert view.says() == [("Enter Fullscreen", "f")]
+    assert window.says() == [("Minimize", "m"), ("Zoom", ""), ("Close Window", "w")]
+    assert windows == [window]
+
+
+def test_menus_that_cannot_be_changed_stay_as_they_are(cocoa, monkeypatch):
+    monkeypatch.setattr(_Menu, "initWithTitle_", None)
+    assert desktop_macos.install_menus()
+    main = cocoa.BrowserView()._recreate_menus([])
+    assert [item.title for item in main.items] == ["", "Edit", "View"]
+    monkeypatch.setattr(desktop_macos, "_menus", False)
+    del cocoa.BrowserView.WebKitHost  # another pywebview
+    assert not desktop_macos.install_menus()
+
+
+def test_a_right_click_offers_what_fits_the_window(cocoa):
+    """It opened nothing at all: no Copy, no Paste, no word spelled better."""
+
+    def menu(*names: str) -> _Menu:
+        return _Menu(
+            "",
+            *(
+                _Item(line=True)
+                if name == "-"
+                else _Item(name, name=None if name[0].islower() else f"WKMenuItemIdentifier{name}")
+                for name in names
+            ),
+        )
+
+    assert desktop_macos.install_menus()
+    page = cocoa.BrowserView.WebKitHost()
+    for offered, stays in (
+        (["Reload"], []),
+        (["GoBack", "Reload", "-", "InspectElement"], []),
+        (["LookUp", "-", "SearchWeb", "-", "Copy", "-", "ShareMenu"], None),
+        (["better", "-", "cut", "Copy", "Paste", "-", "SpeechMenu"], None),
+        (["OpenLink", "OpenLinkInNewWindow", "DownloadLinkedFile", "-", "CopyLink"], ["CopyLink"]),
+        (["OpenImageInNewWindow", "DownloadImage", "CopyImage", "-", "Reload"], ["CopyImage"]),
+    ):
+        shown = menu(*offered)
+        page.willOpenMenu_withEvent_(shown, None)
+        assert [i.title or "-" for i in shown.items] == (offered if stays is None else stays)
+    shown = menu("Copy")
+    shown.itemAtIndex_ = None
+    page.willOpenMenu_withEvent_(shown, None)
+    assert not shown.items, "rather none than one that leads away from the app"
+    cocoa._state["debug"] = True
+    shown = menu("Reload", "InspectElement")
+    page.willOpenMenu_withEvent_(shown, None)
+    assert len(shown.items) == 2
+
+
+def test_the_size_of_the_page_changes_on_a_mac_too(cocoa, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    sizes: list[float] = []
+    app = desktop.DesktopApp(Path("app.log"))
+    assert app.zoom(1) is None, "there is no window yet"
+    page = SimpleNamespace(webview=SimpleNamespace(setPageZoom_=sizes.append))
+    cocoa.BrowserView.instances["master"] = page
+    app._set_up_page()
+    assert sizes == [], "as large as it is"
+    assert [app.zoom(1), app.zoom(1), app.zoom(-1)] == [110, 125, 110]
+    app._set_up_page()  # the next start
+    assert sizes == [1.1, 1.25, 1.1, 1.1]
 
 
 # ------------------------------------------------- the page's script policy on the Mac -----

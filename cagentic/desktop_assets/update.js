@@ -358,7 +358,9 @@
     window.addEventListener(kind, function (e) { if (e.button > 2) e.preventDefault(); }, true);
   });
 
-  // A browser's keys are off in this window on Windows, and these with them.
+  // A browser's keys are off in this window on Windows, and these with them. A Mac's window never
+  // had them; there it is Cmd.
+  var mac = /Mac/.test(navigator.platform);
   function zoom(step) {
     var a = api();
     if (!a || !a.zoom) return;
@@ -368,7 +370,7 @@
   }
   window.addEventListener('keydown', function (e) {
     var step = { '+': 1, '=': 1, '-': -1, _: -1, '0': 0 }[e.key];
-    if (step === undefined || !e.ctrlKey || e.altKey) return; // Alt with it is AltGr, for a sign
+    if (step === undefined || !(mac ? e.metaKey : e.ctrlKey) || e.altKey) return; // Alt: AltGr, a sign
     e.preventDefault();
     zoom(step);
   });
