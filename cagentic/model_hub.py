@@ -277,7 +277,7 @@ def _hf_ask(url: str, params: Any = None) -> requests.Response:
     from . import __version__
 
     try:
-        r = requests.get(
+        r = hang_up.get(
             url,
             params=params,
             timeout=_HF_TIMEOUT,
@@ -1583,7 +1583,7 @@ def _file_head(repo: str, path: str) -> bytes:
     url = f"{HF_API.removesuffix('/api')}/{repo}/resolve/main/{quote(path)}"
     headers = {"User-Agent": f"cagentic/{__version__}", "Range": "bytes=0-65535"}
     try:
-        with requests.get(url, headers=headers, timeout=_HF_TIMEOUT, stream=True) as r:
+        with hang_up.get(url, headers=headers, timeout=_HF_TIMEOUT, stream=True) as r:
             return next(r.iter_content(65536), b"") if r.status_code == 206 else b""
     except requests.RequestException as exc:
         raise HubError("Couldn't reach Hugging Face. Check your internet connection.") from exc

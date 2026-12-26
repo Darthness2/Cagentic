@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from cagentic import inbox, integrations
 from cagentic.engine import QueryEngine, fetch_system_prompt_parts
 from cagentic.project_scope import instruction_files
 from cagentic.state import AppState
@@ -173,9 +174,30 @@ def test_what_is_switched_off_is_said_instead_of_promised():
     assert "Settings > Tools" in text and "Never say you did it" in text
     without = prompt_for(set(DEFAULT_GROUPS) - {"reminders"})
     assert "Switched off right now: keeping notes, setting reminders" in without
-    everything = prompt_for(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS))
+    # "What are my open pull requests?" with GitHub off, as it is at first, got made up ones.
+    without = prompt_for(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS))
+    assert "Switched off right now: reading and opening issues" in without
+    everything = prompt_for(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS) | {"github"})
     assert "Switched off right now" not in everything
     assert "setting reminders" in everything
+
+
+def test_a_calendar_that_is_connected_is_not_asked_for_again(tmp_path, monkeypatch):
+    """A small model said "connect your calendar first" to somebody who had: it was only told
+    where that is done."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    text = prompt_for({"life"})
+    assert "connects their own calendar or mailbox in the app" in text
+    assert "is connected:" not in text
+    integrations.create_connection("Home", "ical", "https://calendar.example/private-1.ics")
+    text = prompt_for({"life"})
+    assert "Their calendar is connected: calendar_event_list has its events." in text
+    assert "mailbox is connected" not in text and "private-1" not in text
+    inbox.create_email_connection("Mail", "imap.example.com", "ada@example.com", "pass word")
+    text = prompt_for({"life"})
+    assert "Their mailbox is connected: inbox_list has the unread mail." in text
+    assert "connects others in the app" in text and "instead of asking" in text
+    assert "ada@example.com" not in text
 
 
 # -- a model that reads little at once ---------------------------------------

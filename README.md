@@ -18,7 +18,7 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
   you). The protocol revision is negotiated, falling back for older servers.
 - **Controls your browser** — a companion Chrome extension lets Cagentic read pages, open tabs, click links, and fill forms in your actual browser.
 - **Desktop app, and the gateway** — the full assistant in its own window, with tool approvals shown right in the conversation. While it runs (window open or in the tray) it is also the gateway the Chrome extension's side panel and paired phones connect to.
-- **Rich answers in the tab** — the assistant can draw bar/line/pie charts, tables, stat blocks and progress bars in a responsive output workspace instead of dumping an ASCII table into the chat.
+- **Charts and cards in the answer** — bar, line and pie charts, tables, key numbers, progress bars and the weather are drawn in the reply, where they belong, instead of as an ASCII table.
 - **Personal OS data** — goals, calendar events, deadlines, a unified inbox and scheduled AI routines are stored locally and available to the assistant as tools (the `life` group). Ask for them in chat; there is no separate dashboard to keep in sync.
 - **Conversations persist** — sessions auto-save to `~/.config/cagentic/sessions/`. `/resume` to come back to one.
 - **Background jobs** — slow shell commands run in the background; their output gets injected back into the conversation when they finish.
@@ -32,9 +32,11 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
 - **Lifecycle hooks** — deterministic scripts that run on agent events, declared
   under `"hooks"` in `config.json`. A `PreToolUse` handler exiting 2 blocks the
   call outright (it beats `/yolo`); exit 1 allows it with a note; exit 0 allows,
-  and anything the handler prints on stdout reaches the model as context. A hook
-  that crashes, hangs or is missing fails open — it can never be the reason the
-  agent stops working. `/hooks` shows what's configured.
+  and anything the handler prints on stdout reaches the model as context. A handler
+  runs in the chat's folder; one written for Claude Code works as it is, with its
+  `matcher`. A hook that crashes, hangs or is missing fails open — it can never be
+  the reason the agent stops working — and the chat says so. `/hooks` shows what's
+  configured, and what in it never runs.
 - **Project settings** — a repo can check in `.cagentic/settings.json` with its own
   `permissions`, `tool_groups` and `model`; `.cagentic/commands/*.md` become slash
   commands and `.cagentic/skills/*.md` become skills, both shadowing your personal
@@ -298,7 +300,8 @@ A server starts when it is first needed. With `npx` or `uvx` in front, the first
 | `/rename <title>` | rename the current conversation |
 | `/delete <id>` | delete a saved conversation |
 | `/clear` | wipe history (keeps the saved session) |
-| `/retry` | re-run your last message |
+| `/retry` | write the last reply anew; the earlier one is kept, and the app shows both |
+| `/background [stop <n>\|all]` | what is still at work in the background, and end it |
 | `/quit` | leave |
 
 ### Files
@@ -315,7 +318,7 @@ A server starts when it is first needed. With `npx` or `uvx` in front, the first
 | `/groups [enable\|disable <name>]` | manage which tool groups are sent (default: files, web, mcp, shell, tasks, interaction, planning, system, coding, workspace, git, subagent, memory, reminders, widgets; opt-in: life, browser, notes, teams, github) |
 | `/plan on\|off` | read-only mode |
 | `/effort low\|medium\|high` | how hard the model works per turn |
-| `/todo [add <text>\|done <n>\|clear]` | manage the per-session todo list |
+| `/todo [add <text>\|done <n>\|clear]` | the checklist of this chat |
 | `/yolo [on\|off]` | act without asking first |
 
 ### System
@@ -453,6 +456,10 @@ their edit counts, and `/rewind <n>` undoes turn n **and everything after it** �
 files *and* conversation, so the model's history matches what's on disk again.
 It refuses if you've edited a file yourself since Cagentic wrote it.
 
+In the app, open the step that changed a file and click **Undo** above the change.
+The newest change of a file goes first, a file you have edited since is left as it
+is, and the model is told. Undo is there until you quit Cagentic.
+
 ### Personal OS in chat
 
 The gateway is a chat surface, not a dashboard — there are no separate
@@ -463,8 +470,10 @@ same local data through the `inbox_*`, `calendar_event_*`, `goal_*`,
 bridge to services such as Notion, Drive, and Slack.
 
 When an answer is easier to read as a picture, the assistant calls
-`show_widget` and the result opens in a responsive workspace beside the chat —
-bar, line and pie charts, tables, stat blocks, progress bars, metrics, and alerts.
+`show_widget` and the card stands in the answer, where it was asked for: bar, line
+and pie charts, tables, key numbers, progress bars, the weather and more.
+
+Your own calendars and mailboxes are connected in **Settings > Tools**, under "Calendar and goals": **Add a calendar** and **Add a mailbox** say what each provider wants, read once to see whether it works, and show afterwards when each was read last. A password or a private address typed there doesn't end up in a chat.
 
 Calendars can synchronize directly:
 
@@ -475,7 +484,7 @@ Calendar connections can refresh automatically in the background. Connector cred
 
 The unified inbox combines manual capture with standards-based IMAP ingestion. Email sync imports unread message headers—sender, subject, date, message ID, and size metadata—without downloading message bodies or attachments. Read, done, archived, priority, and snooze state remain local and survive provider refreshes.
 
-Routines do something by themselves at set times. Ask for one in a chat: "every weekday at 8, plan my day", "every Monday at 9, give me the news about space". The result comes as a notification and is kept in a chat of the routine's own, so you can answer it. Making them is part of "Goals and calendar" in **Settings > Tools**, which is off until you turn it on. **Settings > Notifications** lists them, with when each runs next, how the last run went, and buttons to run it now, stop it, switch it off or delete it.
+Routines do something by themselves at set times. Ask for one in a chat: "every weekday at 8, plan my day", "every Monday at 9, give me the news about space". The result comes as a notification and is kept in a chat of the routine's own, so you can answer it. Making them is part of "Calendar and goals" in **Settings > Tools**, which is off until you turn it on. **Settings > Notifications** lists them, with when each runs next, how the last run went, and buttons to run it now, stop it, switch it off or delete it.
 
 - A routine runs unattended, so it has a fixed set of tools: it reads your goals, calendar, inbox, reminders, notes and chats, and may only *add* (save or append a note, add a reminder, block calendar time, capture an inbox item). No deletes or overwrites, no shell, files, browser, MCP or routine edits, and your yolo and approval settings are not inherited. What it changed is listed in the result. To give routines more, list extra tool names under `proactive.routine_tools` in `config.json`; those run without asking.
 - One that needs the internet gets web search and web pages *instead of* all that. It is shown nothing of yours, because a page it reads could tell it to send that somewhere. Creating one always asks you first.

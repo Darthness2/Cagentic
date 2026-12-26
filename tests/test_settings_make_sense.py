@@ -14,19 +14,24 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 import types
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 import requests
+from imap_stand_in import MailServer, mail
 
 from cagentic import (
     browser,
     config,
     desktop,
     github,
+    inbox,
     paired_devices,
+    personal_os,
     sessions,
     storage,
     workspaces,
@@ -512,19 +517,125 @@ def test_a_server_is_added_where_it_is_switched_on(make_gateway, tmp_path):
         gw.agent.state.mcp.shutdown()
 
 
-def test_only_this_computer_can_be_told_to_start_a_server(make_gateway):
-    """A server is a program. A paired phone, or whoever holds its key, mustn't get to name one."""
+@pytest.fixture
+def calendar_address():
+    """The private address of a calendar, on this computer."""
+    text = (
+        "BEGIN:VCALENDAR\r\nX-WR-CALNAME:Work\r\nBEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Dentist\r\n"
+        "DTSTART;VALUE=DATE:20270104\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+
+    class Feed(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200 if self.path == "/private-5f3a/basic.ics" else 404)
+            self.end_headers()
+            self.wfile.write(text.encode())
+
+        def log_message(self, *_said):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Feed)
+    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}/private-5f3a/basic.ics"
+    server.shutdown()
+    server.server_close()
+
+
+def _accounts(said: dict, *secrets: str) -> dict[str, dict]:
+    assert not said.get("error"), said
+    assert not [one for one in secrets if one in json.dumps(said)], "no password goes to the page"
+    return {one["name"]: one for one in said["connections"]["life"]["all"]}
+
+
+def test_a_calendar_is_connected_where_it_is_switched_on(make_gateway, calendar_address):
+    """The only way was to paste the private address into a chat, where it stays, and where a model
+    in the cloud reads it."""
+    gw = make_gateway()
+    assert gw.connections()["life"] == {}
+    gw.update_settings({"tool_groups": {"life": True}})
+    assert gw.connections()["life"] == {"all": []}
+    add = {"do": "add", "kind": "calendar", "address": calendar_address.replace("5f3a", "old")}
+    assert "no calendar at this address" in gw.change_account(add)["error"]
+    assert gw.connections()["life"] == {"all": []}, "what can't be read isn't kept"
+
+    work = _accounts(gw.change_account({**add, "address": calendar_address}), "5f3a")["Work"]
+    assert work["said"].startswith("1 event, read today at ")
+    assert [event["title"] for event in personal_os.list_events()] == ["Dentist"]
+    assert _accounts(gw.change_account({"do": "read", "kind": "calendar", "id": work["id"]}))
+    assert (
+        _accounts(gw.change_account({"do": "remove", "kind": "calendar", "id": work["id"]})) == {}
+    )
+    assert personal_os.list_events() == []
+    assert "error" in gw.change_account({})
+
+
+def test_a_mailbox_is_connected_where_it_is_switched_on(make_gateway):
+    gw = make_gateway()
+    gw.update_settings({"tool_groups": {"life": True}})
+    with MailServer() as server:
+        server.folders["INBOX"] = [mail(1, "Invoice")]
+        add = {"do": "add", "kind": "mailbox", "address": "me@example.test"}
+        add["host"] = f"127.0.0.1:{server.port}"
+        assert "was not accepted" in gw.change_account({**add, "password": "typo"})["error"]
+        secrets = ("app-password", "new-one")
+        said = _accounts(gw.change_account({**add, "password": "app-password"}), *secrets)
+        mine = said["me@example.test"]
+        assert mine["said"].startswith("1 unread, checked today at ") and not mine["refused"]
+
+        server.people["me@example.test"] = "new-one"
+        there = {"kind": "mailbox", "id": mine["id"]}
+        said = _accounts(gw.change_account({"do": "read", **there}), *secrets)
+        assert said["me@example.test"]["refused"]
+        assert "type the new one here." in said["me@example.test"]["said"], "and there is the field"
+        for wrong in ("typo", " "):
+            assert "error" in gw.change_account({"do": "password", **there, "password": wrong})
+        change = {"do": "password", **there, "password": "new-one"}
+        said = _accounts(gw.change_account(change), *secrets)
+        assert said["me@example.test"]["said"].startswith("1 unread")
+        assert not said["me@example.test"]["refused"]
+
+        assert len(inbox.list_items()) == 1
+        assert _accounts(gw.change_account({"do": "remove", **there})) == {}
+        assert inbox.list_items() == []
+
+
+def test_cancel_ends_the_connecting(make_gateway):
+    gw = make_gateway()
+    gw.update_settings({"tool_groups": {"life": True}})
+    with MailServer() as server:
+        server.silent = True
+        add = {"do": "add", "kind": "mailbox", "address": "me@example.test"}
+        add |= {"host": f"127.0.0.1:{server.port}", "password": "app-password"}
+        said: list[dict] = []
+        waits = threading.Thread(target=lambda: said.append(gw.change_account(add)))
+        waits.start()
+        time.sleep(0.3)
+        gw.change_account({"do": "stop"})
+        waits.join(3)
+        assert not waits.is_alive() and "error" in said[0]
+        assert gw.connections()["life"] == {"all": []}
+
+
+@pytest.mark.parametrize(
+    ("path", "change"),
+    [
+        ("/api/servers", {"do": "add", "text": '{"x": {"command": "calc"}}'}),
+        ("/api/accounts", {"do": "stop"}),
+    ],
+)
+def test_only_this_computer_can_be_told_what_to_connect(make_gateway, path, change):
+    """A server is a program. A paired phone, or whoever holds its key, mustn't get to name one,
+    and a password is given at the computer."""
     gw = make_gateway()
     gw.port = gw.requested_port = 18975
     assert gw.start()
     try:
         phone, _device = paired_devices.pair("phone")
-        add = {"do": "add", "text": '{"x": {"command": "calc"}}'}
 
         def ask(token: str) -> requests.Response:
             headers = {"X-Cagentic-Token": token}
-            url = f"http://127.0.0.1:{gw.port}/api/servers"
-            return requests.post(url, json=add, headers=headers, timeout=5)
+            url = f"http://127.0.0.1:{gw.port}{path}"
+            return requests.post(url, json=change, headers=headers, timeout=5)
 
         assert ask("wrong").status_code == 403
         refused = ask(phone)

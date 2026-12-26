@@ -124,6 +124,7 @@ class RoutineRun:
     text: str = ""
     actions: list[str] = field(default_factory=list)
     blocked: list[str] = field(default_factory=list)
+    stats: dict | None = None  # the line under a reply: which model, how long, what it cost
 
     def render(self) -> str:
         parts = [self.text.strip()]
@@ -267,6 +268,7 @@ def run_routine(
             text = str(data.get("text") or "")
             if text:
                 run.text = text
+            run.stats = data.get("stats") or run.stats
         elif ev.kind == "error":
             if not run.actions:
                 raise RoutineFailed(
@@ -287,7 +289,7 @@ def run_routine(
     return run
 
 
-def keep(routine: dict, text: str, model: str) -> str:
+def keep(routine: dict, text: str, model: str, stats: dict | None = None) -> str:
     """Put a result into the routine's own chat, and say which that is.
 
     A notification holds the first lines. All of it could be read nowhere, and there was nothing
@@ -301,7 +303,8 @@ def keep(routine: dict, text: str, model: str) -> str:
     ran = f"(This ran by itself {when.say(time.time(), 0)}.)"
     chat["messages"] += [
         {"role": "user", "content": f"{routine.get('prompt') or ''}\n\n{ran}"},
-        {"role": "assistant", "content": text},
+        # With a cloud model each run is paid for, and nothing anywhere said so.
+        {"role": "assistant", "content": text, **({"stats": stats} if stats else {})},
     ]
     sessions.save(chat)
     return str(chat["id"])

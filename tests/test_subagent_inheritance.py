@@ -50,6 +50,8 @@ def fork_state(parent_state: AppState, monkeypatch) -> AppState:
         temperature = 0.0
         config: dict = {}
 
+        def count_helper(self, _helper) -> None: ...
+
     subagent.fork_subagent(_Parent(), "go")
     assert _FakeEngine.captured, "fork_subagent never built a child engine"
     return _FakeEngine.captured[0]

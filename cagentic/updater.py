@@ -204,8 +204,10 @@ def check(manifest_url: str = MANIFEST_URL, key: bytes | None = None) -> Update 
     """The newer verified release, or None when this is current or nothing is published yet."""
     import requests
 
+    from . import hang_up  # its get() trusts what this computer trusts
+
     try:
-        response = requests.get(manifest_url, timeout=15)
+        response = hang_up.get(manifest_url, timeout=15)
     except requests.RequestException as exc:
         raise UpdateError(
             "GitHub can't be reached. Check your internet connection and try again."
@@ -296,6 +298,8 @@ def download(
     """Fetch the installer and prove it is the signed one. Returns its path."""
     import requests
 
+    from . import hang_up
+
     folder = _download_folder()
     folder.mkdir(parents=True, exist_ok=True)
     # The release's own file name (the installer, or the Mac zip), reduced to safe characters.
@@ -309,7 +313,7 @@ def download(
     digest = hashlib.sha256()
     done = 0
     try:
-        with requests.get(update.url, stream=True, timeout=(15, 120)) as response:
+        with hang_up.get(update.url, stream=True, timeout=(15, 120)) as response:
             response.raise_for_status()
             with open(partial, "wb") as out:
                 for chunk in response.iter_content(chunk_size=256 * 1024):

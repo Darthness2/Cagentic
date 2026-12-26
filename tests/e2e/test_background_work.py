@@ -7,6 +7,7 @@ what the helper had found came with the next message.
 from __future__ import annotations
 
 import os
+import sys
 import threading
 
 import pytest
@@ -41,6 +42,9 @@ class SendsHelpers(ScriptedClient):
             return {"role": "assistant", "content": FOUND}
         if messages[-1].get("role") != "user":
             return {"role": "assistant", "content": "I have sent a helper."}
+        if asked[-1] == "Build it":
+            command = f'"{sys.executable}" -c "import time; time.sleep(1.5)"'
+            return self._call("bash_async", {"command": command})
         tool = "agent_call_async" if "background" in asked[-1] else "agent_call"
         return self._call(tool, {"prompt": "JOB: read all three", "title": "Read all <three>"})
 
@@ -70,7 +74,8 @@ def pg(client, tmp_path, monkeypatch):
     config = {"gateway": {"port": PORT}, "proactive": {"desktop_notifications": False}}
     gateway = Gateway(agent, config, port=PORT)
     gateway.engine.learning = False
-    gateway.engine.state.permissions.update(agent_call="always", agent_call_async="always")
+    allowed = dict.fromkeys(("agent_call", "agent_call_async", "bash_async"), "always")
+    gateway.engine.state.permissions.update(allowed)
     assert gateway.start()
     try:
         with sync_api.sync_playwright() as p:
@@ -139,3 +144,17 @@ def test_the_bell_leads_back_to_the_chat_where_it_ended(client, pg):
     pg.click("#noticePanel [data-act='open']")
     pg.wait_for_selector(".msg-row.apart:has-text('The second one is wrong')")
     until(lambda: not pg.is_visible("#noticeBtn"))
+
+
+def test_the_list_of_chats_says_where_a_command_has_ended(pg):
+    # The page asks after the other chats while a reply or a helper is at work there, and a command
+    # is neither: the list said nothing until the page was loaded again.
+    pg.fill("#input", "Build it")
+    pg.press("#input", "Enter")
+    pg.wait_for_selector("#besideList li", timeout=10000)
+    until(lambda: not pg.evaluate("state.busy"))
+    pg.evaluate("newChat()")
+    pg.wait_for_selector("#sessionList .chat-mark.new", timeout=12000)
+    pg.click("#sessionList .chat-item-j[data-id] .ci-title")
+    pg.wait_for_selector(".msg-row.apart:has-text('Ran in the background')")
+    assert pg.locator("#sessionList .chat-mark").count() == 0

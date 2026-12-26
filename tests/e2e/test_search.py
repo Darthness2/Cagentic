@@ -18,7 +18,7 @@ from cagentic import projects, sessions  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 
-PORT = 18985
+PORT = 18980
 DAY = 86400
 expect = sync_api.expect
 

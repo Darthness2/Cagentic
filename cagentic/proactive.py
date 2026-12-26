@@ -262,7 +262,7 @@ def _for_the_bell(item: dict) -> dict:
         failed = bool(routine.get("last_error"))
         shown |= {"failed": failed, "chat": "" if failed else str(routine.get("chat") or "")}
     elif item.get("kind") == "background":
-        shown["chat"] = str(item.get("ref") or "")
+        shown["chat"], _, shown["job"] = str(item.get("ref") or "").partition("#")
     return shown
 
 
@@ -296,11 +296,13 @@ def dismiss(notification_id: str) -> bool:
     return True
 
 
-def dismiss_about(kind: str, ref: str = "") -> None:
-    """Take away the notices about something the person has looked at by now, or that is gone.
-    Without *ref*, all of that kind."""
+def dismiss_about(kind: str, ref: str = "", gone: bool = False) -> None:
+    """Take away the notices about something the person has looked at by now, or that is *gone*,
+    with everything in it (`ref#part`). Without *ref*, all of that kind."""
     for item in list_notifications(limit=200):
-        if item.get("kind") == kind and ref in ("", item.get("ref")):
+        about = str(item.get("ref") or "")
+        its = ref in ("", about) or gone and about.startswith(f"{ref}#")
+        if its and item.get("kind") == kind:
             dismiss(str(item["id"]))
 
 
@@ -514,6 +516,18 @@ def on_screen(item: dict) -> tuple[str, str]:
     if len(title) > _ONE_LINE:
         title, body = str(item.get("kind") or "Cagentic").capitalize(), f"{title}\n{body}"
     return title, _beginning(body, 500)
+
+
+def reply_done(chat: str, name: str, text: str, problem: str = "") -> dict:
+    """What the system says about a long reply that came while the person did something else."""
+    how = "wasn't answered" if problem else "is answered"
+    # A table says nothing in one line.
+    words = problem or re.sub(r"^\s*\|.*$", "", text, flags=re.M)
+    return {
+        "title": f"“{_beginning(name, 28)}” {how}",
+        "body": _beginning(" ".join(plain(words).split()), 160),
+        "chat": chat,
+    }
 
 
 def _desktop_notify(item: dict) -> None:

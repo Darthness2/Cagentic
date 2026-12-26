@@ -469,15 +469,28 @@ def read_events(response: requests.Response) -> Iterator[dict]:
             yield json.loads("\n".join(whole))
 
 
-_BUILTIN_MODELS = [
-    "gpt-4o",
-    "gpt-4o-mini",
-    "gpt-4-turbo",
-    "gpt-3.5-turbo",
-    "o1",
-    "o1-mini",
-    "o3-mini",
-]
+def in_one_piece(pieces: Iterable[tuple[str, Any]]) -> dict:
+    """The message that a stream comes to, for a caller with no use for the pieces.
+
+    Such an answer used to be asked for as one. Nothing arrives then for as long as the model
+    writes, and after a few minutes of that the wait was over, or a router on the way had dropped
+    the connection: the long answers of a helper were paid for and lost.
+    """
+    done: dict = {}
+    for kind, payload in pieces:
+        if kind == "done":
+            done = payload
+    usage = {
+        "input": done["prompt_eval_count"],
+        "output": done["eval_count"],
+        "cache_read": done["cache_read_count"],
+        "cache_write": done["cache_write_count"],
+    }
+    end = {k: done[k] for k in ("stop_reason", "truncated") if done.get(k)}
+    return {**done["message"], "usage": usage, **end}
+
+
+_BUILTIN_MODELS = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"]
 
 
 def _make_call_id() -> str:
@@ -751,6 +764,25 @@ class Eyes:
         return {"vision": False} if model in self._blind else {}
 
 
+def _in_lm_studio(said: dict, model: str) -> dict:
+    for row in said.get("models") or ():
+        loaded = {one["id"]: one["config"] for one in row.get("loaded_instances") or ()}
+        if model == row.get("key") or model in loaded:
+            config: dict = loaded.get(model) or next(iter(loaded.values()), {})  # {}: not loaded
+            vision = (row.get("capabilities") or {}).get("vision")
+            return {"context": config.get("context_length"), "vision": vision}
+    return {}
+
+
+def _in_llama_cpp(said: dict, _model: str) -> dict:
+    settings, takes = said.get("default_generation_settings"), said.get("modalities")
+    return {"context": (settings or {}).get("n_ctx"), "vision": (takes or {}).get("vision")}
+
+
+# Where LM Studio (since 0.4) and llama.cpp's server say how they have loaded a model.
+_LOADED_WITH = (("/api/v1/models", _in_lm_studio), ("/props", _in_llama_cpp))
+
+
 def as_bytes(body: dict) -> bytes:
     """A request as it goes out. Half a character (a cut emoji, a broken file name) would make all
     of it unreadable to the service."""
@@ -917,6 +949,22 @@ class OpenAIClient:
             return "OpenAI"
         return f"{host}:{port}" if port else host
 
+    def _used(self, raw: Any) -> dict[str, Any]:
+        """The counts in an answer's `usage`, with what it cost where the service says so.
+
+        OpenRouter does, in dollars and with every answer. For a request that went out on a key
+        of the person's own at one of the companies behind it, that is only OpenRouter's share.
+        """
+        raw = raw if isinstance(raw, dict) else {}
+        counts: dict[str, Any] = read_usage(raw)
+        if self._service == "openrouter.ai":
+            behind = raw.get("cost_details") if raw.get("is_byok") else None
+            both = [raw.get("cost"), (behind or {}).get("upstream_inference_cost")]
+            costs = [float(c) for c in both if isinstance(c, (int, float))]
+            if costs:
+                counts["charged"] = sum(costs)
+        return counts
+
     def _no_answer(self, exc: Exception, began: bool = False) -> OpenAIError:
         base = "" if self._service == "OpenAI" else self.base_url
         words, retry = explain_no_answer(self._service, exc, base, began)
@@ -928,8 +976,6 @@ class OpenAIClient:
         messages: list[dict],
         tools: list[dict] | None,
         options: dict | None,
-        *,
-        stream: bool,
     ) -> _Asked:
         """Send a chat request; the response is a good one, or an OpenAIError says why not.
 
@@ -944,10 +990,9 @@ class OpenAIClient:
                 body, name = self._responses_body(model, messages, tools, options)
             else:
                 body = self._chat_body(model, messages, tools, options)
-            if stream:
-                body["stream"] = True
-                if not responses:
-                    body["stream_options"] = {"include_usage": True}
+            body["stream"] = True
+            if not responses:
+                body["stream_options"] = {"include_usage": True}
             body = _without(body, self._refused.get(model, ()))
             path = "responses" if responses else "chat/completions"
             streamed, data = bool(body.get("stream")), as_bytes(body)
@@ -955,7 +1000,7 @@ class OpenAIClient:
                 r = self._session.post(
                     f"{self.base_url}/{path}",
                     data=data,
-                    stream=stream,
+                    stream=True,
                     timeout=patience(self.timeout),
                 )
                 if r.ok:
@@ -1031,8 +1076,27 @@ class OpenAIClient:
     # ------------------------------------------------------------------
 
     def model_limits(self, model: str) -> dict:
-        """What a model turned out not to be able to do."""
-        return self._eyes.limits(model)
+        """What a model turned out not to be able to do, and how much it reads at once where that
+        is set in a program of one's own.
+
+        Their lists of models leave it out. An LM Studio that had loaded a model with its usual
+        4,096 tokens was sent 8,700, as if it read 128,000, and refused the first message.
+        """
+        from .providers import is_public
+
+        found: dict = {}
+        if not is_public(self.base_url):
+            for path, read in _LOADED_WITH:
+                try:
+                    r = self._session.get(self.base_url.removesuffix("/v1") + path, timeout=(1, 3))
+                    found = read(r.json(), model) if r.ok else {}
+                except requests.ConnectionError:
+                    break  # nobody there
+                except (requests.RequestException, ValueError, TypeError, AttributeError):
+                    continue
+                if found := {k: v for k, v in found.items() if v is not None}:
+                    break
+        return found | self._eyes.limits(model)
 
     def wants_old_thoughts(self, model: str) -> bool:
         """Whether the reasoning of every reply has to be sent, not only of the newest ones."""
@@ -1167,8 +1231,6 @@ class OpenAIClient:
         norm = self._tidy(model, messages)
         # OpenAI keeps what is sent there for thirty days unless it is told not to.
         body: dict[str, Any] = {"model": model, "store": False}
-        if len(norm) > 1 and norm[0]["role"] == "system":
-            body["instructions"] = norm.pop(0)["content"]
         if tools:
             functions = [t.get("function") or {} for t in tools]
             body["tools"] = [{"type": "function", "strict": False, **fn} for fn in functions]
@@ -1176,8 +1238,12 @@ class OpenAIClient:
             body["reasoning"] = {"summary": "auto", **self._effort(model, options or {})}
         elif options and "temperature" in options:
             body["temperature"] = options["temperature"]
-        name = json.dumps([model, body.get("instructions"), body.get("tools")])
         items: list[dict] = []
+        if norm and norm[0]["role"] == "system":
+            # Not as `instructions`: models since GPT-6.2 read those behind everything else, where no
+            # cache helps, and they were paid in full again with every step.
+            items.append({"role": "developer", "content": norm.pop(0)["content"]})
+        name = json.dumps([model, items, body.get("tools")])
         for m in norm:
             name = name_of(name, m)
             items += (m["role"] == "assistant" and self._replies.get(name)) or self._items(m)
@@ -1242,14 +1308,7 @@ class OpenAIClient:
         tools: list[dict] | None = None,
         options: dict | None = None,
     ) -> dict:
-        return self._whole(self._ask(model, messages, tools, options, stream=False), model)
-
-    def short_answer(self, model: str, prompt: str, limit: int = 32) -> str:
-        """A few words for the app itself, such as a chat's name, without paying for thoughts about
-        it. *limit* is for local models: here what little it does think would count towards it."""
-        ask = [{"role": "user", "content": prompt}]
-        options = {"temperature": 0.2, "effort": "low", "think": False}
-        return self.chat(model, ask, None, options).get("content") or ""
+        return in_one_piece(self.chat_stream_assembled(model, messages, tools, options))
 
     def _whole(self, asked: _Asked, model: str) -> dict:
         try:
@@ -1262,7 +1321,7 @@ class OpenAIClient:
             if data.get("error"):
                 raise refused_midway(OpenAIError, self._service, data["error"], model, "")
             message, end = self._reply_in(data, asked.name)
-            usage = read_usage(data.get("usage"))
+            usage = self._used(data.get("usage"))
         else:
             reply = _Reply()
             for _piece in self._pieces([data], reply, model):
@@ -1270,7 +1329,7 @@ class OpenAIClient:
             message, end, usage = (
                 self._ended(asked, model, reply),
                 reply.end,
-                read_usage(reply.usage),
+                self._used(reply.usage),
             )
         if end == "content_filter":
             raise declined(OpenAIError, self._service)
@@ -1279,6 +1338,7 @@ class OpenAIClient:
             "output": usage["eval_count"],
             "cache_read": usage["cache_read_count"],
             "cache_write": usage["cache_write_count"],
+            "charged": usage.get("charged"),
         }
         return {**message, **({"stop_reason": "length"} if end == "length" else {})}
 
@@ -1338,7 +1398,7 @@ class OpenAIClient:
         options: dict | None = None,
     ) -> Iterator[tuple[str, Any]]:
         started = time.monotonic()
-        asked = self._ask(model, messages, tools, options, stream=True)
+        asked = self._ask(model, messages, tools, options)
         # `with` guarantees the streaming response (and its socket) is closed
         # even when the consumer stops iterating early or the stream errors,
         # so connections return to the urllib3 pool rather than leaking.
@@ -1355,6 +1415,7 @@ class OpenAIClient:
                     "prompt_eval_count": used["input"],
                     "cache_read_count": used["cache_read"],
                     "cache_write_count": used["cache_write"],
+                    "charged": used["charged"],
                     "stop_reason": message.pop("stop_reason", "stop"),
                 }
             elif asked.responses:
@@ -1372,8 +1433,8 @@ class OpenAIClient:
         understood = False
         try:
             for event in read_events(asked.response):
-                understood = True
                 kind = event.get("type") or ""
+                understood = understood or bool(kind)
                 if kind in ("error", "response.failed"):
                     error = (event.get("response") or event).get("error") or event
                     raise refused_midway(OpenAIError, self._service, error, model, full)
@@ -1415,7 +1476,7 @@ class OpenAIClient:
             yield ("delta", message["content"])
         return {
             "message": {**message, "thinking": thinking or message["thinking"]},
-            **read_usage(whole.get("usage")),
+            **self._used(whole.get("usage")),
             "stop_reason": end,
             **({} if finished else {"truncated": True}),
         }
@@ -1437,7 +1498,7 @@ class OpenAIClient:
             raise self._no_answer(e, began=True) from e
         return {
             "message": self._ended(asked, model, reply),
-            **read_usage(reply.usage),
+            **self._used(reply.usage),
             "stop_reason": reply.end,
             **({} if reply.end or done else {"truncated": True}),
         }

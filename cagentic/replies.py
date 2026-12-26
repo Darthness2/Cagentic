@@ -42,6 +42,11 @@ class Reply:
         self.outcome: dict[str, object] = {}
         self.over = False
         self.ended = 0.0
+        # Since when somebody has been waiting: for a message that waited its turn, from the
+        # reply before it on. And what went wrong, and what the system says about it at the end.
+        self.since = self.began
+        self.problem = ""
+        self.notice: dict | None = None
         self.pages: list[Any] = []  # that are reading it now
         self._events: list[tuple[float, str, str]] = []
         self._answers: dict[str, str] = {}
@@ -49,6 +54,8 @@ class Reply:
 
     def __call__(self, kind: str, data: dict) -> None:
         text = json.dumps(data)  # now: the engine goes on working with what it gave us
+        if kind == "error":
+            self.problem = str(data.get("text") or "")
         with self._news:
             if not self.over:
                 self._events.append((time.monotonic() - self.began, kind, text))

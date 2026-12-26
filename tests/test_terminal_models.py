@@ -409,7 +409,7 @@ def test_what_stands_in_openais_place_has_its_own_name(chat, ollama, monkeypatch
     lines = ("/login openai", "/models", "/model openai:gemma-4", "/models", "/logout openai")
     said, _ = chat(*lines, cfg=cfg)
     assert "localhost:1234 2 Gemma 4" in said and "● 2 Gemma 4" in said
-    assert "localhost:1234 key saved" in said and "localhost:1234 key removed" in said
+    assert "Nothing answers at localhost:1234." in said and "localhost:1234 key removed" in said
     assert "OpenAI" not in said
 
     # Its newest model isn't in its list, and a key it refuses.
@@ -1633,6 +1633,15 @@ def test_enter_takes_the_model_that_was_meant(ollama, answers) -> None:
     assert [default for _, default in asked] == ["1", "2"]
     asked = answers("")  # the same after `cagentic -m`
     assert model_choice.prepare({}, named="llama32-3b", ask=True)[0] == "llama3.2:3b"
+
+
+def test_a_saved_cloud_model_without_a_key_says_how_to_add_one(ollama, answers, capsys) -> None:
+    """ "there is no Claude key yet", and then a list of other models. How to add the key was only
+    told to who couldn't be asked anything."""
+    ollama.models = [tag("qwen3:8b")]
+    answers("")
+    assert model_choice.prepare({"model": "anthropic:claude-opus-5-6"}, ask=True)[0] == "qwen3:8b"
+    assert "cagentic --login anthropic" in " ".join(capsys.readouterr().out.split())
 
 
 @pytest.mark.parametrize(

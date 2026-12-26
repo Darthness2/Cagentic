@@ -46,7 +46,7 @@ def pg(tmp_path, monkeypatch):
                 " async (...args) => { called.push([name, ...args]); return 110; }})};"
             )
             page.goto(f"http://127.0.0.1:{gateway.port}/")
-            page.wait_for_selector("#input")
+            page.wait_for_selector("#input:enabled")
             page.evaluate(desktop._asset_path("update.js").read_text(encoding="utf-8"))
             yield page
             browser.close()
