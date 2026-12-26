@@ -1083,8 +1083,36 @@ def test_a_failed_install_can_be_tried_again(monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(magnitude.requests, "get", refuse)
     for _ in range(2):
-        with pytest.raises(magnitude.MagnitudeError, match="couldn't be reached"):
+        with pytest.raises(magnitude.MagnitudeError, match="can't be reached"):
             magnitude.engine.install()
+
+
+@pytest.mark.parametrize("why", ["no internet", "full disk", "refused"])
+def test_an_install_that_fails_says_what_helps(monkeypatch, why):
+    # "Magnitude's installer didn't finish. The reason is in Cagentic's log." On Windows that was
+    # also the answer to a missing internet: the installer is fetched by PowerShell there, which
+    # says what is wrong in the language of the computer.
+    def head(*_a, **_k):
+        if why == "no internet":
+            raise magnitude.requests.ConnectionError("no route")
+
+    free = 300 * 10**6 if why == "full disk" else 900 * 10**9
+    script = SimpleNamespace(content=b"", raise_for_status=lambda: None)
+    monkeypatch.setattr(magnitude.requests, "get", lambda *_a, **_k: script)
+    line = [sys.executable, "-c", "import sys; sys.exit('Er is iets misgegaan')"]
+    monkeypatch.setattr(magnitude, "install_command", lambda _script="": line)
+    monkeypatch.setattr(magnitude, "executable", lambda: None)
+    monkeypatch.setattr(magnitude.requests, "head", head)
+    monkeypatch.setattr(magnitude.shutil, "disk_usage", lambda _path: SimpleNamespace(free=free))
+    with pytest.raises(magnitude.MagnitudeError) as told:
+        magnitude.Engine().install()
+    words, passes = {
+        "no internet": ("magnitude.dev can't be reached. Check your internet", magnitude.WAIT),
+        "full disk": ("needs about 2 GB to install, and the drive has 300 MB free. Free some", ""),
+        "refused": ("didn't finish. Try again, or install it yourself from magnitude.dev", ""),
+    }[why]
+    assert words in str(told.value)
+    assert not passes or told.value.problem.passes == passes  # the download goes on by itself
 
 
 def _installer(monkeypatch, tmp_path, seconds=20.0):

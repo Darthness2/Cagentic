@@ -262,6 +262,34 @@ def _install_env(scratch: str = "") -> dict[str, str]:
     return {**env, **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), scratch)} if scratch else env
 
 
+_NO_WEBSITE = (
+    "Magnitude, which runs this model, has to be installed first, and magnitude.dev can't be "
+    "reached. Check your internet connection, and any firewall or VPN."
+)
+_ROOM = 2 * 10**9  # what installing it takes: its archives, and 750 MB of programs
+
+
+def _why_not_installed() -> MagnitudeError:
+    """Why its installer gave up. That says so in words for programmers and, on Windows, in the
+    language of the computer, so the usual reasons are looked for here."""
+    try:
+        requests.head(WEBSITE, timeout=10)
+    except requests.RequestException:
+        return MagnitudeError(_NO_WEBSITE, WAIT)
+    with contextlib.suppress(OSError):
+        free = shutil.disk_usage(Path.home()).free
+        if free < _ROOM:
+            return MagnitudeError(
+                f"Magnitude, which runs this model, needs about {fmt_bytes(_ROOM)} to install, and "
+                f"the drive has {fmt_bytes(free)} free. Free some space, then try again.",
+                IN_THE_WAY,
+            )
+    return MagnitudeError(
+        "Magnitude's installer didn't finish. Try again, or install it yourself from "
+        "magnitude.dev and then start this download again."
+    )
+
+
 # ------------------------------------------------------------- its JSON, made flat ----
 
 
@@ -988,9 +1016,7 @@ class Engine:
                 )
                 done = installer.wait(INSTALL_TIMEOUT, stop=self._unwanted)
         except requests.RequestException as exc:
-            raise MagnitudeError(
-                "magnitude.dev couldn't be reached. Check your internet, then try again."
-            ) from exc
+            raise MagnitudeError(_NO_WEBSITE, WAIT) from exc
         except subprocess.TimeoutExpired as exc:
             raise MagnitudeError("The installer took too long and was stopped. Try again.") from exc
         except processes.Stopped as exc:
@@ -1002,9 +1028,7 @@ class Engine:
         if done.returncode != 0 or executable() is None:
             tail = done.stderr.strip()[-800:]
             _log.warning("Magnitude's installer failed (%s): %s", done.returncode, tail)
-            raise MagnitudeError(
-                "Magnitude's installer didn't finish. The reason is in Cagentic's log."
-            )
+            raise _why_not_installed()
 
 
 # One per process, like the engine itself: the chat client, the page and exit must agree on
