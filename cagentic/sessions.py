@@ -355,7 +355,8 @@ def list_all() -> list[dict]:
 # A chart or a question with buttons, as the model writes it into its answer.
 _PANEL_RX = re.compile(r"```hud\s*(.*?)(?:```|\Z)", re.DOTALL)
 _PANEL_LOOKS_RX = re.compile(r'"(?:panel|type|color|accent|level|trend|url)"\s*:\s*"[^"]*"')
-_PANEL_SAID_RX = re.compile(r'("(?:[^"\\]|\\.)*"?)(\s*:)?|-?\d[\d.]*')  # the last quote may be missing
+# The last quote may be missing: a panel that was cut off.
+_PANEL_SAID_RX = re.compile(r'("(?:[^"\\]|\\.)*"?)(\s*:)?|-?\d[\d.]*')
 
 
 def _panel_words(panel: re.Match) -> str:
