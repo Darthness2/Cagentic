@@ -280,6 +280,43 @@ def test_the_sidebar_stays_as_it_was_left(app, window):
     assert page.locator(".sess-project.open .sg-name").all_inner_texts() == ["Second"]
 
 
+def answers_late(page, path, seconds):
+    """The gateway does it at once, and its answer takes a while to come in."""
+
+    def answer(route):
+        made = route.fetch()
+        time.sleep(seconds)
+        route.fulfill(response=made)
+
+    page.route(f"**{path}", answer)
+
+
+def test_an_answer_that_comes_in_late_does_not_bring_back_an_old_list(app, window):
+    # Each answer brings the whole list as it was. "New chat in this project" was answered after the
+    # first message, and that chat was gone from the list.
+    page = window()
+    project = app.create_project("Trips")["project"]["id"]
+    page.reload()
+    answers_late(page, "/api/projects/add_chat", 0.4)
+    page.click("[aria-label='New chat in Trips']")
+    say(page, "Lisbon")
+    time.sleep(0.8)
+    assert listed(page) == ["About Lisbon"]
+    assert page.evaluate("state.chats.map(c => c.project_id)") == [project]
+    # Nor does it take a new name back: a double click opens the chat too.
+    page.click("#sidebarNewChatBtn")
+    say(page, "pears")
+    answers_late(page, "/api/chats/load", 0.6)
+    page.locator(".ci-title", has_text="About Lisbon").dblclick()
+    page.wait_for_selector("#sessionList .name-field:focus")
+    page.keyboard.type("Portugal")
+    page.keyboard.press("Enter")
+    until(lambda: page.inner_text("#conversationTitle"), "Portugal")
+    time.sleep(1.2)
+    assert sorted(listed(page)) == ["About pears", "Portugal"]
+    assert page.inner_text("#conversationTitle") == "Portugal"
+
+
 def test_coming_back_to_the_window_shows_what_was_added_elsewhere(app, window):
     page = window()
     say(page, "one")

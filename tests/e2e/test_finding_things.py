@@ -233,7 +233,7 @@ def test_without_a_chat_the_same_keys_search_everything(window) -> None:
 # -- the search over everything --------------------------------------------------------------------
 def look_for(page, words: str) -> dict[str, list[str]]:
     """What the search has once the messages are searched too, group by group in their order."""
-    if page.locator("#paletteModal").is_hidden():
+    if page.evaluate("$('#paletteModal').classList.contains('hidden')"):  # it may be fading out
         page.keyboard.press("Control+k")
     page.fill("#paletteInput", words)
     for _ in range(100):
@@ -323,7 +323,7 @@ def test_a_setting_or_a_project_opens_where_it_is(window) -> None:
     expect(page.locator("#setAnthropicKey")).to_be_focused()
     page.keyboard.press("Escape")
     page.keyboard.press("Control+b")
-    expect(page.locator("#sessionsPanel")).to_be_hidden()
+    expect(page.locator("#sessionsPanel")).to_have_attribute("inert", "")
     look_for(page, "lisbon")
     page.keyboard.press("Enter")
     expect(page.locator(".sess-project .sg-disclosure")).to_be_focused()

@@ -325,7 +325,7 @@ const mem={known:true,available:true,big:false,rows:new Map(ROWS),since:new Map(
 let _warmed='';
 const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model}; };
 const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
-const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, refreshModelMenu=()=>{},
+const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, refreshModelMenu=()=>{}, syncAttachNote=()=>{},
   refreshContextMeter=()=>{}, setConnectionState=()=>{}, tnOpen=()=>false;
 """
 

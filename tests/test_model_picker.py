@@ -255,6 +255,16 @@ def test_only_models_that_can_chat_are_offered_for_a_chat(tmp_path, monkeypatch)
     assert rows == {m["name"]: m in _CAN_CHAT for m in _CANNOT_CHAT + _CAN_CHAT}
 
 
+def test_the_list_says_which_models_see_pictures(tmp_path, monkeypatch) -> None:
+    eyes = {**_CAN_CHAT[0], "name": "eyes:4b", "capabilities": ["completion", "vision"]}
+    blind = {**_CAN_CHAT[0], "name": "blind:4b", "capabilities": ["completion", "tools"]}
+    # An Ollama from before it said so. Nothing is claimed about its models.
+    unknown = {k: v for k, v in {**eyes, "name": "old:4b"}.items() if k != "capabilities"}
+    gw = _gateway(tmp_path, monkeypatch, model="eyes:4b", local=[eyes, blind, unknown])
+    told = {m["spec"]: m["sees"] for m in _group(gw.model_catalog(), "local")["models"]}
+    assert told == {"eyes:4b": True, "blind:4b": False, "old:4b": None}
+
+
 def test_the_model_in_use_keeps_its_row_whatever_it_is(tmp_path, monkeypatch) -> None:
     gw = _gateway(tmp_path, monkeypatch, model="bge-m3:latest", local=_CANNOT_CHAT + _CAN_CHAT)
     rows = {m["spec"]: m for m in _group(gw.model_catalog(), "local")["models"]}

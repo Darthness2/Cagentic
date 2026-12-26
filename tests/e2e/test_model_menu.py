@@ -10,6 +10,7 @@ The engine is pretended (`Ollama` below); the gateway and the page are the real 
 
 from __future__ import annotations
 
+import base64
 import os
 import socket
 import threading
@@ -47,6 +48,7 @@ class Ollama:
         self.names = [QWEN, LLAMA, GEMMA]
         self.quants: dict[str, str] = {}
         self.cloud: set[str] = set()  # names that run on Ollama's own servers
+        self.sees: set[str] | None = None  # which of them see pictures. None: it doesn't say
         self.inside: dict[str, dict] = {}
         self.up = True
         self.loading = 0.0  # seconds a load takes
@@ -64,6 +66,7 @@ class Ollama:
                 "name": n,
                 "size": 4_000_000_000,
                 **({"remote_host": "https://ollama.com:443"} if n in self.cloud else {}),
+                **({} if self.sees is None else {"capabilities": self.able(n)}),
                 "details": {
                     "parameter_size": "4B",
                     "quantization_level": self.quants.get(n, "Q4_K_M"),
@@ -72,6 +75,12 @@ class Ollama:
             }
             for n in self.names
         ]
+
+    def able(self, model: str) -> list[str]:
+        return ["completion", "tools", *(["vision"] if model in (self.sees or ()) else [])]
+
+    def limits(self, model: str) -> dict:
+        return {} if self.sees is None else {"vision": model in self.sees}
 
     def loaded_models(self, *_a, strict=False, **_k) -> list[dict]:
         if not self.up and not strict:
@@ -102,7 +111,7 @@ def ollama(monkeypatch) -> Ollama:
     monkeypatch.setattr(
         OllamaClient, "list_models", lambda _s: [m["name"] for m in pretend.list_models_detailed()]
     )
-    monkeypatch.setattr(OllamaClient, "model_limits", lambda _s, _m: {})
+    monkeypatch.setattr(OllamaClient, "model_limits", lambda _s, m: pretend.limits(m))
     monkeypatch.setattr(OllamaClient, "delete_model", lambda _s, m: pretend.names.remove(m))
     monkeypatch.setattr(OllamaClient, "model_vram_status", lambda _s, m: pretend.inside.get(m))
     script = pretend.script
@@ -877,3 +886,71 @@ def test_a_page_from_before_a_restart_offers_to_load_itself_again(gw, pg) -> Non
     expect(pg.locator("#gatewayStatusText")).to_have_text("")
     assert pg.input_value("#input") == "half a question"
     assert old != gw.token
+
+
+# -- a picture for a model that can't see it ---------------------------------------------------
+
+PHOTO = {
+    "name": "evening.png",
+    "mimeType": "image/png",
+    "buffer": base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    ),
+}
+
+
+def offered(pg) -> list[str]:
+    return pg.eval_on_selector_all("#mmList [data-m]", "rows => rows.map(r => r.dataset.m)")
+
+
+def test_a_picture_for_a_model_that_cant_see_it_says_so_before_it_is_sent(gw, pg, ollama) -> None:
+    # It went out, and the reply was about a picture the model had never seen.
+    ollama.sees = {GEMMA}
+    pg.reload()
+    pg.wait_for_selector("#modelSwitch:enabled")
+    pg.set_input_files("#fileInput", files=[PHOTO])
+    note = pg.locator("#attachNote")
+    expect(note).to_contain_text("Qwen3 0.6B can’t see pictures.")
+
+    note.get_by_role("button").click()  # the menu, with those that can
+    expect(pg.locator("#mmOnly")).to_be_visible()
+    assert offered(pg) == [GEMMA]
+    expect(pg.locator("#mmList .mm-facts")).to_contain_text("Sees pictures")
+    pg.fill("#mmSearch", "llama")
+    expect(pg.locator("#mmList")).to_contain_text("None of these can see pictures")
+    pg.click("#mmList [data-mm-all]")
+    assert offered(pg) == [LLAMA]
+    pg.fill("#mmSearch", "gemma")
+    pg.click(f'#mmList [data-m="{GEMMA}"]')
+
+    expect(note).to_be_hidden()
+    pg.click("#modelSwitch")  # opened by hand it has all of them
+    assert sorted(offered(pg)) == sorted([QWEN, LLAMA, GEMMA])
+
+
+def test_a_picture_that_wasnt_seen_is_asked_about_again_with_a_model_that_sees_it(
+    gw, pg, ollama
+) -> None:
+    ollama.sees = {GEMMA}
+    pg.set_input_files("#fileInput", files=[PHOTO])
+    expect(pg.locator("#attachBar")).to_contain_text("evening.png")
+    until(pg, "_attachments.every(a => !a.pending)")
+    pg.fill("#input", "what is this?")
+    pg.press("#input", "Enter")
+    note = pg.locator(".note-row", has_text="only got the name of evening.png")
+    expect(note).to_be_visible()
+    until(pg, "!state.busy")
+
+    note.get_by_role("button").click()
+    expect(pg.locator("#mmOnly")).to_be_visible()
+    pg.keyboard.press("Escape")  # not yet. The way out stays
+    note.get_by_role("button").click()
+    expect(pg.locator("#mmOnly")).to_be_visible()
+    assert offered(pg) == [GEMMA]
+    pg.click(f'#mmList [data-m="{GEMMA}"]')
+
+    expect(pg.locator(".msg-row.assistant")).to_contain_text("Gemma 3 4B")
+    until(pg, "!state.busy")
+    expect(note).to_have_count(0)
+    asked = [m for m in gw.session["messages"] if m["role"] == "user"]
+    assert len(asked) == 1 and "what is this?" in asked[0]["content"]

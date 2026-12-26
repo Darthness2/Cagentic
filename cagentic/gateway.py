@@ -72,7 +72,7 @@ from . import learn as _learn
 from .browser import bridge_from, extension_folder
 from .fmt import fmt_bytes
 from .github import whose_token
-from .ollama_client import OllamaError, can_chat
+from .ollama_client import OllamaError, can_chat, sees_pictures
 from .providers import (
     CLOUD,
     OPENAI_URL,
@@ -2257,7 +2257,9 @@ class Gateway:
         if not path or not found.exists():
             return {"error": f"{found.name} isn\u2019t there any more."}, 404
         try:
-            (open_file.open_file if how == "open" else open_file.show_in_folder)(found)
+            # A script that was sent along isn't opened, because opening one starts it.
+            opens = how == "open" and open_file.opens(found)
+            (open_file.open_file if opens else open_file.show_in_folder)(found)
         except (OSError, ValueError):
             _log.warning("could not open a file", exc_info=True)
             return {"error": f"{found.name} couldn\u2019t be opened."}, 500
@@ -3108,6 +3110,7 @@ class Gateway:
                     "remote": remote,
                     # An embedding model takes up room like any other, but is no use in a chat.
                     "can_chat": can_chat(m),
+                    "sees": sees_pictures(m),
                     "source": "huggingface" if name.startswith(_HF_PREFIXES) else "ollama",
                     "unsupported": m.get("unsupported") or "",
                     **(
@@ -3168,6 +3171,8 @@ class Gateway:
                         "fit": known.get("fit", ""),
                         "fit_note": known.get("fit_note", ""),
                         "unsupported": known.get("unsupported", ""),
+                        # Whether it can look at a picture; None while nobody says. Every Claude can.
+                        "sees": known.get("sees", True if group_id == "anthropic" else None),
                         "missing": spec == current
                         and self._is_gone(spec, set(facts), ollama_answered=not found.problem),
                     }

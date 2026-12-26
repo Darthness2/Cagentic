@@ -2265,9 +2265,9 @@ class QueryEngine:
         pictures = user_msg.pop("_attachment_pictures", ())
         if pictures and self.sees_pictures() is False:
             it = "the name of " + pictures[0] if len(pictures) == 1 else "their names"
-            said = f"This model can't see pictures, so it only got {it}. "
-            said += "Choose a model with vision and ask again."
-            notes.append(Message("warn", {"text": said}))
+            said = f"This model can't see pictures, so it only got {it}."
+            hint = "Choose one that can, and ask again."  # the app has a button for it
+            notes.append(Message("warn", {"text": said, "topic": "unseen", "hint": hint}))
         if page_context:
             # Added after the @mentions are read: a web page that says "@~/notes.txt" must not
             # attach that file. Kept by itself too, so Edit and Regenerate can send it again.

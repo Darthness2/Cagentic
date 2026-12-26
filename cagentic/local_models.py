@@ -214,6 +214,7 @@ def facts(row: dict) -> dict:
         "source": "huggingface" if repo else "found",
         "found_in": row.get("found_in") or "",
         "external": bool(row.get("external")),
+        "sees": row.get("vision"),
     }
 
 

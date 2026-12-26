@@ -2327,7 +2327,7 @@ def recommend(
         "alt": (alt, "The best from another maker for this computer."),
         "fast": (fast, "Answers quicker, for everyday questions."),
         "code": (code, "Trained for writing and fixing code."),
-        "vision": (vision, "Reads images and screenshots."),
+        "vision": (vision, "Sees pictures and screenshots."),
         "big": (big, hardware.patience(machine, about(big)) if big else ""),
     }
     picks = []

@@ -355,21 +355,96 @@ def test_a_refused_file_says_why_and_does_not_hold_up_the_message(page, app):
     assert saved(gw)[:2] == ["hello", "re: hello"]
 
 
+PIXEL = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
+
+
 def test_a_sent_picture_is_shown_now_and_after_a_reload(page):
-    pixel = base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-    )
     page.set_input_files(
         "#fileInput",
-        files=[{"name": "tatil fotoğrafı.png", "mimeType": "image/png", "buffer": pixel}],
+        files=[{"name": "tatil fotoğrafı.png", "mimeType": "image/png", "buffer": PIXEL}],
     )
     assert until(lambda: "tatil fotoğrafı.png" in attached(page) and "adding" not in attached(page))
     say(page, "look")
-    shown = "img.user-picture[alt='tatil fotoğrafı.png']"
+    shown = ".user-picture img[alt='tatil fotoğrafı.png']"
     assert until(lambda: page.query_selector(shown))
     page.reload()
     page.wait_for_selector("#input:enabled")
     assert until(lambda: page.query_selector(shown))
+
+
+def test_what_was_sent_can_be_opened_again(page):
+    """A sent file was a grey label, and a sent picture stayed 320 pixels wide."""
+    page.set_input_files(
+        "#fileInput",
+        files=[
+            {"name": "prices.csv", "mimeType": "text/csv", "buffer": b"lamp,12"},
+            {"name": "lamp.png", "mimeType": "image/png", "buffer": PIXEL},
+        ],
+    )
+    assert until(lambda: page.evaluate("_attachments.length==2&&_attachments.every(a=>!a.pending)"))
+    say(page, "look")
+    # The picture first, and the file on a line of its own under it.
+    lines = page.locator(".msg-row.user .user-attachments > div")
+    assert until(lambda: lines.nth(0).locator("img[alt='lamp.png']").count() == 1)
+    assert lines.nth(1).inner_text() == "prices.csv"
+
+    asked: list[dict] = []
+    page.route(
+        "**/api/files/show",
+        lambda route: (asked.append(route.request.post_data_json), route.fulfill(json={"ok": 1})),
+    )
+    page.click(".user-attachment")
+    assert until(lambda: asked)
+    assert Path(asked[0]["path"]).name.endswith("prices.csv") and asked[0]["how"] == "open"
+
+    page.click(".user-picture")
+    page.wait_for_selector("#pictureModal:not(.hidden) img[src^='blob:']")
+    page.keyboard.press("Escape")
+    assert page.evaluate("$('#pictureModal').classList.contains('hidden')")
+    assert until(lambda: page.evaluate("document.activeElement.className") == "user-picture")
+
+
+def test_the_files_of_a_message_are_there_when_it_is_edited(page, app):
+    # They went along unseen, and there was no way to leave one out.
+    gw, _workspace = app
+    attach(page, "wrong.txt", b"the wrong one")
+    attach(page, "right.txt", b"the right one")
+    say(page, "read these")
+    assert "the wrong one" in str(gw.engine.client.requests[-1][-1]["content"])
+
+    page.hover(".msg-row.user")
+    page.click('[data-act="edit"]')
+    chips = page.locator(".msg-row.editing .attach-chip")
+    assert until(lambda: chips.count() == 2)
+    chips.filter(has_text="wrong.txt").get_by_role("button").click()
+    assert page.evaluate("document.activeElement.className") == "edit-area"
+    page.keyboard.type(" again")
+    page.keyboard.press("Enter")
+    assert until(lambda: len(gw.engine.client.requests) == 2 and not busy(page))
+
+    assert rows(page)[0] == "read these again"
+    said = str(gw.engine.client.requests[-1][-1]["content"])
+    assert "the right one" in said and "the wrong one" not in said
+    assert page.inner_text(".msg-row.user .user-attachments") == "right.txt"
+
+
+def test_the_pencil_on_the_question_being_answered_stops_the_answer(page, app):
+    # It said to wait for the reply to end. What it means is: stop, I want to ask it differently.
+    gw, _workspace = app
+    say(page, "slow", wait=False)
+    assert until(lambda: "word3" in page.inner_text("#log"))
+    page.hover(".msg-row.user")
+    page.click('[data-act="edit"]')
+    page.wait_for_selector(".edit-area:focus")
+    assert not busy(page)
+    page.keyboard.press("Control+a")
+    page.keyboard.type("hello")
+    page.keyboard.press("Enter")
+    if page.is_visible("#confirmModal"):
+        page.click("#confirmOk")
+    assert until(lambda: rows(page) == ["hello", "re: hello"] and not busy(page))
 
 
 def test_a_message_too_long_for_the_model_is_asked_about_first(page, app):

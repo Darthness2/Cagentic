@@ -234,11 +234,11 @@ def gateway(tmp_path, monkeypatch):
 def test_only_files_of_the_folder_it_works_in_are_shown(gateway, tmp_path) -> None:
     assert gateway.show_file("page.html", "open") == ({"ok": True}, 200)
     assert gateway.show_file("page.html", "folder") == ({"ok": True}, 200)
-    assert gateway.show_file("run.bat", "folder") == ({"ok": True}, 200)
+    # Opening a script would start it, so its folder is shown instead.
+    assert gateway.show_file("run.bat", "open") == ({"ok": True}, 200)
     assert gateway.opened == [("open", "page.html"), ("folder", "page.html"), ("folder", "run.bat")]
     (tmp_path / "secret.txt").write_text("x")
     for path, how, status in (
-        ("run.bat", "open", 500),
         ("../secret.txt", "open", 400),
         (str(tmp_path / "secret.txt"), "folder", 400),
         ("gone.html", "open", 404),

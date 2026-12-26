@@ -128,6 +128,7 @@
             <input id="mmSearch" type="text" placeholder="Find a model" aria-label="Find a model" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="true" aria-controls="mmList" aria-autocomplete="list">
           </label>
           <div class="mm-strip hidden" data-ollama-off role="status"><span>Ollama isn’t running, so the models on this computer can’t answer.</span><button type="button" class="mm-mem" data-ollama-start>Start Ollama</button></div>
+          <div class="mm-strip hidden" id="mmOnly"><span>Only models that can see pictures</span><button type="button" class="mm-mem" data-mm-all>Show all</button></div>
           <div class="mm-list" id="mmList" role="listbox" aria-label="Models"></div>
           <button type="button" class="mm-pulls hidden" id="mmPulls" title="Show downloads"></button>
           <div class="mm-memory mem-total hidden" data-mem-total><span></span><button type="button" class="mm-mem is-in" data-mem-all>Unload all</button></div>
@@ -201,6 +202,7 @@
       <ul id="queueList" class="queue-list"></ul>
     </div>
     <div id="attachBar" class="attach-bar hidden"></div>
+    <p id="attachNote" class="attach-note hidden" role="status"><span></span> <button type="button" class="j-link">Choose one that can</button></p>
     <div class="cmd-box" id="cmdBox">
       <div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="Commands"></div>
       <button id="attachBtn" class="icon-action" type="button" title="Attach files (or drag & drop / paste)" aria-label="Attach files">
@@ -884,6 +886,12 @@
       <button id="confirmOk" class="btn-danger" type="button">Delete</button>
     </div>
   </div>
+</div>
+
+<!-- A photo, large -->
+<div id="pictureModal" class="modal picture-modal hidden" role="dialog" aria-modal="true" aria-label="Picture">
+  <img alt="" />
+  <button class="icon-btn" type="button" title="Close (Esc)" aria-label="Close"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
 </div>
 
 <!-- New project modal -->

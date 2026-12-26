@@ -30,6 +30,9 @@ publishes a release.
   same question, download the missing model, lower the context length, change the key, continue, or
   try again. It ended with a sentence about where to go in Settings, and the message had to be sent
   once more by hand.
+- **A picture for a model that can't see pictures says so before you send it**, with a button to the
+  models that can. If it was sent already, the same button asks your question again there. The model
+  menu and the Models window name the ones that see pictures.
 - Ollama's cloud models have their own heading in the menu. They stood under "On this computer".
 
 ### One look
@@ -93,7 +96,13 @@ publishes a release.
   can be told apart, numbers that line up in tables, and no jump when the reply is done.
 - The Copy button of long code stays in view, and a long web address no longer runs out of the
   column.
+- **A copied reply keeps its formatting.** A table arrives in Word, a mail or Notion as a table, not
+  as bars and dashes, and what you copy with the mouse no longer brings the app's colors along.
+- **Files and pictures you sent can be opened again** with a click, a picture in the full window.
+- H<sub>2</sub>O, x<sup>2</sup> and <kbd>Ctrl</kbd> are shown as meant when a model writes them in
+  HTML. The tags stood in the text.
 - In a chat of more than 320 messages, sending one made the page go far back and race down again.
+  What went from the top is behind "Show earlier messages", and is found by Ctrl F as well.
 
 ### Without a model yet
 
@@ -142,6 +151,8 @@ publishes a release.
 - A message that Cagentic refused, because it had been restarted, is still there after Reload.
 - **What you type lands in the message box**, wherever you clicked last. After a click on a reply or
   on an empty spot the letters went nowhere. Page Up, Page Down and Ctrl+Home and End move the chat.
+- **Editing a message shows its files,** each with a way to leave it out. They went along unseen.
+- Edit works on the question being answered: it stops the answer first. It told you to wait.
 - "/" anywhere opens the list of commands.
 
 ### Finding a chat
@@ -179,6 +190,8 @@ publishes a release.
   the project, and a click on it opens its settings.
 - **The sidebar stays as you left it.** What you folded is remembered, and projects are ordered by
   their last message. They changed places when one was renamed, and not when it was used.
+- A new chat in a project could vanish from the list, and a new name turn back into the old one,
+  when an answer came in late.
 - A name that is cut off in the sidebar is shown whole when the pointer rests on it.
 
 ### Settings
