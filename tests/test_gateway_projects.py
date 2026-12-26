@@ -523,7 +523,9 @@ def test_the_title_asks_ollama_not_to_reason_and_survives_a_refusal(monkeypatch)
         def json(self):
             return self._body
 
-    def fake_post(_url, json=None, **_kwargs):
+    def fake_post(url, json=None, **_kwargs):
+        if url.endswith("/api/show"):
+            return Reply(404, {})
         sent.append(dict(json))
         if "think" in json:
             return Reply(400, {"error": "registry.ollama.ai/x does not support thinking"})

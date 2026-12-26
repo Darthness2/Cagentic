@@ -11,6 +11,9 @@ publishes a release.
 - **Thinking no longer turns up in the answer.** When a model mentioned a think tag in its own
   thoughts, Cagentic took them for finished, and the rest of them appeared as the reply, down to a
   stray `</think>`. Thinking now travels apart from the answer all the way, also in saved chats.
+- **With thinking switched off, a model doesn't think.** Some from Hugging Face, Qwen3 for one, did
+  anyway, and their thoughts stood there as the answer until they were done. Now they answer right
+  away, and their chats get a name. Tuning says when a model always thinks, or never does.
 - **Stop works at once,** also while a model loads, a command runs or a page is being fetched, and
   what was written so far is kept. On Windows it waited until the model had finished.
 - **Every request to a local model starts about two seconds sooner on Windows,** where looking for

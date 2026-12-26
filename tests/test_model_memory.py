@@ -1134,7 +1134,13 @@ def test_a_chats_name_does_not_keep_a_model_that_should_go(monkeypatch) -> None:
     # The name has a request of its own, and that one asked for 30 minutes whatever was set: a
     # Stop while a new chat was being named left the model there for as long.
     sent: list[dict] = []
-    monkeypatch.setattr(requests, "post", lambda url, **kw: sent.append(kw["json"]) or _Answer())
+
+    def post(url, json=None, **_kwargs):
+        if url.endswith("/api/chat"):
+            sent.append(json)
+        return _Answer()
+
+    monkeypatch.setattr(requests, "post", post)
     client = OllamaClient("http://h:1", keep_alive=0)
     client.short_answer("m", "name this")
     assert sent[0]["keep_alive"] == ollama_client.BRIEF_STAY

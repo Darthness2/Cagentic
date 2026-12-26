@@ -152,6 +152,27 @@ def used_briefly(host: str) -> list[str]:
     return [model for _, model in used]
 
 
+# How a chat template ends that opens the thoughts whatever it was asked for: one of Ollama's, or one
+# that came with the model. And how one of Ollama's writes the thoughts of an answer in front of it.
+_OPENS_THOUGHTS = re.compile(
+    r"<think>(?:\s|\\n)*(?:['\"]\s*-?\}\}\s*)?"
+    r"(?:\{\{-?\s*end\s*-?\}\}\s*|\{%-?\s*endif\s*-?%\}\s*)*$"
+)
+_WRITES_THOUGHTS = re.compile(r"<think>\s*\{\{-?\s*\.Thinking\s*-?\}\}\s*</think>")
+_NO_THOUGHTS = {"role": "assistant", "content": "", "thinking": "\n\n"}
+# What `_skips_thoughts` said, by server and file.
+_SKIPS_THOUGHTS: dict[tuple[str, str], bool | None] = {}
+
+
+def _skips_thoughts(shown: dict) -> bool | None:
+    """For a model (from `/api/show`) that thinks whatever it is asked: whether it goes on after
+    `_NO_THOUGHTS`. None for all others."""
+    template = str(shown.get("template") or "")
+    if not _OPENS_THOUGHTS.search(template):
+        return None
+    return bool(_WRITES_THOUGHTS.search(template))
+
+
 def known_facts(host: str, model: str) -> dict[str, Any]:
     """`OllamaClient.facts` as far as they are known already, for a caller that can't wait."""
     return _FACTS.get((host, model_key(model))) or {"can": None, "context": 0}
@@ -985,6 +1006,29 @@ class OllamaClient:
             payload.setdefault("truncate", False)
         if facts["can"] is not None and "thinking" not in facts["can"]:
             payload.pop("think", None)
+        if payload.get("think") is False:
+            self._without_thoughts(payload)
+
+    def _without_thoughts(self, payload: dict) -> None:
+        """Have a model answer without thoughts that thinks whatever it is asked.
+
+        Hugging Face gives Qwen3, for one, a template that always opens them. `think: false`
+        changes nothing there, except that Ollama no longer sorts them out: with thinking switched
+        off, half a minute of thoughts stood there as the answer, and chats got no name. After an
+        empty thought such a model answers at once.
+        """
+        model = str(payload.get("model"))
+        digest = _LISTED.get(self.host, {}).get(model_key(model), ("", ""))[1]
+        file = (self.host, digest or model_key(model))
+        if file not in _SKIPS_THOUGHTS:
+            if not (shown := self._show(model)):
+                return
+            _SKIPS_THOUGHTS[file] = _skips_thoughts(shown)
+        skips, messages = _SKIPS_THOUGHTS[file], payload["messages"]
+        if skips is False:
+            payload["think"] = True  # so that Ollama keeps them out of the answer at least
+        elif skips and messages and messages[-1].get("role") != "assistant":
+            payload["messages"] = [*messages, _NO_THOUGHTS]
 
     def _stay(self, model: str) -> Any:
         """How long Ollama is told to keep *model* after this request."""
@@ -1569,6 +1613,7 @@ class OllamaClient:
         `context` is the longest window it was trained for, `layers` how many can
         go on the graphics card, `parameters` the defaults its Modelfile sets.
         `vision` says whether it can look at a picture, and is absent when Ollama doesn't say.
+        `thinks` is "never" or "always" for a model that leaves no choice whether it thinks first.
         Best-effort: anything that can't be read is 0 or empty, never guessed.
         """
         data = self._show(model)
@@ -1579,6 +1624,10 @@ class OllamaClient:
         }
         if isinstance(data.get("capabilities"), list):
             out["vision"] = "vision" in data["capabilities"]
+            if _skips_thoughts(data) is False:
+                out["thinks"] = "always"
+            elif "thinking" not in data["capabilities"]:
+                out["thinks"] = "never"
         for line in str(data.get("parameters") or "").splitlines():
             name, _, raw = line.strip().partition(" ")
             if name and name != "stop":
@@ -1725,21 +1774,23 @@ class OllamaClient:
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
+            "think": False,
             "options": {"temperature": 0.2, "num_predict": limit},
         }
         self._apply_keep_alive(payload)
-        # A model with no reasoning switch can refuse the field itself.
-        for attempt in ({**payload, "think": False}, payload):
+        while True:
             with self._noted(payload) as answered:
                 r = hang_up.post(
                     f"{self.host}/api/chat",
-                    json=attempt,
+                    json=payload,
                     timeout=(self.connect_timeout, self.nonstream_read_timeout),
                 )
                 if r.status_code == 200:
                     answered()
-            if r.status_code != 400 or not _looks_like_think_error(r.text):
+            refused = r.status_code == 400 and _looks_like_think_error(r.text)
+            if not refused or "think" not in payload:
                 break
+            del payload["think"]  # a model with no reasoning switch can refuse the field itself
         if r.status_code != 200:
             raise self._failed(r.status_code, r.text, model)
         return str((r.json().get("message") or {}).get("content") or "")

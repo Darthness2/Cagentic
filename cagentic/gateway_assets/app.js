@@ -7244,6 +7244,7 @@ $('#stDeleteAll').onclick=()=>{
 // settings read, because it talks to Ollama.
 let _tuneStatus=null, _tuneAsk=0, _tnMoving=false;
 const TN_CTX=[4096,8192,16384,24576,32768,49152,65536,98304,131072,196608,262144,524288,1048576];
+const TN_THINK=$('#tnThinkHint').textContent;
 const tnK=n=>n%1024===0||n>=10240?Math.round(n/1024)+'K':n.toLocaleString(UI_LANG);
 // The slider stops at what the model supports; the box beside it takes any number.
 function tnStops(){
@@ -7301,6 +7302,8 @@ function tnFill(){
   range.setAttribute('aria-valuetext',(t.num_ctx?'':'Automatic, ')+tnK(tokens)+' tokens');
   $('#tn-num_ctx').placeholder='Auto ('+tnK(tnAuto())+')';
   if(!_tnMoving) tnCtxHint(t.num_ctx);
+  $('#tnThinkHint').textContent=limits.thinks==='never'?'For models that can reason. The one you have chosen answers right away, on or off.'
+    :limits.thinks==='always'?'For models that can reason. The one you have chosen always thinks first, on or off.':TN_THINK;
   $('#tnLayersHint').textContent='0 runs the model on the processor only. Automatic fits as many as it can.'+(limits.layers?' This model has '+limits.layers+'.':'');
   tnPaintStatus();
 }
