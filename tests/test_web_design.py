@@ -324,6 +324,15 @@ class TestOneLook(unittest.TestCase):
         used = re.sub(r"/\*.*?\*/", "", _CSS, flags=re.S).count("dvh")
         self.assertEqual(used, 2, "use var(--page-h)")
 
+    def test_a_mac_gets_the_styles_that_it_knows_by_an_older_name(self) -> None:
+        """Safari before 18 blurs nothing without -webkit-, and has user-select only with it. In
+        the Mac app the chat stood sharp behind every dialog."""
+        for rule in re.findall(r"\{[^{}]*\}", _CSS):
+            for name in ("backdrop-filter", "user-select"):
+                plain = re.findall(rf"(?<![-\w]){name}: ([^;}}]+)", rule)
+                older = re.findall(rf"-webkit-{name}: ([^;}}]+)", rule)
+                self.assertEqual([v.strip() for v in plain], [v.strip() for v in older], rule)
+
 
 if __name__ == "__main__":
     unittest.main()
