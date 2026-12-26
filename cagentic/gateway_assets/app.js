@@ -3010,7 +3010,7 @@ function loadWaits(spec,why){
 }
 function waitLabel(){
   if(wait.phase==='loading') return loadWaits(wait.spec,wait.waitsFor)
-    ||'Loading '+modelParts(wait.spec).title+' into memory'+(wait.size?' ('+fmtSize(wait.size)+')':'');
+    ||'Loading '+modelTitle(wait.spec)+' into memory'+(wait.size?' ('+fmtSize(wait.size)+')':'');
   if(wait.phase==='reading'&&!wait.again) return 'Reading your message';
   if(wait.phase==='tool') return toolNow()?._tool.doing||'Working';
   return 'Thinking';
@@ -6716,7 +6716,7 @@ $('#tn-compact_at').addEventListener('input',e=>{ $('#tnCompactVal').textContent
 for(const type of ['pointerup','change','blur']) $('#tnCtxRange').addEventListener(type,()=>{ _tnMoving=false; });
 $('#tnCtxRange').addEventListener('input',e=>{ const n=tnStops()[+e.target.value]; _tnMoving=true; $('#tn-num_ctx').value=n; tnCtxHint(n); });
 $('#tnCtxRange').addEventListener('change',e=>tnSave('num_ctx',tnStops()[+e.target.value]));
-$('#tnReset').onclick=()=>showConfirm('Every setting on this page, temperature included, goes back to how Cagentic came.',
+$('#tnReset').onclick=()=>showConfirm('Everything on this page goes back to its original value, temperature included.',
   ()=>{ saveSetting({tuning_reset:true}).then(memPoll); },{title:'Reset this page?',ok:'Reset'});
 $('#tokenStats').onclick=toggleContextPanel;
 $('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettings('tuning'); };

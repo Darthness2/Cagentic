@@ -272,6 +272,12 @@ def test_a_model_that_is_loading_is_not_called_thinking() -> None:
         )
 
     assert at("loading", 1) == ["Loading Gemma 3 12B into memory", ""]
+    # One name for one model: the header told two builds apart, and this line didn't.
+    qwen = "hf.co/unsloth/Qwen3-8B-GGUF:"
+    twins = _WAIT.replace("SAVED", "'{}'").replace("gemma3:12b", qwen + "Q4_K_M")
+    twins = twins.replace("models:[]", f"models:['{qwen}Q4_K_M','{qwen}Q8_0']")
+    said = page("waitLabel()", *_WAITING, before=twins)
+    assert said == "Loading Qwen3 8B (Q4_K_M) into memory"
     assert at("loading", 5)[1] == "The next messages won’t wait for this."
     assert at("loading", 70)[1] == "Large models can take a few minutes."
     assert at("reading", 2) == ["Reading your message", ""]
