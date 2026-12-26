@@ -374,6 +374,28 @@ def test_while_a_message_is_answered_again_the_old_answer_is_not_shown(gw, model
     assert saved(chat) == ["one", "re: one", "two", "re: two"]
 
 
+def test_a_second_try_that_fails_leaves_a_stopped_reply_as_it_was(gw, model, monkeypatch) -> None:
+    # Its half answer seemed to have failed as well after a reload, and for the new reason.
+    page = send(gw, "tell me a story")
+    model.say("Once upon")
+    page.first("delta")
+    chat = gw.session["id"]
+    ask(gw, "/api/abort", {"chat": chat})
+    model.say(" a time", None)
+    page.ends()
+    first = ask(gw, "/api/bootstrap")[1]["current"]["messages"][0]
+
+    def fails(self, model=None, messages=(), **_options):
+        raise OllamaError("llama runner process has terminated")
+        yield
+
+    monkeypatch.setattr(Model, "chat_stream_assembled", fails)
+    page = Page(gw, "POST", "/api/chat/edit", {"id": first["id"], "message": "tell me a story"})
+    page.ends()
+    last = sessions.load(chat)["messages"][-1]
+    assert last["content"].startswith("Once upon") and last["ending"]["how"] == "stopped"
+
+
 def test_a_page_that_comes_during_a_second_answer_is_told_that_there_are_two(gw, model) -> None:
     # Which version this is can only be said once it stays. A page that asked for the answer, one
     # that came while it was written and one that is opened later draw the same arrows.

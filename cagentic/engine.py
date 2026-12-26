@@ -2615,9 +2615,12 @@ class QueryEngine:
             self.messages = versions.keep(removed, messages, at)
             return self.messages[at]
         why = messages[-1].get("ending") if at is not None else None
-        if why and why.get("how") == "failed" and removed[-1].get("ending"):
+        last = removed[-1]
+        was = last["role"] != "user" and (last.get("ending") or {}).get("how")
+        if why and why.get("how") == "failed" and last.get("ending") and was != "stopped":
             # What is put back had failed as well. One line says why there is no reply, the newest.
-            removed = [*removed[:-1], {**removed[-1], "ending": why}]
+            # Not below a reply that was stopped: its words didn't fail.
+            removed = [*removed[:-1], {**last, "ending": why}]
         self.messages = messages[:at] + removed
         return None
 
