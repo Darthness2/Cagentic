@@ -2231,7 +2231,7 @@ def t_mcp_list_tools(args: dict, ctx: ToolContext) -> str:
     if not server:
         return "ERROR: mcp_list_tools requires 'server'"
     try:
-        tools = mgr.list_tools(server)
+        tools = mgr.get(server).list_tools(stopping=stop_requested(ctx))
     except Exception as e:
         return f"ERROR: {e}"
     if not tools:
@@ -2239,8 +2239,8 @@ def t_mcp_list_tools(args: dict, ctx: ToolContext) -> str:
     lines = []
     for t in tools[:60]:
         n = t.get("name", "?")
-        d = (t.get("description") or "").splitlines()[0][:160]
-        lines.append(f"  - {n}  —  {d}")
+        d = " ".join(str(t.get("description") or "").split())[:160]
+        lines.append(f"  - {n}" + (f"  —  {d}" if d else ""))
     return "\n".join(lines)
 
 
@@ -2258,7 +2258,7 @@ def t_mcp_call(args: dict, ctx: ToolContext) -> str:
     try:
         from .mcp_client import format_tool_result
 
-        result = mgr.call_tool(server, name, arguments)
+        result = mgr.get(server).call_tool(name, arguments, stopping=stop_requested(ctx))
     except Exception as e:
         return f"ERROR: {e}"
     return _truncate(format_tool_result(result))
@@ -2273,7 +2273,7 @@ def t_mcp_list_prompts(args: dict, ctx: ToolContext) -> str:
     if not server:
         return "ERROR: mcp_list_prompts requires 'server'"
     try:
-        items = mgr.list_prompts(server)
+        items = mgr.get(server).list_prompts(stopping=stop_requested(ctx))
     except Exception as e:
         return f"ERROR: {e}"
     if not items:
@@ -2298,7 +2298,9 @@ def t_mcp_get_prompt(args: dict, ctx: ToolContext) -> str:
         return "ERROR: mcp_get_prompt requires 'server' and 'name'"
     arguments = args.get("arguments")
     try:
-        result = mgr.get_prompt(server, name, arguments if isinstance(arguments, dict) else {})
+        result = mgr.get(server).get_prompt(
+            name, arguments if isinstance(arguments, dict) else {}, stopping=stop_requested(ctx)
+        )
     except Exception as e:
         return f"ERROR: {e}"
     parts = []
@@ -2323,7 +2325,7 @@ def t_mcp_list_resources(args: dict, ctx: ToolContext) -> str:
     if not server:
         return "ERROR: mcp_list_resources requires 'server'"
     try:
-        items = mgr.list_resources(server)
+        items = mgr.get(server).list_resources(stopping=stop_requested(ctx))
     except Exception as e:
         return f"ERROR: {e}"
     if not items:
@@ -2346,7 +2348,7 @@ def t_mcp_read_resource(args: dict, ctx: ToolContext) -> str:
     if not server or not uri:
         return "ERROR: mcp_read_resource requires 'server' and 'uri'"
     try:
-        res = mgr.read_resource(server, uri)
+        res = mgr.get(server).read_resource(uri, stopping=stop_requested(ctx))
     except Exception as e:
         return f"ERROR: {e}"
     contents = res.get("contents") or []
@@ -2373,9 +2375,9 @@ def t_mcp_restart(args: dict, ctx: ToolContext) -> str:
     if not ctx.confirm("restart MCP server", str(name)):
         return "ERROR: user denied"
     try:
-        srv = mgr.get(str(name), start=False)
+        srv = mgr.get(str(name))
         srv.stop()
-        srv.start()
+        srv.start(stop_requested(ctx))
     except Exception as e:
         return f"ERROR: {e}"
     return f"OK: restarted MCP server '{name}'"

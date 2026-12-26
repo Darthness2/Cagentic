@@ -6204,8 +6204,8 @@ class Gateway:
             lines = [f"{full_arg}: {len(tools)} tool(s)"]
             for tool in tools[:40]:
                 name = tool.get("name", "?")
-                description = str(tool.get("description") or "").splitlines()[0][:140]
-                lines.append(f"  {name} — {description}")
+                description = " ".join(str(tool.get("description") or "").split())[:140]
+                lines.append(f"  {name}" + (f" — {description}" if description else ""))
             return {"ok": True, "text": "\n".join(lines)}
 
         if cmd == "config":

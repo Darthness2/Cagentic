@@ -1763,7 +1763,7 @@ def repl(
                         print()
                         for t in tools[:40]:
                             n = t.get("name", "?")
-                            d = (t.get("description") or "").splitlines()[0][:140]
+                            d = " ".join(str(t.get("description") or "").split())[:140]
                             ui.list_item(n, detail=d)
                         if len(tools) > 40:
                             ui.meta(f"{len(tools) - 40} more tools")

@@ -63,7 +63,8 @@ def read(entry: Any) -> dict[str, Any]:
         if not url.lower().startswith(("http://", "https://")):
             # Only these: anything else would hand an arbitrary scheme to the HTTP code.
             raise Unusable("Its address has to begin with https:// or http://.")
-        return {"url": url, "headers": _headers(entry.get("headers"))}
+        kind = str(entry.get("type") or entry.get("transport") or "").lower()
+        return {"url": url, "headers": _headers(entry.get("headers")), "sse": kind == "sse"}
     cwd = entry.get("cwd")
     return {
         "command": _command(entry),
