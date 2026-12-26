@@ -1689,18 +1689,24 @@ class DesktopApp:
         """Show it in the corner of the screen. A click opens the bell, which has it as well.
 
         At the tray icon on Windows: the way without one (`proactive._desktop_notify`) is a message
-        from "Windows PowerShell", and a click on that did nothing.
+        from "Windows PowerShell", and a click on that did nothing. On a Mac that way is one from
+        "Script Editor".
         """
         from . import proactive
 
-        if sys.platform != "win32" or self.tray is None or not self.tray.running:
-            proactive.announce(created)
-            return
         item = created[0] if len(created) == 1 else proactive.together(created)
         title, body = proactive.on_screen(item)
         if not body:  # then Windows shows nothing at all
             title, body = "Cagentic", title
-        self.tray.notify(body, title=title, clicked=clicked or self.open_notices)
+        does = clicked or self.open_notices
+        if sys.platform == "darwin":
+            from . import desktop_macos
+
+            desktop_macos.notify(title, body, does, lambda: proactive.announce(created))
+        elif sys.platform == "win32" and self.tray is not None and self.tray.running:
+            self.tray.notify(body, title=title, clicked=does)
+        else:
+            proactive.announce(created)
 
     def open_notices(self) -> None:
         self.bring_forward()
@@ -1816,6 +1822,20 @@ def _left_out() -> list[str]:
     return lost + [f"{what}: not in the build" for what, there in needed.items() if not there]
 
 
+def _whose_messages() -> str:
+    """Whether macOS takes a message in Cagentic's own name. Only a real one can tell."""
+    from Foundation import NSDate, NSRunLoop
+
+    from . import desktop_macos
+
+    refused = threading.Event()
+    desktop_macos.notify("Cagentic", "A test of this build.", lambda: None, refused.set)
+    deadline = time.monotonic() + desktop_macos.TAKEN_WITHIN + 1
+    while not desktop_macos._taken and not refused.is_set() and time.monotonic() < deadline:
+        NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.2))
+    return "Cagentic" if desktop_macos._taken else "Script Editor"
+
+
 def self_test() -> int:
     """Check a build without opening a window: assets are present and a gateway serves them.
 
@@ -1871,6 +1891,11 @@ def self_test() -> int:
 
             if desktop_macos.cli_executable() is None:
                 failures.append("cagentic-cli is missing from Contents/MacOS")
+            # No failure: a Mac where nobody has allowed them needn't take any.
+            try:
+                _log.info("self-test: messages come from %s", _whose_messages())
+            except Exception:
+                _log.warning("self-test: can't tell who messages come from", exc_info=True)
 
     if sys.platform == "win32":
         # Load the window icon the way pywebview's WinForms window does. A PNG-compressed .ico

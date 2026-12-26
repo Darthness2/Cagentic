@@ -534,7 +534,8 @@ def _desktop_notify(item: dict) -> None:
     title, body = on_screen(item)
     try:
         if sys.platform == "darwin":
-            # It comes from "Script Editor", so the name of the app has to be in the text.
+            # It comes from "Script Editor", so the name of the app has to be in the text. The app
+            # sends its own (desktop_macos.notify) and needs this one where macOS doesn't take that.
             script = (
                 f"display notification {json.dumps(body, ensure_ascii=False)} "
                 f'with title "Cagentic" subtitle {json.dumps(title, ensure_ascii=False)}'

@@ -17,6 +17,8 @@ What a Mac person expects from a resident app, and where each lives:
   (applicationShouldHandleReopen_hasVisibleWindows_);
 - while the window is hidden the app leaves the Dock, the way a Windows tray app leaves the
   taskbar, and comes back when the window opens (the activation policy);
+- a message in the corner of the screen comes from Cagentic, and a click on it opens Cagentic
+  (`notify`);
 - the `cagentic` terminal command, which a drag-to-Applications install has no installer step
   to set up: a link in /usr/local/bin into the app, made once on request after macOS's own
   administrator prompt. Being a link, every app update moves the command with it.
@@ -34,6 +36,8 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -173,6 +177,89 @@ def set_dock_visible(visible: bool) -> None:
     on_main_thread(apply)
 
 
+# ------------------------------------------------------------------------- notifications ----
+
+# Seconds in which macOS says that it has taken a message. After that it goes the other way.
+TAKEN_WITHIN = 4.0
+_clicks: dict[str, Callable[[], None]] = {}  # what a click on each message does
+_taken: set[str] = set()
+_listener: Any = None  # macOS itself keeps no hold of it
+
+
+def notify(
+    title: str, body: str, clicked: Callable[[], None], otherwise: Callable[[], None]
+) -> None:
+    """A message in the corner of the screen in Cagentic's own name. A click on it does *clicked*.
+
+    `osascript` sends one in the name of "Script Editor", which is also what a click on it opens,
+    and shows none at all before that program is allowed to. But macOS needn't take ours either: a
+    source checkout has no name, and nobody known has signed the app. *otherwise* is for then.
+    """
+    key = uuid.uuid4().hex
+    _clicks[key] = clicked
+    for old in list(_clicks)[:-50]:
+        del _clicks[old]
+
+    def send() -> None:
+        try:
+            from Foundation import NSUserNotification, NSUserNotificationCenter
+
+            center = NSUserNotificationCenter.defaultUserNotificationCenter()
+            if center is not None:
+                center.setDelegate_(_hears_of_messages())
+                message = NSUserNotification.alloc().init()
+                message.setIdentifier_(key)
+                message.setTitle_(title)
+                message.setInformativeText_(body)
+                center.deliverNotification_(message)
+        except Exception:
+            _log.debug("no message in Cagentic's own name", exc_info=True)
+
+    def look() -> None:
+        if key in _taken:
+            _taken.discard(key)
+        else:
+            _clicks.pop(key, None)
+            otherwise()
+
+    on_main_thread(send)
+    later = threading.Timer(TAKEN_WITHIN, look)
+    later.daemon = True
+    later.start()
+
+
+def _hears_of_messages() -> Any:
+    global _listener
+    if _listener is None:
+        import objc
+        from Foundation import NSObject
+
+        class CagenticMessages(NSObject):
+            @objc.typedSelector(b"Z@:@@")
+            def userNotificationCenter_shouldPresentNotification_(
+                self, center: Any, message: Any
+            ) -> bool:
+                return True  # or nothing shows while a window of ours is in front
+
+            @objc.typedSelector(b"v@:@@")
+            def userNotificationCenter_didDeliverNotification_(
+                self, center: Any, message: Any
+            ) -> None:
+                _taken.add(str(message.identifier()))
+
+            @objc.typedSelector(b"v@:@@")
+            def userNotificationCenter_didActivateNotification_(
+                self, center: Any, message: Any
+            ) -> None:
+                # One from before the last start opens the window.
+                does = _clicks.pop(str(message.identifier()), None) or _hooks.get("reopen")
+                if does is not None:
+                    threading.Thread(target=does, name="cagentic-message", daemon=True).start()
+
+        _listener = CagenticMessages.alloc().init()
+    return _listener
+
+
 def _session_ends() -> bool:
     """Whether macOS wants the app to quit because the person logs out, restarts or shuts down.
 
@@ -258,8 +345,6 @@ def install_app_hooks(
 
 
 def _call(name: str) -> None:
-    import threading
-
     hook = _hooks.get(name)
     if hook is not None:
         # Off the main thread: both hooks end in pywebview calls that queue work back onto it.

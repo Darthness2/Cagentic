@@ -10,9 +10,11 @@ from __future__ import annotations
 import importlib.util
 import os
 import plistlib
+import queue
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -401,3 +403,116 @@ def test_the_gateway_relaxes_its_policy_only_for_the_desktop_window(tmp_path, mo
         assert "object-src 'none'" in policy("/?shell=desktop")
     finally:
         gateway.stop()
+
+
+# ---------------------------------------------------------------------- its messages ----
+
+
+class MessageCentre:
+    """macOS' side of a message, as far as the app talks to it."""
+
+    def __init__(self, takes: bool) -> None:
+        self.takes, self.shown, self.listener = takes, [], None
+
+    def setDelegate_(self, listener) -> None:
+        self.listener = listener
+
+    def deliverNotification_(self, message) -> None:
+        assert self.listener.userNotificationCenter_shouldPresentNotification_(self, message)
+        if self.takes:
+            self.shown.append(message)
+            self.listener.userNotificationCenter_didDeliverNotification_(self, message)
+
+    def click(self) -> None:
+        message = self.shown.pop()
+        self.listener.userNotificationCenter_didActivateNotification_(self, message)
+
+
+@pytest.fixture
+def message_centre(monkeypatch):
+    class Thing:
+        @classmethod
+        def alloc(cls):
+            return cls()
+
+        def init(self):
+            return self
+
+    class Message(Thing):
+        def __getattr__(self, name: str):
+            if name.startswith("set"):
+                return lambda value: self.__dict__.__setitem__(name[3:-1], value)
+            raise AttributeError(name)
+
+        def identifier(self) -> str:
+            return self.__dict__["Identifier"]
+
+    centre = MessageCentre(takes=True)
+    foundation = SimpleNamespace(
+        NSObject=Thing,
+        NSUserNotification=Message,
+        NSUserNotificationCenter=SimpleNamespace(defaultUserNotificationCenter=lambda: centre),
+    )
+    monkeypatch.setitem(sys.modules, "Foundation", foundation)
+    monkeypatch.setitem(
+        sys.modules, "objc", SimpleNamespace(typedSelector=lambda signature: lambda method: method)
+    )
+    monkeypatch.setattr(desktop_macos, "on_main_thread", lambda do: do())
+    monkeypatch.setattr(desktop_macos, "TAKEN_WITHIN", 0.05)
+    monkeypatch.setattr(desktop_macos, "_listener", None)
+    monkeypatch.setattr(desktop_macos, "_clicks", {})
+    monkeypatch.setattr(desktop_macos, "_taken", set())
+    monkeypatch.setattr(desktop_macos, "_hooks", {})
+    return centre
+
+
+def test_a_message_comes_from_cagentic_and_a_click_does_what_it_is_about(message_centre):
+    """It came from "Script Editor", and a click on it opened that."""
+    done: queue.Queue[str] = queue.Queue()
+    ways = (lambda: done.put("clicked"), lambda: done.put("the other way"))
+    desktop_macos.notify("Call mum", "Reminder for 17:00.", *ways)
+    assert vars(message_centre.shown[0])["Title"] == "Call mum"
+    with pytest.raises(queue.Empty):
+        done.get(timeout=0.3)
+    message_centre.click()
+    assert done.get(timeout=5) == "clicked"
+    # One that stayed there from before the last start.
+    desktop_macos._hooks["reopen"] = lambda: done.put("opened")
+    desktop_macos.notify("Call mum", "Reminder for 17:00.", *ways)
+    desktop_macos._clicks.clear()
+    message_centre.click()
+    assert done.get(timeout=5) == "opened"
+
+
+@pytest.mark.parametrize("trouble", ["not taken", "no centre", "no such thing"])
+def test_a_message_that_macos_does_not_take_goes_the_other_way(
+    message_centre, monkeypatch, trouble
+):
+    """A lost reminder is worse than one with a strange name on it."""
+    message_centre.takes = False
+    if trouble == "no centre":  # started from a source checkout
+        sys.modules["Foundation"].NSUserNotificationCenter = SimpleNamespace(
+            defaultUserNotificationCenter=lambda: None
+        )
+    elif trouble == "no such thing":  # in a macOS to come
+        del sys.modules["Foundation"].NSUserNotificationCenter
+    done: queue.Queue[str] = queue.Queue()
+    ways = (lambda: done.put("clicked"), lambda: done.put("the other way"))
+    desktop_macos.notify("Call mum", "Reminder for 17:00.", *ways)
+    assert done.get(timeout=5) == "the other way"
+    with pytest.raises(queue.Empty):
+        done.get(timeout=0.2)
+
+
+def test_what_the_app_says_on_a_mac_goes_through_its_own_messages(tmp_path, monkeypatch):
+    sent = []
+    monkeypatch.setattr(desktop.sys, "platform", "darwin")
+    monkeypatch.setattr(desktop_macos, "notify", lambda *said: sent.append(said))
+    app = desktop.DesktopApp(tmp_path / "log")
+    app.announce([{"title": "Call mum", "body": "Reminder for 17:00.", "kind": "reminder"}])
+    title, body, clicked, _ = sent.pop()
+    assert (title, body, clicked) == ("Call mum", "Reminder for 17:00.", app.open_notices)
+    tray = bg.Tray(tmp_path / "icon.png", on_open=lambda: None, on_quit=lambda: None)
+    tray._icon, tray._held = SimpleNamespace(notify=lambda *said: None), None
+    tray.notify("Open it to update.", "Cagentic 1.2 is available")
+    assert sent.pop()[:2] == ("Cagentic 1.2 is available", "Open it to update.")
