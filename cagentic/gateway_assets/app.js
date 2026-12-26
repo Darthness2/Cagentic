@@ -5133,8 +5133,7 @@ function memEvery(){
 let _modelsSeen=-1e9, _lookedAt=-1e9;
 function lookAtModels(){
   if(document.hidden||!state.bootReady||performance.now()-_lookedAt<300) return; // both events come together
-  _lookedAt=performance.now(); memPoll();
-  if(mbIsOpen()||mb.pulls.some(p=>p.state==='running')) mbPoll();
+  _lookedAt=performance.now(); memPoll(); mbPoll(); // a download can have been started in another window
   if(performance.now()-_modelsSeen>3000){ _modelsSeen=performance.now(); loadModelCatalog(); }
 }
 document.addEventListener('visibilitychange',lookAtModels);

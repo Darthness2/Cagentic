@@ -1792,6 +1792,19 @@ def test_a_first_model_is_one_click_away_and_the_first_message_can_wait_for_it(
     assert page.query_selector("#appToast.show") is None
 
 
+def test_a_window_that_comes_to_the_front_shows_a_download_started_in_another(
+    dialog: Dialog,
+) -> None:
+    """It knew of the download only once its Models window was opened."""
+    page = dialog.page
+    row = pull("qwen3:30b", total=19 * GB, completed=2 * GB, status="Downloading…")
+    dialog.says[PULLS] = {"pulls": [row]}
+    page.wait_for_timeout(400)
+    assert page.inner_text("#sidebarPullBadge") == ""
+    page.evaluate("window.dispatchEvent(new Event('focus'))")
+    dialog.until(lambda: page.inner_text("#sidebarPullBadge") == "10%", "how far it is")
+
+
 def test_a_message_without_a_model_waits_where_it_can_be_seen(dialog: Dialog) -> None:
     """Enter only moved the focus to the Download button. Nothing said why nothing was sent."""
     _without_a_model(dialog)
