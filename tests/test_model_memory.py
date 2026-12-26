@@ -129,6 +129,44 @@ def test_cancel_ends_a_load_at_once() -> None:
     _until(lambda: _states(memory) == {"big": "loaded"})
 
 
+@pytest.mark.parametrize("everything", [False, True], ids=["Cancel", "Unload all"])
+def test_cancel_as_the_load_ends_leaves_nothing_in_memory(everything) -> None:
+    # Ollama was done, its answer still on the way: the model stayed, and 36 GB with it. The same
+    # with Load on a model that was in memory already, which takes Ollama a moment to say.
+    class Done(FakeOllama):
+        def load(self, model: str, call: Call | None = None) -> None:
+            super().load(model)
+            assert call is not None and call.wait(5)
+            raise OllamaError("Loading was cancelled.")
+
+    fake = Done()
+    memory = ModelMemory(lambda: fake)
+    memory.status()
+    memory.load("big")
+    _until(lambda: "big" in fake.inside)
+    memory.unload_all() if everything else memory.unload("big")
+    _until(lambda: not _loading_threads())
+    _until(lambda: fake.inside == {} and _states(memory) == {})
+
+
+def test_cancel_and_then_load_again_as_the_load_ends_keeps_the_model() -> None:
+    class Done(FakeOllama):
+        def load(self, model: str, call: Call | None = None) -> None:
+            super().load(model)
+            if len(self.asked) == 1:
+                assert call is not None and call.wait(5)
+                raise OllamaError("Loading was cancelled.")
+
+    fake = Done()
+    memory = ModelMemory(lambda: fake)
+    memory.load("big")
+    _until(lambda: "big" in fake.inside)
+    memory.unload("big")
+    memory.load("big")
+    _until(lambda: not _loading_threads() and _states(memory) == {"big": "loaded"})
+    assert "big" in fake.inside
+
+
 def test_cancel_before_ollama_was_even_asked() -> None:
     # Making room in the other engine comes first and can take a while.
     fake, room = FakeOllama(), threading.Event()

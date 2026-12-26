@@ -865,8 +865,10 @@ class OllamaClient:
             with _uses:
                 use.running -= 1
                 if not over:  # refused, which changes nothing, or hung up on, which does
-                    known = stay is not None and use.times is not None
-                    use.times = (*use.times, time.time() + stay) if known else None
+                    if stay is None or use.times is None:
+                        use.times = None
+                    else:
+                        use.times += (time.time() + stay,)
 
     @staticmethod
     def _look_for_others(host: str, rows: list[dict], before: dict[tuple[str, str], _Use]) -> None:

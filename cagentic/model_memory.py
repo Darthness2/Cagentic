@@ -227,6 +227,10 @@ class ModelMemory:
         except Exception:
             _log.exception("loading a model failed")
             error = "The model could not be loaded."
+        # Cancelled in the moment between Ollama being done and its answer reaching us, or while the
+        # model was in memory already: what somebody has just called off doesn't stay there.
+        undo = None
+        inside = op["call"].ended and (not error or self._inside(key, unsure=False))
         with self._lock:
             current = self._ops.get(key)
             if current is op:
@@ -235,17 +239,11 @@ class ModelMemory:
                     op["asked"] = None
                 else:
                     del self._ops[key]
-            # Cancelled in the moment between Ollama being done and its answer reaching us.
-            undo = current is None and not error
-            if undo:
-                self._freeing.append(key)
-        if undo:
-            try:
-                self._client().unload(op["model"])
-            except (OllamaError, RuntimeError, OSError):
-                _log.warning("unloading after a cancelled load failed", exc_info=True)
-            finally:
-                self._freeing.remove(key)
+            elif current is None and inside:
+                undo = {"model": op["model"], "state": "unloading", "since": time.monotonic()}
+                self._ops[key] = undo
+        if undo is not None:
+            self._unload(key, undo, asked_for=False)
         if file_is_bad is not None:
             from . import ollama_support
 
@@ -373,10 +371,10 @@ class ModelMemory:
             else:
                 del self._ops[key]
 
-    def _inside(self, key: str) -> bool:
-        """Is the model in memory right now? Yes, as long as Ollama doesn't say that it isn't."""
+    def _inside(self, key: str, unsure: bool = True) -> bool:
+        """Is the model in memory right now? *unsure* is the answer when Ollama has none."""
         now = self._ollama.look(10, after=self._ollama.mark())
-        return now.late or now.error is not None or key in self._listed(now)
+        return unsure if now.late or now.error is not None else key in self._listed(now)
 
     def _left(self, key: str, op: dict) -> bool:
         """Wait until the model Ollama was asked to free is gone. False when it isn't going:
