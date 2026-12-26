@@ -1075,10 +1075,10 @@ class DesktopApp:
         native = getattr(self.window, "native", None)
         if sys.platform == "win32" and native is not None:
             desktop_windows.set_up_page(native, self._zoom(), self._page_lost)
-        elif sys.platform == "darwin" and self._zoom() != 1.0:
+        elif sys.platform == "darwin":
             from . import desktop_macos
 
-            desktop_macos.set_zoom(self._zoom())
+            desktop_macos.set_up_page(self._zoom())
 
     def on_engine(self, renderer: str) -> bool:
         """Whether to open the window with what pywebview found to show it with.

@@ -535,14 +535,21 @@ def test_a_right_click_offers_what_fits_the_window(cocoa):
 def test_the_size_of_the_page_changes_on_a_mac_too(cocoa, monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
     sizes: list[float] = []
+    everywhere: list[bool] = []  # where Tab goes: only to what can be written in, or everywhere
+    preferences = SimpleNamespace(setTabFocusesLinks_=everywhere.append)
     app = desktop.DesktopApp(Path("app.log"))
-    assert app.zoom(1) is None, "there is no window yet"
-    page = SimpleNamespace(webview=SimpleNamespace(setPageZoom_=sizes.append))
-    cocoa.BrowserView.instances["master"] = page
     app._set_up_page()
-    assert sizes == [], "as large as it is"
+    assert app.zoom(1) is None, "there is no window yet"
+    page = SimpleNamespace(
+        setPageZoom_=sizes.append,
+        configuration=lambda: SimpleNamespace(preferences=lambda: preferences),
+    )
+    cocoa.BrowserView.instances["master"] = SimpleNamespace(webview=page)
+    app._set_up_page()
+    assert (sizes, everywhere) == ([], [True]), "as large as it is"
     assert [app.zoom(1), app.zoom(1), app.zoom(-1)] == [110, 125, 110]
-    app._set_up_page()  # the next start
+    page.configuration = None
+    app._set_up_page()  # the next start, with a web view that has no such setting
     assert sizes == [1.1, 1.25, 1.1, 1.1]
 
 

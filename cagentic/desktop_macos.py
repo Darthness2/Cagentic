@@ -467,19 +467,37 @@ def _right_click(menu: Any) -> None:
         menu.removeAllItems()
 
 
+def set_up_page(zoom: float) -> None:
+    """Before the app's page is opened. Tab goes to its buttons and links too, as it does on Windows.
+
+    A Mac's web view stops only at what can be written in, so without a mouse nobody got to a chat,
+    a setting or a menu, unless "Keyboard navigation" is on in System Settings.
+    """
+    _with_the_page(lambda page: page.configuration().preferences().setTabFocusesLinks_(True))
+    if zoom != 1.0:
+        set_zoom(zoom)
+
+
 def set_zoom(zoom: float) -> bool:
     """How large the page is, as Cmd and + change it in a browser."""
+    return _with_the_page(lambda page: page.setPageZoom_(zoom))
+
+
+def _with_the_page(change: Callable[[Any], Any]) -> bool:
     try:
         from webview.platforms import cocoa
 
         pages = [view.webview for view in list(cocoa.BrowserView.instances.values())]
     except Exception:
-        _log.warning("could not change the size of the page", exc_info=True)
+        _log.warning("could not get at the page", exc_info=True)
         return False
 
     def apply() -> None:
-        for page in pages:
-            page.setPageZoom_(zoom)
+        try:
+            for page in pages:
+                change(page)
+        except Exception:
+            _log.warning("could not change the page", exc_info=True)
 
     on_main_thread(apply)
     return bool(pages)
