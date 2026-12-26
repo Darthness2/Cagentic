@@ -4201,18 +4201,20 @@ function setBootReady(ready){
 // header until the menu had been opened once, "Qwen4-35B-A3B" in the menu, the whole Hugging Face
 // path under Installed, "qwen4:35b-a3b" beside it. And by two sizes, 21.6 GB here and 20.1 GB there,
 // because one screen divided by 1000s and the next by 1024s. Whatever a person reads now goes
-// through modelTitle() and fmtSize(); the exact tag is the tooltip.
+// through modelTitle() and fmtSize(); the exact tag is the tooltip. model_names.py has the same rules for
+// the sentences that Python writes, and a test holds the two together.
 const _MODEL_WORDS={deepseek:'DeepSeek',gpt:'GPT',oss:'OSS',glm:'GLM',vl:'VL',ocr:'OCR',moe:'MoE',qwq:'QwQ',
   smollm:'SmolLM',smollm2:'SmolLM2',smollm3:'SmolLM3',minicpm:'MiniCPM',codellama:'Code Llama',llava:'LLaVA',
   olmo:'OLMo',olmo2:'OLMo 2',starcoder:'StarCoder',starcoder2:'StarCoder2',exaone:'EXAONE',tinyllama:'TinyLlama',
+  lfm2:'LFM2','lfm2.5':'LFM2.5',bge:'BGE',qat:'QAT',embeddinggemma:'EmbeddingGemma',codegemma:'CodeGemma',medgemma:'MedGemma',
   // Every model offered for chat is tuned to follow instructions; Google spells that "-it".
   it:'',latest:'',gguf:'',i1:''};
 // Families written with a space before the version ("Gemma 3"), unlike "Qwen3".
 const _MODEL_SPACED=/^(gemma|llama|mistral|mixtral|ministral|magistral|devstral|codestral|phi|granite|falcon|command|hermes|dolphin|small|nemotron|yi)(\d.*)$/i;
-const _MODEL_BUILD=/(?:^|[-_.:])((?:ud-)?(?:i?q\d+(?:_[a-z0-9]+)*|(?:bf|fp?)(?:16|32)|mxfp\d\w*|int[48]|[48]bit))$/i;
+const _MODEL_BUILD=/(?:^|[-_.:@])((?:ud-)?(?:i?q\d+(?:_[a-z0-9]+)*|(?:bf|fp?)(?:16|32)|mxfp\d\w*|int[48]|[48]bit))$/i;
 function _modelWord(word){
   const low=word.toLowerCase();
-  if(low in _MODEL_WORDS) return _MODEL_WORDS[low];
+  if(Object.hasOwn(_MODEL_WORDS,low)) return _MODEL_WORDS[low];
   if(/^\d+(\.\d+)?[bmk]$/i.test(word)||/^[ae]\d+b$/i.test(word)) return word.toUpperCase();
   if(/^\d+x\d+b$/i.test(word)) return word.slice(0,-1).toLowerCase()+'B';
   const spaced=_MODEL_SPACED.exec(word);
@@ -4255,9 +4257,11 @@ function modelParts(spec){
       name=colon<0?last:last.slice(0,colon); tag=colon<0?'':last.slice(colon+1);
       const build=_MODEL_BUILD.exec(tag); if(build){ parts.build=build[1]; tag=tag.slice(0,build.index); }
     }
-    const build=parts.build?null:_MODEL_BUILD.exec(name); if(build&&build.index){ parts.build=build[1]; name=name.slice(0,build.index); }
+    // Hugging Face's own converter names a repository after the build too: "Foo-7B-Q4_K_M-GGUF".
+    name=name.replace(/[-_.]gguf$/i,'');
+    const build=_MODEL_BUILD.exec(name); if(build&&build.index){ parts.build=parts.build||build[1]; name=name.slice(0,build.index); }
     // A name somebody typed ("My model") is already written for people.
-    parts.title=/\s/.test(name)?name:_modelWords(name.replace(/[-_.]gguf$/i,'')+' '+tag)||name;
+    parts.title=/\s/.test(name)?name:_modelWords(name+' '+tag)||name;
     // "UD" says who squeezed it, which is not what tells two builds apart.
     parts.build=/^latest$/i.test(parts.build)?'':parts.build.replace(/^ud-/i,'').toUpperCase();
   }
@@ -4277,8 +4281,10 @@ function modelTitle(spec){
   const me=modelParts(spec), bare=mbKey(spec);
   const twins=_knownModels().filter(s=>mbKey(s)!==bare&&modelParts(s).title===me.title&&modelParts(s).provider===me.provider);
   if(!twins.length) return me.title;
-  const sameBuild=twins.some(s=>modelParts(s).build===me.build);
-  const apart=[me.build,sameBuild?me.owner:''].filter(Boolean).join(', ');
+  const same=twins.filter(s=>modelParts(s).build===me.build);
+  // "qwen3:8b" and a copy of it called "qwen3-8b" are alike in all of that: then it is how they are spelled.
+  const apart=same.some(s=>modelParts(s).owner===me.owner)?spec.split('/').pop().replace(/^(ollama|openai|magnitude:local):|:latest$/g,'')
+    :[me.build,same.length?me.owner:''].filter(Boolean).join(', ');
   return apart?me.title+' ('+apart+')':me.title;
 }
 // Thousands, as Ollama, Hugging Face and LM Studio count, so a file has the size its download page says.

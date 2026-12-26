@@ -2133,7 +2133,7 @@ def repl(
                     print()
                     continue
                 if fetched and not model_choice.same(fetched.spec, _active_spec()):
-                    ui.meta(f"/model {fetched.name} switches to it")
+                    ui.meta(f"/model {terminal_models.name_to_type(fetched.spec)} switches to it")
                 continue
             if cmd in ("load", "unload"):
                 engines = terminal_models.engines(cfg)
@@ -2151,7 +2151,7 @@ def repl(
                     continue
                 spec = picked.spec if picked else _active_spec()
                 if engines.load(spec) and not model_choice.same(spec, _active_spec()):
-                    ui.meta(f"/model {terminal_models.display_name(spec)} switches to it")
+                    ui.meta(f"/model {terminal_models.name_to_type(spec)} switches to it")
                 continue
             if cmd == "host":
                 if not arg1:

@@ -16,11 +16,19 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from cagentic import config, magnitude, magnitude_client, magnitude_files, providers, storage
+from cagentic import (
+    config,
+    magnitude,
+    magnitude_client,
+    magnitude_files,
+    model_names,
+    providers,
+    storage,
+)
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.engine import _context_overflow
-from cagentic.gateway import Gateway, model_display_name
+from cagentic.gateway import Gateway
 from cagentic.magnitude_client import MagnitudeClient
 from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
 
@@ -1087,8 +1095,8 @@ def gateway(monkeypatch, tmp_path):
 def test_a_spec_is_split_and_named():
     spec = f"magnitude:{MODEL}"
     assert providers.parse_model(spec) == ("magnitude", MODEL)
-    assert model_display_name(spec) == ("Qwen4-35B-A3B", "unsloth")
-    assert model_display_name("magnitude:local:My model:ab12") == ("My model", "")
+    assert model_names.parts(spec)[:2] == ("Qwen4 35B A3B", "unsloth")
+    assert model_names.parts("magnitude:local:My model:ab12")[:2] == ("My model", "")
     cfg: dict = {}
     config.set_model_capability(cfg, spec, "context_window", 5000)
     assert providers.context_window_for(spec, cfg) == 5000

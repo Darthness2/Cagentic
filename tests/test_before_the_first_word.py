@@ -393,7 +393,7 @@ def test_a_load_is_announced_and_is_over_before_the_reply(gw, ollama) -> None:
     ollama.can_load.clear()
     turn = Turn(gw, "What is a comet made of?")
     _until(lambda: turn.events and turn.events[-1][1].get("size") == 10)
-    model = {"waits_for": "", "model": "big", "name": "big", "size": 10}
+    model = {"waits_for": "", "model": "big", "name": "Big", "size": 10}
     assert turn.events[-1] == ("model", {"state": "loading", **model})
     # The message is in the chat already, and the chat in the list: leaving it costs nothing.
     assert [k for k, _ in turn.events][:3] == ["user", "chat_titled", "model"]
@@ -640,7 +640,7 @@ def test_a_model_chosen_during_the_load_answers_instead(gw, ollama) -> None:
     ollama.can_load.set()
     assert turn.ends_within(5)
     told = [(d["state"], d["name"]) for k, d in turn.events if k == "model"]
-    assert list(dict.fromkeys(told)) == [("loading", "big"), ("loading", "eyes"), ("ready", "eyes")]
+    assert list(dict.fromkeys(told)) == [("loading", "Big"), ("loading", "Eyes"), ("ready", "Eyes")]
     assert [c["model"] for c in ollama.chats()] == ["eyes"]
 
 
@@ -867,7 +867,7 @@ def test_a_routine_pushes_no_other_model_out(gw, ollama, monkeypatch) -> None:
     monkeypatch.setattr(gateway_module, "ROUTINE_PATIENCE", 0)
     late = Routine(gw)
     assert late.ends_within(5)
-    assert late.error == "small stayed in memory, so big wasn't loaded for it."
+    assert late.error == "Small stayed in memory, so Big wasn't loaded for it."
 
     ollama.loaded = {}
     free = Routine(gw)

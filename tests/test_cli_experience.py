@@ -161,7 +161,7 @@ def test_terminal_model_command_resolves_short_words(tmp_path, monkeypatch, caps
     assert cli.repl(agent, {}) == 0
     assert activated == ["qwen3.8:27b"]
     output = capsys.readouterr().out
-    assert "switched to qwen3.8:27b" in output
+    assert "switched to Qwen3.8 27B" in output
 
 
 def test_the_terminal_can_correct_a_memory(tmp_path, monkeypatch, capsys):

@@ -526,7 +526,7 @@ def test_both_engines_share_the_installed_list_and_the_menu(gateway, engine):
     named = group["models"][0]
     # The same words a Hugging Face model in Ollama gets.
     assert (named["name"], named["owner"], named["source"]) == (
-        "Qwen4-35B-A3B",
+        "Qwen4 35B A3B",
         "unsloth",
         "huggingface",
     )

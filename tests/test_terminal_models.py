@@ -181,7 +181,7 @@ def test_the_terminal_lists_both_local_engines_and_the_cloud(ollama, monkeypatch
     )
     said, _ = chat("/models", cfg={"providers": {"anthropic": {"api_key": "sk-ant"}}})
     listed = said[said.index("On this computer") :]
-    assert listed.index("Qwen4-35B-A3B") < listed.index("qwen3:8b") < listed.index("Qwen3-0.6B")
+    assert listed.index("Qwen4 35B A3B") < listed.index("Qwen3 8B") < listed.index("Qwen3 0.6B")
     assert "claude" in listed[listed.index("Anthropic") :]
 
 
@@ -189,8 +189,8 @@ def test_a_model_reads_as_it_does_in_the_app(ollama) -> None:
     ollama.models = [tag(QWEN, 0.397, "0.6B"), tag("qwen3:8b")]
     models, trouble = model_choice.local({})
     assert trouble is None
-    assert (models[0].name, models[0].facts) == ("Qwen3-0.6B", "unsloth · 0.6B · Q4_K_M · 397 MB")
-    assert (models[1].name, models[1].facts) == ("qwen3:8b", "8.2B · Q4_K_M · 5.2 GB")
+    assert (models[0].name, models[0].facts) == ("Qwen3 0.6B", "unsloth · 0.6B · Q4_K_M · 397 MB")
+    assert (models[1].name, models[1].facts) == ("Qwen3 8B", "8.2B · Q4_K_M · 5.2 GB")
 
 
 @pytest.mark.parametrize(
@@ -214,7 +214,7 @@ def test_the_list_says_what_fits_and_what_is_in_memory(chat, ollama) -> None:
     ollama.models = [tag("qwen3:8b"), tag("qwen3:32b", 20), tag("llama3.3:70b", 42)]
     ollama.inside = ["qwen3:8b"]
     said, _ = chat("/models")
-    assert "● 1 qwen3:8b 8.2B · Q4_K_M · 5.2 GB · in memory · current" in said
+    assert "● 1 Qwen3 8B 8.2B · Q4_K_M · 5.2 GB · in memory · current" in said
     assert "Q4_K_M · 20 GB · runs slowly" in said
     assert "Q4_K_M · 42 GB · too big for this computer" in said
 
@@ -227,8 +227,8 @@ def test_a_model_has_one_name_in_every_place(chat, ollama) -> None:
     "hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M", cut off after "hf.co/unsloth/SmolLM2-1…"."""
     ollama.models = [tag(QWEN, 0.397, "0.6B"), tag("qwen3:8b")]
     said, _ = chat("/model qwen3:8b", "/model 0.6", "/model", model=QWEN)
-    assert "model: Qwen3-0.6B" in said
-    assert "switched to Qwen3-0.6B, and saved" in said
+    assert "model: Qwen3 0.6B" in said
+    assert "switched to Qwen3 0.6B, and saved" in said
     assert "hf.co" not in said
     assert config.load()["model"] == QWEN
 
@@ -236,21 +236,22 @@ def test_a_model_has_one_name_in_every_place(chat, ollama) -> None:
 def test_two_builds_of_one_model_are_told_apart(chat, ollama) -> None:
     ollama.models = [tag(QWEN), tag(QWEN.replace("Q4_K_M", "Q8_0"), quant="Q8_0"), tag("qwen3:8b")]
     said, _ = chat("/model qwen3-0.6b", "/model 2")
-    assert "1 Qwen3-0.6B (Q4_K_M)" in said and "2 Qwen3-0.6B (Q8_0)" in said
-    assert "switched to Qwen3-0.6B (Q8_0), and saved" in said
+    assert "1 Qwen3 0.6B (Q4_K_M)" in said and "2 Qwen3 0.6B (Q8_0)" in said
+    assert "switched to Qwen3 0.6B (Q8_0), and saved" in said
 
 
 def test_the_whole_name_that_is_shown_wins_over_parts_of_others(ollama) -> None:
-    """With gemma-3-4b and gemma-3-4b-it here, the first one's name "fits more than one model"."""
-    short, longer = "hf.co/a/gemma-3-4b-GGUF:Q4_K_M", "hf.co/a/gemma-3-4b-it-GGUF:Q4_K_M"
+    """With Qwen3 30B and Qwen3 Coder 30B here, the first one's name "fits more than one model"."""
+    short, longer = "hf.co/a/Qwen3-30B-GGUF:Q4_K_M", "qwen3-coder:30b"
     ollama.models = [tag(longer), tag(short)]
-    assert model_choice.resolve("gemma-3-4b", {}).spec == short
+    for typed in ("Qwen3 30B", "qwen3-30b", "qwen3:30b"):
+        assert model_choice.resolve(typed, {}).spec == short
 
 
 def test_the_model_in_use_is_marked_however_it_is_spelled(chat, ollama) -> None:
     ollama.models = [tag("qwen3:latest"), tag("llama3.2:3b")]
     said, _ = chat("/models", model="qwen3")
-    assert "● 1 qwen3:latest" in said and "current" in said
+    assert "● 1 Qwen3" in said and "current" in said
     assert "● 2" not in said
 
 
@@ -285,7 +286,7 @@ def test_a_name_that_fits_several_lists_them(ollama) -> None:
     ollama.models = [tag("qwen3:8b"), tag("qwen3:14b"), tag("gemma3:4b")]
     with pytest.raises(model_choice.Unusable) as caught:
         model_choice.resolve("qwen", {})
-    assert names(caught.value.choices) == ["qwen3:8b", "qwen3:14b"]
+    assert names(caught.value.choices) == ["Qwen3 8B", "Qwen3 14B"]
 
 
 @pytest.mark.parametrize("typed", ["9", "0", "banana", "magnitude:qwen", "magnitude:hf:a/b/c.gguf"])
@@ -357,7 +358,7 @@ def test_a_choice_between_several_can_be_made_by_number(chat, ollama) -> None:
 def test_a_current_model_that_is_gone_is_pointed_out(chat, ollama) -> None:
     ollama.models = [tag("qwen3:8b")]
     said, _ = chat("/models", model="llama3.2:3b")
-    assert "llama3.2:3b, the current model, isn't installed" in said
+    assert "Llama 3.2 3B, the current model, isn't installed" in said
 
 
 def test_a_cloud_model_in_use_is_listed_even_when_its_provider_does_not(chat, ollama) -> None:
@@ -425,7 +426,7 @@ def test_a_wrong_address_can_be_corrected_from_a_cloud_model(chat, ollama) -> No
 def test_what_a_new_address_has_is_said_at_once(chat, ollama) -> None:
     ollama.models = [tag("llama3.2:3b")]
     said, _ = chat("/host 10.0.0.2")
-    assert "qwen3:8b, the current model, isn't there. · /models shows what is" in said
+    assert "Qwen3 8B, the current model, isn't there. · /models shows what is" in said
     ollama.down = OllamaUnreachableError("connection refused")
     said, _ = chat("/host 10.0.0.3")
     assert "Ollama can't be reached at http://10.0.0.3:11434." in said
@@ -583,8 +584,8 @@ def test_a_model_that_is_not_here_can_be_downloaded_from_the_chat(
     ollama.models = [tag("llama3.2:3b")]
     asked = answers("y")
     said, agent = chat("/model qwen3:8b", model="llama3.2:3b")
-    assert asked == [("Download qwen3:8b (5.2 GB) now?", "y/N")]
-    assert "qwen3:8b is ready" in said
+    assert asked == [("Download Qwen3 8B (5.2 GB) now?", "y/N")]
+    assert "Qwen3 8B is ready" in said
     assert agent.model == config.load()["model"] == "qwen3:8b"
 
 
@@ -600,7 +601,7 @@ def test_ctrl_c_stops_a_download_and_says_what_is_left_of_it(
 
     monkeypatch.setattr(terminal_models._Line, "show", interrupted)
     said, agent = chat("/model qwen3:8b", model="llama3.2:3b")
-    assert "Stopped downloading qwen3:8b." in said
+    assert "Stopped downloading Qwen3 8B." in said
     assert agent.model == "llama3.2:3b"
     assert terminal_models._engines is not None
     assert not terminal_models._engines.pulls.active()
@@ -615,7 +616,7 @@ def test_a_download_that_waits_says_what_for_and_goes_on(registry, capsys) -> No
     said = " ".join(capsys.readouterr().out.split())
     assert said.count("! The download server is limiting downloads right now.") == 1
     assert said.count("· What has arrived is kept, and the download goes on") == 1
-    assert said.endswith("qwen3:8b is ready.") and "connection" not in said
+    assert said.endswith("Qwen3 8B is ready.") and "connection" not in said
 
 
 @pytest.mark.parametrize(
@@ -694,11 +695,11 @@ def hub(registry, monkeypatch) -> dict[str, dict]:
     ("typed", "question", "model"),
     [
         # The one that suits this computer best, and what for, instead of "latest".
-        ("gemma4", "Download gemma4:26b (18 GB)?", "gemma4:26b"),
-        ("hf.co/unsloth/Qwen3-8B-GGUF", "Download Qwen3-8B (5 GB)?", f"{HUB}:Q4_K_M"),
+        ("gemma4", "Download Gemma 4 26B (18 GB)?", "gemma4:26b"),
+        ("hf.co/unsloth/Qwen3-8B-GGUF", "Download Qwen3 8B (5 GB)?", f"{HUB}:Q4_K_M"),
         (
             "https://huggingface.co/unsloth/Qwen3-8B-GGUF",
-            "Download Qwen3-8B (5 GB)?",
+            "Download Qwen3 8B (5 GB)?",
             f"{HUB}:Q4_K_M",
         ),
         # A size that was named is what is meant.
@@ -730,11 +731,11 @@ def test_pull_finds_out_what_a_name_means(
     [
         (
             "hf.co/unsloth/Qwen3-8B-GGUF:Q9",
-            "Qwen3-8B doesn't come as Q9. It comes as: Q2_K, Q4_K_M",
+            "Qwen3 8B doesn't come as Q9. It comes as: Q2_K, Q4_K_M",
         ),
         ("hf.co/unsloth/nothing-GGUF", "not found on Hugging Face"),
         ("hf.co/nomic-ai/embed-GGUF", "you can't chat with it"),
-        ("hf.co/unsloth/huge-GGUF", "No size of huge runs on this computer. Needs"),
+        ("hf.co/unsloth/huge-GGUF", "No size of Huge runs on this computer. Needs"),
     ],
 )
 def test_pull_says_what_cannot_be_downloaded(chat, hub, ollama, typed, why) -> None:
@@ -757,7 +758,7 @@ def test_pull_asks_before_it_installs_another_program(chat, hub, ollama, answers
     asked = answers("")
     said, _ = chat("/pull hf.co/unsloth/Big-120B-A5B-GGUF:Q4_K_M")
     assert "one more free program: Magnitude" in said
-    assert asked == [("Install it and download Big-120B-A5B (70 GB)?", "y/N")]
+    assert asked == [("Install it and download Big 120B A5B (70 GB)?", "y/N")]
     assert "Starting download" not in said
 
 
@@ -774,7 +775,7 @@ def test_pull_with_words_searches(chat, hub, ollama, answers, monkeypatch) -> No
     said, _ = chat("/pull gemma 4", "/pull gemma 4")
     assert "Ollama's library 1 gemma4:" in said
     assert "too big for this computer" not in said
-    assert "gemma-4-12b-it a · 1,234 downloads" in said
+    assert "Gemma 4 12B a · 1,234 downloads" in said
     assert "There is no number 9 in the list" in said
     assert asked == [("Number or name to download", "")] * 2
 
@@ -811,7 +812,7 @@ def test_a_name_that_leads_nowhere_leads_to_what_was_meant(
     said, _ = chat(f"/pull {typed}", model="llama3.2:3b")
     assert why in said
     assert "from the list" not in said
-    assert "Qwen3-8B unsloth · 1,234 downloads" in said
+    assert "Qwen3 8B unsloth · 1,234 downloads" in said
     assert searched == [typed]
     assert asked == [("Number or name to download", "")]
 
@@ -941,12 +942,12 @@ def test_load_puts_a_model_in_memory_and_unload_frees_it(chat, ollama, waits) ->
     """The app has both, the terminal had neither: 36 GB stayed taken until it was closed."""
     ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b", 2.0)]
     said, _ = chat("/load", "/load llama", "/models", "/unload qwen", "/unload", "/unload")
-    assert "qwen3:8b is in memory (1 GB)." in said
-    assert "llama3.2:3b is in memory (1 GB). · /model llama3.2:3b switches to it" in said
-    assert "loading qwen3:8b into memory" in waits
+    assert "Qwen3 8B is in memory (1 GB)." in said
+    assert "Llama 3.2 3B is in memory (1 GB). · /model llama3.2:3b switches to it" in said
+    assert "loading Qwen3 8B into memory" in waits
     assert said.count("· in memory") == 2
-    assert "qwen3:8b is unloaded, which frees 1 GB." in said
-    assert "llama3.2:3b is unloaded, which frees 1 GB." in said
+    assert "Qwen3 8B is unloaded, which frees 1 GB." in said
+    assert "Llama 3.2 3B is unloaded, which frees 1 GB." in said
     assert said.endswith("There is no model in memory.")
     assert ollama.inside == []
 
@@ -954,7 +955,7 @@ def test_load_puts_a_model_in_memory_and_unload_frees_it(chat, ollama, waits) ->
 @pytest.mark.parametrize("command", ["/load", "/unload openai:gpt-5.6"])
 def test_a_cloud_model_is_in_nobodys_memory(chat, ollama, command) -> None:
     said, _ = chat(command, model="openai:gpt-5.6", client=object())
-    assert "gpt-5.6 runs in the cloud, so it takes up no memory here." in said
+    assert "GPT-5.6 runs in the cloud, so it takes up no memory here." in said
 
 
 def test_unload_goes_by_what_is_in_memory(chat, ollama, waits) -> None:
@@ -962,7 +963,7 @@ def test_unload_goes_by_what_is_in_memory(chat, ollama, waits) -> None:
     ollama.models = [tag("qwen3:8b"), tag("nomic-embed-text:latest", capabilities=["embedding"])]
     ollama.inside = ["qwen3:8b", "nomic-embed-text:latest"]
     said, _ = chat("/unload gemma4:e4b", "/unload nomic")
-    assert "gemma4:e4b isn't in memory. · in memory: qwen3:8b, nomic-embed-text:latest" in said
+    assert "gemma4:e4b isn't in memory. · in memory: Qwen3 8B, Nomic Embed Text" in said
     assert ollama.inside == ["qwen3:8b"]
 
 
@@ -985,7 +986,7 @@ def test_ctrl_c_stops_a_load(chat, ollama, monkeypatch) -> None:
 
     monkeypatch.setattr(terminal_models.time, "sleep", interrupted)
     said, _ = chat("/load")
-    assert "Stopped loading qwen3:8b." in said
+    assert "Stopped loading Qwen3 8B." in said
     assert ollama.loading[0].ended
 
 
@@ -1024,7 +1025,7 @@ def test_the_first_message_says_that_the_model_is_loaded(chat, ollama, waits) ->
     said, _ = chat("hello", "again", client=talker)
     assert said.count("Hello.") == 2
     assert talker.asked == [["qwen3:8b"], ["qwen3:8b"]]
-    assert "loading qwen3:8b into memory" in waits
+    assert "loading Qwen3 8B into memory" in waits
     assert len(ollama.loading) == 1
 
 
@@ -1138,7 +1139,7 @@ def test_an_embedding_model_is_not_offered(chat, ollama, row) -> None:
     "does not support chat"."""
     ollama.models = [row, tag("qwen3:8b")]
     said, agent = chat("/models", "/model embed", "/model 1", model="qwen3:8b")
-    assert "● 1 qwen3:8b" in said
+    assert "● 1 Qwen3 8B" in said
     assert "embeddings" in said
     assert agent.model == "qwen3:8b"
     assert config.load()["model"] == "qwen3:8b"
@@ -1156,7 +1157,7 @@ def test_a_model_this_ollama_cannot_run_is_not_offered(chat, ollama, monkeypatch
         lambda _client, _name, _family, digest, **_kw: CANT_RUN if digest == "dory" else "",
     )
     said, agent = chat("/models", "/model dory", model=QWEN)
-    assert "● 1 Qwen3-0.6B" in said
+    assert "● 1 Qwen3 0.6B" in said
     assert said.count(CANT_RUN) == 2
     assert agent.model == QWEN
 
@@ -1214,10 +1215,10 @@ def test_a_download_that_turns_out_useless_can_go_again(
     registry.problem = CANT_RUN
     asked = answers(answer)
     said, _ = chat("/pull qwen3:8b")
-    assert f"qwen3:8b is here, but it can't be used. {CANT_RUN}" in said
+    assert f"Qwen3 8B is here, but it can't be used. {CANT_RUN}" in said
     assert asked == [("Delete it?", "Y/n")]
     assert gone == ([] if answer else ["qwen3:8b"])
-    assert ("Deleted qwen3:8b." in said) is not bool(answer)
+    assert ("Deleted Qwen3 8B." in said) is not bool(answer)
     assert "switches to it" not in said
 
 
@@ -1277,7 +1278,7 @@ def test_a_model_or_an_address_that_is_set_is_looked_at_first(chat, ollama) -> N
     said, agent = chat("/set host http://nonsense:99999999")
     assert cli._NOT_AN_ADDRESS.split()[0] in said and "nonsense" not in str(config.load()["host"])
     said, agent = chat("/set model llama3.2:3b")
-    assert "switched to llama3.2:3b, and saved" in said
+    assert "switched to Llama 3.2 3B, and saved" in said
     assert agent.model == config.load()["model"] == "llama3.2:3b"
 
 
@@ -1327,7 +1328,7 @@ def test_the_setup_goes_on_without_an_ollama(ollama, answers, capsys) -> None:
 @pytest.mark.parametrize(
     ("model", "ok", "says"),
     [
-        ("qwen3:8b", True, "qwen3:8b is installed"),
+        ("qwen3:8b", True, "Qwen3 8B is installed"),
         ("gone:7b", False, "gone:7b isn't installed. Download it with: ollama pull gone:7b"),
         ("openai:gpt-5.6", False, "there is no OpenAI key yet. Add one with: cagentic --login"),
         ("", False, "No model is chosen yet. Choose one with: cagentic --setup"),
