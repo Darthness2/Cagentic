@@ -1953,10 +1953,10 @@ def repl(
                 todo_action = arg1.lower()
                 if not todo_action:
                     if not todos:
-                        ui.info("(no todos)")
+                        ui.info("nothing on the checklist of this chat")
                     else:
                         print()
-                        ui.heading("Todo")
+                        ui.heading("Checklist of this chat")
                         print()
                         for i, t in enumerate(todos, 1):
                             status = t.get("status", "pending")
@@ -1967,6 +1967,9 @@ def repl(
                                 marker=mark,
                                 active=status != "done",
                             )
+                    # "Put it on my to-do list", said to the assistant, goes there.
+                    if theirs := len(_reminders.list_all()):
+                        ui.meta(f"{theirs} open on your own list, which every chat has: /remind")
                     continue
                 if todo_action == "add":
                     text = arg2.strip()
@@ -1976,6 +1979,7 @@ def repl(
                     todos.append({"text": text, "status": "pending", "by": "user"})
                     _keep_todos(todos)
                     ui.info(f"added: {text}")
+                    ui.meta("only in this chat; /remind add keeps it for all of them")
                     continue
                 if todo_action == "done" and arg2.isdigit():
                     i = int(arg2) - 1

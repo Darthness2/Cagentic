@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import Callable
 
 import pytest
+from test_cli_experience import _agent, _ScriptedPrompt
 
 from cagentic import agent, cli, inbox, reminders, sessions, ui
 from cagentic.background import BackgroundExecutor
@@ -217,6 +218,20 @@ def test_a_checklist_that_looks_like_the_persons_own_list_says_where_that_is(
     assert "reminder_add" not in call("todo_write", items=["Read it", "Change it", "Test it"])
     ctx.state.update(todos=[], tool_groups={"planning"})
     assert "reminder_add" not in call("todo_write", **args)
+
+
+def test_todo_in_the_terminal_says_whose_list_it_is(tmp_path, monkeypatch, capsys) -> None:
+    # What the assistant had put "on my to-do list" was not there, and what /todo had added was gone
+    # in the next chat. Neither said that there are two.
+    monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
+    there = _agent(tmp_path, monkeypatch)
+    lines = ("/todo", "/remind add Renew my passport", "/todo", "/todo add Read it", "/quit")
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt(*lines))
+    assert cli.repl(there, {}) == 0
+    said = " ".join(capsys.readouterr().out.split())
+    assert said.count("nothing on the checklist of this chat") == 2
+    assert said.count("1 open on your own list, which every chat has: /remind") == 1
+    assert "only in this chat; /remind add keeps it for all of them" in said
 
 
 def test_what_the_person_put_on_the_checklist_stays_there(ctx: ToolContext, call: Call) -> None:
