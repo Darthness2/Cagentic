@@ -11,15 +11,16 @@ import logging
 import re
 import threading
 import time
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
 
 import requests
 
 from . import hang_up, loopback
 from .hang_up import Call
-from .tuning import BY_KEY, MEMORY_OPTIONS, frees_at_once, never_frees, problem
+from .tuning import BY_KEY, MEMORY_OPTIONS, frees_at_once, in_seconds, never_frees, problem
 
 _log = logging.getLogger(__name__)
 loopback.install()
@@ -38,6 +39,29 @@ _BRIEFLY_USED: set[tuple[str, str]] = set()  # (server, model) still to be freed
 _STAYING: set[tuple[str, str]] = set()  # those last asked for to stay until Ollama quits
 
 
+@dataclass
+class _Use:
+    """Whose a model in memory is, as far as that can be told.
+
+    Ollama doesn't say who uses it. It says when the model will be freed, though: so long after the
+    last answer, whoever got that. A time that isn't the one our own last request led to means that
+    another program (a terminal, `ollama run`) has used the model since.
+    """
+
+    running: int = 0  # requests of ours under way
+    until: float | None = None  # when it would be freed, as last known; None when that is open
+    theirs: bool = False  # another program was the last to use it
+    seen: float = float("-inf")  # when another program's use was last noticed
+
+
+_USES: dict[tuple[str, str], _Use] = {}
+_uses = threading.Lock()
+# Ollama's clock and ours, and the way of the answer between them.
+_SAME_TIME = 5.0
+# So long after another program's last use of a model that program may still be at it.
+_STILL_USED = 30 * 60.0
+
+
 def model_key(name: str) -> str:
     """One key per model: `/api/ps` says `qwen3:latest` where a person says `qwen3`."""
     name = (name or "").strip().lower().removeprefix("https://")
@@ -52,6 +76,17 @@ def models_asked_for() -> list[tuple[str, str]]:
     or it is to stay "until Ollama quits".
     """
     return [used for used in list(_LAST_ASKED) if used not in _STAYING]
+
+
+def _same_time(one: float, other: float) -> bool:
+    return one == other or abs(one - other) <= _SAME_TIME
+
+
+def used_elsewhere(host: str, model: str) -> bool:
+    """Whether another program uses *model* too, by the last look at what is in memory."""
+    with _uses:
+        use = _USES.get((host, model_key(model)))
+        return use is not None and (use.theirs or time.time() - use.seen < _STILL_USED)
 
 
 def used_briefly(host: str) -> list[str]:
@@ -778,6 +813,48 @@ class OllamaClient:
         _LAST_ASKED[used] = {name: asked[name] for name in MEMORY_OPTIONS if name in asked}
         (_STAYING.add if never_frees(payload.get("keep_alive")) else _STAYING.discard)(used)
 
+    @contextlib.contextmanager
+    def _noted(self, payload: dict) -> Iterator[Callable[[], None]]:
+        """Around a request that keeps its model in memory. Call what this gives once it is
+        answered: from then on the time runs after which Ollama frees the model (see `_Use`)."""
+        used = (self.host, model_key(str(payload.get("model"))))
+        with _uses:
+            use = _USES.setdefault(used, _Use())
+            use.running += 1
+            use.until = None  # refused or hung up on, it can have led to a new time or not
+
+        def answered() -> None:
+            stay = in_seconds(payload.get("keep_alive"))
+            with _uses:
+                use.until = None if stay is None else time.time() + stay
+                use.theirs = False
+
+        try:
+            yield answered
+        finally:
+            with _uses:
+                use.running -= 1
+
+    def _look_for_others(self, rows: list[dict], before: dict[tuple[str, str], _Use]) -> None:
+        """Note which of *rows*, the models in memory, another program has used since we did.
+        *before* is what was known when Ollama was asked for them."""
+        from .model_memory import _FOREVER, seconds_left
+
+        now = time.time()
+        for m in rows:
+            used = (self.host, model_key(str(m.get("name") or m.get("model") or "")))
+            left = seconds_left(m.get("expires_at"))
+            with _uses:
+                use = _USES.get(used)
+                if left is None or use != before.get(used) or use is not None and use.running:
+                    continue  # ours is or was under way meanwhile, so the time can be from either
+                until = now + left if left < _FOREVER else float("inf")
+                if use is None:  # nobody here has asked for it, and there it is
+                    use = _USES[used] = _Use(theirs=True, seen=now)
+                elif use.until is not None and not _same_time(use.until, until):
+                    use.theirs, use.seen = True, now
+                use.until = until
+
     def _fit_to_model(self, payload: dict) -> None:
         """Leave out what the model can't take: Ollama refuses the whole message over it."""
         facts = known_facts(self.host, str(payload.get("model")))
@@ -1107,7 +1184,10 @@ class OllamaClient:
                 "options": dict(options),
             }
             self._apply_keep_alive(payload)
-            r = self._post_until(f"{self.host}/api/generate", payload, cancel, LOAD_CHECK_LIMIT)
+            with self._noted(payload) as answered:
+                r = self._post_until(f"{self.host}/api/generate", payload, cancel, LOAD_CHECK_LIMIT)
+                if r is not None and r.status_code == 200:
+                    answered()
             body = r.text[:800] if r is not None else ""
             if r is not None and r.status_code == 200:
                 return ""
@@ -1213,11 +1293,14 @@ class OllamaClient:
         self._apply_keep_alive(payload)
         call = call or Call()
         try:
-            r = call.post(
-                f"{self.host}/api/generate",
-                json=payload,
-                timeout=(self.connect_timeout, self.nonstream_read_timeout),
-            )
+            with self._noted(payload) as answered:
+                r = call.post(
+                    f"{self.host}/api/generate",
+                    json=payload,
+                    timeout=(self.connect_timeout, self.nonstream_read_timeout),
+                )
+                if r.status_code == 200:
+                    answered()
         except requests.RequestException as e:
             if call.ended:
                 raise OllamaError("Loading was cancelled.") from e
@@ -1265,10 +1348,14 @@ class OllamaClient:
         for a caller that has to tell "nothing loaded" from "Ollama isn't running"
         (OllamaUnreachableError) and from "it is there but doesn't answer".
         """
+        with _uses:
+            before = {used: replace(use) for used, use in _USES.items()}
         try:
             r = requests.get(f"{self.host}/api/ps", timeout=timeout)
             r.raise_for_status()
-            return [_shared_out(m, self.host) for m in r.json().get("models", []) or []]
+            rows = r.json().get("models", []) or []
+            self._look_for_others(rows, before)
+            return [_shared_out(m, self.host) for m in rows]
         except (requests.RequestException, ValueError, AttributeError) as e:
             if not strict:
                 return []
@@ -1349,7 +1436,18 @@ class OllamaClient:
             return False
         if r.status_code == 200:
             _LAST_ASKED.pop((self.host, model_key(model)), None)
+            with _uses:  # it is listed for as long as it takes to leave, as one that is overdue
+                _USES[(self.host, model_key(model))] = _Use(until=time.time())
         return r.status_code == 200
+
+    def let_go(self, model: str, patience: float) -> None:
+        """For the end of this run: free *model*, unless another program uses it as well. That
+        one's next message would have to wait until all of it is loaded again."""
+        self.loaded_models(timeout=patience / 4)
+        if used_elsewhere(self.host, model):
+            _log.info("%s stays in memory, another program uses it", model)
+        else:
+            self.unload(model, timeout=patience / 2)
 
     def chat(
         self,
@@ -1379,14 +1477,17 @@ class OllamaClient:
             payload["think"] = think
         self._apply_keep_alive(payload)
         try:
-            r = hang_up.post(
-                f"{self.host}/api/chat",
-                json=payload,
-                # Non-streaming: the read timeout is the whole-response
-                # budget, so it has to be generous on slow models / big
-                # contexts. Streaming has its own per-chunk timeout below.
-                timeout=(self.connect_timeout, self.nonstream_read_timeout),
-            )
+            with self._noted(payload) as answered:
+                r = hang_up.post(
+                    f"{self.host}/api/chat",
+                    json=payload,
+                    # Non-streaming: the read timeout is the whole-response
+                    # budget, so it has to be generous on slow models / big
+                    # contexts. Streaming has its own per-chunk timeout below.
+                    timeout=(self.connect_timeout, self.nonstream_read_timeout),
+                )
+                if r.status_code == 200:
+                    answered()
         except requests.RequestException as e:
             raise _chat_connection_error(self.host, e) from e
         if r.status_code != 200:
@@ -1433,11 +1534,14 @@ class OllamaClient:
         self._apply_keep_alive(payload)
         # A model with no reasoning switch can refuse the field itself.
         for attempt in ({**payload, "think": False}, payload):
-            r = hang_up.post(
-                f"{self.host}/api/chat",
-                json=attempt,
-                timeout=(self.connect_timeout, self.nonstream_read_timeout),
-            )
+            with self._noted(payload) as answered:
+                r = hang_up.post(
+                    f"{self.host}/api/chat",
+                    json=attempt,
+                    timeout=(self.connect_timeout, self.nonstream_read_timeout),
+                )
+                if r.status_code == 200:
+                    answered()
             if r.status_code != 400 or not _looks_like_think_error(r.text):
                 break
         if r.status_code != 200:
@@ -1477,15 +1581,18 @@ class OllamaClient:
         self._apply_keep_alive(payload)
         began = answering = False
         try:
-            with hang_up.post(
-                f"{self.host}/api/chat",
-                json=payload,
-                # (connect, read): the read timeout is the max gap BETWEEN
-                # streamed chunks — not the whole-response budget. As long as
-                # tokens keep flowing, a long generation never times out.
-                timeout=(self.connect_timeout, self.read_timeout),
-                stream=True,
-            ) as r:
+            with (
+                self._noted(payload) as answered,
+                hang_up.post(
+                    f"{self.host}/api/chat",
+                    json=payload,
+                    # (connect, read): the read timeout is the max gap BETWEEN
+                    # streamed chunks — not the whole-response budget. As long as
+                    # tokens keep flowing, a long generation never times out.
+                    timeout=(self.connect_timeout, self.read_timeout),
+                    stream=True,
+                ) as r,
+            ):
                 if r.status_code != 200:
                     body = r.text[:3000]
                     if r.status_code == 400 and tools and _looks_like_tools_error(body):
@@ -1516,6 +1623,8 @@ class OllamaClient:
                     if chunk.get("error") and not chunk.get("message"):
                         raise self._failed(500, line, model, answering)
                     answering = True
+                    if chunk.get("done"):
+                        answered()
                     yield chunk
         except requests.RequestException as e:
             if hang_up.stopped():
