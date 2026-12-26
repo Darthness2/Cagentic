@@ -320,6 +320,9 @@ class TestOneLook(unittest.TestCase):
             self.assertNotRegex(script, r"\(\?<[=!]", name)
         # Its selectors are asked at run time, where :has() is an error before macOS 12.3.
         self.assertNotIn(":has(", _JS)
+        # That one doesn't know the unit either, and the height of a dialog counted for nothing.
+        used = re.sub(r"/\*.*?\*/", "", _CSS, flags=re.S).count("dvh")
+        self.assertEqual(used, 2, "use var(--page-h)")
 
 
 if __name__ == "__main__":
