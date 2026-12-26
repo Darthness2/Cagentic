@@ -129,6 +129,22 @@ def _why(memory: ModelMemory, model: str) -> str:
     return rows[model]["waits_for"] if model in rows else "no row"
 
 
+def test_a_model_that_is_to_go_after_the_reply_is_loaded_until_then() -> None:
+    # "Unload right away" with two chats at once: the end of the first reply is where the model was
+    # to go, and "Unloading…" stood over it for as long as it wrote the second one.
+    fake, busy = FakeOllama(), {"big"}
+    fake.inside["big"] = {"name": "big", "size": 100, "size_vram": 75}
+    memory = ModelMemory(lambda: fake, answering=busy.__contains__)
+    memory.unload("big", asked_for=False)
+    time.sleep(0.05)
+    assert _states(memory) == {"big": "loaded"}
+    memory.unload("big")  # and now somebody asks for it: then that is what it says
+    assert _states(memory) == {"big": "unloading"} and fake.unloads == []
+    busy.clear()
+    _until(lambda: _states(memory) == {})
+    assert fake.unloads == ["big"]
+
+
 def test_a_load_does_not_push_out_the_model_of_a_reply(monkeypatch) -> None:
     # A model chosen in a second chat while the first one was answered. Ollama has such a load wait
     # for the request under way and says nothing: "Loading 3m". Then it freed the first model

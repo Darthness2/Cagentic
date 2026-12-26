@@ -411,6 +411,7 @@ class ModelMemory:
         with self._lock:
             op = self._ops.get(key)
             if op and op["state"] == "unloading":
+                op["wanted"] = asked_for or op.get("wanted")
                 return
             if op and op["state"] == "loading":
                 # Ollama frees nothing that is still on its way in: its answer is "done", and the
@@ -420,6 +421,7 @@ class ModelMemory:
                 op["call"].hang_up()
                 return
             op = {"model": model, "state": "unloading", "since": time.monotonic()}
+            op["wanted"] = asked_for
             self._ops[key] = op
         threading.Thread(
             target=self._unload,
@@ -462,7 +464,7 @@ class ModelMemory:
         with self._lock:
             if self._ops.get(key) is not op:
                 return
-            if error and asked_for:
+            if error and (asked_for or op.get("wanted")):
                 op.update(state="kept", error=error, since=time.monotonic())
             else:
                 del self._ops[key]
@@ -555,6 +557,10 @@ class ModelMemory:
                     or (op.get("code") == "not_running" and available and not slow)
                 ):
                     del self._ops[key]
+                    continue
+                # "Unload right away" is for after the reply, and another chat's can still go on.
+                stays = inside and not op.get("wanted", True) and "agreed" not in op
+                if stays and key not in self._freeing and self._answering(op["model"]):
                     continue
                 row = rows.setdefault(key, _named(blank_row(op["model"]), host))
                 row.update(
