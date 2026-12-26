@@ -426,6 +426,40 @@ def test_the_page_follows_a_switch_made_somewhere_else(gw, pg) -> None:
     expect(pg.locator("#msName")).to_have_text("Gemma 3 4B")
 
 
+def test_two_windows_on_two_chats_keep_the_models_of_their_chats(gw, pg) -> None:
+    # A choice went to the chat that some window had opened last. The header here named the new
+    # model, the old one answered, and any look at the list brought the other chat's name up here.
+    def say(page) -> None:
+        page.fill("#input", "hi there")
+        page.press("#input", "Enter")
+        page.wait_for_selector(".msg-body:has-text('Hello from the fake model.')")
+
+    say(pg)
+    other = pg.context.browser.new_page()
+    other.goto(pg.url)
+    other.wait_for_selector("#modelSwitch:enabled")
+    other.click("#sidebarNewChatBtn")
+    until(other, "!document.querySelector('.msg-row')")
+    say(other)
+    here, there = (page.evaluate("state.currentId") for page in (pg, other))
+    assert here != there
+
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    until(pg, "!mm.switching")
+    assert gw.shown_chat(here).spec == LLAMA
+    assert gw.shown_chat(there).spec == QWEN
+
+    for page, name in ((other, "Qwen3 0.6B"), (pg, "Llama 3.2 3B"), (other, "Qwen3 0.6B")):
+        page.evaluate("loadModelCatalog().then(mbRefreshSettings)")
+        assert page.inner_text("#msName") == name
+        with page.expect_response("**/api/chats/shown"):
+            page.evaluate("dispatchEvent(new Event('focus'))")  # somebody goes on in this window
+        until(page, "!_asking.size")
+        assert page.inner_text("#msName") == name
+        assert gw._model_spec == page.evaluate("state.settings.model")
+
+
 def test_deleting_the_open_chat_leaves_an_empty_one_with_its_model(gw, pg) -> None:
     # Another chat opened by itself, with a model of its own, and the next message went there.
     ids = []

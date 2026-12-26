@@ -4590,9 +4590,11 @@ function setModelBadge(){
 // Which model answers is the gateway's to say: an opened chat brings its own along, another window
 // or /model changes it, a deleted one is replaced. Every answer that names it ends here, so the
 // header, the menu and the settings can't each believe something else. *since* is mm.changes from
-// before the request was sent: an answer from before the last change is out of date.
-function adoptModel(spec,since=mm.changes){
-  if(typeof spec!=='string'||mm.switching||since!==mm.changes) return;
+// before the request was sent: an answer from before the last change is out of date. *chat* is whose
+// model it is, for an answer about the chat that is open in the gateway: another window can have
+// opened that one, and its model stood in the header here, over a chat that another one answered.
+function adoptModel(spec,since=mm.changes,chat=state.currentId){
+  if(typeof spec!=='string'||mm.switching||since!==mm.changes||chat!==state.currentId) return;
   const other=spec!==state.settings.model;
   if(other){ mm.changes++; state.standIn?.remove(); } // "X answers from here on" stood above another one's answers
   if(spec&&!state.settings.model) setTimeout(sendWaiting,0);
@@ -4606,7 +4608,7 @@ function adoptModel(spec,since=mm.changes){
 function adoptSettings(settings,since){
   const {model=settings.model,effort}=state.settings||{};
   state.settings={...settings,model,effort:since===mm.changes?settings.effort:effort};
-  adoptModel(settings.model,since); paintFree();
+  adoptModel(settings.model,since,settings.chat); paintFree();
 }
 async function boot(){
   setBootReady(false);
@@ -4721,7 +4723,10 @@ async function catchUp(){
 }
 window.addEventListener('focus',()=>setTimeout(catchUp,300));
 // With two windows, what is chosen in this one (a model, a folder) is for the chat it shows.
-window.addEventListener('focus',()=>{ if(state.bootReady&&!state.creatingChat) api('/api/chats/shown',shownChat()).catch(()=>{}); });
+window.addEventListener('focus',()=>{
+  const since=mm.changes;
+  if(state.bootReady&&!state.creatingChat) api('/api/chats/shown',shownChat()).then(r=>adoptModel(r.model,since,r.chat)).catch(()=>{});
+});
 
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
@@ -4752,7 +4757,7 @@ async function loadModelCatalog(){
     if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
     c.groups=cloudApart(c.groups); mm.catalog=c; syncAttachNote();
     if(since===mm.changes) state.settings.effort=c.effort||state.settings.effort;
-    adoptModel(c.active,since); setModelBadge(); refreshModelMenu(); stFillModels(); drawFirstModel();
+    adoptModel(c.active,since,c.chat); setModelBadge(); refreshModelMenu(); stFillModels(); drawFirstModel();
     // Another window gave OpenAI's place to somebody else, and who reads a message is in the settings.
     const there=c.groups.find(g=>g.id==='openai'), at=_stNewest;
     if(there&&there.label!==providerName('openai:')) api('/api/settings').then(s=>{ if(at===_stNewest) adoptSettings(s,since); }).catch(()=>{});
@@ -5242,7 +5247,7 @@ async function chooseModel(spec){
   do{
     sent=mm.wish; error=null;
     // What somebody chooses is also what their new chats begin with.
-    try{ const r=await api('/api/model',{model:sent}); model=state.settings.default_model=r.model; later=!!r.after_reply; setConnectionState('online'); }
+    try{ const r=await api('/api/model',{model:sent,...shownChat()}); model=state.settings.default_model=r.model; later=!!r.after_reply; setConnectionState('online'); }
     catch(e){ error=e; if(e.isNetworkError) setConnectionState('offline'); }
   }while(mm.wish!==sent);
   if(error) try{ model=(await api('/api/settings')).model; }catch(e){}
