@@ -17,7 +17,7 @@ walked: only what is in the chat is shown, searched, counted or sent to a model.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 KEY = "_versions"
@@ -60,6 +60,28 @@ def show(messages: list[dict], at: int, version: int) -> list[dict] | None:
     if not 0 <= version < len(versions):
         return None
     return messages[:at] + _with(versions, version)
+
+
+def every(messages: list[dict]) -> Iterator[list[dict]]:
+    """What is in the chat, and each version that isn't, as the lists they are kept in."""
+    yield messages
+    for message in messages:
+        for version in (message.get(KEY) or {}).get("others") or []:
+            yield from every(version)
+
+
+def reveal(messages: list[dict], holds: Callable[[dict], bool]) -> list[dict] | None:
+    """The chat with the version in it that has a message which *holds* says yes to. None if there
+    is no such version."""
+    if any(map(holds, messages)):
+        return messages
+    for at, message in enumerate(messages):
+        if message.get(KEY):
+            versions, now = _all(messages, at)
+            for n, version in enumerate(versions):
+                if n != now and any(holds(m) for part in every(version) for m in part):
+                    return reveal(messages[:at] + _with(versions, n), holds)
+    return None
 
 
 def places(message: dict, text_of: Callable[[dict], str]) -> dict[str, Any]:

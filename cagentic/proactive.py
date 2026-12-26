@@ -260,7 +260,7 @@ def _for_the_bell(item: dict) -> dict:
         failed = bool(routine.get("last_error"))
         shown |= {"failed": failed, "chat": "" if failed else str(routine.get("chat") or "")}
     elif item.get("kind") == "background":
-        shown["chat"] = str(item.get("ref") or "")
+        shown["chat"], _, shown["job"] = str(item.get("ref") or "").partition("#")
     return shown
 
 
@@ -294,11 +294,13 @@ def dismiss(notification_id: str) -> bool:
     return True
 
 
-def dismiss_about(kind: str, ref: str = "") -> None:
-    """Take away the notices about something the person has looked at by now, or that is gone.
-    Without *ref*, all of that kind."""
+def dismiss_about(kind: str, ref: str = "", gone: bool = False) -> None:
+    """Take away the notices about something the person has looked at by now, or that is *gone*,
+    with everything in it (`ref#part`). Without *ref*, all of that kind."""
     for item in list_notifications(limit=200):
-        if item.get("kind") == kind and ref in ("", item.get("ref")):
+        about = str(item.get("ref") or "")
+        its = ref in ("", about) or gone and about.startswith(f"{ref}#")
+        if its and item.get("kind") == kind:
             dismiss(str(item["id"]))
 
 

@@ -76,7 +76,7 @@ def test_an_answer_without_the_things_meant_for_the_model(run) -> None:
     body = told(*run("goal_list"))["body"]
     assert body["text"] == "Read more"  # its id stood in front
     items = [{"text": "Read it", "status": "completed"}, {"text": "Change it"}]
-    listed = run("todo_write", items=items)  # "[c] Read it"
+    listed = run("checklist", items=items)  # "[c] Read it"
     assert line(*listed) == "Kept a checklist 1 of 2 done"
     assert told(*listed)["body"]["text"] == "✓ Read it\n○ Change it"
     reminder = run("reminder_add", text="Call mum", when="tomorrow 9am")

@@ -152,6 +152,20 @@ def save(session: dict, *, touch: bool = True) -> Path:
     return p
 
 
+def keep_checklist(session: dict, todos: list[dict]) -> None:
+    """Store the checklist of a chat with it: `/todo` was empty when the chat was opened again."""
+    if todos:
+        session["todos"] = [dict(todo) for todo in todos]
+    else:
+        session.pop("todos", None)
+
+
+def checklist_of(session: dict) -> list[dict]:
+    todos = session.get("todos")
+    lines = todos if isinstance(todos, list) else []
+    return [dict(todo) for todo in lines if isinstance(todo, dict) and todo.get("text")]
+
+
 def _dump(session: dict) -> str:
     kept = {k: v for k, v in session.items() if k != _BASE}
     text = json.dumps(kept, ensure_ascii=False, default=str)

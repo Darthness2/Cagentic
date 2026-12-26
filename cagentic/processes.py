@@ -200,16 +200,77 @@ def own_group() -> dict[str, Any]:
     return {"start_new_session": True}
 
 
+def born(pid: int) -> str:
+    """When the program with this number was started, in the system's own words, or "" when there is
+    none. Numbers are given out again; with this, one means the same program for good."""
+    try:
+        if sys.platform == "win32":
+            return _born_on_windows(pid)
+        asked = subprocess.run(
+            ["ps", "-o", "stat=", "-o", "lstart=", "-p", str(pid)],
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    state, *started = asked.stdout.split() or ["Z"]
+    return "" if state.startswith("Z") else " ".join(started)  # Z: over, and not yet cleared away
+
+
+def _born_on_windows(pid: int) -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    times, code = [wintypes.FILETIME() for _ in range(4)], wintypes.DWORD()
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4]
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    process = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not process:
+        return ""
+    try:
+        known = kernel32.GetProcessTimes(process, *map(ctypes.byref, times))
+        known = known and kernel32.GetExitCodeProcess(process, ctypes.byref(code))
+    finally:
+        kernel32.CloseHandle(process)
+    if not known or code.value != 259:  # STILL_ACTIVE. One that is over can be asked for a while.
+        return ""
+    return f"{times[0].dwHighDateTime}.{times[0].dwLowDateTime}"
+
+
+def end_left_behind(pid: int, started: str) -> None:
+    """End a command, and everything it started, that ran on when Cagentic was killed. *started* is
+    what `born` said of it."""
+    if started and born(pid) == started:
+        _end_tree(pid, lambda: None)
+
+
 def kill_tree(proc: subprocess.Popen) -> None:
     """End a command started with own_group(), and everything it started.
 
     On Windows that takes the command itself: what it left behind when it ended stays. It can be the
     person's browser, which a server opened for its sign-in.
     """
+    _end_tree(proc.pid, proc.poll)
+    try:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(5)
+    except (OSError, subprocess.SubprocessError):
+        _log.warning("process %s did not end", proc.pid, exc_info=True)
+
+
+def _end_tree(pid: int, look: Callable[[], Any]) -> None:
     if os.name == "nt":
         try:
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -217,25 +278,19 @@ def kill_tree(proc: subprocess.Popen) -> None:
                 creationflags=NO_WINDOW,
             )
         except (OSError, subprocess.SubprocessError):
-            _log.warning("could not end the process tree of %s", proc.pid, exc_info=True)
+            _log.warning("could not end the process tree of %s", pid, exc_info=True)
     else:
         try:
             # Politely first: a dev server that is killed outright leaves its lock behind.
-            os.killpg(proc.pid, signal.SIGTERM)
+            os.killpg(pid, signal.SIGTERM)
             until = time.monotonic() + 1.0
             while time.monotonic() < until:
-                proc.poll()
-                os.killpg(proc.pid, 0)
+                look()
+                os.killpg(pid, 0)
                 time.sleep(0.02)
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass  # all gone
-    try:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(5)
-    except (OSError, subprocess.SubprocessError):
-        _log.warning("process %s did not end", proc.pid, exc_info=True)
 
 
 class Command:

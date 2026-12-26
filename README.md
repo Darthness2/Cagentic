@@ -298,7 +298,8 @@ A server starts when it is first needed. With `npx` or `uvx` in front, the first
 | `/rename <title>` | rename the current conversation |
 | `/delete <id>` | delete a saved conversation |
 | `/clear` | wipe history (keeps the saved session) |
-| `/retry` | re-run your last message |
+| `/retry` | write the last reply anew; the earlier one is kept, and the app shows both |
+| `/background [stop <n>\|all]` | what is still at work in the background, and end it |
 | `/quit` | leave |
 
 ### Files
@@ -315,7 +316,7 @@ A server starts when it is first needed. With `npx` or `uvx` in front, the first
 | `/groups [enable\|disable <name>]` | manage which tool groups are sent (default: files, web, mcp, shell, tasks, interaction, planning, system, coding, workspace, git, subagent, memory, reminders, widgets; opt-in: life, browser, notes, teams, github) |
 | `/plan on\|off` | read-only mode |
 | `/effort low\|medium\|high` | how hard the model works per turn |
-| `/todo [add <text>\|done <n>\|clear]` | manage the per-session todo list |
+| `/todo [add <text>\|done <n>\|clear]` | the checklist of this chat |
 | `/yolo [on\|off]` | act without asking first |
 
 ### System

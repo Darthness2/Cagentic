@@ -17,6 +17,7 @@ from typing import Any
 
 from . import diff, open_file
 from .permissions import EDIT_TOOLS, SHELL_TOOLS
+from .tasks import checklist
 from .tool_labels import COMMAND_ENDED, HELPER_ENDED, HELPER_UNFINISHED, step_name
 
 # Characters of one step that the page gets. The tools cut their own answers at about as many.
@@ -27,18 +28,24 @@ _SHOWN_ELSEWHERE = frozenset(
     "show_widget ask_user_question enter_plan_mode exit_plan_mode memory skill_save".split()
 )
 # These answer with something to read. The rest is code or a list, and keeps its columns.
-_PROSE = re.compile(r"web_|agent_|chat_|note_|browser_read|personal_|skill$|mcp_|task_|memory$")
+_PROSE = re.compile(
+    r"web_|agent_|chat_|note_|browser_read|skill$|mcp_|memory$|"
+    r"personal_|task_|inbox_|reminder_|goal_|calendar_|routine_|team|coordinator_"
+)
 
 _EXIT = re.compile(r"(?:PASS|FAIL) \(exit code (-?\d+)\)")
 _HTTP = re.compile(r"HTTP (\d{3})\b")
 _SIZE = re.compile(r".+ {2}\(([^()]+)\)(?: {2}(.+))?$")  # notes.md  (5 lines), or a time
 _A_FILE = re.compile(r".+ \([\d.]+ (?:bytes|[KMG]B)\)$")  # data.json (12 KB), and no web page
 _CHANGE = re.compile(r"\S+ .* \+(\d+) -(\d+)(?: |$)")  # wrote notes.md +3 -0
-_ITEMS = re.compile(r"(\d+) ([\w-]+)\(s\)")  # 2 todo(s):
+_ITEMS = re.compile(r"(\d+) ([\w-]+)\(s\)")  # 2 message(s):
 # The number a tool gave a thing. The model names it by that later; to anybody else it is noise.
-_ID = re.compile(r"\b(?=\w*\d)[a-z]{0,10}_?[0-9a-f]{6,}(?:  | \u2014 )")
-_HAS_IDS = re.compile(r"(?:goal|calendar|reminder|routine|inbox|notification|email)_")
-_RAISED = re.compile(r"^[A-Z]\w*(?:Error|Exception): ")
+_ID = re.compile(r"\b(?:created )?(?=\w*\d)[a-z]{0,10}_?[0-9a-f]{6,}(?:  | \u2014 )")
+_HAS_IDS = re.compile(
+    r"(?:goal|calendar|reminder|routine|inbox|notification|email|task|team|coordinator)_"
+    r"|teammate_|send_message$"
+)
+RAISED = re.compile(r"^[A-Z]\w*(?:Error|Exception): ")
 _NOT_THERE = re.compile(r"\(no [\w ]+ (?:named|with id)\b")
 # What only the model needs to hear, behind the answer: a line in brackets, or an instruction.
 _FOR_THE_MODEL = re.compile(r"^\[[^\]\n]{20,}\]\n?| Tell the user\.$", re.MULTILINE)
@@ -53,6 +60,8 @@ _ROWS = {
     "reminder_list": ("reminder",),
     "goal_list": ("goal",),
     "calendar_event_list": ("event",),
+    "task_list": ("task",),
+    "inbox_list": ("item",),
 }
 
 # An answer that only says again what the step is called.
@@ -146,6 +155,12 @@ _FAILED: tuple[tuple[str, str], ...] = (
 )
 
 
+def in_a_persons_words(tool: str) -> bool:
+    """Whether only `told` can say what came of this tool: its own answer is full of numbers to ask
+    by, or the list as the model wrote it."""
+    return bool(_HAS_IDS.match(tool)) or tool == "checklist"
+
+
 def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
     """A finished step for the page.
 
@@ -157,7 +172,7 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
     result = _ALIAS.sub("", str(result or ""))
     first = result.split("\n", 1)[0].strip()
     failed = first.startswith("ERROR")
-    error = _RAISED.sub("", first[6:].strip()) if failed else ""
+    error = RAISED.sub("", first[6:].strip()) if failed else ""
     denied = re.sub(r"^permission denied \((.+)\)$", r"\1", error)
     refused = _reason(_NOT_RUN, denied) or (_sentence(denied) if denied != error else "")
     if refused:
@@ -263,10 +278,10 @@ def _outcome(tool: str, args: dict, first: str, result: str, about: str) -> str:
         return "None" if "_list" in tool else "Nothing found"
     if tool in _SHOWN_ELSEWHERE or tool in SHELL_TOOLS or _HTTP.match(first):
         return "It goes on in the background" if tool == "bash_async" else ""
-    if tool == "todo_write":
+    if tool == "checklist":
         marks = [mark for mark, _ in _checklist(args)]
         done = marks.count("\u2713")
-        return f"{done} of {len(marks)} done" if done else _count(len(marks), "step")
+        return f"{done} of {len(marks)} done" if done else _count(len(marks), "step") * bool(marks)
     if tool == "web_search":
         return _count(sum(row.startswith("- ") for row in rows), "result")
     if tool in _ROWS:
@@ -333,7 +348,7 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
         if "NOTE: NOT sandboxed" in result:
             shown["note"] = "Nothing limited what this command could reach."
     elif first.startswith("ERROR"):
-        text = _RAISED.sub("", first[6:].strip()) + ("\n" + rest if rest else "")
+        text = RAISED.sub("", first[6:].strip()) + ("\n" + rest if rest else "")
         if _sentence(text, 10_000) == outcome:
             return None
         if _HAS_IDS.match(tool):
@@ -348,14 +363,14 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
             _HTTP.match(first) or tool not in _ROWS and _SIZE.match(first)
         )
         text = rest if said_already else result
+        if _HAS_IDS.match(tool):
+            text = _FOR_THE_MODEL.sub("", _ID.sub("", text)).strip("\n")
         if first.startswith("(no ") and "\n" not in text or text.strip() == "(empty)":
             text = ""
-        if _HAS_IDS.match(tool):
-            text = _FOR_THE_MODEL.sub("", _ID.sub("", text))
-        elif tool == "note_get":
+        if tool == "note_get":
             text = re.sub(r"^--- .+ ---\n", "", text)  # the file it is kept in
         text = textwrap.dedent(text)
-        if tool == "todo_write":
+        if tool == "checklist":
             text = "\n".join(f"{mark} {item}" for mark, item in _checklist(args))
         shown["url"] = str(args.get("url") or "") if tool == "web_fetch" else ""
     if (tool in EDIT_TOOLS or tool == "read_file") and not first.startswith("ERROR"):
@@ -382,13 +397,13 @@ def _is_markdown(tool: str, args: dict, first: str) -> bool:
 
 
 def _checklist(args: dict) -> list[tuple[str, str]]:
-    """The model's checklist, a mark and a text for each line. The tool answers "[c] Read it"."""
-    marks = {"pending": "\u25cb", "completed": "\u2713", "done": "\u2713", "cancelled": "\u2717"}
-    lines = []
-    for item in args.get("items") or []:
-        item = item if isinstance(item, dict) else {"text": item}
-        lines.append((marks.get(str(item.get("status") or "pending"), "\u2192"), item.get("text")))
-    return [(mark, str(text)) for mark, text in lines if text]
+    """The model's checklist, a mark and a text for each line."""
+    marks = {"pending": "\u25cb", "done": "\u2713", "cancelled": "\u2717", "failed": "\u2717"}
+    try:
+        items = checklist(args.get("items") or [])
+    except ValueError:
+        return []
+    return [(marks.get(item["status"], "\u2192"), item["text"]) for item in items]
 
 
 def _printed(result: str) -> str:

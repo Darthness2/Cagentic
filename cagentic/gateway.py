@@ -36,7 +36,6 @@ import secrets
 import select
 import shutil
 import socket
-import textwrap
 import threading
 import time
 import unicodedata
@@ -1218,6 +1217,8 @@ class Gateway:
         )
         # The chats of which a page has shown what ended there in the background last.
         self._looked_at: set[str] = set()
+        # The chats whose helper has just ended, until it is known whether anybody saw it.
+        self._just_back: list[str] = []
         # Held for a moment by whoever stores a chat, or changes which one is open or in memory.
         # A lock of a chat is taken before this one, or without waiting for it.
         self._chat_lock = threading.RLock()
@@ -1902,6 +1903,7 @@ class Gateway:
         state = self._left.pop(session["id"], None)
         if state is None:
             state = ChatState(self.agent.state, self._default_workspace)
+            state.todos = sessions.checklist_of(session)
         state.active_model_spec = spec
         engine = QueryEngine(
             client=client,
@@ -2072,7 +2074,7 @@ class Gateway:
     def _chat_mark(self, chat: _Chat) -> tuple[list[str], str]:
         """What was said in a chat, and everything else that is stored with it."""
         messages = self._stored_messages(chat.engine)
-        kept = ("model", "title", "project_id", "project", "chat_config", "uploads")
+        kept = ("model", "title", "project_id", "project", "chat_config", "uploads", "todos")
         setup = [chat.session.get(key) for key in kept]
         rest = json.dumps([*setup, messages], default=str)
         return sessions.said(messages), rest
@@ -2095,6 +2097,7 @@ class Gateway:
             messages = self._stored_messages(engine)
             if not messages and not allow_empty:
                 return  # don't persist empty chats
+            sessions.keep_checklist(session, engine.state.todos)
             mark = self._chat_mark(chat)
             if mark == chat.saved_mark or (chat.emit is not None and sessions.newer(session)):
                 return
@@ -2296,6 +2299,7 @@ class Gateway:
             written = [reply.chat for reply in self._replies.values() if not reply.over]
         # A command isn't one: a server would turn there all day.
         helped = [job.chat for job in background.running() if job.kind != "bash"]
+        helped += self._just_back  # or it said nothing for seconds, and the page asked no more
         marks = dict.fromkeys(helped, "helping") | dict.fromkeys(list(self._unseen), "new")
         marks |= dict.fromkeys(written, "answering")
         for chat in self._all_chats():
@@ -2393,7 +2397,7 @@ class Gateway:
 
         def ready() -> bool:
             row, known = self._in_memory(spec)
-            return not known or (row.get("state") == "loaded" and not row.get("reload"))
+            return not known or model_memory.answers(row)
 
         if not self._runs_here(engine):
             with hang_up.on(call := hang_up.Call()):
@@ -2437,10 +2441,23 @@ class Gateway:
         was gone when Cagentic was closed before that. A reply that is being written takes up what
         ends meanwhile, except during its last step.
         """
-        while (ended := self._take_in(chat_id)) is None:
+        ended = self.engine.background.untold(chat_id)
+        if all(note["kind"] == "bash" for note in ended):
+            return self._put_into(chat_id)
+        self._just_back.append(chat_id)
+        try:
+            self._put_into(chat_id)
+        finally:
+            self._just_back.remove(chat_id)
+
+    def _put_into(self, chat_id: str) -> None:
+        while (told := self._take_in(chat_id)) is None:
             if self._quitting:
                 return  # the next start says it: see `background.catch_up`
             time.sleep(0.1)
+        # Nobody sees by looking at the chat what stands in another version of it.
+        self._ring(chat_id, [message for message, on_show in told if not on_show], False)
+        ended = [message for message, on_show in told if on_show]
         until = time.monotonic() + LOOKING
         while ended and chat_id not in self._looked_at and time.monotonic() < until:
             time.sleep(0.1)
@@ -2448,15 +2465,21 @@ class Gateway:
             if not ended or chat_id in self._looked_at:
                 return
             self._unseen.add(chat_id)
-            rings = self.proactive_monitor.enabled
-            notices = [background.notice(chat_id, message) for message in ended if rings]
         self._keep_unseen(chat_id)
+        self._ring(chat_id, ended, True)
+
+    def _ring(self, chat_id: str, ended: list[dict], on_show: bool) -> None:
+        with self._chat_lock:  # not while the page says that it is looking
+            if not self.proactive_monitor.enabled or (on_show and chat_id in self._looked_at):
+                return
+            notices = [background.notice(chat_id, message, on_show) for message in ended]
         for notice in notices:
             self.proactive_monitor._show(notice)
 
-    def _take_in(self, chat_id: str) -> list[dict] | None:
-        """Add what has ended to a chat; None while a reply is written there. A reply can't begin
-        meanwhile: between the calls of its tools and their results nothing else may stand."""
+    def _take_in(self, chat_id: str) -> list[tuple[dict, bool]] | None:
+        """Add what has ended to a chat, and say of each whether it is on show there. None while a
+        reply is written there. A reply can't begin meanwhile: between the calls of its tools and
+        their results nothing else may stand."""
         work = self.engine.background
         found = self._find_chat(chat_id) if work.untold(chat_id) else None
         if found is None:
@@ -2472,9 +2495,9 @@ class Gateway:
                 self._looked_at.discard(chat_id)
                 notes = work.drain_notifications(chat_id)
                 ended = [background.message(note, apart=True) for note in notes]
-                chat.engine.messages += ended
+                told = [(one, background.tell(chat.engine.messages, one)) for one in ended]
                 self._save_current(chat)
-            return ended
+            return told
         finally:
             chat.lock.release()
             self._let_go(chat)
@@ -3005,13 +3028,17 @@ class Gateway:
         """The same, and it is the open chat from here on: something is done in it."""
         return self._show(self.shown_chat(chat_id, empty))
 
-    def load_chat(self, chat_id: str) -> dict:
+    def load_chat(self, chat_id: str, job: str = "") -> dict:
+        """Open a chat. With a *job*, in the version of it that started this one."""
         chat = self._find_chat(chat_id)
         if chat is None:
             return {"error": "It has been deleted."}
         if chat.lock.acquire(blocking=False):  # not while a reply is adding to it
             try:
                 self._catch_up(chat)
+                if job and (its := versions.reveal(chat.engine.messages, background.started(job))):
+                    chat.engine.messages = its
+                    self._save_current(chat, touch=False)
             finally:
                 chat.lock.release()
         return self.current_chat(self._show(chat))
@@ -3028,8 +3055,8 @@ class Gateway:
             if chat is None:
                 return {"error": _NOT_STOPPED}
         try:
-            self._end_beside(lambda job: job.chat == chat_id)
-            proactive.dismiss_about("background", chat_id)
+            self._end_beside(background.started_for(chat_id))
+            proactive.dismiss_about("background", chat_id, gone=True)
             # Asked while the chat is still there to say where it kept them.
             folder = _safe_upload_name(chat_id)
             attachments = [kept / folder for kept in self._upload_folders()] if folder else []
@@ -3412,6 +3439,9 @@ class Gateway:
         if any(job.status == "running" or now - job.finished_at < 3 * LOOKING for job in jobs):
             # A person who has gone on to another chat hears here how it ends (`_hear`).
             board["next"] = min(board["next"], 2.0)
+        # Also with the notifications off. The page doesn't ask for `chat_marks` all day because of
+        # a server, and the list of chats said nothing of its end until the page was loaded again.
+        board["chats"] = list(self._unseen)
         return board
 
     def answer_notice(self, data: dict) -> dict:
@@ -4117,18 +4147,7 @@ class Gateway:
 
     def background_warning(self) -> str:
         """The same about what works on in the background, in whichever chat."""
-        said, jobs = [], background.running()
-        for kind, one, many in (
-            ("dream", "A helper is still at work", "helpers are still at work"),
-            ("bash", "A command is still running", "commands are still running"),
-        ):
-            names = [textwrap.shorten(j.label, 60, placeholder="…") for j in jobs if j.kind == kind]
-            if names:
-                listed = ", ".join(names[:3]) + (f" and {len(names) - 3} more" * (len(names) > 3))
-                said.append(f"{one if len(names) == 1 else f'{len(names)} {many}'}: {listed}.")
-        if said:
-            said.append(f"If you quit now, {'it stops' if len(jobs) == 1 else 'they stop'}.")
-        return " ".join(said)
+        return background.ends_with_us()
 
     def cancel_pull(self, model: str) -> dict:
         (self.big_pulls if local_models.is_big(model) else self.pulls).cancel(model)
@@ -5955,40 +5974,6 @@ class Gateway:
         engine.messages = before[:target]
         self._reply_in(chat, message, emit, replaces=(before, target))
 
-    def _settle_edit(self, engine, before: list[dict], target: int) -> dict | None:
-        """What becomes of the messages that an edit or a regenerate took out of the chat.
-
-        With a new answer there, they stay with the message that took their place, one click away
-        (see versions.py). Returns what the page has to draw for that. Stopped or failed before a
-        word was written, the edit is undone, and None is returned: a good reply was gone, with
-        nothing in its place.
-        """
-        messages, removed = engine.messages, before[target:]
-        known = {m.get("_id") for m in before}
-        at = next(
-            (i for i, m in enumerate(messages) if m.get("_id") and m["_id"] not in known), None
-        )
-        answer = messages[at + 1 :] if at is not None else []
-        if at is not None and any(
-            str(m.get("content") or "").strip() or m.get("tool_calls") for m in answer
-        ):
-            engine.messages = versions.keep(removed, messages, at)
-            self._end_started_in(removed)
-            new = engine.messages[at]
-            return {"id": new["_id"], "versions": versions.places(new, _display_user_content)}
-        why = messages[-1].get("ending") if at is not None else None
-        if why and why.get("how") == "failed" and removed[-1].get("ending"):
-            # What is put back had failed as well. One line says why there is no reply, the newest.
-            removed = [*removed[:-1], {**removed[-1], "ending": why}]
-        engine.messages = messages[:at] + removed
-        return None
-
-    def _end_started_in(self, removed: list[dict]) -> None:
-        """End what replies had started that are taken out of the chat. After Regenerate a second
-        helper did the same work beside the first, and each brought its answer."""
-        said = "\n".join(str(m.get("content")) for m in removed if m.get("role") == "tool")
-        self._end_beside(lambda job: job.id in said)
-
     def show_version(self, message_id: str, version: int, chat: _Chat | None = None) -> dict:
         """Go back to an earlier version of a message, or forward again, with all that followed."""
         chat = self._interrupt_turn(chat)
@@ -6019,7 +6004,8 @@ class Gateway:
             if target is None:
                 return {"error": NOT_IN_CHAT}
             # Truncate everything from this user message onward
-            self._end_started_in(chat.engine.messages[target:])
+            gone = [m for part in versions.every(chat.engine.messages[target:]) for m in part]
+            self._end_beside(background.started_in(gone))
             chat.engine.messages = chat_before(chat.engine.messages, target)
             self._save_current(chat)
             return self.current_chat(chat)
@@ -6074,7 +6060,10 @@ class Gateway:
         finally:
             try:
                 self._end_reply(chat)
-                kept = self._settle_edit(chat.engine, *replaces) if replaces else None
+                kept: dict | None = None  # what the page has to draw for the other versions
+                if replaces and (new := chat.engine.settle_edit(*replaces)):
+                    places = versions.places(new, _display_user_content)
+                    kept = {"id": new["_id"], "versions": places}
                 if replaces and not kept and isinstance(emit, Reply):
                     emit.outcome = {"undone": True}
                 self._save_after_turn(lambda: self._save_current(chat), emit)
@@ -6521,7 +6510,7 @@ class Gateway:
                 }
             chat = stopped
             try:
-                self._end_started_in(chat.engine.messages)
+                self._end_beside(background.started_for(chat.id))
                 chat.engine.reset()
                 self._save_current(chat, allow_empty=True)
                 return {
@@ -7457,7 +7446,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json({"current": gw.new_chat(project), "chats": gw.list_chats()})
             return
         if path == "/api/chats/load":
-            cur = gw.load_chat(str(self._body().get("id", "")))
+            b = self._body()
+            cur = gw.load_chat(str(b.get("id", "")), str(b.get("job") or ""))
             self._json({"current": cur, "chats": gw.list_chats()})
             return
         if path == "/api/chats/shown":

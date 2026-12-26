@@ -21,7 +21,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Generator, Iterator, Literal, NamedTuple
 
-from . import hang_up, hooks, learn, mcp_config, permissions, reasoning, text_files, tuning, ui
+from . import (
+    hang_up,
+    hooks,
+    learn,
+    mcp_config,
+    permissions,
+    reasoning,
+    text_files,
+    tuning,
+    ui,
+    versions,
+)
 from .background import BackgroundExecutor
 from .background import message as background_message
 from .config import set_model_capability
@@ -607,6 +618,8 @@ def _summarize_args(name: str, args: dict) -> str:
         return str(args.get("name", ""))
     if name == "note_search":
         return str(args.get("query", ""))
+    if name == "send_message":
+        return str(args.get("to", ""))
     if name == "reminder_add":
         # Without its time: the approval shows that in full, and the result as it was understood.
         return str(args.get("text", ""))[:60]
@@ -790,7 +803,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Reminders
     (
         "reminders",
-        '- **Reminders** (reminder_add, reminder_list, reminder_done, reminder_delete,\n  reminder_update): always use reminder_add when the user says "remind me to\n  X", with the time in their words. It rings while the Cagentic app is running,\n  also in the tray, once or on days of the week. Tell them the time it is set for.',
+        '- **Reminders** (reminder_add, reminder_list, reminder_done, reminder_delete,\n  reminder_update): always use reminder_add when the user says "remind me to\n  X", with the time in their words. It rings while the Cagentic app is running,\n  also in the tray, once or on days of the week. Tell them the time it is set for.\n  Their to-do list is the same list: what has no time just stays on it.',
     ),
     # Personal OS
     (
@@ -848,7 +861,17 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Persistent tasks
     (
         "tasks",
-        "- **Persistent tasks** (task_create, task_update, task_get, task_list,\n  task_delete, brief): a cross-session task graph for multi-step projects —\n  create tasks with dependencies, mark them done as you go.",
+        "- **Persistent tasks** (task_create, task_update, task_get, task_list,\n"
+        "  task_delete, brief): your own steps in a project that takes more than one chat.\n"
+        "  Mark each one done as you go.",
+    ),
+    # Teams
+    (
+        "teams",
+        "- **Teams** (team_create, teammate_create, send_message, coordinator_run): helpers that\n"
+        "  stay, each with a role, and know what you wrote to them before. send_message hands\n"
+        "  one its job, coordinator_run has them work and brings their answers. Like any helper,\n"
+        "  a teammate can't ask {user_name}.",
     ),
 )
 
@@ -1453,7 +1476,11 @@ def normalize_messages_for_api(
             # models insist on taking turns. The same text twice is one request sent again.
             if role == "assistant" or cleaned["content"] != out[-1]["content"]:
                 texts = (out[-1]["content"], cleaned["content"])
-                out[-1]["content"] = "\n\n".join(t for t in texts if t.strip())
+                # What a helper found is "not a message from the user", and what the person wrote
+                # next read as a part of it.
+                reported = bool(shown[i - 1].get("_job")) and not m.get("_job")
+                between = "\n\n[The user's message]\n" if reported else "\n\n"
+                out[-1]["content"] = between.join(t for t in texts if t.strip())
             if cleaned.get("images"):
                 out[-1]["images"] = [*out[-1].get("images", []), *cleaned["images"]]
             continue
@@ -2419,6 +2446,33 @@ class QueryEngine:
         self._warned_window = 0
         self.learner.restart()
 
+    def settle_edit(self, before: list[dict], target: int) -> dict | None:
+        """What becomes of the messages that an edit, a regenerate or /retry took out of the chat:
+        those of *before* from *target* on.
+
+        With a new answer there, they stay with the message that took their place (see
+        versions.py), and that message is returned. Stopped or failed before a word was written,
+        the edit is undone, and None is returned: a good reply was gone, with nothing in its place.
+        """
+        messages, removed = self.messages, before[target:]
+        known = {m.get("_id") for m in before}
+        at = next(
+            (i for i, m in enumerate(messages) if m.get("_id") and m["_id"] not in known), None
+        )
+        answer = messages[at + 1 :] if at is not None else []
+        if at is not None and any(
+            str(m.get("content") or "").strip() or m.get("tool_calls") for m in answer
+        ):
+            self.background.leave(removed, self.session_id or "")
+            self.messages = versions.keep(removed, messages, at)
+            return self.messages[at]
+        why = messages[-1].get("ending") if at is not None else None
+        if why and why.get("how") == "failed" and removed[-1].get("ending"):
+            # What is put back had failed as well. One line says why there is no reply, the newest.
+            removed = [*removed[:-1], {**removed[-1], "ending": why}]
+        self.messages = messages[:at] + removed
+        return None
+
     def refresh_system_prompt(self) -> None:
         prompt = self._system_content()
         if self.messages and self.messages[0].get("role") == "system":
@@ -2690,7 +2744,7 @@ class QueryEngine:
         self._nudge, self._think = "", None
         nudged = corrected = False
         for step in range(max_steps):
-            for note in self.background.drain_notifications(self.session_id or ""):
+            for note in self.background.drain_notifications(self.session_id or "", self.messages):
                 self.messages.append(ended := background_message(note))
                 row = reported(ended)
                 yield Message("tool_call", row, task_id=note["id"])

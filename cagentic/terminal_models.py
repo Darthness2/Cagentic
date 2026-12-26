@@ -29,6 +29,7 @@ from typing import Any
 import requests
 
 from . import (
+    hang_up,
     hardware,
     local_models,
     magnitude,
@@ -307,13 +308,16 @@ class Engines:
         self.cfg = cfg
         self.pulls = model_hub.ollama_downloads(self._ollama, ensure_ollama=self._wake_ollama)
         self.big_pulls = local_models.Downloads(closes="its terminal")
+        self.errands: set[hang_up.Errand] = set()  # what a helper in the background asks
         self.memory: model_memory.ModelMemory = model_memory.ModelMemory(
             self._ollama,
             make_room=lambda hold, _turn: self._make_room(self.big_memory, hold),
+            answering=self._at_work,
             start_ollama=self._wake_ollama,
         )
         self.big_memory: local_models.Memory = local_models.Memory(
-            make_room=lambda hold, _turn: self._make_room(self.memory, hold)
+            make_room=lambda hold, _turn: self._make_room(self.memory, hold),
+            answering=self._at_work,
         )
 
     def _ollama(self) -> Any:
@@ -372,6 +376,23 @@ class Engines:
             rows, tells = status["models"], status["ollama"] != "slow"
         return next((r for r in rows if _key(r["name"]) == _key(spec)), {}), tells
 
+    def _at_work(self, spec: str) -> bool:
+        """Whether a helper needs this model, which "Unload right away" would free under it."""
+        return _key(spec) in [_key(e.model) for e in list(self.errands) if not e.ended]
+
+    def _end_errands(self, why: str, only: str = "", but: str = "") -> None:
+        """Somebody has decided about the memory: see `Gateway._end_errands`."""
+        for errand in list(self.errands):
+            same = _key(errand.model) == _key(only or but)
+            if (not only or same) and not (but and same):
+                errand.why = why
+                errand.hang_up()
+
+    def is_there(self, spec: str) -> bool:
+        """Whether *spec* can be asked without a load, which can push another model out."""
+        row, tells = self._inside(spec)
+        return not tells or model_memory.answers(row)
+
     def bring_in(self, spec: str, stopping: Callable[[], bool] = lambda: False) -> float:
         """Have a local model in memory, and say meanwhile what that waits for.
 
@@ -423,6 +444,7 @@ class Engines:
         if sent_to(spec):
             ui.info(f"{name} runs in the cloud, so it takes up no memory here.")
             return False
+        self._end_errands("Another model was loaded meanwhile.", but=spec)
         try:
             self.bring_in(spec)
         except KeyboardInterrupt:
@@ -444,6 +466,7 @@ class Engines:
         if spec and sent_to(spec):
             ui.info(f"{display_name(spec)} runs in the cloud, so it takes up no memory here.")
             return
+        self._end_errands("Its model was unloaded meanwhile.", only=spec)
         rows = [r for r in self._rows() if r["state"] != "error"]
         inside = [r for r in rows if not spec or _key(r["name"]) == _key(spec)]
         for row in inside:

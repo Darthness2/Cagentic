@@ -4671,13 +4671,13 @@ async function newChat(){
 // the conversation, so there the conversation gets the focus.
 function focusChat(){ if(!_naming) (matchMedia('(hover: hover)').matches?input:$('#mainContent')).focus(); }
 let _opening=0, _openingId='';
-async function loadChat(id){
+async function loadChat(id,job){
   if(!state.bootReady) return;
   const turn=++_opening; _openingId=id;
   try{
     // Already here, and drawing it anew would only interrupt the reply that is being written.
     if(id!==state.currentId||!state.busy){
-      const r=await api('/api/chats/load',{id}), current=requireCurrent(r);
+      const r=await api('/api/chats/load',{id,job}), current=requireCurrent(r);
       if(turn!==_opening) return;   // another one was clicked since
       state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions();
     }
@@ -5464,7 +5464,11 @@ document.addEventListener('click',e=>{
 const notices={timer:0,seq:0,seen:null};
 async function lookAtNotices(){
   clearTimeout(notices.timer); const seq=++notices.seq; let next=30;
-  try{ const r=await api('/api/notices'); if(seq!==notices.seq) return; paintNotices(r); next=r.next+1; }
+  try{
+    const r=await api('/api/notices'); if(seq!==notices.seq) return; paintNotices(r); next=r.next+1;
+    // There is news in another chat, and the list doesn't say so yet.
+    if(state.chats.some(c=>!c.mark&&c.id!==state.currentId&&r.chats.includes(c.id))) lookAtChats();
+  }
   catch(e){ if(seq!==notices.seq) return; }  // no answer: the bell stays as it is
   notices.timer=setTimeout(lookAtNotices,1000*Math.max(1,Math.min(next,document.hidden?300:30)));
 }
@@ -5521,7 +5525,7 @@ $('#noticeList').addEventListener('click',e=>{
   // The second half of a double click lands on the notice that moved up.
   const b=e.target.closest('[data-act]'); if(!b||e.detail===2) return;
   const id=b.closest('.notice').dataset.id, open=b.dataset.act==='open';
-  if(open){ closeNotices(); loadChat(notices.items.find(n=>n.id===id).chat); }
+  if(open){ const n=notices.items.find(n=>n.id===id); closeNotices(); loadChat(n.chat,n.job); }
   noticeAct({id,action:open?'dismiss':b.dataset.act,until:b.dataset.until||''});
 });
 document.addEventListener('click',e=>{ if(!e.target.closest('#noticeWrap,#appToast')) closeNotices(); });

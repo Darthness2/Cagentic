@@ -148,7 +148,7 @@ SELF_MANAGED: set[str] = {"memory", "skill_save"}
 # longer piece of work. Not READ_ONLY either: "ask for everything" asks and a deny rule
 # wins, and they must not run side by side.
 OWN_BOOKKEEPING: frozenset[str] = frozenset(
-    {"todo_write", "brief", "task_create", "task_update", "task_wait", "enter_plan_mode"}
+    {"checklist", "brief", "task_create", "task_update", "task_wait", "enter_plan_mode"}
 )
 
 
@@ -290,7 +290,7 @@ def auto_deny_resolver(name: str, args: dict, state: AppState) -> str:
 PLAN_MODE_EXTRAS = {
     "enter_plan_mode",
     "ask_user_question",
-    "todo_write",
+    "checklist",
     # Remembering what the user just said changes nothing they are planning.
     "memory",
     "tool_search",

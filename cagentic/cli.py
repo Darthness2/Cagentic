@@ -50,7 +50,7 @@ from . import (
 )
 from .agent import Agent
 from .ollama_client import OllamaClient, OllamaError, _is_apple_silicon, _normalize_host
-from .prompt import ALL_COMMANDS, LEAVE_WORDS, Prompt, leave_open_prompt
+from .prompt import ALL_COMMANDS, LEAVE_WORDS, Closed, Prompt, leave_open_prompt
 from .providers import (
     build_client as _build_client,
 )
@@ -61,6 +61,7 @@ from .providers import (
     parse_model as _parse_model_provider,
 )
 from .services.compact import SUMMARY_MARKER
+from .terminal_background import Beside
 
 OUTPUT_FORMAT = click.Choice(("text", "json", "stream-json"), case_sensitive=False)
 SERVICE = click.Choice(("github", "openai", "anthropic"), case_sensitive=False)
@@ -619,19 +620,10 @@ def _report_cost(agent: Agent) -> None:
         ui.meta(f"{fmt_tokens(total_tokens)} tokens billed across the session")
 
 
-def _retry_snapshot(agent: Agent) -> list[dict]:
-    """Copy conversation state without freezing the live system prompt."""
-    messages = agent.messages
-    start = 1 if messages and messages[0].get("role") == "system" else 0
-    return copy.deepcopy(messages[start:])
-
-
-def _last_question(agent: Agent) -> tuple[str, list[dict] | None]:
-    """What was asked last in this chat, and the chat before it: /retry after /resume."""
+def _last_question(agent: Agent) -> tuple[str, int]:
+    """What was asked last in this chat, and how many questions stand before it."""
     asked = _user_message_indices(agent.messages)
-    if not asked:
-        return "", None
-    return _typed(agent.messages[asked[-1]]), copy.deepcopy(agent.messages[: asked[-1]])
+    return (_typed(agent.messages[asked[-1]]), len(asked) - 1) if asked else ("", 0)
 
 
 def _apply_to_agent(agent: Agent, cfg: dict) -> None:
@@ -728,6 +720,7 @@ def _autosave(session: dict, agent: Agent) -> None:
     talked = messages != session.get("messages")
     session["model"] = agent.state.active_model_spec or agent.model
     session["messages"] = messages
+    sessions.keep_checklist(session, agent.state.todos)
     if talked:
         # The app opens a chat in the folder it was held in, and so does /resume.
         session["workspace"] = str(agent.state.workspace)
@@ -736,18 +729,20 @@ def _autosave(session: dict, agent: Agent) -> None:
         agent.load_messages(session["messages"])  # the app had added to this chat
 
 
-def _catch_up(session: dict, agent: Agent) -> None:
-    """Take in what was said in this chat in the app since the last turn here.
+def _catch_up(session: dict, agent: Agent) -> bool:
+    """Take in what was said in this chat in the app since the last turn here, if there is any.
 
     Both can have one chat open. Without this the model answered an older conversation, as if
     the messages written in the app had never been."""
     newer = None if agent.state.dry_run else sessions.newer(session)
     if newer is None:
-        return
+        return False
     session.clear()
     session.update(newer)
     agent.load_messages(newer["messages"])
+    agent.state.update(todos=sessions.checklist_of(newer))
     ui.meta("this chat was continued in the app; what was said there is included")
+    return True
 
 
 def _print_sessions(active_id: str | None = None) -> list[dict]:
@@ -901,10 +896,10 @@ def _in_workspace(agent: Agent, path: str) -> str:
 
 def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
     """Show a saved chat the way it looked while it was held."""
-    from .agent import _RenderState, render_event
+    from .agent import _RenderState, render_event, show_ended
     from .engine import Message, _extract_plan, _summarize_args, _tidy_calls
     from .services.compact import is_turn_start
-    from .steps import reported, told
+    from .steps import told
     from .tool_labels import label_pair, permission_label
 
     convo = [m for m in messages if m.get("role") != "system"]
@@ -926,8 +921,7 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
             shown, calls = _RenderState(), []
             _show_question(_typed(m))
         elif role == "user" and m.get("_job"):
-            for kind in ("tool_call", "tool_result"):
-                render_event(Message(kind, reported(m)), shown)
+            show_ended(m, shown)
         elif role == "assistant":
             steps, content = _extract_plan(content)
             if steps:
@@ -1040,6 +1034,13 @@ def _settle_in(agent: Agent, greet: bool = True) -> None:
             ui.meta(f"{len(overdue) - 5} more · use /remind to see all")
 
 
+# For the model that wants something to go on in the background where nobody will be left to hear
+# of it: `cagentic -p`, or a file as the input. It said it would, and the program ended.
+_ENDS_WITH_ITS_ANSWER = (
+    "nothing can go on in the background here, because Cagentic ends as soon as it has answered. Do "
+    "it now instead: agent_call and run_bash wait until it is done."
+)
+
 # How long a first Ctrl-C stays "armed" at the prompt. Long enough to be a
 # deliberate second press, short enough that an accidental one earlier in the
 # session cannot quit you much later.
@@ -1144,6 +1145,11 @@ def repl(
             )
             return False
 
+    def _keep_todos(todos: list[dict]) -> None:
+        agent.state.update(todos=todos)
+        if len(agent.messages) > 1:  # a chat in which nothing was said isn't stored
+            _persist_session()
+
     ui.banner(
         _active_name(),
         str(agent.state.workspace),
@@ -1165,6 +1171,10 @@ def repl(
         asked = _user_message_indices(a.messages)
         if asked and a.state.turn_index not in turn_of.values():
             turn_of[str(a.messages[asked[-1]].get("_id") or "")] = a.state.turn_index
+        if replaced and a.engine.settle_edit(*replaced) is None:
+            before, at = replaced
+            if any(m.get("role") == "assistant" and m.get("content") for m in before[at:]):
+                ui.meta("there is no new reply, so the earlier one stays")
         terminal_models.engines(cfg).reply_over()
         if a.state.dry_run:
             return
@@ -1177,6 +1187,8 @@ def repl(
     def _on_step(a):
         """Store the chat while it is being answered, as the app does. Windows ends a program at once
         when its window is closed, and with it went the question and all the work so far."""
+        if replaced:  # until there is another reply, the chat as it was is the one to keep
+            return
         try:
             if not a.state.dry_run and sessions.newer(session) is None:
                 _autosave(session, a)
@@ -1186,6 +1198,7 @@ def repl(
     agent.on_step = _on_step
     agent.on_turn_complete = _on_turn
     agent.engine.session_id = session["id"]
+    beside = Beside(agent, session, _persist_session, terminal_models.engines(cfg))
     agent.engine.get_ready = lambda: terminal_models.engines(cfg).get_ready(agent.engine)
 
     if resumed:
@@ -1215,6 +1228,7 @@ def repl(
                     else "ask changes"
                 ),
                 "tools": "tools on" if _has_tools() else "tools off",
+                "beside": beside.footer(),
                 # Cached for a few seconds inside branch_label — the toolbar
                 # repaints per keystroke and must not shell out to git that often.
                 "branch": _branch_label(agent.state.workspace),
@@ -1222,16 +1236,25 @@ def repl(
         )
     if prompt.status_note:
         ui.warn(prompt.status_note)
+    if getattr(prompt, "_piped", False):
+        agent.engine.background.closed_to_new = _ENDS_WITH_ITS_ANSWER
     if not agent.engine.stream:
         ui.warn("streaming is OFF — use /stream on to see tokens live.")
     if agent.state.dry_run:
         ui.warn("dry run is ON — mutating tools and persistent slash commands are blocked")
 
     last_user_input = ""
-    retry_messages: list[dict] | None = None
+    asked_before = 0  # how many questions stand before that one in the chat
+    # For a turn of /retry: the chat before it, and where in it the question was.
+    replaced: tuple[list[dict], int] | None = None
     # The chats, from /sessions, /resume or /search. Counted in a new list, "/delete 2" took
     # whatever had become the second since, because the app or a save had changed the order.
     shown_chats: list[dict] | None = None
+
+    def _may_leave() -> bool:
+        """Quitting ends what goes on in the background. Whoever has it running may not know."""
+        ends = background.ends_with_us()
+        return not ends or _agreed(f"{ends} Quit anyway?")
 
     def _saved_chat(arg: str) -> dict | None:
         """The saved chat that *arg* names, by number or id. Says so when there is none."""
@@ -1261,6 +1284,7 @@ def repl(
     # kept right after a look.
     told = set(_learn.noticed())
     while True:
+        replaced = None
         if queued is not None:
             # Submitted mid-turn via type-ahead — run it straight away rather
             # than throwing away what the user already typed and re-prompting.
@@ -1277,6 +1301,7 @@ def repl(
             if waiting := typeahead.waiting():
                 rest = "message waits" if waiting == 1 else "messages wait"
                 ui.meta(f"{waiting} more {rest}, and will be sent after your next one")
+            beside.take_in()  # what has ended during the last step of a reply
             if news := [kept for kept in _learn.noticed() if kept not in told]:
                 # Kept while nobody was here, so nobody saw it happen. The app says it too.
                 told.update(news)
@@ -1286,17 +1311,24 @@ def repl(
             try:
                 line = prompt.ask(ui.prompt_prefix(), default=carried).strip()
                 interrupted_at = 0.0
+            except Closed:
+                print()
+                return 0
             except EOFError:
                 # Ctrl-D is "end of input" and means it. Only Ctrl-C, which is
                 # far easier to hit by accident, has to be confirmed.
                 print()
-                return 0
+                if _may_leave():
+                    return 0
+                continue
             except KeyboardInterrupt:
                 print()
                 now = time.monotonic()
                 if now - interrupted_at <= _QUIT_CONFIRM_SECONDS:
                     return 0
                 interrupted_at = now
+                if ends := background.ends_with_us():
+                    ui.warn(ends)
                 ui.meta("press Ctrl-C again to exit, or /quit")
                 carried = ""
                 continue
@@ -1308,7 +1340,9 @@ def repl(
                 continue
 
         if line.lower() in LEAVE_WORDS:
-            return 0
+            if _may_leave():
+                return 0
+            continue
 
         # A project command (.cagentic/commands/*.md) runs as an ordinary turn, and the engine
         # fills it in. Looked up every time, so that a file counts as soon as it is there; the
@@ -1410,7 +1444,9 @@ def repl(
                 continue
 
             if cmd in ("quit", "exit", "bye", "q"):
-                return 0
+                if _may_leave():
+                    return 0
+                continue
             if cmd == "init":
                 from .project_scope import PROJECT_DIR, instruction_files
                 from .tools import apply_change
@@ -1913,51 +1949,53 @@ def repl(
                     continue
                 ui.info(f"effort: {level}")
                 continue
+            if cmd == "background":
+                beside.command(arg1.lower(), arg2.strip().lower())
+                continue
             if cmd == "todo":
                 todos = list(agent.state.todos or [])
                 todo_action = arg1.lower()
                 if not todo_action:
                     if not todos:
-                        ui.info("(no todos)")
+                        ui.info("nothing on the checklist of this chat")
                     else:
                         print()
-                        ui.heading("Todo")
+                        ui.heading("Checklist of this chat")
                         print()
                         for i, t in enumerate(todos, 1):
                             status = t.get("status", "pending")
-                            mark = {
-                                "done": "✓",
-                                "pending": "•",
-                                "active": "→",
-                                "blocked": "×",
-                            }.get(status, "?")
+                            mark = {"done": "✓", "pending": "•", "active": "→"}.get(status, "×")
                             ui.list_item(
                                 f"{i}. {t.get('text', '')}",
                                 detail=status,
                                 marker=mark,
                                 active=status != "done",
                             )
+                    # "Put it on my to-do list", said to the assistant, goes there.
+                    if theirs := len(_reminders.list_all()):
+                        ui.meta(f"{theirs} open on your own list, which every chat has: /remind")
                     continue
                 if todo_action == "add":
                     text = arg2.strip()
                     if not text:
                         ui.warn("usage: /todo add <text>")
                         continue
-                    todos.append({"text": text, "status": "pending"})
-                    agent.state.update(todos=todos)
+                    todos.append({"text": text, "status": "pending", "by": "user"})
+                    _keep_todos(todos)
                     ui.info(f"added: {text}")
+                    ui.meta("only in this chat; /remind add keeps it for all of them")
                     continue
                 if todo_action == "done" and arg2.isdigit():
                     i = int(arg2) - 1
                     if 0 <= i < len(todos):
                         todos[i]["status"] = "done"
-                        agent.state.update(todos=todos)
+                        _keep_todos(todos)
                         ui.info(f"done: {todos[i]['text']}")
                     else:
                         ui.warn(f"no todo {arg2}; choose a number from /todo")
                     continue
                 if todo_action == "clear":
-                    agent.state.update(todos=[])
+                    _keep_todos([])
                     ui.info("cleared todos")
                     continue
                 ui.warn("usage: /todo  |  /todo add <text>  |  /todo done <n>  |  /todo clear")
@@ -2358,11 +2396,11 @@ def repl(
                 ):
                     ui.meta("kept")
                     continue
+                background.end_quietly(background.started_for(session["id"]))
                 agent.reset()
                 if not _persist_session():
                     continue
                 last_user_input = ""
-                retry_messages = None
                 ui.info("this chat is empty now")
                 continue
             if cmd == "diff":
@@ -2456,7 +2494,6 @@ def repl(
                 agent.on_turn_complete = _on_turn
                 agent.engine.session_id = session["id"]
                 last_user_input = ""
-                retry_messages = None
                 ui.info("fresh start — clean slate. (Notes and reminders are still with me.)")
                 continue
             if cmd == "resume":
@@ -2483,11 +2520,10 @@ def repl(
                 session.update(data)
                 saved_messages = data.get("messages", [])
                 agent.load_messages(saved_messages)
-                agent.state.update(todos=[])
+                agent.state.update(todos=sessions.checklist_of(data))
                 agent.on_turn_complete = _on_turn
                 agent.engine.session_id = session["id"]
                 last_user_input = ""
-                retry_messages = None
                 ui.info(f"resumed {session['id']} — {session.get('title', '')}")
                 if folder := _chat_folder(agent, session):
                     _change_folder(agent, cfg, folder)
@@ -2583,6 +2619,7 @@ def repl(
                     continue
                 try:
                     if sessions.delete(session_target["id"]):
+                        background.end_quietly(background.started_for(session_target["id"]))
                         ui.info(f"deleted “{title}”")
                     else:
                         ui.warn("delete failed")
@@ -2617,13 +2654,16 @@ def repl(
                 ui.info(f"yolo: {'ON' if yolo_enabled else 'OFF'} (saved)")
                 continue
             if cmd == "retry":
-                if not last_user_input or retry_messages is None:
-                    last_user_input, retry_messages = _last_question(agent)
-                if not last_user_input or retry_messages is None:
+                if _catch_up(session, agent) or not last_user_input:
+                    last_user_input, asked_before = _last_question(agent)
+                if not last_user_input:
                     ui.warn("nothing to retry yet")
                     continue
                 ui.info(f"retrying: {last_user_input[:80]}")
-                agent.load_messages(copy.deepcopy(retry_messages))
+                # Not there when a hook had refused it.
+                if asked := _user_message_indices(agent.messages)[asked_before:]:
+                    replaced = agent.messages, asked[0]
+                    agent.engine.messages = agent.messages[: asked[0]]
                 line = last_user_input
             else:
                 import difflib
@@ -2636,9 +2676,9 @@ def repl(
                 ui.warn(f"unknown command: /{cmd}.{hint}")
                 continue
 
-        if not (line.startswith("/") and line.split(maxsplit=1)[0].lower() == "/retry"):
+        if not replaced:
             _catch_up(session, agent)
-            retry_messages = _retry_snapshot(agent)
+            asked_before = len(_user_message_indices(agent.messages))
         last_user_input = line
         try:
             agent.turn(line, typeahead=typeahead)
@@ -2848,6 +2888,7 @@ def _truncate_to_turn(agent: Agent, target: int) -> int:
         return 0
     cut = indices[target - 1]
     dropped = len(agent.messages) - cut
+    background.end_quietly(background.started_in(agent.messages[cut:]))
     agent.load_messages(agent.messages[:cut])
     return dropped
 
@@ -2930,6 +2971,7 @@ def _resume_session(agent: Agent, args: RuntimeOptions) -> dict | None:
     if not args.model:
         _use_model_of(agent, agent.engine.config or {}, loaded)
     agent.load_messages(loaded.get("messages", []))
+    agent.state.update(todos=sessions.checklist_of(loaded))
     agent.engine.session_id = loaded["id"]
     if folder := _chat_folder(agent, loaded, stay=args.cwd is not None):
         agent.state.update(workspace=folder)
@@ -3381,6 +3423,8 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         return 0
 
     agent.engine.get_ready = lambda: terminal_models.engines(cfg).get_ready(agent.engine)
+    if args.prompt is not None:
+        agent.engine.background.closed_to_new = _ENDS_WITH_ITS_ANSWER
 
     def _keep(a: Agent) -> None:
         """What is said with -p in a chat that is continued belongs into that chat."""

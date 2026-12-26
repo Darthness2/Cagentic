@@ -35,6 +35,7 @@ from . import proactive as _proactive
 from . import reminders as _reminders
 from . import routines as _routines
 from . import search as _search
+from . import tasks as _task_store
 from . import text_files, ui, web_text, when
 from . import web as _web
 from .config import config_dir, config_path
@@ -1512,7 +1513,7 @@ def t_chat_get(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def _which(kind: str, args: dict) -> tuple[str, str]:
+def _which(kind: str, args: dict, items: _Items | None = None) -> tuple[str, str]:
     """The id of the one thing a call is about, or "" and what to tell the model instead.
 
     A small model passes on what the person said, "the dentist one", where an id belongs, and "no
@@ -1522,7 +1523,7 @@ def _which(kind: str, args: dict) -> tuple[str, str]:
     asked = asked.strip().casefold()
     if not asked:
         return "", f"ERROR: give the 'id' of the {kind}"
-    items = _KINDS[kind]()
+    items = _KINDS[kind]() if items is None else items
     if any(i == asked for i, *_ in items):
         return asked, ""
     # A prefix, or words, can mean several, and acting on the first of them changed the wrong one.
@@ -1592,13 +1593,49 @@ def _mailbox_items() -> _Items:
     ]
 
 
+def _inbox_items() -> _Items:
+    return [
+        (
+            item["id"],
+            str(item.get("title") or ""),
+            _inbox_line(item).partition("  ")[2],
+            item.get("status") in _inbox.OPEN,
+        )
+        for item in _inbox.every_item()
+    ]
+
+
+def _task_items(graph: _task_store.TaskGraph | None = None) -> _Items:
+    listed = (graph or _task_store.TaskGraph()).list()
+    return [(t.id, t.title, t.line(), t.status in _task_store.OPEN) for t in listed]
+
+
+def _job_items(work: Any = None) -> _Items:
+    from . import background
+
+    jobs = [job for one in ([work] if work else background.executors()) for job in one.list()]
+    return [
+        (j.id, j.label, f"{j.label}  ({_JOB_IS[j.status]})", j.status == "running") for j in jobs
+    ]
+
+
+_JOB_IS = {
+    "running": "still running",
+    "done": "it has ended",
+    "failed": "it ended with an error",
+    "cancelled": "it was stopped",
+    "closed": "it ended when Cagentic was closed",
+}
 _KINDS: dict[str, Callable[[], _Items]] = {
     "reminder": _reminder_items,
+    "task": _task_items,
+    "background job": _job_items,
     "goal": _goal_items,
     "event": _event_items,
     "routine": _routine_items,
     "calendar": _calendar_items,
     "mailbox": _mailbox_items,
+    "inbox item": _inbox_items,
 }
 
 
@@ -1608,6 +1645,10 @@ def _kind_of(tool: str) -> str:
         return "calendar"
     if tool.startswith("email_connection_"):
         return "mailbox"
+    if tool.startswith("inbox_"):
+        return "inbox item"
+    if tool in ("task_stop", "task_wait", "task_status", "task_output"):
+        return "background job"
     return tool.removeprefix("calendar_").split("_")[0]
 
 
@@ -1677,11 +1718,9 @@ def _as_tag_list(raw) -> list[str]:
     """
     if not raw:
         return []
-    if isinstance(raw, str):
-        return [t.strip() for t in raw.split(",") if t.strip()]
-    if isinstance(raw, (list, tuple, set)):
-        return [str(t).strip() for t in raw if str(t).strip()]
-    return [str(raw)]
+    # A lone string is in a list by now (`tidy_arguments`), and "work, home" was one tag again.
+    given = raw if isinstance(raw, (list, tuple, set)) else [raw]
+    return [t.strip() for each in given for t in str(each).split(",") if t.strip()]
 
 
 def _unclear(problem: Exception | str) -> str:
@@ -1730,10 +1769,10 @@ def t_reminder_list(args: dict, ctx: ToolContext) -> str:
     status = _reminder_status(args.get("status"))
     every = bool(args.get("include_done")) or args.get("status") == "all"
     rems = _reminders.list_all(status=status, include_done=every)
-    if not rems:
-        return "(no reminders)"
-    more = f"\n  … {len(rems) - 80} more" if len(rems) > 80 else ""
-    return "\n".join(r.short() for r in rems[:80]) + more
+    lines = [r.short() for r in rems[:80]] or ["(no reminders)"]
+    if len(rems) > 80:
+        lines.append(f"  … {len(rems) - 80} more")
+    return "\n".join(lines + _elsewhere(ctx, "reminder_list"))
 
 
 def t_reminder_done(args: dict, ctx: ToolContext) -> str:
@@ -2104,58 +2143,110 @@ def t_notification_update(args: dict, ctx: ToolContext) -> str:
 
 
 def t_inbox_capture(args: dict, ctx: ToolContext) -> str:
-    if not args.get("title"):
-        return "ERROR: inbox_capture requires 'title'"
-    item = _inbox.create_item(
-        args["title"],
-        summary=args.get("summary", ""),
-        kind=args.get("kind", "capture"),
-        priority=args.get("priority", 0),
-        tags=args.get("tags") or [],
-    )
-    return f"OK: {item['id']} — {item['title']}"
+    title = " ".join(str(args.get("title") or "").split())
+    if not title:
+        return "ERROR: missing argument 'title': what to put into the inbox"
+    kind = str(args.get("kind") or "").strip().lower()
+    more: dict[str, Any] = {
+        "summary": str(args.get("summary") or ""),
+        "priority": args.get("priority") or 0,
+        "tags": _as_tag_list(args.get("tags")),
+    }
+    # Said a second time, it is still one thing.
+    again = next((i for i in _inbox.put_aside() if i["title"].casefold() == title.casefold()), None)
+    if again:
+        _inbox.update_item(again["id"], **{key: value for key, value in more.items() if value})
+        return f"OK: {again['id']}  {again['title']}  (it was in the inbox already)"
+    kind = {"todo": "task", "to-do": "task", "to_do": "task", "reminder": "task"}.get(kind, kind)
+    kind = kind if kind in ("message", "document", "task") else "capture"
+    return f"OK: {_inbox_line(_inbox.create_item(title, kind=kind, **more))}"
 
 
 def t_inbox_list(args: dict, ctx: ToolContext) -> str:
-    items = _inbox.list_items(
-        status=args.get("status"),
-        include_archived=bool(args.get("include_archived", False)),
-        limit=args.get("limit", 100),
-    )
-    about = "".join(f"\n[{line}]" for line in _inbox.about_mail())
-    if not items:
-        return "(inbox is empty)" + about
-    return "\n".join(_inbox_line(item) for item in items) + about
+    """What is open, or what the model asks for. What was done stayed on it for good."""
+    said, now = str(args.get("status") or "").strip().lower(), time.time()
+    every = _inbox.list_items(include_archived=True, limit=500)
+    later = [i for i in _inbox.every_item() if float(i.get("snoozed_until") or 0) > now]
+    if (
+        said in _inbox.ITEM_STATUSES
+        or _inbox.STATUSES.get(said, "new") != "new"
+        or said == "unread"
+    ):
+        items = [i for i in every + later if i.get("status") == _inbox.STATUSES[said]]
+    elif said in ("all", "any", "every", "everything") or args.get("include_archived"):
+        items = every + later
+    else:
+        items = [i for i in every if i.get("status") in _inbox.OPEN]
+    room = max(1, min(500, int(args.get("limit") or 100)))
+    lines = [_inbox_line(item) for item in items[:room]] or ["(no items in the inbox)"]
+    if len(items) > room:
+        lines.append(f"\u2026 {len(items) - room} more")
+    left = {
+        "done": sum(i.get("status") == "done" for i in every if i not in items),
+        "put off": sum(i.get("status") in _inbox.OPEN for i in later if i not in items),
+    }
+    if hidden := ", ".join(f"{n} {what}" for what, n in left.items() if n):
+        lines.append(f"[Not listed: {hidden}. status='all' lists these too.]")
+    lines += [f"[{line}]" for line in _inbox.about_mail()]
+    return "\n".join(lines + _elsewhere(ctx, "inbox_list"))
 
 
 def _inbox_line(item: dict) -> str:
-    came = item.get("kind") == "email" and item.get("received_at")
-    return (
-        f"{item['id']}  [{item.get('status', 'new')}/{item.get('kind', 'item')}]  "
-        f"{item['title']}"
-        + (f" — {item['sender']}" if item.get("sender") else "")
-        + (f" ({when.say(float(came))})" if came else "")
+    """ "x1a2b3c4  Call the bank — about the card  (task, urgent)"."""
+    mail, now = item.get("kind") == "email", time.time()
+    said = str(item.get("sender") or "")
+    said = said or textwrap.shorten(str(item.get("summary") or ""), 100, placeholder="…")
+    came = f" ({when.say(float(item['received_at']))})" if mail and item.get("received_at") else ""
+    state = str(item.get("status") or "new")
+    until = float(item.get("snoozed_until") or 0)
+    facts = (
+        "" if mail or item.get("kind") == "capture" else str(item.get("kind") or ""),
+        ("unread" if mail else "") if state == "new" else "" if state == "read" else state,
+        ("", "medium priority", "high priority", "urgent")[
+            _inbox.priority_of(item.get("priority"))
+        ],
+        f"put off until {when.say(until, fixed=True).removeprefix('on ')}" if until > now else "",
     )
+    about = f" \u2014 {said}" if said else ""
+    extra = ", ".join(fact for fact in facts if fact)
+    return f"{item['id']}  {item['title']}{about}{came}" + (f"  ({extra})" if extra else "")
 
 
 def t_inbox_update(args: dict, ctx: ToolContext) -> str:
-    item_id = str(args.get("id", ""))
-    if not item_id:
-        return "ERROR: inbox_update requires 'id'"
-    changes = {
-        key: args[key]
-        for key in ("title", "summary", "status", "priority", "tags", "snoozed_until")
-        if key in args
-    }
+    item_id, problem = _which("inbox item", args)
+    if problem:
+        return problem
+    changes = {key: args[key] for key in ("summary", "priority") if key in args}
+    if args.get("id") and args.get("title"):  # without an id, the title says which one it is
+        changes["title"] = args["title"]
+    if "tags" in args:
+        changes["tags"] = _as_tag_list(args["tags"])
+    said = str(args.get("status") or "").strip().lower()
+    if said and not (said in ("snoozed", "snooze") and args.get("snoozed_until")):
+        if said not in _inbox.STATUSES:
+            return f"ERROR: status is one of new, read, done, archived, and not '{said}'"
+        changes["status"] = _inbox.STATUSES[said]
+    if "snoozed_until" in args:
+        try:
+            until = _personal_os.parse_timestamp(args["snoozed_until"], "snoozed_until")
+        except ValueError as e:
+            return _unclear(e)
+        changes["snoozed_until"] = until
+    if not changes:
+        return "ERROR: nothing to change: give a status, title, summary, priority or snoozed_until"
     item = _inbox.update_item(item_id, **changes)
-    return f"OK: {item['id']} — {item['title']}" if item else f"ERROR: no inbox item {item_id}"
+    if not item:
+        return f"ERROR: no inbox item {item_id}"
+    quiet = "\n[It is only listed again then. For something that rings, use reminder_add.]"
+    return f"OK: {_inbox_line(item)}" + (quiet if changes.get("snoozed_until") else "")
 
 
 def t_inbox_delete(args: dict, ctx: ToolContext) -> str:
-    item_id = str(args.get("id", ""))
-    if not item_id:
-        return "ERROR: inbox_delete requires 'id'"
-    return "OK: deleted" if _inbox.delete_item(item_id) else f"ERROR: no inbox item {item_id}"
+    item_id, problem = _which("inbox item", args)
+    title = next((name for i, name, *_ in _inbox_items() if i == item_id), "")
+    if not _inbox.delete_item(item_id):
+        return problem or f"ERROR: no inbox item {item_id}"
+    return f"OK: deleted: {title}"
 
 
 _MAILBOX = ("username", "password", "host")
@@ -3371,22 +3462,72 @@ def t_task_get(args: dict, ctx: ToolContext) -> str:
     tg = _tasks(ctx)
     if tg is None:
         return "ERROR: task graph not available"
-    task = tg.get(args["id"])
+    tid, problem = _which("task", args, _task_items(tg))
+    task = tg.get(tid)
     if not task:
-        return f"ERROR: no task with id {args['id']}"
-    import json as _json
-
-    return _json.dumps(task.to_dict(), indent=2)
+        return problem or f"ERROR: no task {tid}"
+    after = [other.title for dep in task.deps if (other := tg.get(dep)) and other.id != tid]
+    facts = {
+        "Details": task.description,
+        "Result": task.result,
+        "Comes after": ", ".join(after),
+        "Folder": task.worktree or "",
+    }
+    return "\n".join([task.short(about=False), *(f"{k}: {v}" for k, v in facts.items() if v)])
 
 
 def t_task_list(args: dict, ctx: ToolContext) -> str:
+    """What is still to be done, or what the model asks for.
+
+    The finished ones used to come along for good, and a list of the "open" ones, which is no state
+    a task can be in, was empty: "you have no open tasks", with five of them on it.
+    """
     tg = _tasks(ctx)
     if tg is None:
         return "ERROR: task graph not available"
-    tasks = tg.list(status=args.get("status"))
-    if not tasks:
-        return "(no tasks)"
-    return "\n".join(t.short() for t in tasks[:60])
+    said = str(args.get("status") or "").strip().lower()
+    wanted = _task_store.status_of(said)
+    # In the order they were written down: they are the steps of something.
+    every = sorted(tg.list(), key=lambda t: t.created_at)
+    opened = [t for state in _task_store.OPEN for t in every if t.status == state]
+    shown, notes = opened, []
+    if said in ("all", "any", "every", "everything"):
+        shown = opened + [t for t in reversed(every) if t.status not in _task_store.OPEN]
+    elif said and (wanted == said or wanted not in ("", "pending")):  # "open" is all that is left
+        shown = [t for t in every if t.status == wanted]
+        if not shown and opened and wanted in _task_store.OPEN:
+            shown, notes = opened, [f"None of them is {wanted}. These are all that are open."]
+    if over := len(every) - len(opened) if shown is opened else 0:
+        notes.append(f"{over} finished or given up, which status='all' lists too.")
+    lines = [t.short() for t in shown[:60]] or ["(no tasks)"]
+    if len(shown) > 60:
+        lines.append(f"\u2026 {len(shown) - 60} more")
+    return "\n".join([*lines, *(f"[{note}]" for note in notes), *_elsewhere(ctx, "task_list")])
+
+
+def _elsewhere(ctx: ToolContext, asked: str) -> list[str]:
+    """Where else the things to do stand, for a model that has looked into one list.
+
+    "Put it on my list" ends up as a reminder, a task, an inbox item or a line of the checklist,
+    whichever tool a model takes. The next day it looked into another one: "your list is empty".
+    """
+    from .permissions import tool_is_enabled
+
+    state, there = getattr(ctx, "state", None), []
+    if state is None:
+        return []
+    count = {
+        "reminder_list": lambda: len(_reminders.list_all()),
+        "task_list": lambda: sum(current for *_, current in _task_items(_tasks(ctx))),
+        "inbox_list": lambda: len(_inbox.put_aside()),
+    }
+    for tool, open_ones in count.items():
+        if tool != asked and tool_is_enabled(tool, state) and (n := open_ones()):
+            there.append(f"{n} in {tool}")
+    if todos := [t["text"] for t in state.todos if t.get("status") in _task_store.OPEN]:
+        said = "; ".join(todos).translate(str.maketrans("[]", "()"))
+        there.append(f"on this chat's checklist: {said}")
+    return [f"[Also open: {', '.join(there)}.]"] if there else []
 
 
 def _job_text(job) -> str:
@@ -3398,46 +3539,54 @@ def _job_text(job) -> str:
     return job.result
 
 
-def t_task_status(args: dict, ctx: ToolContext) -> str:
+def job_meant(args: dict, ctx: ToolContext) -> tuple[Any, str]:
+    """The background job a call means, by its number or a part of its command, or what to say."""
     bg = getattr(ctx, "background", None)
     if bg is None:
-        return "ERROR: background executor not available"
-    job = bg.status(args["task_id"])
-    if not job:
-        return f"ERROR: no background job {args['task_id']}"
-    text = _job_text(job) if job.status == "running" else "\n".join(job.result.splitlines()[:1])
-    return f"{job.id}  status={job.status}  kind={job.kind}  label={job.label[:80]}\n{text}"
+        return None, "ERROR: background executor not available"
+    found, problem = _which("background job", args, _job_items(bg))
+    return bg.status(found), problem
+
+
+def job_told(job, said: str = "") -> str:
+    """What a call about a background job answers: which one, how it is, and what it printed."""
+    return (
+        f"OK: {job.id}  {textwrap.shorten(job.label, 80, placeholder='…')}"
+        f"  ({said or _JOB_IS[job.status]})\n[a background job, status={job.status}]\n"
+        f"{_job_text(job)}"
+    ).rstrip()
+
+
+def t_task_status(args: dict, ctx: ToolContext) -> str:
+    job, problem = job_meant({"id": args["task_id"]}, ctx)
+    return job_told(job) if job else problem
 
 
 def t_task_wait(args: dict, ctx: ToolContext) -> str:
-    bg = getattr(ctx, "background", None)
-    if bg is None:
-        return "ERROR: background executor not available"
+    job, problem = job_meant({"id": args["task_id"]}, ctx)
+    if job is None:
+        return problem
+    bg: Any = ctx.background
     timeout = seconds_argument(args, 60)
-    job = bg.wait(args["task_id"], timeout=timeout, stop=stop_requested(ctx))
-    if not job:
-        return f"ERROR: no background job {args['task_id']}"
+    job = bg.wait(job.id, timeout=timeout, stop=stop_requested(ctx))
     if job.status == "running":
-        return f"still running after {timeout:g}s\n{_job_text(job)}"
+        return job_told(job, f"still running after {timeout:g} seconds")
     bg.heard(job.id)
-    return _truncate_ends(f"{job.id} finished {job.status}\n\n{job.result}")
+    return _truncate_ends(job_told(job))
 
 
 def t_task_output(args: dict, ctx: ToolContext) -> str:
-    bg = getattr(ctx, "background", None)
-    tasks = getattr(ctx, "tasks", None)
-    tid = args["id"]
-    if bg is not None:
-        job = bg.status(tid)
-        if job:
-            if job.status != "running":
-                bg.heard(job.id)
-            return _truncate_ends(f"[bg {job.id} status={job.status}]\n{_job_text(job)}")
-    if tasks is not None:
-        t = tasks.get(tid)
-        if t:
-            return _truncate(f"[task {t.id} status={t.status}]\n{t.result}")
-    return f"ERROR: no task/job with id {tid}"
+    job, problem = job_meant({"id": args["id"]}, ctx)
+    if job:
+        bg: Any = ctx.background
+        if job.status != "running":
+            bg.heard(job.id)
+        return _truncate_ends(job_told(job))
+    tg = _tasks(ctx)
+    task = tg.get(_which("task", {"id": args["id"]}, _task_items(tg))[0]) if tg else None
+    if task:
+        return _truncate(f"OK: {task.short(about=False)}\n{task.result or '(no result noted)'}")
+    return problem
 
 
 # ============================================================================
@@ -3530,26 +3679,38 @@ def t_exit_plan_mode(args: dict, ctx: ToolContext) -> str:
     return "OK: plan mode OFF."
 
 
-def t_todo_write(args: dict, ctx: ToolContext) -> str:
+def t_checklist(args: dict, ctx: ToolContext) -> str:
+    from .permissions import tool_is_enabled
+
     state = getattr(ctx, "state", None)
     if state is None:
         return "ERROR: state not available"
-    items = args.get("items")
-    if not isinstance(items, list):
-        return "ERROR: items must be a list of {text, status?}"
-    todos: list[dict] = []
-    for it in items:
-        if isinstance(it, str):
-            todos.append({"text": it, "status": "pending"})
-        elif isinstance(it, dict) and "text" in it:
-            # `get("status", "pending")` only defaults when the key is absent;
-            # the model can send "status": "" or null, which would then crash
-            # t['status'][0] below. Coerce falsy to "pending".
-            status = it.get("status") or "pending"
-            todos.append({"text": it["text"], "status": status})
-    state.update(todos=todos)
-    out = "\n".join(f"  [{t['status'][0]}] {t['text']}" for t in todos)
-    return f"OK: {len(todos)} todo(s):\n{out}"
+    if args.get("items") is None:
+        return "ERROR: missing argument 'items': the whole list, each item {text, status}"
+    try:
+        todos = _task_store.checklist(args["items"])
+    except ValueError as e:
+        return f"ERROR: nothing was changed, because it can't be read: {e}"
+    # What the person has put on it with /todo is theirs. The next list of the model, which had
+    # never heard of it, took it away.
+    theirs = {t["text"].casefold(): t for t in state.todos if t.get("by") == "user"}
+    for todo in todos:
+        if theirs.pop(todo["text"].casefold(), None):
+            todo["by"] = "user"
+    kept = [t for t in theirs.values() if t.get("status") in _task_store.OPEN]
+    said = [f"OK: {len(todos)} on the checklist:"]
+    said += [f"  [{t['status']}] {t['text']}" for t in todos + kept]
+    if not state.todos and len(todos) in (1, 2) and tool_is_enabled("reminder_add", state):
+        # Hardly a job with several steps, so it may be the user's: in the next chat it is gone.
+        said.append(
+            "[This checklist is for your own steps and stays in this chat. If it is the user who "
+            "has to do this, put it on their to-do list now: reminder_add, without when.]"
+        )
+    if kept:
+        theirs_too = "; ".join(t["text"] for t in kept)
+        said.append(f"[The user put on this list themselves: {theirs_too}]")
+    state.update(todos=todos + kept)
+    return "\n".join(said)
 
 
 # What a request for a tool says besides the thing that it is about.
@@ -4106,7 +4267,7 @@ TOOLS: dict[str, ToolFn] = {
     "ask_user_question": t_ask_user_question,
     "enter_plan_mode": t_enter_plan_mode,
     "exit_plan_mode": t_exit_plan_mode,
-    "todo_write": t_todo_write,
+    "checklist": t_checklist,
     "tool_search": t_tool_search,
     "config_get": t_config_get,
     "config_set": t_config_set,
@@ -4370,7 +4531,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminder_add",
-            "description": "Remind the user later. when: what they said, like 'tomorrow 9:00', 'in 20 minutes' or 'every monday 8:00', or YYYY-MM-DD HH:MM",
+            "description": "Remind the user later, or put something on their to-do list (then without when). when: what they said, like 'tomorrow 9:00', 'in 20 minutes' or 'every monday 8:00', or YYYY-MM-DD HH:MM",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4386,7 +4547,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminder_list",
-            "description": "List open reminders (include_done=true for all).",
+            "description": "List the user's open reminders and to-dos (include_done=true for all).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4673,7 +4834,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "title": {"type": "string"},
                     "summary": {"type": "string"},
                     "kind": {"type": "string", "enum": ["capture", "task", "message", "document"]},
-                    "priority": {"type": "integer", "minimum": 0, "maximum": 3},
+                    "priority": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3,
+                        "description": "0 normal, 1 medium, 2 high, 3 urgent",
+                    },
                     "tags": {"type": "array", "items": {"type": "string"}},
                 },
                 "required": ["title"],
@@ -4684,11 +4850,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "inbox_list",
-            "description": "List active items in the local unified inbox.",
+            "description": "List what is open in the local unified inbox (status='all' for everything).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "status": {"type": "string", "enum": ["new", "read", "done", "archived"]},
+                    "status": {
+                        "type": "string",
+                        "enum": ["new", "read", "done", "archived", "all"],
+                    },
                     "include_archived": {"type": "boolean"},
                     "limit": {"type": "integer"},
                 },
@@ -4709,7 +4878,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "status": {"type": "string", "enum": ["new", "read", "done", "archived"]},
                     "priority": {"type": "integer", "minimum": 0, "maximum": 3},
                     "tags": {"type": "array", "items": {"type": "string"}},
-                    "snoozed_until": {"type": "number"},
+                    "snoozed_until": {
+                        "type": "string",
+                        "description": "When to list it again, like 'tomorrow 9:00'",
+                    },
                 },
                 "required": ["id"],
             },
@@ -5333,7 +5505,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "task_list",
-            "description": "List tasks, optionally filtered by status.",
+            "description": "List the open tasks of longer projects (status='all' for every one).",
             "parameters": {"type": "object", "properties": {"status": {"type": "string"}}},
         },
     },
@@ -5419,11 +5591,24 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "todo_write",
-            "description": "Replace this session's todo list. Use reminder_add for persistent reminders.",
+            "name": "checklist",
+            "description": "Your own checklist for a job with several steps in this chat. Send the "
+            "whole list each time. What the user has to do goes to reminder_add.",
             "parameters": {
                 "type": "object",
-                "properties": {"items": {"type": "array", "items": {}}},
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "active", "done"]},
+                            },
+                            "required": ["text"],
+                        },
+                    }
+                },
                 "required": ["items"],
             },
         },
@@ -5696,7 +5881,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "brief",
     ],
     "interaction": ["ask_user_question"],
-    "planning": ["enter_plan_mode", "exit_plan_mode", "todo_write"],
+    "planning": ["enter_plan_mode", "exit_plan_mode", "checklist"],
     "system": ["config_get", "config_set", "sleep", "skill", "skill_save", "tool_search"],
     # Long-term memory of the user. On by default: it is one small schema, and
     # without it nothing the user says outlives the chat it was said in.
@@ -5893,8 +6078,12 @@ TOOL_ALIASES: dict[str, str] = {
     "google": "web_search",
     "google_search": "web_search",
     "internet_search": "web_search",
-    "todo": "todo_write",
-    "todos": "todo_write",
+    # Its name until Dec 2026, in saved chats and rules. Asked for "my to-do list", a small model
+    # took the tool with "todo" in its name, and the next chat had nothing on the list.
+    "todo_write": "checklist",
+    "todowrite": "checklist",
+    "todo": "checklist",
+    "todos": "checklist",
     # personal-assistant friendly aliases
     "note": "note_write",
     "save_note": "note_write",
@@ -5929,7 +6118,7 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
         "folder",
     ),
     "paths": ("files", "file_paths", "path", "file"),
-    "content": ("text", "contents", "file_content", "file_text"),
+    "content": ("text", "contents", "file_content", "file_text", "message", "body"),
     "new_content": ("content", "text", "new_text", "new_string"),
     "text": (
         *("fact", "memory", "reminder", "title", "message", "task", "content", "note", "value"),
@@ -5947,9 +6136,20 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "url": ("address", "link", "uri", "href", "page_url", "website"),
     "query": ("q", "search_query", "search_term", "search", "keywords", "question"),
     "part": ("page", "part_number"),
-    "title": ("name", "event", "event_name", "goal", "summary", "subject", "text"),
-    "id": ("reminder_id", "event_id", "goal_id", "routine_id"),
-    "name": ("title", "routine"),
+    "title": (
+        *("name", "event", "event_name", "goal", "summary", "subject", "text"),
+        *("task", "item", "todo"),
+    ),
+    "id": (
+        *("reminder_id", "event_id", "goal_id", "routine_id", "task_id", "job_id", "item_id"),
+        "inbox_id",
+    ),
+    "task_id": ("id", "job_id", "job", "name"),
+    "snoozed_until": ("snooze_until", "snooze", "until", "when", "remind_at"),
+    "items": ("todos", "todo", "tasks", "list", "todo_list", "checklist", "steps"),
+    "name": ("title", "routine", "teammate", "teammate_name", "member", "team", "team_name", "id"),
+    "to": ("recipient", "teammate", "teammate_name", "name"),
+    "role": ("description", "persona", "instructions", "prompt"),
     "prompt": ("task", "instructions", "instruction", "description", "text", "content", "what"),
     "web": ("internet", "web_access", "use_web", "needs_web"),
 }
