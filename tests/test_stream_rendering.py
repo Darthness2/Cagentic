@@ -18,6 +18,7 @@ that nothing in a reply can become markup of the page.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import unittest
@@ -89,7 +90,7 @@ const out={};
 for(const [name,text] of Object.entries(JSON.parse(INPUT))){
   let prev=0, shrinks=0, worst=0;
   for(let n=1;n<=text.length;n++){
-    const h=height(api.md(api.complete(text.slice(0,n),false)));
+    const h=height(api.md(api.complete(text.slice(0,n),false),true));
     if(prev-h>0.05){ shrinks++; worst=Math.max(worst,prev-h); }
     prev=h;
   }
@@ -108,7 +109,8 @@ FRAMES = (
 const text=h=>h.replace(/<div class="cb-head">.*?<\/div>/g,'').replace(/<[^>]+>/g,'');
 console.log(JSON.stringify(JSON.parse(INPUT).map(t=>({
   html:api.md(t),
-  frames:[...t].map((_,n)=>text(api.md(api.complete(t.slice(0,n+1),false)))),
+  frames:[...t].map((_,n)=>text(api.md(api.complete(t.slice(0,n+1),false),true))),
+  firsts:new Set([...t].map((_,n)=>api.md(api.complete(t.slice(0,n+1),false),true).split('</p>')[0])).size,
 }))));
 """
 )
@@ -205,6 +207,38 @@ WRITTEN = {
     "```py\nx=1\n": 'data-raw="x=1"',
     "\\[ \\frac{a+b}{2} \\times x^{2} \\]": '<div class="tex">(a+b)/2 × x<sup>2</sup></div>',
     "It is $5 or $10, and $x_1$.": 'It is $5 or $10, and <span class="tex">x<sub>1</sub></span>.',
+    # Where Markdown writes down what a number stands for, a person reads a source.
+    'So [1].\n\n[1]: https://a.b/lion "How a lion [roars]"\n[2]: https://www.a.b/x/': (
+        '[1]</a> <a href="https://a.b/lion" title="https://a.b/lion" target="_blank" '
+        'rel="noopener noreferrer">How a lion roars</a><br>'
+    ),
+    "It rained [^1].\n\n[^1]: Measured in *May*.": (
+        "<p>It rained [1].</p><p>[1] Measured in <em>May</em>.</p>"
+    ),
+    "Use [^a] or [x]: y": "<p>Use [^a] or [x]: y</p>",
+    "[1]: https://www.a.b/x/": ">a.b/x</a></p>",
+}
+
+# An answer with its sources below it -> the numbers in it that lead there, and to which one.
+_BOTH = "\n\nSources:\n[1] https://a.b/lion\n[2] Lira, https://a.b/Lira_(currency)."
+SOURCED = {
+    "It rains [1], says one [2]." + _BOTH: "1 2",
+    "It rains [1][2]." + _BOTH: "1 2",
+    "It rains [1, 2]." + _BOTH: "1 2",
+    "It rains.【1†L3-L9】 And【2】." + _BOTH: "1 2",
+    "It rains [1][1].\n\n[1]: https://a.b/lion 'The lion'": "1",
+    "It rains [^1].\n\n[^1]: The lion, https://a.b/lion": "1",
+    "It rains, says [the **lion**][1].\n\n[1]: <https://a.b/lion>": "the <strong>lion</strong>",
+    "It rains [1].\n\n1. [The lion](https://a.b/lion)\n2. [Lira](https://a.b/x)": "1",
+    "It rains [2].\n\n**Quellen**\n\n1. Lira: https://a.b/x\n2. The lion (https://a.b/lion)": "2",
+    "| a |\n|--|\n| rain [1] |" + _BOTH: "1",
+    # Nothing to lead to, or no source at all.
+    "It rains [1].": "",
+    "Take a[1], `b[1]` and [3]." + _BOTH: "1",
+    "See step [1].\n\n1. Open [the page](https://a.b/lion) and sign in.\n2. Done.": "the page",
+    "```\n[1]: https://a.b/lion\n```\n\nIt rains [1].": "",
+    # Brackets that belong to a link are not one more.
+    "It rains [[1]](https://a.b/x).\n\n[1]: https://a.b/lion": "",
 }
 
 HOSTILE = [
@@ -220,6 +254,10 @@ HOSTILE = [
     "[x](https://a.b/[y](https://c.d/onmouseover=alert(1)//))",
     "[x](https://a.b/<https://c.d/onmouseover=alert(1)//>)",
     "\x010\x01 `a` \x021\x02",
+    # Nor inside the address that a number stands for.
+    '[x][1] [1]\n\n[1]: https://a.b/"onmouseover="alert(1)',
+    "[<script>][1] 【1†<script>】 [1]\n\n[1]: javascript:alert(1)",
+    "[<script>][1] 【1†<script>】 [1]\n\n[1]: https://a.b/<script>",
 ]
 
 
@@ -229,6 +267,31 @@ class TestWhatModelsWrite(unittest.TestCase):
         for (text, expected), got in zip(WRITTEN.items(), render(*WRITTEN)):
             with self.subTest(text):
                 self.assertIn(expected, got["html"])
+
+    def test_a_number_leads_to_the_source_it_stands_for(self) -> None:
+        """ "A storm is coming [1]", with the addresses below: the numbers led nowhere."""
+        link = re.compile(r'<a href="([^"]*)" title="([^"]*)"[^>]*>(.*?)</a>')
+        for (text, expected), got in zip(SOURCED.items(), render(*SOURCED)):
+            with self.subTest(text):
+                answer = re.split(r"Sources:|<p>(?=(?:<a [^>]*>)?\[1\])", got["html"])[0]
+                found = [
+                    (to, said.strip("[]"))
+                    for to, title, said in link.findall(answer)
+                    if to == title and to != "https://a.b/x" and said != "The lion"
+                ]
+                self.assertEqual(" ".join(said for _, said in found), expected)
+                for to, said in found:
+                    lira = said == "2" and "Lira," in text
+                    self.assertEqual(
+                        to, "https://a.b/Lira_(currency)" if lira else "https://a.b/lion"
+                    )
+
+    def test_a_number_is_not_drawn_anew_for_every_letter_of_its_address(self) -> None:
+        """What is drawn anew loses the reader's selection, and with it all that comes after."""
+        said = "It rains [1]."
+        got = render(said + "\n\nSources:\n\n[1] https://a.b/lion")[0]
+        self.assertIn(">[1]</a>.</p>", got["html"])
+        self.assertLessEqual(got["firsts"], len(said))
 
     def test_nothing_in_a_reply_becomes_markup_of_the_page(self) -> None:
         for text, got in zip(HOSTILE, render(*HOSTILE)):

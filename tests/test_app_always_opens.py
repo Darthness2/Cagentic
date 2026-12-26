@@ -59,6 +59,7 @@ def a_computer_of_its_own(tmp_path, monkeypatch):
 
     monkeypatch.setattr(requests.Session, "send", off)
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    monkeypatch.setattr("cagentic.ollama_client._FACTS", {})
     monkeypatch.setattr("cagentic.openai_client.OpenAIClient.list_models", lambda self: ["gpt-5.2"])
     return tmp_path
 
@@ -166,11 +167,35 @@ def test_the_page_does_not_wait_for_a_list_of_models(tmp_path, monkeypatch):
     # Asked five times, two seconds apart, before the page: every start with a model of
     # Magnitude's, which isn't running yet at that moment, stood on an empty screen for 8 s.
     monkeypatch.setattr(
-        cli, "_list_models_with_retry", lambda client: pytest.fail("the page is there first")
+        cli.OllamaClient, "list_models", lambda _self: pytest.fail("the page is there first")
     )
     write_config(model="qwen3:8b")
     with the_app(tmp_path, "qwen3:8b") as app:
         assert app.ask("/api/bootstrap")[1]["model"] == "qwen3:8b"
+
+
+def test_the_app_works_in_the_chosen_folder_or_says_why_not(tmp_path, monkeypatch):
+    monkeypatch.delenv("CAGENTIC_WORKSPACE_ROOTS")
+    drive = tmp_path / "drive" / "Work"
+    write_config(gateway={"port": free_port(), "workspace": str(drive)})
+    with the_app(tmp_path, "") as app:
+        assert app.ask("/api/settings")[1]["workspace"] == str(tmp_path / "work")
+        assert str(drive) in app.gateway.start_problem
+    drive.mkdir(parents=True)
+    with the_app(tmp_path, "") as app:
+        assert app.ask("/api/settings")[1]["workspace"] == str(drive)
+        assert app.gateway.start_problem == ""
+
+
+def test_the_app_asks_again_after_a_restart(tmp_path):
+    # "Act without asking" that an older version saved, or the terminal, which keeps it.
+    write_config(yolo=True)
+    with the_app(tmp_path, "") as app:
+        assert app.ask("/api/settings")[1]["yolo"] is False
+        assert app.ask("/api/settings", {"yolo": True})[1]["yolo"] is True
+    with the_app(tmp_path, "") as app:
+        assert app.ask("/api/settings")[1]["yolo"] is False
+        assert config.load()["yolo"] is True, "what the terminal does is the terminal's"
 
 
 def test_what_runs_at_a_start_does_not_hold_the_page_back(tmp_path, monkeypatch):

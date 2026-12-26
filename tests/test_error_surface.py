@@ -64,18 +64,19 @@ class TestRequestErrorMessages(unittest.TestCase):
 
     def test_each_failure_mode_gets_its_own_sentence(self) -> None:
         cases = [
-            (self.requests.exceptions.ConnectTimeout("x"), "timed out connecting"),
-            (self.requests.exceptions.ReadTimeout("x"), "sent no response in time"),
+            (self.requests.exceptions.ConnectTimeout("x"), "doesn't answer"),
+            (self.requests.exceptions.ReadTimeout("x"), "took too long to answer"),
             (self.requests.exceptions.TooManyRedirects("x"), "too many redirects"),
-            (self.requests.exceptions.ProxyError("x"), "proxy refused"),
+            (self.requests.exceptions.ProxyError("x"), "the proxy"),
             (
                 self.requests.exceptions.ConnectionError("Connection refused"),
                 "refused the connection",
             ),
             (
                 self.requests.exceptions.ConnectionError("Name or service not known"),
-                "could not resolve",
+                "Is this computer online?",
             ),
+            (self.requests.exceptions.ConnectionError("No route to host"), "It may be down"),
         ]
         for exc, expected in cases:
             out = self.describe(exc, "https://example.test/a")

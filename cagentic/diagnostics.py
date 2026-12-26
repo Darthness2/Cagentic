@@ -9,7 +9,7 @@ import sqlite3
 from pathlib import Path
 
 from . import __version__, command_utils, config, sessions, storage
-from .providers import build_client, context_window_for, parse_model
+from .providers import context_window_for, parse_model
 
 # How much of the window the uncompactable floor may take before this is a finding rather than a
 # note. The chat still works above it (the engine always leaves it a fifth of the window), but with
@@ -21,6 +21,27 @@ def about() -> str:
     """What a report of a problem has to say first."""
     system = platform.platform(aliased=True, terse=True)
     return f"{__version__} on {system}, Python {platform.python_version()}"
+
+
+def _chosen_model(cfg: dict, spec: str) -> tuple[bool, str]:
+    """Whether the chosen model can be talked to, and what to do if not.
+
+    Any answer from its provider was enough, so a model that had been deleted passed with a tick,
+    and so did a cloud key that is refused.
+    """
+    from . import model_choice
+
+    try:
+        model = model_choice.resolve(spec, cfg, exact=True, wake=False)
+        label = model_choice.CLOUD.get(parse_model(spec)[0], "")
+        if not label:
+            return True, f"{model.name} is installed"
+        for refused in model_choice.cloud(cfg)[1]:
+            if str(refused).startswith(label):
+                raise refused
+        return True, f"{model.name}, at {label}"
+    except model_choice.Unusable as exc:
+        return False, model_choice.in_one_line(exc, exc.outside)
 
 
 def run(cfg: dict) -> dict:
@@ -44,15 +65,12 @@ def run(cfg: dict) -> dict:
 
     model_spec = str(cfg.get("model") or "")
     if model_spec:
-        provider, model = parse_model(model_spec)
         try:
-            client = build_client(cfg, provider)
-            available = client.list_models()
-            add("provider", True, f"{provider}:{model}; {len(available)} model(s) visible")
-        except Exception as exc:
-            add("provider", False, f"{provider}: {exc}")
+            add("provider", *_chosen_model(cfg, model_spec))
+        except Exception as exc:  # a diagnostic must never be the thing that breaks
+            add("provider", False, f"{model_spec}: {exc}")
     else:
-        add("provider", False, "no model configured")
+        add("provider", False, "No model is chosen yet. Choose one with: cagentic --setup")
 
     # What every request costs before a single word of conversation: the tool
     # definitions plus the system prompt. Neither can be compacted away, so when

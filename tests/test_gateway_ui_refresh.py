@@ -27,9 +27,9 @@ def test_rich_outputs_use_a_responsive_accessible_workspace() -> None:
 def test_compact_header_menu_exposes_state_and_keyboard_navigation() -> None:
     assert 'id="headerMenu" role="menu"' in _HTML
     # The theme row left this menu in the Dec 2026 review (it cycled the theme blindly and
-    # belonged to Settings); the menu's one stateful row is now read-aloud.
+    # belonged to Settings); the menu's one stateful row is now read-aloud, with a tick.
     assert 'id="themeState"' not in _HTML
-    assert 'id="voiceOutState"' in _HTML
+    assert 'id="voiceOutBtn" type="button" role="menuitemcheckbox" aria-checked="false"' in _HTML
     assert "e.key==='ArrowDown'||e.key==='ArrowUp'" in _JS
     assert "closeHeaderMenu(true)" in _JS
 
@@ -147,8 +147,9 @@ def test_composer_accepts_the_next_draft_while_a_response_streams() -> None:
 def test_tool_activity_is_nested_inside_the_assistant_response() -> None:
     assistant = _JS[_JS.index("function addAssistant") : _JS.index("function wireReplyActions")]
     assert 'class="assistant-content"' in assistant
-    assert 'class="tool-activity hidden"' in assistant
-    assert "ensureLiveAssistant().querySelector('.tool-activity')" in _JS
+    # Its steps stand between the texts they happened between (tests/e2e/test_transcript.py).
+    here = _JS[_JS.index("function activityHere") : _JS.index("// A long path is cut")]
+    assert "box.className='tool-activity hidden'" in here and "return addPart(box)" in here
     assert "function syncToolActivity" in _JS
     sync = _JS[_JS.index("function syncToolActivity") : _JS.index("function addToolRow")]
     assert ".open=pending" not in sync
@@ -211,3 +212,11 @@ def test_explicit_themes_control_native_widgets_and_danger_contrast() -> None:
 def test_no_fractional_or_integer_font_size_is_below_twelve_pixels() -> None:
     sizes = [float(value) for value in re.findall(r"font(?:-size)?:\s*([\d.]+)px", _CSS)]
     assert all(size >= 12 for size in sizes), sizes
+
+
+def test_no_function_of_the_page_is_there_twice() -> None:
+    # The later one wins without a word: two branches each brought an `openCard`, and no chart was
+    # drawn any more.
+    names = re.findall(r"^(?:async )?function\*? ([\w$]+)", _JS, re.M)
+    assert len(names) > 500
+    assert {name for name in names if names.count(name) > 1} == set()

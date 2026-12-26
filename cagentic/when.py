@@ -11,6 +11,7 @@ caller can still ask for a date. Everything is local time, on the clock of this 
 
 from __future__ import annotations
 
+import calendar
 import re
 import time
 import unicodedata
@@ -50,9 +51,12 @@ _NUMBERS = _words(
         15: "fifteen funfzehn",
         20: "twenty zwanzig yirmi",
         30: "thirty dreissig otuz",
-        45: "fortyfive",
+        40: "forty vierzig kirk",
+        50: "fifty funfzig elli",
     }
 )
+_ONES = "|".join(word for word, n in _NUMBERS.items() if 1 <= n <= 9)
+_TENS = "|".join(word for word, n in _NUMBERS.items() if n in (20, 30, 40, 50))
 _UNITS = {
     word: unit
     for unit, words in {
@@ -117,6 +121,12 @@ _PHRASES = tuple(
         (r"(?:1 )?bucuk saat", "90 m"),
         (r"(?:a )?half (?:an )?hour|(?:1 )?halben? stunde|yarim saat", "30 m"),
         (r"(?:a )?quarter (?:of an )?hour|(?:1 )?viertelstunde", "15 m"),
+        (r"a couple(?: of)?|(?:1 )?paar|birkac", "2"),
+        (r"a few|(?:1 )?wenigen?", "3"),
+        # Nine thirty. Not before a unit: "in 1 30 minute steps" is nothing.
+        (r"(\d|1[0-2]) (15|30|45)(?= (?:am|pm|today|tomorrow|tonight|on)\b|$)", r"\1:\2"),
+        (r"later today|today later|spater heute|heute spater", "today"),
+        (r"first thing(?: in the morning)?", "morning"),
         (r"end of (?:the )?day|end of (?:the )?workday|eod|feierabend", "workday"),
         (r"mitternachts?|gece yarisi", "midnight"),
         (r"ogleden sonra|nachmittags?", "afternoon"),
@@ -131,6 +141,7 @@ _PHRASES = tuple(
         (r"at night", "night"),
         (r"this (morning|afternoon|evening)", r"today \1"),
         (r"heute|bugun", "today"),
+        (r"gestern|dun", "yesterday"),
         (r"yarin|tmrw|tomorow|tommorow|tommorrow", "tomorrow"),
         (
             r"(?:next|nachste[rn]?|kommende[rn]?|gelecek|onumuzdeki) (?:week|woche|hafta)",
@@ -194,8 +205,10 @@ def parse(text: str, now: float | None = None) -> Moment | None:
     """The moment *text* names, seen from *now*, or None when it isn't fully understood."""
     base = datetime.fromtimestamp(time.time() if now is None else now)
     plain = _plain(text or "")
-    if re.fullmatch(r"\d{10}(?:\.\d+)?", plain):
-        return Moment(float(plain))
+    if re.fullmatch(r"\d{10}(?:\.\d+)?|\d{13}", plain):
+        return Moment(float(plain) / (1000 if len(plain) == 13 else 1))
+    if re.fullmatch(r"(?:right )?now|jetzt|sofort|simdi|hemen", plain):
+        return Moment(base.timestamp(), kind="offset")
     if not plain or _REPEATS.search(plain):
         return None
     try:
@@ -220,6 +233,9 @@ def coming(moment: Moment, now: float | None = None) -> Moment:
 def _normal(plain: str) -> str:
     """Numbers as digits, and one word for what each language says in its own way."""
     plain = re.sub(r"(?<=\d)(?=[a-z])|(?<=[a-z])(?=\d)", " ", plain)
+    # Twenty-five, fünfundzwanzig, yirmi beş.
+    plain = re.sub(rf"\b({_TENS})[ -]?({_ONES})\b", _added, plain)
+    plain = re.sub(rf"\b({_ONES})und({_TENS})\b", _added, plain)
     # Turkish "on" is ten, English "on" is not: only a unit behind it tells them apart.
     plain = re.sub(r"\bon (?=(?:dakika|dk|saat|gun|hafta|ay)\b)", "10 ", plain)
     plain = " ".join(_digits(word) for word in plain.split())
@@ -265,6 +281,10 @@ def _read(plain: str, base: datetime) -> Moment | None:
             moment += timedelta(hours=12)
         return Moment(moment.timestamp())
     return Moment(_next(minutes, twice, base).timestamp(), kind="clock")
+
+
+def _added(number: re.Match[str]) -> str:
+    return str(_NUMBERS[number[1]] + _NUMBERS[number[2]])
 
 
 def _digits(word: str) -> str:
@@ -357,7 +377,7 @@ def _day(read: _Reader, base: datetime) -> date | None:
     today = base.date()
     if read.take(r"\btoday2\b"):
         return today + timedelta(days=2)
-    for word, days in (("today", 0), ("tonight", 0), ("tomorrow", 1)):
+    for word, days in (("today", 0), ("tonight", 0), ("tomorrow", 1), ("yesterday", -1)):
         if read.take(rf"\b{word}\b"):
             if word == "tonight" and not re.search(rf"\b(?:{'|'.join(_PARTS)})\b", read.rest):
                 read.rest += " tonight"  # the hour it stands for is still to be read
@@ -405,13 +425,13 @@ def _dated(read: _Reader, today: date) -> date | None:
     elif found := read.take(rf"\b({month}) (\d{{1,2}}){ordinal}{year}(?= |$)(?! ?:)"):
         day, number, full = int(found[2]), _MONTHS[found[1]], found[3]
     elif found := read.take(
-        r"(?<!um )(?<!at )(?<!saat )\b(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?(?= |$)"
+        r"(?<!um )(?<!at )(?<!saat )\b(\d{1,2})\.(\d{1,2})(?:\.(\d{4}|\d{2}))?(?= |$)"
     ):
         day, number, full = int(found[1]), int(found[2]), found[3]
         if number > 12:  # 15.30 is a time
             read.rest = f"{found[0]} {read.rest}".strip()
             return None
-    elif found := read.take(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{4}))?(?= |$)"):
+    elif found := read.take(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{4}|\d{2}))?(?= |$)"):
         first, second, full = int(found[1]), int(found[2]), found[3]
         if first <= 12 and second <= 12 and first != second:
             raise ValueError("3/4 is March 4 for some and 3 April for others")
@@ -423,9 +443,15 @@ def _dated(read: _Reader, today: date) -> date | None:
     else:
         return None
     if full:
-        return date(int(full), number, day)
-    this_year = date(today.year, number, day)
-    return this_year if this_year >= today else date(today.year + 1, number, day)
+        return date(int(full) + (2000 if len(full) == 2 else 0), number, day)
+    # The next one. For the 29th of February that can be eight years away.
+    for ahead in range(9):
+        this = today.year + ahead
+        if (number, day) == (2, 29) and not calendar.isleap(this):
+            continue
+        if (then := date(this, number, day)) >= today:
+            return then
+    return None
 
 
 def _clock(read: _Reader, part: str, has_day: bool) -> tuple[int, bool] | None:

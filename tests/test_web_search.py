@@ -119,6 +119,7 @@ class _SearchCase(unittest.TestCase):
         mock.patch.object(
             requests.Session, "request", lambda session, *args, **kw: answer(*args, **kw)
         ).start()
+        mock.patch.object(web, "_find", lambda host: ["93.184.216.34"]).start()
 
     def run_search(
         self,
@@ -307,10 +308,46 @@ class TestFailureModesAreDistinguished(_SearchCase):
             _FakeResponse(202, _CHALLENGE_PAGE),
             fallback=_FakeResponse(503, "Service unavailable"),
         )
-        self.assertTrue(out.startswith("ERROR: the web search isn't working right now"))
-        self.assertIn("bot check", out)
-        self.assertIn("Bing returned HTTP 503", out)
-        self.assertIn("Do not immediately retry", out)
+        # The person reads the first line, in the row, and the model the rest.
+        first, rest = out.split("\n", 1)
+        self.assertEqual(
+            first,
+            "ERROR: the web search isn't working right now. It usually does again after a few "
+            "minutes.",
+        )
+        self.assertIn("DuckDuckGo takes this app for a robot, and Bing turned the search", rest)
+        self.assertIn("Do not immediately retry", rest)
+
+    def test_without_internet_it_says_so(self) -> None:
+        """ "could not resolve html.duckduckgo.com — check the address or your DNS.; could not
+        resolve www.bing.com…" is what stood in the row, and then in the answer."""
+
+        def nowhere(host):
+            raise web._Unfound(host, offline=True)
+
+        self.answer_with(_never)
+        with (
+            mock.patch.object(web, "_find", nowhere),
+            mock.patch.object(web, "_reach", lambda url: web._find(url)),
+        ):
+            out = t_web_search({"query": "x"}, ToolContext(root=Path(".")))
+        first, rest = out.split("\n", 1)
+        self.assertEqual(
+            first, "ERROR: this computer seems to be offline, so nothing was looked up."
+        )
+        self.assertIn("Tell the person", rest)
+
+    def test_an_engine_that_the_network_hides_does_not_end_the_search(self) -> None:
+        """Some filters know no DuckDuckGo. That isn't the same as being offline."""
+
+        def hidden(url):
+            if "duckduckgo" in url:
+                raise web._Unfound(url, offline=False)
+
+        self.answer_with(lambda method, url, **kw: _FakeResponse(200, _RSS_PAGE))
+        with mock.patch.object(web, "_reach", hidden):
+            out = t_web_search({"query": "openai pricing"}, ToolContext(root=Path(".")))
+        self.assertIn("OpenAI API Pricing", out)
 
     def test_the_model_is_told_not_to_make_the_answer_up(self) -> None:
         """Nothing told the person, and a small model answered as if it had looked."""

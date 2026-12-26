@@ -7,6 +7,7 @@ stopped the half model doesnt stay on the pc".
 import json
 import os
 import socket
+import sqlite3
 import threading
 import time
 
@@ -286,7 +287,7 @@ def test_a_model_that_cannot_fit_is_refused_before_it_fills_the_disk(blobs, monk
     manager.start(MODEL)
     _until(lambda: manager.list()[0]["state"] == "error")
     error = manager.list()[0]["error"]
-    assert "36.0 GB" in error and "12.3 GB" in error  # one file of it is here already
+    assert "36 GB" in error and "12.3 GB" in error  # one file of it is here already
     assert not ollama.started.is_set() and _names(blobs) == ["b"]
 
 
@@ -315,8 +316,8 @@ def test_what_is_free_for_a_download_is_what_the_running_ones_leave(blobs, monke
         _until(lambda: manager._pulls["qwen3:8b"]["state"] == "error")
         drive = f"drive {blobs.drive}" if blobs.drive else "the drive Ollama saves models on"
         assert manager._pulls["qwen3:8b"]["error"] == (
-            f"This download needs 20.0 GB of disk space, and {drive} has "
-            "50.0 GB free, but 36.0 GB of that is for downloads already running. Free some space "
+            f"This download needs 20 GB of disk space, and {drive} has "
+            "50 GB free, but 36 GB of that is for downloads already running. Free some space "
             "or delete a model you no longer use, then try again."
         )
     else:
@@ -341,7 +342,7 @@ def test_a_disk_that_something_else_filled_names_what_is_missing(blobs, monkeypa
     manager.start(MODEL)
     _until(lambda: "a retry starts over" in manager.list()[0]["error"])
     row = manager.list()[0]
-    assert "needs 36.0 GB" in row["error"] and "has 21.0 GB free." in row["error"]
+    assert "needs 36 GB" in row["error"] and "has 21 GB free." in row["error"]
     assert row["completed"] == 0 and _names(blobs) == ["b"]
 
 
@@ -590,6 +591,47 @@ def test_an_update_that_was_cut_off_is_called_one(blobs, process):
     for _look in range(3):  # the one that was there before doesn't make it "Ready to use"
         assert app.list()[0]["error"].startswith("This update didn't finish, because Cagentic was")
         time.sleep(0.02)
+
+
+def test_starting_again_during_the_check_of_the_cancelled_one_is_written_down(blobs, process):
+    # Download, Cancel, Download: once the check of the first came back, it ended the record of the
+    # second. Closed after that, the next start knew nothing of a download that had not finished.
+    ollama, asked, answer = _Ollama(blobs), threading.Event(), threading.Event()
+
+    def check(_name):
+        if not asked.is_set():
+            asked.set()
+            answer.wait(5)
+        return ""
+
+    app = _app(ollama, check=check)
+    app.start(MODEL)
+    assert asked.wait(5)
+    first = app._runs[model_hub.pull_key(MODEL)].thread
+    app.cancel(MODEL)
+    app.start(MODEL)
+    assert ollama.started.wait(5)
+    answer.set()
+    first.join(5)
+    app.stop()
+    process()()
+    assert [row["interrupted"] for row in _app(ollama).list()] == [True]
+
+
+def test_a_disk_without_room_for_a_note_does_not_keep_a_finished_download_running(
+    blobs, monkeypatch
+):
+    # The model had taken the last bytes of the disk, so nothing could be written about it any
+    # more, not even that it was ready: "Finishing up…" until Cagentic was closed.
+    manager = _manager(_Ollama(blobs, end={"status": "success"}))
+
+    def full(*_args):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(storage, "delete", full)
+    manager.start(MODEL)
+    _until(lambda: not manager.active())
+    assert manager.list()[0]["status"] == "Ready to use"
 
 
 def test_a_complete_file_goes_too_unless_an_installed_model_uses_it(blobs):

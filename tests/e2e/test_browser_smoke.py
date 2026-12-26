@@ -178,7 +178,8 @@ def test_a_tool_asks_and_runs_once_approved(page, app):
     pg, errors = page
     _gw, workspace = app
     send(pg, "please write the file")
-    box = pg.wait_for_selector(".perm-box", timeout=15000)
+    # A click in its first moment was meant for what stood there before.
+    box = pg.wait_for_selector(".perm-box:not(.fresh)", timeout=15000)
     box.query_selector("button:has-text('Approve')").click()
     pg.wait_for_selector(".msg-body:has-text('Wrote hello.txt.')", timeout=15000)
     assert (Path(workspace) / "hello.txt").read_text() == "hi from the browser\n"
@@ -203,7 +204,7 @@ def test_a_finished_tool_reads_used_with_its_plain_name(page):
     pg, errors = page
     send(pg, "please read the notes")
     pg.wait_for_selector(".msg-body:has-text('Wrote hello.txt.')", timeout=15000)
-    pg.wait_for_selector(".tool-summary:text-is('Read a file')", timeout=5000)
+    pg.wait_for_selector(".tool-summary .tname:text-is('Read')", timeout=5000)
     names = pg.eval_on_selector_all(".tool-row .tname", "els => els.map(e => e.textContent)")
     assert names and "read_file" not in names
     assert errors == []
@@ -235,7 +236,7 @@ def test_reasoning_and_tools_fold_into_the_reply_they_belong_to(page):
     assert "Check the folder first." in row.query_selector(".think-body").text_content()
     assert "<think" not in row.inner_text()
     assert "list_dir" not in row.query_selector(".tname").text_content()
-    assert row.query_selector(".tool-summary").text_content() == "Looked in a folder"
+    assert row.query_selector(".tool-summary").text_content().startswith("Looked in ")
     assert errors == []
 
 
@@ -287,6 +288,7 @@ def test_tuning_saves_each_dial_and_refuses_a_bad_one(page, app):
     pg, errors = page
     gw, _workspace = app
     pg.evaluate("openSettings('tuning')")
+    pg.click("#tnMore > summary")
     pg.fill("#tn-top_k", "25")
     pg.press("#tn-top_k", "Tab")
     pg.wait_for_selector("#settingsStatus:has-text('Saved')", timeout=5000)
@@ -368,14 +370,22 @@ def test_a_cloud_key_leads_to_a_model_or_says_what_is_wrong_with_it(page, app, m
     gw._select_no_model()
     listed: list[str] = []
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
-    monkeypatch.setattr(providers, "_cloud_models", lambda _cfg, _provider: list(listed))
-    monkeypatch.setattr(providers, "on_this_computer", lambda _cfg, **_k: {})
+    monkeypatch.setattr(providers, "_CLOUDS", {})
+    monkeypatch.setattr(
+        providers,
+        "_ask_cloud",
+        lambda *_a: (
+            providers.Cloud("works", models=tuple(listed))
+            if listed
+            else providers._refused("OpenAI", "openai", "sk-half-a-k")
+        ),
+    )
     pg.reload()
     pg.click(".qcard:has-text('Use ChatGPT or Claude')")
     pg.wait_for_selector("#setOpenaiKey:focus")
     pg.keyboard.type("sk-half-a-k")
     pg.keyboard.press("Enter")
-    pg.wait_for_selector("[data-provider=openai] .st-problem:has-text('copied all of it')")
+    pg.wait_for_selector("[data-provider=openai] .st-problem:has-text('Copy it again, all of it')")
     assert pg.evaluate("document.activeElement.id") == "setOpenaiKey"
 
     listed.append("openai:gpt-5.5")
@@ -421,6 +431,22 @@ def test_a_failed_reply_is_put_right_where_it_failed(page, app):
     pg.wait_for_selector(".msg-row.assistant:has-text('Hello from the fake model')", timeout=15000)
     assert pg.locator(".ending").count() == 0
     assert pg.locator(".msg-row.user").count() == 1, "the message was not sent a second time"
+    assert errors == []
+
+
+def test_a_model_magnitude_runs_is_not_sent_to_a_setting_that_does_nothing(page):
+    # Magnitude chooses the context length itself; the one in Tuning is Ollama's.
+    pg, errors = page
+    ways = pg.evaluate(
+        """specs => specs.map(spec => { state.settings.model=spec;
+          return waysOut({how:'failed',code:'no_memory',text:'This model ran out of memory.'})
+            .map(w => w[0]); })""",
+        ["magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf", "qwen4:35b"],
+    )
+    assert ways == [
+        ["Try another model", "Try again"],
+        ["Try another model", "Lower the context length", "Try again"],
+    ]
     assert errors == []
 
 
@@ -519,7 +545,8 @@ def test_a_failed_download_explains_itself_and_a_pasted_command_is_understood(ap
     pg.click(".mb-direct [data-pull]")
     # A server with problems is waited out, because ending here would delete what has arrived.
     pg.wait_for_selector(".mb-dl-running .mb-dl-meta:has-text('having problems')")
-    assert pg.is_visible(".mb-dl [data-cancel]") and not pg.is_visible(".mb-dl [data-pull]")
+    assert pg.is_visible(".mb-dl [data-cancel]")
+    assert pg.inner_text(".mb-dl [data-pull]") == "Try now"
     again.set()
     pg.wait_for_selector(".mb-dl-error")
     assert "in a way Ollama doesn't accept" in pg.inner_text(".mb-dl-error .mb-dl-meta")
@@ -603,8 +630,8 @@ def test_the_page_says_when_ollama_is_off_and_when_it_is_starting(app, page, mon
     up.clear()
     installed = None
     pg.evaluate("memPoll()")
-    sync_api.expect(strip).to_have_text("Ollama isn't installed on this computer.Start Ollama")
-    sync_api.expect(strip.locator("button")).to_be_hidden()
+    sync_api.expect(strip.locator("span")).to_have_text("Ollama isn't installed on this computer.")
+    sync_api.expect(strip.locator("button:visible")).to_have_text("Get Ollama")
     sync_api.expect(header).to_have_text("Ollama is off")
     assert errors == []
 
@@ -653,6 +680,7 @@ def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) ->
 def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatch):
     # Mete, Dec 2026: Magnitude's models had their own tab, list, buttons and menu group.
     from cagentic import hardware, local_models, magnitude
+    from cagentic.model_memory import Answer
 
     gw, _ = app
     pg, errors = page
@@ -664,7 +692,7 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
         base = {**magnitude.simplify({"modelId": big}), "name": "Big", "size": 22 * 1024**3}
         return {**base, "state": state, "fit": "yes", "gpu": 9, "ram": 1, **over}
 
-    def act(action, _model):
+    def act(action, _model, _wanted=None):
         if action == "pull":
             shown[:] = [row("downloading", stage="downloading", completed=1, total=2)]
         elif action in ("load", "stop"):
@@ -680,6 +708,7 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     monkeypatch.setattr(engine, "install", lambda: here.update(program=True))
     monkeypatch.setattr(engine, "ensure", lambda: True)
     monkeypatch.setattr(engine, "rows", lambda: list(shown))
+    monkeypatch.setattr(engine, "look", lambda _patience: Answer(1, list(shown), None))
     monkeypatch.setattr(engine, "follow", lambda _model: shown[0])
     monkeypatch.setattr(engine, "act", act)
     monkeypatch.setattr(engine, "delete", lambda _model: shown.clear())

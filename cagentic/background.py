@@ -273,7 +273,7 @@ class BackgroundExecutor:
         # the model emits; route through bash/sh when available. Lazy import to
         # avoid a tools<->background import-time dependency.
         from . import sandbox as _sandbox
-        from .tools import _confinement_note, _shell_run_invocation, command_result, ended_result
+        from .tools import _shell_run_invocation, command_result, ended_result
 
         def started(running: processes.Command) -> None:
             job.command = running
@@ -283,7 +283,7 @@ class BackgroundExecutor:
             # A backgrounded command is the same command — confining the foreground
             # one and not this would leave the sandbox trivially bypassable by
             # asking for bash_async instead.
-            proc, note = _sandbox.run(
+            proc, _note = _sandbox.run(
                 run_cmd,
                 use_shell,
                 cwd=cwd,
@@ -298,7 +298,6 @@ class BackgroundExecutor:
                 proc.returncode,
                 [("stdout", proc.stdout), ("stderr", proc.stderr)],
                 network=network,
-                notes=_confinement_note(note),
             )
             self._finish(job.id, "done" if proc.returncode == 0 else "failed", text)
         except processes.Stopped as exc:

@@ -33,6 +33,7 @@ SEARCH = "/api/models/hf/search"
 FILES = "/api/models/hf/files"
 LOADED = "/api/models/loaded"
 LOAD = "/api/models/load"
+UNLOAD = "/api/models/unload"
 RECOMMENDED = "/api/models/recommended"
 PULLS = "/api/models/pulls"
 PULL = "/api/models/pull"
@@ -101,7 +102,7 @@ class Dialog:
             INSTALLED: {"available": True, "reason": "", "models": [model("llama3.2:3b")]},
             LOADED: {"available": True, "big": False, "models": []},
             RECOMMENDED: {
-                "hardware": {"known": True, "comfortable": 14 * GB, "dedicated": True},
+                "hardware": {"known": True, "summary": "Models up to about 14 GB run well here"},
                 "picks": [{"model": "qwen3:8b", "title": "Qwen 3 8B", "role": "best", "caps": []}],
             },
             LIBRARY: lambda q: {
@@ -187,6 +188,13 @@ class Dialog:
               box.dispatchEvent(new InputEvent('input', how)); }""",
             text,
         )
+
+    def choose(self, name: str) -> None:
+        """Make *name* the model in use, as the gateway's list says it."""
+        row = {"spec": name, "name": name, "size": 2 * GB, "fit": "good"}
+        groups = [{"id": "local", "label": "On this computer", "models": [row]}]
+        self.says[CATALOG] = {"active": name, "groups": groups}
+        self.page.evaluate("loadModelCatalog()")
 
     def rows(self) -> list[str]:
         return self.page.locator("#mbList .mb-row-title").all_inner_texts()
@@ -308,6 +316,76 @@ def test_a_tab_whose_answer_is_late_shows_nothing_of_the_tab_before(dialog: Dial
     dialog.until(lambda: dialog.rows() == ["Gemma 3"], "the library's own rows")
 
 
+# -- how much is asked at once --------------------------------------------------------
+
+
+def _on_their_way(page: Any) -> set[Any]:
+    """The page's requests that have no answer yet."""
+    flying: set[Any] = set()
+    page.on("request", flying.add)
+    for over in ("requestfinished", "requestfailed"):
+        page.on(over, flying.discard)
+    return flying
+
+
+def test_a_search_typed_letter_by_letter_waits_for_one_answer(dialog: Dialog) -> None:
+    """The browser has six connections to the app. With Hugging Face taking ten seconds, each pause
+    in typing took another one, also after the window was closed, and the next click or message
+    waited until one was free."""
+    page, flying = dialog.page, _on_their_way(dialog.page)
+    dialog.hold(SEARCH)
+    dialog.open("Hf")
+    for n, letter in enumerate("qwen3", start=2):
+        page.locator("#mbSearch").press_sequentially(letter)
+        dialog.wait_held(SEARCH, n)
+    searches = [r.url for r in flying if SEARCH in r.url]
+    assert len(searches) == 1 and "q=qwen3&" in searches[0]
+
+    page.keyboard.press("Escape")
+    dialog.until(lambda: not any(SEARCH in r.url for r in flying), "the end of the last one")
+    dialog.let_go(SEARCH)
+    dialog.page.click("#sidebarModelsBtn")  # and it looks again for what is still in the box
+    dialog.until(lambda: "Tiny" in dialog.rows(), "what was found")
+
+
+def test_a_download_is_followed_after_an_answer_that_never_came(dialog: Dialog) -> None:
+    """A connection can die without a word, as when the computer slept. The question about downloads
+    waited for it for ever, and the bar stood still until the window was opened again."""
+    page = dialog.page
+    page.evaluate("mem.patience = 400")
+    dialog.says[PULLS] = {"pulls": [pull("qwen3:8b", completed=1 * GB, total=4 * GB)]}
+    page.evaluate("mbPoll()")
+    dialog.until(lambda: "25%" in page.inner_text("#sidebarPullBadge"), "its progress")
+    dialog.hold(PULLS)
+    dialog.wait_held(PULLS)
+    del dialog.held[PULLS]  # that one is never answered
+    dialog.says[PULLS] = {"pulls": [pull("qwen3:8b", completed=2 * GB, total=4 * GB)]}
+    dialog.until(lambda: "50%" in page.inner_text("#sidebarPullBadge"), "the next look")
+
+
+def test_a_window_nobody_sees_asks_next_to_nothing(dialog: Dialog) -> None:
+    """Closed to the tray with the Models window open, the page went on asking every four seconds
+    for days. Coming back asks at once, and asks once."""
+    page = dialog.page
+    page.evaluate(
+        """() => { window.away = false; Object.defineProperty(document, 'hidden', { get: () => window.away });
+          window.go = away => { window.away = away; document.dispatchEvent(new Event('visibilitychange'));
+            if (!away) window.dispatchEvent(new Event('focus')); }; }"""
+    )
+    dialog.open("Installed")
+    page.wait_for_selector("#mbList .mb-installed")
+    page.evaluate("go(true)")
+    page.wait_for_timeout(4300)  # the last look planned while it was in sight
+    del dialog.asked[:]
+    page.wait_for_timeout(4500)
+    assert dialog.asked == []
+
+    page.evaluate("go(false)")
+    page.wait_for_timeout(500)
+    asked = [path for path, _ in dialog.asked]
+    assert [asked.count(path) for path in (LOADED, PULLS, INSTALLED, CATALOG)] == [1, 1, 1, 1]
+
+
 # -- an answer that never came ------------------------------------------------------
 
 
@@ -329,6 +407,21 @@ def test_a_request_that_failed_says_so_and_offers_to_ask_again(dialog: Dialog) -
     dialog.until(lambda: dialog.rows() == ["Tiny", "Big"], "the search's rows")
 
 
+def test_an_answer_with_nothing_in_it_is_no_answer(dialog: Dialog) -> None:
+    """Grey bars for ever in two tabs, "Cannot read properties of null" in the other two."""
+    page = dialog.page
+    page.route(
+        "**/api/models/**",
+        lambda route: route.fulfill(body="null", content_type="application/json"),
+    )
+    dialog.open()
+    for tab in ("Rec", "Hf", "Lib", "Installed"):
+        page.click(f"#mbTab{tab}")
+        page.wait_for_selector("#modelsModal .mb-empty button:has-text('Try again')")
+        assert "answer couldn’t be read" in page.inner_text("#modelsModal .mb-empty")
+        assert page.locator("#modelsModal .mb-skel").count() == 0
+
+
 def test_suggestions_stay_when_a_later_request_for_them_fails(dialog: Dialog) -> None:
     dialog.open()
     dialog.page.wait_for_selector(".mb-pick")
@@ -338,6 +431,130 @@ def test_suggestions_stay_when_a_later_request_for_them_fails(dialog: Dialog) ->
     dialog.wait_for_request(RECOMMENDED, 2)
     dialog.page.wait_for_timeout(100)
     assert dialog.page.locator(".mb-pick").count() == 1
+
+
+@pytest.mark.parametrize(
+    ("hardware", "heading", "lead", "eyebrow"),
+    [
+        (
+            {"known": True, "comfortable": 9 * GB, "dedicated": True}
+            | {
+                "summary": "Models up to about 9 GB run well here, and mixtures of experts to 55 GB"
+            },
+            "Recommended for this computer",
+            "Models up to about 9 GB run well here, and mixtures of experts to 55 GB.",
+            "Best for this computer",
+        ),
+        (
+            {"known": False, "summary": "This computer's memory couldn't be read"},
+            "Models to start with",
+            "This computer’s memory couldn’t be read. These run on almost any computer.",
+            "A safe start",
+        ),
+        (
+            {"known": False}
+            | {
+                "summary": "Your models run on another computer, so what fits there isn't known",
+            },
+            "Models to start with",
+            "Your models run on another computer, so what fits there isn’t known."
+            " These run on almost any computer.",
+            "A safe start",
+        ),
+    ],
+)
+def test_the_sentence_above_the_suggestions_is_the_servers(
+    dialog: Dialog, hardware: dict, heading: str, lead: str, eyebrow: str
+) -> None:
+    """The page made its own from one number: "Models up to about 9 GB run well here. Bigger ones may
+    still load, slowly", right above a 36 GB one that "Runs well". With Ollama on another computer it
+    said that this one's memory couldn't be read, and still called one the best for this computer."""
+    dialog.says[RECOMMENDED] = {**dialog.says[RECOMMENDED], "hardware": hardware}
+    dialog.open()
+    dialog.page.wait_for_selector(".mb-pick")
+    assert dialog.page.inner_text(".mb-hw h3") == heading
+    assert dialog.page.inner_text(".mb-hw p") == lead
+    assert dialog.page.inner_text(".mb-pick .mb-eyebrow") == eyebrow
+
+
+def test_the_best_model_for_this_computer_is_shown_when_it_is_here_already(dialog: Dialog) -> None:
+    """It was left out without a word, and the second best headed the page."""
+    dialog.says[INSTALLED]["models"] = [model("qwen3:8b"), model("llama3.2:3b")]
+    dialog.says[RECOMMENDED] = {
+        **dialog.says[RECOMMENDED],
+        "best_installed": "qwen3:8b",
+        "picks": [{"model": "gemma3:4b", "role": "alt", "caps": []}],
+    }
+    dialog.open()
+    cards = dialog.page.locator(".mb-pick")
+    sync_api.expect(cards).to_have_count(2)
+    says = [line for line in cards.first.inner_text().splitlines() if line]
+    assert says[:2] == ["Best for this computer", "Qwen3 8B"]
+    assert says[2:] == ["You already have the model that suits this computer best.", "5 GB", "Use"]
+    assert "lead" in cards.first.get_attribute("class")
+    assert "lead" not in cards.last.get_attribute("class")
+    dialog.says[USE] = lambda asked: {"model": asked["model"], "models": ["qwen3:8b"]}
+    cards.first.get_by_role("button", name="Use Qwen3 8B").click()
+    dialog.until(lambda: (USE, {"model": "qwen3:8b"}) in dialog.asked, "it was chosen")
+
+
+def test_a_best_model_that_is_deleted_is_a_suggestion_again(dialog: Dialog) -> None:
+    has = {"available": True, "reason": "", "models": [model("qwen3:8b"), model("llama3.2:3b")]}
+    dialog.says[INSTALLED] = has
+    alone = {**dialog.says[RECOMMENDED], "best_installed": "qwen3:8b", "picks": []}
+    again = dialog.says[RECOMMENDED]
+    dialog.says[RECOMMENDED] = alone
+    dialog.open()
+    dialog.page.wait_for_selector(".mb-pick [data-use]")
+    assert dialog.page.locator(".mb-empty").count() == 0  # one is shown, so there is no "nothing"
+    dialog.says[INSTALLED] = {**has, "models": [model("llama3.2:3b")]}
+    dialog.says[RECOMMENDED] = again
+    dialog.page.evaluate("mbRefreshInstalled()")
+    dialog.page.wait_for_selector(".mb-pick [data-pull='qwen3:8b']")
+
+
+def test_a_computer_too_small_for_any_model_is_shown_another_way(dialog: Dialog) -> None:
+    """The page sent people to the library and to Hugging Face, where nothing runs well either."""
+    dialog.says[RECOMMENDED] = {
+        "hardware": {
+            "known": True,
+            "summary": "This computer has too little memory for local models",
+        },
+        "picks": [],
+        "best_installed": "",
+    }
+    dialog.open()
+    empty = dialog.page.locator(".mb-empty")
+    assert "ChatGPT or Claude" in empty.inner_text()
+    empty.get_by_role("button", name="Use ChatGPT or Claude").click()
+    dialog.page.wait_for_selector("#settingsModal:not(.hidden) #setOpenaiKey")
+    assert dialog.page.locator("#modelsModal").get_attribute("class").find("hidden") > 0
+
+
+def test_getting_models_begins_with_what_runs_here(dialog: Dialog) -> None:
+    """ "Get models" opened the tab somebody had been on last: after tidying up, the installed list."""
+    tab = dialog.page.locator("#modelsModal [role=tab][aria-selected=true]")
+    for way in ("menu", "settings", "palette"):
+        dialog.open("Installed")
+        dialog.page.keyboard.press("Escape")
+        if way == "menu":
+            dialog.page.click("#modelSwitch")
+            dialog.page.click("#mmBrowse")
+        elif way == "settings":
+            dialog.page.evaluate("openSettings('models')")
+            dialog.page.click("#stBrowseModels")
+        else:
+            dialog.page.keyboard.press("Control+k")
+            dialog.page.wait_for_selector("#paletteInput:focus")
+            dialog.page.keyboard.type("get models")
+            dialog.page.keyboard.press("Enter")
+        sync_api.expect(tab).to_have_attribute("data-tab", "recommended")
+        dialog.page.keyboard.press("Escape")
+    # The sidebar's own button goes back to where one was.
+    dialog.open("Installed")
+    dialog.page.keyboard.press("Escape")
+    dialog.open()
+    sync_api.expect(tab).to_have_attribute("data-tab", "installed")
 
 
 def test_the_installed_list_never_guesses_before_it_has_an_answer(dialog: Dialog) -> None:
@@ -368,6 +585,23 @@ def test_the_installed_list_never_guesses_before_it_has_an_answer(dialog: Dialog
     assert dialog.rows() == ["Llama 3.2 3B"]  # what was known a moment ago still is
 
 
+def test_an_ollama_that_hangs_is_named_where_its_models_would_be(dialog: Dialog) -> None:
+    """Installed showed grey bars for as long as Ollama hung, without a word."""
+    page = dialog.page
+    dialog.says[LOADED] = {"available": False, "ollama": "slow", "big": False, "models": []}
+    dialog.hold(INSTALLED)
+    dialog.open("Installed")
+    page.evaluate("memPoll()")
+    dialog.until(lambda: page.evaluate("mem.slowSince") > 0, "a slow Ollama")
+    assert page.locator("#mbList .mb-skel").count() > 0  # one slow answer says nothing
+    page.evaluate("mem.slowSince-=9000; memPoll()")
+    empty = page.locator("#mbList .mb-empty")
+    sync_api.expect(empty).to_contain_text("Ollama isn\u2019t answering")
+    there = {"available": True, "reason": "", "models": [model("llama3.2:3b")]}
+    dialog.let_go(INSTALLED, *[there] * 9)
+    dialog.until(lambda: dialog.rows() == ["Llama 3.2 3B"], "the installed models")
+
+
 # -- the engine changes behind the dialog's back -----------------------------------
 
 
@@ -393,7 +627,9 @@ def test_a_model_removed_or_added_elsewhere_is_noticed_while_the_dialog_is_open(
     dialog.page.clock.run_for(5_000)  # the two looks that were already due
     dialog.page.wait_for_timeout(100)
     before = len(dialog.asked)
-    dialog.page.clock.run_for(120_000)
+    for _ in range(24):  # two minutes, in steps in which a request still gets its answer
+        dialog.page.clock.run_for(5_000)
+        dialog.page.wait_for_timeout(30)
     dialog.page.evaluate("() => { window.dispatchEvent(new Event('focus')); }")
     dialog.page.wait_for_timeout(100)
     # Closed, with nothing downloading. The header still follows its own model.
@@ -456,6 +692,36 @@ def test_a_late_list_cannot_bring_a_deleted_model_back(dialog: Dialog) -> None:
     assert dialog.page.inner_text("#mbInstalledCount") == ""
     dialog.page.evaluate("mbRerender()")  # with nothing to filter there is no box to type in
     assert dialog.rows() == []
+
+
+def test_a_model_being_deleted_says_so_at_once(dialog: Dialog) -> None:
+    """Thirteen seconds on a busy computer in which the row stood there with Load, Use and Delete, as
+    if nothing had been pressed. The natural thing was to press again."""
+    dialog.says[INSTALLED]["models"] = [model("llama3.2:3b"), model("qwen3:8b")]
+    dialog.open("Installed")
+    row = dialog.page.locator('#mbList [data-row="llama3.2:3b"]')
+    sync_api.expect(row.get_by_role("button", name="Use Llama")).to_be_visible()
+    dialog.hold("/api/models/delete")
+    dialog.delete()
+    sync_api.expect(row).to_contain_text("Deleting…")
+    assert row.locator("button:visible").count() == 0
+    # Drawn again meanwhile, it still says so. The other one can be used.
+    dialog.page.evaluate("mbRefreshInstalled()")
+    dialog.page.select_option("#mbOrder", "size")
+    sync_api.expect(row).to_contain_text("Deleting…")
+    assert dialog.page.locator('#mbList [data-row="qwen3:8b"] [data-use]').count() == 1
+    dialog.page.click("#mbTabRec")
+    dialog.page.click("#mbTabInstalled")
+    sync_api.expect(row).to_contain_text("Deleting…")
+    # It didn't work: the row is as it was, and the reason is said.
+    dialog.wait_held("/api/models/delete")
+    dialog.let_go("/api/models/delete", {"error": "This model is writing a reply."})
+    sync_api.expect(row.get_by_role("button", name="Use Llama")).to_be_visible()
+    sync_api.expect(dialog.page.locator("#mbToast.show")).to_have_text(
+        "This model is writing a reply."
+    )
+    # The keyboard is somewhere it can go on from, all the while.
+    assert dialog.page.evaluate("$('#modelsModal').contains(document.activeElement)")
 
 
 def test_the_same_model_downloaded_again_in_another_window_is_noticed(dialog: Dialog) -> None:
@@ -536,6 +802,91 @@ def test_a_repositorys_files_can_be_asked_for_again(dialog: Dialog) -> None:
     dialog.page.wait_for_selector("#mbDownloads .mb-dl", state="detached")
     dialog.page.wait_for_timeout(100)
     assert dialog.page.locator("#mbQuants [data-pull]").count() == 1
+
+
+def test_a_suggestion_says_each_thing_once(dialog: Dialog) -> None:
+    """ "For writing code. Trained for writing and fixing code. Trained for coding agents." """
+
+    def pick(role: str, why: str, desc: str) -> dict:
+        return {"model": f"m-{role}:8b", "role": role, "why": why, "desc": desc, "caps": []}
+
+    hardware = {"known": True, "summary": "Models up to about 14 GB run well here"}
+    picks = [
+        pick("best", "The most capable model that runs well.", "Alibaba's newest."),
+        pick("code", "Trained for writing and fixing code.", "Writes code in many steps."),
+        pick("fast", "Answers quicker.", ""),
+        pick("big", "It takes a minute or more to load.", "NVIDIA's 74B model."),
+    ]
+    dialog.says[RECOMMENDED] = {"hardware": hardware, "picks": picks}
+    dialog.open("Rec")
+    dialog.page.wait_for_selector(".mb-pick")
+    said = [card.inner_text() for card in dialog.page.locator(".mb-pick > p").all()]
+    assert said == [
+        "The most capable model that runs well. Alibaba's newest.",
+        "Writes code in many steps.",
+        "Answers quicker.",
+        "It takes a minute or more to load. NVIDIA's 74B model.",
+    ]
+
+
+def test_the_results_say_what_cannot_run_as_soon_as_it_is_known(dialog: Dialog) -> None:
+    """NVIDIA's Dory2.0 looked like any other in Trending until it was opened, because nobody had
+    asked this Ollama about its kind yet. It is asked while the list is already there."""
+    why = 'Ollama can\'t run this model yet: it is built in a new way ("dory2").'
+    names = ("acme/Tiny-GGUF", "nvidia/Dory-GGUF", "other/Big-GGUF", "voice/Speaks-GGUF")
+    big = {"fit": "no", "fit_note": "Needs at least 132 GB; this computer has 64 GB of memory"}
+    speaks = {"cannot_chat": "This is a model for speech or sound, so you can't chat with it."}
+    tiny, dory, giant, voice = (repo(n) for n in names)
+    first = [tiny, dory, giant | big, voice | speaks]
+    copy = repo("copy/Dory-GGUF", unsupported=why)
+    # A search would put it last now. The open list stays as it is, with the label.
+    known = [tiny, giant | big | {"unsupported": why}, dory | {"unsupported": why}]
+    known[2]["variants"] = [copy]
+    dialog.says[SEARCH] = {"results": first, "asking": True}
+    dialog.open("Hf")
+    rows = dialog.page.locator("#mbList .mb-row")
+    rows.nth(3).wait_for()
+    labels = [rows.nth(n).locator(".mb-fit") for n in range(4)]
+    assert labels[0].count() == labels[1].count() == 0
+    assert labels[2].inner_text() == "Too big" and labels[3].inner_text() == "Not for chat"
+    assert "132 GB" in labels[2].get_attribute("title")
+
+    dialog.page.click("#mbList .mb-row >> nth=0")
+    dialog.says[SEARCH] = {"results": known, "asking": False}
+    labels[1].wait_for()
+    assert labels[1].inner_text() == "Can’t run yet" and labels[1].get_attribute("title") == why
+    assert labels[2].inner_text() == "Too big"  # an update of Ollama wouldn't change that
+    assert [rows.nth(n).get_attribute("data-row") for n in range(4)] == list(names)
+    assert rows.nth(0).get_attribute("aria-selected") == "true"
+    # With everything said, it isn't asked again.
+    asked = sum(path == SEARCH for path, _ in dialog.asked)
+    dialog.page.wait_for_timeout(1700)
+    assert sum(path == SEARCH for path, _ in dialog.asked) == asked
+
+
+def test_labels_that_are_still_to_come_survive_a_look_at_another_tab(dialog: Dialog) -> None:
+    dialog.says[SEARCH] = {"results": [repo("nvidia/Dory-GGUF")], "asking": True}
+    dialog.open("Hf")
+    dialog.page.wait_for_selector("#mbList .mb-row")
+    dialog.page.click("#mbTabLib")
+    dialog.page.wait_for_selector("#mbList [data-row='qwen3']")
+    dory = repo("nvidia/Dory-GGUF", unsupported="Ollama can't run this model yet.")
+    dialog.says[SEARCH] = {"results": [dory], "asking": False}
+    dialog.page.wait_for_timeout(900)
+    assert dialog.page.locator("#mbList .mb-fit").count() == 0
+    dialog.page.click("#mbTabHf")
+    dialog.page.wait_for_selector("#mbList .mb-fit >> text=Can’t run yet")
+
+
+def test_files_are_there_before_ollama_has_said_whether_it_can_run_them(dialog: Dialog) -> None:
+    listed = {"quants": [file("acme/Tiny-GGUF", "Q4_K_M")], "recommended": ""}
+    dialog.says[FILES] = {**listed, "unsupported": "", "asking": True}
+    dialog.open("Hf")
+    dialog.page.click("#mbList .mb-row >> nth=0")
+    dialog.page.wait_for_selector("#mbQuants .mb-quant")
+    assert dialog.page.locator("#mbQuants .mb-callout").count() == 0
+    dialog.says[FILES] = {**listed, "unsupported": "Ollama can't run this model yet."}
+    dialog.page.wait_for_selector("#mbQuants .mb-callout >> text=can't run")
 
 
 def test_a_repositorys_files_follow_what_changes_on_this_computer(dialog: Dialog) -> None:
@@ -781,6 +1132,64 @@ def test_choosing_a_model_leads_to_the_composer(dialog: Dialog) -> None:
     assert {asked["model"] for path, asked in dialog.asked if path == LOAD} == {"llama3.2:3b"}
 
 
+def test_load_and_unload_show_the_moment_they_are_pressed(dialog: Dialog) -> None:
+    """On a busy computer nothing changed for three seconds, so people pressed again. And a model
+    that stayed in memory after all was simply there again, without a word."""
+
+    def memory(state: str, **more: Any) -> dict:
+        row = {"name": "llama3.2:3b", "state": state, "size": 2 * GB, "error": "", **more}
+        return {"available": True, "ollama": "running", "big": False, "models": [row]}
+
+    dialog.choose("llama3.2:3b")
+    dialog.open("Installed")
+    button = dialog.page.locator('#mbList [data-mem="llama3.2:3b"]')
+    sync_api.expect(button).to_have_text("Load")
+    dialog.hold(LOAD)
+    button.click()
+    sync_api.expect(button).to_have_text("Cancel")
+    dialog.wait_held(LOAD)
+    dialog.says[LOADED] = memory("loaded")
+    dialog.let_go(LOAD, memory("loading"))
+    sync_api.expect(button).to_have_text("Unload")
+
+    dialog.hold(UNLOAD)
+    button.click()
+    sync_api.expect(button).to_have_text("Unloading")
+    dialog.wait_held(UNLOAD)
+    why = "Another program is using this model, so it stays in memory."
+    dialog.says[LOADED] = memory("loaded", error=why)
+    dialog.let_go(UNLOAD, memory("unloading"))
+    sync_api.expect(button).to_have_text("Unload")
+    sync_api.expect(dialog.page.locator("#mbList [data-mem-detail]")).to_have_text(why)
+
+
+@pytest.mark.parametrize(
+    ("share", "says", "why"),
+    [
+        (0, "unloads in 5 min", "It unloads in 5 min"),
+        (
+            40,
+            "partly on the processor",
+            "40% of it runs on the processor, because the graphics card",
+        ),
+        (100, "on the processor", "It runs on the processor alone"),
+    ],
+)
+def test_a_model_on_the_processor_alone_is_not_called_partly_on_it(
+    dialog: Dialog, share: int, says: str, why: str
+) -> None:
+    """With all of it there, the row said "partly" and the tooltip blamed a graphics card that is too
+    small, also on a computer that has none."""
+    row = {"name": "llama3.2:3b", "state": "loaded", "size": 2 * GB, "expires_in": 300}
+    row |= {"cpu_percent": share}
+    dialog.says[LOADED] = {"available": True, "ollama": "running", "big": False, "models": [row]}
+    dialog.open("Installed")
+    line = dialog.page.locator("#mbList [data-mem-detail]")
+    sync_api.expect(line).to_have_text(f"In memory · 2 GB · {says}")
+    assert line.get_attribute("title").startswith(why)
+    assert ("graphics card" in line.get_attribute("title")) == (share == 40)
+
+
 def test_a_switch_that_fails_leaves_the_dialog_open_and_the_button_usable(dialog: Dialog) -> None:
     dialog.says[USE] = {"error": "That model isn’t on this computer any more."}
     dialog.open("Installed")
@@ -834,6 +1243,202 @@ def test_stopping_a_download_that_has_come_far_asks_first(dialog: Dialog) -> Non
     dialog.page.wait_for_selector("#mbDownloads .mb-dl", state="detached")
 
 
+def test_downloading_and_stopping_show_the_moment_they_are_pressed(dialog: Dialog) -> None:
+    """With Cagentic busy nothing changed for seconds after Download, Cancel or the cross: people
+    pressed again, or thought that it hadn't worked."""
+    page = dialog.page
+    dialog.open()
+    card = page.locator('.mb-pick[data-row="qwen3:8b"]')
+    dialog.hold(PULL)
+    card.get_by_role("button", name="Download").click()
+    sync_api.expect(card.get_by_role("progressbar")).to_be_visible()
+    row = page.locator("#mbDownloads .mb-dl")
+    sync_api.expect(row).to_contain_text("Starting download…")
+    page.evaluate("mbPoll()")  # knows nothing of it yet, and must not take it away
+    page.wait_for_timeout(200)
+    assert row.count() == 1
+    # Refused: it is as it was, and the reason is said.
+    dialog.let_go(PULL, {"error": "That name can't be downloaded."})
+    sync_api.expect(card.get_by_role("button", name="Download")).to_be_visible()
+    sync_api.expect(page.locator("#mbToast.show")).to_have_text("That name can't be downloaded.")
+    assert row.count() == 0
+
+    running = {"pulls": [pull("qwen3:8b", total=5 * GB, completed=GB // 2)]}
+    dialog.says[PULL] = dialog.says[PULLS] = running
+    card.get_by_role("button", name="Download").click()
+    sync_api.expect(row).to_contain_text("500 MB of 5 GB")
+    cancel = "/api/models/pull/cancel"
+    dialog.hold(cancel)
+    row.get_by_role("button", name="Cancel").click()
+    sync_api.expect(row).to_contain_text("Stopping…")
+    assert row.get_by_role("button").count() == 0
+    dialog.wait_held(cancel)
+    dialog.let_go(cancel, 500)  # it goes on, and can be stopped again
+    sync_api.expect(row.get_by_role("button", name="Cancel")).to_be_visible()
+    failed = {"pulls": [pull("qwen3:8b", "error", error="The disk is full.")]}
+    dialog.hold(cancel)
+    row.get_by_role("button", name="Cancel").click()
+    dialog.wait_held(cancel)
+    dialog.says[PULLS] = failed
+    dialog.let_go(cancel, failed)
+    sync_api.expect(row).to_contain_text("The disk is full.")
+    dismiss = "/api/models/pull/dismiss"
+    dialog.hold(dismiss)
+    row.get_by_role("button", name="Dismiss").click()
+    sync_api.expect(row).to_have_count(0)
+
+
+def test_a_cancel_that_did_not_end_it_all_says_so(dialog: Dialog) -> None:
+    """A terminal went on with the same download, or the last byte had arrived a moment before. The
+    page said "Stopped downloading" and kept to itself what the gateway said a second later."""
+    page, name = dialog.page, "qwen3:8b"
+    cancel, row = "/api/models/pull/cancel", page.locator("#mbDownloads .mb-dl")
+
+    def stop_it(then: str) -> None:
+        dialog.says[PULLS] = {"pulls": [pull(name, total=5 * GB, completed=GB // 2)]}
+        page.evaluate("mbPoll()")
+        sync_api.expect(row.get_by_role("button", name="Cancel")).to_be_visible()
+        dialog.says[cancel] = {"pulls": [pull(name, "cancelled", status="Cancelled")]}
+        dialog.says[PULLS] = {"pulls": [pull(name, "cancelled", status=then)]}
+        row.get_by_role("button", name="Cancel").click()
+
+    dialog.open()
+    stop_it("Cancelled. Nothing was kept.")
+    sync_api.expect(page.locator("#mbToast.show")).to_have_text("Stopped downloading Qwen3 8B.")
+    page.wait_for_timeout(2500)
+    assert row.count() == 0  # as it should be: nobody has to clear that away
+
+    other = "Cancelled here. Another Cagentic, such as one in a terminal, is still downloading it."
+    stop_it(other)
+    sync_api.expect(row).to_contain_text(other)
+    dialog.says[PULLS] = {"pulls": []}
+    dialog.says["/api/models/pull/dismiss"] = {"pulls": []}
+    row.get_by_role("button", name="Dismiss").click()
+    sync_api.expect(row).to_have_count(0)
+
+    late = "Cancelled too late: it is installed. Delete it under Installed."
+    both = [model("llama3.2:3b"), model(name)]
+    dialog.says[INSTALLED] = {"available": True, "reason": "", "models": both}
+    stop_it(late)
+    sync_api.expect(row).to_contain_text(late)
+    sync_api.expect(row.get_by_role("button", name="Delete")).to_be_visible()
+
+    # The window was closed after Cancel: then a message says it.
+    dialog.says[INSTALLED] = {"available": True, "reason": "", "models": [model("llama3.2:3b")]}
+    stop_it(other)
+    page.keyboard.press("Escape")
+    sync_api.expect(page.locator("#appToast.show")).to_contain_text(f"Qwen3 8B: {other}")
+
+
+def test_a_download_that_waits_says_for_what_and_can_go_on_now(dialog: Dialog) -> None:
+    """Without the internet the row said a speed or "waiting for the connection", its bar went on
+    moving, and there was nothing to press for somebody whose cable was back in."""
+    why = "The connection to the download server dropped. Trying again in 5s…"
+    waits = pull("qwen3:8b", total=8 * GB, completed=2 * GB, status=why, waiting=True, stalled=9)
+    dialog.says[PULLS] = {"pulls": [waits]}
+    dialog.open()
+    row = dialog.page.locator("#mbDownloads .mb-dl")
+    sync_api.expect(row).to_contain_text(f"2 of 8 GB. {why}")
+    assert row.get_by_role("button").all_inner_texts() == ["Try now", "Cancel"]
+    dialog.says[PULLS] = {"pulls": [{**waits, "status": why.replace("5s", "4s")}]}
+    sync_api.expect(row).to_contain_text("in 4s…")
+    # Before its size is known there is nothing to show either, and nothing is moving.
+    dialog.says[PULLS] = {"pulls": [{**waits, "total": 0, "completed": 0}]}
+    sync_api.expect(row).not_to_contain_text("GB")
+    assert "indeterminate" not in row.get_by_role("progressbar").get_attribute("class")
+
+    dialog.says[PULLS] = {"pulls": [waits]}
+    sync_api.expect(row).to_contain_text("2 of 8 GB")
+    dialog.hold(PULL)
+    row.get_by_role("button", name="Try now").click()
+    sync_api.expect(row).to_contain_text("Trying again…")
+    assert row.get_by_role("progressbar").get_attribute("aria-valuenow") == "25"
+    dialog.wait_held(PULL)
+    assert dialog.held[PULL][0][1]["model"] == "qwen3:8b"
+    goes = {**waits, "waiting": False, "status": "Downloading…", "stalled": 0, "rate": 9_000_000}
+    goes = {"pulls": [goes]}
+    dialog.says[PULLS] = goes
+    dialog.let_go(PULL, goes)
+    sync_api.expect(row).to_contain_text("9 MB/s")
+    assert row.get_by_role("button").all_inner_texts() == ["Cancel"]
+
+
+def test_a_model_that_is_still_being_tried_out_can_be_used_already(dialog: Dialog) -> None:
+    """It is installed then, and trying out a big one takes a minute. All its row had was Cancel, for
+    which it was too late, and the file list went on saying 100%."""
+    page, name = dialog.page, "hf.co/acme/Tiny-GGUF:Q4_K_M"
+    busy = pull(name, status="Downloaded. Checking the files…", total=GB, completed=GB)
+    dialog.says[PULLS] = {"pulls": [busy]}
+    dialog.open("Hf")
+    page.click('#mbList [data-row="acme/Tiny-GGUF"]')
+    row, file_row = page.locator("#mbDownloads .mb-dl"), page.locator("#mbDetail .mb-quant")
+    sync_api.expect(file_row.get_by_role("progressbar")).to_be_visible()
+    assert row.get_by_role("button").all_inner_texts() == ["Cancel"]
+    both = [model("llama3.2:3b"), model(name)]
+    dialog.says[INSTALLED] = {"available": True, "reason": "", "models": both}
+    tried = {**busy, "status": "Downloaded. Making sure it runs…", "usable": True}
+    dialog.says[PULLS] = {"pulls": [tried]}
+    sync_api.expect(row.get_by_role("button")).to_have_text(["Use now"])
+    sync_api.expect(file_row.get_by_role("button", name="Use")).to_be_visible()
+    sync_api.expect(page.locator("#mbTabInstalled")).to_contain_text("2")
+    dialog.says[USE] = lambda asked: {"model": asked["model"]}
+    dialog.says[LOAD] = {"models": []}
+    dialog.says[CATALOG] = {"active": name, "groups": []}  # what the page asks for after a choice
+    row.get_by_role("button", name="Use now").click()
+    # At the click, before anything has answered.
+    assert page.inner_text("#msName") == "Tiny"
+    page.wait_for_selector("#modelsModal", state="hidden")
+
+
+def test_a_name_that_nobody_has_leads_to_one_that_exists(dialog: Dialog) -> None:
+    """ "Gemma 3 8B" sounds right and doesn't exist. Its row told people to check the name, and left
+    the looking to them."""
+    page = dialog.page
+    why = "That model or size wasn't found. Check the name, or pick one from the list."
+    lost = {"error": why, "detail": "pull model manifest: file does not exist", "can_retry": False}
+    names = ["gemma3:8b", "somebody/notamodel:7b"]
+    dialog.says[PULLS] = {"pulls": [pull(name, "error", **lost) for name in names]}
+    dialog.open("Installed")
+    row = page.locator("#mbDownloads .mb-dl")
+    sync_api.expect(row).to_have_count(2)
+    # Only the size is wrong: the ones there are.
+    row.nth(0).get_by_role("button", name="Pick another").click()
+    sync_api.expect(page.locator("#mbDetail h3")).to_have_text("Gemma 3")
+    sync_api.expect(page.locator("#mbDetail .mb-quant code")).to_have_text("4B")
+    # The name that just failed isn't offered for download again beside them.
+    assert page.locator("#mbList .mb-direct").count() == 0
+    # Not in Ollama's library at all: what Hugging Face has by that name.
+    row.nth(1).get_by_role("button", name="Pick another").click()
+    dialog.until(
+        lambda: (SEARCH, {"q": "notamodel 7b", "sort": "trending"}) in dialog.asked, "the search"
+    )
+    assert page.get_attribute("#mbTabHf", "aria-selected") == "true"
+    assert page.input_value("#mbSearch") == "notamodel 7b"
+
+
+def test_the_pages_that_a_failed_download_speaks_of_are_a_click_away(dialog: Dialog) -> None:
+    """ "If its page asks you to accept a licence, accept it": which page, and where?"""
+    locked = "Hugging Face won't hand over this model: it is gated, private or no longer there. If its page asks you to accept a licence, accept it, add your Ollama key at huggingface.co/settings/keys, then try again."
+    old = "This model needs a newer Ollama than the one installed. Update Ollama from ollama.com/download, then download it again."
+    rows = [
+        pull("hf.co/acme/Locked-GGUF:Q4_K_M", "error", error=locked, can_retry=True),
+        pull("qwen3:8b", "error", error=old, can_retry=True),
+    ]
+    dialog.says[PULLS] = {"pulls": rows}
+    dialog.open()
+    row = dialog.page.locator("#mbDownloads .mb-dl")
+    sync_api.expect(row).to_have_count(2)
+    links = "links => links.map(a => [a.textContent, a.href, a.target])"
+    assert row.nth(0).locator("a").evaluate_all(links) == [
+        ["its page", "https://huggingface.co/acme/Locked-GGUF", "_blank"],
+        ["huggingface.co/settings/keys", "https://huggingface.co/settings/keys", "_blank"],
+    ]
+    assert row.nth(1).locator("a").evaluate_all(links) == [
+        ["ollama.com/download", "https://ollama.com/download", "_blank"]
+    ]
+    assert locked in row.nth(0).inner_text()
+
+
 def test_a_download_shows_how_far_it_is_outside_the_window_too(dialog: Dialog) -> None:
     """Closing the window left nothing to see of a download that goes on for half an hour."""
     row = pull("qwen3:8b", total=8 * GB, completed=2 * GB, status="Downloading…")
@@ -846,6 +1451,42 @@ def test_a_download_shows_how_far_it_is_outside_the_window_too(dialog: Dialog) -
     dialog.page.click("#modelSwitch")
     dialog.page.click("#mmPulls:has-text('Downloading Qwen3 8B · 25%')")
     dialog.page.wait_for_selector("#mbDownloads .mb-dl")
+
+
+def test_a_download_that_cagentic_was_closed_on_is_told_when_it_opens(dialog: Dialog) -> None:
+    """Somebody lets it run over night, and Windows restarts for an update. The only word about it
+    was in the Models window, which nobody opens to look for one."""
+    page = dialog.page
+    why = "It didn't finish, because Cagentic was closed. What had arrived was removed."
+    row = pull("gemma3:4b", "error", error=why, interrupted=True, can_retry=True)
+    dialog.says[PULLS] = {"pulls": [row]}
+    page.reload()
+    note = page.locator("#appToast.show")
+    sync_api.expect(note).to_contain_text(
+        "Gemma 3 4B didn’t finish downloading, because Cagentic was closed."
+    )
+    # It is still to be seen when the message has gone, until it is dismissed or tried again.
+    assert page.inner_text("#sidebarPullBadge") == "Failed"
+    assert "Gemma 3 4B" in page.get_attribute("#sidebarModelsBtn", "title")
+    dialog.says[PULL] = {"pulls": [pull("gemma3:4b")]}
+    note.get_by_role("button", name="Try again").click()
+    dialog.wait_for_request(PULL)
+    assert next(asked for path, asked in dialog.asked if path == PULL)["model"] == "gemma3:4b"
+    # Once for each start of the app: a page that is loaded again doesn't begin with it again.
+    page.reload()
+    page.wait_for_selector("#sidebarPullBadge:has-text('Failed')")
+    page.wait_for_timeout(300)
+    assert note.count() == 0
+
+    # More than one: to the window, where each has its button.
+    dialog.says[PULLS] = {"pulls": [row, {**row, "model": "qwen3:8b"}]}
+    page.evaluate("localStorage.removeItem('cagentic_told_interrupted')")
+    page.reload()
+    sync_api.expect(note).to_contain_text("2 downloads didn’t finish, because Cagentic was closed.")
+    note.get_by_role("button", name="Show").click()
+    sync_api.expect(
+        page.locator("#mbDownloads").get_by_role("button", name="Try again")
+    ).to_have_count(2)
 
 
 def test_the_keyboard_stays_where_it_was_when_a_list_is_drawn_again(dialog: Dialog) -> None:
@@ -862,6 +1503,40 @@ def test_the_keyboard_stays_where_it_was_when_a_list_is_drawn_again(dialog: Dial
     dialog.page.keyboard.press("Escape")
     dialog.page.wait_for_selector("#ctxMenu", state="hidden")
     assert dialog.page.is_visible("#mbPanel")
+
+
+def test_the_keyboard_is_never_on_nothing_after_a_button_that_goes_away(dialog: Dialog) -> None:
+    """A bar took the place of the Download that was pressed, and the memory buttons were hidden for
+    a moment whenever the list was drawn again. The next Tab began at the top of the page."""
+    page = dialog.page
+    size = "hf.co/acme/Tiny-GGUF:Q4_K_M"
+    at = "(document.activeElement.closest('[data-row]')||document.activeElement).dataset.row"
+    dialog.open("Hf")
+    page.click("#mbList .mb-row:has-text('Tiny')")
+    page.focus("#mbQuants [data-pull]")
+    dialog.says[PULL] = dialog.says[PULLS] = {"pulls": [pull(size, total=GB, completed=GB // 2)]}
+    page.keyboard.press("Enter")
+    sync_api.expect(page.locator("#mbQuants [role=progressbar]")).to_be_visible()
+    assert page.evaluate(at) == size
+    dialog.says[INSTALLED] = {"available": True, "models": [model(size)]}
+    dialog.says[PULLS] = {"pulls": [pull(size, "done")]}
+    sync_api.expect(page.locator("#mbQuants [data-use]")).to_be_focused(timeout=8000)
+
+    # A row that is a button itself keeps the focus too, and its place in the order of Tab.
+    page.focus("#mbList .mb-row:has-text('Tiny')")
+    page.evaluate("mbRenderHfList()")
+    sync_api.expect(page.locator("#mbList .mb-row:has-text('Tiny')")).to_be_focused()
+    assert page.evaluate("document.activeElement.tabIndex") == 0
+
+    row = {"name": "llama3.2:3b", "state": "loaded", "size": 2 * GB, "error": ""}
+    dialog.says[LOADED] = {"available": True, "ollama": "running", "big": False, "models": [row]}
+    dialog.says[INSTALLED] = {"available": True, "models": [model("llama3.2:3b")]}
+    page.evaluate("mbSelectTab('installed'); mbRefreshInstalled(); memPoll()")
+    unload = page.locator('#mbList [data-mem="llama3.2:3b"]')
+    sync_api.expect(unload).to_have_text("Unload")
+    unload.focus()
+    page.evaluate("mbRenderInstalled()")
+    sync_api.expect(unload).to_be_focused()
 
 
 def test_the_sizes_that_do_not_suit_this_computer_are_folded_away(dialog: Dialog) -> None:
@@ -883,7 +1558,7 @@ def test_the_sizes_that_do_not_suit_this_computer_are_folded_away(dialog: Dialog
 # -- before there is a model ------------------------------------------------------------
 
 
-def _without_a_model(dialog: Dialog) -> None:
+def _without_a_model(dialog: Dialog, shows: str = "#firstModel [data-pull]") -> None:
     """The first screen of somebody who has no model yet."""
 
     def bootstrap(route: Any) -> None:
@@ -905,7 +1580,7 @@ def _without_a_model(dialog: Dialog) -> None:
         {"model": "qwen3:4b", "role": "fast", "caps": [], "fit": "good", "size": 3 * GB},
     ]
     dialog.page.reload()
-    dialog.page.wait_for_selector("#firstModel [data-pull]")
+    dialog.page.wait_for_selector(shows)
 
 
 def test_a_first_model_is_one_click_away_and_the_first_message_can_wait_for_it(
@@ -920,16 +1595,18 @@ def test_a_first_model_is_one_click_away_and_the_first_message_can_wait_for_it(
 
     row = pull("qwen3:30b", total=19 * GB, completed=2 * GB, status="Downloading…")
     dialog.says[PULL] = dialog.says[PULLS] = {"pulls": [row]}
+    dialog.hold(PULL)
     page.click("#firstModel [data-pull]")
     page.wait_for_selector("#firstModel .mb-bar")
-    assert (
-        PULL,
-        {"model": "qwen3:30b", "label": "Qwen3 30B", "anyway": False, "setup": False},
-    ) in (dialog.asked)
-    # The next thing to do is to write, so that is where the keyboard is.
+    # The next thing to do is to write, so that is where the keyboard is, before the gateway has said
+    # a word. It was on Cancel until then, and the first space bar stopped the download.
     page.keyboard.type("Hello there")
     page.keyboard.press("Enter")
     assert "Sent when Qwen3 30B is ready" in page.inner_text("#queueBox")
+    dialog.wait_held(PULL)
+    dialog.let_go(PULL)
+    asked = {"model": "qwen3:30b", "label": "Qwen3 30B", "anyway": False, "setup": False}
+    assert [a for a in dialog.asked if a[0].startswith(PULL) and a[0] != PULLS] == [(PULL, asked)]
 
     sent: list[str] = []
 
@@ -949,6 +1626,158 @@ def test_a_first_model_is_one_click_away_and_the_first_message_can_wait_for_it(
     assert page.inner_text("#msName") == "Qwen3 30B"
 
 
+def test_a_double_click_is_one_click(dialog: Dialog) -> None:
+    """Many people double-click everything. Cancel had taken the place of Download by the second click,
+    so the first model never began to arrive."""
+    _without_a_model(dialog)
+    page = dialog.page
+    row = pull("qwen3:30b", total=19 * GB, completed=GB // 2, status="Downloading…")
+    dialog.says[PULL] = {"pulls": [row]}
+    dialog.says["/api/models/pull/cancel"] = {"pulls": []}
+
+    def pressed() -> list[str]:
+        page.wait_for_timeout(200)
+        return [path.rpartition("/")[2] for path, _ in dialog.asked if path.startswith(PULL + "/")]
+
+    dialog.says[PULLS] = {"pulls": [row]}
+    page.locator("#firstModel [data-pull]").click(click_count=3)  # nor does a third press
+    page.wait_for_selector("#firstModel [data-cancel]")
+    assert pressed() == []
+    page.keyboard.type("Hi there")  # and the second one didn't take the keyboard to Cancel either
+    assert pressed() == []
+    assert page.input_value("#input") == "Hi there"
+    # The same with a download that failed, where Cancel comes in the place of "Try again".
+    dialog.says[PULLS] = {"pulls": [{**row, "state": "error", "can_retry": True}]}
+    again = page.locator("#firstModel").get_by_role("button", name="Try again")
+    again.focus()
+    dialog.says[PULLS] = {"pulls": [row]}
+    page.keyboard.press("Enter")
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#firstModel [data-cancel]")
+    assert pressed() == []
+
+    # Two clicks with a moment between them are two.
+    cancel = page.locator("#firstModel [data-cancel]")
+    cancel.click()
+    dialog.until(lambda: pressed() == ["cancel"], "the download that was cancelled")
+    # A menu doesn't open and close, and a window that opened over the button keeps the keyboard.
+    page.locator("#modelSwitch").dblclick()
+    page.wait_for_timeout(100)
+    assert page.locator("#modelMenu").is_visible()
+    page.locator("#sidebarModelsBtn").dblclick()
+    page.wait_for_timeout(100)
+    assert page.locator("#modelsModal").is_visible()
+    assert page.evaluate("document.activeElement.closest('#modelsModal') !== null")
+
+
+def _press(page: Any, spot: dict, times: int = 1) -> None:
+    """A real mouse on *spot*, pressing the same place *times* times, whatever is there by then."""
+    x, y = spot["x"] + spot["width"] / 2, spot["y"] + spot["height"] / 2
+    page.mouse.move(x, y)
+    for n in range(1, times + 1):
+        page.mouse.down(click_count=n)
+        page.mouse.up(click_count=n)
+        page.wait_for_timeout(60)
+
+
+def test_a_double_click_on_delete_does_not_answer_the_question_too(dialog: Dialog) -> None:
+    """In a tall, narrow window the question's Delete comes up under the menu's. Both say "Delete",
+    so the second click counted, and a model of 36 GB was gone without anybody having been asked."""
+    page = dialog.page
+    dialog.open("Installed")
+    page.click("#mbList [data-dots]")
+    page.click("#ctxMenu [data-do=delete]")
+    yes = page.locator("#confirmOk").bounding_box()
+    page.click("#confirmCancel")
+    page.click("#mbList [data-dots]")
+    item = page.locator("#ctxMenu [data-do=delete]")
+    at = item.bounding_box()
+    page.evaluate(
+        """([x, y]) => { const m = document.querySelector('#ctxMenu');
+          m.style.left = m.offsetLeft + x + 'px'; m.style.top = m.offsetTop + y + 'px'; }""",
+        [yes["x"] - at["x"], yes["y"] - at["y"]],
+    )
+    _press(page, {**item.bounding_box(), "width": yes["width"]}, 2)
+    assert page.locator("#confirmModal").is_visible()
+    assert not [path for path, _ in dialog.asked if path.endswith("/delete")]
+
+
+def test_a_double_click_puts_one_download_away_and_not_the_next(dialog: Dialog) -> None:
+    """The rows move up when one is gone, so the second click hit the cross of the next one."""
+    rows = [pull(n, "error", error="It didn’t arrive.") for n in ("qwen3:4b", "qwen3:8b", "a:1b")]
+    dialog.says[PULLS] = {"pulls": rows}
+
+    def dismiss(asked: dict) -> dict:
+        dialog.says[PULLS] = {
+            "pulls": [r for r in dialog.says[PULLS]["pulls"] if r["model"] != asked["model"]]
+        }
+        return dialog.says[PULLS]
+
+    dialog.says[PULL + "/dismiss"] = dismiss
+    dialog.open()
+    cross = dialog.page.locator("#mbDownloads [data-dismiss]").nth(1)
+    _press(dialog.page, cross.bounding_box(), 2)
+    dialog.page.wait_for_timeout(200)
+    assert [r["model"] for r in dialog.says[PULLS]["pulls"]] == ["qwen3:4b", "a:1b"]
+
+
+def test_a_press_counts_when_the_list_is_drawn_again_under_it(dialog: Dialog) -> None:
+    """A poll drew the list between press and release: the browser drops such a click, and the one
+    pressed right after it was taken for the second half of a double click."""
+    page = dialog.page
+    dialog.says["/api/model"] = {"model": "llama3.2:3b"}
+    dialog.says[LOAD] = {"models": []}
+    dialog.open("Installed")
+    use = page.locator("#mbList [data-use]").bounding_box()
+    page.mouse.move(use["x"] + use["width"] / 2, use["y"] + use["height"] / 2)
+    page.mouse.down()
+    page.evaluate("mbRenderInstalled()")
+    page.mouse.up()
+    dialog.wait_for_request("/api/model")
+    # A press that slides off its button is still none, and neither is one whose row is gone.
+    dialog.says["/api/model"] = 500
+    dialog.open("Installed")
+    del dialog.asked[:]
+    dots = page.locator("#mbList [data-dots]").bounding_box()
+    page.mouse.move(dots["x"] + 5, dots["y"] + 5)
+    page.mouse.down()
+    page.evaluate("mb.installed=[]; mbRenderInstalled()")
+    page.mouse.up()
+    page.wait_for_timeout(100)
+    assert not page.locator("#ctxMenu").is_visible()
+
+
+def test_what_is_typed_in_the_window_looks_for_a_model(dialog: Dialog) -> None:
+    """It went nowhere after a click on anything but the search box, and a space in it pressed the
+    button that had the keyboard: the three dots, and then the first thing in their menu."""
+    page = dialog.page
+    dialog.open("Installed")
+    page.click("#mbList [data-dots]")
+    page.keyboard.press("Escape")
+    page.keyboard.type("llama 3")
+    assert page.input_value("#mbSearch") == "llama 3"
+    assert not page.locator("#ctxMenu").is_visible()
+    # A model that was opened covers no letters either: they are the next search.
+    page.click("#mbTabLib")
+    page.click("#mbList .mb-row")
+    page.keyboard.type("gem")
+    dialog.until(lambda: dialog.rows() == ["Gemma 3"], "the search for what was typed")
+
+
+def test_a_switch_pressed_twice_is_switched_once(dialog: Dialog) -> None:
+    """On and off again within a double click: it looked as if the switch didn't work."""
+    page = dialog.page
+    page.evaluate("openSettings('general')")
+    switch = page.locator("#prefStarters")
+    was = switch.is_checked()
+    _press(page, page.locator("label:has(#prefStarters)").bounding_box(), 2)
+    assert switch.is_checked() is not was
+    # What is folded away opens, and doesn't close again.
+    page.evaluate("openSettings('tuning')")
+    _press(page, page.locator("#tnMore > summary").bounding_box(), 2)
+    assert page.evaluate("document.querySelector('#tnMore').open")
+
+
 def test_a_first_download_that_failed_says_why_and_can_be_tried_again(dialog: Dialog) -> None:
     _without_a_model(dialog)
     page = dialog.page
@@ -962,3 +1791,105 @@ def test_a_first_download_that_failed_says_why_and_can_be_tried_again(dialog: Di
     dialog.says["/api/models/pull/dismiss"] = dialog.says[PULLS] = {"pulls": []}
     page.click("#firstModel [data-dismiss]")
     page.wait_for_selector("#firstModel .first-card [data-pull]")
+
+
+AWAY = {"available": False, "ollama": "stopped", "big": False, "models": []}
+
+
+def test_the_first_screen_goes_on_when_ollama_is_there(dialog: Dialog) -> None:
+    """ "Ollama isn't running" with its button stayed after the button had started it."""
+    running = dialog.says[LOADED]
+    dialog.says[LOADED] = {**AWAY, "problem": ""}
+    _without_a_model(dialog, "#firstModel [data-ollama-start]")
+    page = dialog.page
+    assert "Ollama isn’t running" in page.inner_text("#firstModel")
+
+    dialog.says[LOADED] = running
+    page.route("**/api/ollama/start", lambda route: route.fulfill(json={"ok": True}))
+    page.click("#firstModel [data-ollama-start]")
+
+    page.wait_for_selector("#firstModel [data-pull]")
+    assert "Qwen3 30B" in page.inner_text("#firstModel")
+
+
+def test_a_download_without_ollama_leads_to_ollama(dialog: Dialog) -> None:
+    """Somebody without Ollama pressed Download, and read "Your model is on its way" over a row that
+    told them to open an Ollama they didn't have. "Try now" beside it could do nothing."""
+    missing = "Ollama isn't installed on this computer."
+    row = pull(
+        "qwen3:30b",
+        status=f"{missing} The download starts by itself once it is.",
+        waiting=True,
+        ollama="stopped",
+        problem=missing,
+    )
+    dialog.says[LOADED] = {**AWAY, "problem": missing}
+    dialog.says[PULLS] = {"pulls": [row]}
+    _without_a_model(dialog, "#firstModel .mb-dl")
+    page = dialog.page
+    assert page.inner_text(".j-empty-title") == "Ollama isn’t installed yet"
+    assert "it is free" in page.inner_text(".j-empty-sub")
+    buttons = page.locator("#firstModel button")
+    assert buttons.all_inner_texts() == ["Get Ollama", "Cancel"]
+    page.route("https://ollama.com/**", lambda route: route.abort())
+    with page.expect_popup():
+        page.click("#firstModel [data-ollama-get]")
+    # Installed, and not started yet; then it is there, and the row goes on by itself.
+    isnt = "Ollama isn't running. If it doesn't start by itself, open it."
+    dialog.says[PULLS] = {"pulls": [{**row, "status": isnt, "problem": ""}]}
+    dialog.until(lambda: buttons.all_inner_texts() == ["Start Ollama", "Cancel"], "its start")
+    going = {"status": "Downloading…", "waiting": False, "ollama": "", "problem": ""}
+    dialog.says[PULLS] = {"pulls": [{**row, **going, "total": 19 * GB, "completed": GB}]}
+    dialog.until(lambda: buttons.all_inner_texts() == ["Cancel"], "the download")
+    assert page.inner_text(".j-empty-title") == "Your model is on its way"
+
+
+@pytest.mark.parametrize(
+    ("problem", "title", "button"),
+    [
+        ("Ollama isn't installed on this computer.", "Ollama isn’t installed yet", "Get Ollama"),
+        (
+            "Ollama can't be reached at http://nas:11434. Check that it is running there, then try again.",
+            "Ollama can’t be reached",
+            "Change the address",
+        ),
+        (
+            "Ollama isn't running. Start its service with: sudo systemctl start ollama",
+            "Ollama isn’t running",
+            "",
+        ),
+    ],
+)
+def test_start_ollama_is_offered_only_where_it_can_be_started(
+    dialog: Dialog, problem: str, title: str, button: str
+) -> None:
+    """Without Ollama on the computer the first screen had one button, "Start Ollama", and it
+    answered that Ollama isn't installed."""
+    dialog.says[LOADED] = {**AWAY, "problem": problem}
+    _without_a_model(dialog, "#firstModel .first-card strong")
+    page = dialog.page
+    dialog.until(lambda: title in page.inner_text("#firstModel"), title)
+    assert page.locator("#firstModel button").all_inner_texts() == ([button] if button else [])
+    assert problem.split(" ")[-1] in page.inner_text("#firstModel") or "installed" in problem
+
+    dialog.says[INSTALLED] = {"available": False, "reason": "", "models": []}
+    dialog.open("Installed")
+    page.wait_for_selector(f"#mbList .mb-empty:has-text('{title}')")
+    assert page.locator("#mbList button").all_inner_texts() == ([button] if button else [])
+    page.keyboard.press("Escape")
+
+    page.click("#modelSwitch")
+    strip = page.locator("#modelMenu [data-ollama-off]")
+    dialog.until(lambda: strip.locator("button:visible").count() == bool(button), "its button")
+    if button == "Change the address":
+        strip.locator("button:visible").click()
+        page.wait_for_selector("#setOllamaHost:focus")
+    elif button:
+        # For the context, not for the page: the link opens a page of its own, which went to
+        # ollama.com for real.
+        page.context.route(
+            "https://ollama.com/**", lambda route: route.fulfill(body=f"at {route.request.url}")
+        )
+        with page.expect_popup() as opened:
+            strip.locator("button:visible").click()
+        assert "at https://ollama.com/download" in opened.value.inner_text("body")

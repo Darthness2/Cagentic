@@ -106,17 +106,21 @@ class Errand(Call):
         self.model = model
         self._busy = busy
         self._ready = ready
-        self._made_way = False
+        self._ways = 0  # how often it has made way
+        # How often that was when this thread's request began. Several can be under way at once.
+        self._began = threading.local()
 
     def make_way(self) -> None:
         with self._lock:
-            self._made_way = True
+            self._ways += 1
             self._cut()
 
     def connected(self, sock: Any) -> None:
         super().connected(sock)
-        if self._made_way:
-            self._cut()
+        with self._lock:
+            if self._ways != getattr(self._began, "ways", self._ways):
+                _shut(sock)  # it came while we were connecting
+                self._sockets.discard(sock)
 
     def post(self, url: str, **kwargs: Any) -> requests.Response:
         return self._when_free(lambda: super(Errand, self).post(url, **kwargs))
@@ -126,9 +130,10 @@ class Errand(Call):
 
     def _when_free(self, ask: Callable[[], requests.Response]) -> requests.Response:
         while True:
-            self._made_way = False
-            while self._busy() and not self.wait(0.1):
-                pass
+            while True:
+                self._began.ways = ways = self._ways  # before the look: who comes after it cuts
+                if not self._busy() or self.wait(0.1):
+                    break
             if not self.ended and not self._ready():
                 self.hang_up()
             try:
@@ -136,7 +141,7 @@ class Errand(Call):
                 response.content  # all of it, a stream too: from here on it can't be asked again
                 return response
             except requests.RequestException:
-                if self.ended or not self._made_way:
+                if self.ended or self._ways == ways:
                     raise
 
 

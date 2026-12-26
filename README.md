@@ -111,7 +111,10 @@ the Chrome extension's side panel, a browser tab at `http://localhost:8700`, and
 - **Windows, no Python needed:** download `Cagentic-Setup-<version>.exe` from
   the [releases](https://github.com/Darthness2/Cagentic/releases) (or the
   `cagentic-windows` artifact of the latest *Desktop* workflow run) and run it.
-  It installs for your user only, so it never asks for an administrator.
+  It installs for your user only, so it never asks for an administrator. The
+  installer isn't signed with a certificate Windows knows yet, so Windows may
+  say that it protected your PC: click **More info**, then **Run anyway**.
+  In-app updates don't ask that.
 - **Mac, no Python needed:** download `Cagentic-<version>-mac-apple-silicon.dmg`
   (M1 or later) or `…-mac-intel.dmg` from the releases, open it and drag
   Cagentic to Applications. The app isn't signed by Apple yet, so the first
@@ -141,13 +144,13 @@ Linux desktop without a tray, closing the window quits. If the app won't start,
 its log is `~/.config/cagentic/logs/desktop.log`.
 
 The installed app updates itself, on Windows and on a Mac. It checks GitHub for a new release
-when it opens and every six hours; when there is one, a card in the corner says
+when it opens and every six hours; when there is one, a card in the window says
 **Cagentic 0.2.0 is available** with an **Update and restart** button, which
 downloads the installer (on a Mac, the new app), checks it, installs it and
 reopens Cagentic. A Mac app can only replace itself from the Applications folder
-of an account that can write there; otherwise the card links to the download. **Later** hides the card until the next version; Settings →
-Updates and the tray menu both have **Check for updates**. The installer isn't code-signed, so each release
-is signed with the project's own key instead, and the app runs nothing that
+of an account that can write there; otherwise the card links to the download. **Remind me later** puts it
+off for three days; Settings → Updates and the tray menu both have **Check for updates**. The installer isn't
+code-signed, so each release is signed with the project's own key instead, and the app runs nothing that
 doesn't carry that signature. Releasing is in
 [`packaging/release/README.md`](packaging/release/README.md).
 
@@ -276,7 +279,7 @@ Cagentic launches each server as a subprocess on first use and keeps a long-live
 | `/notes` | list saved notes |
 | `/note <name>` | show one note |
 | `/remind` | list active reminders |
-| `/remind add <text>` | add one (use `text @ in 2h` for time) |
+| `/remind add <text>` | add one (`text @ in 2h` or `text @ tomorrow 9am` rings then) |
 | `/remind done <id>` | mark done |
 | `/remind delete <id>` | delete |
 | `/remind all` | include completed reminders |
@@ -322,14 +325,16 @@ Cagentic launches each server as a subprocess on first use and keeps a long-live
 | `/plan on\|off` | read-only mode |
 | `/effort low\|medium\|high` | how hard the model works per turn |
 | `/todo [add <text>\|done <n>\|clear]` | manage the per-session todo list |
-| `/yolo [on\|off]` | toggle auto-approve for tool calls |
+| `/yolo [on\|off]` | act without asking first |
 
 ### System
 | | |
 |---|---|
 | `/diag` | model / workspace / tools / MCP / data status |
 | `/model [name]`, `/models` | switch / list models |
-| `/host [url]` | switch Ollama host |
+| `/pull [name]` | download a model, or see which suit this computer |
+| `/load [name]`, `/unload [name]` | put a model in memory before the first message / free the memory it takes up |
+| `/host [address]` | show or change where Ollama runs |
 | `/config`, `/set <key> <value>` | view / edit saved config |
 | `/login github` | save a GitHub PAT using a hidden prompt |
 | `/login openai` | save an OpenAI API key using a hidden prompt |
@@ -366,20 +371,21 @@ Just point Cagentic at the file — *"summarize ~/Downloads/lease.pdf"* or *"wha
 
 ## Controlling your browser
 
-Cagentic ships with a companion Chrome extension (in the `extension/` folder). Once it's loaded, the assistant can see and act in your real browser — read the page you're on, open tabs, follow links, fill in forms.
+Cagentic comes with a companion extension for Chrome (Edge and other browsers built on Chromium take it as well). Once it's added, the assistant can see and act in your real browser, signed in as you are there: read the page you're on, open tabs, follow links, fill in forms.
 
-**How it works:** Cagentic runs a tiny HTTP server bound to `127.0.0.1`. The extension long-polls it for commands, runs them with Chrome's own APIs, and posts results back. Nothing is exposed beyond localhost, and every action that changes anything (open/navigate/click/fill/eval/close) asks for your approval first — only reads (`browser_read`, `browser_tabs`) go through unprompted.
-
-**Install the extension** (one time):
+**Connect Chrome** (one time): switch on **Browser** under Settings > Tools in the app, or run `/browser` in the terminal. Both show these steps with the folder to use, and tell you when it worked:
 
 1. Open `chrome://extensions`
-2. Turn on **Developer mode** (top-right)
-3. Click **Load unpacked** and select the `extension/` folder in this repo
-4. That's it — the extension connects automatically whenever Cagentic is running
+2. Switch on **Developer mode**, and leave it on
+3. Press **Load unpacked** and choose the folder that Cagentic shows
 
-Run `/browser` in the REPL any time to check the connection or get the exact folder path. Then just ask: *"what's on this page?"*, *"open my email"*, *"click the login button"*, *"fill the search box with "weekend trips" and submit"*.
+The folder is a copy of the extension in Cagentic's settings folder, with its key already in it. It connects by itself whenever Cagentic is running, and is updated along with Cagentic. In the terminal, `/groups enable browser` gives the model the browser tools, which are off at first.
 
-Browser tools include `browser_status`, `browser_tabs`, `browser_read`, `browser_open`, `browser_navigate`, `browser_click`, `browser_fill`, `browser_screenshot`, `browser_links`, `browser_download`, `browser_eval`, and `browser_close`. The bridge port is configurable (`browser.port` in config, default `8765`); set the matching port in the extension's popup if you change it.
+Then just ask: *"what's on this page?"*, *"open my email"*, *"click the login button"*, *"fill the search box with "weekend trips" and submit"*. The extension's button in Chrome shows whether it is connected and what it did last, lets you block sites, and opens a **side panel** with your chat beside the page: **Add page** there puts the page, or what you selected on it, into your message.
+
+**How it works:** Cagentic runs a tiny HTTP server bound to `127.0.0.1`. The extension long-polls it for commands, runs them with Chrome's own APIs, and posts results back. Nothing is exposed beyond localhost, and every action that changes anything (open/navigate/click/fill/eval/close) asks for your approval first; only reads (`browser_read`, `browser_tabs`) go through unprompted. The app and any terminals you have open share one browser: it goes to whichever you asked last.
+
+Browser tools include `browser_status`, `browser_tabs`, `browser_read`, `browser_open`, `browser_navigate`, `browser_click`, `browser_fill`, `browser_screenshot`, `browser_links`, `browser_download`, `browser_eval`, and `browser_close`. The bridge's port is `browser.port` in the config (default `8765`). When another program has it, Cagentic takes a free one, and the extension finds it by itself.
 
 ## The gateway — the desktop app
 
@@ -484,7 +490,7 @@ Routines do something by themselves at set times. Ask for one in a chat: "every 
 - One that needs the internet gets web search and web pages *instead of* all that. It is shown nothing of yours, because a page it reads could tell it to send that somewhere. Creating one always asks you first.
 - On a local model it waits until nothing was said for three minutes, and a message you send while it runs goes first. If it can't run (Ollama isn't up yet), it is tried again for twenty minutes, and then you are told why. One that was missed because Cagentic was closed runs once when it is back, as long as that is nearer than its next time.
 
-Cagentic also tells you about reminders when they are due, events 15 minutes before they start, events that overlap, and goals in the last week before their date. Each comes once: as a notification of your system (macOS, Linux via `notify-send`, and Windows toasts through the built-in Windows PowerShell, shown under its name), and at the bell in the window, which is there as long as something waits. Both the watching and the system notifications can be switched off in **Settings > Notifications**.
+Cagentic also tells you about reminders when they are due, events 15 minutes before they start, events that overlap, and goals in the last week before their date. Each comes once: as a notification of your system (on Linux via `notify-send`; on Windows a click on it opens Cagentic), and at the bell in the window, which is there as long as something waits. In the desktop app you also hear it when a reply stands still until you allow or answer something and you are in another window. Both the watching and the system notifications can be switched off in **Settings > Notifications**.
 
 The frontend is shipped as package assets rather than embedded in Python. API chat requests may include a saved session `id`; those sessions run through isolated actors with separate engines, message buffers, workspace boundaries, repository defaults, and locks.
 

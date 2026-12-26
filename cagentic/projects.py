@@ -129,7 +129,7 @@ def list_all() -> list[dict]:
         # `or`, not a default: a null in one record (edited by hand, cut off by a full disk) kept
         # the whole app from opening.
         chats = data.get("chats") or []
-        updated_at = data.get("updated_at")
+        updated_at, created_at = data.get("updated_at"), data.get("created_at")
         out.append(
             {
                 "id": data["id"],
@@ -138,6 +138,7 @@ def list_all() -> list[dict]:
                 "system_prompt": data.get("system_prompt") or "",
                 "context": data.get("context") or "",
                 "updated_at": updated_at if isinstance(updated_at, (int, float)) else 0,
+                "created_at": created_at if isinstance(created_at, (int, float)) else 0,
                 "chat_count": len(chats),
                 "chats": chats,
             }
@@ -175,10 +176,15 @@ def rename(project_id: str, name: str) -> dict | None:
     return proj
 
 
-def update_config(project_id: str, system_prompt: str = "", context: str = "") -> dict | None:
+def update_config(
+    project_id: str, system_prompt: str = "", context: str = "", name: str = ""
+) -> dict | None:
+    """Save what the project's settings hold. Without a *name* it keeps the one it has."""
     proj = load(project_id)
     if proj is None:
         return None
+    if name.strip():
+        proj["name"] = name.strip()
     proj["system_prompt"] = system_prompt
     proj["context"] = context
     save(proj)

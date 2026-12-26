@@ -16,8 +16,8 @@ async function connection() {
   }
   try {
     const file = await fetch(chrome.runtime.getURL("connection.json"), { cache: "no-store" });
-    const { port, token } = await file.json();
-    if (token) return { port: port || DEFAULT_PORT, token, browser, byFile: true };
+    const told = await file.json(); // port, usual, token, and page: where the app's page is
+    if (told.token) return { ...told, browser, byFile: true };
   } catch (e) { /* no such file */ }
   return { port: saved.port || DEFAULT_PORT, token: saved.token || "", browser, byFile: false };
 }
@@ -26,6 +26,9 @@ async function connection() {
 function ask(to, path, body) {
   return fetch(`http://127.0.0.1:${to.port}${path}`, {
     method: body === undefined ? "GET" : "POST",
+    // Otherwise Chrome writes each answer into its cache, with the text that is to be typed into
+    // a form, and holds a poll back until it is done with the one before to the same address.
+    cache: "no-store",
     headers: {
       "Content-Type": "application/json",
       "X-Cagentic-Token": to.token,
@@ -34,4 +37,16 @@ function ask(to, path, body) {
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+}
+
+// Asks the Cagentic that called this browser last. When that was one in a terminal which has been
+// closed, the app is still there on the usual port. Leaves the port that answered in `to`.
+async function askWhoeverIsThere(to, path) {
+  try {
+    return await ask(to, path);
+  } catch (e) {
+    if (!to.usual || to.usual === to.port) throw e;
+    to.port = to.usual;
+    return ask(to, path);
+  }
 }

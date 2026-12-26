@@ -29,6 +29,8 @@ class Storyteller:
 
     A message with "write" in it asks for a file first, one with "ask" for a colour."""
 
+    host = "http://127.0.0.1:1"
+
     def __init__(self) -> None:
         self._gates: dict[str, threading.Event] = {}
         self.asked: list[str] = []
@@ -210,6 +212,7 @@ def test_a_question_waits_for_the_next_window(model, window):
     page.wait_for_selector(".ask-box .ask-input")
     page.close()
     page = window()
+    page.wait_for_selector(".ask-box:not(.fresh)")  # a card that has just come takes no answer
     page.fill(".ask-box .ask-input", "Blue")
     page.press(".ask-box .ask-input", "Enter")
     page.reload()

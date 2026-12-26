@@ -252,6 +252,18 @@ def test_ci_builds_and_self_tests_both_kinds_of_mac():
     assert "Contents/MacOS/Cagentic --self-test" in workflow
 
 
+def test_a_busy_disk_image_is_made_again(tmp_path, monkeypatch):
+    # "hdiutil: create failed - Resource busy" ended the Intel build and, with it, a release.
+    build = _load(ROOT / "packaging" / "macos" / "build.py", "cagentic_mac_build")
+    results, ran, slept = [1, 1, 0], [], []
+    monkeypatch.setattr(build.subprocess, "check_call", lambda cmd: ran.append(cmd[0]))
+    monkeypatch.setattr(build.subprocess, "call", lambda cmd: ran.append(cmd[0]) or results.pop(0))
+    monkeypatch.setattr(build.time, "sleep", slept.append)
+    monkeypatch.setattr(build.Path, "symlink_to", lambda *_a, **_k: None)  # Windows asks for more
+    build.make_dmg(tmp_path / "Cagentic.app", tmp_path / "Cagentic.dmg")
+    assert ran == ["ditto", "hdiutil", "hdiutil", "hdiutil"] and len(slept) == 2
+
+
 def test_the_menu_bar_glyph_ships():
     assert desktop._asset_path("menubar.png").is_file()
 
@@ -340,10 +352,15 @@ class _WindowStub:
         self.url = url
 
 
-@pytest.mark.parametrize(("platform", "allowed"), [("darwin", True), ("win32", False)])
-def test_only_the_mac_window_lets_pywebview_eval(tmp_path, monkeypatch, platform, allowed) -> None:
+@pytest.mark.parametrize(
+    ("platform", "allowed"), [("darwin", True), ("linux", True), ("win32", False)]
+)
+def test_pywebview_may_eval_where_the_window_needs_it(
+    tmp_path, monkeypatch, platform, allowed
+) -> None:
     # A 0.5.0 Mac app never offered 0.6.0: WKWebView held pywebview's eval() to the page's
-    # "script-src 'self'", so the update card and Settings > Updates were never added.
+    # "script-src 'self'", so the update card and Settings > Updates were never added. The Linux
+    # window had the same: no update card, no question before quitting, and dead buttons.
     app = desktop.DesktopApp(tmp_path / "desktop.log")
     monkeypatch.setattr(desktop.sys, "platform", platform)
     monkeypatch.setattr(desktop.time, "sleep", lambda _s: None)

@@ -91,10 +91,22 @@ def _ensure_venv() -> None:
             )
 
 
-def _reexec_in_venv() -> None:
-    """Re-run this script using the venv Python (replaces current process)."""
-    venv_py = _venv_python()
-    os.execv(str(venv_py), [str(venv_py)] + sys.argv)
+def _reexec_in_venv() -> int:
+    """Re-run this script using the venv Python, in place of this process where that exists.
+
+    On Windows os.execv() starts a second process and ends this one: the shell showed its
+    prompt again and took every other key meant for Cagentic. It also joins the arguments with
+    spaces, so a folder like "C:\\Users\\Ada Lovelace" could not be started from at all.
+    """
+    command = [str(_venv_python()), *sys.argv]
+    if os.name != "nt":
+        os.execv(command[0], command)
+    child = subprocess.Popen(command)
+    while True:
+        try:
+            return child.wait()
+        except KeyboardInterrupt:
+            pass  # Ctrl-C reaches both, and what it means is up to the other one
 
 
 # ---------------------------------------------------------------------------
@@ -166,8 +178,7 @@ def main() -> int:
     # --- venv gate ---
     if not _in_project_venv():
         _ensure_venv()
-        _reexec_in_venv()
-        # _reexec_in_venv() replaces the process; we never reach here.
+        return _reexec_in_venv()
 
     args = sys.argv[1:]
 

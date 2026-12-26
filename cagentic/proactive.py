@@ -5,7 +5,8 @@ day's overview, so two reminders were "2 overdue deadlines" with the text of the
 minutes in "starts in 14 min" made a new one every minute, and all of them came again at midnight.
 
 A notice stays in the list until it is dealt with. One about a reminder goes away by itself when
-that reminder is done, deleted or set to another time.
+that reminder is done, deleted or set to another time, and until then it is mentioned again once each
+morning.
 """
 
 from __future__ import annotations
@@ -403,6 +404,35 @@ def scan(
     return created
 
 
+def still_open(now: float) -> list[dict]:
+    """Reminders that rang on another day and that nobody has dealt with, once each morning.
+
+    What was missed is easily forgotten behind a bell. One that comes back anyway needs no second
+    voice, and one whose notice was put away stays silent.
+    """
+    today = datetime.fromtimestamp(now)
+    waiting = {r.id for r in reminders.list_all() if not r.repeat}
+    if today.hour < when.MORNING or not waiting:
+        return []
+    again: list[dict] = []
+
+    def once_more(stored: str | None) -> list[tuple[str, str, float]]:
+        item = json.loads(stored) if stored else {}
+        told = datetime.fromtimestamp(float(item.get("told") or item.get("created_at") or now))
+        if told.date() >= today.date() or _still_true(item, now) is None:
+            return []
+        item |= {"told": now, "read": False, "updated_at": now}
+        since = when.say(float(item["at"]), now)
+        again.append({**item, "body": f"Still open. It was due {since}."})
+        return [(str(item["id"]), json.dumps(item, ensure_ascii=False), now)]
+
+    for item in list_notifications(include_dismissed=True, limit=200):
+        if item.get("kind") == "reminder" and item.get("ref") in waiting:
+            # In one step, so that the app and the terminal don't both say it.
+            storage.edit(_NS, str(item["id"]), once_more)
+    return sorted(again, key=lambda item: float(item["at"]))
+
+
 def next_moment(now: float) -> float:
     """When there is something to say again: a reminder for 9:00 came up to a minute later."""
     moments = [r.due_at for r in reminders.list_all() if r.due_at and r.due_at > now]
@@ -411,7 +441,7 @@ def next_moment(now: float) -> float:
     return min((at for at in moments if at > now), default=now + 3600)
 
 
-def _together(created: list[dict]) -> dict:
+def together(created: list[dict]) -> dict:
     """One message for many: after a week away nobody wants twelve of them in a row."""
     names = [str(item["title"]) for item in created]
     rest = f" and {len(names) - 3} more" if len(names) > 3 else ""
@@ -424,6 +454,8 @@ def _together(created: list[dict]) -> dict:
 #   from an id with no Start-menu shortcut behind it is silently dropped on
 #   Windows 10/11, and registering one means writing a shortcut; borrowing
 #   PowerShell's means the toast says "Windows PowerShell" but actually shows.
+#   The app has a better way (`DesktopApp.announce`), and this for when there
+#   is no tray icon to show it.
 # * Title and body travel in environment variables and become XML text nodes
 #   inside the script, never spliced into the command line — they come from
 #   inbox items and model output, i.e. other people's text.
@@ -460,9 +492,20 @@ def _windows_toast_command() -> list[str]:
     ]
 
 
+# A title gets one line, and is cut off wherever that ends.
+_ONE_LINE = 48
+
+
+def on_screen(item: dict) -> tuple[str, str]:
+    """The title and the text for a message of the system, in which nothing gets lost."""
+    title, body = str(item.get("title") or "Cagentic"), plain(str(item.get("body") or ""))
+    if len(title) > _ONE_LINE:
+        title, body = str(item.get("kind") or "Cagentic").capitalize(), f"{title}\n{body}"
+    return title, _beginning(body, 500)
+
+
 def _desktop_notify(item: dict) -> None:
-    title = str(item.get("title") or "Cagentic")[:120]
-    body = plain(str(item.get("body") or ""))[:500]
+    title, body = on_screen(item)
     try:
         if sys.platform == "darwin":
             # It comes from "Script Editor", so the name of the app has to be in the text.
@@ -506,6 +549,11 @@ def _desktop_notify(item: dict) -> None:
         _log.debug("desktop notification delivery failed", exc_info=True)
 
 
+def announce(created: list[dict]) -> None:
+    for item in created if len(created) <= 3 else [together(created)]:
+        _desktop_notify(item)
+
+
 # A routine that fails is tried again for so long before anyone is told: Ollama may still be
 # starting, or a game may have the memory. A model that was deleted doesn't come back by itself.
 PATIENCE = 20 * 60
@@ -544,6 +592,10 @@ class ProactiveMonitor:
         self.browser_connected = browser_connected or (lambda: False)
         self.on_notification = on_notification
         self.on_routine = on_routine
+        # The app's window replaces these two. It knows whether somebody is looking at it.
+        self.in_front: Callable[[], bool] = lambda: False
+        self.announce: Callable[[list[dict]], None] = announce
+        self.for_the_page: set[str] = set()  # what the system hasn't shown, so that the page does
         # Routines that are being tried again: since when, when last, and what is in the way.
         self.failing: dict[str, tuple[float, float, str]] = {}
         self._stop = threading.Event()
@@ -589,13 +641,21 @@ class ProactiveMonitor:
 
     def look(self) -> list[dict]:
         """Say what is due now."""
-        created = scan(self.config)
-        if self.desktop_notifications and created:
-            for item in created if len(created) <= 3 else [_together(created)]:
-                _desktop_notify(item)
+        now = time.time()
+        created = scan(self.config, now=now) + still_open(now)
+        self._announce(created)
         for item in created:
             self._tell(item)
         return created
+
+    def _announce(self, created: list[dict]) -> None:
+        """Have the system show them, or leave it to the page that the person is looking at."""
+        if not created:
+            return
+        if self.desktop_notifications and not self.in_front():
+            self.announce(created)
+        else:
+            self.for_the_page.update(str(item["id"]) for item in created)
 
     def _tell(self, item: dict) -> None:
         if self.on_notification:
@@ -658,8 +718,7 @@ class ProactiveMonitor:
 
     def _show(self, notice: dict | None) -> None:
         if notice:
-            if self.desktop_notifications:
-                _desktop_notify(notice)
+            self._announce([notice])
             self._tell(notice)
 
     def _run(self, stop: threading.Event) -> None:

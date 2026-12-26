@@ -27,7 +27,6 @@ from cagentic.prompt import (
     _safe_for_history,
     _toolbar_text,
 )
-from cagentic.providers import resolve_model_selector
 from cagentic.state import AppState
 from cagentic.tools import all_tool_schemas, t_write_file
 
@@ -71,14 +70,12 @@ class _MCPStub:
 
 class _BrowserStub:
     error = None
-    port = 8765
-    token = "stub-token"
 
-    def is_connected(self) -> bool:
+    def connect(self) -> bool:
         return False
 
-    def auth_failing(self, window: float = 90.0) -> bool:
-        return False
+    def how_to_connect(self) -> dict:
+        return {"connected": False, "note": "", "folder": "/somewhere/extension"}
 
 
 class _ScriptedPrompt:
@@ -141,23 +138,13 @@ def _gateway(tmp_path, monkeypatch, *, client=None, cfg=None) -> Gateway:
     return Gateway(agent, cfg if cfg is not None else {}, port=18990)
 
 
-def test_model_selector_accepts_number_unique_fragment_and_multiple_terms():
-    models = ["llama3.2:3b", "qwen3.8:8b", "qwen3.8:27b"]
-    assert resolve_model_selector("3", models)[0] == "qwen3.8:27b"
-    assert resolve_model_selector("27b", models)[0] == "qwen3.8:27b"
-    assert resolve_model_selector("qwen 27b", models)[0] == "qwen3.8:27b"
-
-
-def test_model_selector_refuses_to_guess_when_fragment_is_ambiguous():
-    models = ["qwen3.8:8b", "qwen3.8:27b"]
-    resolved, matches = resolve_model_selector("qwen", models)
-    assert resolved is None
-    assert matches == models
-
-
 def test_terminal_model_command_resolves_short_words(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    agent = Agent(_ModelClient(), "llama3.2:3b", tmp_path, stream=True)
+    there = _ModelClient()
+    monkeypatch.setattr(
+        cli.OllamaClient, "list_models_detailed", lambda _self: there.list_models_detailed()
+    )
+    agent = Agent(there, "llama3.2:3b", tmp_path, stream=True)
     activated: list[str] = []
 
     def activate(target, _cfg, model):
@@ -292,6 +279,9 @@ def test_a_skill_loaded_by_hand_reaches_the_model(tmp_path, monkeypatch, capsys)
     saved: list[dict] = []
     monkeypatch.setattr(cli.sessions, "save", lambda session, **_: saved.append(session))
     monkeypatch.setattr(
+        cli.terminal_models.Engines, "get_ready", lambda *_: 0
+    )  # there is no Ollama
+    monkeypatch.setattr(
         cli, "Prompt", lambda: _ScriptedPrompt("/skill Review", "look at my change", "/quit")
     )
 
@@ -303,17 +293,6 @@ def test_a_skill_loaded_by_hand_reaches_the_model(tmp_path, monkeypatch, capsys)
     messages = agent.engine.messages
     assert cli.sessions.derive_title(messages) == "look at my change"
     assert cli.sessions.spoken(messages) == [("user", "look at my change"), ("assistant", "ok")]
-
-
-def test_gateway_model_commands_use_the_same_numbered_selector(tmp_path, monkeypatch):
-    gateway = _gateway(tmp_path, monkeypatch, client=_ModelClient())
-    monkeypatch.setattr(gateway, "set_model", lambda model: {"model": model})
-
-    listed = gateway.handle_cmd("models")
-    assert "3. qwen3.8:27b" in listed["text"]
-    selected = gateway.handle_cmd("model", "3")
-    assert selected["ok"] is True
-    assert selected["model"] == "qwen3.8:27b"
 
 
 @pytest.mark.parametrize(
@@ -363,7 +342,7 @@ def test_every_command_supports_short_help(path, capsys):
 
 def test_root_without_a_mode_starts_the_interactive_repl(monkeypatch):
     seen: list[cli.RuntimeOptions] = []
-    monkeypatch.setattr(cli, "_run_runtime", lambda options: seen.append(options) or 0)
+    monkeypatch.setattr(cli, "_run_terminal", lambda options: seen.append(options) or 0)
     assert cli.main([]) == 0
     assert seen[0].mode == "chat"
     assert seen[0].prompt is None
@@ -397,7 +376,7 @@ def test_runtime_failures_remain_machine_readable(monkeypatch, capsys):
         cli.ui.error("provider unavailable; start it and retry")
         return 1
 
-    monkeypatch.setattr(cli, "_run_runtime", fail)
+    monkeypatch.setattr(cli, "_run_terminal", fail)
     assert cli.main(["-p", "hello", "--json"]) == 1
     captured = capsys.readouterr()
     payload = json.loads(captured.out)
@@ -567,8 +546,10 @@ def test_setup_dry_run_does_not_save(monkeypatch, capsys):
 
 
 def test_public_setup_flag_runs_the_guided_wizard(tmp_path, monkeypatch):
-    answers = iter(["test-model", "Alex", str(tmp_path), "n"])
+    answers = iter(["Alex", str(tmp_path)])
     saved: list[dict] = []
+    chosen = cli.model_choice.Model("test-model", "test-model")
+    monkeypatch.setattr(cli.model_choice, "choose", lambda *_args, **_kwargs: chosen)
     monkeypatch.setattr(cli.config, "load", lambda: {})
     monkeypatch.setattr(cli.config, "save", lambda cfg: saved.append(copy.deepcopy(cfg)))
     monkeypatch.setattr(cli.ui, "input_prompt", lambda *_args, **_kwargs: next(answers))
@@ -858,11 +839,13 @@ def test_clear_persists_the_empty_conversation(tmp_path, monkeypatch):
     )
     saved: list[dict] = []
     monkeypatch.setattr(cli.sessions, "save", lambda data, **_: saved.append(dict(data)))
-    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/clear", "/quit"))
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/clear", "/clear", "/quit"))
+    answers = iter(["", "y"])
+    monkeypatch.setattr(cli.ui, "input_prompt", lambda *_a, **_k: next(answers))
 
     assert cli.repl(agent, {}) == 0
-    assert saved
-    assert saved[-1]["messages"] == []
+    # Only after a yes: the saved chat is emptied as well, and nothing brings it back.
+    assert [len(chat["messages"]) for chat in saved] == [0]
 
 
 def test_tools_command_uses_grouped_renderer(tmp_path, monkeypatch):
@@ -1218,6 +1201,38 @@ def test_show_widget_emits_a_widget_event_to_the_web_ui(tmp_path, monkeypatch):
     assert emitted == [("widget", {"type": "stats", "title": "Build", "data": {"items": []}})]
 
 
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"type": "pie", "title": "Votes", "data": {"labels": ["Yes", "No"], "values": [3, 1]}},
+        {"type": "donut", "title": "Votes", "data": '{"labels": ["Yes", "No"], "values": [3, 1]}'},
+        {"type": "Pie Chart", "title": "Votes", "labels": ["Yes", "No"], "values": [3, 1]},
+    ],
+)
+def test_a_widget_call_is_taken_the_way_small_models_write_it(tmp_path, monkeypatch, call):
+    """The last two came back as errors, and a slow model had to write the whole call again."""
+    from cagentic.gateway import _tool_details
+
+    gateway = _gateway(tmp_path, monkeypatch)
+    emitted: list[tuple[str, dict]] = []
+    gateway._active_emit = lambda kind, data: emitted.append((kind, data))
+    asked = {"function": {"name": "show_widget", "arguments": call}}
+    result = [
+        event.data
+        for event in gateway.engine.executor._run_one(("show_widget", call, "assistant"))
+        if event.kind == "tool_result"
+    ][0]
+    assert result["ok"] is True
+    shown = {"type": "pie", "title": "Votes", "data": {"labels": ["Yes", "No"], "values": [3, 1]}}
+    assert emitted == [("widget", shown)]
+    # The same card when the chat is opened again.
+    saved = [
+        {"role": "assistant", "content": "", "tool_calls": [asked]},
+        {"role": "tool", "name": "show_widget", "content": "OK: displayed pie widget 'Votes'"},
+    ]
+    assert _tool_details([asked], saved, 1)[0]["widget"] == shown
+
+
 def test_no_phone_tools_remain_in_the_registry():
     """The iOS backend is gone; nothing should re-introduce a phone tool
     without also rebuilding the client bridge that used to execute it."""
@@ -1257,6 +1272,42 @@ def test_tool_support_keys_allow_provider_and_dotted_model_names():
     assert cfg["models"]["anthropic:claude.5"]["tools_supported"] is False
 
 
+def test_source_runner_on_windows_waits_and_keeps_every_argument_whole(monkeypatch, tmp_path):
+    """The shell had its prompt back while Cagentic ran, and both read what was typed."""
+    folder = tmp_path / "Ada Lovelace"
+    folder.mkdir()
+    script, seen = folder / "run.py", folder / "seen.txt"
+    script.write_text(
+        "import sys, pathlib\n"
+        "pathlib.Path(sys.argv[1]).write_text('|'.join(sys.argv[1:]))\n"
+        "sys.exit(7)\n"
+    )
+    monkeypatch.setattr(source_runner, "_venv_python", lambda: sys.executable)
+    monkeypatch.setattr(source_runner.os, "execv", lambda *_a: pytest.fail("ends this process"))
+    monkeypatch.setattr(sys, "argv", [str(script), str(seen), "-p", "two words"])
+    with monkeypatch.context() as on_windows:
+        on_windows.setattr(source_runner.os, "name", "nt")
+        assert source_runner._reexec_in_venv() == 7
+    assert seen.read_text() == f"{seen}|-p|two words"
+
+
+def test_source_runner_leaves_ctrl_c_to_cagentic(monkeypatch):
+    class Running:
+        presses = 2
+
+        def wait(self) -> int:
+            if self.presses:
+                self.presses -= 1
+                raise KeyboardInterrupt
+            return 0
+
+    monkeypatch.setattr(source_runner.subprocess, "Popen", lambda _command: Running())
+    monkeypatch.setattr(source_runner, "_venv_python", lambda: sys.executable)
+    with monkeypatch.context() as on_windows:
+        on_windows.setattr(source_runner.os, "name", "nt")
+        assert source_runner._reexec_in_venv() == 0
+
+
 def test_source_runner_install_only_does_not_launch(monkeypatch):
     monkeypatch.setattr(source_runner, "_in_project_venv", lambda: True)
     monkeypatch.setattr(source_runner, "_install_deps", lambda: True)
@@ -1275,7 +1326,7 @@ def test_source_runner_install_only_does_not_launch(monkeypatch):
 )
 def test_cli_yolo_has_an_explicit_safe_override(flag, expected, monkeypatch):
     seen: list[cli.RuntimeOptions] = []
-    monkeypatch.setattr(cli, "_run_runtime", lambda options: seen.append(options) or 0)
+    monkeypatch.setattr(cli, "_run_terminal", lambda options: seen.append(options) or 0)
     assert cli.main(flag) == 0
     assert seen[0].yolo is expected
 
@@ -1411,6 +1462,36 @@ def test_rules_are_saved_and_removed_from_the_terminal(tmp_path, monkeypatch, ca
     assert "usage:" not in capsys.readouterr().out
 
 
+def test_rules_are_listed_in_words_and_removed_by_their_number(tmp_path, monkeypatch, capsys):
+    """After a "never" the list was empty, a rule for no tool was saved and did nothing, and one
+    could only be removed by typing it once more."""
+    (tmp_path / ".cagentic").mkdir()
+    (tmp_path / ".cagentic" / "settings.json").write_text(
+        '{"permissions": {"deny": ["run_bash(rm *)"]}}', encoding="utf-8"
+    )
+    agent = _agent(tmp_path, monkeypatch)
+    agent.state.update(permissions={"write_file": "never", "run_bash(echo *)": "always"})
+    cfg: dict = {}
+    monkeypatch.setattr(cli.config, "save", lambda _c: None)
+
+    def said(*lines: str) -> str:
+        monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt(*lines, "/quit"))
+        capsys.readouterr()
+        assert cli.repl(agent, cfg) == 0
+        return " ".join(capsys.readouterr().out.split())
+
+    shown = said("/rules")
+    assert "Runs without asking 1 echo … run_bash(echo *) · until you quit" in shown
+    assert "Never runs 2 write a file write_file · until you quit 3 rm … run_bash(rm *)" in shown
+
+    assert "no tool called 'git status'" in said("/rules allow git status")
+    assert not cfg.get("permissions")
+    said("/rules remove 2")
+    assert agent.state.permissions == {"run_bash(echo *)": "always"}
+    assert "in its .cagentic folder" in said("/rules remove 2")
+    assert "no such rule: 7" in said("/rules remove 7")
+
+
 _AGENTS_MD = "# Demo\n\nRun the tests:\n\n```\npytest -q\n```\n\nKeep functions short."
 
 
@@ -1511,7 +1592,7 @@ def test_gateway_config_write_failure_is_a_command_error(tmp_path, monkeypatch):
         "save",
         lambda _cfg: (_ for _ in ()).throw(OSError("disk full")),
     )
-    result = gateway.handle_cmd("yolo", "on")
+    result = gateway.handle_cmd("yolo", "off")
     assert result["ok"] is False
     assert result["text"].startswith("Not saved (disk full)")
 
@@ -1580,6 +1661,9 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
         "/whoami": "/whoami",
         "/model": "/model",
         "/models": "/models",
+        "/pull": "/pull ../nothing",
+        "/load": "/load openai:nothing",
+        "/unload": "/unload openai:nothing",
         "/host": "/host",
         "/stream": "/stream on",
         "/config": "/config",
@@ -1598,6 +1682,7 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
     # which is the path this smoke test is here to check.
     (tmp_path / "AGENTS.md").write_text("# already here\n", encoding="utf-8")
 
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
     monkeypatch.setattr(cli.config, "save", lambda _cfg: None)
     monkeypatch.setattr(cli.sessions, "save", lambda _session, **_: None)
@@ -1626,12 +1711,13 @@ def test_terminal_command_aliases_have_safe_smoke_paths(tmp_path, monkeypatch, c
     assert "learning from chats is on" in out and "unknown command" not in out
 
 
-def test_exit_command_is_removed_and_quit_is_the_only_leave_command(tmp_path, monkeypatch, capsys):
+def test_exit_leaves_too_and_the_catalog_lists_quit_once(tmp_path, monkeypatch, capsys):
+    """It was unknown, and the hint for it was "Did you mean /set?"."""
     agent = _agent(tmp_path, monkeypatch)
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
-    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/exit", "/quit"))
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/exit"))
     assert cli.repl(agent, {}) == 0
-    assert "unknown command: /exit" in capsys.readouterr().out
+    assert "unknown command" not in capsys.readouterr().out
     catalog = {name for _section, entries in COMMAND_GROUPS for name, _args, _hint in entries}
     assert "/exit" not in catalog
     assert "/quit" in catalog

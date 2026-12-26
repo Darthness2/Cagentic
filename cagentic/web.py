@@ -1,11 +1,13 @@
 """What the assistant gets from the web: one page (`fetch`) and a search (`search`).
 
-Both answer with one text for the model. A failure begins with "ERROR:" and says in a sentence what
-happened and what to do instead, because the person reads it too, in the row under the reply.
+Both answer with one text for the model. A failure begins with "ERROR:" and says in one line what
+happened, which the person reads too, in the row under the reply. What the model can do instead
+stands on the next line (`WebError`).
 
 - A page may send its reader on to another address, so every hop is checked again: a public one
   must not lead to this computer or the home network (`_check`).
-- Every wait has an end, also with a server that sends one letter a second (`_within`).
+- Every wait has an end, also with a server that sends one letter a second (`_within`) and in a
+  network that doesn't know where any site is (`_find`). Stop ends all of them.
 - https is checked against what this computer trusts, not only against the list `requests` brings
   along. Antivirus programs, schools and offices read https on its way with a certificate of their
   own, which they add to Windows. Every browser takes it, and here no page and no search worked.
@@ -31,6 +33,7 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
+from urllib.request import url2pathname
 
 import requests
 import urllib3
@@ -43,10 +46,74 @@ logger = logging.getLogger(__name__)
 
 
 class WebError(Exception):
-    """Why there is nothing to read, in words for the model and for the person."""
+    """Why there is nothing to read: a line for the person, and one with a way on for the model."""
+
+    def __init__(self, what: str, instead: str = "") -> None:
+        super().__init__(f"{what}\n{instead}" if instead else what)
+
+
+_SAY_SO = "Nothing was read: tell the person so, and don't answer as if it had been."
 
 
 # ------------------------------------------------------------- addresses ----
+
+# How long a name is looked up before we ask whether any other can be found.
+_PATIENCE = 4.0
+
+
+class _Lookup:
+    """Where a site is, asked on a thread of its own.
+
+    The system finds that out, and nothing can interrupt it: without internet Windows takes ten
+    seconds and more over one name. Stop had to wait for that, and in a search twice.
+    """
+
+    def __init__(self, host: str) -> None:
+        self.found: list[str] = []
+        self._done = threading.Event()
+        threading.Thread(target=self._ask, args=(host,), daemon=True, name="web-lookup").start()
+
+    def _ask(self, host: str) -> None:
+        try:
+            self.found = [str(info[4][0]) for info in socket.getaddrinfo(host, None)]
+        except (OSError, UnicodeError) as exc:
+            logger.info("web: could not resolve %r: %s", host, exc)
+        finally:
+            self._done.set()
+
+    def wait(self) -> list[str]:
+        """What has been found, after `_PATIENCE` at the latest and at once after Stop."""
+        until = time.monotonic() + _PATIENCE
+        while not self._done.wait(0.05):
+            if hang_up.stopped() or time.monotonic() > until:
+                break
+        return self.found
+
+
+class _Unfound(WebError):
+    """Nobody knows where the site is, because there is none or because we are `offline`."""
+
+    def __init__(self, host: str, offline: bool) -> None:
+        self.offline = offline
+        if offline:
+            super().__init__(f"can't reach {host}. Is this computer online?", _SAY_SO)
+        else:
+            super().__init__(f"there is no site called {host}.", "web_search finds the right one.")
+
+
+def _find(host: str) -> list[str]:
+    """The addresses of `host`. "No such site, or this computer is offline" left it to the person
+    to find out which, so another one is looked up as well when this one can't be found."""
+    lookup = _Lookup(host)
+    found, online = lookup.wait(), True
+    if not found and not hang_up.stopped():
+        online = bool(_Lookup("www.bing.com").wait())
+        found = lookup.wait() if online else lookup.found
+    if found:
+        return found
+    if hang_up.stopped():
+        raise WebError(f"looking for {host} was stopped.")
+    raise _Unfound(host, offline=not online)
 
 
 def _ip_is_blocked(ip: str) -> bool:
@@ -85,23 +152,26 @@ def _check(url: str) -> None:
         raise WebError(f"web_fetch opens web pages only, not {url}.")
     if not host:
         raise WebError(f"{url} is not a web address.")
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except (OSError, UnicodeError) as exc:
-        logger.info("web: could not resolve %r: %s", host, exc)
+    if blocked := next((ip for ip in _find(host) if _ip_is_blocked(ip)), ""):
+        # A name that leads home is a surprise: a hotel's sign-in page, or a filter for adverts.
+        which = host if host == blocked else f"{host} is {blocked}"
         raise WebError(
-            f"could not find {host}. Either there is no such site, or this computer is offline. "
-            "web_search finds the right address."
-        ) from None
-    if any(_ip_is_blocked(str(info[4][0])) for info in infos):
-        raise WebError(
-            f"web_fetch doesn't open addresses on this computer or in the home network ({host}). "
-            "For those, use run_bash with curl and network=true, which asks the person first."
+            f"web_fetch doesn't open addresses on this computer or in the home network ({which}).",
+            "For those, use run_bash with curl and network=true, which asks the person first.",
         )
 
 
 _LINK_RX = re.compile(r"\[[^\]]*\]\(\s*<?([^\s>)]+)[^)]*\)")
 _LOCAL_RX = re.compile(r"file:|[a-z]:[\\/]|[\\/~](?!/)", re.IGNORECASE)
+
+
+def _file_path(url: str) -> str:
+    if url[:5].lower() != "file:":
+        return url
+    parts = urlsplit(url)
+    # "file://C:/notes.txt" is one slash short, and often written.
+    drive = f"/{parts.netloc}" if parts.netloc.endswith(":") else ""
+    return url2pathname(drive + parts.path)
 
 
 def address(typed: str) -> str:
@@ -112,7 +182,9 @@ def address(typed: str) -> str:
         url = link.group(1)
     url = url.strip("<>\"'` \t\r\n")
     if _LOCAL_RX.match(url):
-        raise WebError(f"{url} is a file on this computer. read_file reads those.")
+        raise WebError(
+            f"{url} is a file on this computer.", f"read_file opens it: path={_file_path(url)}"
+        )
     if url.startswith("//"):
         url = "https:" + url
     if not re.match(r"[a-z][a-z0-9+.-]*://", url, re.IGNORECASE):
@@ -121,7 +193,7 @@ def address(typed: str) -> str:
         url = "https://" + url
     host = (urlsplit(url).hostname or "") if "[" not in url else "ip"
     if not host or re.search(r"\s", url) or ("." not in host and host not in ("ip", "localhost")):
-        raise WebError(f'"{typed}" is not a web address. web_search finds one.')
+        raise WebError(f'"{typed}" is not a web address.', "web_search finds one.")
     return url
 
 
@@ -191,31 +263,33 @@ def describe_request_error(exc: Exception, url: str) -> str:
         # Overwhelmingly a corporate/school TLS-inspecting proxy, not a real
         # attack — and there is a supported switch for it, so say so.
         return (
-            f"ERROR: TLS certificate verification failed for {host or url}. "
-            "This usually means a network appliance (corporate/school proxy, or "
-            "some antivirus) is intercepting HTTPS with its own certificate. "
-            "Do NOT retry this URL as-is — either install that proxy's root "
-            "certificate, or the user can run `/set insecure_ssl true` to skip "
-            "verification for this session (which weakens transport security)."
+            f"ERROR: the certificate of {host or url} was not accepted, so nothing was opened. "
+            "This usually means that an antivirus program or the network of an office or a school "
+            "is intercepting HTTPS with a certificate of its own. Do NOT retry this URL as-is: "
+            "the person can install that certificate on this computer, or run "
+            "`/set insecure_ssl true`, which switches the check off and makes every connection "
+            "less safe."
         )
     if isinstance(exc, requests.exceptions.ConnectTimeout):
-        return f"ERROR: timed out connecting to {host or url}. The host may be down or blocked."
+        return f"ERROR: {host or url} doesn't answer. It may be down, or this network blocks it."
     if isinstance(exc, requests.exceptions.ReadTimeout):
-        return f"ERROR: {host or url} accepted the connection but sent no response in time."
+        return f"ERROR: {host or url} took too long to answer. It may be busy: try again later."
     if isinstance(exc, requests.exceptions.TooManyRedirects):
         return f"ERROR: too many redirects from {host or url}."
     if isinstance(exc, requests.exceptions.ProxyError):
-        return f"ERROR: the configured HTTP proxy refused the request to {host or url}."
+        return (
+            f"ERROR: the proxy this computer goes online through didn't let us reach {host or url}."
+        )
     if isinstance(exc, requests.exceptions.ConnectionError):
         lowered = text.lower()
         if any(
             sign in lowered
             for sign in ("name or service not known", "nodename nor servname", "nameresolution")
         ):
-            return f"ERROR: could not resolve {host or url} — check the address or your DNS."
+            return f"ERROR: can't reach {host or url}. Is this computer online?"
         if "connection refused" in lowered:
             return f"ERROR: {host or url} refused the connection."
-        return f"ERROR: could not reach {host or url} — no network route, or the host is offline."
+        return f"ERROR: can't reach {host or url}. It may be down, or this computer is offline."
     # Anything else: one line of the underlying message, never the traceback.
     first = text.splitlines()[0] if text else exc.__class__.__name__
     return f"ERROR: fetch failed for {host or url}: {_one_line(first)}"
@@ -317,7 +391,7 @@ def _received(response: requests.Response, url: str, call: hang_up.Call) -> _Got
     ending = _DOCUMENTS.get(name) or (_ending(response, url) if name in _ANY_KIND else "")
     ok = response.status_code < 400
     if ok and not (ending or name in _ANY_KIND or _TEXT_KIND_RX.match(name)):
-        raise WebError(_not_text(name, size, url))
+        raise _not_text(name, size, url)
     most = _MOST_OF_A_FILE if ending in documents.SUPPORTED else _MOST_OF_A_PAGE
     if ok and ending in documents.SUPPORTED and size > most:
         raise WebError(f"this file is {fmt_bytes(size)}, more than web_fetch reads ({url}).")
@@ -336,7 +410,9 @@ def _received(response: requests.Response, url: str, call: hang_up.Call) -> _Got
                 note = f"This is the beginning: the page is larger than {fmt_bytes(most)}."
                 break
         else:
-            if size > len(data) and "Content-Encoding" not in response.headers:
+            if call.ended:  # on a Mac our own end of the connection reads like the page's
+                note = _TOO_SLOW
+            elif size > len(data) and "Content-Encoding" not in response.headers:
                 note = _BROKEN_OFF
     except requests.RequestException as exc:
         # What has come is worth more than an error: articles stand at the beginning of a page,
@@ -351,7 +427,7 @@ def _received(response: requests.Response, url: str, call: hang_up.Call) -> _Got
     elif not ending:
         kind = _sniffed(bytes(data[:2048]), name)
     if not kind:
-        raise WebError(_not_text(name, size or len(data), url))
+        raise _not_text(name, size or len(data), url)
     return _Got(url, kind, bytes(data), declared, response.status_code, response.headers, note)
 
 
@@ -400,7 +476,7 @@ def _cannot_unpack() -> frozenset[str]:
     return frozenset({"br", "zstd", "compress", "x-compress"} - set(ACCEPT_ENCODING.split(",")))
 
 
-def _not_text(name: str, size: int, url: str) -> str:
+def _not_text(name: str, size: int, url: str) -> WebError:
     what = {
         "image": "a picture",
         "video": "a video",
@@ -409,9 +485,9 @@ def _not_text(name: str, size: int, url: str) -> str:
     }.get(name.split("/")[0], "a file that can't be read as text")
     # Which name a server gives a file says little to anyone: "application/octet-stream".
     about = f"{name}, {fmt_bytes(size)}" if size else name
-    return (
-        f"this address is {what} ({about or 'no text'}), and web_fetch reads text only. To save it "
-        f"on the computer, use run_bash with network=true: curl -L -O {url}"
+    return WebError(
+        f"this address is {what} ({about or 'no text'}), and web_fetch reads text only.",
+        f"To save it on the computer, use run_bash with network=true: curl -L -O {url}",
     )
 
 
@@ -471,7 +547,26 @@ def fetch(
 
 def in_the_browser(page: dict, *, view: str, part: int, room: int) -> str:
     """The same for a page that is open in the person's browser, as extension/page.js took it."""
-    everything = view == "everything"
+    return _shown(_open_there(page, view == "everything"), part, room)
+
+
+def as_file(page: dict) -> tuple[str, str]:
+    """That page as a file to go with a message: its name, and what is in it. When something is
+    selected on the page, that is what is meant."""
+    selected = str(page.get("selection") or "").strip()
+    title, url = _one_line(str(page.get("title") or ""), 80), str(page.get("url") or "")
+    if selected:
+        text = (
+            f"{title or _host(url)}\n{url}\n\n[The part of the page that is selected]\n{selected}"
+        )
+    else:
+        read = _open_there(page, everything=False)
+        text = f"{read.head}\n\n{read.text}"
+    # What stands before a slash would be taken for a folder: "AC/DC" came as "DC".
+    return re.sub(r"[\\/]+", "-", title or _host(url) or "Page") + ".md", text + "\n"
+
+
+def _open_there(page: dict, everything: bool) -> _Read:
     url = str(page.get("url") or "")
     read = web_text.read(str(page.get("html") or ""), url, everything=everything)
     text = read.text
@@ -485,8 +580,7 @@ def in_the_browser(page: dict, *, view: str, part: int, room: int) -> str:
     head = f"{_one_line(read.title) or _host(url)}\n{url}"
     if read.published:
         head += f"\nPublished {read.published}"
-    notes = () if read.whole else (_LEFT_OUT,)
-    return _shown(_Read(head, text, notes, time.monotonic()), part, room)
+    return _Read(head, text, () if read.whole else (_LEFT_OUT,), time.monotonic())
 
 
 def _open(url: str, view: str, verify: bool, browser: bool, plain: bool) -> _Read:
@@ -499,24 +593,26 @@ def _open(url: str, view: str, verify: bool, browser: bool, plain: bool) -> _Rea
                 break
             got = _download(page.leads_to, verify)
             page = _page(got, view)
-    except WebError:
+    except WebError as exc:
         # Whoever left out "https://" may have meant a site that never had it.
-        if plain and url.startswith("https://") and "://" not in url[8:]:
+        again = plain and url.startswith("https://") and "://" not in url[8:]
+        if again and not isinstance(exc, _Unfound) and not hang_up.stopped():
             with contextlib.suppress(WebError):
                 return _open("http://" + url[8:], view, verify, browser, plain=False)
         raise
     if got.status >= 400 or _wants_a_person(got, page):
-        raise WebError(_refused(got, page, browser))
+        raise _refused(got, page, browser)
     if page is None:
         return _of_file(got)
     if page.empty == "script" and len(page.text) < 100:
-        about = f" It says about itself: {_one_line(page.about, 300)}" if page.about else ""
+        about = f"It says about itself: {_one_line(page.about, 300)}\n" if page.about else ""
         raise WebError(
-            f"{_one_line(page.title) or _host(got.url)} only shows its text once JavaScript has "
-            f"run, which web_fetch doesn't do.{about} {_elsewhere(browser)}"
+            f"{_one_line(page.title) or _host(got.url)} only shows its text in a browser "
+            "(it needs JavaScript).",
+            about + _elsewhere(browser),
         )
     if not page.text:
-        raise WebError(f"there is no text on this page ({got.url}). {_elsewhere(browser)}")
+        raise WebError(f"there is no text on this page ({got.url}).", _elsewhere(browser))
     notes = [got.note] if got.note else []
     if page.empty == "script":
         notes.append(f"The page needs JavaScript to show the rest. {_elsewhere(browser)}")
@@ -640,29 +736,30 @@ def _elsewhere(browser: bool) -> str:
     return "Look for the same thing on another page with web_search."
 
 
-def _refused(got: _Got, page: web_text.Page | None, browser: bool) -> str:
+def _refused(got: _Got, page: web_text.Page | None, browser: bool) -> WebError:
     host, status = _host(got.url), got.status
     if _wants_a_person(got, page) or status == 403:
         code = f" ({status})" if status >= 400 else ""
-        return f"{host} doesn't let programs read this page{code}. {_elsewhere(browser)}"
+        return WebError(f"{host} doesn't let programs read this page{code}.", _elsewhere(browser))
     if status in (401, 407):
-        return f"{host} shows this page only to people who are signed in ({status}). " + (
-            "browser_open can show it if the person is." if browser else _elsewhere(browser)
+        return WebError(
+            f"{host} shows this page only to people who are signed in ({status}).",
+            "browser_open can show it if the person is." if browser else _elsewhere(browser),
         )
+    instead = "Try later, or another page."
     if status in (404, 410):
-        said = f"{host} has no page at this address ({status}). web_search finds the right one."
+        said = f"{host} has no page at this address ({status})."
+        instead = "web_search finds the right one."
     elif status == 429:
-        said = f"{host} gets too many requests at the moment (429). Try later, or another page."
+        said = f"{host} gets too many requests at the moment (429)."
     elif status >= 500:
-        said = (
-            f"{host} has a problem of its own at the moment ({status}). Try later, or another page."
-        )
+        said = f"{host} has a problem of its own at the moment ({status})."
     else:
-        said = f"{host} refused the request ({status})."
+        said, instead = f"{host} refused the request ({status}).", ""
     if page is None and got.kind == "text":  # an interface that says what it didn't like
         answer = _one_line(web_text.decode(got.data, got.content_type), 500)
-        said += f" It says: {answer}" if answer else ""
-    return said
+        instead = f"It says: {answer}\n{instead}".strip() if answer else instead
+    return WebError(said, instead)
 
 
 # ---------------------------------------------------------------- search ----
@@ -692,6 +789,10 @@ _REST_SECONDS = 600.0
 _ddg_rests_until = 0.0
 
 
+_DDG_ROBOT = "DuckDuckGo takes this app for a robot"
+_LOOKED_UP = "Nothing was looked up: tell the person so, and don't answer as if it had been."
+
+
 class Hit(NamedTuple):
     title: str
     url: str
@@ -704,7 +805,13 @@ def search(query: str, limit: int = 10, verify: bool = True) -> str:
     asked = _tidy_query(query)
     if not asked:
         return "ERROR: query must not be empty"
-    limit = max(1, min(limit, 20))
+    try:
+        return _searched(asked, max(1, min(limit, 20)), verify)
+    except WebError as exc:
+        return f"ERROR: {exc}"
+
+
+def _searched(asked: str, limit: int, verify: bool) -> str:
     hits, source, failures = _ask_engines(asked, limit, verify)
     note = ""
     if not hits and len(failures) < 2 and (plain := _loosened(asked)) != asked:
@@ -720,10 +827,10 @@ def search(query: str, limit: int = 10, verify: bool = True) -> str:
         return f"{head}\n{note}\n{rows}" if note else f"{head}\n{rows}"
     if len(failures) < 2:
         return f"(no results for {asked}; try fewer or other words)"
-    return (
-        f"ERROR: the web search isn't working right now ({'; '.join(failures)}). Nothing was "
-        "looked up: tell the person so, and don't answer as if it had been. Do not immediately "
-        "retry the same search. If you know the address of a page, web_fetch can open it."
+    raise WebError(
+        "the web search isn't working right now. It usually does again after a few minutes.",
+        f"{', and '.join(failures)}. {_LOOKED_UP} Do not immediately retry the same search. If "
+        "you know the address of a page, web_fetch can open it.",
     )
 
 
@@ -755,10 +862,12 @@ def _ask_engines(query: str, limit: int, verify: bool) -> tuple[list[Hit], str, 
             return hits, "DuckDuckGo", []
         if failure:
             failures.append(failure)
-        if "bot check" in failure:
+        if failure == _DDG_ROBOT:
             _ddg_rests_until = time.monotonic() + _REST_SECONDS
+        if hang_up.stopped():
+            raise WebError("the search was stopped.")
     else:
-        failures.append("DuckDuckGo returned a bot check a few minutes ago")
+        failures.append(_DDG_ROBOT)
     hits, failure = _search_bing_rss(query, verify)
     if hits and _off_topic(query, hits):
         logger.warning("web_search: Bing answered %r with other things", query)
@@ -799,10 +908,31 @@ def _unwrap(href: str) -> str:
     return target or href
 
 
+def _reach(url: str) -> None:
+    """Find an engine before asking it, see `_Lookup`. A proxy does that by itself."""
+    if not requests.utils.select_proxy(url, requests.utils.get_environ_proxies(url)):
+        _find(_host(url))
+
+
+def _no_answer(engine: str, exc: Exception, slow: bool) -> str:
+    """Why an engine said nothing, in words for a person. The log file has the details: "could not
+    resolve html.duckduckgo.com — check the address or your DNS" was what an answer quoted."""
+    if isinstance(exc, _Unfound) and exc.offline:
+        raise WebError(
+            "this computer seems to be offline, so nothing was looked up.",
+            "Tell the person so, and don't answer as if it had been.",
+        )
+    logger.warning("web_search: the request to %s failed", engine, exc_info=exc)
+    if slow or isinstance(exc, requests.exceptions.Timeout):
+        return f"{engine} took too long to answer"
+    return f"{engine} can't be reached"
+
+
 def _search_ddg(query: str, verify: bool) -> tuple[list[Hit], str]:
     """What DuckDuckGo's page without scripts finds, or why there is nothing."""
     try:
-        with _within(_SEARCH_SECONDS, verify) as (session, _):
+        with _within(_SEARCH_SECONDS, verify) as (session, call):
+            _reach(_DDG_ENDPOINT)
             r = session.request(
                 "POST",
                 _DDG_ENDPOINT,
@@ -816,17 +946,17 @@ def _search_ddg(query: str, verify: bool) -> tuple[list[Hit], str]:
                 timeout=15,
                 verify=verify,
             )
-    except requests.RequestException as e:
-        logger.warning("web_search: DuckDuckGo request failed", exc_info=True)
-        return [], describe_request_error(e, _DDG_ENDPOINT).removeprefix("ERROR: ")
+    except (requests.RequestException, _Unfound) as exc:
+        return [], _no_answer("DuckDuckGo", exc, call.ended)
 
     # What counts is what stands on it: a page with results is one whatever its status.
     if hits := _ddg_hits(r.text):
         return hits, ""
     if _SEARCH_CHALLENGE_RX.search(r.text):
-        return [], f"DuckDuckGo returned a bot check (HTTP {r.status_code})"
+        logger.warning("web_search: DuckDuckGo returned a bot check (HTTP %s)", r.status_code)
+        return [], _DDG_ROBOT
     if r.status_code != 200:
-        return [], f"DuckDuckGo returned HTTP {r.status_code}"
+        return [], f"DuckDuckGo turned the search away ({r.status_code})"
     if not re.search(r"\bno\s+results", r.text, re.IGNORECASE):
         logger.warning("web_search: no results and no word about it on DuckDuckGo's page")
         return [], "DuckDuckGo's page has changed and can't be read"
@@ -872,7 +1002,8 @@ def _search_bing_rss(query: str, verify: bool) -> tuple[list[Hit], str]:
     import xml.etree.ElementTree as ET
 
     try:
-        with _within(_SEARCH_SECONDS, verify) as (session, _):
+        with _within(_SEARCH_SECONDS, verify) as (session, call):
+            _reach(_BING_RSS_ENDPOINT)
             r = session.request(
                 "GET",
                 _BING_RSS_ENDPOINT,
@@ -884,19 +1015,24 @@ def _search_bing_rss(query: str, verify: bool) -> tuple[list[Hit], str]:
                 timeout=15,
                 verify=verify,
             )
-    except requests.RequestException as e:
-        logger.warning("web_search: Bing RSS request failed", exc_info=True)
-        return [], describe_request_error(e, _BING_RSS_ENDPOINT).removeprefix("ERROR: ")
+    except requests.exceptions.SSLError as exc:
+        # The same will have kept DuckDuckGo away, and there is something to do about it.
+        logger.warning("web_search: Bing's certificate was refused", exc_info=True)
+        raise WebError(
+            describe_request_error(exc, _BING_RSS_ENDPOINT).removeprefix("ERROR: "), _LOOKED_UP
+        ) from None
+    except (requests.RequestException, _Unfound) as exc:
+        return [], _no_answer("Bing", exc, call.ended)
 
     if r.status_code != 200:
-        return [], f"Bing returned HTTP {r.status_code}"
+        return [], f"Bing turned the search away ({r.status_code})"
     try:
         root = ET.fromstring(r.content[:_MOST_OF_A_PAGE])
     except (ET.ParseError, ValueError):
         if _SEARCH_CHALLENGE_RX.search(web_text.decode(r.content[:16_384])):
-            return [], f"Bing returned a bot check (HTTP {r.status_code})"
+            return [], "Bing takes this app for a robot"
         logger.warning("web_search: Bing returned malformed RSS")
-        return [], "Bing returned an unreadable RSS response"
+        return [], "Bing's answer can't be read"
 
     hits = []
     for item in root.findall(".//item"):

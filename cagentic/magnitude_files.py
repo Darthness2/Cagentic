@@ -29,6 +29,10 @@ from pathlib import Path
 
 _log = logging.getLogger(__name__)
 
+# A disk's clock is coarser than Python's: a file written just after a moment can carry a time just
+# before it (15 ms on Windows, up to two seconds on a FAT drive), and stayed for good.
+_CLOCK_SLACK = 2.0
+
 # `lfs-sha256-…`, with `.incomplete` while it is on its way and `.integrity` beside it.
 _BLOB = re.compile(r"([a-z0-9]+-[0-9A-Za-z-]+)(\.incomplete|\.integrity)?")
 
@@ -54,6 +58,7 @@ def is_here(hub: Path, model: str) -> bool:
 def _leftovers(folder: Path, since: float) -> list[Path]:
     """The files of a repository that no installed model is made of."""
     blobs = [b for b in (folder / "blobs").glob("*") if _BLOB.fullmatch(b.name)]
+    since -= _CLOCK_SLACK
     names, sizes = set(), set()
     for entry in (folder / "snapshots").rglob("*"):
         if entry.is_symlink():

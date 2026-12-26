@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from cagentic import command_utils, tuning
+from cagentic import command_utils, hardware, tuning
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
@@ -57,6 +57,7 @@ def sent(monkeypatch) -> list[dict]:
         return _Reply({"message": {"role": "assistant", "content": "ok"}})
 
     monkeypatch.setattr("cagentic.ollama_client.requests.post", post)
+    monkeypatch.setattr("cagentic.ollama_client.hang_up.post", post)  # a reply's, which Stop ends
     return bodies
 
 
@@ -115,6 +116,61 @@ def test_an_empty_context_length_is_automatic(gw, sent) -> None:
     gw.engine._chat_once(yield_deltas=False)
     assert sent[-1]["options"]["num_ctx"] == tuning.AUTO_CONTEXT
     assert command_utils.validate_config_value("ollama.num_ctx", None) is None
+
+
+@pytest.mark.parametrize(("made_for", "automatic"), [(262144, 32768), (8192, 8192), (0, 32768)])
+def test_the_page_is_told_what_automatic_is(gw, monkeypatch, made_for: int, automatic: int) -> None:
+    # The page had no number for it and took 0: "0K tokens", in orange, on every new installation.
+    monkeypatch.setattr(OllamaClient, "model_limits", lambda self, model: {"context": made_for})
+    monkeypatch.setattr(gw, "_model_spec", "some-model")
+    assert gw.tuning_status()["auto_context"] == automatic
+
+
+GB = hardware.GB
+
+
+@pytest.mark.parametrize(
+    ("computer", "size", "made_for", "longest"),
+    [
+        # 5 GB on a card of 16 GB: 32K are no problem, and somewhere above that it spills over.
+        (
+            hardware.Hardware(ram=63 * GB, vram=16 * GB),
+            5e9,
+            131072,
+            {"good": 74752, "slow": 131072},
+        ),
+        (hardware.Hardware(ram=16 * GB, vram=8 * GB), 5e9, 131072, {"good": 10240, "slow": 113664}),
+        # Nothing makes it fit the card, and nothing makes it fit the computer.
+        (hardware.Hardware(ram=63 * GB, vram=16 * GB), 40e9, 131072, {"good": 0, "slow": 84992}),
+        (hardware.Hardware(ram=16 * GB, vram=8 * GB), 40e9, 131072, {"good": 0, "slow": 0}),
+        # What isn't known is not said.
+        (hardware.Hardware(elsewhere=True), 5e9, 131072, {"good": None, "slow": None}),
+        (hardware.Hardware(ram=63 * GB, vram=16 * GB), 0, 131072, {"good": None, "slow": None}),
+        (hardware.Hardware(ram=32 * GB, unread=True), 5e9, 131072, {"good": None, "slow": None}),
+    ],
+)
+def test_the_page_is_told_how_long_a_context_this_computer_can_give(
+    gw, monkeypatch, computer, size, made_for, longest
+) -> None:
+    # 256K on a model that hardly fits was "Saved", and minutes later the load failed.
+    row = {"name": "some:latest", "size": int(size), "details": {"family": "llama"}}
+    monkeypatch.setattr(gw, "_models_here", lambda: [{"name": "other:7b", "size": 1}, row])
+    monkeypatch.setattr(gw, "_computer", lambda: (computer, 32768))
+    monkeypatch.setattr(OllamaClient, "model_limits", lambda self, model: {"context": made_for})
+    monkeypatch.setattr(gw, "_model_spec", "some")
+    assert gw.tuning_status()["longest"] == longest
+    for name, tokens in longest.items():  # by the one rule for what fits
+        for more in (0, 1024) if tokens and tokens < made_for else ():
+            about = {"name": "some", "architecture": "llama", "context": tokens + more}
+            within = hardware.fit(computer, int(size), **about) in ("good", name)
+            assert within is not bool(more)
+
+
+def test_a_model_that_is_not_listed_has_no_longest_context(gw, monkeypatch) -> None:
+    monkeypatch.setattr(gw, "_models_here", lambda: [])
+    monkeypatch.setattr(OllamaClient, "model_limits", lambda self, model: {"context": 0})
+    monkeypatch.setattr(gw, "_model_spec", "some")
+    assert gw.tuning_status()["longest"] == {"good": None, "slow": None}
 
 
 def test_values_no_model_works_with_are_refused(gw) -> None:

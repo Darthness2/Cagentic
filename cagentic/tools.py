@@ -1665,8 +1665,8 @@ def t_reminder_add(args: dict, ctx: ToolContext) -> str:
     except ValueError as e:
         return _unclear(e)
     if not r.due_at:
-        return f"OK: saved without a time, so it will not ring: {r.text} [{r.id}]"
-    return f"OK: the reminder is set: {r.text} ({r.due()}) [{r.id}]{_kept_silent(ctx)}"
+        return f"OK: {r.id}  {r.text}  (without a time, so it will not ring)"
+    return f"OK: {r.id}  {r.text}  ({r.due()}){_kept_silent(ctx)}"
 
 
 def _kept_silent(ctx: ToolContext) -> str:
@@ -1676,7 +1676,7 @@ def _kept_silent(ctx: ToolContext) -> str:
     cfg = getattr(getattr(ctx, "engine", None), "config", None) or {}
     if get_value(cfg, "proactive.enabled", True) is False:
         return (
-            '\nIt will NOT ring: "Watch my schedule and deadlines" is off in Settings > '
+            '\nIt will NOT ring: "Reminders, deadlines and routines" is off in Settings > '
             "Notifications. Tell the user."
         )
     if get_value(cfg, "proactive.desktop_notifications", True) is False:
@@ -1708,7 +1708,7 @@ def t_reminder_done(args: dict, ctx: ToolContext) -> str:
         return problem or f"ERROR: no reminder {rid}"
     if r.status == "done":
         return f"OK: done: {r.text}"
-    return f"OK: done for this time: {r.text} ({r.due()}). reminder_delete ends it for good."
+    return f"OK: done for this time: {r.text}  ({r.due()})\n[reminder_delete ends it for good]"
 
 
 def t_reminder_delete(args: dict, ctx: ToolContext) -> str:
@@ -1760,12 +1760,14 @@ def t_reminder_update(args: dict, ctx: ToolContext) -> str:
 
 
 def _goal_line(goal: dict) -> str:
-    target = goal.get("target_at")
-    until = f", by {when.say(target, timed=False).removeprefix('on ')}" if target else ""
+    done, target = goal.get("progress"), goal.get("target_at")
     status = goal.get("status", "active")
-    return f"{goal['title']}  {goal.get('progress', 0)}%{until}" + (
-        f"  [{status}]" if status != "active" else ""
-    )
+    said = [
+        f"{done}%" if done else "",
+        f"by {when.say(target, timed=False).removeprefix('on ')}" if target else "",
+        status if status != "active" else "",
+    ]
+    return goal["title"] + (f"  ({', '.join(filter(None, said))})" if any(said) else "")
 
 
 def t_goal_create(args: dict, ctx: ToolContext) -> str:
@@ -1784,7 +1786,7 @@ def t_goal_create(args: dict, ctx: ToolContext) -> str:
         )
     except ValueError as e:
         return _unclear(e)
-    return f"OK: {_goal_line(goal)}  [{goal['id']}]"
+    return f"OK: {goal['id']}  {_goal_line(goal)}"
 
 
 def t_goal_list(args: dict, ctx: ToolContext) -> str:
@@ -1809,30 +1811,30 @@ def t_goal_update(args: dict, ctx: ToolContext) -> str:
         goal = _personal_os.update_goal(goal_id, **changes)
     except ValueError as e:
         return _unclear(e)
-    return f"OK: {_goal_line(goal)}  [{goal_id}]" if goal else f"ERROR: no goal {goal_id}"
+    return f"OK: {goal_id}  {_goal_line(goal)}" if goal else f"ERROR: no goal {goal_id}"
 
 
 def t_goal_delete(args: dict, ctx: ToolContext) -> str:
     goal_id, problem = _which("goal", args)
-    if problem:
-        return problem
-    return "OK: deleted" if _personal_os.delete_goal(goal_id) else f"ERROR: no goal {goal_id}"
+    goal = _personal_os.get_goal(goal_id)
+    if goal is None or not _personal_os.delete_goal(goal_id):
+        return problem or f"ERROR: no goal {goal_id}"
+    return f"OK: deleted: {goal['title']}"
 
 
 def _event_line(event: dict) -> str:
-    place = f" @ {event['location']}" if event.get("location") else ""
     status = str(event.get("status") or "confirmed")
-    return f"{event['title']}{place}  ({_personal_os.say_span(event)})" + (
-        f"  [{status}]" if status != "confirmed" else ""
-    )
+    more = [event.get("location"), status if status != "confirmed" else ""]
+    said = ", ".join(str(part) for part in (_personal_os.say_span(event), *more) if part)
+    return f"{event['title']}  ({said})"
 
 
 def _saved_event(event: dict) -> str:
     # A model writes the year it was trained in. Yesterday is a slip as well, more often than not.
     over = float(event.get("end_at") or 0) < time.time()
-    return f"OK: {_event_line(event)}  [{event['id']}]" + (
-        f"\nThat is in the past, it is now {when.say_now()}. Unless the user meant that, "
-        "correct it with calendar_event_update."
+    return f"OK: {event['id']}  {_event_line(event)}" + (
+        f"\n[That is in the past, it is now {when.say_now()}. Unless the user meant that, "
+        "correct it with calendar_event_update]"
         if over
         else ""
     )
@@ -1900,10 +1902,10 @@ def t_calendar_event_update(args: dict, ctx: ToolContext) -> str:
 
 def t_calendar_event_delete(args: dict, ctx: ToolContext) -> str:
     event_id, problem = _which("event", args)
-    if problem:
-        return problem
-    gone = _personal_os.delete_event(event_id)
-    return "OK: deleted" if gone else f"ERROR: no calendar event {event_id}"
+    event = _personal_os.get_event(event_id)
+    if event is None or not _personal_os.delete_event(event_id):
+        return problem or f"ERROR: no calendar event {event_id}"
+    return f"OK: deleted: {event['title']}"
 
 
 def t_personal_briefing(args: dict, ctx: ToolContext) -> str:
@@ -2089,8 +2091,8 @@ def t_email_connection_delete(args: dict, ctx: ToolContext) -> str:
 
 
 def _routine_line(routine: dict) -> str:
-    on = "" if routine.get("enabled", True) else "  [off]"
-    return f"{routine['name']}  ({_routines.say_times(routine)})" + on
+    off = "" if routine.get("enabled", True) else ", off"
+    return f"{routine['name']}  ({_routines.say_times(routine)}{off})"
 
 
 def _routine_times(args: dict, known: dict | None = None) -> dict:
@@ -2107,12 +2109,12 @@ def _saved_routine(routine: dict, ctx: ToolContext) -> str:
     from .config import get_value
 
     cfg = getattr(getattr(ctx, "engine", None), "config", None) or {}
-    said = f"OK: {_routine_line(routine)}  [{routine['id']}]"
+    said = f"OK: {routine['id']}  {_routine_line(routine)}"
     if not routine.get("enabled", True):
         return said + "\nIt doesn't run while it is off."
     if get_value(cfg, "proactive.enabled", True) is False:
         return (
-            f'{said}\nIt will NOT run: "Watch my schedule and deadlines" is off in Settings > '
+            f'{said}\nIt will NOT run: "Reminders, deadlines and routines" is off in Settings > '
             "Notifications. Tell the user."
         )
     said += (
@@ -2122,7 +2124,7 @@ def _saved_routine(routine: dict, ctx: ToolContext) -> str:
     if routine.get("web"):
         return said + " It can use the web, and doesn't see the calendar, notes or chats."
     return (
-        said + " It can't use the web: if the task needs that, call routine_update with web=true."
+        said + "\n[It can't use the web. If the task needs that, call routine_update with web=true]"
     )
 
 
@@ -2385,43 +2387,28 @@ def t_mcp_restart(args: dict, ctx: ToolContext) -> str:
 
 
 def _browser(ctx: ToolContext):
-    """Get (lazily creating + starting) the BrowserBridge on the state."""
-    state = getattr(ctx, "state", None)
-    if state is None:
-        return None
-    if getattr(state, "browser", None) is None:
-        from .browser import BrowserBridge
+    """The connection to Chrome, started if there is none yet. None where there is no state."""
+    from .browser import bridge_of
 
-        engine = getattr(ctx, "engine", None)
-        cfg = (engine.config if engine is not None else {}) or {}
-        browser_cfg = cfg.get("browser")
-        if not isinstance(browser_cfg, dict):
-            browser_cfg = {}
-        raw_port = browser_cfg.get("port", 8765)
-        try:
-            port = 0 if isinstance(raw_port, bool) else int(raw_port)
-        except (TypeError, ValueError):
-            port = 8765
-        if not 1 <= port <= 65535:
-            port = 8765
-        bridge = BrowserBridge(port=port, site_rules=browser_cfg.get("sites"))
-        if bridge.start():
-            state.update(browser=bridge)
-        return bridge
-    return state.browser
+    state = getattr(ctx, "state", None)
+    return None if state is None else bridge_of(state, getattr(ctx.engine, "config", None))
 
 
 def _browser_ready(ctx: ToolContext) -> bool:
     """Whether the model has the browser tools and a browser is there for them."""
     bridge = getattr(ctx.state, "browser", None)
     groups = getattr(ctx.state, "tool_groups", None)
-    return "browser" in active_groups(groups) and bridge is not None and bridge.is_connected()
+    return "browser" in active_groups(groups) and bridge is not None and bridge.at_hand()
 
 
 def _browser_help(bridge) -> str:
     """What the model tells somebody whose browser isn't connected."""
-    if bridge.auth_failing():
-        said = "Cagentic's extension is in Chrome, but it has an old key, so it can't connect."
+    from .browser import OLD_KEY, OUTDATED
+
+    if bridge.outdated():
+        said = OUTDATED
+    elif bridge.auth_failing():
+        said = OLD_KEY
     else:
         said = "Chrome isn't connected to Cagentic, so the browser tools can't do anything yet."
     return (
@@ -2443,7 +2430,7 @@ def _browser_tool(tool: Callable[[dict, ToolContext], str]) -> Callable[[dict, T
 
 def _in_browser(ctx: ToolContext, action: str, timeout: float = 30.0, **params: Any) -> dict:
     """Have the browser do something and return what came of it."""
-    from .browser import NOT_CONNECTED
+    from .browser import NOT_CONNECTED, OUTDATED
 
     bridge = _browser(ctx)
     if bridge is None:
@@ -2456,7 +2443,7 @@ def _in_browser(ctx: ToolContext, action: str, timeout: float = 30.0, **params: 
     answer = bridge.send(action, params, timeout=timeout)
     if not answer["ok"]:
         problem = answer["error"]
-        raise ToolError(_browser_help(bridge) if problem == NOT_CONNECTED else problem)
+        raise ToolError(_browser_help(bridge) if problem in (NOT_CONNECTED, OUTDATED) else problem)
     result = answer["result"]
     if not isinstance(result, dict):
         return {"result": result}
@@ -2478,12 +2465,14 @@ def _page_now(result: dict) -> str:
 
 @_browser_tool
 def t_browser_status(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
+    bridge = _browser(ctx)
+    if bridge is None:
         return "ERROR: the browser can't be used here"
-    if b.error:
-        return f"ERROR: {b.error}"
-    return "OK: Chrome is connected." if b.is_connected() else _browser_help(b)
+    if bridge.error:
+        return f"ERROR: {bridge.error}"
+    if not bridge.connect() or bridge.outdated():
+        return _browser_help(bridge)
+    return "OK: Chrome is connected."
 
 
 @_browser_tool
@@ -2605,8 +2594,8 @@ def t_browser_screenshot(args: dict, ctx: ToolContext) -> str:
     if sees is not None and sees() is False:
         # It was told that a picture is attached, and described one it had never seen.
         raise ToolError(
-            "you can't see pictures, so a screenshot is no use to you. browser_read gives the "
-            "text of the page, and browser_links what there is to click and to fill in."
+            "this model can't see pictures. browser_read gives the text of the page, and "
+            "browser_links what there is to click and to fill in."
         )
     shot = _in_browser(ctx, "screenshot", tab_id=args.get("tab_id"))
     picture = shot.get("data")
@@ -3063,10 +3052,20 @@ TIMED_OUT_NOTE = (
 )
 
 
-def _confinement_note(note: str) -> list[str]:
+def _confinement_note(ctx: ToolContext) -> list[str]:
     # Never let a missing sandbox be silent: the user's safety expectation
-    # depends on knowing whether one is actually in place.
-    return [f"NOTE: {note}"] if note.startswith("NOT sandboxed") else []
+    # depends on knowing whether one is actually in place. Once in a chat, though: under
+    # every single result people stopped seeing it, and the model kept repeating it.
+    from . import sandbox
+
+    engine = getattr(ctx, "engine", None)
+    note = sandbox.unconfined(getattr(engine, "config", None) or {})
+    chat = getattr(engine, "session_id", "")
+    if not note or getattr(engine, "unconfined_told", None) == chat:
+        return []
+    if engine is not None:
+        engine.unconfined_told = chat
+    return [f"NOTE: {note}"]
 
 
 def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> str | None:
@@ -3094,7 +3093,7 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
     # A chat has a shell of its own, or one chat's `cd` moved the next one's commands.
     chat = getattr(engine, "session_id", "")
     key = f"{Path(ctx.root).resolve()}|{enabled}|{network}|{chat}"
-    argv, use_shell, note = _sandbox.wrap(
+    argv, use_shell, _note = _sandbox.wrap(
         ["/bin/sh"], False, workspace=Path(ctx.root), network=network, enabled=enabled
     )
     if use_shell or not isinstance(argv, list):
@@ -3104,8 +3103,7 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
         return None
 
     with session.lock:
-        with ui.Spinner(f"running: {cmd[:40] + ('…' if len(cmd) > 40 else '')}"):
-            code, output, error = session.run(cmd, timeout, stop_requested(ctx))
+        code, output, error = session.run(cmd, timeout, stop_requested(ctx))
     if error == NOT_RUNNING:
         return None
     ended = ""
@@ -3125,7 +3123,7 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
         [("output", output)],
         ended=ended,
         network=network,
-        notes=[*notes, *_confinement_note(note)],
+        notes=[*notes, *_confinement_note(ctx)],
     )
 
 
@@ -3149,19 +3147,18 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
     run_cmd, use_shell = _shell_run_invocation(cmd)
     enabled, network = shell_sandbox_settings(ctx, args)
     try:
-        with ui.Spinner(f"running: {cmd[:40] + ('…' if len(cmd) > 40 else '')}"):
-            # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
-            # bubblewrap) or a launch inside the Windows AppContainer.
-            proc, note = _sandbox.run(
-                run_cmd,
-                use_shell,
-                cwd=Path(ctx.root),
-                timeout=timeout,
-                network=network,
-                enabled=enabled,
-                config=getattr(getattr(ctx, "engine", None), "config", None),
-                stop=stop_requested(ctx),
-            )
+        # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
+        # bubblewrap) or a launch inside the Windows AppContainer.
+        proc, _note = _sandbox.run(
+            run_cmd,
+            use_shell,
+            cwd=Path(ctx.root),
+            timeout=timeout,
+            network=network,
+            enabled=enabled,
+            config=getattr(getattr(ctx, "engine", None), "config", None),
+            stop=stop_requested(ctx),
+        )
     except (subprocess.TimeoutExpired, processes.Stopped) as exc:
         return ended_result(exc)
     except FileNotFoundError as exc:
@@ -3181,7 +3178,7 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         proc.returncode,
         [("stdout", proc.stdout), ("stderr", proc.stderr)],
         network=network,
-        notes=_confinement_note(note),
+        notes=_confinement_note(ctx),
     )
 
 
@@ -3215,7 +3212,8 @@ def t_bash_async(args: dict, ctx: ToolContext) -> str:
         config=getattr(getattr(ctx, "engine", None), "config", None),
         chat=getattr(getattr(ctx, "engine", None), "session_id", None) or "",
     )
-    return f"OK: started {job_id}  (task_status shows its output, task_stop ends it)"
+    started = f"OK: started {job_id}  (task_status shows its output, task_stop ends it)"
+    return "\n".join([started, *_confinement_note(ctx)])
 
 
 # ============================================================================
@@ -3302,59 +3300,47 @@ def t_task_output(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def t_ask_user_question(args: dict, ctx: ToolContext) -> str:
-    question = args.get("question") or args.get("prompt") or args.get("q")
-    if not question:
-        return "ERROR: missing argument 'question'"
-    options = args.get("options") or []
-
-    # This prompt reads the terminal's stdin, which only belongs to the REPL.
-    # The web gateway runs its own engine in this same process, on an HTTP
-    # worker thread: calling input() there either steals the line the REPL user
-    # is typing or blocks the request forever. The terminal resolver is what
-    # marks an engine as the one that owns the tty, so anything else gets told
-    # to ask in its reply instead.
-    engine = getattr(ctx, "engine", None)
-    if engine is not None:
-        from .permissions import terminal_resolver
-
-        if getattr(engine, "permission_resolver", None) is not terminal_resolver:
-            # Not the engine that owns the tty. A front end that can prompt some other way says
-            # so by supplying `ask_user`; it blocks this turn until somebody answers, exactly as
-            # an approval prompt does.
-            asker = getattr(ctx, "ask_user", None)
-            if asker is not None:
-                answer = str(asker(str(question), [str(o) for o in options])).strip()
-                return answer or "(empty)"
-            opts = ("  Options: " + " / ".join(str(o) for o in options)) if options else ""
-            return (
-                "ERROR: no terminal to prompt on. Ask the user directly in your "
-                f"reply and wait for their answer.\n  Question: {question}{opts}"
-            )
-
-    # Yolo mode skips APPROVAL prompts — but asking the user a question
-    # is a separate channel (the model needs information, not permission),
-    # so it's allowed regardless. EOFError still handles non-interactive runs.
-    ui.stop_all_spinners()
-    import sys as _sys
-
-    if _sys.stdout.isatty():
-        _sys.stdout.write("\033[?25h")
-        _sys.stdout.flush()
+def ask_at_the_terminal(question: str, options: list[str]) -> str:
+    """The question in the terminal, and what was typed or chosen there."""
+    ui.prepare_for_input()
     print()
     ui.heading("Question")
     ui.info(question)
     for i, opt in enumerate(options, 1):
         ui.list_item(opt, marker=str(i))
-    try:
-        ans = ui.input_prompt("Answer").strip()
-    except EOFError:
-        return "ERROR: no tty"
-    if options and ans.isdigit():
-        idx = int(ans) - 1
-        if 0 <= idx < len(options):
-            return options[idx]
-    return ans or "(empty)"
+    hint = f"1-{len(options)}, or your own words" if len(options) > 1 else ""
+    while True:
+        try:
+            ans = ui.input_prompt("Answer", hint).strip()
+        except EOFError:
+            return "ERROR: nobody answered. Ask in your reply instead, and end it there."
+        if ans:
+            break
+        # Enter alone was sent as the answer "(empty)", and the model guessed what that meant.
+        ui.meta("type an answer, or press Ctrl-C to stop")
+    return options[int(ans) - 1] if ans.isdigit() and 0 < int(ans) <= len(options) else ans
+
+
+def t_ask_user_question(args: dict, ctx: ToolContext) -> str:
+    question = args.get("question") or args.get("prompt") or args.get("q")
+    if not question:
+        return "ERROR: missing argument 'question'"
+    options = [str(o) for o in args.get("options") or []]
+    # The front end's way to ask, which blocks this turn until somebody answers, exactly as an
+    # approval prompt does. The terminal's own reads its input, which only belongs to the REPL: the
+    # web gateway runs its engine in the same process on an HTTP worker thread, where input() would
+    # steal the line the REPL user is typing or block the request for ever.
+    asker = getattr(ctx, "ask_user", None)
+    engine = getattr(ctx, "engine", None)
+    if asker is None and engine is not None:
+        opts = ("  Options: " + " / ".join(options)) if options else ""
+        return (
+            "ERROR: no terminal to prompt on. Ask the user directly in your "
+            f"reply and wait for their answer.\n  Question: {question}{opts}"
+        )
+    # Yolo mode skips APPROVAL prompts, but asking a question is a separate channel (the model
+    # needs information, not permission), so it's allowed regardless.
+    return str((asker or ask_at_the_terminal)(str(question), options)).strip() or "(empty)"
 
 
 def t_enter_plan_mode(args: dict, ctx: ToolContext) -> str:
@@ -3421,25 +3407,103 @@ def t_todo_write(args: dict, ctx: ToolContext) -> str:
     return f"OK: {len(todos)} todo(s):\n{out}"
 
 
-def t_tool_search(args: dict, ctx: ToolContext) -> str:
-    from .coding_tools import CODING_TOOL_SCHEMAS
-    from .git_tools import GIT_TOOL_SCHEMAS
-    from .github import GITHUB_TOOL_SCHEMAS
+# What a request for a tool says besides the thing that it is about.
+_SAID_ANYWAY = frozenset(
+    "all and any are can for from get give how into make need please set show some that the this "
+    "tool tools use using want what which with you".split()
+)
+_TOOLS_AT_ONCE = 6
 
-    q = (args.get("query") or "").lower().strip()
-    # Search every schema — searching only this module made optional coding and
-    # GitHub tools undiscoverable through the very tool meant to find them.
-    out: list[str] = []
-    for s in TOOL_SCHEMAS + CODING_TOOL_SCHEMAS + GIT_TOOL_SCHEMAS + GITHUB_TOOL_SCHEMAS:
-        fn = s.get("function") or {}
-        name = fn.get("name", "")
-        desc = fn.get("description", "")
-        hay = f"{name} {desc}".lower()
-        if not q or q in hay:
-            out.append(f"{name}  —  {desc.splitlines()[0][:140] if desc else ''}")
-    if not out:
-        return f"(no tool matches {q!r}) — call tool_search with no query to list them all"
-    return _truncate("\n".join(out))
+
+def _same_word(a: str, b: str) -> bool:
+    """charts and chart, searching and search. "fun" isn't the start of "function"."""
+    if min(len(a), len(b)) > 3:
+        return a.startswith(b) or b.startswith(a)
+    return a.removesuffix("s") == b.removesuffix("s")
+
+
+def _call_form(fn: dict) -> str:
+    """name(what it needs, what it takes?): enough to call a tool that the model was not shown."""
+    takes = fn.get("parameters") or {}
+    needs = takes.get("required") or []
+    names = [n if n in needs else f"{n}?" for n in takes.get("properties") or {}]
+    return f"{fn.get('name', '')}({', '.join(sorted(names, key=lambda n: n.endswith('?')))})"
+
+
+def t_tool_search(args: dict, ctx: ToolContext) -> str:
+    """Which tool does this? The best few, for words in any order.
+
+    It compared the whole request with the descriptions, so "bar chart with rent 900" found nothing.
+    The way out that it offered was the list of all hundred tools, five thousand tokens of it, and
+    those that are switched off stood among them as if they could be called.
+    """
+    from .engine import _PANEL_TOOLS
+    from .permissions import tool_is_enabled
+    from .tool_labels import GROUP_LABELS
+
+    state: Any = ctx.state
+    # Optional coding and GitHub tools too: this is the tool meant to find them.
+    known = {
+        fn["name"]: fn
+        for fn in (s["function"] for s in all_tool_schemas(set(TOOL_GROUPS), compact=False))
+        if fn["name"] not in _PANEL_TOOLS or getattr(state, "panels_enabled", False)
+    }
+    have = {name for name in known if state is None or tool_is_enabled(name, state)}
+    group_of = {name: group for group, names in TOOL_GROUPS.items() for name in names}
+
+    def label(group: str) -> str:
+        return GROUP_LABELS.get(group, (group,))[0]
+
+    def switched_off(groups: list[str]) -> str:
+        return (
+            "Switched off, so you can't call these. Only the user can switch them on: "
+            f"{', '.join(label(g) for g in groups)} in Settings > Tools, or in the terminal "
+            + ", ".join(f"/groups enable {g}" for g in groups)
+        )
+
+    def words(text: str) -> set[str]:
+        return set(re.findall(r"[^\W\d_]{3,}", text.lower()))
+
+    if not (wanted := words(str(args.get("query") or "")) - _SAID_ANYWAY):
+        off = [g for g, names in TOOL_GROUPS.items() if set(names) & (known.keys() - have)]
+        out = [
+            f"{g}: {', '.join(n for n in names if n in have)}" for g, names in TOOL_GROUPS.items()
+        ]
+        out = [line for line in out if not line.endswith(": ")]
+        return "\n".join(["You have:", *out, *([switched_off(off)] if off else [])])
+
+    hits: dict[str, dict[str, int]] = {}
+    for name, fn in known.items():
+        named = words(name)
+        said = words(f"{fn.get('description')} {label(group_of[name])}")
+        for word in wanted:
+            if any(_same_word(word, w) for w in named):
+                hits.setdefault(name, {})[word] = 2
+            elif any(_same_word(word, w) for w in said):
+                hits.setdefault(name, {})[word] = 1
+    # A word that few tools know says more than one that many do.
+    knows = {word: sum(word in found for found in hits.values()) for word in wanted}
+    score = {name: sum(n / knows[w] for w, n in found.items()) for name, found in hits.items()}
+    best = sorted(score, key=lambda name: -score[name])[:_TOOLS_AT_ONCE]
+    best = [name for name in best if score[name] * 2 >= score[best[0]]]
+    if not best:
+        return (
+            "No tool is described in these words. Try others, in English, or do it with the tools "
+            "you were given."
+        )
+    out = [
+        f"{_call_form(known[name])}: {_in_short(known[name].get('description') or '')}"
+        for name in sorted(best, key=lambda name: name not in have)
+    ]
+    here = sum(name in have for name in best)
+    if here < len(best):
+        off = list(dict.fromkeys(group_of[name] for name in best if name not in have))
+        out.insert(here, switched_off(off) + ":")
+    if here:
+        out.insert(0, "You have these, call them directly:")
+    if len(hits[best[0]]) < len(wanted):
+        out.insert(0, "Not all of these words fit one tool. The nearest there are:")
+    return "\n".join(out)
 
 
 def t_config_get(args: dict, ctx: ToolContext) -> str:
@@ -3750,14 +3814,45 @@ _WIDGET_SHAPES = (
 )
 
 
-def t_show_widget(args: dict, ctx: ToolContext) -> str:
-    widget_type = str(args.get("type") or "").strip().lower()
-    title = str(args.get("title") or "").strip()
+_WIDGET_NAMES = {
+    "column": "bar",
+    "histogram": "bar",
+    "area": "line",
+    "donut": "pie",
+    "doughnut": "pie",
+    "gauge": "metric",
+    "kpi": "metric",
+    "notice": "alert",
+}
+
+
+def widget_call(args: dict) -> tuple[str, str, object]:
+    """What a show_widget call asks for: its kind, its title and its data.
+
+    A small model writes the data as text, or straight beside the title, and calls a pie a donut.
+    Each of these came back as an error, and the person waited for the whole call to be written
+    again. A chat opened again reads its saved calls with this too, so that both show the same.
+    """
+    kind = str(args.get("type") or "").strip().lower()
+    kind = re.sub(r"[\s_-]*(?:chart|graph|plot)$", "", kind) or kind
     data = args.get("data")
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            pass  # told below what belongs there
+    if data is None:
+        data = {k: v for k, v in args.items() if k not in ("type", "title", "data")} or None
+    if isinstance(data, list):
+        data = {"items": data}
+    title = args.get("title") or (data.get("title") if isinstance(data, dict) else "")
+    return _WIDGET_NAMES.get(kind, kind), str(title or "").strip(), data
+
+
+def t_show_widget(args: dict, ctx: ToolContext) -> str:
+    widget_type, title, data = widget_call(args)
     if widget_type not in _WIDGET_TYPES:
         return f"ERROR: widget type must be one of {', '.join(sorted(_WIDGET_TYPES))}"
-    if not title:
-        return "ERROR: show_widget requires 'title'"
     if not isinstance(data, dict):
         return "ERROR: show_widget requires object 'data'"
     emitted = ctx.widget_action(widget_type, title, data) if ctx.widget_action else None
@@ -5171,7 +5266,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "tool_search",
-            "description": "Search the registered tools by keyword.",
+            "description": "Find out whether there is a tool for something that yours can't do, "
+            "also one that is switched off. You don't need it for the tools you were given.",
             "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
         },
     },

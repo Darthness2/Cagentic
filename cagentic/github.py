@@ -48,13 +48,12 @@ def _token(ctx: ToolContext) -> str | None:
     return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
 
 
-def _headers(ctx: ToolContext) -> dict[str, str]:
+def _headers(tok: str | None) -> dict[str, str]:
     h = {
         "Accept": "application/vnd.github+json",
         "User-Agent": UA,
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    tok = _token(ctx)
     if tok:
         h["Authorization"] = f"Bearer {tok}"
     return h
@@ -62,8 +61,34 @@ def _headers(ctx: ToolContext) -> dict[str, str]:
 
 def _need_token(ctx: ToolContext) -> str | None:
     if not _token(ctx):
-        return "ERROR: no GitHub token set. Run `/login github <token>` or set GITHUB_TOKEN."
+        return (
+            "ERROR: no GitHub access token. The user adds one in Settings > Tools > GitHub in the "
+            "app, with /login github in the terminal, or as GITHUB_TOKEN."
+        )
     return None
+
+
+def whose_token(token: str, insecure_ssl: bool = False) -> dict[str, str]:
+    """Ask GitHub whose *token* this is: {"login": …}, or {"problem": …} when it refuses it.
+
+    Empty without a clear answer, because being offline says nothing about the token.
+    """
+    if insecure_ssl:
+        _suppress_insecure_warnings()
+    try:
+        r = requests.get(
+            f"{API}/user", headers=_headers(token), timeout=10, verify=not insecure_ssl
+        )
+        login = r.json().get("login") if r.status_code == 200 else None
+    except (requests.RequestException, ValueError, AttributeError):
+        logger.warning("could not ask GitHub about the token", exc_info=True)
+        return {}
+    if r.status_code == 401:
+        return {
+            "problem": "GitHub didn't accept this token. Check that you copied all of it, and that "
+            "it hasn't expired."
+        }
+    return {"login": str(login)} if login else {}
 
 
 # Hosts the Authorization header may be sent to. The raw github_api tool takes
@@ -91,7 +116,7 @@ def _request(method: str, path: str, ctx: ToolContext, **kw) -> tuple[int, Any]:
         kw.setdefault("verify", False)
         _suppress_insecure_warnings()
     try:
-        r = requests.request(method, url, headers=_headers(ctx), timeout=30, **kw)
+        r = requests.request(method, url, headers=_headers(_token(ctx)), timeout=30, **kw)
     except requests.RequestException as e:
         # Same treatment as web_fetch: one actionable line, traceback to the
         # log file, never the raw urllib3 chain.

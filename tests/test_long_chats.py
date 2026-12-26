@@ -365,7 +365,7 @@ def test_ollama_is_asked_to_refuse_instead_of_cutting_in_silence(chat, monkeypat
             return Reply(400, {"error": refusal + ", try increasing it"})
         return Reply(200, {"message": {"role": "assistant", "content": "Here you are."}})
 
-    monkeypatch.setattr(ollama_client.requests, "post", post)
+    monkeypatch.setattr(ollama_client.hang_up, "post", post)
     engine = chat(ollama_client.OllamaClient("http://127.0.0.1:1"))
     _long(engine)
     events = ask(engine, "go on")
