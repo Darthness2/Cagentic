@@ -205,7 +205,7 @@ def listen(session: requests.Session) -> None:
 # The longest a hang-up goes unnoticed where shutting the socket down doesn't end the read.
 _GLANCE = 0.1
 # Between two of those glances it takes this long only when the computer has been asleep.
-_SLEPT = 30.0
+SLEPT = 30.0
 
 
 class _Patience:
@@ -225,7 +225,7 @@ class _Patience:
 
     def left(self) -> float:
         since, self._looked = self._looked, time.monotonic()
-        if self._looked - since < _SLEPT or not self._slept_too:
+        if self._looked - since < SLEPT or not self._slept_too:
             self._left -= self._looked - since
         return self._left
 

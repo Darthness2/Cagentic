@@ -95,6 +95,8 @@ while True:
             send({"jsonrpc": "2.0", "method": "notifications/progress", "params": about})
         answer["result"] = {"content": [{"type": "text", "text": "done"}]}
     elif method == "tools/call":
+        if how == "thinks first":
+            time.sleep(0.6)
         said = "başlık: " + json.dumps(asked["params"]["arguments"], ensure_ascii=False)
         answer["result"] = {"content": [{"type": "text", "text": said}]}
     send(answer)
@@ -288,6 +290,21 @@ def test_a_server_that_says_how_far_it_is_gets_the_time_it_needs(program, monkey
     monkeypatch.setattr(mcp_client, "CALL_SECONDS", 0.8)
     server, _log = program("takes its time")
     assert format_tool_result(server.call_tool("x", {})) == "done"
+
+
+def test_a_call_goes_on_after_the_computer_has_slept(program, monkeypatch):
+    # Windows counts the hours in which the lid was closed: "notes didn't answer within 5 minutes",
+    # as soon as it was opened.
+    slept, awake = [0.0], time.monotonic
+    clock = SimpleNamespace(monotonic=lambda: awake() + slept[0])
+    monkeypatch.setattr(mcp_client, "time", clock)
+    server, log = program("thinks first")
+    server.start()
+    lid = threading.Thread(target=lambda: log.wait_for("tools/call") and slept.insert(0, 8 * 3600))
+    lid.start()
+    assert format_tool_result(server.call_tool("x", {})) == "başlık: {}"
+    lid.join()
+    assert slept[0]
 
 
 def test_a_server_that_dies_at_work_says_why_and_comes_back(program):
