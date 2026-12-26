@@ -253,7 +253,11 @@ def test_a_model_that_mentions_the_tags_does_not_think_out_loud(page, ask):
     def check() -> None:
         row = pg.query_selector_all(".msg-row.assistant")[-1]
         said = row.query_selector(".msg-body").inner_text().strip()
-        assert said == ("Hello! <b>How</b> can I help?" if ask == "quote the rules" else "Hello!")
+        # The model writes "<b>How</b>", which is another tag and means bold.
+        assert said == ("Hello! How can I help?" if ask == "quote the rules" else "Hello!")
+        assert [b.inner_text() for b in row.query_selector_all(".msg-body b")] == (
+            ["How"] if ask == "quote the rules" else []
+        )
         thought = row.query_selector(".think-body").text_content()
         # An engine that cut at the tag swallowed the tag; everything around it is there.
         assert thought.replace("</think>", "") == QUOTED_RULE.replace("</think>", "")
@@ -383,6 +387,11 @@ def test_a_cloud_key_leads_to_a_model_or_says_what_is_wrong_with_it(page, app, m
     pg.reload()
     pg.click(".qcard:has-text('Use ChatGPT or Claude')")
     pg.wait_for_selector("#setOpenaiKey:focus")
+    # The same words on the start screen lead here too, once (see DesktopApp.skip_setup). The page
+    # asked for Ollama again, and had this as its last line.
+    pg.goto(pg.url.split("?")[0] + "?shell=desktop&open=keys")
+    pg.wait_for_selector("#setOpenaiKey:focus")
+    assert pg.url.endswith("?shell=desktop")
     pg.keyboard.type("sk-half-a-k")
     pg.keyboard.press("Enter")
     pg.wait_for_selector("[data-provider=openai] .st-problem:has-text('Copy it again, all of it')")
@@ -667,7 +676,7 @@ def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) ->
     button.click()
     sync_api.expect(button).to_have_text("Cancel")
     sync_api.expect(button).to_have_text("Unload")
-    sync_api.expect(pg.locator("#mmList .mem-detail").first).to_contain_text("In memory · 6 GB")
+    sync_api.expect(pg.locator("#mmList .mem-detail").first).to_contain_text("Loaded · 6 GB")
     # Pressing Load is not choosing the model: the menu stays open.
     sync_api.expect(pg.locator("#modelMenu")).to_be_visible()
     # One model in memory has its own Unload; "Unload all" is for two or more.
@@ -735,7 +744,7 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     listed.locator("[data-dots]").click()
     pg.click("#ctxMenu >> text=Load into memory")
     sync_api.expect(listed.locator("[data-mem]")).to_have_text("Unload")
-    sync_api.expect(listed).to_contain_text("In memory · 6 GB")
+    sync_api.expect(listed).to_contain_text("Loaded · 6 GB")
     listed.locator("[data-mem]").click()
     sync_api.expect(listed.locator("[data-mem]")).to_be_hidden()
     listed.locator("[data-dots]").click()
@@ -851,9 +860,9 @@ def test_the_selected_model_can_be_deleted_while_idle(page, app, monkeypatch):
     pg.click("#modelsModal [id$=Close]")
     pg.fill("#input", "hello")
     pg.keyboard.press("Enter")
-    # Sending without a model leads to the one suggested above, and the message stays in the box.
+    # Sending without a model leads to the one suggested above, and the message waits for it.
     pg.wait_for_selector("#firstModel [data-pull]:focus")
-    assert pg.input_value("#input") == "hello"
+    assert pg.inner_text("#queueBox").split("\n\n") == ["Sent when you have a model", "hello"]
     _shot(pg, "no-model")
     pg.click("#modelSwitch")
     pg.wait_for_selector("#modelMenu:not(.hidden) >> text=No models yet")

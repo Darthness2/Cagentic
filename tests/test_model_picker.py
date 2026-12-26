@@ -89,6 +89,16 @@ def test_models_are_grouped_by_where_they_run(tmp_path, monkeypatch) -> None:
     assert _group(catalog, "openai")["models"][0]["name"] == "gpt-4o"
 
 
+def test_the_newest_cloud_model_comes_first(tmp_path, monkeypatch) -> None:
+    """The alphabet put GPT-5.2 first, and the first one is what Enter picks right after the key."""
+    named = "gpt-4.1 gpt-4o gpt-4o-mini gpt-5.2 gpt-5.5 gpt-5.5-mini o3 o4-mini".split()
+    gw = _gateway(tmp_path, monkeypatch, cloud={"openai": [f"openai:{name}" for name in named]})
+    order = [
+        m["spec"].removeprefix("openai:") for m in _group(gw.model_catalog(), "openai")["models"]
+    ]
+    assert order == "gpt-5.5 gpt-5.5-mini gpt-5.2 gpt-4.1 gpt-4o gpt-4o-mini o4-mini o3".split()
+
+
 def test_a_local_model_says_how_big_it_is(tmp_path, monkeypatch) -> None:
     catalog = _gateway(tmp_path, monkeypatch).model_catalog()
     row = next(m for m in _group(catalog, "local")["models"] if m["spec"] == "qwen3:8b")
@@ -253,6 +263,16 @@ def test_only_models_that_can_chat_are_offered_for_a_chat(tmp_path, monkeypatch)
     # They are on the disk all the same, so the list to delete them from has them, and says so.
     rows = {m["name"]: m["can_chat"] for m in gw.installed_models()["models"]}
     assert rows == {m["name"]: m in _CAN_CHAT for m in _CANNOT_CHAT + _CAN_CHAT}
+
+
+def test_the_list_says_which_models_see_pictures(tmp_path, monkeypatch) -> None:
+    eyes = {**_CAN_CHAT[0], "name": "eyes:4b", "capabilities": ["completion", "vision"]}
+    blind = {**_CAN_CHAT[0], "name": "blind:4b", "capabilities": ["completion", "tools"]}
+    # An Ollama from before it said so. Nothing is claimed about its models.
+    unknown = {k: v for k, v in {**eyes, "name": "old:4b"}.items() if k != "capabilities"}
+    gw = _gateway(tmp_path, monkeypatch, model="eyes:4b", local=[eyes, blind, unknown])
+    told = {m["spec"]: m["sees"] for m in _group(gw.model_catalog(), "local")["models"]}
+    assert told == {"eyes:4b": True, "blind:4b": False, "old:4b": None}
 
 
 def test_the_model_in_use_keeps_its_row_whatever_it_is(tmp_path, monkeypatch) -> None:

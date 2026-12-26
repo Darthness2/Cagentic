@@ -143,6 +143,23 @@ def test_a_model_has_one_size() -> None:
     assert "function mbBytes" not in JS and "function mmSize" not in JS
 
 
+@needs_node
+def test_the_line_under_a_name_helps_to_choose() -> None:
+    """ "bartowski" stood under nearly every one. The name says it where two would read the same."""
+    models = [
+        {"spec": "a", "size": 7.3e9, "fit": "good", "owner": "bartowski", "sees": True},
+        {"spec": "b", "size": 226e9, "fit": "no", "owner": "unsloth"},
+        {"spec": "c", "remote": True, "sees": True},
+    ]
+    names = ("modelFacts", "fitWords", "fmtSize", "FIT", "mbKey")
+    known = "const mm={sees:false,why:''};"
+    assert page(f"{json.dumps(models)}.map(modelFacts)", *names, before=known) == [
+        "7.3 GB · Runs well · Sees pictures",
+        "226 GB · Too big for this computer",
+        "",
+    ]
+
+
 # ------------------------------------------------------------ how fast it was --
 
 
@@ -275,6 +292,12 @@ def test_a_model_that_is_loading_is_not_called_thinking() -> None:
         )
 
     assert at("loading", 1) == ["Loading Gemma 3 12B into memory", ""]
+    # One name for one model: the header told two builds apart, and this line didn't.
+    qwen = "hf.co/unsloth/Qwen3-8B-GGUF:"
+    twins = _WAIT.replace("SAVED", "'{}'").replace("gemma3:12b", qwen + "Q4_K_M")
+    twins = twins.replace("models:[]", f"models:['{qwen}Q4_K_M','{qwen}Q8_0']")
+    said = page("waitLabel()", *_WAITING, before=twins)
+    assert said == "Loading Qwen3 8B (Q4_K_M) into memory"
     assert at("loading", 5)[1] == "The next messages won’t wait for this."
     assert at("loading", 70)[1] == "Large models can take a few minutes."
     assert at("reading", 2) == ["Reading your message", ""]
@@ -310,6 +333,7 @@ _STATE = r"""
 const state={settings:{model:'gemma3:12b',models:[]},connection:'online'};
 const mm={catalog:{groups:[{models:MODELS}]}}, wait={phase:'',spec:'',since:0};
 const mem={known:true,available:OLLAMA,big:false,rows:new Map(ROWS),since:new Map()};
+mb.pulls=PULLS; mb.settling=new Set();
 """
 _STATES = (
     *_NAMING,
@@ -327,6 +351,10 @@ _STATES = (
     "providerName",
     "atHome",
     "loadWaits",
+    "isFirstPull",
+    "firstPull",
+    "comingModel",
+    "mbPercent",
     "describeModel",
 )
 
@@ -336,9 +364,11 @@ def test_the_dot_beside_the_model_is_about_the_model() -> None:
     """It was green for a model that wasn't loaded, one that was deleted, and with Ollama stopped:
     it only said that the page had reached Cagentic."""
 
-    def look(spec: str, rows=(), models=(), ollama: bool = True) -> tuple[str, str]:
+    def look(spec: str, rows=(), models=(), ollama: bool = True, pulls=()) -> tuple[str, str]:
         setup = (
             _STATE.replace("MODELS", json.dumps(list(models)))
+            .replace("PULLS", json.dumps(list(pulls)))
+            .replace("model:'gemma3:12b'", f"model:{json.dumps(spec)}")
             .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
             .replace("OLLAMA", json.dumps(ollama))
         )
@@ -353,6 +383,12 @@ def test_the_dot_beside_the_model_is_about_the_model() -> None:
     assert look(gemma, models=[{"spec": gemma, "missing": True}]) == ("bad", "Not installed")
     assert look("anthropic:claude-opus-5-6") == ("", "Cloud")
     assert look("") == ("", "")
+    # The first one, on its way: it is taken as soon as it is here.
+    first = {"model": gemma, "state": "running", "total": 0, "completed": 0}
+    assert look("", pulls=[first]) == ("busy", "Downloading…")
+    assert look("", pulls=[{**first, "total": 9, "completed": 3}]) == ("busy", "Downloading 33%")
+    assert look("", pulls=[{**first, "total": 9, "waiting": True}]) == ("busy", "Waiting")
+    assert look("", pulls=[{**first, "state": "error"}]) == ("", "")
 
 
 def test_the_corner_only_speaks_up_when_something_is_wrong() -> None:
@@ -371,7 +407,7 @@ const mem={known:true,available:true,big:false,rows:new Map(ROWS),since:new Map(
 let _warmed='';
 const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model,after_reply:LATER}; };
 const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
-const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, refreshModelMenu=()=>{},
+const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, refreshModelMenu=()=>{}, syncAttachNote=()=>{},
   refreshContextMeter=()=>{}, setConnectionState=()=>{}, tnOpen=()=>false;
 """
 

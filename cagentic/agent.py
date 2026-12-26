@@ -565,7 +565,7 @@ def render_event(event: Message, rs: _RenderState) -> None:
         # draw a meter from it.
         pass
     elif k == "warn":
-        ui.warn(d["text"])
+        ui.warn(" ".join(filter(None, (d["text"], d.get("hint")))))
     elif k == "error":
         rs.failed = True
         ui.error(d["text"])

@@ -75,7 +75,13 @@ from . import learn as _learn
 from .browser import bridge_of, extension_origin
 from .fmt import fmt_bytes
 from .github import whose_token
-from .ollama_client import OllamaError, OllamaUnreachableError, can_chat, known_facts
+from .ollama_client import (
+    OllamaError,
+    OllamaUnreachableError,
+    can_chat,
+    known_facts,
+    sees_pictures,
+)
 from .project_scope import command_summaries
 from .providers import (
     CLOUD,
@@ -237,9 +243,14 @@ GATEWAY_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("set", "<key> <value>", "Change one configuration value"),
     ("diag", "", "Show diagnostics for troubleshooting"),
 )
-# Settings > Personalization > Response style. Like the effort dial, it steers a
-# model with no native knob by adding a short section to the system prompt;
-# "default" adds nothing, so an untouched install sends the prompt it always did.
+
+
+def _newest_first(name: str) -> tuple:
+    """GPT-5.5 before GPT-5.2. The alphabet put the oldest first, which is the one Enter picks."""
+    parts = re.split(r"(\d+(?:\.\d+)?)", name)  # words at the even places, numbers at the odd ones
+    return tuple(-float(part) if at % 2 else part for at, part in enumerate(parts))
+
+
 _MODEL_GROUP_LABELS = (
     ("local", "On this computer"),
     ("openai", "OpenAI"),
@@ -327,6 +338,9 @@ _CHAT_BUSY = (
     "It is still being answered in another window. Stop it there, or wait until it is done."
 )
 _SOME_CHAT_BUSY = _CHAT_BUSY.replace("It", "A chat", 1)  # for what is done to all of them
+# Settings > Personalization > Response style. Like the effort dial, it steers a
+# model with no native knob by adding a short section to the system prompt;
+# "default" adds nothing, so an untouched install sends the prompt it always did.
 RESPONSE_STYLES = ("default", "concise", "detailed")
 _RESPONSE_STYLE_PROMPTS = {
     "concise": (
@@ -2232,31 +2246,39 @@ class Gateway:
         return "\n\n".join(blocks) + "\n\n" + message
 
     def search_chats(self, query: str, limit: int = 40) -> dict:
-        """Title+content search over saved chats, for the sidebar's search box.
+        """The chats a search over everything finds beyond the titles the page has itself.
 
         Reuses `sessions.search` (the same index behind `/search` and
         `--search`) so the three surfaces can't disagree about what matches.
+        With nothing found, a word may have been typed with a slip. Then `close` is true and each
+        result has the words that are really in it.
         """
         query = (query or "").strip()
         if not query:
-            return {"query": "", "results": []}
+            return {"query": "", "results": [], "close": False}
         try:
-            found = sessions.search(query, limit=limit)
+            found = [(chat, query) for chat in sessions.search(query, limit=limit)]
+            close = not found
+            if close:
+                found = sessions.search_close(query, limit=limit)
         except Exception:
             _log.warning("chat search failed", exc_info=True)
-            return {"query": query, "results": []}
+            return {"query": query, "results": [], "close": False}
+        names = {p["id"]: p["name"] for p in projects.list_all()} if found else {}
         results = []
-        for data in found:
-            around = sessions.snippets(data["messages"], query)
+        for data, words in found:
+            known = f"{data['title']} {names.get(data.get('project_id'), '')}"
+            around = sessions.snippets(data["messages"], words, title=known)
             results.append(
                 {
                     "id": data["id"],
                     "title": data["title"] if data["title"] != "untitled" else "New chat",
                     "project_id": data.get("project_id"),
                     "snippet": around[0][1] if around else "",
+                    "words": words,
                 }
             )
-        return {"query": query, "results": results}
+        return {"query": query, "results": results, "close": close and bool(results)}
 
     # -- attachments ---------------------------------------------------------
 
@@ -2305,7 +2327,7 @@ class Gateway:
             target.write_bytes(raw)
         except OSError as exc:
             _log.warning("upload failed", exc_info=True)
-            return {"error": f"The file could not be saved: {exc.strerror or exc}."}, 500
+            return {"error": f"Couldn't save this file: {exc.strerror or exc}."}, 500
         problem, chars = ("", 0) if picture else documents.check(target)
         if problem:
             with contextlib.suppress(OSError):
@@ -2377,7 +2399,9 @@ class Gateway:
         if not path or not found.exists():
             return {"error": f"{found.name} isn\u2019t there any more."}, 404
         try:
-            (open_file.open_file if how == "open" else open_file.show_in_folder)(found)
+            # A script that was sent along isn't opened, because opening one starts it.
+            opens = how == "open" and open_file.opens(found)
+            (open_file.open_file if opens else open_file.show_in_folder)(found)
         except (OSError, ValueError):
             _log.warning("could not open a file", exc_info=True)
             return {"error": f"{found.name} couldn\u2019t be opened."}, 500
@@ -2632,10 +2656,7 @@ class Gateway:
             except OSError:
                 # Windows won't delete a file another program has open, a backup for instance.
                 _log.warning("could not delete chat %s", chat_id, exc_info=True)
-                return {
-                    "error": "The chat could not be deleted: another program is using its file. "
-                    "Try again in a moment."
-                }
+                return {"error": "Another program is using its file. Try again in a moment."}
             for copies in attachments:
                 shutil.rmtree(copies, ignore_errors=True)
             # The page says the chat is deleted, and SQLite only marks its place as free: every
@@ -2786,7 +2807,17 @@ class Gateway:
     def list_projects(self) -> list[dict]:
         return projects.list_all()
 
+    def _name_taken(self, name: str, besides: str = "") -> str:
+        """Two projects of one name looked the same everywhere, and which was which was a guess."""
+        wanted = " ".join(name.split()).casefold()
+        for other in projects.list_all():
+            if other["id"] != besides and " ".join(other["name"].split()).casefold() == wanted:
+                return f"There is already a project called “{other['name']}”."
+        return ""
+
     def create_project(self, name: str, color: str | None = None) -> dict:
+        if taken := self._name_taken(name):
+            return {"error": taken}
         proj = projects.create(name, color)
         return {"project": proj, "projects": self.list_projects()}
 
@@ -2796,6 +2827,8 @@ class Gateway:
         return {"projects": self.list_projects()}
 
     def rename_project(self, project_id: str, name: str) -> dict:
+        if taken := self._name_taken(name, besides=project_id):
+            return {"error": taken}
         proj = projects.rename(project_id, name)
         return {"project": proj, "projects": self.list_projects()}
 
@@ -2850,11 +2883,13 @@ class Gateway:
     def update_project_config(
         self, project_id: str, system_prompt: str, context: str, name: str = ""
     ) -> dict:
-        proj = projects.update_config(project_id, system_prompt, context, name)
+        # The rest is kept even when the name can't be: it is what took the writing.
+        taken = self._name_taken(name, besides=project_id)
+        proj = projects.update_config(project_id, system_prompt, context, "" if taken else name)
         if proj is None:
             return {"error": "That project no longer exists."}
         self._apply_project_text(self.engine, self.session)
-        return {"project": proj, "projects": self.list_projects()}
+        return {"project": proj, "projects": self.list_projects(), "name_taken": taken}
 
     # -- personal OS --------------------------------------------------------
 
@@ -3347,6 +3382,7 @@ class Gateway:
                     "remote": remote,
                     # An embedding model takes up room like any other, but is no use in a chat.
                     "can_chat": can_chat(m),
+                    "sees": sees_pictures(m),
                     "source": "huggingface" if name.startswith(_HF_PREFIXES) else "ollama",
                     "unsupported": m.get("unsupported") or "",
                     **(
@@ -3372,7 +3408,7 @@ class Gateway:
         facts = {m["name"]: m for m in self._listed_models(found)}
         specs: dict[str, list[str]] = {
             "local": [name for name, m in facts.items() if m["can_chat"]],
-            "openai": list(listed.get("openai") or []),
+            "openai": sorted(listed.get("openai") or [], key=_newest_first),
             "anthropic": list(listed.get("anthropic") or []),
         }
         current = self._as_listed(self._model_spec)
@@ -3407,6 +3443,8 @@ class Gateway:
                         "fit": known.get("fit", ""),
                         "fit_note": known.get("fit_note", ""),
                         "unsupported": known.get("unsupported", ""),
+                        # Whether it can look at a picture; None while nobody says. Every Claude can.
+                        "sees": known.get("sees", True if group_id == "anthropic" else None),
                         "missing": spec == current
                         and self._is_gone(spec, set(facts), ollama_answered=not found.problem),
                     }

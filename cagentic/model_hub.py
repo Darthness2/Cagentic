@@ -284,9 +284,7 @@ def _hf_ask(url: str, params: Any = None) -> requests.Response:
             headers={"User-Agent": f"cagentic/{__version__}", "Accept": "application/json"},
         )
     except requests.RequestException as exc:
-        raise HubError(
-            "Hugging Face could not be reached. Check your internet connection."
-        ) from exc
+        raise HubError("Couldn't reach Hugging Face. Check your internet connection.") from exc
     # Without an account a name that doesn't exist gets 401, and one that wants its terms accepted
     # answers: "private or gated" sent whoever had mistyped looking for a licence.
     if r.status_code in (401, 403, 404):
@@ -1588,9 +1586,7 @@ def _file_head(repo: str, path: str) -> bytes:
         with requests.get(url, headers=headers, timeout=_HF_TIMEOUT, stream=True) as r:
             return next(r.iter_content(65536), b"") if r.status_code == 206 else b""
     except requests.RequestException as exc:
-        raise HubError(
-            "Hugging Face could not be reached. Check your internet connection."
-        ) from exc
+        raise HubError("Couldn't reach Hugging Face. Check your internet connection.") from exc
 
 
 # What Hugging Face reports when the one file it looked at goes with a model and isn't one.
@@ -2415,7 +2411,7 @@ def recommend(
         "alt": (alt, "The best from another maker for this computer."),
         "fast": (fast, "Answers quicker, for everyday questions."),
         "code": (code, "Trained for writing and fixing code."),
-        "vision": (vision, "Reads images and screenshots."),
+        "vision": (vision, "Sees pictures and screenshots."),
         "big": (big, hardware.patience(machine, about(big)) if big else ""),
     }
     picks = []
@@ -2973,7 +2969,9 @@ class PullManager:
                 return f"{problem.text} {goes_on}"
             left = run.next_try - time.monotonic()
             if run.at == WAITING and left > 0:
-                return f"{problem.text} Trying again in {math.ceil(left)}s…"
+                # A clock that stands still between two looks, as on Windows, makes 60 seconds
+                # 60.000000000001, and those are not 61.
+                return f"{problem.text} Trying again in {math.ceil(left - 0.001) or 1}s…"
             return f"{problem.text} Trying again…"
         if silent >= self.QUIET:
             if run.at == LOOKING:

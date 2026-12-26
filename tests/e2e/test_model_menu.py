@@ -10,6 +10,7 @@ The engine is pretended (`Ollama` below); the gateway and the page are the real 
 
 from __future__ import annotations
 
+import base64
 import os
 import socket
 import threading
@@ -47,6 +48,7 @@ class Ollama:
         self.names = [QWEN, LLAMA, GEMMA]
         self.quants: dict[str, str] = {}
         self.cloud: set[str] = set()  # names that run on Ollama's own servers
+        self.sees: set[str] | None = None  # which of them see pictures. None: it doesn't say
         self.inside: dict[str, dict] = {}
         self.up = True
         self.loading = 0.0  # seconds a load takes
@@ -64,6 +66,7 @@ class Ollama:
                 "name": n,
                 "size": 4_000_000_000,
                 **({"remote_host": "https://ollama.com:443"} if n in self.cloud else {}),
+                **({} if self.sees is None else {"capabilities": self.able(n)}),
                 "details": {
                     "parameter_size": "4B",
                     "quantization_level": self.quants.get(n, "Q4_K_M"),
@@ -72,6 +75,12 @@ class Ollama:
             }
             for n in self.names
         ]
+
+    def able(self, model: str) -> list[str]:
+        return ["completion", "tools", *(["vision"] if model in (self.sees or ()) else [])]
+
+    def limits(self, model: str) -> dict:
+        return {} if self.sees is None else {"vision": model in self.sees}
 
     def loaded_models(self, *_a, strict=False, **_k) -> list[dict]:
         if not self.up and not strict:
@@ -102,7 +111,7 @@ def ollama(monkeypatch) -> Ollama:
     monkeypatch.setattr(
         OllamaClient, "list_models", lambda _s: [m["name"] for m in pretend.list_models_detailed()]
     )
-    monkeypatch.setattr(OllamaClient, "model_limits", lambda _s, _m: {})
+    monkeypatch.setattr(OllamaClient, "model_limits", lambda _s, m: pretend.limits(m))
     monkeypatch.setattr(OllamaClient, "delete_model", lambda _s, m: pretend.names.remove(m))
     monkeypatch.setattr(OllamaClient, "model_vram_status", lambda _s, m: pretend.inside.get(m))
     script = pretend.script
@@ -1014,7 +1023,7 @@ def test_an_app_that_is_gone_says_nothing_about_the_model(gw, pg, ollama) -> Non
     assert pg.get_attribute("#modelSwitch", "title").startswith("Cagentic isn\u2019t responding")
     assert "ready" not in pg.get_attribute("#msDot", "class")
     expect(button).to_be_hidden()
-    assert "In memory" not in pg.inner_text("#mmList")
+    assert "Loaded" not in pg.inner_text("#mmList")
     assert "Ollama" not in pg.inner_text("#modelMenu")
 
     pg.unroute("**/api/**")
@@ -1135,6 +1144,74 @@ def test_a_page_from_before_a_restart_offers_to_load_itself_again(gw, pg) -> Non
     assert old != gw.token
 
 
+# -- a picture for a model that can't see it ---------------------------------------------------
+
+PHOTO = {
+    "name": "evening.png",
+    "mimeType": "image/png",
+    "buffer": base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    ),
+}
+
+
+def offered(pg) -> list[str]:
+    return pg.eval_on_selector_all("#mmList [data-m]", "rows => rows.map(r => r.dataset.m)")
+
+
+def test_a_picture_for_a_model_that_cant_see_it_says_so_before_it_is_sent(gw, pg, ollama) -> None:
+    # It went out, and the reply was about a picture the model had never seen.
+    ollama.sees = {GEMMA}
+    pg.reload()
+    pg.wait_for_selector("#modelSwitch:enabled")
+    pg.set_input_files("#fileInput", files=[PHOTO])
+    note = pg.locator("#attachNote")
+    expect(note).to_contain_text("Qwen3 0.6B can’t see pictures.")
+
+    note.get_by_role("button").click()  # the menu, with those that can
+    expect(pg.locator("#mmOnly")).to_be_visible()
+    assert offered(pg) == [GEMMA]
+    expect(pg.locator("#mmList .mm-facts")).to_contain_text("Sees pictures")
+    pg.fill("#mmSearch", "llama")
+    expect(pg.locator("#mmList")).to_contain_text("None of these can see pictures")
+    pg.click("#mmList [data-mm-all]")
+    assert offered(pg) == [LLAMA]
+    pg.fill("#mmSearch", "gemma")
+    pg.click(f'#mmList [data-m="{GEMMA}"]')
+
+    expect(note).to_be_hidden()
+    pg.click("#modelSwitch")  # opened by hand it has all of them
+    assert sorted(offered(pg)) == sorted([QWEN, LLAMA, GEMMA])
+
+
+def test_a_picture_that_wasnt_seen_is_asked_about_again_with_a_model_that_sees_it(
+    gw, pg, ollama
+) -> None:
+    ollama.sees = {GEMMA}
+    pg.set_input_files("#fileInput", files=[PHOTO])
+    expect(pg.locator("#attachBar")).to_contain_text("evening.png")
+    until(pg, "_attachments.every(a => !a.pending)")
+    pg.fill("#input", "what is this?")
+    pg.press("#input", "Enter")
+    note = pg.locator(".note-row", has_text="only got the name of evening.png")
+    expect(note).to_be_visible()
+    until(pg, "!state.busy")
+
+    note.get_by_role("button").click()
+    expect(pg.locator("#mmOnly")).to_be_visible()
+    pg.keyboard.press("Escape")  # not yet. The way out stays
+    note.get_by_role("button").click()
+    expect(pg.locator("#mmOnly")).to_be_visible()
+    assert offered(pg) == [GEMMA]
+    pg.click(f'#mmList [data-m="{GEMMA}"]')
+
+    expect(pg.locator(".msg-row.assistant")).to_contain_text("Gemma 3 4B")
+    until(pg, "!state.busy")
+    expect(note).to_have_count(0)
+    asked = [m for m in gw.session["messages"] if m["role"] == "user"]
+    assert len(asked) == 1 and "what is this?" in asked[0]["content"]
+
+
 # -- two answers that cross --------------------------------------------------------------------
 
 
@@ -1183,3 +1260,74 @@ def test_an_effort_that_was_refused_goes_back(gw, pg) -> None:
 
     expect(pg.locator("#appToast.show")).to_contain_text("Not now.")
     expect(pg.locator("#mmEffort [aria-checked=true]")).to_have_text("Medium")
+
+
+# -- notices ------------------------------------------------------------------------------------
+
+LOADS = """([model, seconds]) => {
+  const told = state => memApply({available: true, ollama: 'running',
+    models: [{name: model.replace('ollama:', ''), state, size: 6e9, since: seconds}]});
+  told('loading'); told('loaded');
+}"""
+
+
+def test_ready_is_said_after_a_long_wait_and_not_over_what_you_write(gw, pg) -> None:
+    """ "Gemma 3 12B is ready" came up after every few seconds that a model needs once you write,
+    and stood over the question while its answer was already coming."""
+    notice = pg.locator("#appToast.show")
+    pg.evaluate(LOADS, [QWEN, 4])
+    assert notice.count() == 0
+    pg.fill("#input", "hello there")
+    pg.evaluate(LOADS, [QWEN, 90])
+    assert notice.count() == 0
+
+    pg.fill("#input", "")
+    pg.evaluate(LOADS, [QWEN, 90])
+    expect(notice).to_contain_text("is ready")
+
+
+COVERED = """() => {
+  const over = document.querySelector('#appToast.show').getBoundingClientRect();
+  const under = n => { const r = n.getBoundingClientRect();
+    return r.width && r.left < over.right && r.right > over.left && r.top < over.bottom && r.bottom > over.top; };
+  const dialog = document.querySelector('.modal:not(.hidden)');
+  return [...(dialog || document).querySelectorAll('button, h2, input, .msg-row.user .bubble')]
+    .filter(n => n.id !== 'appToast' && !n.closest('#appToast, .conversation-heading') && under(n))
+    .map(n => n.id || n.textContent.trim());
+}"""
+
+
+@pytest.mark.parametrize("width", [1280, 760])
+def test_a_notice_covers_neither_the_question_nor_a_button(gw, pg, width) -> None:
+    # It stood under the top line, where the question is while it is being answered, and in a
+    # dialog across the line below the title.
+    pg.set_viewport_size({"width": width, "height": 600})
+    pg.fill("#input", "a question that is long enough to reach across half of the window " * 3)
+    pg.press("#input", "Enter")
+    pg.wait_for_selector(".msg-row.assistant:has-text('Hello from the fake model')")
+    until(pg, "!state.busy")
+    for where in ("0", "openSettings()", "openModels('installed')"):
+        pg.keyboard.press("Escape")
+        pg.evaluate(f"() => {{ {where}; toast('Deleted Gemma 3 4B.'); }}")
+        pg.wait_for_timeout(300)
+        assert pg.evaluate(COVERED) == [], where
+    # What doesn't fit there stands below the line, inside the window.
+    pg.evaluate(
+        "() => toast('It needs 21 GB, and 9 GB are free. ' + 'Unload the others. '.repeat(9), true)"
+    )
+    box = pg.locator("#appToast.show").bounding_box()
+    assert box["x"] >= 0 and box["x"] + box["width"] <= width and box["y"] > 0
+
+
+def test_a_shortcut_goes_by_shift_and_not_by_the_case_of_its_letter(gw, pg) -> None:
+    # With Caps Lock on, Ctrl+Shift+M listened to the microphone and Ctrl+M opened nothing.
+    pg.evaluate("() => { window.heard = 0; toggleMic = () => { heard++; }; }")
+    menu = pg.locator("#modelMenu")
+    pg.keyboard.press("Control+Shift+m")  # what Caps Lock makes of the M
+    expect(menu).to_be_visible()
+    pg.keyboard.press("Control+Shift+M")
+    expect(menu).to_be_hidden()
+    pg.keyboard.press("Control+M")
+    pg.keyboard.press("Control+m")
+    expect(menu).to_be_hidden()
+    assert pg.evaluate("heard") == 2

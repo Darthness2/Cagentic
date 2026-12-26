@@ -30,6 +30,19 @@ let state = {
   _openProjects: new Set(), _openUnaffiliated: true, _openProjectsRoot: true, startedIn: '',
 };
 
+// ---- KEYS ---------------------------------------------------------------------
+// One way to write a shortcut, wherever it stands: "Ctrl Shift O", and "⌘ ⇧ O" on a Mac. The
+// sidebar said "Ctrl Shift O", its tooltip "Ctrl+Shift+O", and a menu on a Mac had a third order.
+const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
+const KEY_NAMES=IS_MAC?{Mod:'\u2318',Shift:'\u21e7',Alt:'\u2325'}:{Mod:'Ctrl'};
+function keyList(combo){ return combo.split(' ').map(k=>KEY_NAMES[k]||k); }
+function keyText(combo){ return keyList(combo).join(' '); }
+function keyCaps(combo){ return '<span class="st-combo">'+keyList(combo).map(k=>'<kbd>'+esc(k)+'</kbd>').join('')+'</span>'; }
+function sendKey(){ return keyText(prefs.sendKey==='mod'?'Mod Enter':'Enter'); }
+// What a button does and the keys for it: "Hide the sidebar (Ctrl B)".
+function keyTitle(el,what){ el.title=what+' ('+keyText(el.dataset.keys)+')'; }
+document.querySelectorAll('[data-keys]').forEach(el=>{ if(el.title) keyTitle(el,el.title); else el.textContent=keyText(el.dataset.keys); });
+
 // ---- PREFERENCES (this device) ------------------------------------------------
 // How the app looks and feels on this screen: text size, width, density, the
 // send key. Kept in localStorage rather than the gateway's config because a
@@ -54,8 +67,6 @@ function keepLook(key,value){
   }catch(e){}
 }
 let prefs={...PREF_DEFAULTS};
-const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
-const MOD_KEY=IS_MAC?'⌘':'Ctrl', SHIFT_KEY=IS_MAC?'⇧':'Shift';
 try{
   const saved=JSON.parse(localStorage.getItem('cagentic_prefs')||'{}');
   for(const k of Object.keys(PREF_DEFAULTS)) if(typeof saved[k]===typeof PREF_DEFAULTS[k]) prefs[k]=saved[k];
@@ -163,7 +174,7 @@ document.addEventListener('click',e=>{
   img.className=gate.dataset.cls||'md-img';
   img.alt=gate.dataset.alt||'';
   // An inline onerror= would be dead under the page's CSP (script-src 'self').
-  img.addEventListener('error',()=>{ img.replaceWith(document.createTextNode(img.alt||'Image could not load')); });
+  img.addEventListener('error',()=>{ img.replaceWith(document.createTextNode(img.alt||'Picture not available')); });
   img.src=gate.dataset.src;
   gate.replaceWith(img);
 });
@@ -183,6 +194,8 @@ const HL_KEYWORDS={
   sh:/\b(if|then|else|elif|fi|for|while|do|done|case|esac|function|return|export|local|echo|cd|set|source|sudo|exit)\b/g,
   sql:/\b(SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|DROP|ALTER|JOIN|LEFT|RIGHT|INNER|OUTER|ON|GROUP|BY|ORDER|HAVING|LIMIT|AS|AND|OR|NOT|NULL|DISTINCT|UNION|INDEX|PRIMARY|KEY|FOREIGN|REFERENCES)\b/gi,
 };
+// 0x8769, 1_000, 2.5e-3 and 10n are numbers too. The minus in "a -1" is not part of one.
+const _HL_NUMBER=/\b(?:0[xX][\da-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?)[a-zA-Z]{0,3}\b/g;
 // Ordered: whichever pattern matches earliest wins, so a keyword inside a
 // string is never highlighted as a keyword.
 function _hlRules(lang){
@@ -201,7 +214,7 @@ function _hlRules(lang){
   r.push([/\/\*[\s\S]*?\*\/|(?:^|\s)(?:\/\/|#).*$/gm,'hc']);
   r.push([/"(?:[^"\\\n]|\\.)*?"|'(?:[^'\\\n]|\\.)*?'|`(?:[^`\\]|\\.)*?`/g,'hs']);
   if(HL_KEYWORDS[lang]) r.push([HL_KEYWORDS[lang],'hk']);
-  r.push([/\b-?\d+(?:\.\d+)?\b/g,'hn']);
+  r.push([_HL_NUMBER,'hn']);
   r.push([/\b([A-Za-z_$][\w$]*)(?=\s*\()/g,'hf']);
   return r;
 }
@@ -241,11 +254,13 @@ function highlight(escaped, lang){
 // ---- MARKDOWN ---------------------------------------------------------------
 function _codeBlockHTML(lang, code){
   const clean=code.replace(/\n$/,'');
-  const label=esc((lang||'').toLowerCase());
+  // Without a language there is nothing to say above the code ("text" says nothing either), so
+  // Copy stands beside it instead of in an empty bar.
+  const label=/^(?:te?xt|plain(?:text)?|none)$/i.test(lang||'')?'':esc((lang||'').toLowerCase());
   // data-raw carries the *unhighlighted* source so COPY yields real code, not
   // markup, no matter what the highlighter did to it.
-  return '<div class="codeblock" data-raw="'+esc(clean)+'">'+
-    '<div class="cb-head"><span class="cb-lang">'+label+'</span>'+
+  return '<div class="codeblock'+(label?'':' bare')+'" data-raw="'+esc(clean)+'">'+
+    '<div class="cb-head">'+(label?'<span class="cb-lang">'+label+'</span>':'')+
     '<button class="cb-copy" title="Copy code">'
       +'<svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>'+
     '<pre><code>'+highlight(escText(clean),lang)+'</code></pre></div>';
@@ -324,6 +339,12 @@ function _sourceLine(line){
 }
 // Inline formatting only. Takes escaped text. What must not be read as markup again (code, maths,
 // addresses) is set aside first: `a*b*c` used to lose its stars and go italic inside the code.
+// Models write H<sub>2</sub>O and <kbd>Ctrl</kbd>, for which Markdown has no sign of its own. Only
+// these, in pairs and without attributes; everything else stays the text it is.
+function _fewTags(s){
+  for(let i=0,was='';i<3&&was!==s;i++){ was=s; s=s.replace(/&lt;(sub|sup|kbd|b|i|u|em|strong|mark|small)&gt;((?:(?!&lt;\1&gt;)[\s\S])*?)&lt;\/\1&gt;/gi,(m,t,inner)=>'<'+t.toLowerCase()+'>'+inner+'</'+t.toLowerCase()+'>'); }
+  return s;
+}
 function _inline(s){
   const held=[], hold=h=>'\x01'+(held.push(h)-1)+'\x01';
   // Inside an attribute only text may stand: markup in there would close it.
@@ -336,6 +357,7 @@ function _inline(s){
   s=s.replace(/(^|[^\w$\\])\$(?=\S)([^$\n]*?[^\s$\\])\$(?![\w$])/g,(m,p,t)=>/[\\^_=]|^[A-Za-z]$|^[A-Za-z]\W/.test(t)?p+hold('<span class="tex">'+_tex(t)+'</span>'):m);
   s=s.replace(/\\([\\`*_{}\[\]()#+\-.!|~$])/g,(m,c)=>hold(c));
   s=s.replace(/&amp;(nbsp|lt|gt|amp|quot|#\d{1,6}|#x[\da-f]{1,6});/gi,'&$1;').replace(/&lt;br\s*\/?&gt;/gi,'<br>');
+  s=_fewTags(s);
   // An address may hold a pair of brackets: …/wiki/Lira_(currency)
   const to='\\(\\s*((?:[^()\\s]|\\([^()\\s]*\\))+)(?:\\s+(?:&quot;|&#39;)[\\s\\S]*?(?:&quot;|&#39;))?\\s*\\)';
   // Where it leads is said on it when its words don't: the app's window has no line at the bottom for that.
@@ -411,6 +433,9 @@ function _mdBlocks(lines) {
 
     // Code: up to a closing fence of the same kind, at least as long, or the end of the text.
     const f=_FENCE.exec(line);
+    // The opening line alone is no code yet, and its language may still be coming in: drawn now,
+    // the box would first stand there empty and then change its shape.
+    if(f&&i===lines.length-1) continue;
     if(f){
       const end=_fenceEnd(lines,i), body=lines.slice(i+1,end).map(l=>l.slice(Math.min(f[1].length,/^\s*/.exec(l)[0].length)));
       i=end; flushPara(); out.push(_codeBlockHTML(f[3],body.join('\n'))); continue;
@@ -617,28 +642,37 @@ const _sizes=new ResizeObserver(()=>scrollDown());
 _sizes.observe(log);
 // Long sessions otherwise grow an unbounded DOM: a few hundred tool rows and
 // code blocks visibly degrade scrolling. Trim from the top, which is the part
-// already scrolled past, and say so rather than silently dropping history —
-// the full transcript is still on the server.
+// already scrolled past, and leave a button there that brings it back.
 const MAX_THREAD_NODES=320;
 const TRIM_TO=240;
 function trimThread(){
   const thread=log.querySelector('.j-thread');
-  // Never while a saved chat is drawn: the note below sends people there to see it whole.
-  if(_drawing||!thread||thread.children.length<=MAX_THREAD_NODES) return;
-  const before=log.scrollHeight;
-  let drop=thread.children.length-TRIM_TO;
-  while(drop-- > 0 && thread.firstElementChild){
-    if(thread.firstElementChild.classList.contains('thread-trimmed')) break;
-    thread.firstElementChild.remove();
+  // Never while a saved chat is drawn, nor once somebody has asked for the whole one, nor away from
+  // under somebody who is reading further up.
+  if(_drawing||!_stick||!thread||thread._whole||thread.children.length<=MAX_THREAD_NODES) return;
+  let note=thread.querySelector('.thread-trimmed');
+  if(!note){
+    note=document.createElement('div'); note.className='thread-trimmed'; note._rows=[];
+    note.innerHTML='<button type="button" class="j-link">Show earlier messages</button>';
+    note.firstChild.onclick=showEarlier;
   }
-  if(!thread.querySelector('.thread-trimmed')){
-    const note=document.createElement('div');
-    note.className='note-row thread-trimmed';
-    note.textContent='Earlier messages hidden to keep this page fast — reopen the chat to see them all.';
-    thread.insertBefore(note,thread.firstChild);
-  }
-  // Keep the viewport where the user was reading rather than jumping.
-  log.scrollTop=Math.max(0,log.scrollTop-(before-log.scrollHeight)); _lastTop=log.scrollTop;
+  // Down to a question: an answer alone at the top is half a conversation.
+  const rows=[...thread.children].filter(el=>el!==note); let gone=rows.length-TRIM_TO;
+  while(gone<rows.length-1&&!rows[gone].matches('.msg-row.user')) gone++;
+  changeAbove(()=>{ rows.slice(0,gone).forEach(el=>{ el.remove(); note._rows.push(el); }); thread.prepend(note); });
+}
+function showEarlier(){
+  const thread=log.querySelector('.j-thread'), note=thread&&thread.querySelector('.thread-trimmed'); if(!note) return;
+  thread._whole=true; changeAbove(()=>note.replaceWith(...note._rows));
+}
+// Rows come or go above what is in view. That stays where it is, and what the view is on its way to
+// moves along. The position was read after the rows had gone, when the browser had already moved it,
+// and the chat raced past from thousands of pixels above at every message sent.
+function changeAbove(change){
+  const last=getThread().lastElementChild, top=log.scrollTop, was=topOf(last);
+  change();
+  const by=topOf(last)-was; _askedTop+=by; if(_glide.to!==null) _glide.to+=by;
+  fitRoom(); log.scrollTop=top+by; _lastTop=log.scrollTop; syncJump();
 }
 function getThread(){ let t=log.querySelector('.j-thread'); if(!t){t=document.createElement('div');t.className='j-thread';log.appendChild(t);_sizes.disconnect();_sizes.observe(log);_sizes.observe(t);} return t; }
 function setEmptyMode(empty){
@@ -1734,12 +1768,14 @@ function drawFirstModel(){
   const without=going&&pull.ollama==='stopped'?ollamaAway(pull.problem):null; // nothing is on its way then
   const say=(el,text)=>{ if(el.textContent!==text) el.textContent=text; };
   say(box.parentElement.querySelector('.j-empty-title'),without?without.title:mb.pulls.filter(p=>p.state==='running').length>1?'Your models are on their way':going?'Your model is on its way':'Choose a model to start');
-  say(box.parentElement.querySelector('.j-empty-sub'),without?without.text:going?'Write your first message now if you like. It is sent when '+name+' is ready.'
+  say(box.parentElement.querySelector('.j-empty-sub'),without?without.text:going?(_queue.length?'Nothing more to do: '+name+' answers as soon as it’s here.'
+      :'Write your first message now if you like. It is sent when '+name+' is ready.')
     :'A model is what answers you. It can run on this computer or in the cloud.');
   drawCards(waysToAModel());
   if(pull){ mbDraw(box,mb.pulls.filter(isFirstPull).map(mbDownloadRow).join('')); mbBindDownloads(box); askForPicks(); return; }
-  // Models to choose from make a download the second-best idea; the list below leads with them.
-  if(mmModels().some(m=>!isCloudModel(m.spec)&&!m.missing)){ box.innerHTML=''; return; }
+  // Models to choose from make a download the second-best idea; the list below leads with them. Those
+  // of a cloud service do too where there is no Ollama: it was asked for again right after the key.
+  if(readyModels().some(m=>!isCloudModel(m.spec)||ollamaOff())){ box.innerHTML=''; return; }
   if(ollamaOff()){
     const away=ollamaAway();
     mbDraw(box,'<div class="first-card" data-row="ollama"><div class="first-text"><strong>'+away.title+'</strong><span class="mb-line">'+esc(away.text)+'</span></div>'+away.button('mb-btn primary')+'</div>');
@@ -1773,7 +1809,7 @@ function firstPull(){
 }
 // "Ask Cagentic\u2026" with nobody there to ask.
 function syncModelNeed(){
-  input.placeholder=state.settings.model?'Ask Cagentic\u2026':mb.pulls.some(p=>p.state==='running')?'Write your first message\u2026':'Choose a model first';
+  input.placeholder=state.settings.model?'Ask Cagentic\u2026':!mb.pulls.some(p=>p.state==='running')?'Choose a model first':_queue.length?'Write another message\u2026':'Write your first message\u2026';
 }
 // What was written before there was a model goes out now that there is one.
 function sendWaiting(){
@@ -1799,15 +1835,15 @@ const REPLY_ACTIONS_HTML=
 const OTHER_VERSION_HTML=
   '<button class="msg-act-btn" type="button" data-act="swap" title="Show the other version" aria-label="Show the other version">'+
   '<svg class="ico sm" aria-hidden="true"><use href="#i-back"/></svg><span>Other version</span></button>';
-function _wireCopy(btn, getText){
+function _wireCopy(btn, getText, getHTML=()=>''){
   btn.onclick=()=>{
     const label=btn.querySelector('span'), icon=btn.querySelector('use');
-    copyText(getText()).then(()=>{
+    copyText(getText(),getHTML()).then(()=>{
       const was=label.textContent; label.textContent='Copied'; btn.classList.add('did-copy');
       // The label is hidden on the icon-only toolbar, so the icon answers too.
       if(icon) icon.setAttribute('href','#i-check');
       setTimeout(()=>{label.textContent=was;btn.classList.remove('did-copy'); if(icon) icon.setAttribute('href','#i-copy');},1400);
-    }).catch(()=>toast('This could not be copied. Select the text and press '+MOD_KEY+'+C.',true));
+    }).catch(()=>toast('Couldn’t copy this. Select the text and press '+keyText('Mod C')+'.',true));
   };
 }
 function wireMsgActions(row, idx, rawText, displayText){
@@ -1815,10 +1851,15 @@ function wireMsgActions(row, idx, rawText, displayText){
   _wireCopy(row.querySelector('[data-act="copy"]'), ()=>row._displayMessage||'');
   row.querySelector('[data-act="edit"]').onclick=()=>editMsg(idx,row,displayText??rawText);
 }
-// Edit and Regenerate wait for the reply that is running. They used to do nothing at all then.
+// Edit and Regenerate of an earlier message wait for the reply that is running.
 function waitForReply(){
   if(state.busy) toast('Wait for the reply to finish, or stop it first.');
   return state.busy;
+}
+// Ask the question over *note* once more, also while its answer is still being written.
+async function askAgain(note){
+  if(state.busy) await abortGeneration({announce:false});
+  regenerate(note.closest('.msg-row')||note);
 }
 // Everything after the message goes with its old answer, and nothing brings it back. With later
 // messages there, say so first.
@@ -1836,7 +1877,7 @@ function regenerate(replyRow){
   for(let i=kids.indexOf(replyRow)-1;i>=0;i--){
     if(kids[i].classList.contains('msg-row')&&kids[i].classList.contains('user')){ userRow=kids[i]; break; }
   }
-  if(!userRow){ addNote('Nothing to regenerate — no user message above this reply.',true); return; }
+  if(!userRow){ addNote('There is no message above this reply to answer again.',true); return; }
   const rows=[...thread.querySelectorAll('.msg-row.user')];
   const idx=rows.indexOf(userRow);
   const text=userRow._rawMessage||userRow.querySelector('.bubble').textContent||'';
@@ -1880,12 +1921,25 @@ function _splitUserPayload(raw, explicitAttachments){
 }
 function _userAttachmentsHTML(attachments){
   if(!attachments.length) return '';
-  return '<div class="user-attachments" aria-label="Attachments">'+attachments.map(a=>
-    '<span class="user-attachment"'+(/\.(png|jpe?g|gif|webp|bmp)$/i.test(a.path)?' data-picture="'+esc(a.path)+'"':'')+'>'+
-    '<svg class="ico sm" aria-hidden="true"><use href="#i-attach"/></svg>'+
-    '<span class="user-attachment-name">'+esc(a.name)+'</span></span>'
-  ).join('')+'</div>';
+  const shows=a=>/\.(png|jpe?g|gif|webp|bmp)$/i.test(a.path);
+  const line=files=>files.length?'<div>'+files.map(a=>
+    '<button type="button" class="user-attachment" title="Open '+esc(a.name)+'" data-file="'+esc(a.path)+'"'+(shows(a)?' data-picture="'+esc(a.path)+'"':'')+'>'+
+    '<svg class="ico sm" aria-hidden="true"><use href="#i-file"/></svg>'+
+    '<span class="user-attachment-name">'+esc(a.name)+'</span></button>'
+  ).join('')+'</div>':'';
+  // Pictures first, and the files on a line of their own under them.
+  return '<div class="user-attachments" aria-label="Attachments">'+line(attachments.filter(shows))+line(attachments.filter(a=>!shows(a)))+'</div>';
 }
+// A sent file opens in its own program, and a photo, sent or in a reply, large in this window.
+log.addEventListener('click',e=>{
+  const file=e.target.closest('.user-attachment'), photo=e.target.closest('.user-picture,.md-img');
+  if(photo) showLarge(photo.querySelector('img')||photo); else if(file) showFile(file.dataset.file,'open');
+});
+function showLarge(img){
+  const large=$('#pictureModal img'); large.src=img.src; large.alt=img.alt;
+  openDialog('#pictureModal');
+}
+$('#pictureModal').onclick=()=>closeDialog('#pictureModal');
 // A picture that was sent is shown, not named. An <img src> can't carry the page's token, so the
 // bytes are fetched like everything else. One that is gone keeps its name.
 const _pictures=new Map();
@@ -1898,8 +1952,9 @@ function showPictures(row){
         _pictures.set(path,URL.createObjectURL(await r.blob()));
       }
     }catch(e){ return; }
-    const img=document.createElement('img'); img.className='user-picture'; img.alt=img.title=el.textContent;
-    img.onload=()=>{ el.replaceWith(img); scrollDown(); };
+    const img=document.createElement('img'), b=document.createElement('button'); img.alt=el.textContent;
+    b.type='button'; b.className='user-picture'; b.title='Show it large'; b.append(img);
+    img.onload=()=>{ el.replaceWith(b); scrollDown(); };
     img.src=_pictures.get(path);
   });
 }
@@ -1981,7 +2036,7 @@ function offerOtherVersion(row){
   regen.nextElementSibling.onclick=async()=>{
     if(waitForReply()) return;
     try{ setCurrent(await api('/api/chat/swap',{id:row._id,...shownChat()})); getThread().querySelector('[data-act="swap"]')?.focus({preventScroll:true}); }
-    catch(e){ toast(e.status?e.message:'The other version could not be opened. Try again.',true); }
+    catch(e){ toast(e.status?e.message:'Couldn’t open the other version. Try again.',true); }
   };
 }
 // Stopped or failed before a word was written, an edit is undone here as it is in the gateway.
@@ -2034,40 +2089,46 @@ async function streamEdit(idx,text,edit){
   }
 }
 
-function editMsg(idx,row,origText){
-  if(waitForReply()) return;
+async function editMsg(idx,row,origText){
+  // On the question being answered the pencil means one thing: stop, I want to ask it differently.
+  if(state.busy&&row===[...getThread().querySelectorAll('.msg-row.user')].at(-1)) await abortGeneration();
+  if(waitForReply()||!row.isConnected||row.classList.contains('editing')) return;
   row.classList.add('editing');
   const bubble=row.querySelector('.bubble');
   const actions=row.querySelector('.msg-actions');
   const originalBubble=bubble.innerHTML;
   const originalRaw=row._rawMessage||origText;
   const originalAttachments=[...(row._attachments||_splitUserPayload(originalRaw).attachments)];
+  let files=originalAttachments;
   const ta=document.createElement('textarea'); ta.className='edit-area'; ta.value=origText;
-  bubble.innerHTML=''; bubble.appendChild(ta);
+  // The files that go along, each with a way to leave it out. They went along unseen.
+  const chips=document.createElement('div'); chips.className='attach-bar';
+  const showFiles=()=>chips.replaceChildren(...files.map(a=>attachChip(a,()=>{ files=files.filter(f=>f!==a); showFiles(); ta.focus(); })));
+  showFiles(); bubble.replaceChildren(ta,chips);
   ta.style.height=Math.min(ta.scrollHeight,200)+'px';
   ta.addEventListener('input',()=>{ ta.style.height='auto'; ta.style.height=Math.min(ta.scrollHeight,200)+'px'; });
   ta.focus(); ta.setSelectionRange(ta.value.length,ta.value.length);
   // The label says what the button does (it sends), and the pair is the app's
   // usual solid + ghost, not a green and a red outline.
   actions.innerHTML='<button class="msg-act-btn edit-cancel" type="button" title="Cancel (Esc)"><span>Cancel</span></button>'+
-    '<button class="msg-act-btn edit-save" type="button" title="Send ('+(prefs.sendKey==='mod'?MOD_KEY+'+Enter':'Enter')+')"><svg class="ico sm" aria-hidden="true"><use href="#i-send"/></svg><span>Send</span></button>';
+    '<button class="msg-act-btn edit-save" type="button" title="Send ('+sendKey()+')"><span>Send</span></button>';
   const save=()=>{
-    if(!ta.value.trim()){cancel();return;}
+    if(!ta.value.trim()&&!files.length){cancel();return;}
     if(!waitForReply()) confirmRewind(row,{title:'Send the edited message?',ok:'Send'},resend);
   };
   const resend=async()=>{
     const newText=ta.value.trim();
     row.classList.remove('editing');
-    const newRaw=withMentions(newText,originalAttachments.filter(a=>a.path));
-    row._rawMessage=newRaw; row._displayMessage=newText; row._attachments=originalAttachments;
-    bubble.innerHTML='<div class="user-message-text">'+esc(newText)+'</div>'+_userAttachmentsHTML(originalAttachments);
+    const newRaw=withMentions(newText,files.filter(a=>a.path));
+    row._rawMessage=newRaw; row._displayMessage=newText; row._attachments=files;
+    bubble.innerHTML=(newText?'<div class="user-message-text">'+esc(newText)+'</div>':'')+_userAttachmentsHTML(files);
     actions.innerHTML=MSG_ACTIONS_HTML; wireMsgActions(row,idx,newRaw,newText); showPictures(row);
     const reopen=()=>{
       row.querySelector('[data-act="edit"]').click();
       const again=row.querySelector('.edit-area'); if(again){ again.value=newText; again.dispatchEvent(new Event('input')); }
     };
     // Refused: the message keeps its old text, and the new text is not lost.
-    if(await streamEdit(idx,newRaw,{cancel,reopen})===false){ cancel(); restoreComposerDraft(newRaw,{displayText:newText,attachments:originalAttachments}); input.focus(); }
+    if(await streamEdit(idx,newRaw,{cancel,reopen})===false){ cancel(); restoreComposerDraft(newRaw,{displayText:newText,attachments:files}); input.focus(); }
   };
   const cancel=()=>{
     row.classList.remove('editing');
@@ -2111,7 +2172,7 @@ function wireReplyActions(row){
   const acts=row.querySelector('.msg-actions.reply'); if(!acts) return;
   // The reply's own markdown is the faithful copy: lists keep their numbers and line breaks,
   // which reading the rendered blocks back ran together.
-  _wireCopy(acts.querySelector('[data-act="copy"]'), ()=>replyText(row));
+  _wireCopy(acts.querySelector('[data-act="copy"]'), ()=>replyText(row), ()=>replyHTML(row));
   acts.querySelector('[data-act="regen"]').onclick=()=>regenerate(row);
 }
 function replyText(row){
@@ -2241,7 +2302,7 @@ function showMemoryLine(row,chip,done){
     button('Undo',async b=>{
       b.disabled=true;
       try{ _memData=await api('/api/memory/undo',done); over(); toast(chip.title.startsWith('Skill')?'The skill is as it was before':'Memory is as it was before'); }
-      catch(e){ b.disabled=false; toast(e.message||'That could not be undone.',true); }
+      catch(e){ b.disabled=false; toast(e.message||'Couldn’t undo that. Try again.',true); }
     });
     line.lastChild.classList.add('memory-undo');
   } else if(done===false) over();
@@ -2364,13 +2425,31 @@ function toast(text,isErr,action){
   // The cursor stays in the message box. On a button that is gone, Enter pressed that and sent nothing.
   t.onmousedown=e=>e.preventDefault();
   t.onclick=away; t.onmouseenter=()=>clearTimeout(t._h); t.onmouseleave=()=>{ clearTimeout(t._h); if(!stays) t._h=setTimeout(away,1500); };
-  // Over what it is about: the open dialog, or else the chat. The window's middle is neither.
-  const over=(document.querySelector('.modal:not(.hidden) .modal-card')||$('#mainContent')).getBoundingClientRect();
-  const half=t.offsetWidth/2+8, middle=over.left+over.width/2;
-  t.style.left=Math.max(half,Math.min(window.innerWidth-half,middle))+'px';  // never past the edge
+  placeToast(t);
   const time=toastTime(t,isErr?8000:action?6400:3200);
   t.classList.remove('show'); void t.offsetWidth; t.classList.add('show'); t.inert=false;
   clearTimeout(t._h); t.classList.toggle('stays',stays); if(!stays) t._h=setTimeout(away,time);
+}
+// Into the top line of what it is about, the chat or the open dialog, beside everything that can be
+// pressed there. Below that line it stood over the question, which is at the top of the window while
+// its answer is being written. It still goes below when the line has no room for it.
+function placeToast(t){
+  const dialog=_visibleDialog(), over=(dialog&&dialog.querySelector('.modal-card')||$('#mainContent')).getBoundingClientRect();
+  const bar=dialog?dialog.querySelector('.st-head,.mb-head,.modal-head'):$('.hud-header');
+  const line=(bar&&bar.offsetHeight?bar:$('.hud-header')).getBoundingClientRect(), half=t.offsetWidth/2+8;
+  let from=0, to=window.innerWidth, middle=(over.left+over.right)/2, top=line.bottom+8;
+  if(bar){
+    // A chat's own title may be covered for three seconds, a button and a dialog's title may not.
+    const taken=[...bar.querySelectorAll('button,h2')].filter(n=>!n.closest('.conversation-heading')&&n.offsetWidth).map(n=>n.getBoundingClientRect());
+    const mid=(line.left+line.right)/2, left=Math.max(line.left,...taken.filter(r=>r.left<mid).map(r=>r.right)), right=Math.min(line.right,...taken.filter(r=>r.left>=mid).map(r=>r.left));
+    if(right-left>=2*half){
+      from=left; to=right; top=line.top+Math.max(8,(line.height-t.offsetHeight)/2);
+      // Close beside the tabs it looked like one more of them.
+      middle=mid-half>=left&&mid+half<=right?mid:(left+right)/2;
+    }
+  }
+  t.style.left=Math.max(from+half,Math.min(to-half,middle))+'px';  // never past the edge
+  t.style.top=top+'px';
 }
 // Three seconds are enough for "Deleted Gemma 3 4B." and not for why a model couldn't be loaded.
 function toastTime(t,least){
@@ -2513,7 +2592,13 @@ function addEnding(e){
   const failed=e.how==='failed', n=document.createElement('div');
   n.className='note-row ending'+(failed?' err':''); n.setAttribute('role',failed?'alert':'status'); n.ending=e;
   n.innerHTML=(failed?'<svg class="ico" aria-hidden="true"><use href="#i-warning"/></svg>':'')+'<div class="note-text"></div><div class="note-acts"></div>';
-  getThread().appendChild(n); paintEnding(n); scrollDown();
+  getThread().appendChild(n);
+  // One sentence with nothing to press ends the words above it. It stood under their Copy and Regenerate.
+  if(e.how==='stopped'&&!waysOut(e,n).length){
+    const words=n.previousElementSibling.querySelector('.assistant-content');
+    words.insertBefore(n,words.querySelector(':scope > .msg-actions'));
+  }
+  paintEnding(n); scrollDown();
   // Until it has looked again, the page still believes what this failure just disproved. One that
   // breaks off in the middle has no code for it: Ollama being gone is the likeliest reason.
   const look=e.code==='not_installed'?loadModelCatalog():e.code==='not_running'||failed&&state.busy&&!isCloudModel(wait.spec)?memBroke():null;
@@ -2548,7 +2633,7 @@ function waysOut({how,code,text},note){
   const tune=(label,dial)=>[label,()=>openSettings('tuning',{focus:'#tn-'+dial})];
   const setup=(label,at)=>[label,()=>openSettings('models',{focus:at})];
   // Words that did arrive have Copy and Regenerate under them. A thought alone, or nothing, does not.
-  if(how==='stopped') return note.previousElementSibling?.matches('.msg-row.assistant:not(.tool-only)')?[]:[again];
+  if(how==='stopped') return note.parentElement?.matches('.assistant-content')||note.previousElementSibling?.matches('.msg-row.assistant:not(.tool-only)')?[]:[again];
   if(says('raise the limit in')) return [go,tune('Raise the limit','max_steps')];
   if(says('Say "continue"')) return how==='failed'?[go,again]:[go];
   if(code==='not_running'&&/^Ollama isn/.test(text)) return note.looked&&mem.available?[again,other]
@@ -2558,7 +2643,7 @@ function waysOut({how,code,text},note){
   if(code==='not_installed') return note.looked&&modelState(spec).kind!=='missing'?[again,other]:[other,['Download it',()=>findModel(spec,true)]];
   if(code==='cant_run'&&/download it again/.test(text)&&!isBig(spec)) return [['Download it again',()=>fetchAgain(spec.replace(/^ollama:/,''))],other];
   if(code==='cant_run'||says('Pick another model.')) return [other];
-  if(code==='no_memory'&&memOthers(spec).length) return [['Unload the others',async()=>{ await memAlone(spec); note.busy=false; regenerate(note); },'Freeing memory…'],other,...(isBig(spec)?[]:[tune('Lower the context length','num_ctx')])];
+  if(code==='no_memory'&&memOthers(spec).length) return [['Unload the others',async()=>{ await memAlone(spec); note.busy=false; regenerate(note); },'Unloading…'],other,...(isBig(spec)?[]:[tune('Lower the context length','num_ctx')])];
   if(says('Lower the context length')) return [tune('Lower the context length','num_ctx'),other,again];
   if(code==='no_memory') return isBig(spec)?[other,again]:[other,tune('Lower the context length','num_ctx'),again];
   if(code==='too_long') return [['Ask in a new chat',()=>askInNewChat(note)],says('context length')&&_ctxUsage?.adjustable?tune('Raise the context length','num_ctx'):other];
@@ -2650,7 +2735,7 @@ function showPermission(d){
     const b=document.createElement('button'); b.type='button'; b.className=cls;
     b.innerHTML=esc(label)+(key?'<kbd>'+esc(key)+'</kbd>':''); b.onclick=()=>answer(...how); return b;
   };
-  btns.append(button('yes','Approve',prefs.sendKey==='mod'?MOD_KEY+'+Enter':'Enter','yes'),
+  btns.append(button('yes','Approve',sendKey(),'yes'),
     button('no',d.plan?'Keep planning':'Deny','Esc','no'));
   // Offer the narrow standing grant ahead of the blanket one — "allow git status" is a
   // far smaller decision than "allow every command". Both end with the app, and say so.
@@ -2943,7 +3028,7 @@ function loadWaits(spec,why){
 }
 function waitLabel(){
   if(wait.phase==='loading') return loadWaits(wait.spec,wait.waitsFor)
-    ||'Loading '+modelParts(wait.spec).title+' into memory'+(wait.size?' ('+fmtSize(wait.size)+')':'');
+    ||'Loading '+modelTitle(wait.spec)+' into memory'+(wait.size?' ('+fmtSize(wait.size)+')':'');
   if(wait.phase==='reading'&&!wait.again) return 'Reading your message';
   if(wait.phase==='tool') return toolNow()?._tool.doing||'Working';
   return 'Thinking';
@@ -3115,7 +3200,8 @@ function handle(ev){
     // arrives; when that fails too, half an answer is better than none.
     if(d.restart){ live.retrying=true; finishThinking(); if(!live.thinking) showThinking(!!live.row); }
     else { live.retrying=false; settleLiveBody(); }
-    const note=addNote(d.text,{once:true});
+    const see=[{label:'Choose one that can',keep:true,run:()=>toggleModelMenuSoon(0,()=>askAgain(note),true)}];
+    const note=addNote(d.text,{once:true,actions:d.topic==='unseen'?see:[]});
     if(note&&d.restart&&live.body) live.body.before(note);
     keepThinkingLast();
   } else if(k==='error'){
@@ -3128,7 +3214,7 @@ function handle(ev){
   } else if(k==='chat_titled'){
     // A new chat joins the sidebar as soon as its first message is sent, under its first words.
     // This comes again when the model has thought of a name, which can take as long as it loads.
-    const known=state.chats.find(c=>c.id===d.id);
+    const known=state.chats.find(c=>c.id===d.id); listsChanged();
     if(known) known.title=d.title;
     else state.chats.unshift({id:d.id,title:d.title,updated_at:Date.now()/1000,turns:1,project_id:d.project_id||''});
     if(d.id===state.currentId) setConversationTitle(d.title);
@@ -3150,17 +3236,22 @@ function handle(ev){
 // Clipboard helper that survives a non-secure origin (the gateway is plain
 // http on localhost, where navigator.clipboard is available in Chrome but not
 // everywhere) — falls back to a hidden textarea + execCommand.
-function copyText(text){
+// *html* is the same text for a program that shows formatting. Word, a mail and Notion take that
+// one, and a table arrives as a table there, not as bars and dashes. An editor takes the text.
+function copyText(text,html){
   // Refused in some windows (no permission, or not in front), where the older way still works.
-  if(navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text).catch(()=>copyBySelection(text));
-  return copyBySelection(text);
+  if(!navigator.clipboard||!window.isSecureContext) return copyBySelection(text,html);
+  const as=(type,what)=>new Blob([what],{type}), both=html&&window.ClipboardItem&&navigator.clipboard.write;
+  return (both?navigator.clipboard.write([new ClipboardItem({'text/plain':as('text/plain',text),'text/html':as('text/html',html)})])
+    :navigator.clipboard.writeText(text)).catch(()=>copyBySelection(text,html));
 }
-function copyBySelection(text){
+function copyBySelection(text,html){
   return new Promise((resolve,reject)=>{
     try{
       const ta=document.createElement('textarea'), was=document.activeElement;
       ta.value=text; ta.setAttribute('readonly','');
       ta.style.cssText='position:fixed;top:-1000px;opacity:0';
+      if(html) ta.addEventListener('copy',e=>{ e.preventDefault(); e.stopPropagation(); e.clipboardData.setData('text/plain',text); e.clipboardData.setData('text/html',html); });
       document.body.appendChild(ta); ta.select();
       const ok=document.execCommand('copy');
       document.body.removeChild(ta); if(was) was.focus({preventScroll:true});
@@ -3168,6 +3259,36 @@ function copyBySelection(text){
     }catch(err){ reject(err); }
   });
 }
+// The page's HTML without what only this page knows: its classes, colours, buttons and boxes.
+function cleanHTML(...from){
+  const box=document.createElement('div'); box.append(...from);
+  box.querySelectorAll('input[type="checkbox"]').forEach(c=>c.replaceWith(c.checked?'\u2611 ':'\u2610 '));
+  box.querySelectorAll('button,svg,input,.cb-head,.sr-only,img:not([src^="http"])').forEach(el=>el.remove());
+  box.querySelectorAll('.user-message-text').forEach(el=>{ const p=document.createElement('p'); p.innerHTML=el.innerHTML.replace(/\n/g,'<br>'); el.replaceWith(p); });
+  box.querySelectorAll('*').forEach(el=>{
+    const side=el.style.textAlign;
+    for(const name of el.getAttributeNames()) if(!/^(href|src|alt|start|colspan|rowspan)$/.test(name)) el.removeAttribute(name);
+    if(el.matches('table')) el.style.borderCollapse='collapse';
+    else if(el.matches('th,td')) el.style.cssText='border:1px solid #999;padding:4px 8px;text-align:'+(side||'left');
+    else if(el.matches('pre,code')) el.style.cssText='font-family:Consolas,Menlo,monospace'+(el.matches('pre')?';white-space:pre-wrap':'');
+  });
+  box.querySelectorAll('div,span').forEach(el=>el.replaceWith(...el.childNodes));
+  return box.innerHTML;
+}
+function replyHTML(row){ return cleanHTML(...[...row.querySelectorAll('.msg-body')].flatMap(b=>[...b.cloneNode(true).childNodes])); }
+// Copied with the mouse, a sentence took the page's colours along: out of the dark look it arrived
+// in Word as white on black, and a code block brought its label and "Copy" with it.
+document.addEventListener('copy',e=>{
+  const sel=getSelection(); if(e.defaultPrevented||!sel.rangeCount||sel.isCollapsed||inUse(e.target)) return;
+  const range=sel.getRangeAt(0), inside=range.commonAncestorContainer, at=inside.nodeType===1?inside:inside.parentElement;
+  if(!log.contains(at)) return;
+  e.preventDefault(); e.clipboardData.setData('text/plain',sel.toString());
+  if(at.closest('pre')) return;   // code is text, and its lines would run together
+  // Half a list is a list too: what the selection stands in comes along, up to the message.
+  let part=range.cloneContents();
+  for(let el=at;el&&el!==log&&!el.matches('.msg-body,.msg-row,.j-thread');el=el.parentElement){ const shell=el.cloneNode(false); shell.append(part); part=shell; }
+  e.clipboardData.setData('text/html',cleanHTML(part));
+});
 function flashBtn(btn, done, revert){
   // Only the label changes. Setting the button's textContent wiped its icon,
   // so after one copy the button was a bare word for the rest of the session.
@@ -3238,7 +3359,7 @@ let recog=null, recognizing=false;
 let _dictationBase='', _dictationStart=0, _dictationEnd=0;
 function setVoiceInputState(active){
   recognizing=active; const mic=$('#micBtn'); mic.classList.toggle('listening',active); $('#cmdBox').classList.toggle('listening',active);
-  if(active) mic.title='Listening\u2026'; else if(mic.title==='Listening\u2026') mic.title='Voice input (Ctrl+M)';
+  if(active) mic.title='Listening\u2026'; else if(mic.title==='Listening\u2026') keyTitle(mic,'Voice input');
   document.body.classList.toggle('listening',active);
 }
 function announceVoiceError(message){
@@ -3246,6 +3367,13 @@ function announceVoiceError(message){
   // Say it where it can be seen: this used to change only a tooltip.
   toast(message,true);
   setTimeout(()=>{ if(status&&status.textContent===message) status.textContent=''; },3000);
+}
+// What to do about it. "Microphone access was denied." left everybody to find out where.
+function micNotAllowed(){
+  const where=!IS_DESKTOP?'in your browser, beside this page’s address'
+    :IS_MAC?'in System Settings, under Privacy & Security, Microphone'
+    :/Win/.test(navigator.platform)?'in Windows Settings, under Privacy & security, Microphone':'in your computer’s settings';
+  return 'Cagentic isn’t allowed to use the microphone. You can allow it '+where+'.';
 }
 if(!SR){
   // No speech engine in this window (some desktop web views have none). Say so
@@ -3259,8 +3387,8 @@ if(SR){
   recog.onend=()=>setVoiceInputState(false);
   recog.onerror=e=>{
     setVoiceInputState(false); if(e.error==='aborted') return;   // see dropDictation
-    announceVoiceError({'not-allowed':'Microphone access was denied.','audio-capture':'No microphone was found.','no-speech':'Nothing was heard. Try again.',
-      'service-not-allowed':'Voice input isn\u2019t available in this window.','network':'Voice input could not reach the speech service.'}[e.error]||'Voice input stopped. You can keep typing your draft.');
+    announceVoiceError({'not-allowed':micNotAllowed(),'audio-capture':'No microphone was found.','no-speech':'Nothing was heard. Try again.',
+      'service-not-allowed':'Voice input isn\u2019t available in this window.','network':'Voice input couldn’t reach the speech service.'}[e.error]||'Voice input stopped. You can keep typing.');
   };
   recog.onresult=e=>{
     let txt=''; for(let i=0;i<e.results.length;i++) txt+=e.results[i][0].transcript;
@@ -3279,7 +3407,7 @@ function toggleMic(){
     _dictationBase=input.value; _dictationStart=input.selectionStart??input.value.length; _dictationEnd=input.selectionEnd??_dictationStart;
     // It always listened for English, whatever the person speaks.
     recog.lang=navigator.language||'en-US';
-    try{ recog.start(); }catch(e){ setVoiceInputState(false); announceVoiceError('Voice input could not start. You can keep typing your draft.'); }
+    try{ recog.start(); }catch(e){ setVoiceInputState(false); announceVoiceError('Voice input couldn’t start. You can keep typing.'); }
   }
 }
 
@@ -3350,10 +3478,11 @@ function showCtx(e,chatId){
 let _newProjectForChat=null;
 function showNewProjectModal(forChat=null){
   _newProjectForChat=forChat||null;
-  $('#newProjectInput').value=''; $('#newProjectOk').disabled=true;
+  $('#newProjectInput').value=''; $('#newProjectOk').disabled=true; newProjectSays('');
   openDialog('#newProjectModal','#newProjectInput');
 }
 function closeNewProjectModal(){ closeDialog('#newProjectModal'); }
+function newProjectSays(wrong){ const p=$('#newProjectWrong'); p.textContent=wrong; p.hidden=!wrong; $('#newProjectWhat').hidden=!!wrong; }
 
 function showProjectCtx(e,projectId){
   if(_ctxToggles(e)) return;
@@ -3385,11 +3514,11 @@ document.addEventListener('click',e=>{
     const chatId=_ctxChatId, projId=_projCtxId;
     hideCtx(true);
     if(action==='delete'){ confirmDeleteChat(chatId); }
-    else if(action==='rename'){ showRename(chatId); }
+    else if(action==='rename'){ startNaming('chat',chatId); }
     else if(action==='project'){ showProjectPicker(chatId); }
     else if(action==='unfile'){ removeFromProject(chatId); }
     else if(action==='proj-new-chat'){ newChatInProject(projId); }
-    else if(action==='proj-rename'){ showRenameProject(projId); }
+    else if(action==='proj-rename'){ startNaming('project',projId); }
     else if(action==='proj-delete'){
       const p=state.projects.find(p=>p.id===projId);
       showConfirm('Its chats are kept and move back to Chats. The project\u2019s instructions are deleted.',async()=>{
@@ -3397,7 +3526,7 @@ document.addEventListener('click',e=>{
           const r=await api('/api/projects/delete',{id:projId});
           state.projects=r.projects; state.activeProjectId=null; renderSessions();
           toast('Project deleted');
-        }catch(e){ toast('The project could not be deleted. Try again.',true); }
+        }catch(e){ toast('Couldn’t delete the project. Try again.',true); }
       },{title:'Delete \u201c'+(p?p.name:'this project')+'\u201d?',ok:'Delete project'});
     }
     else if(action==='proj-config'){ showProjectConfig(projId); }
@@ -3427,7 +3556,7 @@ async function removeFromProject(chatId){
   try{
     const r=await api('/api/projects/remove_chat',{project_id:c.project_id,chat_id:chatId});
     state.projects=r.projects; state.chats=r.chats; renderSessions(); toast('Moved back to Chats');
-  }catch(e){ toast(e.message||'The chat could not be moved.',true); }
+  }catch(e){ toast(e.message||'Couldn’t move the chat. Try again.',true); }
 }
 // A project had no way to start a chat inside it: you made a chat, then filed it.
 async function newChatInProject(projectId){
@@ -3439,7 +3568,7 @@ async function newChatInProject(projectId){
     state.projects=r.projects; state.chats=r.chats; state.startedIn=projectId;
     state._openProjectsRoot=true; state._openProjects.add(projectId);
     renderSessions(); if(log.querySelector('.j-empty')) showEmpty();
-  }catch(e){ toast(e.message||'The chat could not be added to the project.',true); }
+  }catch(e){ toast(e.message||'Couldn’t add the chat to the project. Try again.',true); }
 }
 $('#sessionList').addEventListener('scroll',e=>$('#sessionsPanel').classList.toggle('scrolled',e.target.scrollTop>0),{passive:true});
 // A name that doesn't fit is shown whole when the pointer rests on it. The others need no label.
@@ -3457,46 +3586,68 @@ $('#sessionList').addEventListener('contextmenu',e=>{
   if(chat) showCtx(at,chat.dataset.id); else showProjectCtx(at,head.dataset.project);
 });
 
-// ---- RENAME MODAL -----------------------------------------------------------
-let _renameId=null;
-let _renameMode='chat'; // 'chat' or 'project'
-function showRename(chatId){
-  _renameId=chatId; _renameMode='chat';
-  const c=state.chats.find(c=>c.id===chatId);
-  askNewName('Rename chat',c?plainTitle(c.title):'');
+// ---- RENAME -------------------------------------------------------------------
+// A name turns into a field where it stands: with a double click, F2, or Rename in a menu. It took a
+// window over the whole app to change three words. Enter or a click elsewhere keeps what was
+// typed, Esc keeps the old name.
+let _naming=null;   // {kind,id,was,field,head}
+const _named=n=>(n.kind==='chat'?state.chats:state.projects).find(it=>it.id===n.id);
+function nameRow(n){
+  return [...document.querySelectorAll('#sessionList '+(n.kind==='chat'?'.chat-item-j':'.sess-project'))].find(row=>(n.kind==='chat'?row.dataset.id:row.dataset.project)===n.id);
 }
-function showRenameProject(projectId){
-  _renameId=projectId; _renameMode='project';
-  const p=state.projects.find(p=>p.id===projectId);
-  askNewName('Rename project',p?p.name:'');
+// `head` is the title at the top, for the open chat. Otherwise it is the row in the sidebar.
+function startNaming(kind,id,head=false){
+  endNaming(true);
+  const n={kind,id,head:head&&!!$('#conversationTitle').offsetParent}, it=_named(n); if(!it) return;
+  n.was=kind==='chat'?plainTitle(it.title):it.name;
+  const field=n.field=document.createElement('input');
+  Object.assign(field,{type:'text',className:'name-field',value:n.was,autocomplete:'off',spellcheck:false});
+  field.setAttribute('aria-label',kind==='chat'?'Name of this chat':'Name of this project');
+  field.addEventListener('keydown',e=>{
+    if(e.isComposing) return;
+    if(!e.ctrlKey&&!e.metaKey) e.stopPropagation();   // around the field these keys mean something else
+    if(e.key==='Enter'||e.key==='Escape'){ e.preventDefault(); endNaming(e.key==='Enter',true); }
+  });
+  field.addEventListener('blur',()=>{ if(_naming===n&&!n.moving) endNaming(true); });
+  // The list may be folded away or closed, as when F2 is pressed in the chat of a narrow window.
+  if(!n.head&&!nameRow(n)){ openSessions(); _listedChat=''; renderSessions(); }
+  _naming=n; if(!placeNaming()) _naming=null; else field.select();
 }
-// The old name is selected, so typing replaces it.
-function askNewName(title,name){
-  $('#renameTitle').textContent=title; $('#renameInput').value=name; $('#renameOk').disabled=!name.trim();
-  openDialog('#renameModal','#renameInput'); $('#renameInput').select();
+function placeNaming(){
+  const n=_naming, host=n.head?$('.conversation-heading'):nameRow(n); if(!host) return false;
+  host.classList.add('naming');
+  if(n.kind==='project') host.querySelector('.sg-disclosure').after(n.field); else if(n.head) host.append(n.field); else host.prepend(n.field);
+  n.field.focus({preventScroll:n.head});
+  return true;
 }
-function closeRename(){ closeDialog('#renameModal'); _renameId=null; _renameMode='chat'; }
-$('#renameClose').onclick=closeRename;
-$('#renameCancel').onclick=closeRename;
-$('#renameOk').onclick=async()=>{
-  const val=$('#renameInput').value.trim(); if(!val||!_renameId) return;
+async function endNaming(keep,byKey=false){
+  const n=_naming; if(!n) return;
+  _naming=null; n.field.closest('.naming')?.classList.remove('naming'); n.field.remove();
+  const name=n.field.value.trim(), it=_named(n), key=n.kind==='chat'?'title':'name', before=it&&it[key];
+  const show=value=>{ const now=_named(n); if(now) now[key]=value; listsChanged(); if(n.kind==='chat'&&n.id===state.currentId) setConversationTitle(value); renderSessions(); };
+  const changed=keep&&it&&name&&name!==n.was;
+  // The new name stands there at once, not after the old one has flashed up again.
+  if(changed) show(name);
+  if(byKey) (n.head?input:nameRow(n)?.querySelector('.ci-title,.sg-disclosure')||input).focus({preventScroll:true});
+  if(!changed) return;
   try{
-    if(_renameMode==='project'){
-      const r=await api('/api/projects/rename',{id:_renameId,name:val});
-      state.projects=r.projects;
-    } else {
-      const r=await api('/api/chats/rename',{id:_renameId,title:val});
-      state.chats=r.chats;
-      if(_renameId===state.currentId) setConversationTitle(val);
-    }
-    renderSessions(); closeRename();
-  }catch(e){ toast(e.status?e.message:'The new name could not be saved. Try again.',true); }
-};
-$('#renameInput').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing) $('#renameOk').click(); });
-// Without a name these buttons did nothing and didn't say why.
-$('#renameInput').addEventListener('input',e=>{ $('#renameOk').disabled=!e.target.value.trim(); });
-$('#newProjectInput').addEventListener('input',e=>{ $('#newProjectOk').disabled=!e.target.value.trim(); });
-$('#renameModal').addEventListener('click',e=>{ if(e.target.id==='renameModal') closeRename(); });
+    await api('/api/'+n.kind+'s/rename',{id:n.id,[key]:name});
+    // A double click also opens the chat, and its answer can still bring the old name.
+    if((_named(n)||{[key]:name})[key]!==name) show(name);
+  }catch(e){ show(before); toast(e.status?e.message:'Couldn’t save the new name. Try again.',true); }
+}
+$('#sessionList').addEventListener('dblclick',e=>{
+  const row=e.target.closest('.ci-title')&&e.target.closest('.chat-item-j');
+  if(row&&row.dataset.id) startNaming('chat',row.dataset.id);
+});
+// F2, on whatever has the focus in the sidebar and otherwise on the open chat.
+function nameByKey(){
+  const at=document.activeElement, chat=at.closest('.chat-item-j'), project=at.closest('.sess-project');
+  if(chat&&chat.dataset.id) startNaming('chat',chat.dataset.id);
+  else if(project) startNaming('project',project.dataset.project);
+  else if(state.chats.some(c=>c.id===state.currentId)) startNaming('chat',state.currentId,true);
+}
+$('#newProjectInput').addEventListener('input',e=>{ $('#newProjectOk').disabled=!e.target.value.trim(); newProjectSays(''); });
 $('#newProjectModal').addEventListener('click',e=>{ if(e.target.id==='newProjectModal') closeNewProjectModal(); });
 
 // ---- PROJECT PICKER MODAL ---------------------------------------------------
@@ -3509,7 +3660,7 @@ async function showProjectPicker(chatId){
   if(!state.projects.length){
      body.innerHTML='<div class="empty-hint md">No projects yet. Create one below.</div>';
   } else {
-    state.projects.forEach(p=>{
+    projectsInOrder().forEach(p=>{
       const d=document.createElement('button');
       d.type='button';
       d.className='proj-item-j';
@@ -3526,7 +3677,7 @@ async function showProjectPicker(chatId){
           // into a collapsed group, which looked like it had been deleted.
           state._openProjectsRoot=true; state._openProjects.add(p.id);
           renderSessions(); closeProjectPicker(); toast('Moved to '+p.name);
-        }catch(e){ toast(e.message||'The chat could not be moved.',true); }
+        }catch(e){ toast(e.message||'Couldn’t move the chat. Try again.',true); }
       };
       body.appendChild(d);
     });
@@ -3537,6 +3688,10 @@ function closeProjectPicker(){ closeDialog('#projectModal'); _projPickChatId=nul
 $('#projectModalClose').onclick=closeProjectPicker;
 $('#projectModalCancel').onclick=closeProjectPicker;
 $('#projectModal').addEventListener('click',e=>{ if(e.target.id==='projectModal') closeProjectPicker(); });
+$('#projectModalBody').addEventListener('keydown',e=>{
+  const step={ArrowDown:1,ArrowUp:-1}[e.key], rows=[...e.currentTarget.querySelectorAll('.proj-item-j')], at=rows.indexOf(e.target);
+  if(step&&at>=0){ e.preventDefault(); rows[(at+step+rows.length)%rows.length].focus(); }
+});
 $('#projectModalNewBtn').onclick=()=>{
   const chatId=_projPickChatId;
   closeProjectPicker();
@@ -3575,7 +3730,8 @@ function saveProjectConfig(){
       const r=await api('/api/projects/config',{id,...now});
       state.projects=r.projects; if(_projUnsaved.get(id)===now) _projUnsaved.delete(id);
       renderSessions(); if(log.querySelector('.j-empty')) showEmpty();
-      if(open()&&!_projUnsaved.has(id)) projStatus('Saved');
+      if(r.name_taken){ if(open()) projStatus(r.name_taken,true); else toast(r.name_taken+' The other changes are saved.',true); }
+      else if(open()&&!_projUnsaved.has(id)) projStatus('Saved');
     }catch(e){
       const why=(e&&e.message)||'Try again.';
       if(open()) projStatus('Not saved. '+why,true);
@@ -3592,6 +3748,13 @@ $('#projConfigName').addEventListener('blur',e=>{ const p=state.projects.find(p=
 $('#projConfigName').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); $('#projConfigPrompt').focus(); } });
 
 // ---- SESSIONS ---------------------------------------------------------------
+// By the last message in one of their chats, as the chats themselves. A project went up when it was
+// renamed or a chat was moved, and stayed where it was when it was used.
+function projectsInOrder(){
+  const last={}; state.chats.forEach(c=>{ last[c.project_id]=Math.max(last[c.project_id]||0,c.updated_at||0); });
+  const at=p=>Math.max(p.created_at||0,last[p.id]||0);
+  return [...state.projects].sort((a,b)=>at(b)-at(a));
+}
 function plainTitle(t){ return String(t||'').replace(/[*_`#]+/g,'').replace(/\s+/g,' ').trim(); }
 function currentTitle(){ const c=state.chats.find(c=>c.id===state.currentId); return c?c.title:'New Chat'; }
 function setConversationTitle(value){
@@ -3599,6 +3762,7 @@ function setConversationTitle(value){
   // "untitled" is the stored placeholder until a title is written; the list
   // already maps it, the header showed it raw while the first reply streamed.
   if(/^(new chat|untitled)$/i.test(title)) title='New chat';
+  if(_naming&&_naming.head&&_naming.id!==state.currentId) endNaming(true);
   const heading=$('#conversationTitle'); if(heading) heading.textContent=title;
   paintProject();
   document.title=title==='New chat'?'Cagentic':title+' · Cagentic';
@@ -3645,7 +3809,11 @@ function wireDisclosure(el,isOpen,label,focusKey,onToggle){
 let _listDay='';   // the day "Today" stood for when the list was drawn
 let _listedChat='';   // the chat whose row was last brought into view
 function renderSessions(){
-  const list=$('#sessionList'); if(!list) return; list.innerHTML='';
+  const list=$('#sessionList'); if(!list) return;
+  // The list is drawn anew while a name in it is being typed, say when a title arrives.
+  const naming=_naming&&!_naming.head?_naming:null, typed=naming&&[naming.field.selectionStart,naming.field.selectionEnd];
+  if(naming) naming.moving=true;
+  list.innerHTML='';
   _listDay=new Date().toDateString();
   // Opening a chat shows where it is, also from the search: its project opens and its row comes
   // into view. Once per chat, so the project can be closed again.
@@ -3660,10 +3828,7 @@ function renderSessions(){
   // A chat whose project was deleted still carries that id; it belongs under
   // Chats again rather than nowhere.
   const unaffiliated=state.chats.filter(c=>!c.project_id||!projChats[c.project_id]);
-  // By the last message in one of their chats, as the chats themselves. A project went up when it was
-  // renamed or a chat was moved, and stayed where it was when it was used.
-  const last=p=>Math.max(p.created_at||0,...projChats[p.id].map(c=>c.updated_at||0));
-  const projects=[...state.projects].sort((a,b)=>last(b)-last(a)), started=here?null:projectHere();
+  const projects=projectsInOrder(), started=here?null:projectHere();
   const icon=(name,cls)=>'<svg class="ico '+cls+'" aria-hidden="true"><use href="#'+name+'"/></svg>';
   const section=(name,key,open,toggle,extra)=>{
     const group=document.createElement('div'); group.className='sess-group';
@@ -3719,14 +3884,18 @@ function renderSessions(){
     [...unaffiliated].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0)).forEach(c=>{
       const label=chatDateBucket(c.updated_at);
       if(label!==bucket){
+        // "Chats" with "Today" right under it was two headings for one list.
+        if(bucket||label!=='Today'||chatBody===list){
+          const head=document.createElement('div'); head.className='sess-date'; head.textContent=label;
+          chatBody.appendChild(head);
+        }
         bucket=label;
-        const head=document.createElement('div'); head.className='sess-date'; head.textContent=label;
-        chatBody.appendChild(head);
       }
       chatBody.appendChild(makeChatItem(c));
     });
   }
   if(found) list.querySelector('.chat-item-j.active')?.scrollIntoView({block:'nearest'});
+  if(naming){ if(placeNaming()) naming.field.setSelectionRange(...typed); else _naming=null; naming.moving=false; }
   paintProject(); saveFolds();
 }
 // What is folded away stays so after a restart.
@@ -3773,7 +3942,8 @@ function makeChatItem(c){
   const item=document.createElement('div'); item.className='chat-item-j'+(c.id===state.currentId?' active':'');
   item.dataset.id=c.id;
   item.innerHTML='<button class="ci-title" type="button"'+(c.id===state.currentId?' aria-current="page"':'')+'>'+esc(plainTitle(c.title))+'</button><button class="ci-menu-btn" type="button" title="Chat menu" aria-label="Open menu for '+esc(plainTitle(c.title))+'" aria-haspopup="menu" aria-expanded="false"><svg class="ico sm" aria-hidden="true"><use href="#i-more"/></svg></button>';
-  item.querySelector('.ci-title').onclick=()=>loadChat(c.id);
+  // The second click of a double click is for the name (see startNaming).
+  item.querySelector('.ci-title').onclick=e=>{ if(e.detail<2) loadChat(c.id); };
   item.querySelector('.ci-menu-btn').onclick=e=>{ e.stopPropagation(); showCtx(e,c.id); };
   return item;
 }
@@ -3928,11 +4098,25 @@ function showBootState(kind,e){
 // Which chat this window shows. Another window may have opened a different one since, and what is
 // typed here must not go into that one.
 function shownChat(){ return {chat:state.currentId,empty:!getThread().querySelector('.msg-row')}; }
+/* Answers can overtake each other, and many bring the whole list of chats as it was when they were
+   made. The one to "New chat in this project" came in after the reply to the first message, and that
+   chat was gone from the list; a new name turned back into the old one. An answer that was already on
+   its way when the list changed isn't taken: the list is asked for again. */
+const lists={clock:0,changed:0,timer:0};
+function listsChanged(){ lists.changed=++lists.clock; }
+function takeLists(path,data,asked){
+  if(!data||!(data.chats||data.projects)||/export/.test(path)) return;
+  if(asked>lists.changed){ listsChanged(); return; }
+  if(data.chats) data.chats=state.chats;
+  if(data.projects) data.projects=state.projects;
+  const here=data.current&&state.chats.find(c=>c.id===data.current.id); if(here) data.current.title=here.title;
+  clearTimeout(lists.timer); lists.timer=setTimeout(refreshChats,0);
+}
 // *patience* is the longest to wait, for a question that is asked again and again: a connection can
 // die without a word (the computer slept), and one that waited for it for ever was the last. *stop*
 // ends the request from outside.
 async function api(path,body,patience=0,stop=patience?new AbortController():null){
-  const timer=patience?setTimeout(()=>stop.abort(),patience):0;
+  const asked=++lists.clock, timer=patience?setTimeout(()=>stop.abort(),patience):0;
   let r, data, unreadable=false;
   try{
     r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:stop?stop.signal:undefined});
@@ -3955,6 +4139,7 @@ async function api(path,body,patience=0,stop=patience?new AbortController():null
     const error=new Error((data&&data.error)||('Request failed ('+r.status+').'));
     error.status=r.status; throw error;
   }
+  takeLists(path,data,asked);
   return data;
 }
 // A question of which only the newest counts: asked again, it takes the place of the one before. The
@@ -4096,10 +4281,8 @@ function fmtSize(n){
   if(n>=1e6) return Math.round(n/1e6)+' MB';
   return n>0?Math.max(1,Math.round(n/1e3))+' KB':'';
 }
-function setModelBadge(m=modelNamed()){
-  const n=$('#msName'); if(!n) return;
-  n.textContent=m?modelTitle(m):'Choose a model'; paintModelState();
-  syncModelNeed();
+function setModelBadge(){
+  paintModelState(); syncModelNeed();
   // Having a model or not changes what the first screen is for.
   if(log.querySelector('.j-empty')&&$('#app').classList.contains('no-model')===!!state.settings.model) showEmpty();
 }
@@ -4114,7 +4297,7 @@ function adoptModel(spec,since=mm.changes){
   if(spec&&!state.settings.model) setTimeout(sendWaiting,0);
   state.settings.model=spec; if(mm.catalog) mm.catalog.active=spec;
   if(other) refreshContextMeter(); // which asks whether there is a model
-  setModelBadge(spec); refreshModelMenu();
+  setModelBadge(); refreshModelMenu(); syncAttachNote();
   if(other&&tnOpen()) tnLoadStatus();
   const got=mbPull(spec); if(got&&got.state==='done'&&!got.warning) mbDismiss(got.model);
 }
@@ -4142,6 +4325,11 @@ async function boot(){
     // Ready to type on launch, like every chat app; the skip link stays first in
     // the tab order for anyone who starts with Tab.
     if(!_visibleDialog()) input.focus();
+    // "Use ChatGPT or Claude instead", said the button on the start screen. The page asked for Ollama
+    // again, with that as its last line.
+    if(IS_DESKTOP&&new URLSearchParams(location.search).get('open')==='keys'){
+      history.replaceState(null,'',location.pathname+'?shell=desktop'); NO_MODEL[1].run();
+    }
   }catch(e){
     console.error('Opening failed:',e);
     setBootReady(false);
@@ -4168,11 +4356,11 @@ async function newChat(){
     // Still in the old chat, so its box comes back, unless something has been typed since.
     if(input.value.trim()) _draftKey=from; else if(from&&from!=='new') switchDraft({id:from,messages:[1]});
     if(e&&e.isNetworkError){
-      setConnectionState('offline'); addNote('The local gateway could not be reached. Try New chat again.',true);
+      setConnectionState('offline'); addNote('Cagentic isn’t responding. Try New chat again.',true);
     }else if(e&&e.status===409){
-      setConnectionState('online'); addNote('The previous response is still stopping. Try New chat again in a moment.',true);
+      setConnectionState('online'); addNote('The last reply is still stopping. Try New chat again in a moment.',true);
     }else{
-      addNote('A new chat could not be created. '+((e&&e.message)||'Try again.'),true);
+      addNote('Couldn’t start a new chat. '+((e&&e.message)||'Try again.'),true);
     }
   }finally{
     state.creatingChat=false; setBootReady(state.bootReady);
@@ -4181,7 +4369,7 @@ async function newChat(){
 }
 // Opening a chat is mostly done to go on with it. On a touch screen that would push the keyboard over
 // the conversation, so there the conversation gets the focus.
-function focusChat(){ (matchMedia('(hover: hover)').matches?input:$('#mainContent')).focus(); }
+function focusChat(){ if(!_naming) (matchMedia('(hover: hover)').matches?input:$('#mainContent')).focus(); }
 async function loadChat(id){
   if(!state.bootReady) return;
   try{
@@ -4198,7 +4386,7 @@ async function deleteChat(id){
     if(state.busy&&id===state.currentId) await abortGeneration({announce:false,refresh:false});
     const r=await api('/api/chats/delete',{id}), current=requireCurrent(r); state.chats=r.chats; state.projects=r.projects||state.projects; setCurrent(current); renderSessions(); closeSessions(false,false);
     setConnectionState('online'); requestAnimationFrame(()=>$('#mainContent').focus());
-  }catch(e){ await switchFailed('The chat could not be deleted.',e); }
+  }catch(e){ await switchFailed('Couldn’t delete the chat.',e); }
 }
 // The list may be why: a chat deleted in the terminal, or in another window, still stood in it.
 async function switchFailed(what,e){
@@ -4236,7 +4424,7 @@ window.addEventListener('focus',()=>setTimeout(catchUp,300));
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,settled:null,wish:'',effort:'',why:''};
+const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,settled:null,wish:'',effort:'',why:'',sees:false};
 const MM_GROUPS=['local','openai','anthropic'];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -4260,7 +4448,7 @@ async function loadModelCatalog(){
   try{
     const c=await apiNewest('catalog','/api/models/catalog');
     if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
-    c.groups=cloudApart(c.groups); mm.catalog=c;
+    c.groups=cloudApart(c.groups); mm.catalog=c; syncAttachNote();
     if(since===mm.changes) state.settings.effort=c.effort||state.settings.effort;
     adoptModel(c.active,since); setModelBadge(); refreshModelMenu(); stFillModels(); drawFirstModel();
     // Another window gave OpenAI's place to somebody else, and who reads a message is in the settings.
@@ -4319,7 +4507,10 @@ const BILLING={OpenAI:'https://platform.openai.com/settings/organization/billing
 function atHome(spec){ return modelParts(spec).provider==='openai'&&!!providerOf(spec).at_home; }
 function describeModel(spec){
   const st=modelState(spec), name=modelTitle(spec), secs=st.since?Math.floor((Date.now()-st.since)/1000):0;
-  if(st.kind==='none') return {dot:'',text:'',tip:'Choose a model to chat with'};
+  if(st.kind==='none'){
+    const p=comingModel(); if(!p) return {dot:'',text:'',tip:'Choose a model to chat with'};
+    return {dot:'busy',text:p.waiting?'Waiting':'Downloading'+(p.total?' '+mbPercent(p)+'%':'…'),tip:'It answers your messages as soon as it is here.'};
+  }
   if(st.kind==='cloud'){
     const who=providerName(spec)||'Ollama';
     return {dot:'',text:atHome(spec)?who:'Cloud',tip:name+' runs '+(/[.:]/.test(who)?'at '+who:'on '+who+'’s servers')+'. Your messages are sent there.'};
@@ -4331,20 +4522,28 @@ function describeModel(spec){
     const why=st.row?st.row.waits_for:'engine', waits=loadWaits(spec,why);
     return {dot:'busy',text:(why==='engine'?waits:waits?'Waiting':'Loading')+(secs>=2&&why!=='engine'?' '+fmtSeconds(secs*1000):'…'),tip:waits?waits+'.':name+' is being put into memory.'};
   }
-  if(st.kind==='unloading') return {dot:'busy',text:'Freeing memory…',tip:name+' is leaving memory.'};
-  if(st.kind==='error') return {dot:'bad',text:'Couldn’t load',tip:st.row.error||name+' could not be loaded.'};
+  if(st.kind==='unloading') return {dot:'busy',text:'Unloading…',tip:name+' is leaving memory.'};
+  if(st.kind==='error') return {dot:'bad',text:'Couldn’t load',tip:st.row.error||'Couldn’t load '+name+'.'};
   if(st.kind==='loaded') return {dot:'ready',text:'',tip:name+' is in memory and ready.'};
   return {dot:'idle',text:'',tip:name+' isn’t in memory yet. Your next message loads it.'};
+}
+// While there is none to answer yet: the download that is taken as soon as it is here. The header said
+// "Choose a model" beside "Your model is on its way".
+function comingModel(){
+  const p=state.settings.model?null:firstPull();
+  return p&&p.state==='running'&&!p.stopping?p:null;
 }
 function paintModelState(){
   const sw=$('#modelSwitch'), dot=$('#msDot'), text=$('#msState'); if(!sw||!dot||!text||!state.settings) return;
   const spec=modelNamed();
   const now=appGone()?{dot:'bad',text:'',tip:'Cagentic isn’t responding'}:describeModel(spec);
+  const named=spec||(comingModel()||{}).model, title=named?modelTitle(named):'Choose a model', name=$('#msName');
+  if(name.textContent!==title) name.textContent=title;
   dot.className='ms-dot '+now.dot; dot.classList.toggle('hidden',!now.dot);
   if(text.textContent!==now.text) text.textContent=now.text;
   text.classList.toggle('hidden',!now.text); text.classList.toggle('is-bad',now.dot==='bad');
   sw.title=now.tip+(spec?'\n'+spec.replace(/^ollama:/,''):'');
-  sw.setAttribute('aria-label',(spec?'Model: '+modelTitle(spec):'Choose a model')+(now.text?', '+now.text:''));
+  sw.setAttribute('aria-label',(named?'Model: '+title:title)+(now.text?', '+now.text:''));
   paintLastEnding();
 }
 function memPending(){ return [...mem.rows.values()].some(r=>r.state==='loading'||r.state==='unloading'); }
@@ -4367,19 +4566,23 @@ function memApply(r){
     if(m.state==='loading'&&!mem.since.has(key)) mem.since.set(key,Date.now()-(+m.since||0)*1000);
     if(m.state==='loaded'&&mem.since.has(key)) noteLoadTime(m.name,(Date.now()-mem.since.get(key))/1000);
   }
-  for(const key of [...mem.since.keys()]) if((mem.rows.get(key)||{}).state!=='loading') mem.since.delete(key);
   // Anything on screen that already shows it needs no message on top of it: they used to land on
   // the menu's own search box, repeating the row below.
   const seen=!$('#modelMenu').classList.contains('hidden')||(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed')||!!wait.phase;
   if(!seen) for(const [key,was] of before){
     const now=mem.rows.get(key);
-    if(was.state==='loading'&&now&&now.state==='loaded') toast(modelTitle(was.name)+' is ready');
+    if(was.state==='loading'&&now&&now.state==='loaded'){
+      // Beside the model's name it says so every time. A notice is for a wait worth looking away for:
+      // it came up over the question after every few seconds that a model needs once you write.
+      if(!state.busy&&!input.value.trim()&&Date.now()-(mem.since.get(key)||Date.now())>=10000) toast(modelTitle(was.name)+' is ready');
+    }
     else if(was.state==='loading'&&now&&now.state==='error'){
       const fix=loadFix(now); toast(modelTitle(was.name)+' couldn’t be loaded. '+(now.error||'Try again.'),true,fix?{label:fix[0],run:fix[1]}:null); $('#appToast')._about=key;
     }
     else if(was.state==='unloading'&&now&&now.state==='loaded'&&now.error) toast(modelTitle(was.name)+' is still in memory. '+now.error,true);
-    else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is out of memory now');
+    else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is unloaded');
   }
+  for(const key of [...mem.since.keys()]) if((mem.rows.get(key)||{}).state!=='loading') mem.since.delete(key);
   memPaint(); syncWait(); paintModelState();
   if(mem.ollama+mem.problem!==was) drawFirstModel();
   if(!mb.known&&!mb.listError&&mb.tab==='installed'&&mbIsOpen()&&ollamaSilent()) mbShowInstalled(); // grey bars for as long as it hung
@@ -4388,11 +4591,11 @@ function memApply(r){
 function memDetail(row){
   if(!row) return '';
   if(row.state==='loading') return row.waits_for?loadWaits(row.name,row.waits_for)+'…':isBig(row.name)?'Loading. The first time takes a few minutes.':'Loading into memory…';
-  if(row.state==='unloading') return 'Freeing its memory…';
-  if(row.state==='error'||row.error) return row.error||'It could not be loaded.';
+  if(row.state==='unloading') return 'Unloading…';
+  if(row.state==='error'||row.error) return row.error||'It couldn’t be loaded.';
   if(row.state!=='loaded') return '';
   // One line: how long it stays, or, when part of it is on the processor, why it is slow.
-  return ['In memory',fmtSize(row.size),memSlow(row)||memStays(row)].filter(Boolean).join(' · ');
+  return ['Loaded',fmtSize(row.size),memSlow(row)||memStays(row)].filter(Boolean).join(' · ');
 }
 function memSlow(row){ return row.cpu_percent>0&&!mem.unified?(row.cpu_percent<100?'partly ':'')+'on the processor':''; }
 // Why it is slow. With all of it on the processor there may be no graphics card to blame at all.
@@ -4469,7 +4672,7 @@ function memPaint(){
   document.querySelectorAll('[data-mem-total]').forEach(el=>{
     // One model in memory has its own Unload right there; a second button for it is only a puzzle.
     el.classList.toggle('hidden',inside.length<2);
-    if(inside.length>1) el.querySelector('span').textContent=inside.length+' models in memory'+(total?' · '+fmtSize(total):'');
+    if(inside.length>1) el.querySelector('span').textContent=inside.length+' models loaded'+(total?' · '+fmtSize(total):'');
   });
   paintOllamaStrip();
   if(tnOpen()) tnPaintStatus();
@@ -4513,7 +4716,7 @@ async function startOllama(){
   const asked=api('/api/ollama/start',{});
   memPoll();  // it says "starting" everywhere from now on
   try{ await asked; }
-  catch(e){ toast(e.message||'Ollama could not be started. Open it yourself, then try again.',true); }
+  catch(e){ toast(e.message||'Couldn’t start Ollama. Open it yourself, then try again.',true); }
   all.forEach(b=>{ b.disabled=false; b.textContent='Start Ollama'; });
   await memPoll();
   return mem.available;
@@ -4627,6 +4830,7 @@ function modelMenuFilter(catalog,query){
 }
 // The line under a name says what the model asks of this computer, in words. The codes (35B, Q4_K_M)
 // stood beside the name and pushed it out of sight ("unsloth/Qwen4-35B-A3…"); they are in the tooltip.
+// So is who packed it ("bartowski"), which the name says itself where two would read the same.
 const FIT={good:['Runs well','Fits this computer with room to spare.'],
   slow:['Runs slowly','It loads, but part of it runs from ordinary memory, so replies are slow.'],
   no:['Too big','It needs more memory than this computer has.']};
@@ -4634,7 +4838,7 @@ function modelFacts(m){
   if(mb.deleting.has(mbKey(m.spec))) return 'Deleting…';
   if(m.missing) return 'Not installed';
   if(m.unsupported&&mm.why===m.spec) return m.unsupported;
-  return [m.remote?'':fmtSize(m.size),m.unsupported?'Can’t run':fitWords(m.fit),m.owner].filter(Boolean).join(' · ');
+  return [m.remote?'':fmtSize(m.size),m.unsupported?'Can’t run':fitWords(m.fit),m.sees&&(!m.remote||mm.sees)?'Sees pictures':''].filter(Boolean).join(' · ');
 }
 function fitWords(fit){ return fit==='no'?'Too big for this computer':(FIT[fit]||[''])[0]; }
 // Every model that can be chosen: one list for the menu, the settings and the command palette.
@@ -4642,6 +4846,8 @@ function mmModels(){ return (mm.catalog||fallbackCatalog()).groups.flatMap(g=>g.
 // Those of them that can answer. The menu has the others too, with the reason.
 function canAnswer(m){ return !m.unsupported&&!m.missing; }
 function readyModels(){ return mmModels().filter(canAnswer); }
+function showAllModels(){ mm.sees=false; renderModelMenu(); $('#mmSearch').focus(); }
+$('#mmOnly button').onclick=showAllModels;
 // A list that draws itself again leaves the rows where they are while the pointer is in it, and what is
 // new comes last. A download that ended put its model second here and first in the Models window, and
 // the click meant for the one that had stood there chose that, or unloaded it.
@@ -4653,7 +4859,9 @@ function inPlace(box,rows,nameOf){
 function renderModelMenu(again){
   const list=$('#mmList'); if(!list) return;
   const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value.trim();
-  const groups=modelMenuFilter(catalog,query);
+  let groups=modelMenuFilter(catalog,query);
+  // Opened from a picture: only those that see it, and those nobody knows it of.
+  if(mm.sees) groups=groups.map(g=>({...g,models:g.models.filter(m=>m.sees!==false&&canAnswer(m))})).filter(g=>g.models.length);
   let html='', n=0;
   groups.forEach(g=>{
     html+='<div class="mm-group" role="presentation">'+esc(g.label)+'</div>';
@@ -4674,7 +4882,12 @@ function renderModelMenu(again){
       n++;
     });
   });
-  if(!n) html=query
+  $('#mmOnly').classList.toggle('hidden',!mm.sees||!n);
+  if(!n) html=mm.sees&&query
+    ?'<div class="mm-empty">None of these can see pictures<button type="button" class="mm-mem" data-mm-all>Show all</button></div>'
+    :mm.sees
+    ?'<div class="mm-empty">None of your models can see pictures<button type="button" class="mm-mem" data-mm-first>Get one that can</button></div>'
+    :query
     ?'<div class="mm-empty">Not on this computer<button type="button" class="mm-mem" data-mm-find>Search for “'+esc(query)+'” to download</button></div>'
     :'<div class="mm-empty">No models yet<button type="button" class="mm-mem" data-mm-first>See what runs well here</button></div>';
   // Drawn again only when something changed: a click whose row is replaced halfway never arrives.
@@ -4714,7 +4927,7 @@ function refreshModelMenu(){
 // header shows the choice at once. One made while another is on its way is sent after it, never
 // beside it, so that the last choice is the one that stands.
 async function chooseModel(spec){
-  const under=mm.switching; mm.wish=spec; mm.switching=true; setModelBadge(spec);
+  const under=mm.switching; mm.wish=spec; mm.switching=true; setModelBadge();
   if(under) return null;
   let sent, model, error, later, done; mm.settled=new Promise(r=>{ done=r; });
   do{
@@ -4765,7 +4978,7 @@ async function switchModel(m){
   const then=mm.then;
   closeModelMenu(); input.focus();
   const r=await takeModel(m);
-  if(r&&r.error) toast(r.error.message||'The model could not be switched.',true);
+  if(r&&r.error) toast(r.error.message||'Couldn’t switch the model. Try again.',true);
   else if(r&&then) then();
 }
 // As with a model, the last of several quick choices is the one that stands, and a list that was asked
@@ -4780,15 +4993,15 @@ async function setMenuEffort(level){
     try{ is=(await api('/api/effort',{effort:sent})).effort; }catch(e){ error=e; }
   }while(mm.effort!==sent);
   mm.effort=''; show(is); loadModelCatalog();  // the list on its way was from before this, also about the model
-  if(error) toast(error.message||'Effort could not be changed.',true);
+  if(error) toast(error.message||'Couldn’t change the effort. Try again.',true);
 }
-function toggleModelMenu(open){
+function toggleModelMenu(open,sees=false){
   if(!state.bootReady) return;
   const menu=$('#modelMenu'), opening=open===true||menu.classList.contains('hidden');
   if(!opening){ closeModelMenu(); return; }
   closeHeaderMenu();
   mm.from=document.activeElement===input?input:$('#modelSwitch'); // where Esc goes back to
-  $('#mmSearch').value=''; mm.why='';
+  $('#mmSearch').value=''; mm.why=''; mm.sees=sees;
   menu.classList.remove('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','true');
   renderModelMenu();
@@ -4796,8 +5009,9 @@ function toggleModelMenu(open){
   loadModelCatalog(); memPoll();
 }
 // From inside a click: the same click, on its way up, would close the menu again.
-// *then* runs once a model has been chosen in it ("Try another model" under a failed reply).
-function toggleModelMenuSoon(ms=0,then=null){ setTimeout(()=>{ toggleModelMenu(true); mm.then=then; },ms); }
+// *then* runs once a model has been chosen in it ("Try another model" under a failed reply), and
+// *sees* leaves out the models that can't see pictures.
+function toggleModelMenuSoon(ms=0,then=null,sees=false){ setTimeout(()=>{ toggleModelMenu(true,sees); mm.then=then; },ms); }
 // "/model qwen3": the one that is meant is chosen as if it had been clicked. With several, or none,
 // the menu opens on what was typed. (It was looked up in a list of its own, with models that can't
 // chat, and "llama" fitted every model of Ollama.)
@@ -4887,6 +5101,7 @@ $('#mmEffort').addEventListener('keydown',e=>{
 });
 $('#mmList').addEventListener('click',e=>{
   const get=e.target.closest('[data-mm-get]'), first=e.target.closest('[data-mm-first]'), find=e.target.closest('[data-mm-find]');
+  if(e.target.closest('[data-mm-all]')){ showAllModels(); return; }
   if(!get&&!first&&!find) return;
   const query=$('#mmSearch').value.trim();
   closeModelMenu();
@@ -5088,8 +5303,7 @@ function syncComposerState(){
   sendBtn.classList.toggle('hidden',state.busy&&!next);
   $('#stopBtn').classList.toggle('hidden',!state.busy); $('#stopBtn').classList.toggle('aside',next);
   sendBtn.disabled=!state.bootReady||uploading||!something;
-  const key=prefs.sendKey==='mod'?(IS_MAC?'\u2318Enter':'Ctrl+Enter'):'Enter';
-  sendBtn.title=uploading?'Your file is still being added':(state.busy?'Send when this reply is done':'Send')+' ('+key+')';
+  sendBtn.title=uploading?'Your file is still being added':(state.busy?'Send when this reply is done':'Send')+' ('+sendKey()+')';
 }
 function setBusy(on){
   state.busy=on; log.setAttribute('aria-busy',on?'true':'false');
@@ -5204,7 +5418,7 @@ async function send(text,presentation={}){
         clearThinking(); setBusy(false);
         const rows=[...getThread().querySelectorAll('.msg-row.user')];
         const idx=rows.length-1, row=rows[idx];
-        if(!row){ addNote('Nothing to retry in this chat.',true); return; }
+        if(!row){ addNote('There is nothing to try again in this chat.',true); return; }
         row._id=d.action.id||row._id;
         streamEdit(idx,String(d.action.message||''));
         return;
@@ -5275,7 +5489,7 @@ async function send(text,presentation={}){
 const MAX_ATTACH_BYTES=16*1024*1024;
 let _attachments=[];
 function fmtBytes(n){
-  if(n<1024) return n+' B';
+  if(n<1024) return '';   // "340 B" helps nobody
   if(n<1024*1024) return (n/1024).toFixed(0)+' KB';
   return (n/(1024*1024)).toFixed(1)+' MB';
 }
@@ -5284,22 +5498,35 @@ function _attachIcon(kind){
   if(kind==='document') return '<svg viewBox="0 0 24 24" width="13" height="13"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M14 3H6v18h12V7z M14 3v4h4"/></svg>';
   return '<svg viewBox="0 0 24 24" width="13" height="13"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M9 9h6M9 13h6M9 17h4M6 3h8l4 4v14H6z"/></svg>';
 }
+// A file that goes with a message, in the message box and in a message that is being edited.
+function attachChip(a,remove){
+  const chip=document.createElement('div'), thumb=a.thumb||_pictures.get(a.path);
+  chip.className='attach-chip'+(a.pending?' pending':'')+(a.error?' failed':'');
+  chip.innerHTML=(thumb?'<img class="ac-thumb" src="'+esc(thumb)+'" alt="">':_attachIcon(a.kind))+'<span class="ac-name">'+esc(a.name)+'</span>'+
+    '<span class="ac-meta">'+(a.error?esc(a.error):a.pending?'adding…':a.size?fmtBytes(a.size):'')+'</span>'+
+    '<button type="button" class="ac-x" title="Remove" aria-label="Remove '+esc(a.name)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>';
+  chip.querySelector('.ac-x').onclick=remove;
+  return chip;
+}
 function renderAttachments(){
   const bar=$('#attachBar');
   bar.classList.toggle('hidden', !_attachments.length);
   bar.innerHTML='';
-  _attachments.forEach(a=>{
-    const chip=document.createElement('div');
-    chip.className='attach-chip'+(a.pending?' pending':'')+(a.error?' failed':'');
-    const thumb=a.thumb?'<img class="ac-thumb" src="'+esc(a.thumb)+'" alt="">':_attachIcon(a.kind);
-    chip.innerHTML=thumb+'<span class="ac-name">'+esc(a.name)+'</span>'+
-      '<span class="ac-meta">'+(a.error?esc(a.error):(a.pending?'adding…':fmtBytes(a.size)))+'</span>'+
-      '<button class="ac-x" title="Remove" aria-label="Remove attachment"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>';
-    chip.querySelector('.ac-x').onclick=()=>{ a.removed=true; _attachments=_attachments.filter(x=>x!==a); renderAttachments(); input.focus({preventScroll:true}); };
-    bar.appendChild(chip);
-  });
-  syncComposerState(); scheduleDraftSave();
+  _attachments.forEach(a=>bar.append(attachChip(a,()=>{ a.removed=true; _attachments=_attachments.filter(x=>x!==a); renderAttachments(); input.focus({preventScroll:true}); })));
+  syncAttachNote(); syncComposerState(); scheduleDraftSave();
 }
+// A picture for a model that can't see one. It was said once, in red at the top of the window, and
+// was gone after three seconds. It stands under the picture now for as long as it is true.
+function blindTo(a){
+  const spec=state.settings.model, row=catalogRow(spec);
+  return a.kind==='image'&&!a.error&&(row&&typeof row.sees==='boolean'?!row.sees:a.unseenBy===spec);
+}
+function syncAttachNote(){
+  const note=$('#attachNote'), blind=!!(state.settings&&state.settings.model)&&_attachments.some(blindTo);
+  if(blind) note.firstElementChild.textContent=modelTitle(state.settings.model)+' can\u2019t see pictures.';
+  note.classList.toggle('hidden',!blind);
+}
+$('#attachNote button').onclick=()=>toggleModelMenuSoon(0,null,true);
 function _readAsBase64(file){
   return new Promise((resolve,reject)=>{
     const fr=new FileReader();
@@ -5329,10 +5556,10 @@ async function _added(entry,home,send){
     const r=await send();
     Object.assign(entry,{name:r.name||entry.name,path:r.path,kind:r.kind||entry.kind,size:r.size,chars:r.chars||0,pending:false});
     if(_draftKey!==home){ if(!entry.removed) addToDraft(home,entry); return; }
-    if(r.unseen&&_attachments.includes(entry)) toast('This model can\u2019t see pictures. Choose one with vision before you send it.',true);
+    if(r.unseen) entry.unseenBy=state.settings.model;
   }catch(e){
     // The gateway's own words say what is wrong with the file. "upload failed" hid all of them.
-    entry.pending=false; entry.thumb=null; entry.error=e&&e.status?e.message:'This file could not be added. Try again.';
+    entry.pending=false; entry.thumb=null; entry.error=e&&e.status?e.message:'Couldn’t add this file. Try again.';
   }
   renderAttachments();
 }
@@ -5367,6 +5594,10 @@ $('#fileInput').addEventListener('change',e=>{
 input.addEventListener('paste',e=>{
   const items=[...(e.clipboardData&&e.clipboardData.items||[])];
   const files=items.filter(it=>it.kind==='file').map(it=>it.getAsFile()).filter(Boolean);
+  // Excel and Word put a picture of what was copied beside its words. A table pasted from there came
+  // as a picture that most local models can't see. A picture copied by itself brings no words.
+  const words=e.clipboardData&&e.clipboardData.getData('text/html')&&e.clipboardData.getData('text/plain').trim();
+  if(words&&files.every(f=>f.type.startsWith('image/')&&/^image\.\w+$/.test(f.name))) return;
   if(files.length){ e.preventDefault(); addFiles(files); }
 });
 // Drag/drop over the whole page, with a counter so nested dragleave events
@@ -5437,13 +5668,6 @@ function desktopThemeChanged(dark){
   if(window.pywebview&&window.pywebview.api) send();
   else window.addEventListener('pywebviewready',send,{once:true});
 }
-// The shortcut hint used to say ⌘ K everywhere; the handler accepts Ctrl or ⌘, so the hint
-// names whichever key this keyboard actually has.
-(function(){
-  const kbd=document.getElementById('newChatKbd');
-  const mac=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
-  if(kbd) kbd.textContent=mac?'\u21e7 \u2318 O':'Ctrl Shift O';
-})();
 function applyTheme(t){
   document.documentElement.setAttribute('data-theme',t);
   syncThemeChrome(t);
@@ -5472,8 +5696,13 @@ if(THEME_MEDIA.addEventListener){
 // ---- COMPOSER + WIRING ------------------------------------------------------
 // Up to two fifths of the window: at five lines the box began to scroll, so a longer message or a
 // pasted one was written through a slot.
+// One line stands beside the buttons. More than that has the width of the box, and the buttons a row
+// of their own under it. Always measured beside them: in the wider box the same text could fit on one
+// line again, and it would jump to and fro.
 function autoGrow(){
-  input.style.height='auto';
+  const box=$('#cmdBox'), look=getComputedStyle(input);
+  box.classList.remove('tall'); input.style.height='auto';
+  box.classList.toggle('tall',!!input.value&&input.scrollHeight>parseFloat(look.lineHeight)*1.6+parseFloat(look.paddingTop)+parseFloat(look.paddingBottom));
   input.style.height=Math.min(input.scrollHeight,Math.max(130,Math.round(window.innerHeight*.4)))+'px';
   scrollDown();
 }
@@ -5487,6 +5716,7 @@ let _queue=[], _queueAt=null;   // _queueAt: the place of the one being edited i
 function renderQueue(){
   const box=$('#queueBox'); if(!box) return;
   box.classList.toggle('hidden',!_queue.length);
+  if($('#firstModel')){ drawFirstModel(); syncModelNeed(); } // what it says to do next is done by now
   if(!_queue.length){ $('#queueList').innerHTML=''; return; }
   const first=!state.settings.model&&firstPull();
   $('#queueHead').textContent=state.busy?'Sent when this reply is done':first&&first.state==='running'?'Sent when '+modelTitle(first.model)+' is ready'
@@ -5546,7 +5776,7 @@ $('#queueList').addEventListener('click',e=>{
 // The one line under the composer: which key sends, or what Enter does right now.
 function syncHint(){
   const el=$('#hintText'); if(!el) return;
-  const mod=prefs.sendKey==='mod', key=mod?MOD_KEY+'+Enter':'Enter', other=mod?'Enter':'Shift+Enter';
+  const mod=prefs.sendKey==='mod', key=sendKey(), other=keyText(mod?'Enter':'Shift Enter');
   const card=openCard(), field=card&&card.querySelector('.ask-input'), at=document.activeElement;
   let text='';
   if(field) text=at===field?'Enter to answer'+(field.value.trim()?'':' \u00b7 Esc to skip'):(somethingToSend()?key+' to send next \u00b7 ':'')+'Esc to skip';
@@ -5584,8 +5814,9 @@ function submit(checked){
     return;
   }
   if(!state.settings.model&&!commandIn(input.value.trim())){
-    // One is on its way: the message waits for it. Otherwise, the way to one.
-    if(mb.pulls.some(p=>p.state==='running')){ queueMessage(); return; }
+    // It waits above the message box, where it says for what, and goes out by itself. Enter only moved
+    // the focus to the Download button, as if the message had been lost.
+    queueMessage(); if(mb.pulls.some(p=>p.state==='running')) return;
     const get=$('#firstModel button'); if(get) get.focus(); else toggleModelMenuSoon();
     return;
   }
@@ -5632,23 +5863,26 @@ function syncHeaderMenu(){
   $('#hmProjectLabel').textContent=filed?'Move to another project':'Add to project';
   $('#hmUnfile').hidden=!filed;
 }
-function conversationText(){
-  return [...getThread().querySelectorAll('.msg-row')].map(row=>{
-    if(row.classList.contains('user')) return 'You:\n'+(row._displayMessage||row.querySelector('.bubble').textContent||'').trim();
-    const text=replyText(row);
-    return text?'Cagentic:\n'+text:'';
-  }).filter(Boolean).join('\n\n');
+// The whole chat, also what was trimmed from the top of a long one: once as text, once formatted.
+function wholeChat(){
+  const note=getThread().querySelector('.thread-trimmed'), text=[], html=[];
+  [...(note?note._rows:[]),...getThread().children].filter(el=>el.matches('.msg-row')).forEach(row=>{
+    const mine=row.matches('.user'), said=mine?(row._displayMessage||row.querySelector('.bubble').textContent||'').trim():replyText(row); if(!said) return;
+    text.push((mine?'You':'Cagentic')+':\n'+said);
+    html.push('<p><b>'+(mine?'You':'Cagentic')+'</b></p>'+(mine?'<p>'+esc(said).replace(/\n/g,'<br>')+'</p>':replyHTML(row)));
+  });
+  return [text.join('\n\n'),html.join('')];
 }
-$('#hmRename').onclick=()=>{ closeHeaderMenu(); showRename(state.currentId); };
+$('#hmRename').onclick=()=>{ closeHeaderMenu(); startNaming('chat',state.currentId,true); };
 $('#hmProject').onclick=()=>{ closeHeaderMenu(); showProjectPicker(state.currentId); };
 $('#hmUnfile').onclick=()=>{ closeHeaderMenu(true); removeFromProject(state.currentId); };
 $('#hmCopy').onclick=()=>{
   closeHeaderMenu(true);
-  copyText(conversationText()).then(()=>toast('Chat copied')).catch(()=>toast('The chat couldn\u2019t be copied.',true));
+  copyText(...wholeChat()).then(()=>toast('Chat copied')).catch(()=>toast('Couldn’t copy the chat.',true));
 };
 $('#hmDelete').onclick=()=>{ closeHeaderMenu(); confirmDeleteChat(state.currentId); };
 // The title is the chat's name; clicking it renames, as a file name would.
-$('#conversationTitle').onclick=()=>{ if(state.chats.some(c=>c.id===state.currentId)) showRename(state.currentId); };
+$('#conversationTitle').onclick=()=>startNaming('chat',state.currentId,true);
 $('#jumpBtn').onclick=()=>{
   const card=openCard();
   scrollDown(true); input.focus({preventScroll:true});
@@ -5662,11 +5896,15 @@ $('#sidebarSettingsBtn').onclick=()=>openSettings();
 $('#newProjectModalClose').onclick=closeNewProjectModal;
 $('#newProjectCancel').onclick=closeNewProjectModal;
 $('#newProjectOk').onclick=async()=>{
-  const name=$('#newProjectInput').value.trim(); if(!name) return;
+  const ok=$('#newProjectOk'), name=$('#newProjectInput').value.trim(); if(!name||ok.disabled) return;
+  ok.disabled=true;
+  let r;
+  // The window waits for the answer: closed at once, it took the name along when that was refused.
+  try{ r=await api('/api/projects/create',{name}); }
+  catch(e){ ok.disabled=false; newProjectSays(e.message||'Couldn’t create the project. Try again.'); $('#newProjectInput').select(); return; }
   const forChat=_newProjectForChat; _newProjectForChat=null;
   closeNewProjectModal();
   try{
-    const r=await api('/api/projects/create',{name});
     state.projects=r.projects; state._openProjectsRoot=true;
     // The new project by its id: the list is newest-first, so its last entry was
     // the oldest project, which is the one that used to be opened.
@@ -5678,7 +5916,7 @@ $('#newProjectOk').onclick=async()=>{
       toast('Moved to '+(made.name||name));
     }
     renderSessions();
-  }catch(e){ toast(e.message||'The project could not be created.',true); }
+  }catch(e){ toast(e.message||'Couldn’t create the project. Try again.',true); }
 };
 $('#newProjectInput').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing) $('#newProjectOk').click(); });
 $('#backdrop').onclick=()=>{closeSessions();};
@@ -5716,12 +5954,16 @@ document.addEventListener('keydown',e=>{
   if(_visibleDialog()&&e.key!=='Escape') return;
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); openPalette(); return; }
   if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='o'){ e.preventDefault(); newChat(); return; }
-  if((e.ctrlKey||e.metaKey)&&e.key==='m'){ e.preventDefault(); toggleMic(); return; }
-  if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='m'&&!_visibleDialog()){ e.preventDefault(); toggleModelMenu(); return; }
+  // By Shift, not by the case of the letter: with Caps Lock on, the one opened the other.
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='m'){ e.preventDefault(); if(!e.shiftKey) toggleMic(); else if(!_visibleDialog()) toggleModelMenu(); return; }
   // Ctrl+S used to open Settings too; it means "save" everywhere else, and
   // Ctrl+, is the settings key people already know.
   if((e.ctrlKey||e.metaKey)&&e.key===','){ e.preventDefault(); openSettings(); return; }
-  if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='f'){ e.preventDefault(); openPalette(); return; }
+  // In this chat, or over everything while there is no chat to look in.
+  if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='f'){ e.preventDefault(); if(getThread().querySelector('.msg-row')) findOpen(); else openPalette(); return; }
+  if(e.key==='F2'&&!_visibleDialog()&&!menuOpen()){ e.preventDefault(); nameByKey(); return; }
+  // F3 and Ctrl/Cmd+G go on from match to match, as they do in a browser.
+  if(findIsOpen()&&(e.key==='F3'||(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='g')){ e.preventDefault(); findGo(e.shiftKey?-1:1); return; }
   if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='b'){ e.preventDefault(); toggleSessions(); return; }
   if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='c'){ e.preventDefault(); copyLastReply(); return; }
   if(!_visibleDialog()&&!menuOpen()&&!inUse(e.target,FIELDS)){
@@ -5733,9 +5975,9 @@ document.addEventListener('keydown',e=>{
     // Whatever is open on top closes first. Stop used to win outright, so Esc in
     // Settings during a reply threw the reply away and left the dialog open.
     if(!$('#confirmModal').classList.contains('hidden')){ closeDialog('#confirmModal'); _confirmCb=null; }
+    else if(!$('#pictureModal').classList.contains('hidden')) closeDialog('#pictureModal');
     else if(!$('#ctxMenu').classList.contains('hidden')) hideCtx(true);
     else if(!$('#newProjectModal').classList.contains('hidden')) closeNewProjectModal();
-    else if(!$('#renameModal').classList.contains('hidden')) closeRename();
     else if(!$('#projectModal').classList.contains('hidden')) closeProjectPicker();
     else if(!$('#projConfigModal').classList.contains('hidden')) closeProjectConfig();
     else if(!$('#paletteModal').classList.contains('hidden')) closePalette();
@@ -5746,6 +5988,7 @@ document.addEventListener('keydown',e=>{
     else if(!$('#modelMenu').classList.contains('hidden')) closeModelMenu();
     else if(!$('#ctxPanel').classList.contains('hidden')) closeContextPanel(true);
     else if($('#sessionsPanel').classList.contains('open')) closeSessions();
+    else if(findIsOpen()) findClose();
     // With nothing open, Escape ends the reading aloud and, mid-reply, means "stop", as it does in
     // the other chat apps, unless the reply is waiting for a yes or a no. Held down, the no must
     // not become a stop.
@@ -5832,7 +6075,7 @@ async function saveSetting(patch){
     stAfterSave(); stStatus('Saved'); setConnectionState('online');
     return true;
   }catch(e){
-    stStatus(e.message||'Settings could not be saved. Try again.',true);
+    stStatus(e.message||'Couldn’t save your settings. Try again.',true);
     try{ const at=mm.changes; adoptSettings(await api('/api/settings'),at); }catch(_){}
     stFill();
     return false;
@@ -6031,7 +6274,7 @@ async function stCheckProvider(name){
   _stChecking.add(name); stRenderProviders();
   const since=mm.changes;
   try{ adoptSettings(await api('/api/providers/check',{provider:name}),since); loadModelCatalog(); }
-  catch(e){ stStatus(e.message||'It could not be checked. Try again.',true); }
+  catch(e){ stStatus(e.message||'Couldn’t check that. Try again.',true); }
   _stChecking.delete(name); stRenderProviders();
 }
 function stCheckUnknown(){
@@ -6136,29 +6379,28 @@ $('#stPane-tools').addEventListener('click',e=>{
 $('#stPane-tools').addEventListener('keydown',e=>{
   if(e.key==='Enter'&&e.target.id==='setGithubToken'){ e.preventDefault(); $('[data-do="github-save"]').click(); }
 });
-document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
 function stRenderKeys(){
-  const send=prefs.sendKey==='mod';
+  const mod=prefs.sendKey==='mod';
   const keys=[
-    ['Send a message',send?[MOD_KEY,'Enter']:['Enter']],
-    ['New line',send?['Enter']:[SHIFT_KEY,'Enter']],
-    ['Stop the reply',['Esc']],
-    ['Search chats, models and actions',[MOD_KEY,'K']],
-    ['New chat',[MOD_KEY,SHIFT_KEY,'O']],
-    ['Switch model',[MOD_KEY,SHIFT_KEY,'M']],
-    ['Show or hide the sidebar',[MOD_KEY,'B']],
-    ['See the commands',['/']],
-    ['Edit your last message',['\u2191']],
-    ['Copy the last reply',[MOD_KEY,SHIFT_KEY,'C']],
-    ['Open settings',[MOD_KEY,',']],
-    ['Voice input',[MOD_KEY,'M']],
-    ['Close a dialog or menu',['Esc']],
+    ['Send a message',mod?'Mod Enter':'Enter'],
+    ['New line',mod?'Enter':'Shift Enter'],
+    ['Stop the reply','Esc'],
+    ['Search everything','Mod K'],
+    ['Find in this chat','Mod F'],
+    ['New chat','Mod Shift O'],
+    ['Switch model','Mod Shift M'],
+    ['Show or hide the sidebar','Mod B'],
+    ['See the commands','/'],
+    ['Edit your last message','\u2191'],
+    ['Rename the chat','F2'],
+    ['Copy the last reply','Mod Shift C'],
+    ['Open settings','Mod ,'],
+    ['Voice input','Mod M'],
+    ['Close a dialog or menu','Esc'],
   ];
-  $('#stKeys').innerHTML=keys.map(([what,combo])=>'<div class="st-row"><div class="st-label"><span>'+esc(what)+'</span></div>'+
-    '<span class="st-combo">'+combo.map(k=>k.length>6?'<span class="st-combo-text">'+esc(k)+'</span>':'<kbd>'+esc(k)+'</kbd>').join('')+'</span></div>').join('');
-  document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
-  // Not "the other combination": with Enter chosen, Ctrl+Enter sends as well.
-  $('#stSendHint').textContent=(send?'Enter':'Shift+Enter')+' starts a new line.';
+  $('#stKeys').innerHTML=keys.map(([what,combo])=>'<div class="st-row"><div class="st-label"><span>'+esc(what)+'</span></div>'+keyCaps(combo)+'</div>').join('');
+  // Not "the other combination": with Enter chosen, Ctrl Enter sends as well.
+  $('#stSendHint').textContent=keyText(mod?'Enter':'Shift Enter')+' starts a new line.';
 }
 let _stAsked=0; // opened twice in a row, the answer to the first may be the last to come
 function openSettings(pane,opts={}){
@@ -6344,7 +6586,7 @@ $('#stVoiceTest').onclick=()=>stHasVoice()&&speak('This is how Cagentic sounds w
 $('#setAutostart').onchange=e=>{
   const api_=window.pywebview&&window.pywebview.api; if(!api_||!api_.set_autostart) return;
   api_.set_autostart(e.target.checked).then(r=>{ e.target.checked=!!(r&&r.enabled); stStatus('Saved'); })
-    .catch(()=>stStatus('That could not be changed.',true));
+    .catch(()=>stStatus('Couldn’t change that. Try again.',true));
 };
 $('#stWorkspaceCopy').onclick=e=>{
   const btn=e.currentTarget;
@@ -6358,7 +6600,7 @@ $('#stWorkspaceChange').onclick=async e=>{
     const r=await pick()||{};
     if(r.workspace){ const since=mm.changes; adoptSettings(await api('/api/settings'),since); stFill(); }
     if(r.error) stStatus(r.error,true); else if(r.workspace) stStatus('Saved');
-  }catch(err){ stStatus('The folder could not be changed. Try again.',true); }
+  }catch(err){ stStatus('Couldn’t change the folder. Try again.',true); }
   btn.disabled=false; btn.focus();
 };
 $('#stOpenData').onclick=()=>{ const open=shellCall('open_data_folder'); if(open) open(); };
@@ -6380,7 +6622,7 @@ $('#stPairBtn').onclick=async()=>{
       $('#stPairLeft').textContent='Expires in '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0'); left--;
     };
     clearInterval(_stPairTimer); tick(); _stPairTimer=setInterval(tick,1000);
-  }catch(e){ stStatus(e.message||'Pairing could not be started.',true); }
+  }catch(e){ stStatus(e.message||'Couldn’t start pairing. Try again.',true); }
 };
 $('#stPairCancel').onclick=async()=>{ try{ await api('/api/pair/cancel',{}); }catch(e){} stPairStop(); stFill(); };
 // The desktop window asks where to put the file, so "Exported" came too early there, and was
@@ -6396,13 +6638,13 @@ $('#stExport').onclick=async()=>{
   try{
     const data=await api('/api/chats/export'), n=(data.chats||[]).length;
     stSaveFile('chats',data,'Exported '+n+' chat'+(n===1?'':'s'));
-  }catch(e){ stStatus(e.message||'The export could not be made.',true); }
+  }catch(e){ stStatus(e.message||'Couldn’t make the export. Try again.',true); }
   btn.disabled=false;
 };
 $('#stExportAll').onclick=async()=>{
   const btn=$('#stExportAll'); btn.disabled=true;
   try{ stSaveFile('everything',await api('/api/export/everything'),'Exported everything'); }
-  catch(e){ stStatus(e.message||'The export could not be made.',true); }
+  catch(e){ stStatus(e.message||'Couldn’t make the export. Try again.',true); }
   btn.disabled=false;
 };
 $('#stEraseAll').onclick=()=>{
@@ -6413,7 +6655,7 @@ $('#stEraseAll').onclick=()=>{
       stLoadMemory(); stLoadDevices();  // or this dialog goes on listing what was just erased
       clearDrafts(); clearViewport(); setCurrent(current); renderSessions();
       stStatus((r.left_behind||[]).length?'Erased, but some files were in use: '+r.left_behind.join(', '):'All data erased');
-    }catch(e){ stStatus(e.message||'The data could not be erased.',true); }
+    }catch(e){ stStatus(e.message||'Couldn’t erase the data. Try again.',true); }
   },{title:'Erase all Cagentic data?',ok:'Erase everything'});
 };
 $('#stDeleteAll').onclick=()=>{
@@ -6424,7 +6666,7 @@ $('#stDeleteAll').onclick=()=>{
       state.chats=r.chats||[]; state.projects=r.projects||state.projects;
       clearDrafts(); clearViewport(); setCurrent(current); renderSessions();
       stStatus('Deleted '+(r.removed||0)+' chat'+(r.removed===1?'':'s'));
-    }catch(e){ stStatus(e.message||'The chats could not be deleted.',true); }
+    }catch(e){ stStatus(e.message||'Couldn’t delete the chats. Try again.',true); }
   },{title:'Delete all '+n+' chat'+(n===1?'':'s')+'?',ok:'Delete all chats'});
 };
 
@@ -6561,7 +6803,7 @@ $('#tn-compact_at').addEventListener('input',e=>{ $('#tnCompactVal').textContent
 for(const type of ['pointerup','change','blur']) $('#tnCtxRange').addEventListener(type,()=>{ _tnMoving=false; });
 $('#tnCtxRange').addEventListener('input',e=>{ const n=tnStops()[+e.target.value]; _tnMoving=true; $('#tn-num_ctx').value=n; tnCtxHint(n); });
 $('#tnCtxRange').addEventListener('change',e=>tnSave('num_ctx',tnStops()[+e.target.value]));
-$('#tnReset').onclick=()=>showConfirm('Every setting on this page, temperature included, goes back to how Cagentic came.',
+$('#tnReset').onclick=()=>showConfirm('Everything on this page goes back to its original value, temperature included.',
   ()=>{ saveSetting({tuning_reset:true}).then(memPoll); },{title:'Reset this page?',ok:'Reset'});
 $('#tokenStats').onclick=toggleContextPanel;
 $('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettings('tuning'); };
@@ -6595,7 +6837,7 @@ $('#stDevices').addEventListener('click',e=>{
   const d=(_devices||[]).find(x=>x.id===row.dataset.id); if(!d) return;
   showConfirm('It is signed out at once and has to pair again with a new code to come back.',async()=>{
     try{ _devices=(await api('/api/devices/remove',{id:d.id})).devices||[]; toast('Device removed'); }
-    catch(e){ toast(e.message||'That device could not be removed.',true); }
+    catch(e){ toast(e.message||'Couldn’t remove that device. Try again.',true); }
     stRenderDevices();
     ($('#stDevices button')||$('#stTab-devices')).focus();  // the button that was used is gone
   },{title:'Remove “'+d.name+'”?',ok:'Remove device'});
@@ -6604,7 +6846,7 @@ $('#stDevicesRemoveAll').onclick=()=>{
   const n=(_devices||[]).length;
   showConfirm('Every paired device is signed out at once and has to pair again to come back.',async()=>{
     try{ _devices=(await api('/api/devices/remove',{all:true})).devices||[]; toast('All devices removed'); }
-    catch(e){ toast(e.message||'Devices could not be removed.',true); }
+    catch(e){ toast(e.message||'Couldn’t remove the devices. Try again.',true); }
     stRenderDevices();
     ($('#stDevices button')||$('#stTab-devices')).focus();
   },{title:'Remove all '+n+' devices?',ok:'Remove all'});
@@ -6640,7 +6882,7 @@ function stRenderPlanned(){
     reminder:stToolsOn('reminders')?'No reminders. Ask for one in a chat, like \u201cremind me tomorrow at 9 to call the dentist\u201d.'
       :'No reminders. To let Cagentic set them, turn on \u201cReminders\u201d under Tools.',
     routine:stToolsOn('life')?'No routines. Ask for one in a chat, like \u201cevery weekday at 8, give me the news about space\u201d.'
-      :'No routines. To let Cagentic make them, turn on \u201cGoals and calendar\u201d under Tools.',
+      :'No routines. To let Cagentic make them, turn on \u201cCalendar and goals\u201d under Tools.',
   };
   for(const kind in lists){
     const items=d&&d[kind+'s'], list=lists[kind];
@@ -6697,7 +6939,8 @@ async function tellNoticed(){
 }
 window.addEventListener('focus',tellNoticed); document.addEventListener('visibilitychange',tellNoticed); tellNoticed();
 function stMemMeta(m){
-  const parts=[m.kind_label||'Memory', m.source==='noticed'?'Noticed in a chat':'You told it'];
+  // "About you, You told it" stood under nearly every one. Only what is out of the ordinary is said.
+  const parts=m.source==='noticed'?['Noticed in a chat']:[];
   if(m.folder) parts.push('Only in '+m.folder.split(/[\\/]/).filter(Boolean).pop());
   return parts.join(' · ');
 }
@@ -6764,7 +7007,7 @@ function stMemEdit(row){
     if(save&&text&&text!==m.text){
       // Refused or not arrived: the box stays open with what was typed, Esc puts the old text back.
       try{ _memData=await api('/api/memory/update',{id:m.id,text}); toast('Memory updated'); }
-      catch(e){ toast(e.message||'That memory could not be saved.',true); done=false; return; }
+      catch(e){ toast(e.message||'Couldn’t save that. Try again.',true); done=false; return; }
     }
     input.remove(); stRenderMemory();
     // Back to the row's own Edit button, not to the top of the dialog.
@@ -6791,10 +7034,10 @@ $('#stMemList').addEventListener('click',e=>{
       _memData=await api('/api/memory/forget',{id:row.dataset.id});
       toast('Memory forgotten',false,m&&{label:'Undo',run:async()=>{
         try{ _memData=await api('/api/memory/restore',{text:m.text,kind:m.kind,folder:m.folder,source:m.source}); toast('Memory restored'); }
-        catch(e){ toast(e.message||'That memory could not be restored.',true); }
+        catch(e){ toast(e.message||'Couldn’t bring that back. Try again.',true); }
         stRenderMemory();
       }});
-    }catch(e){ toast(e.message||'That memory could not be forgotten.',true); }
+    }catch(e){ toast(e.message||'Couldn’t forget that. Try again.',true); }
     stRenderMemory();
     const f=nextId&&$('#stMemList .st-mem-row[data-id="'+CSS.escape(nextId)+'"] [data-act="forget"]');
     (f||$('#stMemTitle').closest('.st-section-head').querySelector('button:not([hidden])')||$('#setMemory')).focus();
@@ -6810,10 +7053,10 @@ $('#stSkillList').addEventListener('click',e=>{
         _memData=await api('/api/skills/delete',{name});
         toast('Skill removed',false,{label:'Undo',run:async()=>{
           try{ _memData=await api('/api/skills/restore',{name}); toast('Skill restored'); }
-          catch(e){ toast(e.message||'That skill could not be restored.',true); }
+          catch(e){ toast(e.message||'Couldn’t bring that back. Try again.',true); }
           stRenderMemory();
         }});
-      }catch(e){ toast(e.message||'That skill could not be removed.',true); }
+      }catch(e){ toast(e.message||'Couldn’t remove that skill. Try again.',true); }
       stRenderMemory();
       ($('#stSkillList button')||$('#setMemory')).focus();
     });
@@ -6828,80 +7071,205 @@ $('#stMemForgetAll').onclick=()=>{
   const n=((_memData&&_memData.memories)||[]).length;
   showConfirm('Everything in this list is gone. Your name, your instructions and the skills Cagentic wrote are kept. This can\'t be undone.',async()=>{
     try{ _memData=await api('/api/memory/forget',{all:true}); toast('All memories forgotten'); }
-    catch(e){ toast(e.message||'Memory could not be cleared.',true); }
+    catch(e){ toast(e.message||'Couldn’t clear the memory. Try again.',true); }
     stRenderMemory();
     $('#setMemory').focus();
   },{title:'Forget all '+n+' memor'+(n===1?'y':'ies')+'?',ok:'Forget all'});
 };
 
 // ---- SEARCH -------------------------------------------------------------------
-// "Search chats" in the sidebar and Ctrl/Cmd+K: one box that finds a chat, switches model, or runs
-// an action. There were two, a box in the sidebar and this window, and they found different things.
-// Titles match instantly from what the sidebar already holds; what was said is searched on the
-// gateway after a short pause and added at the end, so nothing moves under the pointer.
-const pal={items:[],at:0,timer:null,seq:0,looking:false,go:false};
+// "Search" in the sidebar and Ctrl/Cmd+K: one box that finds a chat, a project, a setting or
+// a model, or runs an action. There were two, a box in the sidebar and this window, and they found
+// different things. Names match instantly from what the page already holds; what was said is
+// searched on the gateway after a short pause and added at the end, so nothing moves under the pointer.
+const pal={items:[],at:0,timer:null,seq:0,looking:false,go:false,settings:null};
+// What people call it who don't know the name it has here: a section of Settings, or a row by the
+// id its label is for. "font", "bigger" and "key" found nothing.
+const SEARCH_WORDS={
+  general:'preferences options', setName:'nickname me', lblSendKey:'enter return keyboard', prefStarters:'ideas examples start home',
+  stFolderTitle:'workspace directory files path project', setAutostart:'startup boot launch login automatically background', setGwPort:'network address',
+  appearance:'look design', lblTheme:'dark light night mode colours colors black white', lblTextSize:'font bigger smaller larger letters zoom',
+  lblWidth:'wide narrow', lblDensity:'spacing compact tight', prefStats:'tokens speed time model', prefMotion:'animations',
+  personalization:'about me tone', setSysPrompt:'system prompt language tone rules', lblStyle:'tone short long length words',
+  setMemory:'facts about me', stMemTitle:'memories facts about me forget delete', stSkillTitle:'delete',
+  models:'ai provider cloud local chatgpt claude', setModel:'ai llm', lblEffort:'thinking reasoning', setStream:'typing live streaming', setOllamaHost:'server host url',
+  setOpenaiKey:'password token secret chatgpt gpt login account', setOpenaiBase:'server host url endpoint', setAnthropicKey:'password token secret claude login account',
+  tuning:'advanced speed slow performance memory', 'tn-num_ctx':'memory tokens window', 'tn-think':'reasoning', setTemp:'creative random',
+  'tn-keep_alive':'ram vram unload', 'tn-num_gpu':'gpu vram', 'tn-num_thread':'cpu cores', 'tn-read_timeout':'timeout wait', 'tn-num_predict':'tokens length',
+  tools:'permissions abilities plugins', setYolo:'permission ask confirm approve approval allow yolo', setWinSandbox:'sandbox',
+  'tg-shell':'terminal shell bash powershell', 'tg-browser':'extension websites', 'tg-github':'token', 'tg-mcp':'connect connectors', 'tg-life':'events appointments',
+  voice:'speech speak talk sound audio', prefVoiceOut:'speak talk sound voice', setVoice:'speaker language', lblRate:'faster slower voice', stVoiceTest:'voice test',
+  notifications:'alerts', setProactive:'calendar notifications', setDesktopNotifications:'alerts popups quiet mute reminders',
+  devices:'phone mobile tablet network', setLan:'phone wifi wlan', stPairBtn:'phone tablet connect', stDevicesRemoveAll:'phone tablet remove',
+  shortcuts:'keyboard keys hotkeys', data:'privacy backup files', stExport:'save download backup', stExportAll:'save download backup',
+  stOpenData:'files where backup', stOpenLogs:'problem error debug', stDeleteAll:'clear remove history', stEraseAll:'delete clear remove reset wipe',
+  about:'version update licence license help', 'cu-settings-text':'version upgrade',
+};
+// The sections and rows of Settings as they stand in the page, so that a new one is found without
+// being listed anywhere. What is hidden here (a switch only Windows has) is left out.
+function paletteSettings(){
+  const list=[], shown=(el,pane)=>{ for(let n=el;n&&n!==pane;n=n.parentElement) if(getComputedStyle(n).display==='none') return false; return true; };
+  stFill();
+  for(const pane of document.querySelectorAll('.st-pane')){
+    const key=pane.dataset.pane, section=ST_PANES[key], tab=$('#stTab-'+key), icon=tab.querySelector('use').getAttribute('href').slice(1);
+    if(tab.hidden) continue;
+    list.push({icon,label:section,words:SEARCH_WORDS[key],run:()=>openSettings(key)});
+    for(const el of pane.querySelectorAll('h4, .st-block-label, .st-mini-label, .st-row > .st-label > :first-child')){
+      const own=[...el.childNodes].filter(n=>n.nodeType===3).map(n=>n.data).join('').trim(), provider=el.closest('.st-provider');
+      const row=el.closest('.st-row,.st-provider,.st-block')||el, id=el.htmlFor||el.id||(row.querySelector('button[id]')||{}).id||'';
+      const label=id==='cu-settings-text'?'Updates':provider?provider.querySelector('strong').textContent+' '+own.replace(/^[A-Z](?=[a-z])/,c=>c.toLowerCase()):own;
+      if(!label||label===section||key==='shortcuts'||!shown(row,pane)) continue;
+      // What a tool is for says it in the words people look for: "Chrome", "repositories", "Slack".
+      const hint=key==='tools'&&el.parentElement.querySelector('small');
+      list.push({icon,label,hint:section,words:[SEARCH_WORDS[id],hint&&hint.textContent].filter(Boolean).join(' '),run:()=>openSettingsAt(key,()=>(id&&document.getElementById(id))||el)});
+    }
+  }
+  return list.map(it=>({group:'Settings',...it}));
+}
+// Settings, at one row of them, lit up for a moment like a place in a chat.
+function openSettingsAt(pane,find){
+  openSettings(pane);
+  const el=find(), row=el.closest('.st-row,.st-block,.st-provider')||el.closest('.st-section-head')||el, fold=row.closest('details');
+  if(fold) fold.open=true;
+  requestAnimationFrame(()=>{
+    row.scrollIntoView({block:'center'});
+    const field=el.matches('input,select,textarea')?el:row.querySelector('[aria-checked="true"]')||row.querySelector('input,select,textarea,button:not([hidden])');
+    if(field) field.focus({preventScroll:true});
+    lightUp(row);
+  });
+}
+function lightUp(el){ el.classList.add('found'); setTimeout(()=>el.classList.remove('found'),2500); }
+// `name` is what an action is about where its label begins with another word.
 function paletteActions(){
   const chosen=document.documentElement.dataset.theme||'auto';
   const theme=chosen==='auto'?(THEME_MEDIA.matches?'dark':'light'):chosen;
+  const here=state.chats.find(c=>c.id===state.currentId), filed=here&&state.projects.some(p=>p.id===here.project_id);
   const acts=[
-    {icon:'i-plus',label:'New chat',hint:MOD_KEY+' '+SHIFT_KEY+' O',run:()=>newChat()},
+    {icon:'i-plus',label:'New chat',keys:'Mod Shift O',words:'start conversation',run:()=>newChat()},
     // Once the palette has closed: closing hands focus back, and the menu's search box wants it.
-    {icon:'i-cube',label:'Switch model',hint:MOD_KEY+' '+SHIFT_KEY+' M',run:()=>toggleModelMenuSoon(60)},
-    {icon:'i-settings',label:'Open settings',hint:MOD_KEY+' ,',run:()=>openSettings()},
-    {icon:'i-download',label:'Get models',run:()=>openModels('recommended')},
-    {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',run:()=>applyTheme(theme==='dark'?'light':'dark')},
-    {icon:'i-sidebar',label:'Show or hide the sidebar',hint:MOD_KEY+' B',run:()=>toggleSessions()},
-    {icon:'i-folder',label:'New project',run:()=>showNewProjectModal()},
-    {icon:'i-volume',label:(state.voiceOut?'Stop reading':'Read')+' replies aloud',run:()=>toggleVoiceOut()},
-    {icon:'i-keyboard',label:'Keyboard shortcuts',run:()=>openSettings('shortcuts')},
-    {icon:'i-gauge',label:'Tune local models: context, sampling, memory',run:()=>openSettings('tuning')},
-    {icon:'i-theme',label:'Appearance settings',run:()=>openSettings('appearance')},
-    {icon:'i-user',label:'Custom instructions',run:()=>openSettings('personalization')},
-    {icon:'i-user',label:'What Cagentic remembers',run:()=>openSettings('personalization',{focus:'#stMemTitle'})},
+    {icon:'i-cube',label:'Switch model',name:'model',keys:'Mod Shift M',words:'change ai llm',run:()=>toggleModelMenuSoon(60)},
+    {icon:'i-settings',label:'Open settings',name:'settings',keys:'Mod ,',words:'preferences options',run:()=>openSettings()},
+    {icon:'i-download',label:'Get models',words:'download install ai llm',run:()=>openModels('recommended')},
+    {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',name:'theme',words:'dark light night mode colours colors',run:()=>applyTheme(theme==='dark'?'light':'dark')},
+    {icon:'i-sidebar',label:'Show or hide the sidebar',name:'sidebar',keys:'Mod B',words:'list panel',run:()=>toggleSessions()},
+    {icon:'i-folder',label:'New project',words:'create folder',run:()=>showNewProjectModal()},
+    {icon:'i-volume',label:(state.voiceOut?'Stop reading':'Read')+' replies aloud',words:'voice speak speech sound',run:()=>toggleVoiceOut()},
   ];
+  if(here) acts.push(
+    {icon:'i-search',label:'Find in this chat',keys:'Mod F',words:'search',run:()=>findOpen()},
+    {icon:'i-edit',label:'Rename this chat',keys:'F2',words:'title name',run:()=>startNaming('chat',here.id,true)},
+    {icon:'i-folder',label:filed?'Move this chat to another project':'Add this chat to a project',words:'folder',run:()=>showProjectPicker(here.id)},
+    ...(filed?[{icon:'i-close',label:'Remove this chat from its project',words:'folder',run:()=>removeFromProject(here.id)}]:[]),
+    {icon:'i-copy',label:'Copy this chat',words:'export text',run:()=>$('#hmCopy').click()},
+    {icon:'i-trash',label:'Delete this chat',words:'remove',run:()=>confirmDeleteChat(here.id)});
   mmModels().filter(m=>canAnswer(m)||m.spec===state.settings.model).map(m=>m.spec).forEach(m=>{
     const chosen=m===state.settings.model;
-    acts.push({icon:'i-cube',label:(chosen?'':'Use ')+modelTitle(m),hint:chosen?'Selected':'',group:'Models',run:()=>{ if(!chosen) switchModel(m); }});
+    acts.push({icon:'i-cube',label:(chosen?'':'Use ')+modelTitle(m),name:modelTitle(m),hint:chosen?'Selected':'',group:'Models',run:()=>{ if(!chosen) switchModel(m); }});
   });
   return acts.map(a=>({group:'Actions',...a}));
 }
+// How well something answers what was typed: 0 it starts with it, 1 its words do, 2 it has it
+// somewhere, 3 it is about it in other words. -1 is not at all. `close` forgives a slip.
+function paletteRank(it,words,close){
+  const flat=foldText(it.label).replace(/[^\p{L}\p{N}]+/gu,' '), also=foldText(it.words).split(' ');
+  if(!close&&[it.label,it.name].some(n=>n&&foldText(n).startsWith(words.join(' ')))) return 0;
+  let rank=1;
+  for(const w of words){
+    if((' '+flat).includes(' '+w)) continue;
+    if(foldText(it.label).includes(w)) rank=Math.max(rank,2);
+    else if(also.some(a=>a.startsWith(w))||(close&&w.length>3&&[...flat.split(' '),...also].some(a=>oneSlip(w,a)))) rank=3;
+    else return -1;
+  }
+  return rank;
+}
+// Whether what was typed is this word with one letter wrong, missing, too many, or swapped with the
+// next (sessions.one_slip does the same with what was said).
+function oneSlip(typed,word){
+  if(/[^\p{L}]/u.test(typed)) return false;
+  const same=(rest,of)=>rest===of||(typed.length>5&&rest.length>2&&of.startsWith(rest));
+  let i=0; while(i<typed.length&&i<word.length&&typed[i]===word[i]) i++;
+  const a=typed.slice(i), b=word.slice(i);
+  return same(a.slice(1),b.slice(1))||same(a,b.slice(1))||same(a.slice(1),b)||(a.length>1&&a[0]===b[1]&&a[1]===b[0]&&same(a.slice(2),b.slice(2)));
+}
 function paletteCompute(q,found){
   const needle=q.trim(), words=foldText(needle).split(/\s+/).filter(Boolean);
-  const hit=text=>{ const flat=foldText(text); return words.every(w=>flat.includes(w)); };
   const row=c=>{
     const project=state.projects.find(p=>p.id===c.project_id);
-    return {icon:'i-chat',label:plainTitle(c.title),hint:(project?project.name+' \u00b7 ':'')+chatWhen(c.updated_at),run:()=>loadChat(c.id)};
+    return {group:'Chats',icon:'i-chat',id:c.id,label:plainTitle(c.title),words:project?project.name:'',hint:chatWhen(c.updated_at),run:()=>loadChat(c.id)};
   };
-  const chats=[...state.chats].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0));
-  const actions=paletteActions().filter(a=>hit(a.label));
+  const chats=[...state.chats].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0)), actions=paletteActions();
   if(!needle){
-    const [first,...rest]=actions.filter(a=>a.group==='Actions');
-    return [{...first,group:''},...chats.slice(0,6).map(c=>({group:'Recent chats',...row(c)})),...rest.slice(0,3)];
+    const [first,...rest]=actions;
+    return [{...first,group:''},...chats.slice(0,6).map(c=>({...row(c),group:'Recent chats'})),...rest.slice(0,3)];
   }
-  const titled=chats.filter(c=>hit(plainTitle(c.title))), known=new Set(titled.map(c=>c.id));
-  const said=(found||[]).filter(r=>!known.has(r.id))
-    .map(r=>({group:'In messages',...row({...r,...chats.find(c=>c.id===r.id)}),sub:r.snippet?plainTitle(r.snippet):'',run:()=>openFound(r.id,needle)}));
-  return [...titled.slice(0,40).map(c=>({group:'Chats',...row(c)})),...actions,...said];
+  const all=[
+    ...projectsInOrder().map(p=>{
+      const n=chats.filter(c=>c.project_id===p.id).length;
+      return {group:'Projects',icon:'i-folder',label:p.name,hint:n===1?'1 chat':(n||'No')+' chats',run:()=>showProject(p.id)};
+    }),
+    ...chats.map(row),...actions,
+    // Where an action does the same, it is enough.
+    ...(pal.settings||(pal.settings=paletteSettings())).filter(it=>!actions.some(a=>a.label===it.label)),
+  ];
+  const search=close=>all.map(it=>({...it,rank:paletteRank(it,words,close)})).filter(it=>it.rank>=0).sort((a,b)=>a.rank-b.rank);
+  // What was meant, to be marked in it.
+  const meant=it=>words.map(w=>foldText(it.label+' '+it.words).split(/[^\p{L}\p{N}]+/u).find(a=>a.startsWith(w)||oneSlip(w,a))||w).join(' ');
+  let hits=search(false);
+  const close=!hits.length&&found&&(found.close||!found.results.length);
+  if(close) hits=search(true).map(it=>({...it,mark:meant(it)}));
+  // What starts with what was typed comes first, an action before a chat: "new" and Enter used to
+  // open an old one with "new" in its name.
+  const groups=['Projects','Chats','Actions','Settings','Models'], best={}, many={Chats:40,Settings:8};
+  hits.forEach(it=>{ best[it.group]=Math.min(best[it.group]??9,it.rank); });
+  const at=g=>best[g]*10+(best[g]===0&&g==='Actions'?-1:groups.indexOf(g));
+  const named=groups.filter(g=>g in best).sort((a,b)=>at(a)-at(b)).flatMap(g=>hits.filter(it=>it.group===g).slice(0,many[g]));
+  const known=new Set(named.map(it=>it.id));
+  const said=!found||(found.close&&!close)?[]:found.results.filter(r=>!known.has(r.id))
+    .map(r=>({...row({...r,...chats.find(c=>c.id===r.id)}),group:'In messages',sub:plainTitle(r.snippet),mark:r.words,run:()=>openFound(r.id,r.words)}));
+  // Nothing has the word as it was typed. That is said, and not only shown.
+  return [...named,...said].map(it=>close?{...it,group:'Close matches'}:it);
 }
-// A chat opens at its end, and what was found is somewhere above it. It opens there instead, with the
-// paragraph lit up for a moment. The words are looked for the way sessions.snippets does it.
+// A project is a place in the sidebar: there, open, with its chats in view.
+function showProject(id){
+  state._openProjectsRoot=true; state._openProjects.add(id);
+  openSessions(); renderSessions();
+  const head=[...document.querySelectorAll('#sessionList .sess-project')].find(n=>n.dataset.project===id); if(!head) return;
+  head.nextElementSibling.scrollIntoView({block:'nearest'}); head.scrollIntoView({block:'nearest'});
+  head.querySelector('.sg-disclosure').focus({preventScroll:true});
+}
+// The words that stand together in a text, the most of them that do.
+function foundRun(text,words){
+  for(let n=words.length;n>1;n--) for(let i=0;i+n<=words.length;i++) if(text.includes(words.slice(i,i+n).join(' '))) return words.slice(i,i+n);
+  return words.filter(w=>text.includes(w)).sort((a,b)=>b.length-a.length).slice(0,1);
+}
+// How well a text answers a search: how many of the words it has, those nobody knows from the title
+// first, then how many of them stand together. sessions._fit chooses the excerpt the same way.
+function foundFit(text,words,known){
+  const here=words.filter(w=>text.includes(w));
+  return here.filter(w=>!known.includes(w)).length*1e4+here.length*100+foundRun(text,words).length;
+}
+// A chat opens at its end, and what was found is somewhere above it. It opens there instead: at the
+// first message that has all the words, or else the one with most of them, with the paragraph lit
+// up for a moment. The longest word used to decide: "garden week 12" went to week 1.
 async function openFound(id,q){
   await loadChat(id);
   if(state.currentId!==id) return;
-  const words=foldText(q).split(/\s+/).filter(Boolean), flat=el=>foldText(el.textContent).replace(/\s+/g,' ');
+  const words=foldText(q).split(/\s+/).filter(Boolean), chat=state.chats.find(c=>c.id===id)||{};
+  const known=foldText(chat.title+' '+(state.projects.find(p=>p.id===chat.project_id)||{}).name);
   const places=[...getThread().querySelectorAll('.user-message-text, .msg-row.assistant :is(p,li,pre,td,th,h1,h2,h3,h4,h5,h6,blockquote)')]
-    .filter(el=>!el.closest('details,.msg-actions'));
-  let place=null;
-  for(const wanted of [words.join(' '),...[...words].sort((a,b)=>b.length-a.length)]){
-    // The last of several that hold one another is the innermost.
-    place=places.find((el,i)=>flat(el).includes(wanted)&&!(places[i+1]&&el.contains(places[i+1])&&flat(places[i+1]).includes(wanted)));
-    if(place) break;
-  }
+    .filter(el=>!el.closest('details,.msg-actions')).map(el=>({el,row:el.closest('.msg-row'),text:foldText(el.textContent).replace(/\s+/g,' ')}));
+  const rows=new Map(); places.forEach(p=>rows.set(p.row,(rows.get(p.row)||'')+' '+p.text));
+  let top=0, message=null, place=null;
+  rows.forEach((text,row)=>{ const fit=foundFit(text,words,known); if(fit>top){ top=fit; message=row; } });
+  top=0;
+  // Of several that hold one another it is the innermost.
+  for(const p of places) if(p.row===message){ const fit=foundFit(p.text,words,known); if(fit>top||(fit&&fit===top&&place.contains(p.el))){ top=fit; place=p.el; } }
   if(!place) return;
   if(place.classList.contains('folded')) place.parentElement.querySelector('.fold-btn')?.click();
   _stick=false; place.scrollIntoView({block:'center'}); _lastTop=log.scrollTop; syncJump();
-  const lit=place.closest('.bubble')||place;
-  lit.classList.add('found'); setTimeout(()=>lit.classList.remove('found'),2500);
+  lightUp(place.closest('.bubble')||place);
+  // Ctrl/Cmd+F goes on from here with what stands there.
+  $('#findInput').value=foundRun(places.find(p=>p.el===place).text,words).join(' '); find.from=place;
 }
 function paletteRender(){
   const list=$('#paletteList'), q=$('#paletteInput').value;
@@ -6915,9 +7283,10 @@ function paletteRender(){
     if(it.group!==group){ group=it.group; html+='<div class="pal-group">'+esc(group)+'</div>'; }
     html+='<button class="pal-item'+(i===pal.at?' active':'')+'" type="button" role="option" id="pal-'+i+'" aria-selected="'+(i===pal.at)+'" data-i="'+i+'">'+
       '<svg class="ico sm" aria-hidden="true"><use href="#'+it.icon+'"/></svg>'+
-      '<span class="pal-text"><span class="pal-label">'+_highlightSnippet(it.label,q.trim())+'</span>'+
-      (it.sub?'<span class="pal-sub">'+_highlightSnippet(it.sub,q.trim())+'</span>':'')+'</span>'+
-      (it.hint?'<span class="pal-hint">'+esc(it.hint)+'</span>':'')+'</button>';
+      '<span class="pal-text"><span class="pal-label">'+_highlightSnippet(it.label,it.mark||q.trim())+'</span>'+
+      (it.sub?'<span class="pal-sub">'+_highlightSnippet(it.sub,it.mark||q.trim())+'</span>':'')+'</span>'+
+      // The project a chat is in, which may be what was looked for.
+      (it.keys?keyCaps(it.keys):it.hint?'<span class="pal-hint">'+(it.id&&it.words?_highlightSnippet(it.words,it.mark||q.trim())+' \u00b7 ':'')+esc(it.hint)+'</span>':'')+'</button>';
   });
   list.innerHTML=html;
   $('#paletteInput').setAttribute('aria-activedescendant','pal-'+pal.at);
@@ -6930,8 +7299,8 @@ function paletteUpdate(){
   pal.items=paletteCompute(q); pal.at=0; paletteRender();
   if(!pal.looking) return;
   pal.timer=setTimeout(async()=>{
-    let found=[];
-    try{ found=(await api('/api/chats/search',{query:q.trim()})).results||[]; }catch(e){}
+    let found={results:[]};
+    try{ found=await api('/api/chats/search',{query:q.trim()}); }catch(e){}
     if(seq!==pal.seq) return;   // a newer keystroke already replaced this query
     const top=$('#paletteList').scrollTop;
     pal.looking=false; pal.items=paletteCompute(q,found); paletteRender(); $('#paletteList').scrollTop=top;
@@ -6940,7 +7309,7 @@ function paletteUpdate(){
 }
 function openPalette(){
   if(!state.bootReady||!$('#paletteModal').classList.contains('hidden')) return;
-  $('#paletteInput').value='';
+  $('#paletteInput').value=''; pal.settings=null;
   openDialog('#paletteModal','#paletteInput');
   paletteUpdate();
 }
@@ -6969,6 +7338,195 @@ $('#paletteList').addEventListener('mousemove',e=>{
 });
 $('#paletteModal').addEventListener('click',e=>{ if(e.target.id==='paletteModal') closePalette(); });
 $('#sidebarSearchBtn').onclick=()=>openPalette();
+
+// ---- FIND IN THIS CHAT --------------------------------------------------------
+// Ctrl/Cmd+F with a chat open. Matches are marked with the CSS Custom Highlight API, which paints
+// over the text and leaves the page as it is: nothing is wrapped in a tag, so a reply that is still
+// being written, the colours of code and what a copy picks up are not touched. WebView2 has it, and
+// WKWebView from Safari 17.2 on; an older web view gets a frame around the match one is at.
+const FIND_SKIP='.msg-actions,.cb-head,summary,button,svg,input,textarea,.hidden,[hidden],[aria-hidden="true"]';
+const FIND_BLOCKS='p,li,pre,td,th,h1,h2,h3,h4,h5,h6,blockquote,div,details';
+const find={list:[],at:-1,text:null,opened:[],back:null,chat:null,timer:null,took:0,from:null};
+const _findMarks=typeof Highlight==='function'&&window.CSS&&CSS.highlights;
+function findIsOpen(){ return !$('#findBar').classList.contains('hidden'); }
+// The chat as one folded string and where each piece of it stands, so that a match may run over a
+// bold word or the coloured parts of a line of code. A new block starts a new line in it, which
+// nothing typed into the field can match.
+function findText(){
+  const pieces=[]; let flat='', last=null;
+  const walk=document.createTreeWalker(getThread(),NodeFilter.SHOW_ELEMENT|NodeFilter.SHOW_TEXT,{acceptNode:n=>
+    n.nodeType===3||n.tagName==='BR'?NodeFilter.FILTER_ACCEPT:n.matches(FIND_SKIP)?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_SKIP});
+  for(let n;(n=walk.nextNode());){
+    if(n.nodeType!==3){ flat+=' '; continue; }
+    const block=n.parentElement.closest(FIND_BLOCKS);
+    if(block!==last){ flat+='\n'; last=block; }
+    const piece={node:n,at:flat.length,places:null};
+    if(/^[\x00-\x7f]*$/.test(n.data)) flat+=n.data.toLowerCase().replace(/\s/g,' ');
+    else{
+      // Folding makes some letters longer and drops accents, so each one remembers where it was.
+      let i=0; piece.places=[];
+      for(const c of n.data){ const f=_foldChar(c); flat+=f; for(let k=0;k<f.length;k++) piece.places.push(i); i+=c.length; }
+    }
+    pieces.push(piece);
+  }
+  return {flat,pieces};
+}
+const _foldedChars=new Map();
+function _foldChar(c){
+  let f=_foldedChars.get(c);
+  if(f===undefined) _foldedChars.set(c,f=foldText(c).replace(/\s/g,' '));
+  return f;
+}
+function findMatches(query){
+  const wanted=foldText(query).replace(/\s/g,' '), list=[];
+  if(!wanted.trim()) return list;
+  const {flat,pieces}=find.text||(find.text=findText());
+  // The piece a place in the string belongs to; places only go up, so the search goes on from the last.
+  let p=0;
+  const piece=i=>{ while(p+1<pieces.length&&pieces[p+1].at<=i) p++; return pieces[p]; };
+  for(let i=flat.indexOf(wanted);i>=0;i=flat.indexOf(wanted,i+wanted.length)){
+    const a=piece(i), from=a.places?a.places[i-a.at]:i-a.at;
+    const end=i+wanted.length, b=piece(end-1), k=end-b.at;
+    const to=b.places&&k<b.places.length?b.places[k]:b.places?b.node.length:k;
+    if(from!==undefined) list.push([a.node,Math.min(from,a.node.length),b.node,Math.min(to,b.node.length)]);
+  }
+  return list;
+}
+function findRange(m){ const r=document.createRange(); r.setStart(m[0],m[1]); r.setEnd(m[2],m[3]); return r; }
+function findAfter(m,node,offset){
+  if(m[0]===node) return m[1]>=offset;
+  return !!(node.compareDocumentPosition(m[0])&Node.DOCUMENT_POSITION_FOLLOWING);
+}
+// Where to begin: at the first match on the screen or below it, as a browser does, else at the top.
+function findStart(){
+  const {top,bottom}=log.getBoundingClientRect(), from=find.from&&find.from.getBoundingClientRect();
+  // Goes on from what the search over everything has just opened, while that is still in view.
+  const there=from&&from.height&&from.bottom>top&&from.top<bottom?find.list.findIndex(m=>find.from.contains(m[0])):-1;
+  find.from=null; if(there>=0) return there;
+  const row=[...getThread().children].find(r=>r.getBoundingClientRect().bottom>top);
+  if(!row) return 0;
+  const at=find.list.findIndex(m=>{
+    if(!row.contains(m[0])) return findAfter(m,row,0);
+    const r=findRange(m).getBoundingClientRect(); return r.height>0&&r.bottom>top;
+  });
+  return Math.max(0,at);
+}
+// Looks again: what was typed changed, or the chat did (`keep`), and then the view stays where it is.
+function findUpdate(keep=false){
+  const now=find.list[find.at], was=find.at, began=performance.now();
+  find.list=findMatches($('#findInput').value);
+  if(!find.list.length) find.at=-1;
+  else if(now&&now[0].isConnected){
+    const at=find.list.findIndex(m=>findAfter(m,now[0],now[1]));
+    find.at=at<0?(keep?find.list.length-1:0):at;
+  }
+  else find.at=keep&&was>=0?Math.min(was,find.list.length-1):findStart();
+  if(_findMarks){
+    const all=new Highlight(); find.list.forEach(m=>all.add(new StaticRange({startContainer:m[0],startOffset:m[1],endContainer:m[2],endOffset:m[3]})));
+    CSS.highlights.set('find',all);
+  }
+  find.took=performance.now()-began;
+  findShow(!keep);
+}
+function findGo(step){
+  const n=find.list.length; if(!n) return;
+  find.at=(find.at+step+n)%n; findShow(true);
+}
+function findShow(go){
+  const n=find.list.length, m=find.list[find.at];
+  $('#findCount').textContent=n?(find.at+1).toLocaleString()+' of '+n.toLocaleString():$('#findInput').value.trim()?'No matches':'';
+  $('#findPrev').disabled=$('#findNext').disabled=!n;
+  if(go) findUnfold(m&&m[0]);
+  if(m&&go) findScroll(m);
+  if(_findMarks){ const now=new Highlight(...(m?[findRange(m)]:[])); now.priority=1; CSS.highlights.set('find-now',now); }
+  else findFrame(m);
+}
+// A match in the thoughts or in a long message opens them. Going on closes them again, or a walk
+// through a chat would leave everything open behind it.
+function findUnfold(node){
+  find.opened=find.opened.filter(o=>(node&&o.box.contains(node))||(o.box.isConnected&&o.shut(),false));
+  if(!node) return;
+  for(let box=node.parentElement.closest('details:not([open])');box;box=box.parentElement.closest('details:not([open])')){
+    const it=box; it.open=true; find.opened.push({box:it,shut:()=>{ it.open=false; }});
+  }
+  const long=node.parentElement.closest('.folded'), more=long&&long.parentElement.querySelector('.fold-btn');
+  if(more){ more.click(); find.opened.push({box:long,shut:()=>{ if(!long.classList.contains('folded')) more.click(); }}); }
+}
+function findScroll(m){
+  const range=findRange(m), view=log.getBoundingClientRect();
+  // Sideways first: a long line of code and a wide table scroll in a box of their own.
+  for(let n=m[0].parentElement;n&&n!==log;n=n.parentElement){
+    if(n.scrollWidth<=n.clientWidth+1) continue;
+    const r=range.getBoundingClientRect(), box=n.getBoundingClientRect();
+    if(r.left<box.left||r.right>box.right) n.scrollLeft+=r.left-box.left-box.width/3;
+  }
+  const r=range.getBoundingClientRect();
+  // Not under the bar at the top or the "Latest" button at the bottom.
+  if(r.top<view.top+64||r.bottom>view.bottom-56) log.scrollTop+=r.top-view.top-view.height*.4;
+  _stick=false; _lastTop=log.scrollTop; syncJump();
+}
+function findFrame(m){
+  log.querySelector('.find-frames')?.remove();
+  if(!m) return;
+  // Inside the message, so that it moves along when the chat scrolls.
+  const range=findRange(m), from=range.startContainer, row=(from.nodeType===1?from:from.parentElement)?.closest('.msg-row');
+  if(!row) return;
+  const box=document.createElement('div'); box.className='find-frames'; row.prepend(box);
+  const at=box.getBoundingClientRect();
+  for(const r of range.getClientRects()){
+    const f=document.createElement('i'); f.style.cssText='left:'+(r.left-at.left-2)+'px;top:'+(r.top-at.top-1)+'px;width:'+(r.width+4)+'px;height:'+(r.height+2)+'px';
+    box.append(f);
+  }
+}
+// The chat changes while the bar is open: a reply is being written, or a message is sent.
+const _findWatch=new MutationObserver(list=>{
+  if(list.every(c=>c.target.closest?.('.find-frames')||[...c.addedNodes,...c.removedNodes].some(n=>n.className==='find-frames'))) return;
+  if((find.chat&&find.chat!==state.currentId)||!getThread().querySelector('.msg-row')){ findClose(false); return; }
+  find.text=null;
+  // At once, or the marks in the line being written would blink. In a chat so long that looking
+  // through it takes a while, only now and then.
+  if(find.took<12) findUpdate(true);
+  else if(!find.timer) find.timer=setTimeout(()=>{ find.timer=null; findUpdate(true); },300);
+});
+function findOpen(){
+  const field=$('#findInput');
+  if(!findIsOpen()){
+    const was=document.activeElement;
+    showEarlier();   // all of the chat is looked through
+    find.back=was&&was!==document.body?was:null; find.chat=state.currentId; find.text=null; find.at=-1; find.list=[];
+    // Room for the bar above the first message. Further down the text stays where it is.
+    const before=log.scrollHeight;
+    $('#findBar').classList.remove('hidden'); $('#centerStack').classList.add('finding');
+    if(log.scrollTop>0) log.scrollTop+=log.scrollHeight-before;
+    _findWatch.observe(log,{childList:true,subtree:true,characterData:true});
+  }
+  const picked=getSelection();
+  if(!picked.isCollapsed&&log.contains(picked.anchorNode)&&picked.toString().trim().length<=80&&!picked.toString().trim().includes('\n')) field.value=picked.toString().trim();
+  field.focus({preventScroll:true}); field.select(); findUpdate();
+}
+function findClose(focus=true){
+  if(!findIsOpen()) return;
+  _findWatch.disconnect(); clearTimeout(find.timer); find.timer=null;
+  const before=log.scrollHeight, back=find.back;
+  $('#findBar').classList.add('hidden'); $('#centerStack').classList.remove('finding');
+  if(log.scrollTop>0) log.scrollTop+=log.scrollHeight-before;
+  if(_findMarks){ CSS.highlights.delete('find'); CSS.highlights.delete('find-now'); } else findFrame(null);
+  find.list=[]; find.at=-1; find.text=null; find.opened=[];
+  if(gapBelow()<=END_SLACK) _stick=true;
+  _lastTop=log.scrollTop; syncJump();
+  if(focus) (back&&back.isConnected&&back.offsetParent?back:input).focus({preventScroll:true});
+}
+$('#findInput').addEventListener('input',()=>findUpdate());
+$('#findBar').addEventListener('keydown',e=>{
+  if(e.isComposing) return;
+  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); findClose(); }
+  else if(e.key==='Enter'&&e.target===$('#findInput')){ e.preventDefault(); findGo(e.shiftKey?-1:1); }
+});
+// The field keeps the cursor, so one can go on typing after a click.
+$('#findBar').addEventListener('mousedown',e=>{ if(e.target!==$('#findInput')) e.preventDefault(); });
+$('#findPrev').onclick=()=>findGo(-1);
+$('#findNext').onclick=()=>findGo(1);
+$('#findClose').onclick=()=>findClose();
 
 // ---- SLASH COMMANDS -----------------------------------------------------------
 // Typing "/" lists what the gateway accepts, so the commands are discoverable
@@ -7070,7 +7628,7 @@ function mbPull(name){ return mb.pulls.find(p=>mbKey(p.model)===mbKey(name)); }
 // What a model can do, as words in the line under its name. ("Vision", "Tools" and "Reasoning" stood
 // there as chips, three to a row, and said the same on nearly every one.)
 function mbCaps(caps){
-  const say={vision:'Reads images',tools:'Uses tools',thinking:'Reasons first',embedding:'For searching, not for chat',gated:'Has a licence to accept'};
+  const say={vision:'Sees pictures',tools:'Uses tools',thinking:'Reasons first',embedding:'For searching, not for chat',gated:'Has a licence to accept'};
   return (caps||[]).map(c=>say[c]||c);
 }
 function mbLine(parts){ return parts.filter(Boolean).map(esc).join(' \u00b7 '); }
@@ -7209,7 +7767,7 @@ function mbRenderRecommended(){
   // The server’s own sentence, by the rule the labels go by. Put together here from one number, it
   // said "up to about 9 GB run well here" right above a mixture of experts of 36 GB that does.
   const lead=(hw.summary||'').replace(/'/g,'’')+'.'+(hw.known?'':' These run on almost any computer.');
-  const role={best:hw.known?'Best for this computer':'A safe start',alt:'From another maker',fast:'Faster',code:'For writing code',vision:'For images',big:'Bigger and more capable'}, had=new Set();
+  const role={best:hw.known?'Best for this computer':'A safe start',alt:'From another maker',fast:'Faster',code:'For writing code',vision:'For pictures',big:'Bigger and more capable'}, had=new Set();
   // The best one may be here already. It is no suggestion then, and without a word about it the
   // second best headed the page.
   const best=mbInstalledSet().has(mbKey(r.best_installed))?r.best_installed:'', mine=best&&mbInstalledRow(best);
@@ -7385,7 +7943,7 @@ async function mbOpenRepo(m,group,want,byKey){
   $('#modelsModal .mb-card').classList.add('mb-show-detail');
   document.querySelectorAll('#mbList .mb-row').forEach(b=>{ const on=mbGroupHas(mb.results[+b.dataset.i],m.id); b.classList.toggle('active',on); b.setAttribute('aria-selected',on); });
   const box=$('#mbDetail'), ctx=+m.context_length||0;
-  const line=[m.author,m.downloads?mbCount(m.downloads)+' downloads':'',m.vision?'Reads images':'',ctx?(ctx>=1e6?Math.round(ctx/1048576)+'M':Math.round(ctx/1024)+'K')+' context':'',m.updated?'updated '+mbAgo(m.updated):''];
+  const line=[m.author,m.downloads?mbCount(m.downloads)+' downloads':'',m.vision?'Sees pictures':'',ctx?(ctx>=1e6?Math.round(ctx/1048576)+'M':Math.round(ctx/1024)+'K')+' context':'',m.updated?'updated '+mbAgo(m.updated):''];
   box.innerHTML=mbHead(mbRepoTitle(m),m.id,mbLine(line),'https://huggingface.co/'+m.id,'Model page')+
     (m.gated?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-lock"/></svg><span>Its makers ask you to accept their licence first. Do that on its page, and add this computer’s Ollama key to your Hugging Face account.</span></div>':'')+
     '<div id="mbQuants">'+mbSkeleton(2)+'</div>'+mbVariantsHtml(group,m.id);
@@ -7659,8 +8217,8 @@ function mbRenderInstalled(again){
   if(mb.order==='size') rows.sort((a,b)=>(b.size||0)-(a.size||0));
   if(mb.order==='name') rows.sort((a,b)=>modelTitle(a.name).localeCompare(modelTitle(b.name)));
   if(again===true) inPlace(list,rows,m=>m.name);
-  const here=mb.installed.filter(m=>!m.remote), total=here.reduce((a,m)=>a+(m.size||0),0); // Ollama's cloud models take no room
-  mbDraw(list,'<div class="mb-installed-summary"><span>'+here.length+' model'+(here.length===1?'':'s')+(total?' \u00b7 '+esc(fmtSize(total)):'')+' on this computer</span>'+
+  const here=mb.installed.filter(m=>!m.remote), away=mb.installed.length-here.length, total=here.reduce((a,m)=>a+(m.size||0),0); // Ollama's cloud models take no room
+  mbDraw(list,'<div class="mb-installed-summary"><span>'+here.length+' model'+(here.length===1?'':'s')+(total?' \u00b7 '+esc(fmtSize(total)):'')+' on this computer'+(away?', '+away+' in the cloud':'')+'</span>'+
     '<div class="mem-total hidden" data-mem-total><span></span><button class="mm-mem is-in" type="button" data-mem-all>Unload all</button></div></div>'+
     (mb.ollamaUp?'':'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+ollamaAway().title.replace(' yet','')+', so the models it runs aren’t listed.</span>'+ollamaAway().button('mb-btn')+'</div>')+
     rows.map(m=>{
@@ -7669,7 +8227,7 @@ function mbRenderInstalled(again){
         '<span class="mb-row-main"><span class="mb-row-title" title="'+esc(m.name)+'">'+esc(name)+'</span>'+
         (m.unsupported?'<span class="mb-row-sub is-bad">'+esc(m.unsupported)+'</span>'
           :(m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
-           '<span class="mb-row-sub mm-facts">'+mbLine([owner,m.remote||m.can_chat===false?'':fitWords(m.fit),m.source==='found'?'from another app':'',m.modified?'added '+mbAgo(m.modified):''])+'</span>')+'</span>'+
+           '<span class="mb-row-sub mm-facts">'+mbLine([m.remote||m.can_chat===false?'':fitWords(m.fit),m.modified?'Added '+mbAgo(m.modified):'',m.source==='found'?'From another app':'',owner])+'</span>')+'</span>'+
         (m.remote||m.unsupported||going?'':'<button class="mb-btn quiet hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+
         '<span class="mb-row-size">'+esc(m.remote?'Cloud':fmtSize(m.size))+'</span>'+
         '<span class="mb-row-actions">'+mbUseButton(m.name)+(going?'</span></div>':
@@ -7696,7 +8254,7 @@ function showModelCtx(e,name){
     ev.stopPropagation(); hideCtx(true);
     const act=b.dataset.do;
     if(act==='mem') memAct(inside?'/api/models/unload':'/api/models/load',{model:name});
-    else if(act==='copy') copyText(m.name).then(()=>mbToast('Name copied'),()=>mbToast('The name could not be copied.',true));
+    else if(act==='copy') copyText(m.name).then(()=>mbToast('Name copied'),()=>mbToast('Couldn’t copy the name.',true));
     else if(act==='delete') mbDelete(name);
   });
   requestAnimationFrame(()=>menu.querySelector('.ctx-item')?.focus());
@@ -7758,7 +8316,7 @@ function mbDelete(model){
       mbTakeInstalled(r); redraw();
       const first=forNew&&r.settings&&r.settings.default_model;
       if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label+'.'+(first?' New chats begin with '+modelTitle(first)+' now.':''));
-    }catch(e){ mb.deleting.delete(key); redraw(); mbToast(e.message||'The model could not be deleted.',true); }
+    }catch(e){ mb.deleting.delete(key); redraw(); mbToast(e.message||'Couldn’t delete the model. Try again.',true); }
   },{title:'Delete '+label+'?',ok:'Delete'});
 }
 async function mbRefreshSettings(){
@@ -7847,9 +8405,10 @@ function mbAfterCancel(p){
 // The row in the window tells how a download ended. A message is for when nobody is looking at it.
 async function mbEnded(p){
   const name=modelTitle(p.model), look={label:'Show why',run:()=>openModels()};
+  const waited=!state.settings.model&&_queue.length; // what was written goes out now, which says it all
   if(p.state==='cancelled'&&!mbNotGone(p)) mbToast('Stopped downloading '+name+'.');
   if(mbNotGone(p)) mbAfterCancel(p);
-  if(p.state==='error'&&!mbIsOpen()) toast(name+' could not be downloaded.',true,look);
+  if(p.state==='error'&&!mbIsOpen()) toast('Couldn’t download '+name+'.',true,look);
   if(p.state!=='done') return;
   // It isn't in the list of installed models yet, and its button would say Download again.
   mb.settling.add(mbKey(p.model));
@@ -7858,7 +8417,7 @@ async function mbEnded(p){
   mb.settling.delete(mbKey(p.model)); mbRenderDownloads(); mbRerender();
   if(p.warning){ if(!mbIsOpen()) toast(name+' is downloaded, but can’t run here.',true,look); return; }
   if(!state.settings.model) await takeModel(mbOwnName(p.model)); // nobody else to answer
-  if(mbKey(state.settings.model)===mbKey(p.model)) mbToast(name+' is ready.');
+  if(mbKey(state.settings.model)===mbKey(p.model)){ if(!waited||mbIsOpen()) mbToast(name+' is ready.'); }
   else if(!mbIsOpen()) toast(name+' is ready.',false,{label:'Use it',run:()=>takeModel(mbOwnName(p.model))});
 }
 function mbPercent(p){ return p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0; }
@@ -7906,6 +8465,7 @@ function mbPaintPulls(){
   const text=one&&running.length&&pct?one+' \u00b7 '+pct:one, badge=$('#sidebarPullBadge'), strip=$('#mmPulls');
   const short=running.length?pct||'\u2026':failed?(failed.warning?'Can’t run':'Failed'):ready?'Ready':'';
   badge.classList.toggle('hidden',!short); if(badge.textContent!==short) badge.textContent=short;
+  if(state.settings&&!state.settings.model) paintModelState();
   $('#sidebarModelsBtn').title=text;
   strip.classList.toggle('hidden',!text); if(strip.textContent!==text) strip.textContent=text;
 }
@@ -7927,7 +8487,7 @@ function mbRenderDownloads(){
   mbDraw(box,mb.pulls.map(mbDownloadRow).join(''));
   mbBindDownloads(box);
   // The first screen follows the same download, and so does what the message box says.
-  drawFirstModel(); if(!state.settings?.model){ syncModelNeed(); renderQueue(); }
+  if(state.settings?.model) drawFirstModel(); else { syncModelNeed(); renderQueue(); }
 }
 // The addresses in a reason are links, and "its page" is the model's: people were sent to a page
 // without being told which.

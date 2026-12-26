@@ -1266,7 +1266,7 @@ def test_a_model_on_the_processor_alone_is_not_called_partly_on_it(
     dialog.says[LOADED] = {"available": True, "ollama": "running", "big": False, "models": [row]}
     dialog.open("Installed")
     line = dialog.page.locator("#mbList [data-mem-detail]")
-    sync_api.expect(line).to_have_text(f"In memory · 2 GB · {says}")
+    sync_api.expect(line).to_have_text(f"Loaded · 2 GB · {says}")
     assert line.get_attribute("title").startswith(why)
     assert ("graphics card" in line.get_attribute("title")) == (share == 40)
 
@@ -1730,8 +1730,12 @@ def test_a_first_model_is_one_click_away_and_the_first_message_can_wait_for_it(
     page.keyboard.type("Hello there")
     page.keyboard.press("Enter")
     assert "Sent when Qwen3 30B is ready" in page.inner_text("#queueBox")
+    # "Write your first message now" had been done, and the header said "Choose a model".
+    assert "Nothing more to do" in page.inner_text(".j-empty-sub")
     dialog.wait_held(PULL)
     dialog.let_go(PULL)
+    header = ["Qwen3 30B", "Downloading 10%"]
+    dialog.until(lambda: page.inner_text("#modelSwitch").split("\n") == header, "the header")
     asked = {"model": "qwen3:30b", "label": "Qwen3 30B", "anyway": False, "setup": False}
     assert [a for a in dialog.asked if a[0].startswith(PULL) and a[0] != PULLS] == [(PULL, asked)]
 
@@ -1751,6 +1755,21 @@ def test_a_first_model_is_one_click_away_and_the_first_message_can_wait_for_it(
     dialog.says[PULLS] = {"pulls": [{**row, "state": "done", "status": "Ready"}]}
     dialog.until(lambda: sent == ["Hello there"], "the message that waited")
     assert page.inner_text("#msName") == "Qwen3 30B"
+    # "Qwen3 30B is ready." stood over the chat while the line below it said that it was loading.
+    page.wait_for_timeout(300)
+    assert page.query_selector("#appToast.show") is None
+
+
+def test_a_message_without_a_model_waits_where_it_can_be_seen(dialog: Dialog) -> None:
+    """Enter only moved the focus to the Download button. Nothing said why nothing was sent."""
+    _without_a_model(dialog)
+    page = dialog.page
+    page.click("#input")
+    page.keyboard.type("Hello there")
+    page.keyboard.press("Enter")
+    assert page.inner_text("#queueBox").split() == "Sent when you have a model Hello there".split()
+    assert page.evaluate("document.activeElement.closest('#firstModel') !== null")
+    assert page.input_value("#input") == ""
 
 
 def test_of_two_first_downloads_the_sooner_one_is_waited_for(dialog: Dialog) -> None:
@@ -1773,7 +1792,7 @@ def test_of_two_first_downloads_the_sooner_one_is_waited_for(dialog: Dialog) -> 
     assert [asked["model"] for path, asked in dialog.asked if path == PULL] == ["qwen3:4b"]
     sync_api.expect(page.locator("#queueHead")).to_have_text("Sent when Qwen3 4B is ready")
     assert page.inner_text(".j-empty-title") == "Your models are on their way"
-    assert "when Qwen3 4B is ready" in page.inner_text(".j-empty-sub")
+    assert "Qwen3 4B answers as soon as" in page.inner_text(".j-empty-sub")
     assert "smaller" not in page.inner_text("#starterPromptList")
     boxes = [row.bounding_box() for row in page.locator("#firstModel .mb-dl").all()]
     assert boxes[1]["y"] > boxes[0]["y"] + boxes[0]["height"]  # two cards, not one on the other
@@ -1981,6 +2000,19 @@ def test_the_first_screen_goes_on_when_ollama_is_there(dialog: Dialog) -> None:
 
     page.wait_for_selector("#firstModel [data-pull]")
     assert "Qwen3 30B" in page.inner_text("#firstModel")
+
+
+def test_a_cloud_key_is_enough_where_there_is_no_ollama(dialog: Dialog) -> None:
+    """Right after the key was accepted, the first screen asked for Ollama once more."""
+    dialog.says[LOADED] = {**AWAY, "problem": "Ollama isn't installed on this computer."}
+    _without_a_model(dialog, "#firstModel [data-ollama-get]")
+    page = dialog.page
+    rows = [{"spec": "openai:gpt-5.5", "name": "gpt-5.5", "remote": True}]
+    group = {"id": "openai", "label": "OpenAI", "models": rows}
+    dialog.says[CATALOG] = {**dialog.says[CATALOG], "local_available": False, "groups": [group]}
+    page.evaluate("loadModelCatalog()")
+    page.wait_for_selector("#starterPromptList:has-text('1 model is ready')")
+    assert page.inner_text("#firstModel") == ""
 
 
 def test_a_download_without_ollama_leads_to_ollama(dialog: Dialog) -> None:

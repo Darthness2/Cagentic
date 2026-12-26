@@ -757,5 +757,5 @@ def test_a_chat_whose_file_is_locked_is_not_half_deleted(home, monkeypatch):
     monkeypatch.setattr(sessions.Path, "unlink", locked)
     result = gw.delete_chat(chat_id)
 
-    assert "another program" in result["error"]
+    assert "Another program" in result["error"]
     assert said(chat_id) == ["one", "1"]

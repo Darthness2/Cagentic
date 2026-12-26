@@ -235,7 +235,7 @@ class ModelMemory:
                 file_is_bad = True
         except Exception:
             _log.exception("loading a model failed")
-            error = "The model could not be loaded."
+            error = "Something went wrong. Try again."
         # Cancelled in the moment between Ollama being done and its answer reaching us, or while the
         # model was in memory already: what somebody has just called off doesn't stay there.
         undo = None

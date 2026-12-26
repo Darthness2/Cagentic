@@ -38,7 +38,8 @@ publishes a release.
 - **The dot beside the model is about the model:** green when it is in memory, hollow when it
   isn't, red when it is gone or its engine is off. It used to be green in all three cases.
 - **One readable name everywhere.** "Qwen4 35B A3B", not "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-
-  Q4_K_M" on one screen and "Qwen4-35B-A3B" on another. The exact tag is in the tooltip.
+  Q4_K_M" on one screen and "Qwen4-35B-A3B" on another. The exact tag is in the tooltip. Who packed
+  it ("bartowski") is only said where two would read the same.
 - **The speed under a reply is the model's.** It divided by loading and reading too, so a model
   that writes 28 tokens a second showed 3. The line also names the model that wrote the reply, and
   it is still there when a chat is opened again.
@@ -54,7 +55,14 @@ publishes a release.
   same question, download the missing model, lower the context length, change the key, continue, or
   try again. It ended with a sentence about where to go in Settings, and the message had to be sent
   once more by hand.
+- **A picture for a model that can't see pictures says so before you send it**, with a button to the
+  models that can. If it was sent already, the same button asks your question again there. The model
+  menu and the Models window name the ones that see pictures.
 - Ollama's cloud models have their own heading in the menu. They stood under "On this computer".
+- Buttons and states use the same words: Load and "Loaded", Unload and "Unloading…". It said "In
+  memory" and "Freeing its memory…".
+- **What didn't work is said in one way:** "Couldn't delete the chat. Another program is using its
+  file. Try again in a moment." Some of these sentences were about a gateway or an event stream.
 
 ### One look
 
@@ -62,6 +70,9 @@ publishes a release.
   "/" were four designs, and buttons came in three sizes. Dialogs open and close without a flash.
 - **The title of a chat makes room for the model's name.** With a long name the two were written on
   top of each other.
+- **Notices stand in the top line** of the chat or the dialog. "Saved" and the rest came up over your
+  question, or across the line under a dialog's title. "Gemma 3 12B is ready" appears only after a
+  wait of ten seconds or more, and not while you write or a reply is coming.
 - The search window (Ctrl+K) leaves the chat behind it readable.
 - A notice stays as long as it takes to read and while the pointer is on it, and a click puts it
   away. It stands over what it is about.
@@ -200,6 +211,18 @@ publishes a release.
   can be told apart, numbers that line up in tables, and no jump when the reply is done.
 - The Copy button of long code stays in view, and a long web address no longer runs out of the
   column.
+- **A copied reply keeps its formatting.** A table arrives in Word, a mail or Notion as a table, not
+  as bars and dashes, and what you copy with the mouse no longer brings the app's colors along.
+- **Files and pictures you sent can be opened again** with a click, a picture in the full window.
+- H<sub>2</sub>O, x<sup>2</sup> and <kbd>Ctrl</kbd> are shown as meant when a model writes them in
+  HTML. The tags stood in the text.
+- **In code, words like `def` and `return` stand out,** and so do numbers like `0x8769`. They looked
+  like everything else, and names of functions were gray. Output without a language has no empty bar
+  over it any more, and ticked lists have the app's own boxes.
+- "This reply was stopped" stands under the last words, not under Copy and Regenerate. If it had only
+  been thinking, there is "Try again".
+- In a chat of more than 320 messages, sending one made the page go far back and race down again.
+  What went from the top is behind "Show earlier messages", and is found by Ctrl F as well.
 
 ### Without a model yet
 
@@ -207,7 +230,12 @@ publishes a release.
   button, a smaller one to start with if that is a big download, and how far it is. It used to lead
   to a window with four tabs.
 - **Write your first message while the model downloads.** It waits and is sent when the model is
-  ready, and the model is chosen by itself.
+  ready, and the model is chosen by itself. The top of the window names it and says how far it is,
+  instead of "Choose a model". A message written before there is any model waits in the same place;
+  Enter seemed to do nothing.
+- **"Use ChatGPT or Claude instead" opens the place where the key goes.** It opened a page that asked
+  for Ollama again. After the key you choose a model, with the newest first, and Ollama is not
+  asked for any more.
 - The start screen offers what helps: getting Ollama when it isn't there, and trying again when it is
   installed or on another computer but doesn't answer. It offered the download for all three.
 
@@ -221,7 +249,10 @@ publishes a release.
 - **When it is done, one button starts using it,** also from the message that says so. A download
   you stop is gone from the list at once, and past one gigabyte Cancel asks first.
 - Installed is a plain list: name, size, and Use. Loading, deleting, the model's page and its
-  exact name are behind "⋮". It can be sorted by age, size or name.
+  exact name are behind "⋮". It can be sorted by age, size or name. The space models take up is said
+  without the cloud models, which take none.
+- "Models up to about 9.4 GB run well here, some kinds up to 55 GB" says in one line what this
+  computer is good for.
 - Each tab comes back as you left it, with your search and the model you had open.
 - Installed no longer turns into a list of search results when a slow search is answered after you
   have gone there.
@@ -233,11 +264,18 @@ publishes a release.
 
 - **Several messages can wait for a reply**, each with Edit and Don't send. The second used to
   replace the first without a word. They can have files too.
-- **Send stays available while a reply is written:** it appears beside Stop as soon as you type.
+- **Send stays available while a reply is written:** it appears beside Stop as soon as you type, in
+  its usual place. Stop stood there, so a click on Send ended the reply.
 - Stop puts a waiting message back into the box, and leaving the chat keeps it as a draft.
-- The message box grows to two fifths of the window, and a long message you sent folds.
+- The message box grows to two fifths of the window, and a long message you sent folds. **Several
+  lines have the whole width of the box,** with the buttons under them.
 - Opening a chat puts the cursor in the message box. Esc in the two "⋮" menus closes the menu
   without also stopping the reply. Enter waits for a file that is still uploading.
+- **What you copy in Excel or Word is pasted as text.** Both put a picture of it beside the words, and
+  the picture was attached.
+- A microphone that isn't allowed says where to allow it, instead of "Microphone access was denied."
+- Shortcuts work with Caps Lock on. Ctrl+Shift+M listened to the microphone instead of opening the
+  model menu.
 - The first screen suggests things anybody would ask.
 - "Older messages condensed" no longer appears in new chats where nothing was condensed.
 - The sidebar has one left edge, and the first line of code blocks is no longer indented.
@@ -248,13 +286,20 @@ publishes a release.
 - A message that Cagentic refused, because it had been restarted, is still there after Reload.
 - **What you type lands in the message box**, wherever you clicked last. After a click on a reply or
   on an empty spot the letters went nowhere. Page Up, Page Down and Ctrl+Home and End move the chat.
+- **Editing a message shows its files,** each with a way to leave it out. They went along unseen.
+- Edit works on the question being answered: it stops the answer first. It told you to wait.
 - "/" anywhere opens the list of commands.
 
 ### Finding a chat
 
-- **One search instead of two.** "Search chats" in the sidebar and Ctrl+K open the same window. It
-  finds chats by name and by what was said in them, models and actions, and shows when each chat
-  was last used. The box in the sidebar and that window used to find different things.
+- **One search instead of two.** "Search" in the sidebar and Ctrl K open the same window. It finds
+  chats by name and by what was said in them, and shows when each was last used. The box in the
+  sidebar and that window used to find different things.
+- **It finds the rest of the app too:** projects, models, actions for the open chat, and every
+  setting, also by other words for it ("font" finds Text size), and it opens right there. One slip
+  in a word is forgiven, and what comes closest stands under "Close matches".
+- **Ctrl F finds in the open chat.** It counts what it found, goes from one to the next with Enter
+  or F3, opens a folded thought or step that holds a match, and gives the cursor back at the end.
 - What was found in messages is added at the end, so nothing moves under the pointer, and Enter
   waits for it when nothing else matches.
 - Letters typed right after Ctrl+K all arrive. The first ones could get lost, and Enter then opened
@@ -265,7 +310,10 @@ publishes a release.
 - A project's chats are indented under it, with "New chat" one click away, and opening one from
   the search opens its project in the list.
 - More chats fit in the list, above all in a small window, which had the tallest rows.
-- Renaming selects the old name, and a new project says what a project is for.
+- **A chat or project is renamed right where its name stands,** with a double click, F2, or a click
+  on the title at the top. It took a window over the whole app.
+- A new project says what a project is for.
+- Shortcuts are written one way everywhere, "Ctrl Shift O", and "⌘ ⇧ O" on a Mac.
 - Weekdays and months are in English like the rest of the app, also on a German or Turkish computer.
 
 ### Projects
@@ -277,7 +325,14 @@ publishes a release.
   the project, and a click on it opens its settings.
 - **The sidebar stays as you left it.** What you folded is remembered, and projects are ordered by
   their last message. They changed places when one was renamed, and not when it was used.
-- A name that is cut off in the sidebar is shown whole when the pointer rests on it.
+- A new chat in a project could vanish from the list, and a new name turn back into the old one,
+  when an answer came in late.
+- **No two projects have the same name.** The window says so and keeps what you typed. "Add to
+  project" lists them in the order of the sidebar, and the arrow keys go through them.
+- **Names in the sidebar have the whole row.** Room was kept for buttons that only show under the
+  pointer. A name that is still cut off is shown whole when the pointer rests on it.
+- In a long list of chats the month stays at the top while you scroll, and the open chat no longer
+  looks the same as the one under the pointer.
 
 ### Settings
 
@@ -295,6 +350,7 @@ publishes a release.
   reminders and routines, and backups were kept for the last seven days you opened the app, which
   can be months. Now they go after 7 days, and a deleted chat is taken out of the file as well.
 - Every change says "Saved". Appearance, the voice and the send key changed without a word.
+- About says how an update is going in a sentence. The version stood there twice.
 - Notifications has a button that switches Reminders on when it is off, instead of a sentence about
   it. Devices is there when there is one.
 - **Every section is in reach in a small window.** The list became a row that was cut off after

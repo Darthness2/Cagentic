@@ -206,6 +206,19 @@ def test_the_app_can_be_opened_without_ollama(tmp_path, monkeypatch, model):
     assert nobody_is("cagentic-ollama-watch")
 
 
+@pytest.mark.parametrize("host", ["http://127.0.0.1:11434", "http://nas:11434"])
+def test_use_chatgpt_or_claude_instead_leads_to_their_keys(tmp_path, monkeypatch, host):
+    """It opened a page that asked for Ollama once more. The button of the other screen, about an
+    Ollama somewhere else, says "Open Cagentic anyway", and that is all it does."""
+    app, window = make_app(tmp_path)
+    app._show_ollama_missing(host)
+    desktop.DesktopApi(app).skip_setup()
+    app._loaded.set()
+    app._on_gateway(Gateway("openai:gpt-5.2"))
+    page = "http://127.0.0.1:18765/?shell=desktop"
+    assert window.loaded_url == page + ("&open=keys" if "127" in host else "")
+
+
 def test_an_installed_ollama_is_not_waited_for(tmp_path, monkeypatch):
     """The window stood on "Starting Ollama…" for up to 25 seconds, and then said that Ollama
     didn't start, on a computer where it only needed 30. The app is there meanwhile."""

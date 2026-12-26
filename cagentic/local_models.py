@@ -213,6 +213,7 @@ def facts(row: dict) -> dict:
         "source": "huggingface" if repo else "found",
         "found_in": row.get("found_in") or "",
         "external": bool(row.get("external")),
+        "sees": row.get("vision"),
     }
 
 
@@ -581,7 +582,7 @@ class Memory:
             error, code = str(exc), exc.code
         except Exception:
             _log.exception("loading a model failed")
-            error = "The model could not be loaded."
+            error = "Something went wrong. Try again."
         with self._lock:
             if op["state"] != "loading":  # cancelled; `_free` does the rest
                 return

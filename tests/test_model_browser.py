@@ -1977,6 +1977,21 @@ def test_a_waiting_download_says_what_for_and_goes_on_at_once_when_asked():
     _wait(manager, "phi4", "done")
 
 
+def test_a_countdown_starts_at_its_first_second(monkeypatch):
+    # Between two looks Windows' clock often stands still, and 60 seconds put on it and taken off
+    # again can come out as 60.00000000001: "Trying again in 61s…" for a wait of 60.
+    frozen = SimpleNamespace(monotonic=lambda: 131023.999, time=time.time, sleep=time.sleep)
+    monkeypatch.setattr(model_hub, "time", frozen)
+    script = _Script([{"error": "dial tcp: lookup registry.ollama.ai: no such host"}])
+    manager = model_hub.PullManager(script, retry_delays=(60.0,))
+    manager.start("phi4")
+    _until(lambda: manager.list()[0]["waiting"])
+    assert manager.list()[0]["status"].endswith("Trying again in 60s…")
+    worker = manager._runs["phi4"].thread
+    manager.cancel("phi4")
+    worker.join(5)
+
+
 def test_cancel_ends_a_wait_at_once():
     script = _Script([{"error": "dial tcp: lookup registry.ollama.ai: no such host"}])
     manager = model_hub.PullManager(script, retry_delays=(600.0,))

@@ -209,6 +209,12 @@ def can_chat(entry: dict) -> bool:
     )
 
 
+def sees_pictures(entry: dict) -> bool | None:
+    """Whether a model of `/api/tags` can look at a picture. None for an Ollama that doesn't say."""
+    told = entry.get("capabilities")
+    return "vision" in told if isinstance(told, list) and told else None
+
+
 def _shared_out(m: dict, host: str) -> dict:
     """A model in memory as `/api/ps` has it, with no more of it on the graphics card than that
     holds.
