@@ -6810,7 +6810,7 @@ function tnPaintStatus(){
     :!mem.known?(mem.ollama==='slow'?'Ollama isn\u2019t answering right now, so how it is loaded isn\u2019t known.':'Checking how it is loaded\u2026')
     :st.kind==='loaded'?loaded()
     :st.kind==='idle'?'Not loaded right now. Your next message loads it with these settings.'
-    :memDetail(row)||describeModel(spec).tip;
+    :(memDetail(row)||describeModel(spec).tip)+(st.kind==='loading'&&row.reload?' This load still has the settings from before. Your next message loads it again, with the ones you have now.':'');
   $('#tnModel').textContent=spec?modelTitle(spec):'Local model';
   if(now.textContent!==text) now.textContent=text;
   now.classList.toggle('pending',slow);

@@ -644,6 +644,11 @@ def test_tuning_says_how_the_model_is_loaded_now(gw, pg):
     assert "too small for all of it" in local.says() and "shorter context" in local.says()
     local.loaded(state="loading", waits_for="")
     assert local.says() == "Loading into memory\u2026"
+    local.loaded(state="loading", waits_for="", reload=True)
+    assert local.says() == (
+        "Loading into memory\u2026 This load still has the settings from before. "
+        "Your next message loads it again, with the ones you have now."
+    )
     local.rows, local.ollama = [], "stopped"
     local.look()
     assert "isn\u2019t running" in local.says()

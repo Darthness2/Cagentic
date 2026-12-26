@@ -750,6 +750,24 @@ def test_changed_memory_settings_are_known_to_reload_the_model(monkeypatch) -> N
     assert ollama_client.known_facts("http://localhost:11434", "unknown")["context"] == 4096
 
 
+def test_a_setting_changed_during_a_load_is_known_to_need_another_one() -> None:
+    # The load goes on with what it was asked for. Whoever put the context length right meanwhile
+    # waited minutes for "Loaded", and then as long again for the first reply.
+    fake = FakeOllama()
+    fake.gate.clear()
+    memory = ModelMemory(lambda: fake)
+    memory.load("big")
+    _until(lambda: fake.asked == ["big"])
+    assert memory.status()["models"][0]["reload"] is False
+    fake.loads_again = lambda m: m["name"] == "big"
+    row = memory.status()["models"][0]
+    assert (row["state"], row["reload"]) == ("loading", True)
+    # One that waits for room hasn't asked for anything yet, so it will ask for what is set then.
+    memory._ops["big"]["asked"] = None
+    assert memory.status()["models"][0]["reload"] is False
+    fake.gate.set()
+
+
 def test_what_a_model_can_do_is_asked_once(monkeypatch) -> None:
     monkeypatch.setattr(ollama_client, "_FACTS", {})
     asked: list[str] = []

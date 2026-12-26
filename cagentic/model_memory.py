@@ -496,6 +496,9 @@ class ModelMemory:
                     error=op.get("error", ""),
                     code=op.get("code", "") or ("other" if op.get("error") else ""),
                 )
+                if op["state"] == "loading" and op.get("asked"):
+                    # It goes on with the settings it was asked for with.
+                    row["reload"] = self._client().loads_again({"name": op["model"]})
                 if op.get("asked") and op["asked"] > min(loading):
                     row["waits_for"] = "load"  # Ollama brings in one model at a time
                 if op.get("asked") and self.is_silent():
