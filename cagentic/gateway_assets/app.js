@@ -6882,8 +6882,8 @@ function stNeedsServers(has){
     '<button class="icon-btn" type="button" data-do="server-remove"'+of(s)+' aria-label="Remove '+esc(s.name)+'" title="Remove"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>';
   return (all.length?'<div class="st-servers">'+all.map(row).join('')+'</div>':'<p class="st-needs-line"><span class="st-dot" aria-hidden="true"></span>None is set up yet.</p>')+
     (has.problem?'<small class="st-provider-note st-problem" role="status">'+esc(has.problem)+'</small>':'')+
-    '<div class="st-inline"><textarea id="setServer" data-keep class="st-textarea mono" rows="4" spellcheck="false" autocomplete="off" aria-label="Block or address of a server" placeholder="'+esc('{"mcpServers": {"notion": {"command": "npx", \u2026}}}')+'"></textarea>'+stDo('server-add','Add')+'</div>'+
-    '<small class="st-provider-note">Paste the block that the server\u2019s own page shows, with your key in it. It often begins with \u201cmcpServers\u201d. A server is a program that runs on this computer, so only add one you trust. <a href="https://github.com/Darthness2/Cagentic#configuring-mcp-servers" target="_blank" rel="noopener noreferrer">How to add one</a></small>';
+    '<div class="st-inline"><textarea id="setServer" data-keep class="st-textarea mono" rows="4" spellcheck="false" autocomplete="off" aria-label="Block, command or address of a server" placeholder="'+esc('{"mcpServers": {"notion": {"command": "npx", \u2026}}}')+'"></textarea>'+stDo('server-add','Add')+'</div>'+
+    '<small class="st-provider-note">Paste what the server\u2019s own page shows, with your key in it: the block, which often begins with \u201cmcpServers\u201d, or the command, such as \u201cclaude mcp add\u201d. A server is a program that runs on this computer, so only add one you trust. <a href="https://github.com/Darthness2/Cagentic#configuring-mcp-servers" target="_blank" rel="noopener noreferrer">How to add one</a></small>';
 }
 let _stServerAt=false;
 async function stServer(change){
