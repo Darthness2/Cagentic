@@ -329,6 +329,24 @@ class ModelMemory:
             hardware.detect(), op.get("file_size", 0), loaded, name=op["model"], context=context
         )
 
+    @staticmethod
+    def _in_the_way(op: dict, there: list[dict], asked: float) -> list[str]:
+        """Which of the models in memory (*there*, when that was *asked*) Ollama has a load wait for.
+
+        It never says that a load waits. One that has to make room goes at once, though, unless
+        somebody is getting an answer from it. So it is one that has no time left and is still here,
+        or, as an earlier answer's time goes on being told, any that is still here after a moment
+        and that there can't be room beside.
+        """
+        going = [row["name"] for row in there if row["expires_in"] == 0]
+        if going or not there or asked - op.get("told", asked) < 1.5 or op.get("hw") is None:
+            return going
+        from . import hardware
+
+        loaded = [(row["size"], row["vram"]) for row in there]
+        crowded = hardware.no_room_beside(op["hw"], op.get("file_size", 0), loaded)
+        return [row["name"] for row in there] if crowded else []
+
     def _bring_in(self, op: dict) -> None:
         """Load the model, and once more if Ollama went away under it: its tray app quits, or
         restarts to update itself, and the person asked for a model, not for advice."""
@@ -345,6 +363,7 @@ class ModelMemory:
             # Only to tell which came first. Python 3.12's monotonic clock moves in steps of 16 ms
             # on Windows, so two loads could have been asked for at the same time.
             op["asked"] = time.perf_counter()
+            op["told"] = time.monotonic()  # and this to compare it with a look
             try:
                 self._client().load(op["model"], op["call"])
                 return
@@ -369,14 +388,22 @@ class ModelMemory:
                     raise OllamaUnreachableError(problem) from exc
 
     def _weigh(self, op: dict) -> None:
-        """How much there is to load; nothing when Ollama doesn't say."""
+        """How much there is to load, and into what; nothing when Ollama doesn't say."""
+        from . import hardware
+        from .desktop import _is_local_host
+
+        client = self._client()
         try:
-            files = self._client().list_models_detailed()
+            files = client.list_models_detailed()
         except (OllamaError, RuntimeError, OSError):
             return
         for m in files:
             if model_key(str(m.get("name"))) == model_key(op["model"]):
                 op["file_size"] = int(m.get("size") or 0)
+        # With a number of layers set by hand, how two models share the card is anybody's guess.
+        by_hand = getattr(client, "load_options", {}).get("num_gpu") is not None
+        if _is_local_host(getattr(client, "host", "")) and not by_hand:
+            op["hw"] = hardware.detect()
 
     def keep_as_set(self) -> None:
         """Call this when the setting for how long a model stays was changed: it holds for what we
@@ -542,9 +569,7 @@ class ModelMemory:
             }
             now = time.monotonic()
             loading = [op["asked"] for op in self._ops.values() if op.get("asked")]
-            # Ollama never says that a load waits. The model that is to make room for it has no time
-            # left from then on, though, and stays for as long as somebody gets an answer from it.
-            going = [r["name"] for r in rows.values() if r["expires_in"] == 0]
+            there = list(rows.values())
             for key, op in list(self._ops.items()):
                 age, inside = now - op["since"], key in rows
                 if op["state"] == "kept":  # it was to go and didn't
@@ -579,8 +604,8 @@ class ModelMemory:
                     row["reload"] = self._client().loads_again({"name": op["model"]})
                 if op.get("asked") and op["asked"] > min(loading):
                     row["waits_for"] = "load"  # Ollama brings in one model at a time
-                elif op.get("asked") and going:
-                    ours = any(asks(host, name) for name in going)
+                elif op.get("asked") and (busy := self._in_the_way(op, there, answer.asked)):
+                    ours = any(asks(host, name) for name in busy)
                     row["waits_for"] = "reply" if ours else "program"
                 if op.get("asked") and self.is_silent():
                     row["waits_for"] = "silent"  # whether it is loading at all nobody can tell

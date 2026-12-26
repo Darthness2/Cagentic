@@ -437,6 +437,14 @@ def has_room_beside(
     return 0 < size and needed(size, **model) <= room
 
 
+def no_room_beside(hw: Hardware, size: int, loaded: Iterable[tuple[int, int]]) -> bool:
+    """Whether one of the *loaded* ones has to go for a model, beyond doubt: its file alone is more
+    than they leave of the whole card, or of all the memory where there is none."""
+    card = hw.ram if hw.unified else hw.vram if hw.vram >= _MIN_DEDICATED else 0
+    taken = sum(on_card if card else total for total, on_card in loaded)
+    return not hw.unread and size > max(0, (card or hw.ram) - taken)
+
+
 def verdict(
     hw: Hardware,
     size: int,
