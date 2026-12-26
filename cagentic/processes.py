@@ -347,8 +347,27 @@ class _Family:
         kernel32.QueryFullProcessImageNameW.argtypes = [
             wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
         ]  # fmt: skip
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ]  # fmt: skip
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         self._job = kernel32.CreateJobObjectW(None, None)
+
+        class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            _fields_ = [
+                ("times", ctypes.c_int64 * 2),
+                ("flags", wintypes.DWORD),
+                ("working_set", ctypes.c_size_t * 2),
+                ("processes", wintypes.DWORD),
+                ("affinity", ctypes.c_size_t),
+                ("classes", wintypes.DWORD * 2),
+                ("io", ctypes.c_uint64 * 6),
+                ("memory", ctypes.c_size_t * 4),
+            ]
+
+        # A build tool that starts its helper outside of every job would be told "access denied".
+        limits = Limits(flags=0x800)  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        kernel32.SetInformationJobObject(self._job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
         if not kernel32.AssignProcessToJobObject(self._job, int(getattr(proc, "_handle"))):
             _log.info("no job for a command (Windows error %s)", ctypes.get_last_error())
             self.close()

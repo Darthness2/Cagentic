@@ -542,6 +542,18 @@ def test_who_asks_something_in_a_window_gets_an_answer(tmp_path: Path, monkeypat
     assert _gone(int((tmp_path / "pid").read_text()))
 
 
+@WINDOWS
+def test_a_build_tool_may_start_its_helper_on_its_own(tmp_path: Path) -> None:
+    """Outside of every job, which Windows refuses where the job doesn't allow it."""
+    (tmp_path / "tool.py").write_text(
+        "import subprocess, sys\n"
+        "start = subprocess.CREATE_BREAKAWAY_FROM_JOB\n"
+        "print(subprocess.call([sys.executable, '-c', 'print(1)'], creationflags=start))"
+    )
+    done = processes.Command([sys.executable, "tool.py"], cwd=tmp_path).wait(60)
+    assert (done.returncode, done.stderr) == (0, "")
+
+
 # ---------------------------------------------------------- in the background --
 
 
