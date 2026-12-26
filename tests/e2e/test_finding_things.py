@@ -265,6 +265,37 @@ def test_the_shortcuts_work_with_every_keyboard_and_leave_a_macs_own_alone(windo
     expect(search).to_be_focused()
 
 
+@pytest.mark.parametrize("how", ["isComposing: true", "keyCode: 229"])  # the second is Safari
+def test_the_keys_that_put_a_word_together_do_nothing_else(window, how) -> None:
+    """In Japanese, Enter takes the word on offer and the arrows go through the others. It opened
+    the first result, and in the Mac app it sent half a message."""
+    page = window()
+
+    def press(where: str, key: str) -> None:
+        page.evaluate(
+            "([where, key]) => document.querySelector(where).dispatchEvent(new KeyboardEvent("
+            "'keydown', {key, bubbles: true, cancelable: true, %s}))" % how,
+            [where, key],
+        )
+
+    page.keyboard.press("Control+k")
+    page.fill("#paletteInput", "settings")
+    first = page.locator(".pal-item.active").inner_text()
+    press("#paletteInput", "ArrowDown")
+    assert page.locator(".pal-item.active").inner_text() == first
+    press("#paletteInput", "Enter")
+    press("#paletteInput", "Escape")
+    page.wait_for_timeout(200)
+    expect(page.locator("#paletteInput")).to_be_visible()
+    page.keyboard.press("Escape")
+    page.fill("#input", "にほん")
+    press("#input", "Enter")
+    page.wait_for_timeout(200)
+    assert page.input_value("#input") == "にほん" and page.locator(".msg-row").count() == 0
+    page.press("#input", "Enter")
+    expect(page.locator(".msg-row.user")).to_have_count(1)
+
+
 # -- the search over everything --------------------------------------------------------------------
 def look_for(page, words: str) -> dict[str, list[str]]:
     """What the search has once the messages are searched too, group by group in their order."""

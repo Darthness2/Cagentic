@@ -43,6 +43,11 @@ function sendKey(){ return keyText(prefs.sendKey==='mod'?'Mod Enter':'Enter'); }
 function keyTitle(el,what){ el.title=what+' ('+keyText(el.dataset.keys)+')'; }
 document.querySelectorAll('[data-keys]').forEach(el=>{ if(el.title) keyTitle(el,el.title); else el.textContent=keyText(el.dataset.keys); });
 
+// Chinese, Japanese and Korean are written with a key or two per letter, and Enter, Esc and the arrows
+// pick from what is offered: none of that is for the page. In the search Enter opened a result in the
+// middle of a word. Safari, and so the Mac app, tells such an Enter only by its code, 229, and there
+// it sent the message.
+window.addEventListener('keydown',e=>{ if(e.isComposing||e.keyCode===229) e.stopImmediatePropagation(); },true);
 // Cmd on a Mac and Ctrl elsewhere, never the other one: on a Mac Ctrl+K, Ctrl+F and Ctrl+B edit the
 // line you are writing, and they opened the search or hid the sidebar in the middle of it.
 function withMod(e){ return IS_MAC?e.metaKey&&!e.ctrlKey:e.ctrlKey&&!e.metaKey; }
