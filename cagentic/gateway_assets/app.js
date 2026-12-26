@@ -4719,7 +4719,8 @@ function paintOllamaStrip(){
     const words=el.querySelector('span'), text=starting?'Ollama is starting…':mem.problem||'Ollama isn’t running, so the models on this computer can’t answer.';
     if(off&&words&&words.textContent!==text) words.textContent=text;
     // Not where it can't help: Ollama isn't installed, or runs on another computer.
-    const start=el.querySelector('[data-ollama-start]'), way=off&&mem.problem?ollamaAway().button(start.className.replace(' hidden','')):'';
+    const start=el.querySelector('[data-ollama-start]'), help=off&&mem.problem?ollamaAway().button(start.className.replace(' hidden','')):'';
+    const way=el.closest('.st-provider')&&/data-ollama-address/.test(help)?'':help; // the box is right above it
     start.classList.toggle('hidden',starting||!!mem.problem);
     if((el._way||'')!==way){ el._way=way; el.querySelectorAll('[data-ollama-get],[data-ollama-address]').forEach(b=>b.remove()); start.insertAdjacentHTML('afterend',way); }
     if(el.classList.contains('hidden')===!off) return;
@@ -6030,7 +6031,7 @@ function stStatus(text,isErr){
   if(isErr&&text&&$('#settingsModal').classList.contains('hidden')){ toast((/^Not saved/.test(text)?'':'Your last change is not saved. ')+text,true); return; }
   clearTimeout(_stStatusTimer);
   el.textContent=text||''; el.classList.toggle('error',!!isErr);
-  if(text&&!isErr) _stStatusTimer=setTimeout(()=>{ el.textContent=''; },1800);
+  if(text&&!isErr&&!/…$/.test(text)) _stStatusTimer=setTimeout(()=>{ el.textContent=''; },1800);
 }
 function stSelectPane(name,{focus=false}={}){
   if(!ST_PANES[name]||$('#stTab-'+name).hidden) name='general';
@@ -6075,7 +6076,7 @@ function stNoteFileProblem(text){
 // One request per change. On failure the control goes back to what the gateway
 // last confirmed, so the page never shows a value that was not saved.
 let _stNewest=0, _stSaving=0, _stPromptUnsaved=null;
-async function saveSetting(patch){
+async function saveSetting(patch,refused){
   const mine=++_stNewest, since=mm.changes; _stSaving++;
   // Instructions someone wrote stay in the box until they are really saved, also when the
   // dialog was closed in between: a failed save used to throw the text away.
@@ -6095,7 +6096,8 @@ async function saveSetting(patch){
     stAfterSave(); stStatus('Saved'); setConnectionState('online');
     return true;
   }catch(e){
-    stStatus(e.message||'Couldn’t save your settings. Try again.',true);
+    // *refused* says it where it was typed, and then the header says nothing.
+    stStatus(refused&&e.status===400&&refused(e.message)?'':e.message||'Couldn’t save your settings. Try again.',true);
     try{ const at=mm.changes; adoptSettings(await api('/api/settings'),at); }catch(_){}
     stFill();
     return false;
@@ -6242,29 +6244,42 @@ function stPromptCount(){
 // used to stand beside any made-up key without internet, from a list of names Cagentic knew.
 const ST_CLOUD={works:'Connected',listed:'Key not tried yet',refused:'Key refused',no_credit:'No credit',unreachable:'Can’t be reached',unsuitable:'Wrong address',unchecked:'Not checked yet'};
 const _stChecking=new Set();
+// An address somebody typed stays in its box until it is saved or Settings is opened again, and what
+// is wrong with it (by provider) stands under it. The look at Ollama every few seconds put the saved
+// one back as soon as the cursor was elsewhere: in the box for the key that belongs to it, which
+// then went to the old address.
+const _stTyped=new Set(), _stRefused=new Map();
 function stRenderProviders(){
   const info=(state.settings&&state.settings.providers)||{};
+  const keep=(box,saved)=>{ if(box!==document.activeElement&&!_stTyped.has(box.id)) box.value=saved||''; };
   document.querySelectorAll('.st-provider[data-provider]').forEach(card=>{
     const name=card.dataset.provider, p=info[name]||{};
     const stateEl=card.querySelector('.st-provider-state'), dot=card.querySelector('.st-dot');
     const count=p.models?p.models+' model'+(p.models===1?'':'s'):'';
+    const wrong=card.querySelector('.st-problem'), refused=_stRefused.get(name)||'';
     let label, on, saved=false;
     if(name==='ollama'){
-      const off=ollamaOff();
-      on=p.models>0&&!off; label=off?(/isn.t installed/.test(mem.problem)?'Not installed':'Not running'):on?count:'No models yet';
-      const host=$('#setOllamaHost');
-      if(host!==document.activeElement) host.value=p.host||'';
+      const off=ollamaOff(), far=/^Ollama can.t be reached/.test(mem.problem);
+      on=p.models>0&&!off;
+      // "No models yet" was also said of an address where nothing answers.
+      label=_stChecking.has(name)?'Checking…':off?(/isn.t installed/.test(mem.problem)?'Not installed':far?'Can’t be reached':'Not running')
+        :on?count:mem.available?'No models yet':mem.ollama==='starting'?'Starting…':mem.ollama==='slow'?'Not answering':'Checking…';
+      if(label==='Checking…') on=false;
+      const host=$('#setOllamaHost'), says=refused||(off&&far&&!_stTyped.has(host.id)?(p.host||'').replace(/^https?:\/\//,'')+' doesn’t answer. Ollama has to run there, with “Expose Ollama to the network” turned on in its settings.':'');
+      if(wrong.textContent!==says) wrong.textContent=says;
+      refused?host.setAttribute('aria-invalid','true'):host.removeAttribute('aria-invalid');
+      keep(host,p.host);
       host.disabled=!!p.host_from_env;
       card.querySelector('[data-act="save-host"]').disabled=!!p.host_from_env;
       if(p.host_from_env) label+=' · set by OLLAMA_HOST';
     } else {
       saved=!!p.configured; on=saved&&p.status==='works';
-      const good=on||p.status==='listed', checking=saved&&_stChecking.has(name);
+      const good=on||p.status==='listed', checking=_stChecking.has(name);
       const own=name==='openai'&&p.name&&p.name!=='OpenAI';  // LM Studio's address was "OpenAI, Connected"
-      label=!saved?'Not connected':checking?'Checking…':[p.status==='refused'&&!p.has_key?'Needs a key':(ST_CLOUD[p.status]||ST_CLOUD.unchecked)+(own&&on?' to '+p.name:''),p.key_hint?'key ending '+p.key_hint:'',good?count:''].filter(Boolean).join(' · ');
+      label=checking?'Checking…':!saved?'Not connected':[p.status==='refused'&&!p.has_key?'Needs a key':(ST_CLOUD[p.status]||ST_CLOUD.unchecked)+(own&&on?' to '+p.name:''),p.key_hint?'key ending '+p.key_hint:'',good?count:''].filter(Boolean).join(' · ');
       const key=card.querySelector('input[type="password"]'), base=name==='openai'?$('#setOpenaiBase'):null;
-      const wrong=card.querySelector('.st-problem'), at=p.problem_field==='address'&&base?base:key;
-      const says=checking?'':p.problem||'';
+      const at=(refused||p.problem_field==='address')&&base?base:key;
+      const says=checking?'':refused||p.problem||'';
       let again=card.querySelector('[data-act="check"]');
       if(!again){
         const row=document.createElement('div'); row.className='st-provider-note';
@@ -6276,14 +6291,14 @@ function stRenderProviders(){
       // Asking again says nothing new about credit: only an answered message does.
       const topUp=p.status==='no_credit'&&BILLING[p.name];
       again.textContent=topUp?'Add credit':'Check again';
-      again.parentElement.hidden=!saved||!says||p.status==='works'||p.status==='no_credit'&&!topUp;
-      [key,base].forEach(box=>{ if(box) says&&box===at&&p.problem_field?box.setAttribute('aria-invalid','true'):box.removeAttribute('aria-invalid'); });
+      again.parentElement.hidden=!saved||!says||!!refused||p.status==='works'||p.status==='no_credit'&&!topUp;
+      [key,base].forEach(box=>{ if(box) says&&box===at&&(refused||p.problem_field)?box.setAttribute('aria-invalid','true'):box.removeAttribute('aria-invalid'); });
       key.placeholder=p.from_env?'Set by an environment variable':p.has_key?'Enter a new key to replace it':saved?'None needed so far':name==='openai'?'sk-...':'sk-ant-...';
       key.disabled=!!p.from_env;
       card.querySelector('[data-act="save-key"]').disabled=!!p.from_env;
       const remove=card.querySelector('[data-act="remove-key"]');
       remove.hidden=!p.has_key||!!p.from_env;
-      if(base&&base!==document.activeElement) base.value=p.base_url||'';
+      if(base) keep(base,p.base_url);
     }
     stateEl.textContent=label; stateEl.title=label; dot.classList.toggle('on',!!on);
   });
@@ -6432,6 +6447,7 @@ function openSettings(pane,opts={}){
   let remembered='general';
   try{ remembered=sessionStorage.getItem('cagentic_settings_pane')||'general'; }catch(e){}
   stFieldError($('#setGwPort'),'');  // the field shows the saved port again, so its complaint goes too
+  _stTyped.clear(); _stRefused.clear(); tnForget();
   stStatus(''); stFill(); stRenderKeys(); populateVoiceSelect(); stDesktopFill(); stLoadMemory();
   stSelectPane(typeof pane==='string'?pane:remembered);
   openDialog('#settingsModal','.st-tab.active',returnFocus);
@@ -6565,24 +6581,33 @@ $('#stProviders').addEventListener('click',async e=>{
   // old address first, or the old key to the new one: to another company, either way.
   if(act==='save-base'&&key.value.trim()) patch.openai_api_key=key.value.trim();
   if(act==='save-key'&&base&&base.value.trim()!==(now().base_url||'')) patch.openai_base_url=base.value.trim();
-  const asks=act!=='save-host'&&act!=='remove-key', held=document.activeElement===btn;
-  btn.disabled=true; if(asks){ _stChecking.add(provider); stRenderProviders(); }
-  const ok=await saveSetting(patch);
+  const asks=act!=='remove-key', held=document.activeElement===btn, address=base||$('#setOllamaHost');
+  btn.disabled=true; _stRefused.delete(provider); if(asks){ _stChecking.add(provider); stRenderProviders(); }
+  const ok=await saveSetting(patch,text=>/^That address/.test(text)&&!!_stRefused.set(provider,text));
+  if(ok&&act!=='remove-key') _stTyped.delete(address.id);
+  // Whether anything answers there. It was "Saved", and "Not running" until the next look, up to 20 s later.
+  if(ok&&act==='save-host') await memPoll();
   btn.disabled=false; _stChecking.delete(provider);
   // Clear the field either way: a key is never left sitting in the page.
   if(key&&('openai_api_key' in patch||act==='save-key'||act==='remove-key')) key.value='';
   if(ok&&base) base.value=now().base_url||'';  // as it was understood
+  else if(ok&&act==='save-host') address.value=now().host||'';
   stRenderProviders();
+  if(_stRefused.has(provider)){ address.focus(); return; }
   // A button that is switched off for a moment drops the keyboard, and the next Tab began at the top.
   if(held&&document.activeElement===document.body) (btn.hidden?key:btn).focus();
   const works=now().models>0&&/^(works|listed)$/.test(now().status);
-  if(ok&&asks&&now().configured&&!works){ stStatus(''); (now().problem_field==='address'?base:key).focus(); } // the line under it says what is wrong
+  if(ok&&base&&asks&&now().configured&&!works){ stStatus(''); (now().problem_field==='address'?base:key).focus(); } // the line under it says what is wrong
   else if(ok) stStatus(act==='remove-key'?'Key removed':act==='save-key'?'Key saved':'Saved');
   // Somebody without a model came for this one's, so the next step is to choose it.
-  if(ok&&asks&&!state.settings.model&&works){
+  if(ok&&base&&asks&&!state.settings.model&&works){
     await loadModelCatalog(); closeSettings();
     requestAnimationFrame(()=>toggleModelMenuSoon()); // after the closing window gave the focus back
   } else if(ok) loadModelCatalog();
+});
+$('#stProviders').addEventListener('input',e=>{
+  _stTyped.add(e.target.id);
+  if(_stRefused.delete(e.target.closest('.st-provider').dataset.provider)) stRenderProviders();
 });
 $('#stProviders').addEventListener('keydown',e=>{
   if(e.key!=='Enter'||e.target.tagName!=='INPUT') return;
@@ -6743,10 +6768,9 @@ function tnFill(){
       el.value=s; return;
     }
     if(el.type==='number'){ el.placeholder=params[name]!==undefined?'Auto ('+params[name]+')':'Auto'; }
-    if(el.type==='number'&&(el===active||_tnMoving&&name==='num_ctx')) return;
+    // A refused number waits to be corrected, with the reason beside it. Both were gone with the next change.
+    if(el.type==='number'&&(el===active||el.getAttribute('aria-invalid')||_tnMoving&&name==='num_ctx')) return;
     el.value=v===null||v===undefined?'':v;
-    if(!el.closest('.st-row').querySelector('.st-field-error')) return;
-    stFieldError(el,''); if(name==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint');
   });
   $('#tnCompactVal').textContent=t.compact_at+'%';
   const stops=tnStops(), range=$('#tnCtxRange'), tokens=t.num_ctx||tnAuto(); range.max=stops.length-1;
@@ -6779,6 +6803,8 @@ function tnPaintStatus(){
   if(now.textContent!==text) now.textContent=text;
   now.classList.toggle('pending',slow);
 }
+function tnFieldOk(el){ stFieldError(el,''); if(el.dataset.tune==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint'); }
+function tnForget(){ document.querySelectorAll('#stPane-tuning [aria-invalid]').forEach(tnFieldOk); }
 function tnOpen(){ return !$('#settingsModal').classList.contains('hidden')&&!$('#stPane-tuning').hidden; }
 async function tnSave(name,value){
   const saved=await saveSetting({tuning:{[name]:value}});
@@ -6799,7 +6825,7 @@ document.querySelectorAll('#stPane-tuning [data-tune]').forEach(el=>{
       stFieldError(el,'Enter '+whole+(hi>=1048576&&!(+el.value>hi)?', '+lo+' or more.':' from '+lo+' to '+hi.toLocaleString(UI_LANG)+'.'));
       return;
     }
-    stFieldError(el,''); if(name==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint');
+    tnFieldOk(el);
     // Emptying a box goes back to the default: automatic, or Cagentic's own number.
     const fallback=(state.settings.tuning_defaults||{})[name];
     tnSave(name,el.value===''?(fallback===undefined?null:fallback):+el.value).then(()=>{ if(el.value==='') tnFill(); });
@@ -6824,7 +6850,7 @@ for(const type of ['pointerup','change','blur']) $('#tnCtxRange').addEventListen
 $('#tnCtxRange').addEventListener('input',e=>{ const n=tnStops()[+e.target.value]; _tnMoving=true; $('#tn-num_ctx').value=n; tnCtxHint(n); });
 $('#tnCtxRange').addEventListener('change',e=>tnSave('num_ctx',tnStops()[+e.target.value]));
 $('#tnReset').onclick=()=>showConfirm('Everything on this page goes back to its original value, temperature included.',
-  ()=>{ saveSetting({tuning_reset:true}).then(memPoll); },{title:'Reset this page?',ok:'Reset'});
+  ()=>{ tnForget(); saveSetting({tuning_reset:true}).then(memPoll); },{title:'Reset this page?',ok:'Reset'});
 $('#tokenStats').onclick=toggleContextPanel;
 $('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettings('tuning'); };
 $('#ctxTools').onclick=()=>{ closeContextPanel(true); openSettings('tools'); };

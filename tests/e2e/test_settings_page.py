@@ -7,8 +7,11 @@ save, text thrown away because saving failed.
 
 from __future__ import annotations
 
+import json
 import os
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -752,6 +755,8 @@ def test_a_provider_row_says_what_is_known_about_its_key(gw, pg, monkeypatch):
     known["http://localhost:1234/v1"] = providers.Cloud("works", models=lm_studio)
     pg.fill("#setOpenaiBase", "localhost:1234/v1")
     row.locator("[data-act=save-base]").click()
+    # The first time, "Not connected" stood there until the service had answered.
+    until(lambda: says.inner_text() == "Checking\u2026")
     until(lambda: says.inner_text() == "Connected to localhost:1234 \u00b7 2 models")
     assert asked == [("", "http://localhost:1234/v1")] and problem.inner_text() == ""
     assert not row.locator("[data-act=remove-key]").is_visible()
@@ -884,6 +889,43 @@ def test_a_number_that_is_too_large_is_told_the_limit(gw, pg):
     until(lambda: "1,024 or more" in pg.inner_text(".st-field-error"))
 
 
+def test_a_save_that_takes_a_while_goes_on_saying_so(gw, pg, monkeypatch):
+    # "Saving…" went after two seconds like "Saved" does, while a silent address takes ten.
+    save = gw.update_settings
+    monkeypatch.setattr(gw, "update_settings", lambda data: (time.sleep(2.5), save(data))[1])
+    pg.evaluate("openSettings('models')")
+    pg.evaluate("void saveSetting({effort: 'high'})")
+    pg.wait_for_timeout(2100)
+    assert pg.inner_text("#settingsStatus") == "Saving\u2026"
+    until(lambda: pg.inner_text("#settingsStatus") == "Saved")
+
+
+def test_a_refused_number_waits_to_be_corrected(gw, pg):
+    # It went back to the old one, and the reason with it, as soon as the next box was saved: too
+    # fast to be read by somebody who changes a few in a row.
+    pg.evaluate("openSettings('tuning')")
+    pg.click("#tnMore > summary")
+    pg.fill("#tn-keep_recent", "9999")
+    pg.fill("#tn-top_k", "30")
+    pg.press("#tn-top_k", "Tab")
+    until(lambda: pg.evaluate("state.settings.tuning.top_k") == 30)
+    until(lambda: pg.inner_text("#settingsStatus") == "Saved")
+    wrong = pg.locator(".st-field-error")
+    assert wrong.all_inner_texts() == ["Enter a whole number from 4 to 200."]
+    assert pg.input_value("#tn-keep_recent") == "9999"
+    # The reset and the next time Settings opens show what is saved.
+    saved = str(gw.get_settings()["tuning"]["keep_recent"])
+    for back in ("closeSettings(); openSettings('tuning')", "$('#tnReset').click()"):
+        pg.fill("#tn-keep_recent", "9999")
+        pg.press("#tn-keep_recent", "Tab")
+        assert wrong.count() == 1
+        pg.evaluate(back)
+        if "Reset" in back:
+            pg.click("#confirmOk")
+        until(lambda: pg.input_value("#tn-keep_recent") == saved)
+        assert wrong.count() == 0
+
+
 def test_the_context_meter_comes_back_with_a_model(gw, pg):
     # The last model was deleted and another one chosen: the meter of the open chat stayed away
     # until the next reply, because it asked while there was none yet.
@@ -944,3 +986,99 @@ def test_a_service_chosen_in_another_window_is_named_in_this_one(gw, pg, monkeyp
     gw.update_settings({"openai_base_url": "localhost:1234/v1"})  # what the other window did
     pg.evaluate("loadModelCatalog()")  # as when this one gets the focus
     until(lambda: "runs at localhost:1234" in header.get_attribute("title"))
+
+
+class SmallOllama:
+    """An Ollama with one model, as far as Settings asks."""
+
+    def __enter__(self):
+        class Answers(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                body = {"version": "0.40.0", "models": []}
+                if self.path == "/api/tags":
+                    details = {"family": "llama", "quantization_level": "Q4_K_M"}
+                    body["models"] = [{"name": "small:1b", "size": 10**9, "details": details}]
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *_a):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Answers)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return f"127.0.0.1:{self.server.server_port}"
+
+    def __exit__(self, *_a):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_an_address_stays_as_it_was_typed_until_it_is_saved(gw, pg):
+    # The look at Ollama every few seconds put the saved address back as soon as the cursor was
+    # elsewhere: in the box for the key that belongs to it, which was then sent to the old address.
+    pg.evaluate("openSettings('models')")
+    pg.fill("#setOllamaHost", "192.168.1.50")
+    pg.fill("#setOpenaiBase", "router.example/v1")
+    pg.click("#setOpenaiKey")
+    pg.evaluate("memPoll()")
+    pg.evaluate("saveSetting({effort:'high'})")
+    assert pg.input_value("#setOpenaiBase") == "router.example/v1"
+    assert pg.input_value("#setOllamaHost") == "192.168.1.50"
+    # Opened again, the page shows what is saved.
+    pg.evaluate("closeSettings()")
+    pg.evaluate("openSettings('models')")
+    assert pg.input_value("#setOpenaiBase") == "https://api.openai.com/v1"
+    assert pg.input_value("#setOllamaHost") != "192.168.1.50"
+
+
+def test_an_address_that_cannot_be_used_can_be_corrected(gw, pg):
+    # The box went back to the old address, and what was wrong stood at the top of the window.
+    pg.evaluate("openSettings('models')")
+    for provider, box, act in (
+        ("ollama", "#setOllamaHost", "save-host"),
+        ("openai", "#setOpenaiBase", "save-base"),
+    ):
+        card = pg.locator(f'.st-provider[data-provider="{provider}"]')
+        problem = card.locator(".st-problem")
+        pg.fill(box, "htp://192.168.1.50:1234")
+        card.locator(f"[data-act={act}]").click()
+        sync_api.expect(problem).to_contain_text("That address can't be used")
+        pg.evaluate("memPoll()")
+        assert pg.input_value(box) == "htp://192.168.1.50:1234"
+        assert pg.get_attribute(box, "aria-invalid") == "true"
+        assert pg.evaluate("document.activeElement.id") == box[1:]
+        assert pg.inner_text("#settingsStatus") == ""
+        assert problem.bounding_box()["y"] > pg.locator(box).bounding_box()["y"]
+        pg.keyboard.press("End")
+        pg.keyboard.type("5")
+        assert problem.inner_text() == "" and pg.get_attribute(box, "aria-invalid") is None
+
+
+def test_a_saved_address_says_at_once_whether_ollama_is_there(gw, pg, monkeypatch):
+    # "Saved" and "No models yet" about an address where nothing answers; and after the right one,
+    # "Not running" and "Ollama is off" for up to twenty seconds, until the next look at it.
+    from cagentic import desktop
+
+    monkeypatch.setattr(desktop, "ollama_is_missing", lambda _host: False)
+    monkeypatch.setattr(desktop, "_can_start", lambda _host: True)
+    pg.evaluate("openSettings('models')")
+    pg.evaluate("""() => { window.said = [];
+      const at = document.querySelector('[data-provider=ollama] .st-provider-state');
+      new MutationObserver(() => said.push(at.textContent)).observe(at, {childList: true}); }""")
+    row = pg.locator("[data-provider=ollama]")
+    with SmallOllama() as there:
+        for typed, states in (
+            ("127.0.0.1:9", ["Checking\u2026", "Not running"]),
+            (there, ["Checking\u2026", "1 model"]),
+        ):
+            pg.evaluate("said.length = 0")
+            pg.fill("#setOllamaHost", typed)
+            pg.press("#setOllamaHost", "Enter")
+            sync_api.expect(row.locator(".st-provider-state")).to_have_text(states[-1])
+            sync_api.expect(row.locator("[data-act=save-host]")).to_be_enabled()
+            assert list(dict.fromkeys(pg.evaluate("said"))) == states
+            assert pg.input_value("#setOllamaHost") == f"http://{typed}"
+            assert pg.evaluate("ollamaOff()") == (typed != there)
