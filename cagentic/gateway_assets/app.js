@@ -7849,8 +7849,9 @@ async function mbEnded(p){
 function mbPercent(p){ return p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0; }
 function mbLeft(seconds){
   if(!(seconds>0)) return '';
-  const min=Math.round(seconds/60), tens=Math.round(min/10)*10;
-  return min<1?'less than a minute left':'about '+(min<60?min+' min':Math.floor(tens/60)+' h'+(tens%60?' '+tens%60+' min':''))+' left';
+  // In steps of five minutes, then ten: to the minute, it said another number every few seconds.
+  const min=Math.round(seconds/60), step=min<10?1:min<58?5:10, about=Math.round(min/step)*step;
+  return min<1?'less than a minute left':'about '+(about<60?about+' min':Math.floor(about/60)+' h'+(about%60?' '+about%60+' min':''))+' left';
 }
 // What a download is doing: how far it is, how fast, how much longer. Before its size is known, and
 // once everything has arrived, it is the step it is at; while it waits (for the internet, for its next

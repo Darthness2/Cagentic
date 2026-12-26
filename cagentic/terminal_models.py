@@ -153,10 +153,11 @@ def _time_left(seconds: int | None) -> str:
     minutes = round(seconds / 60)
     if minutes < 1:
         return "less than a minute left"
-    if minutes < 60:
-        return f"about {minutes} min left"
-    tens = round(minutes / 10) * 10
-    return f"about {tens // 60} h" + (f" {tens % 60} min" if tens % 60 else "") + " left"
+    step = 1 if minutes < 10 else 5 if minutes < 58 else 10
+    about = round(minutes / step) * step
+    if about < 60:
+        return f"about {about} min left"
+    return f"about {about // 60} h" + (f" {about % 60} min" if about % 60 else "") + " left"
 
 
 def _share(row: dict) -> float:

@@ -1743,6 +1743,25 @@ def test_the_time_left_does_not_jump_with_every_gust():
     assert before < after < before * 1.1
 
 
+def test_an_hour_stays_an_hour_when_the_line_is_slow_for_half_a_minute():
+    """A line that others use too: "about 50 min left" was "about 1 h 20 min" a moment later, and
+    back again."""
+    line = _Line(total=36_000 * MB)
+    line.run(400, 11 * MB)
+    before = line.look()["eta"]
+    after = line.run(30, 2.5 * MB)["eta"]
+    assert before < after < before * 1.15
+    assert line.look()["rate"] == pytest.approx(2.5 * MB, rel=0.05)  # that is what comes in now
+    # One that lasts is believed within minutes, and near the end the last minute counts alone.
+    slow = line.run(300, 2.5 * MB)["eta"]
+    assert slow == pytest.approx((line.total - line.completed) / (2.5 * MB), rel=0.05)
+    line.completed = line.total - 1_000 * MB
+    line.meter.count(line.completed)
+    line.run(61, 5 * MB)
+    left = (line.total - line.completed) / (5 * MB)
+    assert line.look()["eta"] == pytest.approx(left, rel=0.05)
+
+
 def test_a_download_that_gets_nothing_grows_older_by_itself():
     line = _Line()
     line.run(20, 2 * MB)
