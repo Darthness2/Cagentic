@@ -45,7 +45,7 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
   entirely) or declare an MCP server (which is a command Cagentic spawns). Both are
   honoured only from the gitignored `settings.local.json`. Denies work from either.
 - **Multi-provider** — use Ollama locally, or connect OpenAI and Anthropic for cloud models when you need more power.
-- **LAN access & phone pairing** — `/token` (in the terminal or the app) turns on LAN mode with your consent and shows a pairing code; the desktop app has to be running, since it is the gateway. LAN exposure is off by default and the token is required on every request.
+- **Phone pairing (paused)** — connecting a phone over Wi-Fi comes back with the phone app, when those connections are encrypted. Until then Cagentic answers this computer only, and the token is required on every request.
 
 ## Requirements
 
@@ -151,7 +151,7 @@ when it opens and every six hours; when there is one, a card in the window says
 downloads the installer (on a Mac, the new app), checks it, installs it and
 reopens Cagentic. A Mac app can only replace itself from the Applications folder
 of an account that can write there; otherwise the card links to the download. **Remind me later** puts it
-off for three days; Settings → Updates and the tray menu both have **Check for updates**. The installer isn't
+off for three days; Settings → About and the tray menu both have **Check for updates**. The installer isn't
 code-signed, so each release is signed with the project's own key instead, and the app runs nothing that
 doesn't carry that signature. Releasing is in
 [`packaging/release/README.md`](packaging/release/README.md).
@@ -285,7 +285,7 @@ A server starts when it is first needed. With `npx` or `uvx` in front, the first
 | `/mcp` | the MCP servers and how each one is doing |
 | `/mcp <server>` | start that server and list its tools |
 | `/browser` | Chrome extension status + setup steps |
-| `/token` | pair a phone with the desktop app (`/token off` to cancel) |
+| `/token` | pair a phone with the desktop app (paused, see below; `/token off` to cancel) |
 
 ### Conversation
 | | |
@@ -394,15 +394,15 @@ config (default `8700`), loopback only unless LAN mode is on. If that port is
 busy it tries the next 20, then any free one; set `gateway.auto_port` to `false`
 to fail instead.
 
-Type `/help` in its composer for its focused command list. Chat saving is
-automatic, and the message **resend**, **edit**, and **delete** controls
-replace `/save` and `/undo`; `/retry` regenerates the latest reply.
+Type `/help` in its message box for its short list of commands. Chats are saved by
+themselves, and the buttons under a message take the place of `/save` and `/undo`:
+**Edit and resend** for one of yours, **Regenerate** (or `/retry`) for a reply. What
+was there before stays, one click on the arrows away.
 
-**Pairing a phone:** run `/token` in the terminal or in the app. It asks before
-turning on LAN mode, pins a token so pairings survive restarts, and shows a
-six-digit code that works once, for two minutes. The phone finds the computer
-over mDNS. If `/token` just switched LAN mode on, quit the app from the tray and
-open it again first.
+**Pairing a phone** is paused: over Wi-Fi those connections aren't encrypted yet, so
+the app no longer turns on LAN mode. If you have set `gateway.lan` yourself, it works
+as before. `/token` in the terminal or in the app shows a six-digit code that works
+once, for two minutes, and the phone finds the computer over mDNS.
 
 ### Automation
 
@@ -614,6 +614,7 @@ Something leaves your computer only in these cases:
 | The assistant searches the web | The search words | DuckDuckGo (Bing as a fallback) |
 | The assistant opens a page, or you load an image in a reply | An ordinary request for that address | That site |
 | You browse or download models | Your search words; the download itself | Hugging Face, Ollama |
+| You dictate a message, or pick a voice marked as online | What you say; the text it reads out | The speech service of your browser or system |
 | The desktop app checks for updates (on start and every 6 hours) | A request for the release list, no identifiers | GitHub |
 | You connect a calendar, email account, GitHub or an MCP server | What that connection needs | The service you connected |
 
