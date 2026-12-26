@@ -1818,11 +1818,11 @@ class Gateway:
     # -- chats --------------------------------------------------------------
 
     @staticmethod
-    def _stored_messages(engine) -> list[dict]:
+    def _stored_messages(engine, messages: list[dict] | None = None) -> list[dict]:
         """An engine's conversation without the system prompt, which is built anew each time."""
         return [
             m
-            for m in engine.messages
+            for m in (engine.messages if messages is None else messages)
             if m.get("role") != "system" or SUMMARY_MARKER in str(m.get("content") or "")
         ]
 
@@ -2051,7 +2051,12 @@ class Gateway:
         return json.dumps([session.get(key) for key in kept], default=str)
 
     def _save_current(
-        self, chat: _Chat | None = None, *, allow_empty: bool = False, touch: bool = True
+        self,
+        chat: _Chat | None = None,
+        *,
+        allow_empty: bool = False,
+        touch: bool = True,
+        replaces: tuple[list[dict], int] | None = None,
     ) -> None:
         """Store a chat if anything in it has changed; the open one when none is named.
 
@@ -2072,6 +2077,8 @@ class Gateway:
             # counted as stored, and never was.
             mark = self._chat_mark(chat)
             messages = self._stored_messages(engine)
+            if replaces:  # in the middle of an edit, see `_reply_in`
+                messages = self._stored_messages(engine, engine.edit_so_far(*replaces) or [])
             if not messages and not allow_empty:
                 return  # don't persist empty chats
             if mark == chat.saved_mark or (chat.emit is not None and sessions.newer(session)):
@@ -2095,14 +2102,14 @@ class Gateway:
             chat.opened_in, chat.missing_folder = at, ""
             chat.session["workspace"] = "" if at == self._default_workspace else str(at)
 
-    def _save_step(self, chat: _Chat) -> None:
+    def _save_step(self, chat: _Chat, replaces: tuple[list[dict], int] | None = None) -> None:
         """Store a chat in the middle of a turn.
 
         A turn can run for many minutes, and what the app is closed or killed in the middle of was
         only stored at its end: the question and all the work so far were gone. A step begins with
         every message complete and every tool call answered."""
         try:
-            self._save_current(chat)
+            self._save_current(chat, replaces=replaces)
         except Exception:
             _log.warning("failed to save chat during a turn", exc_info=True)
 
@@ -6259,9 +6266,8 @@ class Gateway:
         """
         try:
             self._begin_reply(emit, chat)
-            # An edit is stored when it is done: until then the chat as it was is the one to keep.
-            save = (lambda: None) if replaces else (lambda: self._save_step(chat))
-            self._answer(chat, message, emit, save, panels)
+            # Until an edit has the first step of a new answer, the chat as it was is the one to keep.
+            self._answer(chat, message, emit, lambda: self._save_step(chat, replaces), panels)
         finally:
             try:
                 self._end_reply(chat)

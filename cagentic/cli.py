@@ -799,10 +799,19 @@ def _use_model_of(agent: Agent, cfg: dict, session: dict) -> None:
         ui.meta(f"{now} answers instead · /model chooses another")
 
 
-def _autosave(session: dict, agent: Agent, answering: bool = False) -> None:
+def _autosave(
+    session: dict,
+    agent: Agent,
+    answering: bool = False,
+    replaced: tuple[list[dict], int] | None = None,
+) -> None:
+    # In the middle of an /edit or /retry, with the first step of another reply there, or not at all.
+    kept = agent.engine.edit_so_far(*replaced) if replaced else agent.messages
+    if kept is None:
+        return
     messages = [
         m
-        for m in agent.messages
+        for m in kept
         if m.get("role") != "system" or SUMMARY_MARKER in str(m.get("content") or "")
     ]
     # A new name, or leaving a chat that was only read, doesn't make it today's.
@@ -1311,11 +1320,9 @@ def repl(
     def _on_step(a):
         """Store the chat while it is being answered, as the app does. Windows ends a program at once
         when its window is closed, and with it went the question and all the work so far."""
-        if replaced:  # until there is another reply, the chat as it was is the one to keep
-            return
         try:
             if not a.state.dry_run and sessions.newer(session) is None:
-                _autosave(session, a, answering=True)
+                _autosave(session, a, answering=True, replaced=replaced)
         except Exception:  # told at the end of the turn, if it still can't be done by then
             logger.warning("could not save the chat during a turn", exc_info=True)
 

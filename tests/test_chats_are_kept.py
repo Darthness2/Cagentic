@@ -439,6 +439,49 @@ def test_a_reply_that_ended_with_the_app_says_so(home, monkeypatch, steps):
     assert resumed["messages"][-1]["ending"]["text"].startswith("Cagentic was closed")
 
 
+def test_the_steps_of_an_edited_message_are_stored_too(home):
+    """Half an hour of work on a message that was edited was gone when the app was killed, where
+    the steps of any other message were kept."""
+    left: list[str] = []  # what is on the disk while the model is asked
+
+    class Looks(ScriptedClient):
+        def chat_stream_assembled(self, model, messages, *_args, **_kwargs):
+            left.append(storage.text("sessions", chat_id) or "")
+            answer = {"role": "assistant", "content": f"Look {len(left)}."}
+            if len(left) == 2:
+                call = {"function": {"name": "list_dir", "arguments": {"path": "."}}}
+                answer["tool_calls"] = [call]
+            yield "done", {"message": answer}
+
+    gw = make_gateway(home, Looks())
+    chat_id = gw.session["id"]
+    say(gw, "look around")
+    gw.edit_and_resend(0, "look there", lambda *_event: None)
+
+    # Without a word of the new answer, the chat as it was is the one to keep.
+    assert [m["content"] for m in json.loads(left[1])["messages"]] == ["look around", "Look 1."]
+    # Killed after the first step: the edit and its step are there, and the reply before it.
+    storage.edit("sessions", chat_id, lambda _now: [(chat_id, left[2], 1.0)])
+    kept = json.loads(left[2])["messages"]
+    assert [m["role"] for m in kept] == ["user", "assistant", "tool"]
+    gw = make_gateway(home)
+    assert gw.load_chat(chat_id)["messages"][0]["content"] == "look there"
+    shown = gw.show_version(kept[0]["_id"], 0)["messages"]
+    assert [m["content"] for m in shown] == ["look around", "Look 1."]
+
+    # The terminal's /edit and /retry.
+    agent, session = Agent(ScriptedClient(), "test-model", home), sessions.load(chat_id)
+    agent.load_messages(session["messages"])
+    replaced = agent.messages, 1
+    agent.load_messages([{"role": "user", "content": "retried", "_id": "new"}])
+    cli._autosave(session, agent, answering=True, replaced=replaced)
+    assert said(chat_id) == ["look around", "Look 1."]
+    agent.messages.append({"role": "assistant", "content": "Working."})
+    cli._autosave(session, agent, answering=True, replaced=replaced)
+    assert said(chat_id) == ["retried", "Working."]
+    assert sessions.load(chat_id)["messages"][0]["_versions"]["at"] == 2
+
+
 def test_a_chat_that_cannot_be_saved_says_so_and_can_go_on(home, monkeypatch):
     gw = make_gateway(home)
     other = seed("one", "1")

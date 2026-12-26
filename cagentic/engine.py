@@ -2585,6 +2585,23 @@ class QueryEngine:
         """Leave a chat in order whose reply ended with the program that wrote it."""
         self._settle(CLOSED)
 
+    def _edited_at(self, before: list[dict]) -> int | None:
+        """Where the message is that took the place of one of *before*."""
+        known = {m.get("_id") for m in before}
+        ids = [m.get("_id") for m in self.messages]
+        return next((i for i, one in enumerate(ids) if one and one not in known), None)
+
+    def edit_so_far(self, before: list[dict], target: int) -> list[dict] | None:
+        """The chat as it is kept if this edit ends here (see `settle_edit`). None while there is
+        no word of a new answer: the chat as it was is the one to keep then."""
+        at = self._edited_at(before)
+        if at is None or not any(
+            str(m.get("content") or "").strip() or m.get("tool_calls")
+            for m in self.messages[at + 1 :]
+        ):
+            return None
+        return versions.keep(before[target:], self.messages, at)
+
     def settle_edit(self, before: list[dict], target: int) -> dict | None:
         """What becomes of the messages that an edit, a regenerate or /retry took out of the chat:
         those of *before* from *target* on.
@@ -2594,17 +2611,11 @@ class QueryEngine:
         the edit is undone, and None is returned: a good reply was gone, with nothing in its place.
         """
         messages, removed = self.messages, before[target:]
-        known = {m.get("_id") for m in before}
-        at = next(
-            (i for i, m in enumerate(messages) if m.get("_id") and m["_id"] not in known), None
-        )
-        answer = messages[at + 1 :] if at is not None else []
-        if at is not None and any(
-            str(m.get("content") or "").strip() or m.get("tool_calls") for m in answer
-        ):
+        at = self._edited_at(before)
+        if (kept := self.edit_so_far(before, target)) is not None:
             self.background.leave(removed, self.session_id or "")
-            self.messages = versions.keep(removed, messages, at)
-            return self.messages[at]
+            self.messages = kept
+            return kept[at or 0]
         why = messages[-1].get("ending") if at is not None else None
         if why and why.get("how") == "failed" and removed[-1].get("ending"):
             # What is put back had failed as well. One line says why there is no reply, the newest.
