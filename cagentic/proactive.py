@@ -136,6 +136,8 @@ def _still_true(item: dict, now: float) -> str | None:
     if item.get("dismissed") or (expires is not None and float(expires) < now):
         return None
     kind, ref, at = item.get("kind"), str(item.get("ref") or ""), item.get("at")
+    if not kind and not str(item.get("fingerprint")).startswith("routine:"):
+        return None  # an overview of 0.7.0; what it was about has a notice of its own now
     if kind == "reminder":
         r = reminders.get(ref)
         if r is None or r.status not in reminders.OPEN or r.due_at != at:

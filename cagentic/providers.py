@@ -617,7 +617,7 @@ class Cloud(NamedTuple):
     """What is known about a provider's key and address, for Settings and the lists."""
 
     # works; refused; no_credit; listed (it names its models to anybody, so that proves no key);
-    # unreachable; unsuitable (something else answers there); unchecked
+    # unreachable; unsuitable (something else answers there); empty (it has no model); unchecked
     status: str = "unchecked"
     problem: str = ""  # what is wrong and what to do about it, in a sentence or two
     field: str = ""  # which box in Settings that is about: "key", "address" or neither
@@ -874,10 +874,10 @@ def _ask_cloud(client: Any, provider: str, base: str) -> Cloud:
     if provider == "anthropic":
         return _read_list(client, service, provider, "https://api.anthropic.com/v1", "?limit=1000")
     found = _read_list(client, service, provider, base)
-    if found.status == "unsuitable" and not re.search(r"/v\d\w*$", base):
+    if found.status in ("unsuitable", "empty") and not re.search(r"/v\d\w*$", base):
         # Most of these services have their address end in /v1, and it is easily left out.
         better = _read_list(client, service, provider, f"{base}/v1")
-        if better.status != "unsuitable":
+        if better.status not in ("unsuitable", found.status):
             found = better._replace(address=f"{base}/v1")
             base = f"{base}/v1"
     if found.status == "works" and is_public(base) and base != OPENAI_URL:
@@ -939,7 +939,13 @@ def _read_list(client: Any, service: str, provider: str, base: str, more: str = 
         names = [n for n in names if not (_DATED.search(n) and _DATED.sub("", n) in names)]
     able = tuple(f"{provider}:{name}" for name in names if not _NOT_FOR_CHAT.search(name))
     if not able:
-        return Cloud("unsuitable", f"{service} lists no model that can chat.", "address")
+        # The address of LM Studio was called wrong until it had its first model.
+        return Cloud(
+            "empty",
+            f"{service} lists no model that can chat."
+            if is_public(base)
+            else f"{service} has no model to chat with. Load or download one there, then check again.",
+        )
     windows = {str(m["id"]): window for m in rows if (window := _window_in(m))}
     return Cloud("works", models=able, windows=windows)
 
@@ -1089,7 +1095,7 @@ def look_again(cfg: dict) -> None:
         waited = time.monotonic() - _LOOKED_AT.get(provider, -math.inf)
         if waited < 10 or not connected(cfg, provider):
             continue
-        if cloud_status(cfg, provider).status in ("unchecked", "unreachable"):
+        if cloud_status(cfg, provider).status in ("unchecked", "unreachable", "empty"):
             _LOOKED_AT[provider] = time.monotonic()
             threading.Thread(target=ask, args=(provider,), daemon=True).start()
 
@@ -1119,18 +1125,18 @@ def list_all_models(
     # What is on this computer goes into the cache by itself, as it may be renewed again while
     # the providers below, on the internet, are still being asked.
     on_this_computer(cfg)
-    result: dict[str, list[str]] = {}
-
     for provider in CLOUD:
         if connected(cfg, provider):
             try:
-                result[provider] = _cloud_models(cfg, provider)
+                check_cloud(cfg, provider)
             except Exception:
-                result[provider] = []
+                _log.debug("%s could not be checked", provider, exc_info=True)
 
     with _MODEL_CACHE_LOCK:
         local = {key: _MODEL_CACHE[key] for key in ("ollama", "magnitude")}
-        _MODEL_CACHE = {**local, **result}
+        # Of the key there is now: another one may have been saved while the old one was asked.
+        cloud = {p: list(cloud_status(cfg, p).models) for p in CLOUD if connected(cfg, p)}
+        _MODEL_CACHE = {**local, **cloud}
         _MODEL_CACHE_AT = time.monotonic()
         return {key: list(value) for key, value in _MODEL_CACHE.items()}
 

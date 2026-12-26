@@ -89,8 +89,8 @@ _TROUBLE = (
     ),
     (
         "not_installed",
-        "model_not_found",
-        '"{model}" isn\'t installed. Download it under Models, or pick another one.',
+        "model_not_found model_not_installed",
+        "{model} isn't installed. Download it under Models, or pick another one.",
     ),
     (
         "cant_run",
@@ -99,7 +99,7 @@ _TROUBLE = (
     ),
     (
         "cant_run",
-        "unsupported_model invalid_model_configuration",
+        "unsupported_model invalid_model_configuration model_context_too_small",
         "Magnitude can't run this kind of model yet. Pick another model.",
     ),
     (
@@ -114,7 +114,7 @@ _TROUBLE = (
     ),
     (
         "other",
-        "worker_spawn_failed model_load_failed",
+        "worker_spawn_failed model_load_failed model_transition_failed",
         "Magnitude couldn't load this model. Try again, or pick another model.",
     ),
     (
@@ -145,7 +145,8 @@ def explain(error: Any, model: str = "") -> tuple[str, str]:
             room = error.get("shortage") if isinstance(error.get("shortage"), dict) else {}
             need, free = (int(room.get(k) or 0) for k in ("requiredBytes", "availableBytes"))
             short = f": it needs {fmt_bytes(need)} and {fmt_bytes(free)} is free" if need else ""
-            return words.format(short=short, model=PREFIX + model if model else "This model"), code
+            named = f'"{PREFIX}{model}"' if model else "This model"
+            return words.format(short=short, model=named), code
     return "", "other"
 
 
@@ -353,7 +354,8 @@ class MagnitudeClient(OpenAIClient):
                     continue
                 raise OllamaUnreachableError(_why_not()) from exc
             except requests.RequestException as exc:
-                raise OpenAIError(f"Magnitude didn't answer: {exc}") from exc
+                _log.warning("Magnitude didn't answer", exc_info=True)
+                raise OpenAIError("Magnitude didn't answer. Try again.") from exc
             if r.ok:
                 self._learn()  # each time, as its window can be another one than a message ago
                 return r

@@ -442,7 +442,7 @@ class TestModelCrashMidReply(unittest.TestCase):
         self.assertIn("an illegal memory access was encountered", text)
         self.assertIn("128K", text)
         self.assertIn("Settings > Tuning", text)
-        self.assertIn("/set ollama.num_ctx", text)
+        self.assertNotIn("/set", text)  # the terminal puts that in, see `ui._HERE`
         self.assertNotIn('{"error"', text)
 
     def test_a_small_context_does_not_blame_the_context(self) -> None:
@@ -724,8 +724,55 @@ def test_a_delete_that_fails_is_not_told_as_a_failed_chat(monkeypatch):
     with pytest.raises(OllamaError) as caught:
         OllamaClient().delete_model("qwen3:8b")
     text = str(caught.value)
-    assert "qwen3:8b" in text and "still in use" in text
+    assert "Qwen3 8B" in text and "still in use" in text
     assert "HTTP" not in text and "sha256" not in text
+
+
+@pytest.mark.parametrize(
+    "refused, said",
+    [
+        (
+            "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate",
+            "This computer doesn't trust the certificate of Ollama at https://10.0.0.9:11434. An "
+            "address with http:// needs none.",
+        ),
+        (
+            "[SSL: WRONG_VERSION_NUMBER] wrong version number",
+            "Ollama at https://10.0.0.9:11434 takes no secure connection. Its address has to start "
+            "with http://.",
+        ),
+    ],
+)
+def test_an_address_with_https_that_is_refused_is_not_an_ollama_that_is_off(
+    monkeypatch, refused, said
+) -> None:
+    """`requests` counts it as a connection that failed, so an Ollama that was running "isn't
+    installed on this computer", and starting another one was tried."""
+    from cagentic.desktop import ollama_state
+    from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
+
+    def refuse(*args, **kwargs):
+        raise requests.exceptions.SSLError(f"Max retries exceeded (Caused by SSLError({refused}))")
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", refuse)
+    client = OllamaClient("https://10.0.0.9:11434")
+    message = [{"role": "user", "content": "hi"}]
+    asked = [
+        client.list_models_detailed,
+        client.version,
+        lambda: client.loaded_models(strict=True),
+        lambda: client.load("qwen3:8b"),
+        lambda: client.delete_model("qwen3:8b"),
+        lambda: list(client.pull_stream("qwen3:8b")),
+        lambda: list(client.chat_stream_assembled("qwen3:8b", message)),
+    ]
+    for ask in asked:
+        with pytest.raises(OllamaError) as caught:
+            ask()
+        assert str(caught.value).startswith(said)
+        assert not isinstance(caught.value, OllamaUnreachableError)
+    assert str(caught.value).endswith("Check the address in Settings > Models.")  # for its button
+    assert ollama_state(client) != "stopped"  # so nobody starts one, or sends for the installer
 
 
 class TestWhatAFailedChatSays(unittest.TestCase):
@@ -825,6 +872,36 @@ class TestWhatAFailedChatSays(unittest.TestCase):
             )
         )
         self.assertIn("too much to do", str(err))
+
+    def test_credit_that_ends_during_a_reply_is_called_that(self) -> None:
+        # "OpenAI has a problem on its side (You exceeded your current quota …). Try again in a
+        # minute", and "refused the request" for a service that says 402. No minute helps there.
+        said = [
+            b'data: {"choices":[{"delta":{"content":"Half an"}}]}',
+            b'data: {"error":{"message":"You exceeded your current quota, please check your plan",'
+            b'"type":"insufficient_quota","code":"insufficient_quota"}}',
+        ]
+        refused = b'data: {"error":{"message":"Insufficient credits","code":402}}'
+        for reply in (_Reply(said), _Reply([said[0], refused]), _Reply(status=402, body="{}")):
+            err = self._cloud(reply)
+            self.assertIn("no credit left", str(err))
+            self.assertFalse(err.retry)
+        slow = b'data: {"error":{"message":"Rate limit reached","code":"rate_limit_exceeded"}}'
+        self.assertIn('Say "continue" in a minute', str(self._cloud(_Reply([said[0], slow]))))
+
+    def test_a_program_in_the_house_that_is_off_is_not_the_internets_fault(self) -> None:
+        # LM Studio on another computer: "Check your internet connection" in the chat, and in
+        # Settings what helps.
+        import requests
+
+        from cagentic.openai_client import explain_no_answer
+
+        off = requests.ConnectionError("refused")
+        for at in ("localhost:1234", "192.168.1.20:1234", "pc:8000", "studio.local:1234"):
+            said, _ = explain_no_answer(at, off, f"http://{at}/v1")
+            self.assertIn("Start the program that runs there", said)
+        for at, base in (("OpenAI", ""), ("router.example", "https://router.example/v1")):
+            self.assertIn("Check your internet connection", explain_no_answer(at, off, base)[0])
 
     def test_a_cloud_reply_reports_its_tokens_and_why_it_ended(self) -> None:
         from cagentic.openai_client import OpenAIClient

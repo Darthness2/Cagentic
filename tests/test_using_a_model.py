@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from cagentic import model_names
 from cagentic.engine import QueryEngine, normalize_messages_for_api
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient
@@ -70,6 +71,8 @@ _NAMING = (
     "_modelParts",
     "modelParts",
     "_knownModels",
+    "_titled",
+    "_sameTitle",
     "modelTitle",
     "mbKey",
 )
@@ -131,6 +134,78 @@ def test_two_builds_of_one_model_can_be_told_apart() -> None:
         "Qwen4 35B A3B (Q4_K_M, unsloth)",
         "Qwen4 35B A3B (Q4_K_M, bartowski)",
     ]
+    # Two rows of the menu read the same, letter for letter.
+    assert titles("qwen3:8b", "qwen3-8b:latest", installed=("qwen3:8b", "qwen3-8b:latest")) == [
+        "Qwen3 8B (qwen3:8b)",
+        "Qwen3 8B (qwen3-8b)",
+    ]
+
+
+# As the two engines, Hugging Face, OpenAI, Anthropic and the services in their place spell names.
+_SPELLINGS = [
+    *("qwen4:35b-a3b", "ollama:qwen4:35b-a3b", "llama3.2", "llama3.2:latest", "gemma4:e4b-it-qat"),
+    *("llama3.1:8b-instruct-q4_K_M", "llama3.2:3b-text-fp16", "mixtral:8x7b", "command-r7b"),
+    *("phi4-mini-reasoning:3.8b", "deepseek-coder-v2:16b", "gpt-oss:120b-cloud", "me/my-model:v2"),
+    *(
+        "registry.ollama.ai/library/qwen3:8b",
+        "localhost:5000/me/qwen3:8b",
+        "rnj-1:8b",
+        "constructor:7b",
+    ),
+    *("hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL", "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XXS"),
+    *("hf.co/x/Some_Model-1.5B-GGUF:IQ4_XS", "hf.co/x/model-BF16-GGUF:BF16", "hf.co/x/y:MXFP4_MOE"),
+    *("huggingface.co/ggml-org/SmolVLM-256M-Instruct-GGUF:Q8_0", "hf.co/odd", "hf.co/a/b/c:Q4_0"),
+    *("hf.co/bartowski/Qwen_Qwen3-0.6B-GGUF:Q4_K_M", "hf.co/mradermacher/Foo-7B-i1-GGUF:i1-Q4_K_M"),
+    *(
+        "hf.co/Triangle104/Foo-7B-Instruct-Q4_K_M-GGUF",
+        "hf.co/Triangle104/Foo-7B-Q5_K_M-GGUF:Q5_K_M",
+    ),
+    "hf.co/DavidAU/Llama-3.2-8X3B-MOE-Dark-Champion-Instruct-uncensored-abliterated-18.4B-GGUF:Q8_0",
+    "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf",
+    "magnitude:hf:unsloth/GLM-5-GGUF/UD-Q2_K_XL/GLM-5-UD-Q2_K_XL-00001-of-00007.gguf",
+    *("magnitude:hf:a/b", "magnitude:local:My model:ab12", "magnitude:local:qwen3-8b-q4_0:ab12"),
+    *("anthropic:claude-haiku-4-5-20251001", "anthropic:claude-3-5-sonnet-latest", "openai:o3"),
+    *("openai:gpt-4.1-nano-2025-04-14", "openai:chatgpt-4o-latest", "openai:gpt-5.5-codex-mini"),
+    *("openai:qwen/qwen3-8b", "openai:anthropic/claude-opus-4.6", "openai:qwen3-8b@q4_k_m"),
+    *("openai:/models/qwen3 8b.gguf", "openai:C:\\models\\qwen3-8b-q4_k_m.gguf", "openai:/a/"),
+    *(
+        "\u0646\u0645\u0648\u0630\u062c-\u0639\u0631\u0628\u064a:7b",
+        "\u6a21\u578b-7b",
+        "\u00fcber-\u00e4hnlich:7b",
+    ),
+    *("---", "a__b", "7b", "Q4_K_M", "it", "latest", "openai:", "magnitude:", "hf.co/", " ", ""),
+]
+
+
+@needs_node
+def test_the_page_and_the_gateway_call_a_model_the_same() -> None:
+    """ "Loading SmolLM2-135M-Instruct was cancelled, so there is no answer." stood under a header
+    that says "SmolLM2 135M Instruct": the page and Python each had a way to name a model."""
+    # Alone, with the others beside them, and with another build of the same one.
+    builds = [f"{s}-q8_0" for s in _SPELLINGS if s and not s.startswith("magnitude:")]
+    for known in ([], _SPELLINGS, builds):
+        ours = [model_names.title(spec, known) for spec in _SPELLINGS]
+        theirs = titles(*_SPELLINGS, installed=tuple(known))
+        assert dict(zip(_SPELLINGS, ours)) == dict(zip(_SPELLINGS, theirs))
+    who = page(
+        f"{json.dumps(_SPELLINGS)}.map(s=>[modelParts(s).owner, modelParts(s).build])", *_NAMING
+    )
+    assert [[p.owner, p.build] for p in map(model_names.parts, _SPELLINGS)] == who
+
+
+@needs_node
+def test_a_name_is_read_right_however_it_is_put_together() -> None:
+    """ "Foo 7B Instruct Q4 K M" for a repository made by Hugging Face's own converter, "Qwen3
+    8b@q4 K M" for one of LM Studio's, and "function Object() { [native code] } 7B"."""
+    names = {
+        "hf.co/Triangle104/Foo-7B-Instruct-Q4_K_M-GGUF:Q4_K_M": "Foo 7B Instruct",
+        "hf.co/x/Foo-7B-IQ4_XS-GGUF": "Foo 7B",
+        "openai:qwen3-8b@q4_k_m": "Qwen3 8B",
+        "constructor:7b": "Constructor 7B",
+        "lfm2.5:8b": "LFM2.5 8B",  # as Hugging Face's copy of it reads
+        "gemma4:12b-it-qat": "Gemma 4 12B QAT",
+    }
+    assert dict(zip(names, titles(*names))) == names
 
 
 @needs_node
@@ -267,13 +342,25 @@ def test_two_hundred_models_are_named_without_reading_forty_thousand_names() -> 
     for a second on a slow computer."""
     specs = [f"hf.co/someone/Model-{n}B-GGUF:Q4_K_M" for n in range(200)]
     before = f"const state={{settings:{{models:{json.dumps(specs)}}}}}, mm={{catalog:null}};"
-    count = """(() => { let read=0; const lower=String.prototype.toLowerCase;
+    count = """(() => { let read=0, asked=0; const lower=String.prototype.toLowerCase, get=Map.prototype.get;
       String.prototype.toLowerCase=function(){ read++; return lower.call(this); };
+      Map.prototype.get=function(k){ asked++; return get.call(this,k); };
       const names=state.settings.models.map(modelTitle);
-      String.prototype.toLowerCase=lower; return [names[7], read]; })()"""
-    name, read = page(count, *_NAMING, before=before)
+      String.prototype.toLowerCase=lower; Map.prototype.get=get; return [names[7], read, asked]; })()"""
+    name, read, asked = page(count, *_NAMING, before=before)
     assert name == "Model 7B"
     assert read < 20 * len(specs)
+    assert asked < 20 * len(specs)  # nor is each one held against all the others
+
+
+@needs_node
+def test_a_model_that_comes_later_is_told_apart_from_its_twin() -> None:
+    # What shares a title is worked out once per list, so a new list has to be noticed.
+    here, there = (f"hf.co/a/Foo-7B-GGUF:{build}" for build in ("Q4_K_M", "Q8_0"))
+    before = f"const state={{settings:{{models:[{json.dumps(here)}]}}}}, mm={{catalog:null}};"
+    ask = f"modelTitle({json.dumps(here)})"
+    more = f"[{ask},(mb.pulls=[{{model:{json.dumps(there)}}}],{ask}),(mb.pulls=[],{ask})]"
+    assert page(more, *_NAMING, before=before) == ["Foo 7B", "Foo 7B (Q4_K_M)", "Foo 7B"]
 
 
 _WAIT = r"""
@@ -282,7 +369,8 @@ const wait={phase:'loading',spec:'gemma3:12b',since:0,again:false};
 const LOAD_TIMES_KEY='k', localStorage={getItem:()=>SAVED,setItem(){}};
 const getThread=()=>({querySelectorAll:()=>({length:1})});
 """
-_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "waitLabel", "waitHint")
+_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "waitLabel")
+_WAITING += ("isBig", "firstLoad", "waitHint")
 
 
 @needs_node
@@ -313,6 +401,25 @@ def test_a_model_that_is_loading_is_not_called_thinking() -> None:
 
 
 @needs_node
+def test_the_first_load_of_a_big_model_says_that_it_takes_minutes() -> None:
+    """The menu said so at every load, also at the tenth, and the chat, where somebody was waiting,
+    never: a model of 229 MB stood there as "Loading" for four minutes."""
+    model = "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf"
+    names = (*_WAITING, "memStays", "memSlow", "memDetail")
+
+    def said(times: dict) -> list[str]:
+        setup = _WAIT.replace("SAVED", json.dumps(json.dumps(times)))
+        setup = setup.replace("gemma3:12b", model) + "const mem={unified:false};"
+        row = json.dumps({"name": model, "state": "loading", "waits_for": ""})
+        return page(f"[waitHint(5), waitHint(70), memDetail({row})]", *names, before=setup)
+
+    first = "The first time takes a few minutes."
+    assert said({}) == [first, first, f"Loading. {first}"]
+    later = "The next messages won’t wait for this."
+    assert said({model.lower(): 40}) == [later, later, "Loading into memory…"]
+
+
+@needs_node
 def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     """ "Loading 2s of about 3s" stood over two minutes of loading, because somebody had once pressed
     Stop after 3; and a model chosen in the middle of a wait began with the seconds of the first."""
@@ -339,12 +446,13 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
 _STATE = r"""
 const state={settings:{model:'gemma3:12b',models:[]},connection:'online'};
 const mm={catalog:{groups:[{models:MODELS}]}}, wait={phase:'',spec:'',since:0};
-const mem={known:true,available:OLLAMA,big:false,rows:new Map(ROWS),since:new Map()};
+const mem={known:true,available:OLLAMA,big:false,rows:new Map(ROWS),also:new Map(),since:new Map()};
 mb.pulls=PULLS; mb.settling=new Set();
 """
 _STATES = (
     *_NAMING,
     "fmtSeconds",
+    "memKey",
     "memRow",
     "memSince",
     "loadSince",
@@ -408,10 +516,11 @@ def test_the_corner_only_speaks_up_when_something_is_wrong() -> None:
 
 _CHOOSE = r"""
 const asked=[], said=[], input={value:TYPED,focus(){}};
-const state={settings:{model:'gemma3:12b',models:[]},bootReady:true,busy:BUSY};
+const state={settings:{model:'gemma3:12b',models:[]},currentId:'a',bootReady:true,busy:BUSY};
 const mm={catalog:null,changes:0,switching:false,wish:'',chosenAt:0}, wait={phase:'',spec:'',since:0};
-const mem={known:true,available:true,big:false,rows:new Map(ROWS),since:new Map()};
-let _warmed='';
+const mem={known:true,available:true,big:false,rows:new Map(ROWS),also:new Map(),since:new Map()};
+let _warmed='', _openingId='';
+const shownChat=()=>({chat:state.currentId,empty:false});
 const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model,after_reply:LATER}; };
 const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
 const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, refreshModelMenu=()=>{}, syncAttachNote=()=>{},
@@ -429,7 +538,7 @@ def _choosing(
         .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
     )
     wrapped = f"(async()=>{{ {expr}; return {{asked,said}}; }})()"
-    choosing = ("mbPull", "adoptModel", "chooseModel", "takeModel", "switchModel")
+    choosing = ("mbPull", "adoptModel", "choosing", "chooseModel", "takeModel", "switchModel")
     return page(wrapped, *_STATES, "loadModel", "warmModel", *choosing, before=setup)
 
 
@@ -648,7 +757,7 @@ def _ending(
     setup = (
         f"const state={{settings:{{models:[],model:{json.dumps(model)},"
         f"providers:{{openai:{{at_home:{json.dumps(at_home)}}}}}}}}}, mm={{catalog:null}},"
-        f"mem={{available:true,rows:new Map()}}, _ctxUsage={{adjustable:{json.dumps(longer)}}};"
+        f"mem={{available:true,rows:new Map(),also:new Map()}}, _ctxUsage={{adjustable:{json.dumps(longer)}}};"
         f"{json.dumps(others)}.forEach(name=>mem.rows.set(name,{{name,state:'loaded'}}));"
         "function modelState(){ return {kind:'idle'}; } function getOllama(){}"
         f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)}}};"
@@ -658,7 +767,9 @@ def _ending(
         *_NAMING,
         "SAID_BY_BUTTON",
         "endingText",
+        "namedAsHere",
         "isBig",
+        "memKey",
         "memOthers",
         "providerOf",
         "providerName",

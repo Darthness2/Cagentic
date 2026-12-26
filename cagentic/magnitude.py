@@ -48,7 +48,7 @@ from typing import Any
 
 import requests
 
-from . import magnitude_files, storage
+from . import magnitude_files, processes, storage
 from .fmt import fmt_bytes
 from .magnitude_client import NOT_RUNNING, explain, note_model
 from .model_hub import DAMAGED, IN_THE_WAY, PERHAPS, STAYS, WAIT, PullProblem
@@ -249,14 +249,45 @@ def install_command(script: str = "") -> list[str]:
     return ["sh", script, "--version", TESTED_VERSION]
 
 
-def _install_env() -> dict[str, str]:
+def _install_env(scratch: str = "") -> dict[str, str]:
     """The environment without PSModulePath, which only means something to one PowerShell.
 
     Started from a PowerShell 7 terminal, Cagentic passed version 7's folders on to the Windows
     PowerShell that runs the installer. It then couldn't find Get-FileHash and every install
     failed (seen on Mete's PC, Dec 2026). Without the variable it uses its own.
+
+    With *scratch* its temporary files go there: one that is ended can't clear them itself.
     """
-    return {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    return {**env, **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), scratch)} if scratch else env
+
+
+_NO_WEBSITE = (
+    "Magnitude, which runs this model, has to be installed first, and magnitude.dev can't be "
+    "reached. Check your internet connection, and any firewall or VPN."
+)
+_ROOM = 2 * 10**9  # what installing it takes: its archives, and 750 MB of programs
+
+
+def _why_not_installed() -> MagnitudeError:
+    """Why its installer gave up. That says so in words for programmers and, on Windows, in the
+    language of the computer, so the usual reasons are looked for here."""
+    try:
+        requests.head(WEBSITE, timeout=10)
+    except requests.RequestException:
+        return MagnitudeError(_NO_WEBSITE, WAIT)
+    with contextlib.suppress(OSError):
+        free = shutil.disk_usage(Path.home()).free
+        if free < _ROOM:
+            return MagnitudeError(
+                f"Magnitude, which runs this model, needs about {fmt_bytes(_ROOM)} to install, and "
+                f"the drive has {fmt_bytes(free)} free. Free some space, then try again.",
+                IN_THE_WAY,
+            )
+    return MagnitudeError(
+        "Magnitude's installer didn't finish. Try again, or install it yourself from "
+        "magnitude.dev and then start this download again."
+    )
 
 
 # ------------------------------------------------------------- its JSON, made flat ----
@@ -325,8 +356,11 @@ def _error(message: str, code: str = "") -> MagnitudeError:
     if "upstream model service failed" in message:
         _log.warning("Magnitude said: %s", message[:1000])
         return said(_NO_ANSWER, WAIT)
-    if code == "no_service_running":
-        return said("Magnitude closed or restarted.")
+    if code in ("no_service_running", "service_unavailable"):
+        # The second in the eight seconds or so in which its engine, having crashed, starts again.
+        gone = said("Magnitude closed or restarted.")
+        gone.code = "not_running"
+        return gone
     known, kind = explain({"code": code, "message": message})
     if known:
         _log.warning("Magnitude said %s: %s", code, message[:1000])
@@ -500,6 +534,7 @@ class Engine:
         self.trouble = NOT_RUNNING  # why it didn't start the last time that was tried
         self.broken = False  # and whether installing it again is what helps
         self._install_lock = threading.Lock()
+        self._awaited: list[Callable[[], bool]] = []  # whether each who waits for it still does
         self._live: set[str] = set()  # what this process is downloading right now
         self._ours: set[str] = set()  # what is in memory because this process asked for it
         self._over = False  # the app quits, and nobody would end a Magnitude started now
@@ -780,6 +815,11 @@ class Engine:
                 return True
             if state == "downloading":
                 self.act("cancel", model)
+            elif state == "available":
+                # Still on its list from before this start: it stands there like this for a second
+                # and then begins, from zero. A "cancel" in that second says that it went well and
+                # ends nothing (0.3.51); "rm" ends it, also when it has begun meanwhile.
+                self.act("rm", model)
         busy = _fetching(states) | {magnitude_files.repository(m) for m in others}
         gone = self._clear(model, busy)
         if state == "failed":
@@ -945,46 +985,55 @@ class Engine:
 
     # -- installing -----------------------------------------------------------
 
-    def install(self) -> None:
-        """Run Magnitude's installer and start it. Takes minutes; raises MagnitudeError."""
-        with self._install_lock:
-            if missing():
-                self._install()
+    def install(self, wanted: Callable[[], bool] = lambda: True) -> None:
+        """Run Magnitude's installer and start it. Takes minutes; raises MagnitudeError.
+
+        The installer is ended once nobody who asked for it *wanted* it any more. If that leaves
+        Magnitude half installed, the next download installs it again (`missing`).
+        """
+        self._awaited.append(wanted)
+        try:
+            with self._install_lock:
+                if wanted() and missing():
+                    self._install()
+        finally:
+            self._awaited.remove(wanted)
+        if not wanted():
+            raise MagnitudeError("Magnitude isn't needed any more.")
         if not self.ensure():
             raise MagnitudeError(self.trouble)
 
+    def _unwanted(self) -> bool:
+        return self._over or not any(wanted() for wanted in list(self._awaited))
+
     def _install(self) -> None:
         try:
-            with tempfile.TemporaryDirectory(prefix="cagentic-magnitude-") as scratch:
+            with tempfile.TemporaryDirectory(
+                prefix="cagentic-magnitude-", ignore_cleanup_errors=True
+            ) as scratch:
                 script = Path(scratch) / "install.sh"
                 if sys.platform != "win32":
                     reply = requests.get(f"{WEBSITE}/install.sh", timeout=30)
                     reply.raise_for_status()
                     script.write_bytes(reply.content)
-                done = subprocess.run(  # noqa: S603 - the publisher's installer, asked for
-                    install_command(str(script)),
-                    capture_output=True,
-                    stdin=subprocess.DEVNULL,
-                    timeout=INSTALL_TIMEOUT,
-                    cwd=scratch,
-                    env=_install_env(),
-                    **_quiet(),
+                installer = processes.Command(
+                    install_command(str(script)), cwd=scratch, env=_install_env(scratch)
                 )
+                done = installer.wait(INSTALL_TIMEOUT, stop=self._unwanted)
         except requests.RequestException as exc:
-            raise MagnitudeError(
-                "magnitude.dev couldn't be reached. Check your internet, then try again."
-            ) from exc
+            raise MagnitudeError(_NO_WEBSITE, WAIT) from exc
         except subprocess.TimeoutExpired as exc:
             raise MagnitudeError("The installer took too long and was stopped. Try again.") from exc
+        except processes.Stopped as exc:
+            _log.info("Magnitude's installer was ended: nobody wants it any more")
+            raise MagnitudeError("Magnitude's installer was stopped.") from exc
         except OSError as exc:
             _log.warning("Magnitude could not be installed", exc_info=True)
             raise MagnitudeError("Magnitude couldn't be installed on this computer.") from exc
         if done.returncode != 0 or executable() is None:
-            tail = done.stderr.decode("utf-8", "replace").strip()[-800:]
+            tail = done.stderr.strip()[-800:]
             _log.warning("Magnitude's installer failed (%s): %s", done.returncode, tail)
-            raise MagnitudeError(
-                "Magnitude's installer didn't finish. The reason is in Cagentic's log."
-            )
+            raise _why_not_installed()
 
 
 # One per process, like the engine itself: the chat client, the page and exit must agree on

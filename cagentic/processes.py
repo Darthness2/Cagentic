@@ -323,7 +323,7 @@ class Command:
             args,
             shell=shell,
             cwd=str(cwd),
-            env={**child_environment(), **(env or {})},
+            env=child_environment() if env is None else env,
             stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

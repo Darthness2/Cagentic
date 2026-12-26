@@ -2443,6 +2443,11 @@ def _stems(text: str) -> list[str]:
     return [_ENDING_RX.sub("", word) for word in _words(text)]
 
 
+def is_published(name: str) -> bool:
+    """Whether a model of that name is known to be on ollama.com or Hugging Face."""
+    return "/" in name or name.partition(":")[0] in {entry["name"] for entry in OLLAMA_LIBRARY}
+
+
 def _library_matches(query: str) -> list[dict]:
     """The library families that somebody can mean by *query*, the likeliest first.
 
@@ -2647,6 +2652,8 @@ class _Run:
         self.cut_off = False  # nobody stopped it: Cagentic is closing
         self.resumed = False  # and this one sees it through after the next start
         self.shared = False  # another Cagentic was seen downloading it too
+        # So much was missing when it was cancelled that Ollama can't have had all of it.
+        self.far_off = False
         self.up_to_date = False  # it is installed, and nothing has to be fetched
         self.over = False
         self.thread: threading.Thread | None = None
@@ -2845,6 +2852,7 @@ class PullManager:
             entry = self._pulls.get(key)
             if not run or not entry or entry["state"] != "running":
                 return False
+            run.far_off = self._far_off(run)
             run.stop()
             if run.installed:  # it is all here and stays: only the check afterwards is skipped
                 entry.update(state="done", status="Ready to use", finished=time.time())
@@ -2854,6 +2862,17 @@ class PullManager:
                 )
         self._records.end(key)
         return True
+
+    def _far_off(self, run: _Run) -> bool:
+        """Whether more is missing than can have come in unseen, before the connection is closed.
+
+        Ollama says many times a second how far it is, so what two seconds bring is plenty.
+        """
+        row = self._row(run.key)
+        missing, rate = row["total"] - row["completed"], row["rate"]
+        if run.at == WAITING or not run.here:
+            rate = 0
+        return run.whole and rate is not None and missing > 2 * rate
 
     def over(self, model: str) -> bool:
         """Whether nothing is done for it any more; after a cancel, with its files removed, too."""
@@ -3257,7 +3276,9 @@ class PullManager:
                 error = f"{error} What had arrived was removed{again}."
             self._say(run, error=error)
         elif run.had is False and self._was_installed(run.client, run.model):
-            # The last byte and the Cancel crossed, and Ollama went on to install it.
+            # The last byte and the Cancel crossed, and Ollama went on to install it. Unless too
+            # much was missing for that: then `ollama pull` in a terminal fetched the rest, and
+            # the model that it had just called a "success" was deleted here.
             self._take_back(run)
         elif self._records.elsewhere(run.key):
             other = "Another Cagentic, such as one in a terminal, is still downloading it."
@@ -3285,11 +3306,14 @@ class PullManager:
             with self._files:  # held, so that a new download of it waits and starts clean
                 if not self._owns(run):
                     return  # wanted again
-                if run.had is not False or run.shared or self._records.elsewhere(run.key):
+                shared = run.shared or run.far_off or self._records.elsewhere(run.key)
+                if run.had is not False or shared:
                     # An update of a model that was here before: that one isn't half of anything.
-                    # And one that another Cagentic was asked for as well isn't ours to delete.
+                    # And one that somebody else was asked for as well isn't ours to delete.
                     self._forget(run)
                     said = "Ready to use. It had already finished when you cancelled."
+                    if run.had is False and run.far_off:
+                        said = "Ready to use. Another program went on downloading it."
                     self._say(run, said, state="done", can_retry=False)
                     break
                 try:
@@ -3950,7 +3974,7 @@ def pull_problem(message: str, model: str = "") -> PullProblem:
         )
     if _has(m, "not a valid quantization", "invalid quantization", "quantization scheme"):
         return said(
-            "That quantization isn't in this repository. Pick another size from the list.",
+            "That size isn't in this repository. Pick another one from the list.",
             can_retry=False,
         )
     if _has(m, "not gguf", "compatible with llama.cpp", "no gguf"):

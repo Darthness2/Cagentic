@@ -2799,6 +2799,16 @@ def test_installed_models_reports_ollama_being_down_without_an_error_key(gateway
     assert result["available"] is False and "error" not in result
 
 
+def test_a_model_made_here_is_not_promised_a_second_download(gateway, monkeypatch):
+    # "You can download it again later", in the question before deleting somebody's own model.
+    names = ["llama3.2:3b", "hf.co/a/B-GGUF:Q4_K_M", "someone/tuned:7b", "my-pirate", "imported"]
+    made_from = {"my-pirate": {"parent_model": "llama3.2:3b"}, "llama3.2:3b": {"parent_model": ""}}
+    rows = [{"name": name, "details": made_from.get(name, {})} for name in names]
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda self: rows)
+    again = {m["name"]: m["again"] for m in gateway.installed_models()["models"]}
+    assert again == dict(zip(names, [True, True, True, False, False], strict=True))
+
+
 def test_installed_models_are_labelled_by_source(gateway, monkeypatch):
     monkeypatch.setattr(
         OllamaClient,
@@ -2893,7 +2903,11 @@ def test_the_model_command_knows_the_models_of_the_menu(gateway, installed, monk
 
     several = gateway.handle_cmd("model", "qwen")
     assert not several["ok"] and several["models"] == ["qwen3:latest", "qwen3:8b"]
-    assert "Type more of the name" in several["text"] and "3. qwen3:8b" in several["text"]
+    assert "Type more of the name" in several["text"] and "3. Qwen3 8B" in several["text"]
+    # Named as the menu names them, and by that name they are found.
+    assert "2. Qwen3\n  3. Qwen3 8B" in gateway.handle_cmd("models")["text"]
+    assert chosen("Qwen3 8B") == "qwen3:8b" and chosen("Llama 3.2 3B") == "llama3.2:3b"
+    assert "Llama 3.2 3B" in gateway.handle_cmd("model")["text"]
     assert "isn't on this computer" in gateway.handle_cmd("model", "mistral")["text"]
     assert "no model 9" in gateway.handle_cmd("model", "9")["text"]
     assert gateway._model_spec == "llama3.2:3b"
@@ -2971,6 +2985,9 @@ def test_a_delete_starts_an_ollama_that_is_off(gateway, monkeypatch):
     monkeypatch.setattr(desktop, "wake_ollama", lambda _client: why)
     said, status = gateway.delete_local_model("qwen3:8b")
     assert (said, status) == ({"error": f"Nothing was deleted. {why}"}, 502)
+    why = ""  # it answered, and is gone again
+    said, status = gateway.delete_local_model("qwen3:8b")
+    assert status == 502 and said["error"].startswith("Ollama stopped again before")
 
     class Up(http.server.BaseHTTPRequestHandler):
         def do_DELETE(self):
@@ -3230,9 +3247,10 @@ def pulls(gateway, installed, monkeypatch):
 
 def test_the_question_before_quitting_names_what_would_be_lost(gateway, monkeypatch):
     def warning(*running, big=()):
+        # The label is what the page or the terminal called it as the download began.
         rows = [
-            {"label": label, "state": "running", "completed": done * MB, "total": total * MB}
-            for label, done, total in (*running, *big)
+            {"model": m, "label": "?", "state": "running", "completed": n * MB, "total": of * MB}
+            for m, n, of in (*running, *big)
         ]
         monkeypatch.setattr(gateway.pulls, "unfinished", lambda: rows[: len(running)])
         monkeypatch.setattr(gateway.big_pulls, "unfinished", lambda: rows[len(running) :])
@@ -3240,11 +3258,11 @@ def test_the_question_before_quitting_names_what_would_be_lost(gateway, monkeypa
 
     assert warning() == ""
     deleted = "If you quit now, what has arrived is deleted."
-    assert warning(("Qwen3 8B", 15500, 36000)) == (
+    assert warning(("hf.co/unsloth/Qwen3-8B-GGUF:Q4_K_M", 15500, 36000)) == (
         f"Qwen3 8B is still downloading: 43%, 15.5 GB of 36 GB. {deleted}"
     )
     again = "If you quit now, it has to be started again."
-    assert warning(("Qwen3 8B", 0, 0)) == f"Qwen3 8B is still downloading. {again}"
+    assert warning(("qwen3:8b", 0, 0)) == f"Qwen3 8B is still downloading. {again}"
     assert warning(("A", 1, 2), ("B", 0, 0), big=[("C", 999, 1000)]) == (
         f"3 models are still downloading: A (50%), B (0%) and C (99%). {deleted}"
     )

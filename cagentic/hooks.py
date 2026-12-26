@@ -156,7 +156,7 @@ def _run_command(hook: Hook, told: str, folder: str, stop: Callable[[], bool] | 
     except (TypeError, ValueError):
         logger.warning("hook timeout %r is not a number; using 10s", hook.timeout)
         seconds = 10.0
-    env = {"CLAUDE_PROJECT_DIR": folder}
+    env = {**processes.child_environment(), "CLAUDE_PROJECT_DIR": folder}
     if os.name == "nt":
         # `node check.js` is not to find a node.exe that a project brought along.
         env["NoDefaultCurrentDirectoryInExePath"] = "1"

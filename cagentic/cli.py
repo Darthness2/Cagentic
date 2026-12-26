@@ -52,6 +52,7 @@ from . import (
 from .agent import Agent
 from .ollama_client import OllamaClient, OllamaError, _is_apple_silicon, _normalize_host
 from .prompt import ALL_COMMANDS, LEAVE_WORDS, Closed, Prompt, leave_open_prompt
+from .providers import CLOUD, service_name
 from .providers import (
     build_client as _build_client,
 )
@@ -689,6 +690,54 @@ def _activate_model(agent: Agent, cfg: dict, model_spec: str) -> None:
     agent.state.update(active_model_spec=model_spec if provider != "ollama" else model_name)
 
 
+class _SharedSettings:
+    """What the app, or another terminal, changes in the settings while this one is open.
+
+    Where the models are, the keys, and how a model is loaded count for all of them. A key put in
+    there "wasn't there yet" here before the next start, and with another context length on each
+    side, a large model was loaded again with every change between the two.
+    """
+
+    GROUPS = ("host", "providers", "ollama")
+
+    def __init__(self) -> None:
+        self._stamp = self._when()
+        self._then = config.load()
+
+    @staticmethod
+    def _when() -> tuple[int, int] | None:
+        try:
+            file = config.config_path().stat()
+        except OSError:
+            return None
+        return file.st_mtime_ns, file.st_size
+
+    def take(self, agent: Agent, cfg: dict) -> None:
+        """Put what has changed in the file since the last look into *cfg* and the client.
+
+        Only that: *cfg* also holds what is meant for this run alone.
+        """
+        stamp = self._when()
+        if stamp in (None, self._stamp):
+            return
+        then, self._then, self._stamp = self._then, config.load(), stamp
+        old = {key: then[key] for key in self.GROUPS}
+        new = {key: self._then[key] for key in self.GROUPS}
+        if new == old:
+            return
+        spec, before = agent.state.active_model_spec or agent.model, _ollama_host(cfg)
+        cfg.update(config._with_changes({k: cfg.get(k) for k in self.GROUPS}, old, new))
+        if _ollama_host(cfg) != before:
+            ui.meta(f"Ollama's address is {_ollama_host(cfg)} now, changed in another window")
+        try:
+            _activate_model(agent, cfg, spec)
+        except (RuntimeError, ValueError):
+            provider = _client_provider(agent.client)
+            if provider in CLOUD and _set_live_provider_key(agent, provider, None):
+                ui.warn(f"the {service_name(cfg, provider)} key was removed in another window")
+                ui.meta(f"/login {provider} adds one, /model picks another model")
+
+
 def _agreed(question: str) -> bool:
     """Ask before something that can't be undone. Anything but a yes is a no."""
     try:
@@ -1099,7 +1148,10 @@ def repl(
         agent.engine.refresh_system_prompt()
 
     def _apply_live_setting(key: str, value) -> bool:
-        return command_utils.apply_runtime_setting(agent.state, agent.engine, key, value)
+        applied = command_utils.apply_runtime_setting(agent.state, agent.engine, key, value)
+        if key == "ollama.keep_alive":
+            terminal_models.engines(cfg).memory.keep_as_set()
+        return applied
 
     def _activate_live_model(model_spec: str) -> None:
         _activate_model(agent, cfg, model_spec)
@@ -1147,7 +1199,7 @@ def repl(
         except model_choice.Unusable as exc:
             ui.warn(str(exc))
             if exc.choices:
-                shown_models = model_choice.show(exc.choices, _active_spec())
+                shown_models = model_choice.show(exc.choices, _active_spec(), cfg)
                 print()
                 ui.meta("pick one with /model <number>, or add another word")
             elif exc.missing:
@@ -1335,6 +1387,7 @@ def repl(
     from .typeahead import TypeAhead
 
     typeahead = TypeAhead()
+    shared_settings = _SharedSettings()
     queued: str | None = None
     # A line the user was mid-typing when a turn ended. Held across any
     # type-ahead-queued turns that run first, and cleared once a prompt has
@@ -1406,6 +1459,7 @@ def repl(
             if _may_leave():
                 return 0
             continue
+        shared_settings.take(agent, cfg)
 
         # A project command (.cagentic/commands/*.md) runs as an ordinary turn, and the engine
         # fills it in. Looked up every time, so that a file counts as soon as it is there; the
@@ -2241,7 +2295,7 @@ def repl(
                     continue
                 print()
                 ui.heading("Models")
-                shown_models = model_choice.show(models, _active_spec())
+                shown_models = model_choice.show(models, _active_spec(), cfg)
                 print()
                 for trouble in troubles:
                     ui.warn(str(trouble))
@@ -2260,7 +2314,7 @@ def repl(
                     print()
                     continue
                 if fetched and not model_choice.same(fetched.spec, _active_spec()):
-                    ui.meta(f"/model {fetched.name} switches to it")
+                    ui.meta(f"/model {terminal_models.name_to_type(fetched.spec)} switches to it")
                 continue
             if cmd in ("load", "unload"):
                 engines = terminal_models.engines(cfg)
@@ -2278,7 +2332,7 @@ def repl(
                     continue
                 spec = picked.spec if picked else _active_spec()
                 if engines.load(spec) and not model_choice.same(spec, _active_spec()):
-                    ui.meta(f"/model {terminal_models.display_name(spec)} switches to it")
+                    ui.meta(f"/model {terminal_models.name_to_type(spec)} switches to it")
                 continue
             if cmd == "host":
                 if not arg1:
@@ -2424,22 +2478,13 @@ def repl(
                         continue
                     _apply_to_agent(agent, cfg)
                     ui.info("GitHub token removed.")
-                elif svc == "openai":
-                    config.set_value(cfg, "providers.openai.api_key", None)
-                    if not _persist_config("providers.openai.api_key"):
+                elif svc in CLOUD:
+                    config.set_value(cfg, _CREDENTIAL_KEYS[svc], None)
+                    if not _persist_config(_CREDENTIAL_KEYS[svc]):
                         continue
                     live = _set_live_provider_key(agent, svc, None)
                     ui.info(
-                        "OpenAI API key removed"
-                        + ("; the current client is signed out." if live else ".")
-                    )
-                elif svc == "anthropic":
-                    config.set_value(cfg, "providers.anthropic.api_key", None)
-                    if not _persist_config("providers.anthropic.api_key"):
-                        continue
-                    live = _set_live_provider_key(agent, svc, None)
-                    ui.info(
-                        "Anthropic API key removed"
+                        f"{service_name(cfg, svc)} key removed"
                         + ("; the current client is signed out." if live else ".")
                     )
                 else:
@@ -3451,11 +3496,15 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         failed = False
         try:
             for event in agent.engine.submit_message(args.prompt):
-                print(json.dumps(event_payload(event), default=str), file=sink, flush=True)
+                payload = event_payload(event)
+                if event.kind in ("warn", "error"):  # the app's pages aren't here
+                    payload["text"] = ui._said_here(payload["text"])
+                print(json.dumps(payload, default=str), file=sink, flush=True)
                 if event.kind == "error":
                     failed = True
         except (OllamaError, OSError) as exc:
-            print(json.dumps({"kind": "error", "text": str(exc)}), file=sink, flush=True)
+            text = ui._said_here(str(exc))
+            print(json.dumps({"kind": "error", "text": text}), file=sink, flush=True)
             return 1
         finally:
             _keep(agent)
@@ -3723,6 +3772,8 @@ def _run_json(options: RuntimeOptions) -> int:
         result["events"] = events
     if errors:
         result["errors"] = errors
+        if code:
+            result.setdefault("error", errors[-1])
     _json(result)
     return code
 
@@ -3769,6 +3820,7 @@ def _save_setup(
     *,
     dry_run: bool,
     output_format: str,
+    warning: str = "",
 ) -> int:
     payload = {
         "ok": True,
@@ -3776,6 +3828,10 @@ def _save_setup(
         "config": str(config.config_path()),
         "changes": changes,
     }
+    if warning and output_format == "json":
+        payload["warning"] = warning
+    elif warning:
+        ui.warn(warning)
     if dry_run:
         if output_format == "json":
             _json(payload)
@@ -4244,7 +4300,19 @@ def setup_command(
         raise click.UsageError(
             "pass at least one setup option, or use --interactive to be prompted"
         )
-    return _save_setup(cfg, changes, dry_run=dry_run, output_format=output_format)
+    warning = ""
+    if model is not None:
+        try:
+            with contextlib.redirect_stdout(sys.stderr):  # where the look is shown
+                cfg["model"], warning = model_choice.for_later(model, cfg)
+        except model_choice.CannotChat as exc:
+            message = f"{model_choice.in_one_line(exc, exc.outside)}. No settings were changed"
+            if output_format == "json":
+                _json({"ok": False, "error": message})
+            else:
+                ui.error(message)
+            return 1
+    return _save_setup(cfg, changes, dry_run=dry_run, output_format=output_format, warning=warning)
 
 
 @cli.command("login")

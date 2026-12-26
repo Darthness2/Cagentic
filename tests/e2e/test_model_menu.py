@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import socket
 import threading
 import time
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -206,6 +209,20 @@ def slowly(pg, path: str, seconds: float, times: int = 1) -> None:
         route.fulfill(response=answer)
 
     pg.route(path, handle)
+
+
+def held(pg, path: str) -> Callable[[], None]:
+    """Answers of *path* wait for the returned function; the gateway acts on them at once."""
+    go: list[bool] = []
+
+    def handle(route):
+        answer = route.fetch()
+        while not go:
+            pg.wait_for_timeout(20)
+        route.fulfill(response=answer)
+
+    pg.route(path, handle)
+    return lambda: go.append(True)
 
 
 # -- the header says which model answers -------------------------------------------------------
@@ -423,6 +440,119 @@ def test_the_page_follows_a_switch_made_somewhere_else(gw, pg) -> None:
     pg.press("#input", "Enter")
     pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')")
     expect(pg.locator("#msName")).to_have_text("Gemma 3 4B")
+
+
+def test_two_windows_on_two_chats_keep_the_models_of_their_chats(gw, pg) -> None:
+    # A choice went to the chat that some window had opened last. The header here named the new
+    # model, the old one answered, and any look at the list brought the other chat's name up here.
+    def say(page) -> None:
+        page.fill("#input", "hi there")
+        page.press("#input", "Enter")
+        page.wait_for_selector(".msg-body:has-text('Hello from the fake model.')")
+
+    say(pg)
+    other = pg.context.browser.new_page()
+    other.goto(pg.url)
+    other.wait_for_selector("#modelSwitch:enabled")
+    other.click("#sidebarNewChatBtn")
+    until(other, "!document.querySelector('.msg-row')")
+    say(other)
+    here, there = (page.evaluate("state.currentId") for page in (pg, other))
+    assert here != there
+
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    until(pg, "!mm.switching")
+    assert gw.shown_chat(here).spec == LLAMA
+    assert gw.shown_chat(there).spec == QWEN
+
+    for page, name in ((other, "Qwen3 0.6B"), (pg, "Llama 3.2 3B"), (other, "Qwen3 0.6B")):
+        page.evaluate("loadModelCatalog().then(mbRefreshSettings)")
+        assert page.inner_text("#msName") == name
+        with page.expect_response("**/api/chats/shown"):
+            page.evaluate("dispatchEvent(new Event('focus'))")  # somebody goes on in this window
+        until(page, "!_asking.size")
+        assert page.inner_text("#msName") == name
+        assert gw._model_spec == page.evaluate("state.settings.model")
+
+
+def two_chats(pg) -> list[str]:
+    """Two chats with a message each, the second one open."""
+    chats = []
+    for _ in range(2):
+        pg.click("#sidebarNewChatBtn")
+        until(pg, "!document.querySelector('.msg-row')&&!state.creatingChat")
+        pg.fill("#input", "hi there")
+        pg.press("#input", "Enter")
+        pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')")
+        chats.append(pg.evaluate("state.currentId"))
+    return chats
+
+
+def test_a_choice_stays_with_its_chat_when_another_one_is_opened_at_once(gw, pg, ollama) -> None:
+    # The chat opened meanwhile got the name of the choice in its header and its own model as the
+    # one that answers, and that one was put into memory as if it had been chosen.
+    one, two = two_chats(pg)
+    ollama.inside.clear()
+    pg.evaluate("memPoll()")
+    taken = held(pg, "**/api/model")
+
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
+    until(pg, f"state.currentId === '{one}'")
+    assert pg.inner_text("#msName") == "Qwen3 0.6B"
+    taken()
+    until(pg, "!mm.switching")
+    pg.wait_for_timeout(100)
+    assert pg.inner_text("#msName") == "Qwen3 0.6B"
+    assert (gw.shown_chat(one).spec, gw.shown_chat(two).spec) == (QWEN, LLAMA)
+    assert QWEN not in ollama.inside
+
+
+@pytest.mark.parametrize("opened", ["another chat", "a new chat"])
+def test_a_choice_right_after_a_click_on_another_chat_is_for_that_one(gw, pg, opened) -> None:
+    one, two = two_chats(pg)
+    arrives = held(pg, "**/api/chats/load" if opened == "another chat" else "**/api/chats/new")
+    if opened == "another chat":
+        pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
+    else:
+        pg.click("#sidebarNewChatBtn")
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    assert pg.inner_text("#msName") == "Llama 3.2 3B"
+    assert pg.evaluate("state.currentId") == two  # the other one isn't there yet
+    arrives()
+
+    until(pg, "!mm.switching")
+    now = pg.evaluate("state.currentId")
+    assert now == one if opened == "another chat" else now not in (one, two)
+    assert pg.inner_text("#msName") == "Llama 3.2 3B"
+    assert (gw._model_spec, gw.shown_chat(two).spec) == (LLAMA, QWEN)
+
+
+@pytest.mark.parametrize("opened", ["another chat", "a new chat"])
+def test_a_chat_that_arrives_late_leaves_the_open_menu_alone(gw, pg, opened) -> None:
+    # The composer took the keyboard when the chat was there. That closed the menu under the pointer,
+    # the click meant for a model hit the chat behind it, and the rest of the word went in there.
+    one, _two = two_chats(pg)
+    arrives = held(pg, "**/api/chats/load" if opened == "another chat" else "**/api/chats/new")
+    if opened == "another chat":
+        pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
+    else:
+        pg.click("#sidebarNewChatBtn")
+    pg.click("#modelSwitch")
+    pg.keyboard.type("lla")
+    before = pg.evaluate("state.currentId")
+    arrives()
+    until(pg, f"state.currentId !== '{before}'")
+    pg.wait_for_timeout(150)
+    pg.keyboard.type("ma")
+    assert pg.evaluate("[modelMenuOpen(),$('#mmSearch').value,input.value]") == [True, "llama", ""]
+    pg.keyboard.press("Enter")
+    until(pg, "!mm.switching")
+    assert gw._model_spec == LLAMA
+    assert pg.evaluate("document.activeElement.id") == "input"
 
 
 def test_deleting_the_open_chat_leaves_an_empty_one_with_its_model(gw, pg) -> None:
@@ -812,12 +942,15 @@ def test_a_model_that_couldnt_be_loaded_comes_with_the_step_that_helps(
     monkeypatch.setattr(ollama, "load", load)
     pg.evaluate("m => loadModel(m)", QWEN)
     notice = pg.locator("#appToast.show")
-    expect(notice).to_contain_text("couldn\u2019t be loaded")
+    said = str(error).replace(f'"{QWEN}"', "Qwen3 0.6B")  # by the name it has everywhere
+    named = said.startswith("Qwen3 0.6B")  # "Qwen3 couldn't be loaded. Qwen3 isn't installed."
+    whole = said if named else f"Qwen3 0.6B couldn\u2019t be loaded. {said}"
+    expect(notice).to_have_text(re.compile("^" + re.escape(whole)))
     expect(notice.locator(".toast-act")).to_have_text([help_with_it] if help_with_it else [])
 
     pg.click("#modelSwitch")
     row = pg.locator("#mmList .mm-row", has=pg.locator(".mm-item.active"))
-    expect(row.locator(".mem-detail")).to_have_text(str(error))
+    expect(row.locator(".mem-detail")).to_have_text(said)
     button = row.locator("[data-mem]")
     if help_with_it:
         expect(button).to_have_text(help_with_it)
@@ -999,6 +1132,23 @@ def test_a_chat_with_a_model_that_is_gone_says_who_answers_instead(gw, pg, ollam
     expect(note).to_have_count(0)
 
 
+def test_the_note_about_a_stand_in_goes_with_the_next_choice(gw, pg, ollama) -> None:
+    """The chat's own model was downloaded again and chosen, and above its answer it still said that
+    it "isn't on this computer any more" and that another one answers from here on."""
+    chat = {**sessions.make("gone:7b"), "title": "gone"}
+    chat["messages"] = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]
+    sessions.save(chat)
+    pg.evaluate("id => loadChat(id)", chat["id"])
+    note = pg.locator(".note-row")
+    expect(note).to_contain_text("Qwen3 0.6B answers from here on.")
+    pg.evaluate("chooseModel('nowhere:1b')")  # refused, so the other one still answers
+    expect(note).to_have_count(1)
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    expect(pg.locator("#msName")).to_have_text("Llama 3.2 3B")
+    expect(note).to_have_count(0)
+
+
 # -- when the app itself doesn't answer -------------------------------------------------------
 
 
@@ -1072,6 +1222,18 @@ def test_a_reply_that_breaks_off_shows_in_the_header_at_once(gw, pg, ollama, mon
 
     expect(pg.locator(".ending .note-text")).to_contain_text("in the middle of the reply")
     expect(pg.locator("#msState")).to_have_text("Ollama is off", timeout=3000)
+
+
+def test_a_model_whose_time_is_up_is_gone_from_the_header_at_once(gw, pg, ollama) -> None:
+    """It was "in memory and ready", with a green dot, for up to 20 seconds after it had gone."""
+    ollama.load(QWEN)
+    goes = datetime.now(timezone.utc) + timedelta(seconds=3)
+    ollama.inside[QWEN]["expires_at"] = goes.isoformat()
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+    pg.wait_for_timeout(2000)
+    ollama.unload(QWEN)
+    expect(pg.locator("#msDot")).to_have_class("ms-dot idle", timeout=5000)
 
 
 def test_an_answer_being_written_proves_that_its_model_is_there(
@@ -1285,6 +1447,37 @@ def test_ready_is_said_after_a_long_wait_and_not_over_what_you_write(gw, pg) -> 
     pg.fill("#input", "")
     pg.evaluate(LOADS, [QWEN, 90])
     expect(notice).to_contain_text("is ready")
+
+
+def test_the_header_does_not_ask_for_a_model_before_it_knows_of_one(gw, pg) -> None:
+    """With a model chosen it said "Choose a model" for as long as the page took to start."""
+    pg.add_init_script("""window._names = [];
+      new MutationObserver(() => { const n = document.querySelector('#msName');
+        if (n && _names[_names.length - 1] !== n.textContent) _names.push(n.textContent); })
+        .observe(document, {childList: true, subtree: true, characterData: true});""")
+    slowly(pg, "**/api/boot*", 0.6)
+    pg.reload()
+    expect(pg.locator("#msName")).to_contain_text("Qwen")
+    assert "Choose a model" not in pg.evaluate("_names")
+
+
+def test_a_model_is_loaded_under_each_of_its_names(gw, pg) -> None:
+    """Ollama has "gemma4" and "gemma4:12b" in memory once, under one name. The other one "isn't in
+    memory yet" and had a Load button, while it was writing the answer."""
+    row = {"name": "twin:1b", "also": [QWEN.replace("ollama:", "")], "state": "loaded", "size": 6e9}
+    # Answered to the page itself, which asks again whenever it likes, as it does when the menu opens.
+    said = {**pg.evaluate("api('/api/models/loaded')"), "ollama": "running", "available": True}
+    pg.route(
+        "**/api/models/loaded", lambda r: r.fulfill(json={**said, "models": [row], "total": 6e9})
+    )
+    pg.click("#modelSwitch")
+    ours = pg.locator(f'#mmList [data-mem="{QWEN}"]')
+    expect(ours).to_have_text("Unload")
+    look = "s => [modelState(s).kind, memOthers(s).length, memOthers('third:1b').length]"
+    assert pg.evaluate(look, QWEN) == pg.evaluate(look, "twin:1b") == ["loaded", 0, 1]
+    pg.route("**/api/models/unload", lambda route: None)  # no answer yet
+    ours.click()
+    expect(ours).to_have_text("Unloading")
 
 
 COVERED = """() => {

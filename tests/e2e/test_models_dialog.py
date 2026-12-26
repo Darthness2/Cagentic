@@ -42,6 +42,11 @@ USE = "/api/model"
 CATALOG = "/api/models/catalog"
 
 
+def chosen(dialog: Any) -> list[str]:
+    """The models that were asked for, whichever chat they are for."""
+    return [asked["model"] for path, asked in dialog.asked if path == USE]
+
+
 class _Client:
     """The chat's model. Nothing here chats; the page only needs one to be selected."""
 
@@ -541,7 +546,7 @@ def test_the_best_model_for_this_computer_is_shown_when_it_is_here_already(dialo
     assert "lead" not in cards.last.get_attribute("class")
     dialog.says[USE] = lambda asked: {"model": asked["model"], "models": ["qwen3:8b"]}
     cards.first.get_by_role("button", name="Use Qwen3 8B").click()
-    dialog.until(lambda: (USE, {"model": "qwen3:8b"}) in dialog.asked, "it was chosen")
+    dialog.until(lambda: "qwen3:8b" in chosen(dialog), "it was chosen")
 
 
 def test_a_best_model_that_is_deleted_is_a_suggestion_again(dialog: Dialog) -> None:
@@ -1182,7 +1187,7 @@ def test_the_same_model_written_another_way_is_recognised(dialog: Dialog) -> Non
     dialog.says["/api/model"] = lambda asked: {"model": asked["model"]}
     row.nth(0).get_by_role("button", name="Use").click()
     dialog.wait_for_request("/api/model")
-    assert ("/api/model", {"model": here}) in dialog.asked
+    assert here in chosen(dialog)
 
 
 # -- pressing a button ----------------------------------------------------------------
@@ -1532,6 +1537,27 @@ def test_a_download_shows_how_far_it_is_outside_the_window_too(dialog: Dialog) -
     dialog.page.click("#modelSwitch")
     dialog.page.click("#mmPulls:has-text('Downloading Qwen3 8B · 25%')")
     dialog.page.wait_for_selector("#mbDownloads .mb-dl")
+
+
+def test_a_model_that_is_only_tried_out_is_no_download_any_more(dialog: Dialog) -> None:
+    """Magnitude tries a new model out for up to five minutes: "Downloading … 100%" all that time,
+    and the next download stood at "80%" with its first byte."""
+    page, trying = dialog.page, "Downloaded. Making sure it runs…"
+    here = pull("gemma3:4b", total=8 * GB, completed=8 * GB, status=trying, usable=True)
+    comes = pull("qwen3:8b", total=2 * GB, completed=GB // 2, status="Downloading…")
+    dialog.says[PULLS] = {"pulls": [comes, here]}
+    page.reload()
+    page.wait_for_selector("#sidebarPullBadge:has-text('25%')")
+    page.click("#modelSwitch")
+    assert page.inner_text("#mmPulls") == "Downloading Qwen3 8B · 25%"
+    dialog.says[PULLS] = {"pulls": [here]}
+    page.wait_for_selector(f"#mmPulls:has-text('Gemma 3 4B: {trying}')")
+    assert page.inner_text("#sidebarPullBadge") == "100%"
+    # From its first moment on, a small model is so many of its MB, not "0 GB of 523 MB".
+    small = pull("qwen3:0.6b", total=523_000_000, status="Downloading…")
+    dialog.says[PULLS] = {"pulls": [small]}
+    page.click("#mmPulls")
+    page.wait_for_selector("#mbDownloads .mb-dl-meta:has-text('0 of 523 MB')")
 
 
 def test_a_download_that_cagentic_was_closed_on_is_told_when_it_opens(dialog: Dialog) -> None:
@@ -2096,3 +2122,35 @@ def test_start_ollama_is_offered_only_where_it_can_be_started(
         with page.expect_popup() as opened:
             strip.locator("button:visible").click()
         assert "at https://ollama.com/download" in opened.value.inner_text("body")
+
+
+def test_a_model_under_two_names_takes_its_room_once(dialog: Dialog) -> None:
+    """ "gemma4" and "gemma4:12b" are one file. The list counted it twice, and the question before
+    deleting one of them promised its 7 GB, which stay for the other."""
+    both = [
+        model("gemma4:latest", 7 * GB, also=["gemma4:12b"]),
+        model("gemma4:12b", 7 * GB, also=["gemma4:latest"]),
+    ]
+    dialog.says[INSTALLED]["models"] = [*both, model("llama3.2:3b", 2 * GB)]
+    dialog.open("Installed")
+    page = dialog.page
+    expect = sync_api.expect
+    expect(page.locator(".mb-installed-summary span").first).to_contain_text("3 models · 9 GB")
+    page.evaluate("mbDelete('gemma4:12b')")
+    asks = page.locator("#confirmModal")
+    expect(asks).to_contain_text(
+        "This frees no space: Gemma 4 is the same file under another name."
+    )
+    expect(asks).not_to_contain_text("download it again")
+    page.click("#confirmCancel")
+    page.evaluate("mbDelete('llama3.2:3b')")
+    expect(asks).to_contain_text("This frees 2 GB. You can download it again later.")
+    page.click("#confirmCancel")
+    # One that was made here with "ollama create" is nowhere to be had again.
+    dialog.says[INSTALLED]["models"] = [{**model("my-pirate", 2 * GB), "again": False}]
+    page.evaluate("mbRefreshInstalled()")
+    page.wait_for_selector("#mbList [data-row='my-pirate']")
+    page.evaluate("mbDelete('my-pirate')")
+    expect(asks).to_contain_text(
+        "This frees 2 GB. If it was made on this computer, it can’t be downloaded again."
+    )

@@ -18,6 +18,7 @@ from cagentic import (
     local_models,
     magnitude,
     model_hub,
+    model_memory,
     ollama_support,
     providers,
     pull_progress,
@@ -26,7 +27,7 @@ from cagentic import (
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.model_memory import Answer, Latest
-from cagentic.ollama_client import OllamaClient
+from cagentic.ollama_client import ModelMissingError, OllamaClient
 
 GB = 1024**3
 REPO = "unsloth/Qwen4-35B-A3B-GGUF"
@@ -80,7 +81,7 @@ class Engine:
         self.alive = True
         return True
 
-    def install(self):
+    def install(self, _wanted=None):
         self.installed += 1
         self.broken, self.alive = False, True  # the real one comes back only once it has started
 
@@ -527,7 +528,7 @@ def test_both_engines_share_the_installed_list_and_the_menu(gateway, engine):
     named = group["models"][0]
     # The same words a Hugging Face model in Ollama gets.
     assert (named["name"], named["owner"], named["source"]) == (
-        "Qwen4-35B-A3B",
+        "Qwen4 35B A3B",
         "unsloth",
         "huggingface",
     )
@@ -644,7 +645,7 @@ def test_a_cancel_during_the_setup_downloads_nothing(gateway, engine, monkeypatc
     held, inside = threading.Event(), threading.Event()
     others = threading.enumerate()  # what a test before this one may have left
     monkeypatch.setattr(magnitude, "executable", lambda: None)
-    monkeypatch.setattr(engine, "install", lambda: (inside.set(), held.wait(5)))
+    monkeypatch.setattr(engine, "install", lambda _wanted: (inside.set(), held.wait(5)))
     gateway.start_pull(BIG, setup=True)
     assert inside.wait(5)
     gateway.cancel_pull(BIG)
@@ -760,7 +761,7 @@ def test_quitting_ends_a_big_download_and_the_next_start_says_so(gateway, engine
     engine.shown = [coming(3 * GB, 9 * GB)]
     gateway.start_pull(BIG, "Qwen4")
     until(lambda: pull(gateway, "running")["completed"])
-    assert gateway.quit_warning().startswith("Qwen4 is still downloading: 33%")
+    assert gateway.quit_warning().startswith("Qwen4 35B A3B is still downloading: 33%")
     gateway.big_pulls.stop()
     assert engine.thrown_away == [BIG_ID]
     for sign in pull_records._signs.values():  # the process ends
@@ -787,9 +788,14 @@ def test_after_a_crash_the_row_says_when_the_half_model_is_gone(engine):
     later.recall()
     assert later.list()[0]["error"].endswith("What had arrived is being removed.")
     later.clear_interrupted()
-    assert later.list()[0]["error"].endswith(
-        "What had arrived was removed, so a retry starts over."
-    )
+    gone = "was closed. What had arrived was removed, so a retry starts over."
+    assert later.list()[0]["error"].endswith(gone)
+    # It stays noted until Magnitude runs again, and each start until then said it once more.
+    for _start in range(2):
+        later = local_models.Downloads(closes="Cagentic")
+        later.recall()
+        later.clear_interrupted()
+        assert later.list()[0]["error"].endswith(gone)
 
 
 def test_a_model_magnitude_refuses_goes_to_ollama_if_it_can_run_there(gateway, engine, monkeypatch):
@@ -1019,6 +1025,108 @@ def test_a_load_that_magnitude_did_not_survive_ends_and_says_so(gateway, engine,
     assert _big_row(gateway)["error"] == failed["error"]
 
 
+def test_a_load_keeps_its_row_until_magnitude_has_been_asked_again(gateway, engine, monkeypatch):
+    # Its list is a process that takes seconds while a big model comes off the disk. The one from
+    # before the load stands in until then, and says "installed": the row was dropped for that, and
+    # the button said "Load" while the model was loading.
+    monkeypatch.setattr(local_models.Memory, "SETTLE", 0.05)
+    engine.shown = [row()]
+    late = [True]
+    monkeypatch.setattr(engine, "look", lambda _wait: Answer(1, engine.rows(), None, late[0]))
+    gateway.load_model(BIG)
+    until(lambda: gateway.big_memory._ops[BIG_ID]["state"] == "watched")
+    time.sleep(0.1)
+    assert _big_row(gateway)["state"] == "loading"
+    late[0] = False  # asked since, and it isn't loading at all: somebody else has ended that
+    assert _big_row(gateway) is None
+
+
+@pytest.mark.parametrize("listed", ["as one to download", "not at all"])
+def test_a_load_of_a_model_whose_files_are_gone_ends(gateway, engine, monkeypatch, listed):
+    # Deleted by hand. 0.3.51 takes the order to load all the same, and then lists the model as one
+    # that could be downloaded, or no more: "Loading" stood there for ever, over a waiting message.
+    monkeypatch.setattr(local_models.Memory, "SETTLE", 0.05)
+    monkeypatch.setattr(local_models.Memory, "LOST", 0.3)
+    engine.shown = [row()]
+    gateway.load_model(BIG)
+    until(lambda: gateway.big_memory._ops[BIG_ID]["state"] == "watched")
+    other = row("hf:unsloth/Other-GGUF/Other-Q4_K_M.gguf")
+    engine.shown = [other, row(state="available")] if listed == "as one to download" else [other]
+    failed = until(lambda: _big_row(gateway)["state"] == "error" and _big_row(gateway))
+    assert failed["error"].startswith("This model isn't installed. Download it")
+    assert failed["code"] == "not_installed"
+
+
+def test_a_big_model_deleted_while_it_loads_did_not_fail_to_load(gateway, engine, monkeypatch):
+    # Its load was left to end by itself: "couldn't be loaded. This model isn't installed. Download
+    # it", about a model that somebody had just deleted. An Ollama model is freed first.
+    engine.shown = [row()]
+    act, began = engine.act, threading.Event()
+
+    def load(action, model, wanted=None):
+        act(action, model, wanted)
+        if action == "load":
+            began.set()
+            until(lambda: not engine.shown)
+            raise ModelMissingError("This model isn't installed.")
+
+    monkeypatch.setattr(engine, "act", load)
+    gateway.load_model(BIG)
+    assert began.wait(5)
+    assert gateway.delete_local_model(BIG)[1] == 200
+    until(lambda: not gateway.big_memory._ops, 2)
+    assert _big_row(gateway) is None
+
+
+def test_a_model_that_is_here_again_is_no_longer_said_to_be_missing(gateway, engine, monkeypatch):
+    # Deleted elsewhere, loaded, and downloaded again as the row advised: "This model isn't
+    # installed" stood over it in the menu for another half an hour, with either engine.
+    monkeypatch.setattr(local_models.Memory, "SETTLE", 0.3)
+    monkeypatch.setattr(model_memory.ModelMemory, "SETTLE", 0.3)
+    here = [{"name": "qwen3:8b", "size": 5 * GB}]
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: list(here))
+
+    def gone(*_a, **_k):
+        raise ModelMissingError("It isn't installed.")
+
+    def missing():
+        gateway.model_catalog()  # what the page asks for as the menu opens, and after a download
+        return {m["name"] for m in gateway.memory_status()["models"] if m["state"] == "error"}
+
+    monkeypatch.setattr(OllamaClient, "load", gone)
+    monkeypatch.setattr(engine, "act", gone)
+    engine.shown = []
+    here.clear()
+    gateway.load_model("qwen3:8b")
+    gateway.load_model(BIG)
+    until(lambda: missing() == {"qwen3:8b", BIG})
+    time.sleep(0.4)
+    assert missing() == {"qwen3:8b", BIG}
+    here.append({"name": "qwen3:8b", "size": 5 * GB})
+    until(lambda: missing() == {BIG})
+    engine.shown = [row()]
+    until(lambda: missing() == set())
+
+
+@pytest.mark.parametrize("code", ["no_service_running", "service_unavailable"])
+def test_a_magnitude_that_goes_as_it_is_told_to_load_says_the_same(
+    gateway, engine, monkeypatch, code
+):
+    # Killed while it loads, 0.3.51 answers the order itself with one of these: the first when all
+    # of it is gone, the second while its engine starts again. The row said "Magnitude closed or
+    # restarted." with no way on, or "a reason that Cagentic doesn't know".
+    engine.shown = [row()]
+
+    def dies(_action, _model, _wanted=None):
+        raise magnitude._error("Magnitude service is unavailable", code)
+
+    monkeypatch.setattr(engine, "act", dies)
+    gateway.load_model(BIG)
+    failed = until(lambda: _big_row(gateway)["state"] == "error" and _big_row(gateway))
+    assert failed["error"].startswith("Magnitude closed while it was loading this model. Try again")
+    assert failed["code"] == "crashed"
+
+
 @pytest.fixture()
 def ollamas(monkeypatch):
     """What Ollama has in memory, and gives up when it is asked to."""
@@ -1235,6 +1343,39 @@ def test_a_big_model_that_was_pushed_out_was_not_cancelled(gateway, engine, monk
     engine.shown = [row(state="loaded")]
     until(lambda: ended)
     assert ended == ["in memory"]
+
+
+def test_a_load_cancelled_as_a_message_begins_to_wait_for_it_stays_cancelled(
+    gateway, engine, monkeypatch
+):
+    # Chosen, sent, cancelled within a second. The message was still taking its first look at what
+    # is in memory, a process of Magnitude's: it found nothing there and had the model loaded again.
+    engine.shown = [row()]
+    assert "error" not in gateway.set_model(BIG)
+    gateway.load_model(BIG)
+    until(lambda: engine.asked == [("load", BIG_ID)])
+    looks, cancelled, ended = threading.Event(), threading.Event(), []
+
+    def look(_patience):
+        if threading.current_thread().name == "message":
+            looks.set()
+            cancelled.wait(5)
+        return Answer(1, engine.rows(), None)
+
+    def message():
+        try:
+            gateway._bring_in_model(gateway.engine, lambda *_told: None, hang_up.Call())
+        except Exception as exc:
+            ended.append(str(exc))
+
+    monkeypatch.setattr(engine, "look", look)
+    threading.Thread(target=message, name="message", daemon=True).start()
+    until(looks.is_set)
+    gateway.unload_model(BIG)
+    cancelled.set()
+    until(lambda: ended)
+    assert ended[0].endswith("was cancelled, so there is no answer.")
+    assert engine.asked.count(("load", BIG_ID)) == 1
 
 
 def test_a_load_says_it_makes_room_only_when_there_is_something_to_free(

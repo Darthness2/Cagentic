@@ -162,6 +162,8 @@ def read(cfg: dict | None, name: str) -> Any:
     value = get_value(cfg or {}, dial.key, dial.default)
     if problem(dial, value):
         return dial.default
+    if name == "num_ctx" and value == AUTO_CONTEXT:
+        return None  # up to 0.7.0 automatic was saved as this number, so it is in most files
     if value is not None and dial.type is int:
         return int(value)
     return value

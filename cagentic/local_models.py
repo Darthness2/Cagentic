@@ -36,7 +36,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from . import hardware, magnitude, model_hub, ollama_support, pull_progress, pull_records
-from .magnitude_client import PREFIX, MagnitudeClient
+from .magnitude_client import PREFIX, MagnitudeClient, explain
 from .model_memory import ERROR_TTL, blank_row, seconds_left, turns
 from .ollama_client import OllamaClient, OllamaError, OllamaUnreachableError, model_key
 
@@ -48,6 +48,17 @@ _GB = hardware.GB
 def is_big(spec: str) -> bool:
     """Whether *spec* is one of Magnitude's models."""
     return (spec or "").strip().startswith(PREFIX)
+
+
+def whereabouts(models: Iterable[str], ollama_host: str) -> str:
+    """The heading over models that aren't in the cloud. Ollama's can be on another computer,
+    Magnitude's are always on this one."""
+    from .desktop import _is_local_host
+
+    big = {is_big(name) for name in models}
+    if big == {True} or _is_local_host(ollama_host):
+        return "On this computer"
+    return "On your computers" if True in big else "On another computer"
 
 
 def bare(spec: str) -> str:
@@ -399,7 +410,7 @@ class Downloads(model_hub.PullManager):
         engine = magnitude.engine
         if magnitude.missing():
             self._busy(run, "Setting up Magnitude, once. This takes a few minutes…")
-            engine.install()
+            engine.install(lambda: not run.cancel.is_set())
         elif not magnitude.alive(magnitude.base_url()):
             self._busy(run, "Starting Magnitude…")
             if not engine.ensure():
@@ -425,7 +436,10 @@ class Downloads(model_hub.PullManager):
         noted = magnitude.engine.unfinished()
         with self._lock:
             for entry in self._pulls.values():
-                if entry["interrupted"] and bare(entry["model"]) in noted:
+                # It stays noted until Magnitude runs again, and the row may say already what
+                # became of its files: that sentence came once more with every start.
+                told = "What had arrived" in entry["error"]
+                if entry["interrupted"] and not told and bare(entry["model"]) in noted:
                     entry["error"] += " What had arrived is being removed."
 
     def clear_interrupted(self) -> int:
@@ -507,6 +521,9 @@ class Memory:
 
     # A list asked for just before the load began still says "installed", or why the last one failed.
     SETTLE = 3.0
+    # What isn't listed by then, or only as a model to download, has lost its files. Not sooner,
+    # because the first lists after Magnitude's start are short.
+    LOST = 10.0
     GONE_WITHIN = 20.0  # seconds a model may take to leave the memory
 
     def __init__(
@@ -581,6 +598,9 @@ class Memory:
                     engine.act("load", model, lambda: op["state"] == "loading")
         except OllamaError as exc:
             error, code = str(exc), exc.code
+            if op.get("asked") and code == "not_running":
+                # As `rows` says it of one that goes a moment later.
+                error, code = _CLOSED, "crashed"
         except Exception:
             _log.exception("loading a model failed")
             error = "Something went wrong. Try again."
@@ -693,7 +713,8 @@ class Memory:
     def rows(self, patience: float = 60.0) -> list[dict]:
         """Every model in memory or on its way in or out. Never raises, and waits no longer than
         *patience* seconds: what Magnitude said last stands in for an answer that takes longer."""
-        listed = magnitude.engine.look(patience).value or []
+        answer = magnitude.engine.look(patience)
+        listed, states = answer.value or [], _states(answer)
         # Outside the lock, because it looks through the chats.
         writing = any(
             m["state"] in ("loaded", "unloading") and self._answering(PREFIX + m["id"])
@@ -711,15 +732,30 @@ class Memory:
                     if op.get("state") == "watched" and m["state"] == "loaded":
                         del self._ops[model]
                     rows[model] = _held(m)
-                elif op.get("state") == "watched" and now - op["since"] > self.SETTLE:
+                elif (
+                    op.get("state") == "watched"
+                    and now - op["since"] > self.SETTLE
+                    and not answer.late  # or this is what it said before the load
+                    and m["state"] != "available"
+                ):
                     if m["error"]:
                         op.update(state="error", error=m["error"], code=m["code"], since=now)
                         _log.warning("Magnitude couldn't load %s: %s", model, m["said"])
                     else:
                         del self._ops[model]
             for model, op in list(self._ops.items()):
-                if gone and op["state"] == "watched" and now - op["since"] > self.SETTLE:
+                here = not answer.late and states.get(model, "available") != "available"
+                if here and op.get("code") == "not_installed" and now - op["since"] > self.SETTLE:
+                    del self._ops[model]  # downloaded since, as its row advised
+                    continue
+                watched_for = now - op["since"] if op["state"] == "watched" else 0
+                if gone and watched_for > self.SETTLE:
                     op.update(state="error", error=_CLOSED, code="crashed", since=now)
+                elif watched_for > self.LOST and listed and not here and not answer.late:
+                    # It takes the order to load a model whose files were deleted by hand, too, and
+                    # that was "Loading" for ever.
+                    lost, code = explain({"code": "model_not_installed"})
+                    op.update(state="error", error=lost, code=code, since=now)
                 state, inside = op["state"], model in rows
                 if state in ("error", "kept") and now - op["since"] > ERROR_TTL:
                     del self._ops[model]

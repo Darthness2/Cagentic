@@ -513,6 +513,38 @@ def test_a_waiting_message_goes_out_while_another_chat_is_open(app, model, windo
     assert [text for text in saved("tale one") if "First" not in text] == model.asked
 
 
+def test_a_message_that_waits_for_a_model_goes_out_though_its_chat_was_left(
+    app, model, window, monkeypatch
+):
+    """It said "Sent when Qwen3 8B is ready", was refused as soon as its chat was left, because there
+    was no model yet, and lay in the box there when the chat was opened again."""
+    page = window()
+    for tale in ("tale one", "tale two"):
+        model.go(tale)
+        send(page, tale)
+        until(lambda tale=tale: reply(page), f"First of {tale}. And the rest.")
+        new_chat(page)
+    monkeypatch.setattr(app, "_model_for_chat", lambda _spec: "")  # it was deleted
+    app._select_no_model()
+    page.reload()
+    page.wait_for_selector("#input:enabled")
+    open_chat(page, "tale one")
+    page.fill("#input", "tale three")
+    page.press("#input", "Enter")
+    until(lambda: waits(page), ["tale three"])
+    open_chat(page, "tale two")
+    page.wait_for_timeout(2500)  # the page looks at the other chats every second and a half
+    open_chat(page, "tale one")
+    assert waits(page) == ["tale three"] and page.input_value("#input") == ""
+    open_chat(page, "tale two")
+    model.go("tale three")
+    monkeypatch.setattr(app, "_model_for_chat", lambda spec: spec)
+    page.evaluate("() => { chooseModel('test-model'); }")  # as when its download is through
+    until(lambda: model.asked, ["tale one", "tale two", "tale three"])
+    open_chat(page, "tale one")
+    until(lambda: reply(page), "First of tale three. And the rest.")
+
+
 @pytest.mark.parametrize("how", ["stopped", "failed"])
 def test_a_waiting_message_is_back_in_the_box_after_a_reply_that_ended_badly(
     app, model, window, how
@@ -600,6 +632,36 @@ def test_a_chat_says_which_reply_it_waits_for(app, model, window, monkeypatch):
     model.go("a tale of two cities")
     until(lambda: reply(page), "First of the weather in the alps.")
     assert says() == [""]
+    model.go("the weather in the alps")
+    until(lambda: answering(page), False)
+
+
+def test_its_turn_does_not_mean_that_the_model_is_in_memory(app, model, window, monkeypatch):
+    # The end of the line and the end of a load are told with the same word. The page took the first
+    # for the second: a green dot, and "Loaded" in the menu, over a model that was about to load.
+    loaded, second = threading.Event(), []
+
+    def bring_in(engine, *_a):
+        if engine.model == "other-model":
+            second.append(engine)
+            loaded.wait(10)
+        return 0
+
+    monkeypatch.setattr(app, "_runs_here", lambda _engine: True)
+    monkeypatch.setattr(app, "_in_memory", lambda _spec: ({}, True))
+    monkeypatch.setattr(app, "_bring_in_model", bring_in)
+    page = window()
+    send_and_leave(page, "a tale of two cities")
+    page.evaluate("chooseModel('other-model')")
+    send(page, "the weather in the alps")
+    line, dot = page.locator(".thinking-label"), page.locator("#msDot")
+    until(lambda: line.inner_text().startswith("Waiting for the reply in"), True)
+    model.go("a tale of two cities")
+    until(lambda: line.inner_text(), "Reading your message")
+    assert second and "ready" not in dot.get_attribute("class").split()
+    loaded.set()
+    until(lambda: reply(page), "First of the weather in the alps.")
+    until(lambda: "ready" in dot.get_attribute("class").split(), True)
     model.go("the weather in the alps")
     until(lambda: answering(page), False)
 

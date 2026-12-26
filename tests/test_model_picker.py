@@ -17,7 +17,7 @@ import pytest
 
 from cagentic import config as _config
 from cagentic import gateway as gateway_module
-from cagentic import ollama_support, providers, sessions
+from cagentic import model_names, ollama_support, providers, sessions
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import CANT_RUN, OllamaClient, OllamaError, OllamaUnreachableError
@@ -86,7 +86,29 @@ def test_models_are_grouped_by_where_they_run(tmp_path, monkeypatch) -> None:
         ("anthropic", "Anthropic"),
     ]
     assert [m["spec"] for m in _group(catalog, "openai")["models"]] == ["openai:gpt-4o"]
-    assert _group(catalog, "openai")["models"][0]["name"] == "gpt-4o"
+    assert _group(catalog, "openai")["models"][0]["name"] == "GPT-4o"
+
+
+def test_models_on_another_computer_are_not_on_this_one(tmp_path, monkeypatch) -> None:
+    """ "On this computer" stood over them in the menu and in Settings, beside the address of the
+    other computer, while the tip of the same row said that they run there."""
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    config = {"gateway": {"port": 19515}, "host": "http://192.168.1.50:11434"}
+    gw = _gateway(tmp_path, monkeypatch, config=config)
+    assert _group(gw.model_catalog(), "local")["label"] == "On another computer"
+    assert gw.installed_models()["where"] == "On another computer"
+    assert gw.get_settings()["providers"]["ollama"]["elsewhere"] is True
+
+    big = {"name": "magnitude:hf:a/big-GGUF/big.gguf", "title": "Big", "size": 1}
+    both = providers.on_this_computer(gw.config)._replace(magnitude=[big])
+    monkeypatch.setattr(gateway_module, "_on_this_computer", lambda *_a, **_kw: both)
+    assert (
+        _group(gw.model_catalog(), "local")["label"] == "On your computers"
+    )  # Magnitude's is here
+
+    gw.config["host"] = "http://localhost:11434"
+    assert _group(gw.model_catalog(), "local")["label"] == "On this computer"
+    assert gw.get_settings()["providers"]["ollama"]["elsewhere"] is False
 
 
 def test_the_newest_cloud_model_comes_first(tmp_path, monkeypatch) -> None:
@@ -102,7 +124,7 @@ def test_the_newest_cloud_model_comes_first(tmp_path, monkeypatch) -> None:
 def test_a_local_model_says_how_big_it_is(tmp_path, monkeypatch) -> None:
     catalog = _gateway(tmp_path, monkeypatch).model_catalog()
     row = next(m for m in _group(catalog, "local")["models"] if m["spec"] == "qwen3:8b")
-    assert row["name"] == "qwen3:8b"
+    assert row["name"] == "Qwen3 8B"
     assert (row["params"], row["quant"], row["size"]) == ("8.2B", "Q4_K_M", 5_200_000_000)
     assert row["source"] == "ollama"
 
@@ -112,7 +134,7 @@ def test_a_hugging_face_tag_is_named_by_its_repository(tmp_path, monkeypatch) ->
     row = next(m for m in _group(catalog, "local")["models"] if m["source"] == "huggingface")
     # The spec that is switched to stays the full tag; only what is shown is shortened.
     assert row["spec"] == "hf.co/bartowski/Qwen2.5-7B-Instruct-GGUF:Q5_K_M"
-    assert row["name"] == "Qwen2.5-7B-Instruct"
+    assert row["name"] == "Qwen2.5 7B Instruct"
     assert row["owner"] == "bartowski"
 
 
@@ -405,11 +427,11 @@ def test_a_model_that_cannot_answer_is_refused_in_a_sentence(tmp_path, monkeypat
     gone = "isn't on this computer. Download it under Models, or choose another one."
 
     for spec, said in {
-        "phi4:14b": f"phi4:14b {gone}",
-        "hf.co/unsloth/gemma-3-4b-it-GGUF:Q4_K_M": f"gemma-3-4b-it {gone}",
-        "bge-m3": "bge-m3 is made for searching texts, so it can't chat.",
+        "phi4:14b": f"Phi 4 14B {gone}",
+        "hf.co/unsloth/gemma-3-4b-it-GGUF:Q4_K_M": f"Gemma 3 4B {gone}",
+        "bge-m3": "BGE M3 is made for searching texts, so it can't chat.",
         "dory9:7b": why,
-        "magnitude:hf:a/b-GGUF/b-Q4_K_M.gguf": f"b {gone}",
+        "magnitude:hf:a/b-GGUF/b-Q4_K_M.gguf": f"B {gone}",
         "openai:gpt-4o": "OpenAI needs an API key. Add it in Settings > Models.",
     }.items():
         assert gw.set_model(spec) == {"error": said, "model": "qwen3:8b"}
@@ -525,16 +547,16 @@ def test_looking_at_an_old_chat_leaves_its_model_alone(tmp_path, monkeypatch) ->
 @pytest.mark.parametrize(
     ("spec", "name", "owner"),
     [
-        ("llama3.2:3b", "llama3.2:3b", ""),
-        ("ollama:llama3.2:3b", "llama3.2:3b", ""),
-        ("anthropic:claude-sonnet-4-5", "claude-sonnet-4-5", ""),
-        ("hf.co/unsloth/gemma-3-4b-it-GGUF:Q4_K_M", "gemma-3-4b-it", "unsloth"),
-        ("huggingface.co/a/b", "b", "a"),
-        ("hf.co/odd", "hf.co/odd", ""),
+        ("llama3.2:3b", "Llama 3.2 3B", ""),
+        ("ollama:llama3.2:latest", "Llama 3.2", ""),
+        ("anthropic:claude-sonnet-4-5", "Claude Sonnet 4.5", ""),
+        ("hf.co/unsloth/gemma-3-4b-it-GGUF:Q4_K_M", "Gemma 3 4B", "unsloth"),
+        ("openai:qwen/qwen3-8b", "Qwen3 8B", "qwen"),
     ],
 )
 def test_display_names(spec: str, name: str, owner: str) -> None:
-    assert gateway_module.model_display_name(spec) == (name, owner)
+    # The page names models by the same rules: test_using_a_model.py runs both.
+    assert model_names.parts(spec)[:2] == (name, owner)
 
 
 # -- the menu ---------------------------------------------------------------------------------

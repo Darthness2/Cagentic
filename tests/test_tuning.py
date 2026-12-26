@@ -111,6 +111,28 @@ def test_dials_reach_the_right_requests(gw, sent) -> None:
     assert "top_k" not in title and "seed" not in title
 
 
+def test_a_dial_changed_during_a_reply_waits_for_its_end(gw, sent) -> None:
+    # A reply that uses tools sends a request after each of them. With another context length from
+    # the second one on, Ollama loaded the model again in the middle of the answer: minutes for a
+    # big one, in which the page said "Thinking".
+    gw.update_settings({"tuning": {"num_ctx": 8192}})
+    gw._begin_reply(lambda *_: None)
+    gw.engine._chat_once(yield_deltas=False)
+    shown = gw.update_settings({"tuning": {"num_ctx": 65536, "num_gpu": 10, "top_k": 20}})
+    assert (shown["tuning"]["num_ctx"], shown["tuning"]["num_gpu"]) == (65536, 10)
+    gw.engine._chat_once(yield_deltas=False)
+    second = sent[-1]["options"]
+    assert second["num_ctx"] == 8192 and "num_gpu" not in second
+    assert second["top_k"] == 20  # which needs no other load
+    gw._end_reply()
+    gw.engine._chat_once(yield_deltas=False)
+    assert (sent[-1]["options"]["num_ctx"], sent[-1]["options"]["num_gpu"]) == (65536, 10)
+    # And the next change counts at once again.
+    gw.update_settings({"tuning": {"num_ctx": 4096}})
+    gw.engine._chat_once(yield_deltas=False)
+    assert sent[-1]["options"]["num_ctx"] == 4096
+
+
 def test_a_dial_goes_back_to_automatic(gw, sent) -> None:
     gw.update_settings({"tuning": {"num_gpu": 12, "top_p": 0.5}})
     result = gw.update_settings({"tuning": {"num_gpu": None, "top_p": None}})
@@ -128,6 +150,17 @@ def test_an_empty_context_length_is_automatic(gw, sent) -> None:
     gw.engine._chat_once(yield_deltas=False)
     assert sent[-1]["options"]["num_ctx"] == tuning.AUTO_CONTEXT
     assert command_utils.validate_config_value("ollama.num_ctx", None) is None
+
+
+def test_the_length_0_7_0_saved_for_everybody_is_automatic(gw) -> None:
+    # 0.7.0 wrote its default into every settings file. After the update Tuning showed the number as
+    # the person's own choice, with an orange warning for every model made for less than 32K.
+    gw.config["ollama"] = {"num_ctx": 32768}
+    assert gw.get_settings()["tuning"]["num_ctx"] is None
+    assert tuning.context_length(gw.config) == 32768
+    # The file keeps the number, because 0.7.0 goes down to 8,192 when there is none.
+    gw.update_settings({"tuning": {"top_k": 20}})
+    assert gw.config["ollama"]["num_ctx"] == 32768
 
 
 @pytest.mark.parametrize(("made_for", "automatic"), [(262144, 32768), (8192, 8192), (0, 32768)])

@@ -970,7 +970,8 @@ def test_unload_right_away_waits_for_a_helper(request, ollama, monkeypatch, wher
         )
 
     def goes_on() -> None:
-        _until(lambda: [r["state"] for r in rows()["models"]] == ["unloading"])
+        # In memory for as long as the helper needs it, and as good as gone after that.
+        _until(lambda: [(r["state"], r["expires_in"]) for r in rows()["models"]] == [("loaded", 1)])
         ollama.can_work.set()  # the first step; the second one waits again
         _until(lambda: len(ollama.worked()) == 2)
         its_end(ollama)

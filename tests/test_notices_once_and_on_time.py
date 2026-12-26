@@ -177,6 +177,22 @@ def test_a_notice_leaves_the_list_when_its_reminder_is_dealt_with():
     assert [n["title"] for n in proactive.list_notifications()] == ["open"]
 
 
+def test_an_overview_of_0_7_0_is_not_shown_beside_what_it_was_about():
+    # After the update "1 overdue deadline: Pay the rent" stood at the bell under the reminder
+    # itself, and stayed there for two days after that was done.
+    now = time.time()
+    reminders.add("Pay the rent", due_at=now - 60)
+    proactive.create_notification(
+        "1 overdue deadline", "Pay the rent", fingerprint="9f35275df6", expires_at=now + 2 * 86400
+    )
+    proactive.create_notification(
+        "Morning plan", "The rent comes first.", fingerprint="routine:uc5fc9e63:2026-12-26"
+    )
+    proactive.scan()
+    assert {n["title"] for n in proactive.list_notifications()} == {"Pay the rent", "Morning plan"}
+    assert proactive.unread_count() == 2
+
+
 def test_a_snoozed_reminder_rings_again_at_its_new_time():
     kept = reminders.add("Call the dentist", due_at=_at(9))
     assert len(_between(_at(9), _at(9, 5))) == 1

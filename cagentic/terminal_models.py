@@ -35,6 +35,7 @@ from . import (
     magnitude,
     model_hub,
     model_memory,
+    model_names,
     ollama_support,
     tuning,
     typeahead,
@@ -55,34 +56,22 @@ EMBEDS = "It only makes embeddings, which are for searching, so it can't chat."
 
 
 def display_name(spec: str, others: Iterable[str] | None = None) -> str:
-    """What a model is called here: "Qwen3-0.6B" for `hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M`.
+    """What a model is called here: "Qwen3 0.6B" for `hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M`.
 
-    With another build of it among *others* it is "Qwen3-0.6B (Q4_K_M)", as in the app. Those are
+    With another build of it among *others* it is "Qwen3 0.6B (Q4_K_M)", as in the app. Those are
     the models that were last seen on this computer, unless somebody has a list at hand.
     """
-    from .gateway import model_display_name
-
     if others is None:
         others = [m for group in list_all_models({}, cached_only=True).values() for m in group]
-    name, owner = model_display_name(spec)
-    key = model_memory.model_key(spec)
-    twins = [
-        other
-        for other in others
-        if model_display_name(other)[0] == name and model_memory.model_key(other) != key
-    ]
-    if not twins:
-        return name
-    build = _build_of(spec)
-    apart = [build, owner if any(_build_of(other) == build for other in twins) else ""]
-    return f"{name} ({', '.join(filter(None, apart))})" if any(apart) else name
+    return model_names.title(spec, others)
 
 
-def _build_of(spec: str) -> str:
-    """Which build of a model a name means: "Q4_K_M"."""
-    if local_models.is_big(spec):
-        return model_hub.quant_of(spec.rsplit("/", 1)[-1])
-    return spec.rpartition("/")[2].partition(":")[2]
+def name_to_type(spec: str) -> str:
+    """What to type for a model: "llama3.2:3b" as it is, and what it is called for the 80 letters of
+    a Hugging Face file, which `/model` takes as well."""
+    if "/" in spec or local_models.is_big(spec):
+        return display_name(spec)
+    return spec.removesuffix(":latest")
 
 
 def size_text(size: float) -> str:
@@ -291,6 +280,11 @@ def _closing_is_ctrl_c() -> Iterator[None]:
             signal.signal(number, handler)
 
 
+def _best_of(name: str, sizes: list[str], best: str) -> str:
+    """Why *best* is asked about, and what else there is: it said "comes in 8 sizes" and not which."""
+    return f"{name} comes as {', '.join(filter(None, sizes))}, and {best} suits this computer best"
+
+
 def _tags_of(q: dict) -> set[str]:
     """Everything a file of a repository goes by: Ollama's tag for it, its label, its name."""
     files = [str(file).rpartition("/")[2] for file in q.get("files") or ()]
@@ -336,7 +330,7 @@ class Engines:
 
         Waits a second for an engine that is slow to answer, and then goes by its last answer.
         """
-        return {_key(row["name"]): row["state"] for row in self._rows()}
+        return {_key(n): r["state"] for r in self._rows() for n in (r["name"], *r["also"])}
 
     def inside(self) -> list[str]:
         """The specs of what is in memory, or on its way in or out."""
@@ -355,7 +349,7 @@ class Engines:
         why, end = "", time.monotonic() + model_memory.UNLOAD_GRACE
         while hold(why) and time.monotonic() < end:
             inside = [r["name"] for r in other.rows() if r["state"] != "error"]
-            if not inside:
+            if not inside and not (other is self.big_memory and other.leaving()):
                 return
             for name in inside:
                 if name not in asked:
@@ -374,7 +368,8 @@ class Engines:
         else:
             status = self.memory.status()
             rows, tells = status["models"], status["ollama"] != "slow"
-        return next((r for r in rows if _key(r["name"]) == _key(spec)), {}), tells
+        key = _key(spec)
+        return next((r for r in rows if key in map(_key, (r["name"], *r["also"]))), {}), tells
 
     def _at_work(self, spec: str) -> bool:
         """Whether a helper needs this model, which "Unload right away" would free under it."""
@@ -529,6 +524,8 @@ class Engines:
 
     def _agreed(self, offer: Offer, ask: bool) -> bool:
         if offer.here:
+            if offer.chosen:
+                ui.meta(offer.chosen)  # another one may have been meant
             return True
         if offer.cant:
             ui.warn(f"{display_name(offer.model, ())} can't be used here. {offer.cant}")
@@ -574,11 +571,9 @@ class Engines:
             # The largest that runs well; else one that runs at all; else the smallest there is.
             size = row["best"] or next((s for s in row["sizes"] if fits[s] != "no"), "")
             size = size or min(row["sizes"], key=lambda s: row["about"][s])
-            name, others = f"{family}:{size}", len(row["sizes"]) - 1
-            if others and fits[size] != "no":
-                chosen = (
-                    f"{family} comes in {others + 1} sizes, and this one suits this computer best"
-                )
+            name = f"{family}:{size}"
+            if len(row["sizes"]) > 1 and fits[size] != "no":
+                chosen = _best_of(family, row["sizes"], size)
         cant = EMBEDS if "embedding" in row["caps"] else ""
         fit, why = row["fits"][size], row["fit_notes"][size]
         return Offer(name, row["about"][size], fit, why, chosen, cant)
@@ -611,26 +606,24 @@ class Engines:
                 "" if local_models.is_big(model) else ollama_support.unreadable(ollama, model)
             ),
         )
-        quants = info["quants"]
+        quants, title = info["quants"], display_name(name, ())
+        sizes = [q["label"] or q["quant"] for q in quants]
         if tag and tag.casefold() != "latest":
             named = [q for q, known in zip(quants, tags, strict=True) if tag.casefold() in known]
         else:
             tag = ""
             named = [q for q in quants if q["model"] == info["recommended"]]
         if named:
-            q = named[0]
-            chosen = ""
+            q, chosen = named[0], ""
             if not tag and len(quants) > 1:
-                chosen = (
-                    f"{q['label'] or 'this file'} suits this computer best, of {len(quants)} sizes"
-                )
+                chosen = _best_of(title, sizes, q["label"] or q["quant"] or "this one")
             return Offer(q["model"], q["size"], q["fit"], q["fit_note"], chosen)
-        title = display_name(name, ())
         if not quants:
             raise ValueError(f"There is nothing in {title} that can be downloaded and run here.")
         if tag:
-            listed = ", ".join(q["label"] or q["quant"] for q in quants)
-            raise ValueError(f"{title} doesn't come as {tag}. It comes as: {listed}")
+            raise ValueError(
+                f"{title} doesn't come as {tag}. It comes as: {', '.join(filter(None, sizes))}"
+            )
         least = min(quants, key=lambda q: q["size"] or 0)
         raise ValueError(f"No size of {title} runs on this computer. {least['fit_note']}.")
 
@@ -653,7 +646,7 @@ class Engines:
             self._stop(model)
         row = self._row(model) or row
         if row["state"] == "error" and "file does not exist" in row["detail"]:
-            raise NoSuchModel(f"There is no {display_name(model)} to download.")
+            raise NoSuchModel(f"There is no {model} to download.")
         self._say_how_it_ended(row)
         if row["state"] == "done" and row["warning"]:
             self._offer_to_delete(row)
