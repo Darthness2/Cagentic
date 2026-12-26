@@ -692,6 +692,51 @@ def test_a_waiting_message_goes_out_in_the_chat_that_was_left(gw, model) -> None
     assert gw._pending_context and "Chrome" not in model.asked[-1]
 
 
+def test_a_waiting_message_does_not_follow_a_reply_that_was_stopped(gw, model) -> None:
+    chat, page = gw.session["id"], send(gw, "tell me a story")
+    model.say("Once ")
+    until(lambda: page.text() == "Once ")
+    new_chat(gw)
+    ask(gw, "/api/abort", {"chat": chat})
+    page.ends()
+    late = {"message": "and then?", "chat": chat, "away": True, "reply": "the next one"}
+    status, answer = ask(gw, "/api/chat", late)
+    assert (status, answer["code"]) == (409, "held")
+    # It holds nothing up: the person can send it, under the same name.
+    model.say(None, "The end.", None)
+    page = send(gw, "and then?", chat=chat, reply="the next one")
+    page.ends()
+    assert saved(chat)[-2:] == ["and then?", "The end."]
+
+
+@pytest.mark.parametrize("done", [False, True])
+def test_two_windows_send_a_waiting_message_in_the_same_moment(
+    gw, model, monkeypatch, done
+) -> None:
+    # Neither knew of the other's when it looked, and the later one waited for the first to be
+    # answered and was answered as well.
+    claim, other = gw._claim, []
+
+    def overtaken(chat, *more):
+        monkeypatch.setattr(gw, "_claim", claim)
+        other.append(send(gw, "hello?", reply="one name"))
+        other[0].first("user")
+        if done:
+            model.say("Hi.", None)
+            other[0].ends()
+        return claim(chat, *more)
+
+    monkeypatch.setattr(gw, "_claim", overtaken)
+    page = send(gw, "hello?", reply="one name")
+    if not done:
+        page.first("user")
+        model.say("Hi.", None)
+    page.ends()
+    other[0].ends()
+    assert page.text() == other[0].text() == "Hi." and model.asked == ["hello?"]
+    until(lambda: not gw._turn_lock.locked())  # it is given back
+
+
 def test_a_window_says_which_chat_it_shows(gw, model, tmp_path) -> None:
     # With two windows, a reload came back with the other one's chat, and so did the meter, a file
     # that was added and the model that was chosen.

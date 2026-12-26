@@ -164,6 +164,8 @@ TITLE_PATIENCE = 5.0
 # And a routine for a model somebody is using to leave the memory.
 ROUTINE_PATIENCE = 2 * 3600.0
 
+# What a message gets that waited for a reply, in a chat that was left.
+NOT_ANSWERED = "The reply before this message was stopped or didn't work."
 # What Edit and Regenerate get for a message the page still shows and the chat no longer has.
 NOT_IN_CHAT = (
     "This message is no longer in the saved chat, so it can't be sent again. "
@@ -404,6 +406,14 @@ def _asked_so_far(messages: list[dict], reply: Reply) -> list[dict]:
         if after < len(visible) and (after or not reply.before):
             return messages[: visible[after] + 1]
     return [*messages, {"role": "user", "content": reply.message}]
+
+
+def _goes_on(messages: list[dict]) -> bool:
+    """Whether a message that waited for the last reply can follow it. It was written for a reply
+    that comes to its end, and not for one that was stopped or failed."""
+    last = messages[-1] if messages else {}
+    how = (last.get("ending") or {}).get("how")
+    return last.get("role") == "assistant" and how not in ("stopped", "failed")
 
 
 def _find_user_message(messages: list[dict], index: int, message_id: str = "") -> int | None:
@@ -1923,7 +1933,7 @@ class Gateway:
             if taken is not None:
                 if taken.deleted:
                     taken.lock.release()
-                    raise _Refused(409, _CHAT_GONE)
+                    raise _Refused(409, _CHAT_GONE, "gone")
                 return taken
             waited = time.monotonic() - began
             if waited > (timeout if chat.engine._abort_turn else 0 if chat.emit else 1):
@@ -1936,7 +1946,7 @@ class Gateway:
         with self._model_lock:
             with self._chat_lock:
                 if chat.deleted:
-                    raise _Refused(409, _CHAT_GONE)
+                    raise _Refused(409, _CHAT_GONE, "gone")
                 chat = self._chats.setdefault(chat.id, chat)
                 before, self._open = self._open, chat
             self.agent.client = self.agent.engine.client = chat.client
@@ -2790,7 +2800,7 @@ class Gateway:
         if chat is None and empty:
             chat = self._begin_chat(chat_id=chat_id)
         if chat is None:
-            raise _Refused(409, "This chat was deleted in another window.")
+            raise _Refused(409, "This chat was deleted in another window.", "gone")
         return chat
 
     def open_shown_chat(self, chat_id: str, empty: bool = False) -> _Chat:
@@ -6942,8 +6952,16 @@ class _Handler(BaseHTTPRequestHandler):
                 # optimistic user bubble and restore the draft instead of displaying a rejected
                 # message as sent.
                 chat = gw._claim(shown)
+                if name and gw.is_named(name):  # another window sent it in the same moment
+                    if chat is not None:
+                        chat.lock.release()
+                    self._sent_already(shown.id, name)
+                    return
                 if chat is None:
                     raise _Refused(409, STILL_WORKING, "busy")
+                if away and not _goes_on(chat.engine.messages):
+                    chat.lock.release()
+                    raise _Refused(409, NOT_ANSWERED, "held")
             # A client that cannot draw charts says so, and the model is never told they
             # exist. Absent means "can render them", so existing clients are unaffected.
             raw_panels = b.get("panels")

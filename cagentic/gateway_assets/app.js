@@ -1765,10 +1765,10 @@ function firstPull(){ return mb.pulls.find(p=>p.state==='running')||mb.pulls.fin
 function syncModelNeed(){
   input.placeholder=state.settings.model?'Ask Cagentic\u2026':mb.pulls.some(p=>p.state==='running')?'Write your first message\u2026':'Choose a model first';
 }
-// What was written before there was a model goes out now that there is one.
+// The next of the waiting messages: the reply it waited for is done, or there is a model now.
 function sendWaiting(){
-  if(!state.settings.model||state.busy||!_queue.length) return;
-  const q=unqueue(false); if(q) send(q.message,q.presentation);
+  if(!state.settings.model||!state.bootReady||state.busy||!_queue.length) return;
+  const q=unqueue(false); send(q.message,{...q.presentation,waited:true,reply:q.id});
 }
 
 // ---- RENDERING --------------------------------------------------------------
@@ -2787,9 +2787,9 @@ async function readSSE(response, onEvent){
 const newReplyId=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,12);
 // The page gets ready to draw the reply to the message in *row*: a new one, or *joined*, one that
 // was already being written when this chat was opened.
-function beginReply(row, joined){
+function beginReply(row, joined, name){
   resetLive(); live.userRow=row; live.chat=state.currentId; live.sending=!joined;
-  live.id=joined?joined.id:newReplyId(); live.old=joined?joined.events:0;
+  live.id=joined?joined.id:name||newReplyId(); live.old=joined?joined.events:0;
   live.began=Date.now()-(joined?joined.age:0);
   _eventAt=live.began; showThinking(); _eventAt=0;
   setBusy(true); compactOrb(true);
@@ -3862,7 +3862,43 @@ let _chatsTimer=0, _chatLeft=false;
 const goesOn=mark=>mark==='waiting'||mark==='answering';
 function watchChats(){
   clearTimeout(_chatsTimer);
-  if(_chatLeft||goesOn(markOf(state.chats))) _chatsTimer=setTimeout(lookAtChats,document.hidden?10000:1500);
+  if(_chatLeft||goesOn(markOf(state.chats))||waitingElsewhere().length) _chatsTimer=setTimeout(lookAtChats,document.hidden?10000:1500);
+}
+// A message waits for the reply before it in its own chat, also when that one has been left: it goes
+// out from here then. It used to be back in the box when the chat was opened again.
+function waitingElsewhere(){
+  return Object.entries(_drafts()).filter(([chat])=>chat!=='new'&&chat!==_draftKey)
+    .map(([chat,kept])=>({chat,...(_draftOf(kept).queue[0]||{held:true})})).filter(q=>!q.held);
+}
+const _goingOut=new Set();
+async function sendElsewhere(q){
+  const mine=_waitingOf(q), shown={chat:q.chat,empty:false};
+  if(!q.id||_goingOut.has(q.id)||[..._underway.values()].some(([at])=>at.chat===q.chat)) return;
+  _goingOut.add(q.id);
+  let res=null, no={}, refused='';
+  const ctrl=new AbortController();
+  try{
+    res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:mine.message,reply:q.id,chat:q.chat,away:true}),signal:ctrl.signal});
+    if(!res.ok) no=await res.json().catch(()=>({}));
+    // The reply goes on without a reader. Its first event says that the message was taken.
+    else await readSSE(res,ev=>{ if(ev.kind==='error'&&ev.data.refused) refused=ev.data.text; ctrl.abort(); });
+  }catch(e){}
+  _goingOut.delete(q.id); _chatLeft=true;
+  if(!res||no.code==='busy') return;
+  if(no.code==='held') changeWaiting(q,w=>({...w,held:true}));   // for the box, once the chat is opened
+  else if(no.code==='gone') forgetDraft(q.chat);
+  else if(res.status!==403){
+    changeWaiting(q,()=>null);
+    if(refused||(!res.ok&&no.code!=='sent')) await notSent(shown,mine.message,mine.presentation,refused||no.error||'');
+  }
+}
+// Only when the message was taken, or a page that is closed just then would lose it.
+function changeWaiting({chat,id},change){
+  if(chat===_draftKey){ _queue=_queue.filter(q=>q.id!==id||change(q)); saveDraft(); renderQueue(); syncHint(); return; }
+  const all=_drafts(), draft=_draftOf(all[chat]);
+  draft.queue=draft.queue.map(q=>q.id===id?change(q):q).filter(Boolean);
+  if(draft.text||draft.files.length||draft.queue.length) all[chat]=draft; else delete all[chat];
+  _keepDrafts(all);
 }
 async function lookAtChats(){
   _chatLeft=false;
@@ -3874,7 +3910,9 @@ async function lookAtChats(){
     const was=c.mark; c.mark=marks[c.id]||'';
     if(c.id!==state.currentId&&goesOn(was)&&!goesOn(c.mark)) changed=true;
   });
-  if(changed) await refreshChats(); else { paintMarks(); watchChats(); }
+  await Promise.all(waitingElsewhere().filter(q=>!goesOn(marks[q.chat])).map(sendElsewhere));
+  if(changed) await refreshChats(); else paintMarks();
+  watchChats();
 }
 // What is folded away stays so after a restart.
 let _folds='';
@@ -3941,7 +3979,7 @@ function saveDraft(){
     // A slash command is an action, not a thought to come back to.
     text:commandIn(input.value)?'':input.value, files:files(_attachments),
     // A message waiting for the reply to end has not been sent either: closing the window lost it.
-    queue:_queue.map(q=>({text:q.presentation.displayText||'',files:files(q.presentation.attachments)})),
+    queue:_queue.map(q=>({id:q.id,text:q.presentation.displayText||'',files:files(q.presentation.attachments)})),
   };
   if(draft.text.trim()||draft.files.length||draft.queue.length) all[_draftKey]=draft; else delete all[_draftKey];
   // Bounded: drafts for chats long gone must not pile up for ever.
@@ -3962,9 +4000,11 @@ function forgetDraft(key){ const all=_drafts(); delete all[key]; _keepDrafts(all
 function _keepDrafts(all){ try{ localStorage.setItem(DRAFTS_KEY,JSON.stringify(all)); }catch(e){} }
 function scheduleDraftSave(){ clearTimeout(_draftTimer); _draftTimer=setTimeout(saveDraft,300); }
 function clearDrafts(){ try{ localStorage.removeItem(DRAFTS_KEY); }catch(e){} }
+function _waitingOf({id,text,files}){ return {id:id||newReplyId(),message:withMentions(text,files),presentation:{displayText:text,attachments:files}}; }
+// Returns whether it is another one.
 function switchDraft(cur){
   const key=(cur.messages&&cur.messages.length)?cur.id:'new';
-  if(key===_draftKey) return;
+  if(key===_draftKey) return false;
   dropDictation();
   if(_draftKey) saveDraft();
   _draftKey=key;
@@ -3973,10 +4013,16 @@ function switchDraft(cur){
   // Attached files and waiting messages stay with the chat they were meant for. They used to stay
   // where they were, and went out in whichever chat was opened.
   _attachments=draft.files.map(a=>({...a,pending:false,error:null,thumb:null}));
-  _queue=draft.queue.map(q=>({message:withMentions(q.text,q.files),presentation:{displayText:q.text,attachments:q.files}})); _queueAt=null;
+  _queue=draft.queue.filter(q=>!cur.reply||q.id!==cur.reply.id).map(_waitingOf); _queueAt=null;
   renderAttachments(); renderQueue(); autoGrow();
-  // No reply left to wait for (it ended while the chat wasn't open): as after a stop.
-  if(!cur.reply&&!state.busy&&state.settings.model) unqueue(true);
+  return true;
+}
+// A chat is opened in which messages wait and no reply is being written: the next one goes out now, or
+// is back in the box when the reply before it was stopped or failed.
+function goOnWaiting(messages){
+  if(!_queue.length||!state.settings.model) return;
+  const last=messages[messages.length-1];
+  if(last&&last.role!=='user'&&!/stopped|failed/.test((last.ending||{}).how)) setTimeout(sendWaiting,0); else unqueue(true);
 }
 // After a reload the window shows the chat it was showing, also when another window has opened a
 // different one since. One that was just being opened is the one that was wanted.
@@ -4025,7 +4071,7 @@ function drawSaved(messages){
   endReply(); syncAnswered(); if(_stick) scrollDown(true);
 }
 function setCurrent(cur){
-  leaveReply(); switchDraft(cur);
+  leaveReply(); const other=switchDraft(cur);
   state.currentId=cur.id; state.startedIn=cur.project_id||'';
   adoptModel(cur.model);
   _userMsgIdx=0;
@@ -4034,14 +4080,14 @@ function setCurrent(cur){
   setOrbLabel(cur.title||'New Chat');
   clearLog();
   hideContextMeter();
-  if(!cur.messages||!cur.messages.length){ showEmpty(); compactOrb(false); return; }
+  if(!cur.messages||!cur.messages.length){ showEmpty(); compactOrb(false); if(other) goOnWaiting([]); return; }
   compactOrb(true);
   _stick=true;
   drawSaved(cur.messages);
   if(!cur.reply) offerOtherVersion([...getThread().querySelectorAll('.msg-row.user')].pop());
   scrollDown(true);
   refreshContextMeter();
-  if(cur.reply) joinReply(cur.reply);
+  if(cur.reply) joinReply(cur.reply); else if(other) goOnWaiting(cur.messages);
 }
 
 // ---- NETWORK ----------------------------------------------------------------
@@ -5236,12 +5282,8 @@ function finishTurn(announce=true, refresh=true){
   takeBackCursor();
   _abortCtrl=null;
   // `announce` is true only for a reply that completed normally.
-  const next=unqueue(!announce), chat=state.currentId;
-  if(next&&announce){
-    // Another chat can be opened first, and the message is for this one.
-    setTimeout(()=>{ if(chat===state.currentId) send(next.message,{...next.presentation,waited:true}); else giveBack({chat},next.message,next.presentation); },0);
-    return;
-  }
+  if(!announce) unqueue(true);
+  else if(_queue.length){ setTimeout(sendWaiting,0); return; }
   if(refresh) refreshChats();
 }
 let _abortCtrl=null;
@@ -5348,7 +5390,7 @@ async function send(text,presentation={}){
   // The first message gives a chat its id. What is typed from here on is filed under it: under
   // "new" it came back in the next new chat.
   if(_draftKey==='new') _draftKey=state.currentId;
-  const ctrl=beginReply(optimistic), mine=live;
+  const ctrl=beginReply(optimistic,null,presentation.reply), mine=live;
   let res=null, no={};
   _underway.set(mine.id,[shown,text,presentation]);
   try{
@@ -5365,7 +5407,8 @@ async function send(text,presentation={}){
     setConnectionState(res?'online':'offline'); clearThinking(); removeOptimisticTurn(optimistic);
     // Another window has asked something in this chat. Its reply is shown, and this message waits
     // for it like one that is sent while a reply is being written.
-    if(no.code==='busy'&&await reconcileCurrent()&&state.busy){ _queue.unshift({message:text,presentation}); saveDraft(); renderQueue(); syncHint(); return; }
+    if(no.code==='busy'&&await reconcileCurrent()&&state.busy){ _queue.unshift({id:mine.id,message:text,presentation}); saveDraft(); renderQueue(); syncHint(); return; }
+    if(no.code==='sent'&&await reconcileCurrent()) return;   // by another window, where it waited too
     restoreComposerDraft(text,presentation);
     if(!res||res.status!==403) addNote(why+' Your message was not sent. It is back in the box.',true);
     if(state.busy) finishTurn(false);
@@ -5596,7 +5639,8 @@ function autoGrow(){
 // is done. There used to be room for one: a second replaced the first without a word, and the only
 // way to change it was to cancel it. Stopping the reply, or a failed turn, sends nothing, since the
 // conversation didn't go the way the message assumed: the first goes back into the box and the rest
-// wait for the next reply.
+// wait for the next reply. Each has an `id`, which will be the name of its reply: two windows can
+// know of the same waiting message and both send it, and it is answered once.
 let _queue=[], _queueAt=null;   // _queueAt: the place of the one being edited in the box
 function renderQueue(){
   const box=$('#queueBox'); if(!box) return;
@@ -5623,7 +5667,7 @@ function fromComposer(){
   return {message:outgoing.message,presentation:{displayText:typed,attachments:outgoing.attachments}};
 }
 function enqueue(q){
-  _queue.splice(_queueAt==null?_queue.length:_queueAt,0,q); _queueAt=null;
+  _queue.splice(_queueAt==null?_queue.length:_queueAt,0,q); _queueAt=null; q.id=q.id||newReplyId();
   saveDraft(); renderQueue(); syncHint();
   const status=$('#responseStatus'); if(status) status.textContent='Message queued. '+$('#queueHead').textContent+'.';
 }
@@ -5652,7 +5696,7 @@ $('#queueList').addEventListener('click',e=>{
     return;
   }
   // Whatever is in the box takes the place of the one being edited, so neither is lost.
-  const mine=fromComposer(), [q]=_queue.splice(i,1,...(mine?[mine]:[]));
+  const mine=fromComposer(), [q]=_queue.splice(i,1,...(mine?[{...mine,id:newReplyId()}]:[]));
   _queueAt=mine?null:i;
   restoreComposerDraft(q.message,q.presentation); renderQueue(); syncHint();
   input.focus(); input.setSelectionRange(input.value.length,input.value.length);

@@ -20,6 +20,7 @@ from cagentic import gateway as gateway_module  # noqa: E402
 from cagentic import sessions  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
+from cagentic.ollama_client import OllamaError  # noqa: E402
 
 PORT = 18983
 
@@ -28,7 +29,8 @@ class Storyteller:
     """Writes the first half of an answer, and the second once the test lets it (`go`).
 
     A message with "write" in it asks for a file first, one with "ask" for a colour, one with "run"
-    for a command that takes a while, and one with "plan" for a yes to a plan."""
+    for a command that takes a while, and one with "plan" for a yes to a plan. One with "break" fails
+    after the first half."""
 
     host = "http://127.0.0.1:1"
 
@@ -77,6 +79,8 @@ class Storyteller:
             text = f"First of {said}. "
             yield "delta", text
             self.gate(said).wait(30)
+            if "break" in said:
+                raise OllamaError("model runner has unexpectedly stopped")
             yield "delta", "And the rest."
             text += "And the rest."
         message = {"role": "assistant", "content": text}
@@ -404,6 +408,98 @@ def test_a_message_waits_for_the_reply_another_window_asked_for(app, model, wind
     model.go("tale two")
     until(app.is_busy, False)
     assert [text for text in saved("tale one") if "First" not in text] == ["tale one", "tale two"]
+
+
+# -- messages that wait ------------------------------------------------------------------------
+
+
+def waits(page):
+    """The messages above the box."""
+    return page.locator(".queue-row .queue-text").all_inner_texts()
+
+
+def test_a_waiting_message_goes_out_while_another_chat_is_open(app, model, window):
+    page = window()
+    send(page, "tale one")
+    until(lambda: reply(page), "First of tale one.")
+    for text in ("tale two", "tale three"):
+        page.fill("#input", text)
+        page.press("#input", "Enter")
+    new_chat(page)
+    assert waits(page) == []  # they are for the other chat
+    open_chat(page, "tale one")
+    assert waits(page) == ["tale two", "tale three"]
+    new_chat(page)
+    for title in ("tale one", "tale two"):
+        model.go(title)
+    until(lambda: model.asked, ["tale one", "tale two", "tale three"])
+    open_chat(page, "tale one")
+    until(lambda: reply(page), "First of tale three.")
+    assert waits(page) == [] and page.input_value("#input") == ""
+    model.go("tale three")
+    until(app.is_busy, False)
+    assert [text for text in saved("tale one") if "First" not in text] == model.asked
+
+
+@pytest.mark.parametrize("how", ["stopped", "failed"])
+def test_a_waiting_message_is_back_in_the_box_after_a_reply_that_ended_badly(
+    app, model, window, how
+):
+    page = window()
+    title = "tale one" if how == "stopped" else "break off"
+    send(page, title)
+    until(lambda: reply(page), f"First of {title}.")
+    page.fill("#input", "tale two")
+    page.press("#input", "Enter")
+    new_chat(page)
+    if how == "stopped":  # in another window, or on a phone
+        app.abort_generation(sessions.list_all()[0]["id"])
+    else:
+        model.go(title)
+    until(lambda: mark(page, title), "New reply")
+    time.sleep(2)  # it is looked at once more
+    open_chat(page, title)
+    until(lambda: page.input_value("#input"), "tale two")
+    assert waits(page) == [] and model.asked == [title]
+
+
+def test_a_message_waits_while_no_window_is_open(app, model, window):
+    page = window()
+    send(page, "tale one")
+    until(lambda: reply(page), "First of tale one.")
+    page.fill("#input", "tale two")
+    page.press("#input", "Enter")
+    profile = page.context
+    page.close()
+    model.go("tale one")
+    until(app.is_busy, False)
+    page = profile.new_page()
+    page.goto(f"http://127.0.0.1:{app.port}/")
+    until(lambda: reply(page), "First of tale two.")
+    assert waits(page) == [] and page.input_value("#input") == ""
+
+
+def test_a_message_that_waits_in_two_windows_is_answered_once(app, model, window):
+    here = window()
+    send(here, "tale one")
+    until(lambda: reply(here), "First of tale one.")
+    here.fill("#input", "tale two")
+    here.press("#input", "Enter")
+    there, elsewhere = here.context.new_page(), here.context.new_page()
+    for page in (there, elsewhere):
+        page.goto(f"http://127.0.0.1:{app.port}/")
+        until(lambda page=page: waits(page), ["tale two"])
+    new_chat(elsewhere)
+    model.go("tale one")
+    for page in (here, there):
+        until(lambda page=page: reply(page), "First of tale two.")
+    model.go("tale two")
+    time.sleep(2)
+    until(app.is_busy, False)
+    assert model.asked == ["tale one", "tale two"]
+    for page in (here, there):
+        assert page.locator(".msg-row.user").count() == 2 and waits(page) == []
+        assert page.locator(".note-row").count() == 0 and page.input_value("#input") == ""
 
 
 # -- what the list says about the other chats --------------------------------------------------
