@@ -8207,7 +8207,7 @@ $('#slashMenu').addEventListener('mousedown',e=>{ const b=e.target.closest('.sla
 const mb={
   tab:'recommended', rec:null, group:null, query:{hf:'',library:'',installed:''}, sort:'trending', order:'new', results:[], selected:null,
   // How each search tab was left (see mbKeep), the search its results answer, and what is folded out.
-  kept:{}, shownFor:'', more:new Set(), lead:false,
+  kept:{}, shownFor:'', lent:{}, more:new Set(), lead:false,
   files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', askedAt:0, asleep:[], pulls:[], pollTimer:null,
   searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', settling:new Set(), deleting:new Set(),
   said:[], pressed:new Map(), stoppedAt:0, // the gateway's list of downloads, and what was pressed since (see mbPress)
@@ -8294,6 +8294,10 @@ function mbSelectTab(tab,{focus=true,go=''}={}){
   // It ran on whatever tab was open by then: Installed listed the Ollama library as its own. So did
   // one that was already asked, when its answer came.
   mbKeep(); mbStopSearch();
+  // One looks for a model in the other place next, and had to type its name again there. What was
+  // typed in a tab stays its own; words that came along are only lent to it. A link leads to one place.
+  const both=['hf','library'], typed=mb.query[mb.tab];
+  if(!go&&tab!==mb.tab&&both.includes(tab)&&both.includes(mb.tab)&&!mbRead(typed).hub&&(!mb.query[tab]||mb.query[tab]===mb.lent[tab])) mb.query[tab]=mb.lent[tab]=typed;
   const kept=go?null:mb.kept[tab];
   mb.tab=tab; mb.selected=null; mb.group=null; mb.error=''; mb.loading=false;
   mb.results=[]; mb.goTo=go; // what was found belongs to the tab it was found in
@@ -9211,7 +9215,7 @@ $('#mbSearch').addEventListener('input',e=>{
     const at=mbRead(v), home=at.hub?'hf':at.name&&/\bollama\b/i.test(v)?'library':mb.tab;
     if(home!==mb.tab){ mb.query[home]=v; mbSelectTab(home,{go:'paste'}); return; }
   }
-  mb.query[mb.tab]=v;
+  mb.query[mb.tab]=v; delete mb.lent[mb.tab];
   if(mb.tab==='installed'){ mbShowInstalled(); return; }
   mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail');
   clearTimeout(mb.searchTimer); mb.goTo='';

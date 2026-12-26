@@ -275,6 +275,37 @@ def test_a_search_typed_just_before_changing_tab_stays_in_its_own_tab(dialog: Di
     assert dialog.rows() == ["Llama 3.2 3B"]
 
 
+def test_the_words_go_along_to_the_other_search(dialog: Dialog) -> None:
+    """ "gpt-oss 120b" was typed under Hugging Face, and a look at Ollama's library for the same model
+    began with an empty box."""
+    page, box = dialog.page, dialog.page.locator("#mbSearch")
+
+    def words(tab: str) -> str:
+        page.click(f"#mbTab{tab}")
+        return box.input_value()
+
+    dialog.open("Hf")
+    box.fill("qwen3")
+    assert words("Lib") == "qwen3"
+    page.locator("#mbList .mb-row-title", has_text="Qwen3").wait_for()
+    # They are only lent: what is typed next goes along, too.
+    assert words("Hf") == "qwen3"
+    box.fill("gemma3")
+    assert words("Lib") == "gemma3"
+    page.locator("#mbList .mb-row-title", has_text="Gemma 3").wait_for()
+    # What was typed here belongs here, and the other tab keeps its own.
+    box.fill("gemma")
+    assert (words("Hf"), words("Lib"), words("Installed"), words("Lib")) == (
+        "gemma3",
+        "gemma",
+        "",
+        "gemma",
+    )
+    # A name that is looked for in one tab is no loan either.
+    page.evaluate("findModel('qwen3:8b')")
+    assert (box.input_value(), words("Hf"), words("Lib")) == ("qwen3:8b", "gemma3", "qwen3:8b")
+
+
 def test_an_answer_that_comes_while_somebody_types_is_not_kept_for_the_new_words(
     dialog: Dialog,
 ) -> None:
@@ -1403,7 +1434,7 @@ def test_a_search_comes_back_as_it_was_left(dialog: Dialog) -> None:
     asked = len([1 for path, _ in dialog.asked if path == SEARCH])
 
     dialog.page.click("#mbTabLib")
-    dialog.until(lambda: "Gemma 3" in dialog.rows(), "the library")
+    dialog.until(lambda: (LIBRARY, {"q": "tiny"}) in dialog.asked, "the library")
     dialog.page.keyboard.press("Escape")
     dialog.open("Hf")
     dialog.until(lambda: "Tiny" in dialog.rows(), "the same results")
