@@ -24,6 +24,7 @@ class Agent:
     # Called wherever a chat can be stored in the middle of a turn: once the message is in it, and
     # at each step, when every tool call has its result.
     on_step: Optional[Callable[["Agent"], None]] = None
+    answering = False  # until the turn is over and stored
 
     def __init__(
         self,
@@ -162,6 +163,7 @@ class Agent:
         # Asked between events below, and by the engine while the model is silent: Ctrl-C did
         # nothing until the first word, minutes away for a large model that is still loading.
         self.engine.stop_asked = interrupt_check
+        self.answering = True
         try:
             for msg in gen:
                 if msg.kind == "delta" or msg.data.get("delta"):
@@ -228,6 +230,7 @@ class Agent:
                     self.on_turn_complete(self)
                 except Exception:
                     pass
+            self.answering = False
         return rs.final_text
 
     def _say_unconfined(self, tool: str, rs: _RenderState) -> None:

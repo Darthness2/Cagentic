@@ -2961,6 +2961,39 @@ def _free_used_models(patience: float = 4.0) -> None:
     _side_by_side(free, patience)
 
 
+_console_handlers: list[Any] = []  # Windows calls them, and ctypes doesn't keep them alive
+
+
+def _when_window_closes(clean_up: Callable[[], None]) -> None:
+    """Have Windows wait for *clean_up* when the window this program runs in is closed.
+
+    It ends a program there about five seconds after telling it, or as soon as that returns.
+    Python's own handler returns at once and leaves a note for the main thread, which was never
+    read: the model stayed in memory, and a Magnitude started here ran on with nobody to stop it.
+    """
+    if os.name != "nt":
+        return  # a signal there, and the program decides when it ends
+    import ctypes
+
+    def told(event: int) -> int:
+        if event >= 2:  # closed, signed out, shut down; Ctrl-C and Ctrl-Break are handled elsewhere
+            clean_up()
+        return 0  # not the last word: the others are told, too
+
+    handler = getattr(ctypes, "WINFUNCTYPE")(ctypes.c_int, ctypes.c_uint)(told)
+    _console_handlers.append(handler)
+    getattr(ctypes, "windll").kernel32.SetConsoleCtrlHandler(handler, 1)
+
+
+def _window_closed(agent: Agent, shutdown: Callable[[], None]) -> None:
+    """What there is still time for: end the reply and its commands, and keep what there is."""
+    agent.engine.stop_asked = lambda: True
+    shutdown()
+    until = time.monotonic() + 2.0
+    while agent.answering and time.monotonic() < until:
+        time.sleep(0.02)
+
+
 def _run_runtime(args: RuntimeOptions) -> int:
     """Run chat, one-shot, or the desktop app's backend after Click has validated syntax."""
     clean_up: list[Callable[[], None]] = []
@@ -3290,6 +3323,8 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
             signal.signal(sig, _end)
         except (ValueError, OSError):
             logger.warning("could not install handler for %s", sig_name, exc_info=True)
+    if on_main_thread:
+        _when_window_closes(partial(_window_closed, agent, _shutdown))
 
     if desktop_mode:
         from .gateway import Gateway

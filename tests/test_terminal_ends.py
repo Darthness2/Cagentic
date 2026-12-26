@@ -149,6 +149,54 @@ def test_closing_the_window_ends_the_program(tmp_path):
         ollama.close()
 
 
+@pytest.fixture
+def console(monkeypatch):
+    """A Windows console; `console(event)` is what it does when that happens to its window."""
+    handlers = []
+    kernel32 = types.SimpleNamespace(
+        SetConsoleCtrlHandler=lambda handler, add: handlers.append(handler) or add
+    )
+    monkeypatch.setattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, raising=False)
+    monkeypatch.setattr(ctypes, "windll", types.SimpleNamespace(kernel32=kernel32), raising=False)
+
+    def happens(event: int) -> list[int]:
+        return [handler(event) for handler in handlers]
+
+    return happens
+
+
+def test_windows_waits_for_the_clean_up_when_the_window_is_closed(console, monkeypatch):
+    """It ends the program as soon as its handlers are done, and Python's own only took a note."""
+    done = []
+    with monkeypatch.context() as on_windows:
+        on_windows.setattr(cli.os, "name", "nt")
+        cli._when_window_closes(lambda: done.append("models freed"))
+    assert console(0) == [0] and console(1) == [0] and not done  # Ctrl-C and Ctrl-Break
+    assert console(2) == [0] and done == ["models freed"]
+
+
+def test_a_reply_is_kept_when_the_window_is_closed_on_windows(tmp_path):
+    agent = Agent(_Client(), "test-model", tmp_path)
+    writing = threading.Event()
+
+    def endless(*_args, **_kwargs):
+        yield "delta", "The first words"
+        writing.set()
+        while True:
+            time.sleep(0.01)
+            yield "delta", " and more"
+
+    agent.client.chat_stream_assembled = endless
+    kept = []
+    agent.on_turn_complete = lambda a: kept.append(a.messages[-1])
+    turn = threading.Thread(target=agent.turn, args=("write a lot",), daemon=True)
+    turn.start()
+    assert writing.wait(5)
+    cli._window_closed(agent, lambda: None)
+    assert not agent.answering
+    assert kept[0]["role"] == "assistant" and kept[0]["content"].startswith("The first words")
+
+
 @pytest.mark.parametrize("word", ["/exit", "/quit", "/bye", "/q", "exit", "Quit", ":q", "exit()"])
 def test_what_people_type_to_leave_leaves(agent, monkeypatch, word):
     piped(monkeypatch, f"{word}\nnot asked any more\n".encode())
