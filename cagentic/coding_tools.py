@@ -15,8 +15,9 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import textwrap
 import uuid
-from typing import Any
+from typing import Any, Callable
 
 from .tools import (
     _EDIT_NOT_FOUND,
@@ -667,45 +668,52 @@ def t_agent_call(args: dict, ctx: ToolContext) -> str:
     engine = getattr(ctx, "engine", None)
     if engine is None:
         return "ERROR: engine not available for sub-agent"
-    from .subagent import fork_subagent
-
-    prompt = args["prompt"]
-    model = args.get("model")
     try:
         groups = _requested_groups(args)
     except UnknownToolGroup as exc:
         return f"ERROR: {exc}"
+    from .subagent import why_no_helper
 
-    # What the child did, not just what it concluded. A sub-agent used to report
-    # a paragraph of prose with no way to tell whether it had read the right
-    # files, run anything, or simply made the answer up.
-    trace: list[str] = []
+    if why := why_no_helper(engine.state, groups):
+        return f"ERROR: {why}"
+    # It ran on to its own end after Stop, and the chat took no message until then.
+    stopping = getattr(engine, "stopping", None)
+    return _helper_result(engine, args, groups, ctx.progress or (lambda _: None), stopping)
 
-    def _watch(kind: str, data: dict) -> None:
-        if kind != "tool_call":
-            return
-        summary = str(data.get("summary") or "").strip()
-        label = str(data.get("label") or data.get("name") or "").strip()
-        trace.append(f"  {label}  {summary}".rstrip())
+
+def _helper_result(
+    engine, args: dict, groups: set[str] | None, say: Callable[[str], None], stop_asked=None
+) -> str:
+    """Have a helper do the job, and what its chat reads about it. *say* hears of every step.
+
+    What the child did, not just what it concluded. A sub-agent used to report
+    a paragraph of prose with no way to tell whether it had read the right
+    files, run anything, or simply made the answer up.
+    """
+    from .subagent import Trace, fork_subagent
+
+    trace = Trace()
+
+    def follow(kind: str, data: dict) -> None:
+        before = trace.now
+        trace.note(kind, data)
+        if trace.now != before:
+            say(textwrap.shorten(trace.now, 100, placeholder="\u2026"))
 
     answer = fork_subagent(
         engine,
-        prompt,
-        model=model,
+        args["prompt"],
+        model=args.get("model"),
         title=args.get("title", "subagent"),
         tool_groups=groups,
-        on_event=_watch,
-        # It ran on to its own end after Stop, and the chat took no message until then.
-        stop_asked=getattr(engine, "stopping", None),
+        on_event=follow,
+        stop_asked=stop_asked,
     )
-    parts = [f"[sub-agent answer]\n{answer}"]
-    if trace:
-        shown = trace[:20]
-        more = len(trace) - len(shown)
-        parts.append(
-            "\n[what it did]\n" + "\n".join(shown) + (f"\n  … {more} more" if more > 0 else "")
-        )
-    return _truncate("\n".join(parts))
+    if not answer.startswith("ERROR: "):
+        # A line of its own, because an answer can begin in any way, also with "ERROR".
+        answer = f"OK: the helper's answer:\n{answer}"
+    did = str(trace)
+    return _truncate(answer) + (f"\n\n{did}" if did else "")
 
 
 def t_agent_call_async(args: dict, ctx: ToolContext) -> str:
@@ -713,20 +721,26 @@ def t_agent_call_async(args: dict, ctx: ToolContext) -> str:
     bg = getattr(ctx, "background", None)
     if engine is None or bg is None:
         return "ERROR: engine/background not available"
-    from .subagent import fork_subagent
+    from .engine import _summarize_args
+    from .subagent import why_no_helper
 
-    prompt = args["prompt"]
-    model = args.get("model")
     try:
         groups = _requested_groups(args)
     except UnknownToolGroup as exc:
         return f"ERROR: {exc}"
+    if why := why_no_helper(engine.state, groups):
+        return f"ERROR: {why}"
 
-    def _run(p):
-        return fork_subagent(engine, p, model=model, tool_groups=groups)
-
-    job_id = bg.submit_dream(prompt, _run, chat=getattr(engine, "session_id", None) or "")
-    return f"OK: dream {job_id} dispatched (will surface on completion)"
+    job_id = bg.submit_dream(
+        args["prompt"],
+        lambda job: _helper_result(engine, args, groups, job.say),
+        chat=getattr(engine, "session_id", None) or "",
+        title=_summarize_args("agent_call_async", args),
+    )
+    return (
+        f"OK: a helper has started on it in the background ({job_id}). Its answer comes to this "
+        "chat by itself when it is done, and the user sees it here too. Don't wait for it."
+    )
 
 
 # ============================================================================
@@ -1120,32 +1134,30 @@ CODING_TOOL_SCHEMAS = [
         "function": {
             "name": "agent_call",
             "description": (
-                "Fork a sub-agent on a FRESH conversation to handle a focused subtask "
-                "(e.g. 'find every file that imports requests and summarize'). Returns "
-                "its answer plus a short trace of what it actually did. Inherits "
-                "workspace, tokens and every restriction you are under, but its "
-                "messages are isolated so the main context stays clean. Pass `tools` "
-                "to narrow what it may use; several read-only sub-agents issued "
-                "together run in parallel."
+                "Hand a helper a job that means reading a lot, and get its answer. It sees "
+                "nothing of this chat, so `prompt` says everything. It can look things up, but "
+                "not ask the user or change what needs their approval. Several that only use the "
+                "web work side by side."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string"},
-                    "model": {
+                    "prompt": {
                         "type": "string",
-                        "description": "Only when the user names one. Default: same as parent.",
+                        "description": "The whole job, with the paths, names and addresses it needs.",
                     },
-                    "title": {"type": "string"},
+                    "title": {
+                        "type": "string",
+                        "description": "The job in a few words, for the user.",
+                    },
                     "tools": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": (
-                            "Tool groups the sub-agent may use, e.g. ['files','web']. "
-                            "Default: whatever you have. Narrowing to groups whose tools are "
-                            "all read-only (web, interaction, widgets) also lets several run "
-                            "at once, since none of them can change anything."
-                        ),
+                        "description": "Only these kinds of tools, e.g. ['files', 'web'].",
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Only when the user names one.",
                     },
                 },
                 "required": ["prompt"],
@@ -1156,13 +1168,21 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "agent_call_async",
-            "description": "Like agent_call but runs in the background; result is auto-injected on completion. Useful for long research while you keep working.",
+            "description": (
+                "The same as agent_call, in the background: this chat goes on, the user is told "
+                "when it is done, and you get its answer with their next message. For when they "
+                "ask for that."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string"},
-                    "model": {"type": "string"},
+                    "title": {
+                        "type": "string",
+                        "description": "The job in a few words, for the user.",
+                    },
                     "tools": {"type": "array", "items": {"type": "string"}},
+                    "model": {"type": "string"},
                 },
                 "required": ["prompt"],
             },

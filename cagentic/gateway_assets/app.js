@@ -683,7 +683,7 @@ function setEmptyMode(empty){
   if(starter) starter.classList.toggle('hidden',!empty);
   if(!empty&&list) list.innerHTML='';
 }
-function clearLog(){ log.innerHTML=''; _stick=true; _asked=_glide.to=null; setEmptyMode(false); }
+function clearLog(){ log.innerHTML=''; _stick=true; _asked=_glide.to=null; beside.told.clear(); setEmptyMode(false); }
 // How full the model's context window is: a small ring under the composer that opens a
 // breakdown. It stays for as long as the chat is open. It used to exist only while a reply
 // streamed, then turned into two unlabelled numbers and vanished, so the one moment you
@@ -2275,7 +2275,7 @@ function addToolRow(t){
     (t.summary?'<span class="tsum'+(/command|files$/.test((t.did||[])[0])?' code':'')+'" title="'+esc(t.summary)+'">'+esc(aboutStep(t))+'</span>':'')+
     '<span class="tres"></span></div>';
   activity.querySelector('.tool-list').appendChild(row);
-  live.toolRows.set(t.id||row,row);
+  live.toolRows.set(t.id||row,row); if(t.job) beside.told.add(t.job);
   syncToolActivity(activity); scrollDown(); return row;
 }
 // Results arrive with the id of their call. The page used to keep only the last row it had
@@ -3179,8 +3179,10 @@ function paintWait(){
   }
   row.querySelector('.thinking-timer').textContent=left?'in '+fmtSeconds(left*1000):seconds<1?'':fmtSeconds(Math.floor(seconds)*1000)+(usual>seconds?' of about '+fmtSeconds(usual*1000):'');
   // What a step is about: "Running a command", then the command.
-  const about=row.querySelector('.thinking-about'), what=wait.phase==='tool'?toolNow()?.querySelector('.tsum')?.textContent||'':'';
+  const tool=wait.phase==='tool'&&toolNow(), about=row.querySelector('.thinking-about'), at=row.querySelector('.thinking-at');
+  const what=tool&&tool.querySelector('.tsum')?.textContent||'', step=tool&&tool._at?'\u00b7 '+tool._at:'';
   if(about.textContent!==what) about.textContent=what;
+  if(at.textContent!==step) at.textContent=step;
   const hint=row.querySelector('.thinking-hint'), more=waitHint(seconds);
   if(hint.textContent!==more){ hint.textContent=more; if(more) scrollDown(); }
 }
@@ -3226,7 +3228,7 @@ function statusLine(){
     t.setAttribute('role','status'); t.setAttribute('aria-live','polite');
     // Before the first word it is where the reply will be: the mark, what is happening, for how
     // long, and, once it takes a while, one line on why.
-    t.innerHTML=avatarHTML()+'<span class="thinking-text"><span class="thinking-main"><span class="thinking-label"></span><span class="thinking-about"></span><span class="thinking-timer" aria-hidden="true"></span></span><span class="thinking-hint"></span></span>';
+    t.innerHTML=avatarHTML()+'<span class="thinking-text"><span class="thinking-main"><span class="thinking-label"></span><span class="thinking-about"></span><span class="thinking-at"></span><span class="thinking-timer" aria-hidden="true"></span></span><span class="thinking-hint"></span></span>';
   }
   keepThinkingLast(); clearInterval(wait.timer); wait.timer=setInterval(paintWait,250);
 }
@@ -3320,6 +3322,10 @@ function handle(ev){
   } else if(k==='tool_result'){
     const row=toolRowFor(d); if(row) finishToolRow(row,d);
     if(state.busy) showStatus(toolNow()?'tool':'thinking');
+    if(/_async$/.test(d.name)) lookBeside();
+  } else if(k==='tool_progress'){
+    // "Asking a helper" stood there for minutes, and nothing said whether it got anywhere.
+    const row=live.toolRows.get(d.id); if(row){ row._at=d.text; if(live.thinking) paintWait(); }
   } else if(k==='permission'){ if('answer' in d) addPart(planCard(d.plan,d.answer==='yes')); else showPermission(d);
   } else if(k==='question'){ showQuestion(d,'answer' in d);
   } else if(k==='context'){
@@ -4043,7 +4049,7 @@ function renderSessions(){
 // A reply goes on when its chat is left. The list says in which chat one is being written, which one
 // waits for the person, and where one has come that nobody has seen yet. Of several chats that are
 // folded away, the row over them says what needs the person most.
-const MARKS={waiting:'Waiting for you',answering:'Writing a reply',new:'New reply'};
+const MARKS={waiting:'Waiting for you',answering:'Writing a reply',new:'New reply',helping:'A helper is at work'};
 function markOf(chats){ return Object.keys(MARKS).find(m=>chats.some(c=>c.mark===m&&c.id!==state.currentId))||''; }
 function setMark(button,mark){
   const old=button.parentElement.querySelector(':scope > .chat-mark');
@@ -4074,10 +4080,10 @@ function paintMarks(){
 }
 // One small request for all of them, and only while something goes on in one that isn't shown.
 let _chatsTimer=0, _chatLeft=false;
-const goesOn=mark=>mark==='waiting'||mark==='answering';
+const goesOn=mark=>mark==='waiting'||mark==='answering', turns=mark=>goesOn(mark)||mark==='helping';
 function watchChats(){
   clearTimeout(_chatsTimer);
-  if(_chatLeft||goesOn(markOf(state.chats))||waitingElsewhere().length) _chatsTimer=setTimeout(lookAtChats,document.hidden?10000:1500);
+  if(_chatLeft||state.chats.some(c=>c.id!==state.currentId&&turns(c.mark))||waitingElsewhere().length) _chatsTimer=setTimeout(lookAtChats,document.hidden?10000:1500);
 }
 // A message waits for the reply before it in its own chat, also when that one has been left: it goes
 // out from here then. It used to be back in the box when the chat was opened again.
@@ -4123,7 +4129,7 @@ async function lookAtChats(){
   let changed=Object.keys(marks).some(id=>id!==state.currentId&&goesOn(marks[id])&&!state.chats.some(c=>c.id===id));
   state.chats.forEach(c=>{
     const was=c.mark; c.mark=marks[c.id]||'';
-    if(c.id!==state.currentId&&goesOn(was)&&!goesOn(c.mark)) changed=true;
+    if(c.id!==state.currentId&&was!==c.mark&&turns(was)&&!goesOn(c.mark)) changed=true;
   });
   await Promise.all(waitingElsewhere().filter(q=>!goesOn(marks[q.chat])).map(sendElsewhere));
   if(changed) await refreshChats(); else paintMarks();
@@ -4264,9 +4270,11 @@ function drawSaved(messages){
       if(m.summary_above) markSummary(row);
       if(m.note) addNote(m.note,{once:true});
     } else {
+      // What has ended in the background between two replies is no part of the one before it.
+      if(m.apart) endReply();
       liveThinking({text:(m.thinking||[]).join('\n\n'),ms:m.thinking_ms});
       addPlanBlock(m.plan,true);
-      if(m.content) showAnswer(m.content);
+      if(m.content&&!m.apart) showAnswer(m.content);
       // Chats from before the results were kept have only the names of their tools.
       const tools=m.tool_details||(m.tools||[]).map(t=>typeof t==='string'?{name:t,ok:true}:t);
       tools.forEach(t=>{
@@ -4276,6 +4284,7 @@ function drawSaved(messages){
         if(t.plan) addPart(planCard(t.plan.text,t.plan.approved));
         if(t.widget) renderWidget(t.widget);
       });
+      if(m.apart){ if(m.content) showAnswer(m.content); live.row.classList.add('apart'); endReply(); }
     }
     (m.notes||[]).forEach(n=>addNote(n.text,{once:true}));
     addEnding(m.ending);
@@ -4294,7 +4303,7 @@ function setCurrent(cur){
   setConversationTitle(cur.title);
   const s=$('#jSession'); if(s) s.textContent=(cur.id||'--------').slice(0,8).toUpperCase();
   setOrbLabel(cur.title||'New Chat');
-  clearLog();
+  clearLog(); lookBeside();
   hideContextMeter();
   if(!cur.messages||!cur.messages.length){ showEmpty(); compactOrb(false); if(other) goOnWaiting([]); return; }
   compactOrb(true);
@@ -5461,6 +5470,58 @@ $('#noticeList').addEventListener('click',e=>{
 document.addEventListener('click',e=>{ if(!e.target.closest('#noticeWrap,#appToast')) closeNotices(); });
 document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&state.bootReady) lookAtNotices(); });
 
+// ---- IN THE BACKGROUND ------------------------------------------------------
+/* What this chat has running beside the conversation: a helper, or a command such as a server. It was
+   nowhere to be seen, so nobody knew why the computer was busy, or could end it. And what a helper had
+   found was only there after the next message. */
+const beside={timer:0,seq:0,chat:'',busy:false,jobs:'',told:new Set()};
+async function lookBeside(answer){
+  clearTimeout(beside.timer); const seq=++beside.seq, chat=state.currentId;
+  if(chat!==beside.chat){
+    // From here on the bell says how the work in the chat before this one ends.
+    if(beside.busy) lookAtNotices();
+    beside.chat=chat; beside.busy=false; paintBeside([]);
+  }
+  const looking=!document.hidden&&document.hasFocus(); let r;
+  try{ r=await (answer||api('/api/background?chat='+encodeURIComponent(chat)+(looking?'&looking=1':''))); }
+  catch(e){ if(answer) toast(e.message||'That didn\u2019t work. Try again.',true); r=null; }
+  if(seq!==beside.seq||chat!==state.currentId) return;
+  if(r){
+    paintBeside(r.running); beside.busy=!!r.running.length||r.more;
+    // The bell has nothing to say any more about what is on the screen now.
+    if(looking&&(notices.items||[]).some(n=>n.kind==='background'&&n.chat===chat)) lookAtNotices();
+    // Not into the middle of a reply: its end looks again.
+    const news=state.busy?[]:r.ended.filter(m=>!beside.told.has(m.tool_details[0].job));
+    if(news.length){
+      drawSaved(news); scrollDown(); refreshContextMeter(); refreshChats();
+      $('#responseStatus').textContent=news.map(m=>m.tool_details[0].step+': '+m.tool_details[0].summary).join('. ');
+    }
+  }
+  if(beside.busy) beside.timer=setTimeout(lookBeside,2000);
+}
+function paintBeside(jobs){
+  const box=$('#besideBox'), list=$('#besideList'), now=jobs.map(j=>j.id).join();
+  box.classList.toggle('hidden',!jobs.length);
+  // Only what changes is written again: the Stop button under the pointer would be a new one each time.
+  if(now!==beside.jobs){
+    beside.jobs=now;
+    list.innerHTML=jobs.map(j=>'<li class="queue-row" data-job="'+esc(j.id)+'"><span class="tool-spin" aria-hidden="true"></span><span class="queue-text" title="'+esc(j.title)+'">'+esc(j.title)+'<span class="queue-now"></span></span><span class="queue-files"></span>'+
+      '<button class="icon-btn sm" type="button" title="Stop" aria-label="Stop: '+esc(j.title)+'"><svg class="ico" aria-hidden="true"><use href="#i-stop"/></svg></button></li>').join('');
+  }
+  jobs.forEach((j,i)=>{
+    const row=list.children[i];
+    row.querySelector('.queue-files').textContent=fmtSeconds(j.seconds*1000);
+    row.querySelector('.queue-now').textContent=j.now||'';
+  });
+}
+$('#besideList').addEventListener('click',e=>{
+  const b=e.target.closest('button'); if(!b||b.disabled) return;
+  b.disabled=true; lookBeside(api('/api/background',{stop:b.closest('li').dataset.job,chat:state.currentId}));
+  input.focus({preventScroll:true});
+});
+// Somebody who comes back to the window has seen it now, and then the bell needn't say it.
+window.addEventListener('focus',()=>{ if(state.bootReady) lookBeside(); });
+
 // ---- DRAWER / MODAL ---------------------------------------------------------
 const SIDEBAR_MEDIA=window.matchMedia('(min-width: 901px)');
 let _sidebarCollapsed=false;
@@ -5576,6 +5637,7 @@ function finishTurn(announce=true, refresh=true){
   settleStaleTurnUI(); _warmed='';
   // What is said from here on is not part of this reply.
   setBusy(false); resetLive(); refreshContextMeter();
+  if(beside.busy) lookBeside();
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
   else if(status) status.textContent='';

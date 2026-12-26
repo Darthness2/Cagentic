@@ -20,9 +20,17 @@ from pathlib import Path
 
 import pytest
 
+from cagentic import ui
+from cagentic.agent import _RenderState, render_event
 from cagentic.coding_tools import _requested_groups
-from cagentic.engine import QueryEngine, StreamingToolExecutor, _call_is_concurrent_safe
-from cagentic.permissions import auto_deny_resolver
+from cagentic.engine import (
+    Message,
+    QueryEngine,
+    StreamingToolExecutor,
+    _call_is_concurrent_safe,
+)
+from cagentic.ollama_client import OllamaError
+from cagentic.permissions import auto_deny_resolver, describe_request
 from cagentic.providers import parse_model
 from cagentic.state import AppState
 from cagentic.subagent import (
@@ -78,10 +86,8 @@ def results(events):
 def test_the_answer_carries_a_trace_of_what_it_did(executor):
     events = list(executor.execute([("agent_call", {"prompt": "look"}, "tool")]))
     body = results(events)[0].data["result"]
-    assert "[sub-agent answer]" in body
-    assert "done reading" in body
-    assert "[what it did]" in body
-    assert "Read file" in body, "the trace uses the human label, like every other renderer"
+    assert body.startswith("OK: the helper's answer:\ndone reading\n")
+    assert "[What the helper did]\nRead f0.txt" in body, "the words every other renderer has"
 
 
 def test_a_child_that_used_no_tools_gets_no_trace_section(workspace):
@@ -98,8 +104,146 @@ def test_a_child_that_used_no_tools_gets_no_trace_section(workspace):
     body = results(list(ex.execute([("agent_call", {"prompt": "think"}, "tool")])))[0].data[
         "result"
     ]
-    assert "just an opinion" in body
-    assert "[what it did]" not in body
+    assert body == "OK: the helper's answer:\njust an opinion"
+
+
+class Scripted:
+    """A model whose replies are given one after the other: a text, the tools it calls, or an
+    error to raise."""
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+
+    def chat(self, *_a, **_k):
+        reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+        if isinstance(reply, Exception):
+            raise reply
+        if isinstance(reply, str):
+            return {"content": reply}
+        calls = [{"function": {"name": name, "arguments": args}} for name, args in reply]
+        return {"content": "", "tool_calls": calls}
+
+    chat_stream_assembled = chat
+
+
+def ask_a_helper(workspace: Path, *replies, **state) -> dict:
+    """The step of a chat whose helper has these replies."""
+    state = AppState(workspace=workspace, home=workspace, **state)
+    parent = QueryEngine(client=Scripted(*replies), state=state, model="test", config={})
+    state.permissions["agent_call"] = "always"
+    ex = StreamingToolExecutor(state=state, resolver=auto_deny_resolver, engine=parent)
+    [step] = results(list(ex.execute([("agent_call", {"prompt": "look"}, "tool")])))
+    return step.data
+
+
+def test_a_helper_that_failed_is_a_step_that_failed(workspace):
+    """Its error came back as "[sub-agent answer] sub-agent error: ...": a step that had worked,
+    and a model that told the person so."""
+    error = "Ollama couldn't load this model: llama runner process has terminated. Try another."
+    step = ask_a_helper(workspace, [("read_file", {"path": "f0.txt"})], OllamaError(error))
+    assert step["ok"] is False and step["went"] == "bad"
+    assert step["result"].startswith("ERROR: the helper ended without an answer: Ollama couldn't")
+    assert step["outcome"] == (
+        "Ollama couldn't load this model: llama runner process has terminated"
+    )
+    assert step["body"]["note"].startswith("What it did:\nRead f0.txt")
+
+
+def test_a_helper_that_said_nothing_has_no_answer(workspace):
+    step = ask_a_helper(workspace, "")
+    assert step["ok"] is False
+    assert step["result"].startswith("ERROR: the helper ended without an answer: ")
+
+
+def test_an_answer_may_begin_like_an_error(workspace):
+    step = ask_a_helper(workspace, "ERROR 1042 is in the log three times.")
+    assert step["ok"] is True
+    assert step["body"]["text"] == "ERROR 1042 is in the log three times."
+
+
+def test_what_a_helper_was_not_allowed_to_do_was_not_done(workspace, capsys):
+    """The list of what it did said "Wrote file  out.txt". There was no such file."""
+    writes = ("write_file", {"path": "out.txt", "content": "x"})
+    step = ask_a_helper(workspace, [writes], "I could not save it.")
+    assert not (workspace / "out.txt").exists()
+    undone = "Not done: write a file out.txt. Nobody could be asked for a yes."
+    assert f"[What the helper did]\n{undone}\n[A helper can't ask" in step["result"]
+    assert step["outcome"] == "1 step not done"
+    assert step["body"] == {
+        "prose": True,
+        "text": "I could not save it.",
+        "note": f"What it did:\n{undone}",
+    }
+    render_event(Message("tool_result", step), _RenderState())
+    row = "✓ Asked a helper  1 step not done · I could not save it.\n"
+    assert capsys.readouterr().out.endswith(row)  # not "· 3 more lines", which are its steps
+
+
+def test_who_waits_for_a_helper_hears_what_it_is_at(workspace):
+    """The line said "Asking a helper" for minutes, and never whether it got anywhere."""
+    looks = [("list_dir", {}), ("read_file", {"path": "f0.txt"}), ("grep", {"pattern": "zebra"})]
+    writes = ("write_file", {"path": "a.txt", "content": "x"})
+    client = Scripted(*[[call] for call in (*looks, writes)], "Found it.")
+    state = AppState(workspace=workspace, home=workspace, permissions={"agent_call": "always"})
+    parent = QueryEngine(client=client, state=state, model="test", config={})
+    ex = StreamingToolExecutor(state=state, resolver=auto_deny_resolver, engine=parent)
+    heard = []
+    ex.progress = lambda call_id, text: heard.append((call_id, text))
+    events = list(ex.execute([("agent_call", {"prompt": "look"}, "tool")]))
+    assert {call_id for call_id, _ in heard} == {results(events)[0].data["id"]}
+    assert [text for _, text in heard] == [
+        "Looking in a folder",
+        f"Looked in {workspace.name}, 3 items",
+        "Reading a file: f0.txt",
+        "Read f0.txt, 1 line",
+        "Searching in files: zebra",
+        "Searched for zebra. Nothing found.",
+        "Writing a file: a.txt",
+        "Not done: write a file a.txt. Nobody could be asked for a yes.",
+    ]
+
+
+def test_a_helper_does_not_write_into_the_terminal_itself(workspace, monkeypatch):
+    """Its "thinking..." stood over the reply of its chat, and over the prompt after that."""
+    shown = []
+
+    class Watched(list):
+        def append(self, spinner):
+            shown.append(spinner.label)
+            super().append(spinner)
+
+    monkeypatch.setattr(ui, "motion_enabled", lambda: True)
+    monkeypatch.setattr(ui, "_active_spinners", Watched())
+    ask_a_helper(workspace, [("read_file", {"path": "f0.txt"})], "Found it.")
+    assert shown == ["Asking a helper  look"]
+
+
+def test_a_long_list_of_steps_keeps_what_was_not_done(workspace):
+    reads = [("read_file", {"path": f"f{i % 3}.txt", "start_line": i}) for i in range(1, 30)]
+    writes = ("write_file", {"path": "out.txt", "content": "x"})
+    told = ask_a_helper(workspace, [*reads, writes], "Read them.")["result"].splitlines()
+    assert "Not done: write a file out.txt. Nobody could be asked for a yes." in told
+    assert "\u2026 and 10 more steps" in told
+
+
+def test_the_end_of_a_helper_is_not_the_end_of_the_reply(workspace, monkeypatch):
+    """A Stop hook, a sound when the reply is there, went off for every helper on the way."""
+    ended = []
+    monkeypatch.setattr("cagentic.engine.hooks.emit", lambda event, *_: ended.append(event))
+    state = AppState(workspace=workspace, home=workspace, permissions={"agent_call": "always"})
+    call = ("agent_call", {"prompt": "look"})
+    client = Scripted([call], "Found it.", "Here it is.")
+    chat = QueryEngine(client, state, "test", config={}, stream=False)
+    list(chat.submit_message("Have a helper look"))
+    assert chat.messages[-1]["content"] == "Here it is."
+    assert ended.count("Stop") == 1
+
+
+def test_the_approval_shows_the_job_and_nothing_else():
+    job = {"prompt": "Read a.txt and say\nwhat is wrong.", "title": "Check", "tools": ["files"]}
+    for tool in ("agent_call", "agent_call_async"):
+        assert describe_request(tool, job) == job["prompt"]
+        assert "model: openai:gpt-5" in describe_request(tool, {**job, "model": "openai:gpt-5"})
 
 
 # ------------------------------------------------- what it may touch --

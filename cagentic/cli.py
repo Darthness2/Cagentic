@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 from . import (
     __version__,
+    background,
     command_utils,
     config,
     mcp_config,
@@ -903,6 +904,7 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
     from .agent import _RenderState, render_event
     from .engine import Message, _extract_plan, _summarize_args, _tidy_calls
     from .services.compact import is_turn_start
+    from .steps import reported, told
     from .tool_labels import label_pair, permission_label
 
     convo = [m for m in messages if m.get("role") != "system"]
@@ -923,6 +925,9 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
         if role == "user" and is_turn_start(m):
             shown, calls = _RenderState(), []
             _show_question(_typed(m))
+        elif role == "user" and m.get("_job"):
+            for kind in ("tool_call", "tool_result"):
+                render_event(Message(kind, reported(m)), shown)
         elif role == "assistant":
             steps, content = _extract_plan(content)
             if steps:
@@ -956,6 +961,7 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
                 "result": content,
                 "first_line": content.split("\n", 1)[0],
                 "ok": not content.startswith("ERROR"),
+                **told(answered["name"], answered["args"], content, answered["summary"]),
             }
             render_event(Message("tool_result", result), shown)
     last = convo[-1]
@@ -3210,6 +3216,8 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         permission_rules=copy.deepcopy(config.get_value(cfg, "permissions", {}) or {}),
     )
     _apply_automation_options(agent, args)
+    if not args.dry_run:
+        background.catch_up()
     resumed_session = _resume_session(agent, args)
     if args.resume_id and resumed_session is None:
         return 1  # it used to answer in an empty chat instead
@@ -3297,6 +3305,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         steps: dict[str, Callable[[], Any] | None] = {
             "models": None if args.dry_run else _free_used_models,
             "replies": getattr(gateway, "end_replies", None),
+            "work in the background": None if gateway else background.close_all,
             "gateway": getattr(gateway, "stop", None),  # it ends our Magnitude, too
             "downloads": terminal_models.close,
             "Magnitude": None if gateway else magnitude.engine.stop,

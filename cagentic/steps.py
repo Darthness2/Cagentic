@@ -17,7 +17,7 @@ from typing import Any
 
 from . import diff, open_file
 from .permissions import EDIT_TOOLS, SHELL_TOOLS
-from .tool_labels import step_name
+from .tool_labels import COMMAND_ENDED, HELPER_ENDED, HELPER_UNFINISHED, step_name
 
 # Characters of one step that the page gets. The tools cut their own answers at about as many.
 LIMIT = 16_000
@@ -68,6 +68,8 @@ _NOT_RUN: tuple[tuple[str, str], ...] = (
     (r"denied by the user, who said never|permission cache: never", "You said never for this tool"),
     (r"user denied|denied by the user|the user did not approve", "You said no"),
     (r"not approved, because nobody answered", "Nobody answered in time"),
+    (r"not approved, because nobody can be asked", "Nobody could be asked for a yes"),
+    (r"this is not one of the tools you were given", "It wasn\u2019t given this tool"),
     (r"(?:not finished, because )?the reply was stopped", "Stopped"),
     (r"plan mode is on", "Plan mode is on"),
     (r"dry run is on", "Dry run is on"),
@@ -80,6 +82,11 @@ _NOT_RUN: tuple[tuple[str, str], ...] = (
 STOPPED = "not finished, because the reply was stopped."
 
 _SPEAKS = ("mcp_", "calendar_connection_", "email_connection_")
+# Stands between a helper's answer and what it did, in the result of `agent_call`. The second one
+# is how chats from before Dec 26 2026 have it.
+HELPER_DID = "[What the helper did]"
+_HELPER_DID = re.compile(rf"\n+(?:{re.escape(HELPER_DID)}|\[what it did\])\n")
+
 _WRONG_WAY = "The model used this tool the wrong way"
 _UNREACHED = "The page couldn\u2019t be reached"
 
@@ -92,6 +99,7 @@ _FAILED: tuple[tuple[str, str], ...] = (
         r"connection|chat with id|task|background job|skill|memory|team(?:mate)?)\b",
         "It isn\u2019t there",
     ),
+    (r"the helper ended without an answer: (?P<why>.+)", "{why}"),
     (r"nothing was saved: no time could be read", "It didn\u2019t understand the time"),
     (r"nothing was saved: a reminder can't repeat", "A reminder can\u2019t repeat like that"),
     (r"nothing was saved: .+ is over\b", "That time is already over"),
@@ -154,6 +162,10 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
     if refused:
         body = {"command": str(args.get("command") or "")} if tool in SHELL_TOOLS else None
         return _step(tool, "unrun", "unrun", about, refused, body)
+    if tool == "agent_call" and (not failed or error.startswith("the helper ")):
+        return _helped(about, failed, error, result)
+    if tool == "agent_call_async" and not failed:
+        return _step(tool, "ok", "ok", about, "It goes on in the background", None)
     exit_code, http = _EXIT.match(first), _HTTP.match(first)
     if exit_code and exit_code[1] != "0":
         # It did run. Only what it ran went wrong.
@@ -173,6 +185,60 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
     return _step(
         tool, "bad" if failed else "ok", name, about, outcome, _body(tool, args, result, outcome)
     )
+
+
+def _helped(about: str, failed: bool, error: str, result: str) -> dict[str, Any]:
+    """A helper's step: its answer opens under it, and below that what it did."""
+    answer, *did = _HELPER_DID.split(result, maxsplit=1)
+    steps = [line.strip() for line in "\n".join(did).splitlines() if not line.startswith("[")]
+    undone = sum(line.startswith("Not done: ") for line in steps)
+    outcome = _count(undone, "step") + " not done" if undone else ""
+    body = {"prose": True, "text": "" if failed else answer.partition("\n")[2].strip()}
+    if failed:
+        outcome = _reason(_FAILED, error)
+        if len(whole := error.partition(": ")[2]) > len(outcome) + 1:
+            body |= {"error": True, "text": whole}
+    if steps:
+        body["note"] = "\n".join(["What it did:", *steps])
+    shown = body if body["text"] or steps else None
+    return _step("agent_call", "bad" if failed else "ok", "ok", about, outcome, shown)
+
+
+_ENDED_BY = {"cancelled": "You stopped it", "closed": "Cagentic was closed"}
+
+
+def reported(message: dict) -> dict[str, Any]:
+    """The step that a chat shows for a job in the background that has ended: all that an ordinary
+    one has, from its call and from its result. *message* is one of `background.message`."""
+    job, result = message["_job"], str(message.get("content") or "").partition("\n")[2]
+    title, stopped = job["title"], _ENDED_BY.get(job["status"], "")
+    failed, first = job["status"] == "failed", result.partition("\n")[0]
+    did: tuple[str, ...]
+    if job["kind"] == "bash":
+        name, did = "command_report", COMMAND_ENDED
+        said = told("run_bash", {"command": title}, result, title) | {"step": did[0]}
+    else:
+        name, did = "helper_report", HELPER_UNFINISHED if failed or stopped else HELPER_ENDED
+        why = first[6:].strip() if failed else ""
+        said = _helped(title, failed or bool(stopped), why, result)
+        said["step"] = did[0]
+    if stopped:
+        said |= {"went": "unrun", "outcome": stopped}
+    return {
+        "id": job["id"],
+        "job": job["id"],
+        "name": name,
+        "summary": title,
+        "ok": not failed and not stopped,
+        "first_line": first[:300],
+        "result": result,
+        "label": did[0],
+        "label_plural": did[1],
+        "did": did[-2:],
+        "ask": did[0],
+        "doing": did[0],
+        **said,
+    }
 
 
 def _step(

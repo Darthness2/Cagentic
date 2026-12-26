@@ -1310,10 +1310,13 @@ class DesktopApp:
             self._quit_now()
 
     def _lost_by_quitting(self) -> str:
-        """The gateway's sentences about the downloads a quit would throw away and the replies it
-        would cut short, or "" for nothing."""
-        said = [self._warning("quit_warning"), self._warning("replies_warning")]
-        return " ".join(filter(None, said))
+        """The gateway's sentences about what a quit would throw away or end, or "" for nothing."""
+        return " ".join(filter(None, self._what_quitting_ends()))
+
+    def _what_quitting_ends(self) -> list[str]:
+        """Downloads first, then the replies being written, then the work in the background."""
+        which = ("quit_warning", "replies_warning", "background_warning")
+        return [self._warning(name) for name in which]
 
     def _warning(self, which: str) -> str:
         warning = getattr(self.gateway, which, None)
@@ -1335,12 +1338,12 @@ class DesktopApp:
         asked = False
         self._answered.clear()
         try:
-            while (lost := self._lost_by_quitting()) and not self._stop.is_set():
+            while any(ends := self._what_quitting_ends()) and not self._stop.is_set():
                 if not asked:
                     self.bring_forward()
                     asked = True
-                only_replies = lost == self._warning("replies_warning")
-                no = "Not now" if only_replies else "Keep downloading"
+                lost = " ".join(filter(None, ends))
+                no = "Keep downloading" if ends[0] else "Not now"
                 question = {"title": title, "message": lost, "yes": yes, "no": no}
                 if not self._ask_page(question):
                     return self._ask_in_a_box(title, f"{lost}\n\n{yes}?")

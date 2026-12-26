@@ -1027,8 +1027,8 @@ def test_a_helper_does_not_load_its_model_again(gw, ollama) -> None:
     _until(lambda: not gw._errands and not ollama.loaded)
     time.sleep(0.3)
     assert ollama.loads == ["big"]
-    [told] = gw.engine.background.drain_notifications(gw.session["id"])
-    assert told["status"] == "failed" and "unloaded" in told["result"]
+    told = gw.engine.messages[-1]
+    assert told["_job"]["status"] == "failed" and "unloaded" in told["content"]
 
 
 def test_what_a_helper_found_stays_in_its_chat(gw, ollama) -> None:
@@ -1056,7 +1056,7 @@ def test_stop_also_ends_helpers_that_work_side_by_side(gw, ollama) -> None:
         {
             "function": {
                 "name": "agent_call",
-                "arguments": {"prompt": f"ERRAND {n}", "tools": ["interaction"]},
+                "arguments": {"prompt": f"ERRAND {n}", "tools": ["web"]},
             }
         }
         for n in range(2)

@@ -659,12 +659,15 @@ class Spinner:
         label: str = "thinking",
         color_c: str = DUSK,
         escalations: list[tuple[float, str]] | None = None,
+        shown: bool = True,
     ) -> None:
         """`escalations` is an optional list of (after_seconds, label) pairs
         applied as time passes — used by the engine to tell the user WHY
         the agent has been thinking for a while (large prompt, model loading,
-        etc.) instead of just sitting on the original label."""
+        etc.) instead of just sitting on the original label. `shown` is False for
+        work that nobody sits watching: the line is not its to write in."""
         self.label = label
+        self.shown = shown
         self.color_c = color_c
         # Sort ascending so the loop just picks the highest matching tier.
         self.escalations = sorted(escalations or [], key=lambda x: x[0])
@@ -686,7 +689,7 @@ class Spinner:
         return label
 
     def start(self) -> None:
-        if not motion_enabled() or self._thread is not None or not self._frames:
+        if not self.shown or not motion_enabled() or self._thread is not None or not self._frames:
             return
         self._stop.clear()
         self._t0 = time.monotonic()
