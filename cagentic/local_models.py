@@ -669,6 +669,8 @@ class Memory:
             for m in (listed if self._ops else ())
         )
         leaving = any(m["state"] == "unloading" for m in listed)
+        # A program that is gone lists nothing, so nothing said that its load was over either.
+        gone = not listed and bool(self._ops) and not magnitude.alive(magnitude.base_url())
         rows: dict[str, dict] = {}
         now = time.monotonic()
         with self._lock:
@@ -685,6 +687,8 @@ class Memory:
                     else:
                         del self._ops[model]
             for model, op in list(self._ops.items()):
+                if gone and op["state"] == "watched" and now - op["since"] > self.SETTLE:
+                    op.update(state="error", error=_CLOSED, code="crashed", since=now)
                 state, inside = op["state"], model in rows
                 if state in ("error", "kept") and now - op["since"] > ERROR_TTL:
                     del self._ops[model]
@@ -716,6 +720,10 @@ class Memory:
 
 _RESIDENT = ("loading", "loaded", "unloading")
 _NOT_FREED = "Magnitude didn't free this model. Try again, or restart Cagentic."
+_CLOSED = (
+    "Magnitude closed while it was loading this model. Try again, and pick another model if it "
+    "keeps happening."
+)
 
 
 def _states(answer: Any = None) -> dict[str, str]:
