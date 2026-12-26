@@ -116,3 +116,16 @@ def test_nothing_is_changed_in_place_and_a_wrong_number_is_refused() -> None:
     assert before == CHAT and kept == chat
     assert versions.show(chat, 3, 2) is None and versions.show(chat, 3, -1) is None
     assert versions.places(CHAT[1], text_of) == {}
+
+
+def test_the_version_with_a_message_in_it_comes_up_from_inside_another() -> None:
+    inner = again(CHAT, 3, user("two", "2b"), reply("2b"))
+    outer = again(inner, 1, user("uno"), reply("I"))
+    kept = copy.deepcopy(outer)
+    assert [said(part)[-1] for part in versions.every(outer)] == ["I", "2b", "2"]
+    found = versions.reveal(outer, lambda m: m["content"] == "2")
+    assert said(found)[1:] == ["one", "1", "two", "2"]
+    assert said(versions.show(versions.show(found, 3, 1), 1, 1))[1:] == ["uno", "I"]
+    assert versions.reveal(outer, lambda m: m["content"] == "I") is outer
+    assert versions.reveal(outer, lambda m: m["content"] == "gone") is None
+    assert outer == kept

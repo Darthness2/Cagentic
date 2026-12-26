@@ -2673,7 +2673,7 @@ class QueryEngine:
         self._nudge = ""
         nudged = corrected = False
         for step in range(max_steps):
-            for note in self.background.drain_notifications(self.session_id or ""):
+            for note in self.background.drain_notifications(self.session_id or "", self.messages):
                 self.messages.append(ended := background_message(note))
                 row = reported(ended)
                 yield Message("tool_call", row, task_id=note["id"])

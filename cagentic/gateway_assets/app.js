@@ -4650,13 +4650,13 @@ async function newChat(){
 // the conversation, so there the conversation gets the focus.
 function focusChat(){ if(!_naming) (matchMedia('(hover: hover)').matches?input:$('#mainContent')).focus(); }
 let _opening=0, _openingId='';
-async function loadChat(id){
+async function loadChat(id,job){
   if(!state.bootReady) return;
   const turn=++_opening; _openingId=id;
   try{
     // Already here, and drawing it anew would only interrupt the reply that is being written.
     if(id!==state.currentId||!state.busy){
-      const r=await api('/api/chats/load',{id}), current=requireCurrent(r);
+      const r=await api('/api/chats/load',{id,job}), current=requireCurrent(r);
       if(turn!==_opening) return;   // another one was clicked since
       state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions();
     }
@@ -5500,7 +5500,7 @@ $('#noticeList').addEventListener('click',e=>{
   // The second half of a double click lands on the notice that moved up.
   const b=e.target.closest('[data-act]'); if(!b||e.detail===2) return;
   const id=b.closest('.notice').dataset.id, open=b.dataset.act==='open';
-  if(open){ closeNotices(); loadChat(notices.items.find(n=>n.id===id).chat); }
+  if(open){ const n=notices.items.find(n=>n.id===id); closeNotices(); loadChat(n.chat,n.job); }
   noticeAct({id,action:open?'dismiss':b.dataset.act,until:b.dataset.until||''});
 });
 document.addEventListener('click',e=>{ if(!e.target.closest('#noticeWrap,#appToast')) closeNotices(); });

@@ -376,6 +376,119 @@ def test_a_reply_that_is_written_anew_ends_what_the_old_one_had_started(gw, olla
     assert left.id != first
 
 
+# ------------------------------------------------------- in a version not on show --
+
+
+def titles(messages: list[dict]) -> list[tuple[str, str]]:
+    return [(m["_job"]["title"], m["_job"]["status"]) for m in messages if m.get("_job")]
+
+
+def go_to(gw: Gateway, version: int) -> list[dict]:
+    asked = next(m for m in gw.engine.messages if m.get("_id"))
+    assert "error" not in gw.show_version(asked["_id"], version)
+    return gw.engine.messages
+
+
+def test_what_a_helper_found_goes_to_the_version_that_sent_it(gw, ollama, monkeypatch) -> None:
+    """It stood in the version on show, where nobody had asked for it, and the model read it there."""
+    monkeypatch.setattr(gateway_module, "LOOKING", 0.2)
+    assert Turn(gw, "Hello").ends_within(5)
+    ollama.can_work.clear()
+    job = {"title": "Read it all", "prompt": "ERRAND: read it all"}
+    ollama.tool_calls = [{"function": {"name": "agent_call_async", "arguments": job}}]
+    gw.edit_and_resend(0, "Do it in the background", lambda *_: None)
+    _until(lambda: len(ollama.worked()) == 1)
+    go_to(gw, 0)
+    chat = gw.session["id"]
+    gw.beside(chat, looking=True)  # the person has the chat before them, and not that version
+
+    ollama.can_answer.clear()
+    ollama.tool_calls = [{"function": {"name": "list_dir", "arguments": {}}}]
+    turn = Turn(gw, "And now?")  # it ends while a reply is written here
+    ollama.can_work.set()
+    _until(lambda: not background.running())
+    ollama.can_answer.set()
+    assert turn.ends_within(5)
+    _until(lambda: not gw.engine.background.untold(chat))
+    assert titles(gw.engine.messages) == []
+    assert "All done." not in str(ollama.chats()[-1]["messages"])
+
+    # The bell says it, also to somebody who looks at the chat, and opens it where it stands.
+    _until(lambda: bool(gw.notices()["items"]))
+    gw.beside(chat, looking=True)
+    [notice] = gw.notices()["items"]
+    assert (notice["title"], notice["detail"]) == ("A helper finished: Read it all", "All done.")
+    gw.new_chat()
+    shown = gw.load_chat(notice["chat"], notice["job"])
+    assert shown["messages"][-1]["content"] == "All done."
+    assert titles(sessions.load(chat)["messages"]) == [("Read it all", "done")]
+    # And the version it was called away from has all that was said there.
+    assert [m["content"] for m in go_to(gw, 0) if m.get("_id")] == ["Hello", "And now?"]
+
+
+def test_a_version_that_was_replaced_says_what_came_of_its_helpers(gw, ollama) -> None:
+    # "It goes on in the background" was the last that was heard of them there.
+    ollama.can_work.clear()
+    names = ("First", "Second")
+    ollama.tool_calls = [
+        {
+            "function": {
+                "name": "agent_call_async",
+                "arguments": {"title": name, "prompt": f"ERRAND: {name}"},
+            }
+        }
+        for name in names
+    ]
+    assert Turn(gw, "Do both in the background").ends_within(5)
+    _until(lambda: len(ollama.worked()) == 2)
+    first = gw.engine.background.list()[0]
+
+    ollama.can_answer.clear()
+    again = threading.Thread(
+        target=gw.edit_and_resend, args=(0, "Do both in the background", lambda *_: None)
+    )
+    again.start()
+    _until(lambda: len(ollama.chats()) == 3)
+    gw.engine.background._finish(first.id, "done", "OK: the helper's answer:\nIt is fine.")
+    ollama.can_answer.set()
+    again.join(5)
+    assert titles(gw.engine.messages) == [] and background.running() == []
+    assert "It is fine." not in str(ollama.chats()[-1]["messages"])
+    before = go_to(gw, 0)
+    assert titles(before) == [("First", "done"), ("Second", "cancelled")]
+    assert "It is fine." in before[-2]["content"]
+
+
+def test_the_next_start_says_it_in_the_version_that_sent_the_helper(
+    gw, ollama, monkeypatch
+) -> None:
+    assert Turn(gw, "Hello").ends_within(5)
+    ollama.can_work.clear()
+    job = {"title": "Read it all", "prompt": "ERRAND: read it all"}
+    ollama.tool_calls = [{"function": {"name": "agent_call_async", "arguments": job}}]
+    gw.edit_and_resend(0, "Do it in the background", lambda *_: None)
+    go_to(gw, 0)
+    next_start(monkeypatch)
+    [chat] = sessions.list_all()
+    assert titles(sessions.load(chat["id"])["messages"]) == []
+    [notice] = proactive.board()["items"]
+    assert (notice["chat"], bool(notice["job"])) == (chat["id"], True)
+    gw.delete_chat(chat["id"])
+    assert proactive.board()["items"] == []
+
+
+def test_a_message_that_is_deleted_takes_the_work_of_all_its_versions_with_it(gw, ollama) -> None:
+    assert Turn(gw, "Hello").ends_within(5)
+    ollama.can_work.clear()
+    job = {"title": "Read it all", "prompt": "ERRAND: read it all"}
+    ollama.tool_calls = [{"function": {"name": "agent_call_async", "arguments": job}}]
+    gw.edit_and_resend(0, "Do it in the background", lambda *_: None)
+    go_to(gw, 0)
+    assert len(background.running()) == 1
+    gw.delete_message(0)
+    assert background.running() == []
+
+
 # --------------------------------------------------------- when Cagentic was closed --
 
 

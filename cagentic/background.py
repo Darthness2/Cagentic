@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, ContextManager, List, Optional
 
-from . import hang_up, processes, storage
+from . import hang_up, processes, storage, versions
 from .hang_up import Call
 from .pull_records import _lives, _sign
 from .steps import STOPPED, reported
@@ -116,6 +116,17 @@ class BackgroundJob:
 
     def say(self, now: str) -> None:
         self.now = now
+
+    def note(self) -> dict:
+        """What `message` tells its chat from."""
+        return {
+            "id": self.id,
+            "chat": self.chat,
+            "kind": self.kind,
+            "label": self.label,
+            "status": self.status,
+            "result": self.result,
+        }
 
 
 def _write_down(job: BackgroundJob, **facts: Any) -> None:
@@ -273,6 +284,16 @@ class BackgroundExecutor:
             with self._lock:
                 self._jobs.pop(job.id, None)
 
+    def leave(self, messages: List[dict], chat: str) -> None:
+        """End what these messages of a chat had started, because others take their place. They stay
+        as a version of the chat, and say there how each of it ended."""
+        notes = self.drain_notifications(chat, messages)
+        is_theirs = started_in(messages)
+        at_work = [job for job in self.list() if job.status == "running" and is_theirs(job)]
+        self.end(at_work)
+        notes += [job.note() for job in at_work]
+        messages += [message(note, apart=True) for note in notes]
+
     def close(self) -> None:
         """End everything that is still running, when Cagentic goes away."""
         at_work = [job for job in self.list() if job.status == "running"]
@@ -292,11 +313,14 @@ class BackgroundExecutor:
         with self._lock:
             return any(n["chat"] == chat for n in self._notifications)
 
-    def drain_notifications(self, chat: str = "") -> List[dict]:
-        """What finished since the last call and hasn't been told to this chat."""
+    def drain_notifications(self, chat: str = "", of: Optional[List[dict]] = None) -> List[dict]:
+        """What finished since the last call and hasn't been told to this chat. *of*: only what
+        these of its messages started, see `tell`."""
         with self._lock:
             out = [n for n in self._notifications if n["chat"] == chat]
-            self._notifications = [n for n in self._notifications if n["chat"] != chat]
+            if of is not None:
+                out = [n for n in out if any(map(started(n["id"]), of))]
+            self._notifications = [n for n in self._notifications if n not in out]
         for note in out:
             _forget(note["id"])
         return out
@@ -320,16 +344,7 @@ class BackgroundExecutor:
             # In this order, and in one step for whoever waits for the job: who has read how it
             # ended takes the note away, and the record with it.
             _write_down(job, status=status, result=result)
-            self._notifications.append(
-                {
-                    "id": job_id,
-                    "chat": job.chat,
-                    "kind": job.kind,
-                    "label": job.label,
-                    "status": status,
-                    "result": result,
-                }
-            )
+            self._notifications.append(job.note())
         threading.Thread(target=self._report, args=(job.chat,), daemon=True).start()
 
     def _report(self, chat: str) -> None:
@@ -434,11 +449,28 @@ def started_for(chat: str) -> Callable[[BackgroundJob], bool]:
     return lambda job: job.chat == chat
 
 
-def started_in(removed: List[dict]) -> Callable[[BackgroundJob], bool]:
-    """Which jobs were started by replies that are taken out of their chat. After Regenerate a second
-    helper did the same work beside the first, and each brought its answer."""
-    said = "\n".join(str(m.get("content")) for m in removed if m.get("role") == "tool")
-    return lambda job: job.id in said
+def started(job_id: str) -> Callable[[dict], bool]:
+    """Which message started a job: the tool's answer has its number, for the model to ask by."""
+    return lambda message: message.get("role") == "tool" and job_id in str(message.get("content"))
+
+
+def started_in(messages: List[dict]) -> Callable[[BackgroundJob], bool]:
+    """Which jobs these messages started. They end with them: after Regenerate a second helper did
+    the same work beside the first, and each brought its answer."""
+    return lambda job: any(map(started(job.id), messages))
+
+
+def tell(messages: List[dict], ended: dict) -> bool:
+    """Add to a chat how a job has ended, and answer whether that is on show.
+
+    A question can have several versions (`versions`), and the person may have gone to another one
+    since. The answer then stood in a conversation where nobody had asked for it, and the model
+    built on it there. It goes to the version that sent the helper off.
+    """
+    is_it = started(ended["_job"]["id"])
+    its = next((part for part in versions.every(messages) if any(map(is_it, part))), messages)
+    its.append(ended)
+    return its is messages
 
 
 def catch_up() -> None:
@@ -457,15 +489,15 @@ def catch_up() -> None:
             if chat is None:
                 continue
             ended = message({"status": "closed", "result": "", **record}, apart=True)
-            chat["messages"].append(ended)
+            on_show = tell(chat["messages"], ended)
             sessions.save(chat, touch=False)  # `--continue` opened it, not the one used last
             if not record.get("quit"):  # that asks first, so then it is known
-                notice(chat["id"], ended)
+                notice(chat["id"], ended, on_show)
     except Exception:
         logger.warning("could not say what was at work before", exc_info=True)
 
 
-def notice(chat: str, ended: dict) -> dict | None:
+def notice(chat: str, ended: dict, on_show: bool = True) -> dict | None:
     """A notice for the bell that leads to *chat*, where *ended* says how a job went. None when it
     is known already, as about what the person has stopped."""
     from . import proactive
@@ -480,7 +512,9 @@ def notice(chat: str, ended: dict) -> dict | None:
         fingerprint=f"background:{step['job']}",
         expires_at=time.time() + 7 * 86400,
         kind="background",
-        ref=chat,
+        # With the job, when another version of the chat has to come up for it. To look at the chat
+        # is not to have seen it then.
+        ref=chat if on_show else f"{chat}#{step['job']}",
     )
 
 

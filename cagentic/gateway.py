@@ -2436,10 +2436,13 @@ class Gateway:
         was gone when Cagentic was closed before that. A reply that is being written takes up what
         ends meanwhile, except during its last step.
         """
-        while (ended := self._take_in(chat_id)) is None:
+        while (told := self._take_in(chat_id)) is None:
             if self._quitting:
                 return  # the next start says it: see `background.catch_up`
             time.sleep(0.1)
+        # Nobody sees by looking at the chat what stands in another version of it.
+        self._ring(chat_id, [message for message, on_show in told if not on_show], False)
+        ended = [message for message, on_show in told if on_show]
         until = time.monotonic() + LOOKING
         while ended and chat_id not in self._looked_at and time.monotonic() < until:
             time.sleep(0.1)
@@ -2447,15 +2450,21 @@ class Gateway:
             if not ended or chat_id in self._looked_at:
                 return
             self._unseen.add(chat_id)
-            rings = self.proactive_monitor.enabled
-            notices = [background.notice(chat_id, message) for message in ended if rings]
         self._keep_unseen(chat_id)
+        self._ring(chat_id, ended, True)
+
+    def _ring(self, chat_id: str, ended: list[dict], on_show: bool) -> None:
+        with self._chat_lock:  # not while the page says that it is looking
+            if not self.proactive_monitor.enabled or (on_show and chat_id in self._looked_at):
+                return
+            notices = [background.notice(chat_id, message, on_show) for message in ended]
         for notice in notices:
             self.proactive_monitor._show(notice)
 
-    def _take_in(self, chat_id: str) -> list[dict] | None:
-        """Add what has ended to a chat; None while a reply is written there. A reply can't begin
-        meanwhile: between the calls of its tools and their results nothing else may stand."""
+    def _take_in(self, chat_id: str) -> list[tuple[dict, bool]] | None:
+        """Add what has ended to a chat, and say of each whether it is on show there. None while a
+        reply is written there. A reply can't begin meanwhile: between the calls of its tools and
+        their results nothing else may stand."""
         work = self.engine.background
         found = self._find_chat(chat_id) if work.untold(chat_id) else None
         if found is None:
@@ -2471,9 +2480,9 @@ class Gateway:
                 self._looked_at.discard(chat_id)
                 notes = work.drain_notifications(chat_id)
                 ended = [background.message(note, apart=True) for note in notes]
-                chat.engine.messages += ended
+                told = [(one, background.tell(chat.engine.messages, one)) for one in ended]
                 self._save_current(chat)
-            return ended
+            return told
         finally:
             chat.lock.release()
             self._let_go(chat)
@@ -3004,13 +3013,17 @@ class Gateway:
         """The same, and it is the open chat from here on: something is done in it."""
         return self._show(self.shown_chat(chat_id, empty))
 
-    def load_chat(self, chat_id: str) -> dict:
+    def load_chat(self, chat_id: str, job: str = "") -> dict:
+        """Open a chat. With a *job*, in the version of it that started this one."""
         chat = self._find_chat(chat_id)
         if chat is None:
             return {"error": "It has been deleted."}
         if chat.lock.acquire(blocking=False):  # not while a reply is adding to it
             try:
                 self._catch_up(chat)
+                if job and (its := versions.reveal(chat.engine.messages, background.started(job))):
+                    chat.engine.messages = its
+                    self._save_current(chat, touch=False)
             finally:
                 chat.lock.release()
         return self.current_chat(self._show(chat))
@@ -3028,7 +3041,7 @@ class Gateway:
                 return {"error": _NOT_STOPPED}
         try:
             self._end_beside(background.started_for(chat_id))
-            proactive.dismiss_about("background", chat_id)
+            proactive.dismiss_about("background", chat_id, gone=True)
             # Asked while the chat is still there to say where it kept them.
             folder = _safe_upload_name(chat_id)
             attachments = [kept / folder for kept in self._upload_folders()] if folder else []
@@ -5960,8 +5973,8 @@ class Gateway:
         if at is not None and any(
             str(m.get("content") or "").strip() or m.get("tool_calls") for m in answer
         ):
+            engine.background.leave(removed, engine.session_id or "")
             engine.messages = versions.keep(removed, messages, at)
-            self._end_beside(background.started_in(removed))
             new = engine.messages[at]
             return {"id": new["_id"], "versions": versions.places(new, _display_user_content)}
         why = messages[-1].get("ending") if at is not None else None
@@ -6001,7 +6014,8 @@ class Gateway:
             if target is None:
                 return {"error": NOT_IN_CHAT}
             # Truncate everything from this user message onward
-            self._end_beside(background.started_in(chat.engine.messages[target:]))
+            gone = [m for part in versions.every(chat.engine.messages[target:]) for m in part]
+            self._end_beside(background.started_in(gone))
             chat.engine.messages = chat_before(chat.engine.messages, target)
             self._save_current(chat)
             return self.current_chat(chat)
@@ -6503,7 +6517,7 @@ class Gateway:
                 }
             chat = stopped
             try:
-                self._end_beside(background.started_in(chat.engine.messages))
+                self._end_beside(background.started_for(chat.id))
                 chat.engine.reset()
                 self._save_current(chat, allow_empty=True)
                 return {
@@ -7439,7 +7453,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json({"current": gw.new_chat(project), "chats": gw.list_chats()})
             return
         if path == "/api/chats/load":
-            cur = gw.load_chat(str(self._body().get("id", "")))
+            b = self._body()
+            cur = gw.load_chat(str(b.get("id", "")), str(b.get("job") or ""))
             self._json({"current": cur, "chats": gw.list_chats()})
             return
         if path == "/api/chats/shown":
