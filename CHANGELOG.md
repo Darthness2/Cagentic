@@ -161,8 +161,35 @@ publishes a release.
 - Renaming selects the old name, and a new project says what a project is for.
 - Weekdays and months are in English like the rest of the app, also on a German or Turkish computer.
 
+### Projects
+
+- **A project's settings save themselves while you write.** Esc, Cancel and the x closed the window
+  and threw the text away. The project's name is changed in the same place.
+- **A new chat in a project says so:** "New chat in House move", and whether the project has
+  instructions that apply. It looked like any other new chat. The header of a project's chat names
+  the project, and a click on it opens its settings.
+- **The sidebar stays as you left it.** What you folded is remembered, and projects are ordered by
+  their last message. They changed places when one was renamed, and not when it was used.
+- A name that is cut off in the sidebar is shown whole when the pointer rests on it.
+
 ### Settings
 
+- **You choose the folder Cagentic works in,** under General, with Open and Change. It said to ask
+  for another one in a chat.
+- **"Act without asking" asks once, shows in the header while it is on, and ends when you quit
+  Cagentic.** It was called "Auto-approve tool actions", stayed on for good after one click, and
+  nothing outside Settings said so. The question says what it can reach on this computer.
+- **Tools are named for what they do.** The parts that are only how Cagentic works are folded under
+  More, and "27 tools" is gone.
+- **A tool that needs something else says what.** Browser lists the three steps for Chrome, with a
+  button to copy what each one needs, and says when Chrome is connected. GitHub takes an access
+  token and says whose it is. Each could be switched on, said "Saved" and did nothing.
+- **Deleting says exactly what goes and what stays.** "Erase all data" didn't mention projects,
+  reminders and routines, and backups were kept for the last seven days you opened the app, which
+  can be months. Now they go after 7 days, and a deleted chat is taken out of the file as well.
+- Every change says "Saved". Appearance, the voice and the send key changed without a word.
+- Notifications has a button that switches Reminders on when it is off, instead of a sentence about
+  it. Devices is there when there is one.
 - **Every section is in reach in a small window.** The list became a row that was cut off after
   "Tools", with nothing to show that there was more.
 - Connecting OpenAI or Anthropic links to the page where you get a key and says that it is paid by

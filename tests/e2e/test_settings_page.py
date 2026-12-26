@@ -280,7 +280,8 @@ def test_a_question_hands_the_keyboard_back_to_settings(gw, pg):
 
     paired_devices.pair("Phone")
     paired_devices.pair("Tablet")
-    pg.evaluate("openSettings('devices')")
+    pg.evaluate("openSettings()")
+    pg.click("#stTab-devices")  # there only because something is paired
     pg.wait_for_selector("#stDevices button")
     inside = "$('#settingsModal').contains(document.activeElement)"
     pg.click("#stDevices button >> nth=0")
@@ -291,6 +292,121 @@ def test_a_question_hands_the_keyboard_back_to_settings(gw, pg):
         pg.click("#confirmOk")
         until(lambda n=left: pg.locator("#stDevices button").count() == n)
         until(lambda: pg.evaluate(inside))
+    pg.click("#stTab-data")
+    pg.evaluate("openSettings()")
+    until(lambda: not pg.is_visible("#stTab-devices"))
+
+
+def test_acting_without_asking_is_asked_once_and_shown_everywhere(gw, pg):
+    # One click, no question, and from then on no sign of it outside Settings > Tools.
+    on = lambda: gw.get_settings()["yolo"]  # noqa: E731
+    pg.evaluate("openSettings('tools')")
+    pg.click("label.toggle:has(#setYolo)")
+    asked = pg.inner_text("#confirmMsg")
+    assert "without a question, until you turn this off or quit Cagentic" in asked
+    assert ("Commands can change any of your files" in asked) is not gw._commands_confined()
+    pg.click("#confirmCancel")
+    assert not pg.is_checked("#setYolo") and not on()
+    pg.click("label.toggle:has(#setYolo)")
+    pg.click("#confirmOk")
+    until(on)
+    assert pg.is_checked("#setYolo")
+    pg.click("#closeSettings")
+    pg.click("#freeBadge:has-text('Acts without asking')")
+    until(lambda: not on())
+    pg.wait_for_selector("#appToast.show:has-text('Cagentic asks again')", timeout=5000)
+    assert not pg.is_visible("#freeBadge")
+    # The command does the same, so it shows the same.
+    send(pg, "/yolo on")
+    pg.wait_for_selector("#freeBadge", state="visible", timeout=5000)
+
+
+def test_a_tool_says_what_it_still_needs(gw, pg, monkeypatch):
+    # Browser, GitHub and MCP could be switched on, said "Saved", and did nothing.
+    chrome = {"state": "waiting", "extension": "/opt/cagentic/extension"}
+    real = gw.connections
+    monkeypatch.setattr(gw, "connections", lambda: {**real(), "browser": dict(chrome)})
+    monkeypatch.setattr(gw, "_open_browser_bridge", lambda: None)
+    monkeypatch.setattr(
+        gateway_module,
+        "whose_token",
+        lambda token, _ssl: {"login": "sam"} if "good" in token else {"problem": "Not accepted."},
+    )
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    pg.evaluate("openSettings('tools')")
+    assert not pg.is_visible("#needs-browser") and not pg.is_visible("#needs-github")
+    pg.click("label.toggle:has(#tg-browser)")
+    steps = pg.wait_for_selector("#needs-browser ol")
+    assert "chrome://extensions" in steps.inner_text()
+    assert chrome["extension"] in steps.inner_text()
+    chrome["state"] = "connected"  # the page finds out by itself
+    pg.wait_for_selector("#needs-browser:has-text('Connected to Chrome')", timeout=8000)
+
+    pg.click("label.toggle:has(#tg-github)")
+    box = "#setGithubToken"
+    pg.fill(box, "ghp_wrong0000000000")
+    pg.press(box, "Enter")
+    pg.wait_for_selector("#needs-github .st-problem:has-text('Not accepted.')", timeout=5000)
+    assert pg.input_value(box) == ""  # a token never stays in the page
+    assert pg.evaluate("document.activeElement.id") == "setGithubToken"
+    pg.fill(box, "ghp_good00000001234")
+    pg.click("[data-do='github-save']")
+    pg.wait_for_selector("#needs-github:has-text('Signed in as sam')", timeout=5000)
+    assert "ending 1234" in pg.inner_text("#needs-github")
+    pg.click("[data-do='github-remove']")
+    pg.wait_for_selector("#needs-github:has-text('needs an access token')", timeout=5000)
+    # The parts of the app that are no tool to anybody are folded away.
+    assert not pg.is_visible("#tg-system")
+    pg.click("#tgMore summary")
+    assert pg.is_visible("#needs-mcp a")
+
+
+def test_the_folder_is_chosen_in_settings(gw, pg, tmp_path):
+    # It said "To use another one, ask for it in a chat" and let you copy the path.
+    pg.evaluate("openSettings('general')")
+    assert pg.inner_text("#stWorkspace") == str(tmp_path / "work")
+    assert pg.is_visible("#stWorkspaceCopy") and not pg.is_visible("#stWorkspaceChange")
+
+    other = tmp_path / "work" / "Letters"
+    other.mkdir()
+    picks = [str(other), "", str(tmp_path / "gone")]
+    pg.expose_function("pickFolder", lambda: (p := picks.pop(0)) and gw.choose_workspace(p) or {})
+    pg.add_init_script(
+        "window.pywebview={api:{choose_workspace:()=>pickFolder(),theme_changed(){}}}"
+    )
+    pg.goto(f"http://127.0.0.1:{gw.port}/?shell=desktop")
+    until(lambda: pg.evaluate("state.bootReady"))
+    pg.evaluate("openSettings('general')")
+    pg.click("#stWorkspaceChange")
+    pg.wait_for_selector("#settingsStatus:has-text('Saved')", timeout=5000)
+    assert pg.inner_text("#stWorkspace") == str(other)
+    pg.click("#stWorkspaceChange")  # closed without a choice
+    until(lambda: pg.is_enabled("#stWorkspaceChange"))
+    assert pg.inner_text("#stWorkspace") == str(other)
+    pg.click("#stWorkspaceChange")
+    pg.wait_for_selector("#settingsStatus.error:has-text('allow')", timeout=5000)
+    assert pg.inner_text("#stWorkspace") == str(other)
+
+
+def test_every_change_says_saved(pg):
+    # The send key, the suggestions and all of Appearance changed without a word.
+    pg.evaluate("openSettings('general')")
+    saved = lambda: pg.inner_text("#settingsStatus") == "Saved"  # noqa: E731
+    for pane, click in (
+        ("general", "[data-pref='sendKey'] [data-value='mod']"),
+        ("general", "label.toggle:has(#prefStarters)"),
+        ("appearance", "[data-pref='theme'] [data-value='light']"),
+        ("appearance", "[data-pref='textSize'] [data-value='large']"),
+        ("appearance", "label.toggle:has(#prefCodeWrap)"),
+    ):
+        pg.click(f"#stTab-{pane}")
+        pg.evaluate("stStatus('')")
+        pg.click(click)
+        assert saved(), click
+    pg.click("#stTab-general")
+    assert pg.inner_text("#stSendHint") == "Enter starts a new line."
+    assert pg.evaluate("sendBtn.title") in ("Send (Ctrl+Enter)", "Send (\u2318Enter)")
 
 
 class Local:

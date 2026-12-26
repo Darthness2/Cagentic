@@ -631,6 +631,20 @@ def test_a_projects_instructions_reach_the_model_while_the_chat_is_in_it(home, m
     assert "error" in gw.update_project_config(project, "x", "y")
 
 
+def test_a_new_chat_knows_the_project_it_was_started_in(home, monkeypatch):
+    client = ScriptedClient()
+    monkeypatch.setattr(gateway_module, "_build_client", lambda _cfg, _provider: client)
+    gw = make_gateway(home, client)
+    project = gw.create_project("House move")["project"]["id"]
+    assert gw.new_chat()["project_id"] == ""
+    gw.add_chat_to_project(project, gw.session["id"])
+    assert gw.current_chat()["project_id"] == project
+    assert not [c for c in gw.list_chats() if c["id"] == gw.session["id"]]  # nothing else says so
+    saved = gw.update_project_config(project, "Lists only", "", "The move")["project"]
+    assert (saved["name"], saved["system_prompt"]) == ("The move", "Lists only")
+    assert gw.update_project_config(project, "Lists", "", " ")["project"]["name"] == "The move"
+
+
 def test_one_damaged_project_does_not_keep_the_app_from_opening(home):
     storage.put("projects", "p1", {"id": "p1", "name": None, "chats": None, "updated_at": None})
     storage.put("projects", "p2", {"chats": []})

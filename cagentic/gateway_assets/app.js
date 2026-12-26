@@ -27,7 +27,7 @@ let state = {
   voiceOut: false, voiceName: '', renderedPanels: new Set(), closedWindows: [],
   projects: [], activeProjectId: null,
   userName: '',
-  _openProjects: new Set(), _openUnaffiliated: true, _openProjectsRoot: true,
+  _openProjects: new Set(), _openUnaffiliated: true, _openProjectsRoot: true, startedIn: '',
 };
 
 // ---- PREFERENCES (this device) ------------------------------------------------
@@ -38,6 +38,8 @@ let state = {
 const PREF_DEFAULTS={textSize:'default',width:'default',density:'comfortable',codeWrap:false,
   showStats:true,reduceMotion:false,sendKey:'enter',starters:true,voiceRate:'1'};
 let prefs={...PREF_DEFAULTS};
+const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
+const MOD_KEY=IS_MAC?'⌘':'Ctrl', SHIFT_KEY=IS_MAC?'⇧':'Shift';
 try{
   const saved=JSON.parse(localStorage.getItem('cagentic_prefs')||'{}');
   for(const k of Object.keys(PREF_DEFAULTS)) if(typeof saved[k]===typeof PREF_DEFAULTS[k]) prefs[k]=saved[k];
@@ -1956,7 +1958,7 @@ $('#workspacePane').addEventListener('keydown',e=>{
 // anybody read here, developer or not.
 const QUICK=[
   {icon:'i-attach',title:'Ask about a file',sub:'Get a summary, or find something in it',run:()=>{ _fileQuestion=true; $('#fileInput').click(); }},
-  {icon:'i-search',title:'Look something up',sub:'Search the web and compare what it says',run:()=>startWith('Look up ')},
+  {icon:'i-search',title:'Look something up',sub:'Search the web and sum up what it finds',run:()=>startWith('Look up ')},
   {icon:'i-edit',title:'Write something',sub:'An email, a post, a plan, a first draft',run:()=>startWith('Help me write ')},
 ];
 // Without a model there is nobody to talk to, so the first screen is about getting one. The model
@@ -1968,16 +1970,29 @@ const NO_MODEL=[
 ];
 let _fileQuestion=false;
 function startWith(text){ input.value=text; autoGrow(); syncComposerState(); input.focus(); input.setSelectionRange(text.length,text.length); }
+// The project of the open chat. A new chat isn't in the list yet, so the gateway says where it was
+// started.
+function projectHere(){
+  const chat=state.chats.find(c=>c.id===state.currentId), id=chat?chat.project_id:state.startedIn;
+  return id&&state.projects.find(p=>p.id===id)||null;
+}
+// The project's instructions change the answers, and a new chat in one looked like any other.
+function emptyTitle(){ const p=projectHere(); return p?'New chat in '+p.name:greeting(); }
+function projectLine(p){
+  const has=!!((p.system_prompt||'')+(p.context||'')).trim();
+  return '<p class="j-empty-sub"><span>'+(has?'This project\u2019s instructions apply.':'This project has no instructions of its own yet.')+'</span> <button class="j-link" type="button">'+(has?'Edit':'Add some')+'</button></p>';
+}
 function greeting(){ const who=(state.userName||'').trim().split(/\s+/)[0]; return 'What should we work on'+(who?', '+who:'')+'?'; }
 function showEmpty() {
   clearLog();
   setEmptyMode(true);
   const wrap=document.createElement('div'); wrap.className='j-empty';
-  const none=!state.settings.model;
+  const none=!state.settings.model, project=projectHere();
   $('#app').classList.toggle('no-model',none);
   wrap.innerHTML=none
     ?'<h1 class="j-empty-title"></h1><p class="j-empty-sub"></p><div id="firstModel" class="first-model"></div>'
-    :'<h1 class="j-empty-title">'+esc(greeting())+'</h1>';
+    :'<h1 class="j-empty-title">'+esc(emptyTitle())+'</h1>'+(project?projectLine(project):'');
+  if(!none&&project) wrap.querySelector('.j-link').onclick=()=>showProjectConfig(project.id);
   log.appendChild(wrap);
   syncModelNeed(); drawFirstModel();
   $('#starterPromptsTitle').hidden=none;
@@ -3652,7 +3667,7 @@ $('#ctxMenu').addEventListener('focusout',e=>{
 
 function confirmDeleteChat(chatId){
   const c=state.chats.find(c=>c.id===chatId), name=c?plainTitle(c.title):'';
-  showConfirm('It will be removed from this computer, along with the copies of files you attached to it. This can\u2019t be undone.',()=>deleteChat(chatId),
+  showConfirm('The chat and the files you attached to it are deleted. The daily backups keep a copy for up to 7 days.',()=>deleteChat(chatId),
     {title:name?'Delete \u201c'+name+'\u201d?':'Delete chat?',ok:'Delete chat'});
 }
 async function removeFromProject(chatId){
@@ -3669,12 +3684,17 @@ async function newChatInProject(projectId){
   if(!p||!await newChat()) return;
   try{
     const r=await api('/api/projects/add_chat',{project_id:projectId,chat_id:state.currentId});
-    state.projects=r.projects; state.chats=r.chats;
+    state.projects=r.projects; state.chats=r.chats; state.startedIn=projectId;
     state._openProjectsRoot=true; state._openProjects.add(projectId);
-    renderSessions(); toast('New chat in '+p.name);
+    renderSessions(); if(log.querySelector('.j-empty')) showEmpty();
   }catch(e){ toast(e.message||'The chat could not be added to the project.',true); }
 }
 $('#sessionList').addEventListener('scroll',e=>$('#sessionsPanel').classList.toggle('scrolled',e.target.scrollTop>0),{passive:true});
+// A name that doesn't fit is shown whole when the pointer rests on it. The others need no label.
+$('#sessionList').addEventListener('pointerover',e=>{
+  const name=e.target.closest('.ci-title,.sg-name'); if(!name) return;
+  if(name.scrollWidth>name.clientWidth) name.title=name.textContent; else name.removeAttribute('title');
+},{passive:true});
 // Right-click is what a desktop app's sidebar rows are expected to answer to.
 $('#sessionList').addEventListener('contextmenu',e=>{
   const chat=e.target.closest('.chat-item-j'), head=e.target.closest('.sess-group-head');
@@ -3772,34 +3792,52 @@ $('#projectModalNewBtn').onclick=()=>{
 };
 
 // ---- PROJECT CONFIG MODAL ---------------------------------------------------
-let _projConfigId=null;
+// Saved while it is written, as in Settings. Esc, Cancel and the x threw it away without a word,
+// and it is the longest text anybody writes outside a chat.
+let _projConfigId=null, _projTimer=null, _projLine=Promise.resolve(), _projStatusTimer=null;
+const _projUnsaved=new Map();  // what couldn't be saved is there again the next time it is opened
+function projStatus(text,isErr){
+  const el=$('#projConfigStatus'); clearTimeout(_projStatusTimer);
+  el.textContent=text||''; el.classList.toggle('error',!!isErr);
+  if(text==='Saved') _projStatusTimer=setTimeout(()=>{ el.textContent=''; },1800);
+}
 function showProjectConfig(projectId){
-  _projConfigId=projectId;
-  const p=state.projects.find(p=>p.id===projectId);
-  $('#projConfigPrompt').value=p?(p.system_prompt||''):'';
-  $('#projConfigContext').value=p?(p.context||''):'';
+  const p=state.projects.find(p=>p.id===projectId); if(!p) return;
+  const has=_projUnsaved.get(projectId)||p;
+  _projConfigId=projectId; projStatus('');
+  $('#projConfigName').value=has.name||'';
+  $('#projConfigPrompt').value=has.system_prompt||'';
+  $('#projConfigContext').value=has.context||'';
   openDialog('#projConfigModal','#projConfigPrompt');
 }
-function closeProjectConfig(){ closeDialog('#projConfigModal'); _projConfigId=null; }
+function saveProjectConfig(){
+  clearTimeout(_projTimer); _projTimer=null;
+  const id=_projConfigId, p=state.projects.find(p=>p.id===id); if(!p) return;
+  const now={name:$('#projConfigName').value.trim()||p.name,system_prompt:$('#projConfigPrompt').value,context:$('#projConfigContext').value};
+  if(!_projUnsaved.has(id)&&now.name===p.name&&now.system_prompt===(p.system_prompt||'')&&now.context===(p.context||'')) return;
+  _projUnsaved.set(id,now); projStatus('Saving\u2026');
+  // One after the other, or an older text could be the last to arrive.
+  _projLine=_projLine.then(async()=>{
+    const open=()=>_projConfigId===id;
+    try{
+      const r=await api('/api/projects/config',{id,...now});
+      state.projects=r.projects; if(_projUnsaved.get(id)===now) _projUnsaved.delete(id);
+      renderSessions(); if(log.querySelector('.j-empty')) showEmpty();
+      if(open()&&!_projUnsaved.has(id)) projStatus('Saved');
+    }catch(e){
+      const why=(e&&e.message)||'Try again.';
+      if(open()) projStatus('Not saved. '+why,true);
+      else toast('The settings of \u201c'+p.name+'\u201d are not saved. '+why,true,{label:'Open',run:()=>showProjectConfig(id)});
+    }
+  });
+}
+function closeProjectConfig(){ saveProjectConfig(); closeDialog('#projConfigModal'); _projConfigId=null; }
 $('#projConfigClose').onclick=closeProjectConfig;
-$('#projConfigCancel').onclick=closeProjectConfig;
-$('#projConfigModal').addEventListener('click',e=>{
-  if(e.target.id!=='projConfigModal') return;
-  // Clicking beside it closes a dialog, but not over instructions that aren't saved yet.
-  const p=state.projects.find(p=>p.id===_projConfigId)||{};
-  if($('#projConfigPrompt').value===(p.system_prompt||'')&&$('#projConfigContext').value===(p.context||'')) closeProjectConfig();
-});
-$('#projConfigSave').onclick=async()=>{
-  if(!_projConfigId) return;
-  try{
-    const r=await api('/api/projects/config',{
-      id:_projConfigId,
-      system_prompt:$('#projConfigPrompt').value,
-      context:$('#projConfigContext').value
-    });
-    state.projects=r.projects; closeProjectConfig(); toast('Project settings saved');
-  }catch(e){ toast(e.status?e.message:'The project settings could not be saved. Try again.',true); }
-};
+$('#projConfigModal').addEventListener('click',e=>{ if(e.target.id==='projConfigModal') closeProjectConfig(); });
+$('#projConfigModal').addEventListener('input',()=>{ clearTimeout(_projTimer); _projTimer=setTimeout(saveProjectConfig,900); });
+$('#projConfigModal').addEventListener('change',saveProjectConfig);
+$('#projConfigName').addEventListener('blur',e=>{ const p=state.projects.find(p=>p.id===_projConfigId); if(p&&!e.target.value.trim()) e.target.value=p.name; });
+$('#projConfigName').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); $('#projConfigPrompt').focus(); } });
 
 // ---- SESSIONS ---------------------------------------------------------------
 function plainTitle(t){ return String(t||'').replace(/[*_`#]+/g,'').replace(/\s+/g,' ').trim(); }
@@ -3810,8 +3848,16 @@ function setConversationTitle(value){
   // already maps it, the header showed it raw while the first reply streamed.
   if(/^(new chat|untitled)$/i.test(title)) title='New chat';
   const heading=$('#conversationTitle'); if(heading) heading.textContent=title;
+  paintProject();
   document.title=title==='New chat'?'Cagentic':title+' · Cagentic';
 }
+// "House move /" before the title. The project was named only in the sidebar, and there only while
+// it was open.
+function paintProject(){
+  const p=projectHere(), at=$('#conversationProject'); at.hidden=!p; if(!p) return;
+  at.firstElementChild.textContent=p.name; at.title='Project settings of \u201c'+p.name+'\u201d'; at.setAttribute('aria-label',at.title);
+}
+$('#conversationProject').onclick=()=>{ const p=projectHere(); if(p) showProjectConfig(p.id); };
 // Search takes capitals, accents and the dot on an i as the same letter, and finds words in any
 // order (sessions.fold and sessions.search); what is marked follows the same rule.
 function foldText(text){ return String(text||'').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/\u0131/g,'i'); }
@@ -3862,6 +3908,10 @@ function renderSessions(){
   // A chat whose project was deleted still carries that id; it belongs under
   // Chats again rather than nowhere.
   const unaffiliated=state.chats.filter(c=>!c.project_id||!projChats[c.project_id]);
+  // By the last message in one of their chats, as the chats themselves. A project went up when it was
+  // renamed or a chat was moved, and stayed where it was when it was used.
+  const last=p=>Math.max(p.created_at||0,...projChats[p.id].map(c=>c.updated_at||0));
+  const projects=[...state.projects].sort((a,b)=>last(b)-last(a)), started=here?null:projectHere();
   const icon=(name,cls)=>'<svg class="ico '+cls+'" aria-hidden="true"><use href="#'+name+'"/></svg>';
   const section=(name,key,open,toggle,extra)=>{
     const group=document.createElement('div'); group.className='sess-group';
@@ -3885,11 +3935,11 @@ function renderSessions(){
     const {head,body}=section('Projects','projects',state._openProjectsRoot,()=>{ state._openProjectsRoot=!state._openProjectsRoot; },
       '<button class="sg-add" type="button" title="New project" aria-label="New project">'+icon('i-plus','sm')+'</button>');
     head.querySelector('.sg-add').onclick=e=>{ e.stopPropagation(); showNewProjectModal(); };
-    state.projects.forEach((p,projectIndex)=>{
-      const chats=projChats[p.id]||[], isOpen=state._openProjects.has(p.id), name=esc(p.name);
+    projects.forEach((p,projectIndex)=>{
+      const chats=projChats[p.id], isOpen=state._openProjects.has(p.id), name=esc(p.name);
       const pHead=document.createElement('div'); pHead.className='sess-group-head sess-project'+(isOpen?' open':'');
       pHead.dataset.project=p.id;
-      pHead.innerHTML='<button class="sg-disclosure" type="button">'+icon('i-folder','sg-folder')+'<span class="sg-name" title="'+name+'">'+name+'</span>'+icon('i-chevron-right','sm sg-caret')+'</button>'+
+      pHead.innerHTML='<button class="sg-disclosure" type="button">'+icon('i-folder','sg-folder')+'<span class="sg-name">'+name+'</span>'+icon('i-chevron-right','sm sg-caret')+'</button>'+
         '<button class="sg-new" type="button" title="New chat in this project" aria-label="New chat in '+name+'">'+icon('i-plus','sm')+'</button>'+
         '<button class="sg-menu" type="button" title="Project menu" aria-label="Open menu for '+name+'" aria-haspopup="menu" aria-expanded="false">'+icon('i-more','sm')+'</button>';
       wireDisclosure(pHead.querySelector('.sg-disclosure'),isOpen,p.name,'project-'+p.id,()=>{
@@ -3901,8 +3951,9 @@ function renderSessions(){
       const pBody=document.createElement('div'); pBody.id='projectChats'+projectIndex;
       pBody.className='sess-group-chats sess-in-project'+(isOpen?' open':'');
       pHead.querySelector('.sg-disclosure').setAttribute('aria-controls',pBody.id);
+      if(p===started) pBody.innerHTML='<div class="chat-item-j active" aria-current="page"><span class="ci-title">New chat</span></div>';
       chats.forEach(c=>{ pBody.appendChild(makeChatItem(c)); });
-      if(!chats.length) pBody.innerHTML='<div class="empty-hint">No chats yet</div>';
+      if(!pBody.childElementCount) pBody.innerHTML='<div class="empty-hint">No chats yet</div>';
       body.append(pHead,pBody);
     });
     chatBody=section('Chats','chats',state._openUnaffiliated!==false,()=>{ state._openUnaffiliated=state._openUnaffiliated===false; }).body;
@@ -3924,7 +3975,21 @@ function renderSessions(){
     });
   }
   if(found) list.querySelector('.chat-item-j.active')?.scrollIntoView({block:'nearest'});
+  paintProject(); saveFolds();
 }
+// What is folded away stays so after a restart.
+let _folds='';
+function saveFolds(){
+  const now=JSON.stringify({open:[...state._openProjects].filter(id=>state.projects.some(p=>p.id===id)),projects:state._openProjectsRoot,chats:state._openUnaffiliated});
+  if(now!==_folds) try{ localStorage.setItem('cagentic_folds',_folds=now); }catch(e){}
+}
+function loadFolds(){
+  try{
+    const f=JSON.parse(localStorage.getItem('cagentic_folds')||'null'); if(!f) return;
+    state._openProjects=new Set(Array.isArray(f.open)?f.open:[]); state._openProjectsRoot=f.projects!==false; state._openUnaffiliated=f.chats!==false;
+  }catch(e){}
+}
+loadFolds();
 // The app speaks English on every computer, so its weekdays and months do too: on a German Windows
 // the list read "Yesterday", "Previous 7 days", "Dezember". The clock stays the computer's own.
 const UI_LANG='en';
@@ -4052,7 +4117,7 @@ function setCurrent(cur){
   // opened, and the message waiting for it was sent there.
   if(state.busy&&cur.id!==state.currentId){ if(_abortCtrl) _abortCtrl.abort(); clearThinking(); finishTurn(false,false); }
   switchDraft(cur);
-  state.currentId=cur.id;
+  state.currentId=cur.id; state.startedIn=cur.project_id||'';
   adoptModel(cur.model);
   _userMsgIdx=0;
   setConversationTitle(cur.title);
@@ -4092,11 +4157,11 @@ function showBootState(kind){
   const wrap=document.createElement('div'); wrap.className='boot-state '+kind;
   if(kind==='loading'){
     wrap.setAttribute('role','status');
-    wrap.innerHTML='<span class="boot-spinner" aria-hidden="true"></span><span>Opening your local workspace\u2026</span>';
+    wrap.innerHTML='<span class="boot-spinner" aria-hidden="true"></span><span>Starting Cagentic\u2026</span>';
   } else {
     wrap.setAttribute('role','alert');
     wrap.innerHTML='<span class="boot-icon" aria-hidden="true"><svg class="ico"><use href="#i-warning"/></svg></span>'+
-      '<div><h1>Could not open the workspace</h1><p>Check that the local gateway is running, then try again. Your draft and local data have not been changed.</p></div>'+
+      '<div><h1>Cagentic didn\u2019t start</h1><p>Try again. If this keeps happening, quit Cagentic and open it again. Nothing is lost.</p></div>'+
       '<button class="btn-primary boot-retry" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-retry"/></svg>Try again</button>';
     wrap.querySelector('.boot-retry').onclick=boot;
   }
@@ -4287,7 +4352,7 @@ function adoptSettings(settings,since){
   const model=state.settings&&state.settings.model;
   state.settings={...settings,model:model===undefined?settings.model:model};
   if(mm.catalog&&settings.effort) mm.catalog.effort=settings.effort;
-  adoptModel(settings.model,since);
+  adoptModel(settings.model,since); paintFree();
 }
 async function boot(){
   setBootReady(false);
@@ -4296,7 +4361,7 @@ async function boot(){
     const b=await api('/api/bootstrap');
     if(!b||!b.current||b.current.error||!b.settings) throw new Error((b&&b.current&&b.current.error)||'Bootstrap response is incomplete.');
     state.chats=b.chats||[]; state.settings=b.settings; state.projects=b.projects||[];
-    state.userName=b.user_name||''; state.commands=b.commands||[];
+    state.userName=b.user_name||''; state.commands=b.commands||[]; paintFree();
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
     setBootReady(true);
     setCurrent(b.current); noteStandIn(b.current); renderSessions(); setConnectionState('online');
@@ -5107,7 +5172,8 @@ function syncComposerState(){
   sendBtn.classList.toggle('hidden',state.busy&&!next);
   $('#stopBtn').classList.toggle('hidden',!state.busy); $('#stopBtn').classList.toggle('aside',next);
   sendBtn.disabled=!state.bootReady||uploading||!something;
-  sendBtn.title=uploading?'Your file is still being added':state.busy?'Send when this reply is done (Enter)':'Send (Enter)';
+  const key=prefs.sendKey==='mod'?(IS_MAC?'\u2318Enter':'Ctrl+Enter'):'Enter';
+  sendBtn.title=uploading?'Your file is still being added':(state.busy?'Send when this reply is done':'Send')+' ('+key+')';
 }
 function setBusy(on){
   state.busy=on; log.setAttribute('aria-busy',on?'true':'false');
@@ -5755,7 +5821,7 @@ function stStatus(text,isErr){
   if(text&&!isErr) _stStatusTimer=setTimeout(()=>{ el.textContent=''; },1800);
 }
 function stSelectPane(name,{focus=false}={}){
-  if(!ST_PANES[name]) name='general';
+  if(!ST_PANES[name]||$('#stTab-'+name).hidden) name='general';
   _stPane=name;
   document.querySelectorAll('.st-tab').forEach(t=>{
     const on=t.dataset.pane===name;
@@ -5769,6 +5835,7 @@ function stSelectPane(name,{focus=false}={}){
   requestAnimationFrame(()=>$('.st-tab.active').scrollIntoView({block:'nearest',inline:'center'}));
   if(name==='tuning') tnLoadStatus();
   if(name==='models') stCheckUnknown();
+  stWatchChrome();
   try{ sessionStorage.setItem('cagentic_settings_pane',name); }catch(e){}
 }
 function stFieldError(field,message){
@@ -5843,7 +5910,7 @@ function stAfterSave(){
   state.userName=s.user_name||'';
   refreshModelMenu(); refreshContextMeter();
   const title=document.querySelector('.j-empty-title');
-  if(title&&s.model) title.textContent=greeting();
+  if(title&&s.model) title.textContent=emptyTitle();
   stFill();
 }
 function stSetRadio(group,value){
@@ -5862,12 +5929,12 @@ function stFill(){
   set('setName',s.user_name||'');
   stFillModels();
   if($('#setTemp')!==active){ $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature||0).toFixed(2); }
-  check('setStream',s.stream); check('setYolo',s.yolo);
+  check('setStream',s.stream); stFillFree();
   stFillApprovals(s.approvals||[]);
   check('setProactive',s.proactive_enabled!==false);
   check('setDesktopNotifications',s.desktop_notifications!==false);
   $('#setDesktopNotifications').disabled=s.proactive_enabled===false;  // nothing looks, so nothing is sent
-  $('#stNotifyNote').hidden=(s.tool_groups||[]).some(g=>g.enabled&&(g.name==='reminders'||g.name==='life'));
+  $('#stNotifyNote').hidden=s.proactive_enabled===false||(s.tool_groups||[]).some(g=>g.enabled&&(g.name==='reminders'||g.name==='life'));
   check('setMemory',s.memory_enabled!==false); check('setMemoryLearn',s.memory_learn!==false);
   set('setGwPort',s.gateway_port||8700);
   const portNow=s.gateway_port_active, portMoved=portNow&&portNow!==(s.gateway_port||8700);
@@ -5880,8 +5947,7 @@ function stFill(){
   });
   document.querySelectorAll('#settingsModal input[type="checkbox"][data-pref]').forEach(c=>{ c.checked=!!prefs[c.dataset.pref]; });
   check('prefVoiceOut',state.voiceOut);
-  $('#stWorkspace').textContent=s.workspace||''; $('#stWorkspace').title=s.workspace||'';
-  $('#stWorkspaceCopy').hidden=!s.workspace;
+  stFillFolder();
   $('#stVersion').textContent=s.version||'--';
   $('#stFileProblem').hidden=!s.file_problem; $('#stFileProblemText').textContent=s.file_problem||'';
   // Network access is read once, when the app starts listening. The app no
@@ -5901,6 +5967,35 @@ function stFill(){
     : 'Turn on network access above and restart Cagentic first.';
   stLoadDevices();
   stRenderProviders(); stRenderToolGroups(); stRenderMemory(); tnFill(); stFoldNote();
+}
+// ---- the folder ----
+// The system's own folder window belongs to the desktop shell. A page in a browser can only say
+// where the folder is.
+function shellCall(name){ const a=IS_DESKTOP&&window.pywebview&&window.pywebview.api; return a&&a[name]?(...args)=>a[name](...args):null; }
+function stFillFolder(){
+  const s=state.settings||{}, folder=s.workspace_folder||s.workspace||'', picks=!!shellCall('choose_workspace');
+  $('#stWorkspace').textContent=folder;
+  $('#stWorkspaceCopy').hidden=!folder||picks;
+  $('#stWorkspaceOpen').hidden=$('#stWorkspaceChange').hidden=!picks;
+}
+// ---- acting without asking ----
+// What it reaches, in the words the question, the switch and the badge share. A command that isn't
+// confined can change any file, so "in this folder" would be a promise nobody keeps.
+function freeReach(){
+  const s=state.settings||{}, where=s.workspace_words||'its folder';
+  return s.commands_confined?'changes files and runs commands in '+where:'changes files in '+where+' and runs commands';
+}
+function stFillFree(){
+  const s=state.settings||{};
+  $('#setYolo').checked=!!s.yolo; $('#setYolo').closest('.st-row').classList.toggle('on',!!s.yolo);
+  $('#setYoloHint').textContent='Cagentic '+freeReach()+' without asking you first.'+(s.commands_confined?'':' Commands can change any of your files.')+' It ends when you quit Cagentic.';
+}
+// One switch lets a small local model change files, and nothing outside Settings said that it was
+// on. Whoever turned it on for one job had it on for months.
+function paintFree(){ $('#freeBadge').classList.toggle('hidden',!(state.settings&&state.settings.yolo)); }
+async function setFree(on){
+  if(!await saveSetting({yolo:on})||on) return;
+  if($('#settingsModal').classList.contains('hidden')) toast('Cagentic asks again before it changes files or runs commands');
 }
 // What was changed in there still counts while Advanced is closed, so its line says so.
 function stFoldNote(){
@@ -5985,31 +6080,119 @@ function stCheckUnknown(){
   for(const name of ['openai','anthropic']) if(info[name]&&info[name].configured&&/^(unchecked|unreachable)$/.test(info[name].status)) stCheckProvider(name);
 }
 function stRenderToolGroups(){
-  const host=$('#stToolGroups'); if(!host) return;
-  const groups=(state.settings&&state.settings.tool_groups)||[], names=groups.map(g=>g.name).join(' ');
+  const groups=(state.settings&&state.settings.tool_groups)||[], names=groups.map(g=>g.name+(g.more?'-':'')).join(' ');
+  const host=$('#stToolGroups');
   // Built once, then only updated: redrawing the rows after every save dropped the keyboard
   // focus from the switch that had just been used.
-  if(host.dataset.names===names){
-    groups.forEach(g=>{ const c=document.getElementById('tg-'+g.name); if(c) c.checked=!!g.enabled; });
-    return;
+  if(host.dataset.names!==names){
+    host.dataset.names=names;
+    const row=g=>'<div class="st-row"><div class="st-label"><label for="tg-'+esc(g.name)+'">'+esc(g.label)+'</label><small></small></div>'+
+      '<label class="toggle"><input id="tg-'+esc(g.name)+'" type="checkbox" data-group="'+esc(g.name)+'" /><span></span></label></div>'+
+      (ST_NEEDS[g.name]?'<div class="st-needs" id="needs-'+esc(g.name)+'" hidden></div>':'');
+    host.innerHTML=groups.filter(g=>!g.more).map(row).join('');
+    $('#stToolGroupsMore').innerHTML=groups.filter(g=>g.more).map(row).join('');
+    $('#tgMore').hidden=!groups.some(g=>g.more);
+    document.querySelectorAll('#stPane-tools input[data-group]').forEach(c=>{
+      c.onchange=()=>saveSetting({tool_groups:{[c.dataset.group]:c.checked}});
+    });
   }
-  host.dataset.names=names;
-  host.innerHTML=groups.map(g=>'<div class="st-row"><div class="st-label"><label for="tg-'+esc(g.name)+'">'+esc(g.label)+
-    '<span class="st-tag">'+g.tools+' tool'+(g.tools===1?'':'s')+'</span></label>'+(g.hint?'<small>'+esc(g.hint)+'</small>':'')+'</div>'+
-    '<label class="toggle"><input id="tg-'+esc(g.name)+'" type="checkbox" data-group="'+esc(g.name)+'"'+(g.enabled?' checked':'')+' /><span></span></label></div>').join('');
-  host.querySelectorAll('input[data-group]').forEach(c=>{
-    c.onchange=()=>saveSetting({tool_groups:{[c.dataset.group]:c.checked}});
+  groups.forEach(g=>{
+    const c=document.getElementById('tg-'+g.name); if(!c) return;
+    c.checked=!!g.enabled; c.closest('.st-row').querySelector('small').textContent=g.hint||'';
   });
+  stFillNeeds();
 }
-const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
-const MOD_KEY=IS_MAC?'⌘':'Ctrl', SHIFT_KEY=IS_MAC?'⇧':'Shift';
+// What a tool still needs before it can do anything, under its own switch. Browser, GitHub and MCP
+// could be switched on and said "Saved", and nothing told the person that this wasn't all.
+const ST_NEEDS={browser:stNeedsChrome,github:stNeedsGithub,mcp:stNeedsServers};
+function stFillNeeds(){
+  const s=state.settings||{}, has=s.connections||{};
+  (s.tool_groups||[]).forEach(g=>{
+    const box=ST_NEEDS[g.name]&&document.getElementById('needs-'+g.name); if(!box) return;
+    // Redrawn only when something about it changed: a half-typed token would go, and the focus.
+    const now=JSON.stringify([g.enabled,has[g.name]]);
+    if(box.dataset.now===now) return;
+    const was=box.contains(document.activeElement)?document.activeElement:null, same=was&&(was.id?'#'+was.id:'[data-do="'+was.dataset.do+'"]');
+    box.dataset.now=now;
+    const html=g.enabled&&has[g.name]?ST_NEEDS[g.name](has[g.name]):'';
+    box.innerHTML=html; box.hidden=!html;
+    if(was) (box.querySelector(same)||document.getElementById('tg-'+g.name)).focus({preventScroll:true});
+  });
+  stWatchChrome();
+}
+const stDo=(what,label,cls)=>'<button class="st-btn'+(cls?' '+cls:'')+'" type="button" data-do="'+what+'"><span>'+label+'</span></button>';
+function stNeedsChrome(has){
+  if(has.state==='connected') return '<p class="st-needs-line"><span class="st-dot on" aria-hidden="true"></span>Connected to Chrome.</p>';
+  if(has.state==='closed') return '<p class="st-needs-line">Chrome can\u2019t reach Cagentic: its port is in use by another program.</p>'+stDo('chrome-again','Try again');
+  const code='<li>Click the Cagentic icon in Chrome, paste this code and press Save. '+stDo('copy-code','Copy code')+'</li>';
+  if(has.state==='refused') return '<p class="st-needs-line"><span class="st-dot" aria-hidden="true"></span>Chrome has an old code.</p><ol class="st-steps one">'+code+'</ol>';
+  return '<p class="st-needs-line"><span class="st-dot" aria-hidden="true"></span>Chrome isn\u2019t connected yet. This has to be done once:</p><ol class="st-steps">'+
+    '<li>In Chrome, open <code>chrome://extensions</code> and switch on \u201cDeveloper mode\u201d. '+stDo('copy-page','Copy address')+'</li>'+
+    (has.extension
+      ?'<li>Press \u201cLoad unpacked\u201d and choose this folder. '+stDo('copy-extension','Copy path')+'<code class="st-path">'+esc(has.extension)+'</code></li>'
+      :'<li>Download the <a href="https://github.com/Darthness2/Cagentic/tree/main/extension" target="_blank" rel="noopener noreferrer">extension folder</a>, press \u201cLoad unpacked\u201d and choose it.</li>')+
+    code+'</ol>';
+}
+function stNeedsGithub(has){
+  const token='Token'+(has.hint?' ending '+has.hint:'')+(has.from_env?' from an environment variable':'');
+  const says=!has.token?'GitHub needs an access token first':has.login?'Signed in as '+has.login+' \u00b7 '+token[0].toLowerCase()+token.slice(1):token+(has.problem||has.from_env?'':' saved');
+  const line='<p class="st-needs-line"><span class="st-dot'+(has.token&&!has.problem?' on':'')+'" aria-hidden="true"></span>'+esc(says)+'</p>';
+  if(has.from_env) return line;
+  return line+
+    '<div class="st-inline"><input id="setGithubToken" class="st-input mono" type="password" spellcheck="false" autocomplete="off" aria-label="GitHub access token" placeholder="'+(has.token?'Paste a new token to replace it':'Paste the token')+'" />'+
+    stDo('github-save','Save')+(has.token?stDo('github-remove','Remove','quiet'):'')+'</div>'+
+    (has.problem?'<small class="st-provider-note st-problem" role="status">'+esc(has.problem)+'</small>':'')+
+    (has.login?'':'<small class="st-provider-note"><a href="https://github.com/settings/personal-access-tokens" target="_blank" rel="noopener noreferrer">Create a token on GitHub</a>. You choose there which repositories it may see.</small>');
+}
+function stNeedsServers(has){
+  return (has.servers||[]).length?'':'<p class="st-needs-line">None is set up yet. <a href="https://github.com/Darthness2/Cagentic#configuring-mcp-servers" target="_blank" rel="noopener noreferrer">How to add one</a></p>';
+}
+// Chrome connects while this page is open, and the page says so by itself.
+let _stChromeTimer=null;
+function stWatchChrome(){
+  const s=state.settings||{}, has=(s.connections||{}).browser||{};
+  const on=(s.tool_groups||[]).some(g=>g.name==='browser'&&g.enabled)&&/^(waiting|refused)$/.test(has.state);
+  const looks=on&&_stPane==='tools'&&!$('#settingsModal').classList.contains('hidden');
+  clearTimeout(_stChromeTimer); _stChromeTimer=null;
+  if(looks) _stChromeTimer=setTimeout(async()=>{
+    try{ const now=await api('/api/connections'); if(state.settings) state.settings.connections=now; }catch(e){}
+    stFillNeeds();
+  },2000);
+}
+async function stGithub(token,btn){
+  btn.disabled=true;
+  const ok=await saveSetting({github_token:token}), has=((state.settings||{}).connections||{}).github||{};
+  btn.disabled=false;
+  if(ok) stStatus(!token?'Token removed':has.problem?'':'Token saved');
+}
+$('#stPane-tools').addEventListener('click',async e=>{
+  const btn=e.target.closest('button[data-do]'); if(!btn) return;
+  const what=btn.dataset.do, has=((state.settings||{}).connections||{}).browser||{};
+  const copy=(text,label)=>copyText(text).then(()=>flashBtn(btn,'Copied',label)).catch(()=>flashBtn(btn,'Failed',label));
+  if(what==='copy-page') copy('chrome://extensions','Copy address');
+  else if(what==='copy-extension') copy(has.extension,'Copy path');
+  else if(what==='copy-code'){
+    try{ const r=await api('/api/browser/code',{}); if(!r.code) throw new Error('no code'); await copy(r.code,'Copy code'); }
+    catch(err){ stStatus('The code could not be read. Try again.',true); }
+  }
+  else if(what==='chrome-again') saveSetting({tool_groups:{browser:true}});
+  else if(what==='github-remove') stGithub('',btn);
+  else if(what==='github-save'){
+    const box=$('#setGithubToken');
+    if(!box.value.trim()){ box.focus(); stStatus('Paste the token first.',true); return; }
+    stGithub(box.value.trim(),btn);
+  }
+});
+$('#stPane-tools').addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&e.target.id==='setGithubToken'){ e.preventDefault(); $('[data-do="github-save"]').click(); }
+});
 document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
 function stRenderKeys(){
   const send=prefs.sendKey==='mod';
   const keys=[
     ['Send a message',send?[MOD_KEY,'Enter']:['Enter']],
     ['New line',send?['Enter']:[SHIFT_KEY,'Enter']],
-    ['Stop a response',['Esc']],
+    ['Stop the reply',['Esc']],
     ['Search chats, models and actions',[MOD_KEY,'K']],
     ['New chat',[MOD_KEY,SHIFT_KEY,'O']],
     ['Switch model',[MOD_KEY,SHIFT_KEY,'M']],
@@ -6024,6 +6207,8 @@ function stRenderKeys(){
   $('#stKeys').innerHTML=keys.map(([what,combo])=>'<div class="st-row"><div class="st-label"><span>'+esc(what)+'</span></div>'+
     '<span class="st-combo">'+combo.map(k=>k.length>6?'<span class="st-combo-text">'+esc(k)+'</span>':'<kbd>'+esc(k)+'</kbd>').join('')+'</span></div>').join('');
   document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
+  // Not "the other combination": with Enter chosen, Ctrl+Enter sends as well.
+  $('#stSendHint').textContent=(send?'Enter':'Shift+Enter')+' starts a new line.';
 }
 let _stAsked=0; // opened twice in a row, the answer to the first may be the last to come
 function openSettings(pane,opts={}){
@@ -6071,7 +6256,7 @@ function stDesktopFill(){
 // -- wiring --
 document.querySelectorAll('.st-tab').forEach(t=>{ t.onclick=()=>stSelectPane(t.dataset.pane); });
 $('.st-tabs').addEventListener('keydown',e=>{
-  const tabs=[...document.querySelectorAll('.st-tab')], at=tabs.findIndex(t=>t.dataset.pane===_stPane);
+  const tabs=[...document.querySelectorAll('.st-tab:not([hidden])')], at=tabs.findIndex(t=>t.dataset.pane===_stPane);
   let next=-1;
   if(e.key==='ArrowDown'||e.key==='ArrowRight') next=(at+1)%tabs.length;
   else if(e.key==='ArrowUp'||e.key==='ArrowLeft') next=(at-1+tabs.length)%tabs.length;
@@ -6082,8 +6267,11 @@ $('.st-tabs').addEventListener('keydown',e=>{
 // Segmented controls and the theme tiles are radio groups: click or arrow keys.
 function stPickRadio(group,value){
   stSetRadio(group,value);
-  if(group.dataset.pref==='theme') applyTheme(value);
-  else if(group.dataset.pref){ setPref(group.dataset.pref,value); if(group.dataset.pref==='sendKey') stRenderKeys(); }
+  if(group.dataset.pref==='theme'){ applyTheme(value); stStatus('Saved'); }
+  else if(group.dataset.pref){
+    setPref(group.dataset.pref,value); stStatus('Saved');
+    if(group.dataset.pref==='sendKey'){ stRenderKeys(); syncComposerState(); }
+  }
   else if(group.dataset.setting) saveSetting({[group.dataset.setting]:value});
 }
 document.querySelectorAll('#settingsModal [role="radiogroup"]').forEach(group=>{
@@ -6101,11 +6289,21 @@ document.querySelectorAll('#settingsModal [role="radiogroup"]').forEach(group=>{
   });
 });
 document.querySelectorAll('#settingsModal input[type="checkbox"][data-pref]').forEach(c=>{
-  c.onchange=()=>setPref(c.dataset.pref,c.checked);
+  c.onchange=()=>{ setPref(c.dataset.pref,c.checked); stStatus('Saved'); };
 });
 document.querySelectorAll('#settingsModal input[type="checkbox"][data-setting]').forEach(c=>{
   c.onchange=()=>saveSetting({[c.dataset.setting]:c.checked});
 });
+$('#setYolo').onchange=e=>{
+  const box=e.target;
+  if(!box.checked){ setFree(false); return; }
+  box.checked=false;  // until the question is answered
+  showConfirm('Cagentic then '+freeReach()+' without a question, until you turn this off or quit Cagentic.'+
+    (state.settings.commands_confined?'':' Commands can change any of your files.'),
+    ()=>{ box.checked=true; setFree(true); },{title:'Let Cagentic act without asking?',ok:'Turn on',danger:false});
+};
+$('#freeBadge').onclick=()=>{ setFree(false); input.focus(); };
+$('#stRemindersOn').onclick=async()=>{ if(await saveSetting({tool_groups:{reminders:true}})) $('#setProactive').focus(); }; // the button is gone
 $('#setName').addEventListener('change',e=>saveSetting({user_name:e.target.value}));
 $('#setModel').addEventListener('change',async e=>{
   // For new chats: the open one keeps the model it has, unless nothing was said in it yet.
@@ -6180,10 +6378,11 @@ function stHasVoice(){
   if(!voices.length) stStatus('This device has no voices to read with.',true);
   return !!voices.length;
 }
-$('#prefVoiceOut').onchange=()=>{ toggleVoiceOut(); if(state.voiceOut) stHasVoice(); };
+$('#prefVoiceOut').onchange=()=>{ toggleVoiceOut(); if(!state.voiceOut||stHasVoice()) stStatus('Saved'); };
 $('#setVoice').addEventListener('change',e=>{
   state.voiceName=e.target.value||'';
   try{ localStorage.setItem('cagentic_voice',state.voiceName); }catch(_){}
+  stStatus('Saved');
 });
 $('#stVoiceTest').onclick=()=>stHasVoice()&&speak('This is how Cagentic sounds when it reads a reply aloud.');
 $('#setAutostart').onchange=e=>{
@@ -6195,8 +6394,19 @@ $('#stWorkspaceCopy').onclick=e=>{
   const btn=e.currentTarget;
   copyText($('#stWorkspace').textContent||'').then(()=>flashBtn(btn,'Copied','Copy path')).catch(()=>flashBtn(btn,'Failed','Copy path'));
 };
-$('#stOpenData').onclick=()=>{ const a=window.pywebview&&window.pywebview.api; if(a&&a.open_data_folder) a.open_data_folder(); };
-$('#stOpenLogs').onclick=()=>{ const a=window.pywebview&&window.pywebview.api; if(a&&a.open_logs) a.open_logs(); };
+$('#stWorkspaceOpen').onclick=()=>{ const open=shellCall('open_workspace'); if(open) open(); };
+$('#stWorkspaceChange').onclick=async e=>{
+  const btn=e.currentTarget, pick=shellCall('choose_workspace'); if(!pick) return;
+  btn.disabled=true;  // the system's own window is open until somebody chose or closed it
+  try{
+    const r=await pick()||{};
+    if(r.workspace){ const since=mm.changes; adoptSettings(await api('/api/settings'),since); stFill(); }
+    if(r.error) stStatus(r.error,true); else if(r.workspace) stStatus('Saved');
+  }catch(err){ stStatus('The folder could not be changed. Try again.',true); }
+  btn.disabled=false; btn.focus();
+};
+$('#stOpenData').onclick=()=>{ const open=shellCall('open_data_folder'); if(open) open(); };
+$('#stOpenLogs').onclick=()=>{ const open=shellCall('open_logs'); if(open) open(); };
 // Pairing: a one-time code, shown with the time it has left.
 function stPairStop(){
   clearInterval(_stPairTimer); _stPairTimer=null;
@@ -6240,7 +6450,7 @@ $('#stExportAll').onclick=async()=>{
   btn.disabled=false;
 };
 $('#stEraseAll').onclick=()=>{
-  showConfirm('Every chat with its attachments, memory, skill, note, task, goal, calendar event, inbox item, paired device and backup is removed from this computer. Settings and keys stay. This can\u2019t be undone.',async()=>{
+  showConfirm('Chats, projects, memories, skills, notes, tasks, goals, calendar, reminders, routines, inbox, paired devices and backups are deleted from this computer. Your settings and keys stay. This can\u2019t be undone.',async()=>{
     try{
       const r=await api('/api/data/erase',{confirm:true}), current=requireCurrent(r);
       state.chats=r.chats||[]; state.projects=r.projects||[];
@@ -6252,7 +6462,7 @@ $('#stEraseAll').onclick=()=>{
 };
 $('#stDeleteAll').onclick=()=>{
   const n=state.chats.length;
-  showConfirm('Every conversation and its attachments are removed. Projects are kept, and the daily backups keep a copy for up to 7 days. This can\u2019t be undone.',async()=>{
+  showConfirm('Every chat and the files you attached are deleted. Projects stay, and the daily backups keep a copy for up to 7 days.',async()=>{
     try{
       const r=await api('/api/chats/delete-all',{confirm:true}), current=requireCurrent(r);
       state.chats=r.chats||[]; state.projects=r.projects||state.projects;
@@ -6398,8 +6608,11 @@ async function stLoadDevices(){
 }
 function stRenderDevices(){
   const list=$('#stDevices'); if(!list) return;
-  const all=_devices||[];
+  const all=_devices||[], s=state.settings||{};
   $('#stDevicesRemoveAll').hidden=all.length<2;
+  // A whole section said that nothing is paired, with no way to pair anything from it. The one
+  // that is open stays until it is left.
+  $('#stTab-devices').hidden=!(all.length||s.lan||s.lan_active||_stPane==='devices');
   list.innerHTML=all.length?all.map(d=>
     '<div class="st-mem-row" data-id="'+esc(d.id)+'"><div class="st-mem-text"><span>'+esc(d.name)+'</span>'+
     '<small>Paired '+esc(d.paired_at?new Date(d.paired_at*1000).toLocaleDateString(UI_LANG,{year:'numeric',month:'short',day:'numeric'}):'')+'</small></div>'+
@@ -6413,7 +6626,7 @@ $('#stDevices').addEventListener('click',e=>{
     try{ _devices=(await api('/api/devices/remove',{id:d.id})).devices||[]; toast('Device removed'); }
     catch(e){ toast(e.message||'That device could not be removed.',true); }
     stRenderDevices();
-    ($('#stDevices button')||$('#setGwPort')).focus();  // the button that was used is gone
+    ($('#stDevices button')||$('#stTab-devices')).focus();  // the button that was used is gone
   },{title:'Remove “'+d.name+'”?',ok:'Remove device'});
 });
 $('#stDevicesRemoveAll').onclick=()=>{
@@ -6422,7 +6635,7 @@ $('#stDevicesRemoveAll').onclick=()=>{
     try{ _devices=(await api('/api/devices/remove',{all:true})).devices||[]; toast('All devices removed'); }
     catch(e){ toast(e.message||'Devices could not be removed.',true); }
     stRenderDevices();
-    ($('#stDevices button')||$('#setGwPort')).focus();
+    ($('#stDevices button')||$('#stTab-devices')).focus();
   },{title:'Remove all '+n+' devices?',ok:'Remove all'});
 };
 

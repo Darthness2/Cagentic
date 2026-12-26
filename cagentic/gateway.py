@@ -456,6 +456,7 @@ _STEP_RX = re.compile(r"<step\s+\d+(?:\s*/\s*\d+)?\s*>", re.IGNORECASE)
 # pipeline can read them back; see Gateway.save_upload.
 UPLOAD_DIR = ".cagentic/uploads"
 _UPLOAD_FOLDERS = "upload_folders"  # in the store: every folder that has one of those
+_WORKED_IN = "worked_in"  # in the store: the folders Cagentic worked in before this one
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024
 # One page of browser context; a whole article would swamp the turn.
 MAX_PAGE_CONTEXT = 8000
@@ -1265,14 +1266,14 @@ class Gateway:
             # Without a sandbox there is nothing to say "no network" about: it
             # used to say so anyway, next to "none".
             return {
-                "sandbox": "It can change any of your files, not only the ones in the workspace.",
+                "sandbox": "It can change any of your files, not only the ones in Cagentic's folder.",
                 "unconfined": True,
             }
         network = bool(args.get("network")) or (
             str(shell_cfg.get("network", "deny")).lower() == "allow"
         )
         return {
-            "sandbox": "It can only change files in the workspace"
+            "sandbox": "It can only change files in Cagentic's folder"
             + ("." if network else ", and has no internet."),
             "network": bool(args.get("network")),
         }
@@ -2228,13 +2229,22 @@ class Gateway:
         return None
 
     def show_file(self, path: str, how: str) -> tuple[dict, int]:
-        """Open a file of the open chat's folder on this computer, or show where it is."""
+        """Open a file of the open chat's folder on this computer, or show where it is.
+
+        An older chat's file is in the folder Cagentic worked in at that time, so those count too."""
         from . import open_file
         from .tools import PathEscapeError, _resolve_contained
 
-        try:
-            found = _resolve_contained(path, self.agent.state.workspace)
-        except (PathEscapeError, OSError, ValueError):
+        found: Path | None = None
+        for folder in (self.agent.state.workspace, *self._remembered(_WORKED_IN)):
+            try:
+                there = _resolve_contained(path, folder)
+                found = there if found is None or there.exists() else found
+            except (PathEscapeError, OSError, ValueError):
+                continue
+            if found.exists():
+                break
+        if found is None:
             return {"error": "That file isn\u2019t in the folder Cagentic works in."}, 400
         if not path or not found.exists():
             return {"error": f"{found.name} isn\u2019t there any more."}, 404
@@ -2252,8 +2262,11 @@ class Gateway:
             storage.put(_UPLOAD_FOLDERS, str(workspace), str(workspace))
 
     @staticmethod
-    def _folders_with_uploads() -> list[Path]:
-        return [Path(folder) for folder in map(str, storage.list_values(_UPLOAD_FOLDERS))]
+    def _remembered(kind: str) -> list[Path]:
+        return [Path(folder) for folder in map(str, storage.list_values(kind))]
+
+    def _folders_with_uploads(self) -> list[Path]:
+        return self._remembered(_UPLOAD_FOLDERS)
 
     def context_status(self) -> dict:
         """The context meter for the open chat, whether or not a reply is running."""
@@ -2269,6 +2282,8 @@ class Gateway:
             "title": self.session.get("title") or "New chat",
             "model": self._model_spec,
             "messages": self.render_messages(self.engine.messages),
+            # A new chat isn't in the list yet, so nothing else says which project it was started in.
+            "project_id": self.session.get("project_id") or "",
         }
         if self.session.get("project") is not None:
             current["project"] = self.session["project"]
@@ -2668,8 +2683,10 @@ class Gateway:
             "chats": self.list_chats(),
         }
 
-    def update_project_config(self, project_id: str, system_prompt: str, context: str) -> dict:
-        proj = projects.update_config(project_id, system_prompt, context)
+    def update_project_config(
+        self, project_id: str, system_prompt: str, context: str, name: str = ""
+    ) -> dict:
+        proj = projects.update_config(project_id, system_prompt, context, name)
         if proj is None:
             return {"error": "That project no longer exists."}
         self._apply_project_text(self.engine, self.session)
@@ -2826,7 +2843,7 @@ class Gateway:
     # what it is for. A group missing here still shows, there and under its own name, so adding
     # one to TOOL_GROUPS can't hide it.
     _TOOLS_SHOWN: dict[str, tuple[str, str]] = {
-        "files": ("Files", "Read, search and change files in the workspace."),
+        "files": ("Files", "Read, search and change files in its folder."),
         "web": ("Web", "Search the web and read pages."),
         "shell": ("Commands", ""),  # see _commands_reach
         "memory": ("Memory", "Remember things about you from one chat to the next."),
@@ -2879,7 +2896,7 @@ class Gateway:
         """The Commands row. It said "each one confined to the workspace" on every computer, also
         on those where the approval card said that a command can change any file."""
         if self._commands_confined():
-            return "Run commands. They can only change files in the workspace."
+            return "Run commands. They can only change files in its folder."
         return "Run commands. They can change any of your files."
 
     def connections(self) -> dict:
@@ -4764,6 +4781,8 @@ class Gateway:
     def _work_in(self, folder: Path) -> None:
         if (self._default_workspace / UPLOAD_DIR).is_dir():
             self._note_upload_folder(self._default_workspace)
+        if folder != self._default_workspace:
+            storage.put(_WORKED_IN, str(self._default_workspace), str(self._default_workspace))
         self._default_workspace = folder
         self._activate_session_project()
         try:
@@ -6582,8 +6601,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(
                 gw.update_project_config(
                     str(b.get("id", "")),
-                    b.get("system_prompt", ""),
-                    b.get("context", ""),
+                    str(b.get("system_prompt") or ""),
+                    str(b.get("context") or ""),
+                    str(b.get("name") or ""),
                 )
             )
             return

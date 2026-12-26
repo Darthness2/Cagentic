@@ -249,6 +249,18 @@ def test_only_files_of_the_folder_it_works_in_are_shown(gateway, tmp_path) -> No
     assert len(gateway.opened) == 3
 
 
+def test_an_older_chats_file_opens_after_the_folder_was_changed(gateway, tmp_path) -> None:
+    letters = tmp_path / "letters"
+    letters.mkdir()
+    (letters / "note.txt").write_text("x")
+    assert "error" not in gateway.choose_workspace(str(letters))
+    assert gateway.show_file("note.txt", "open") == ({"ok": True}, 200)
+    assert gateway.show_file("page.html", "open") == ({"ok": True}, 200)
+    assert gateway.show_file(str(tmp_path / "work" / "page.html"), "folder") == ({"ok": True}, 200)
+    (tmp_path / "secret.txt").write_text("x")
+    assert gateway.show_file(str(tmp_path / "secret.txt"), "open")[1] == 400
+
+
 def test_a_paired_phone_cannot_open_files_on_the_computer(gateway) -> None:
     gateway.port = gateway.requested_port = 18993
     assert gateway.start()

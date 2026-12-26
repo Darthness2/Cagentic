@@ -149,9 +149,11 @@
       </div>
     </div>
     <div class="conversation-heading">
+      <button id="conversationProject" class="hdr-project" type="button" hidden><span></span></button>
       <h1 id="conversationTitle" title="Rename this chat">New chat</h1>
     </div>
     <div class="hdr-right">
+      <button class="hdr-free hidden" id="freeBadge" type="button" title="Cagentic changes files and runs commands without asking you. Click to have it ask again."><span class="hdr-free-dot" aria-hidden="true"></span><span>Acts without asking</span></button>
       <button class="icon-btn hdr-icon" id="newMissionBtn" type="button" title="New chat (Ctrl+Shift+O)" aria-label="New chat">
         <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
       </button>
@@ -287,7 +289,7 @@
         <button class="st-tab" type="button" role="tab" id="stTab-tools" data-pane="tools" aria-controls="stPane-tools"><svg class="ico" aria-hidden="true"><use href="#i-tool"/></svg><span>Tools</span></button>
         <button class="st-tab" type="button" role="tab" id="stTab-voice" data-pane="voice" aria-controls="stPane-voice"><svg class="ico" aria-hidden="true"><use href="#i-volume"/></svg><span>Voice</span></button>
         <button class="st-tab" type="button" role="tab" id="stTab-notifications" data-pane="notifications" aria-controls="stPane-notifications"><svg class="ico" aria-hidden="true"><use href="#i-bell"/></svg><span>Notifications</span></button>
-        <button class="st-tab" type="button" role="tab" id="stTab-devices" data-pane="devices" aria-controls="stPane-devices"><svg class="ico" aria-hidden="true"><use href="#i-devices"/></svg><span>Devices</span></button>
+        <button class="st-tab" type="button" role="tab" hidden id="stTab-devices" data-pane="devices" aria-controls="stPane-devices"><svg class="ico" aria-hidden="true"><use href="#i-devices"/></svg><span>Devices</span></button>
         <button class="st-tab" type="button" role="tab" id="stTab-shortcuts" data-pane="shortcuts" aria-controls="stPane-shortcuts"><svg class="ico" aria-hidden="true"><use href="#i-keyboard"/></svg><span>Shortcuts</span></button>
         <button class="st-tab" type="button" role="tab" id="stTab-data" data-pane="data" aria-controls="stPane-data"><svg class="ico" aria-hidden="true"><use href="#i-database"/></svg><span>Data</span></button>
         <button class="st-tab" type="button" role="tab" id="stTab-about" data-pane="about" aria-controls="stPane-about"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg><span>About</span></button>
@@ -308,7 +310,7 @@
               <input id="setName" class="st-input" type="text" placeholder="Your name" autocomplete="off" data-setting="user_name" />
             </div>
             <div class="st-row">
-              <div class="st-label"><span id="lblSendKey">Send messages with</span><small>The other key combination starts a new line.</small></div>
+              <div class="st-label"><span id="lblSendKey">Send messages with</span><small id="stSendHint"></small></div>
               <div class="seg" role="radiogroup" aria-labelledby="lblSendKey" data-pref="sendKey">
                 <button type="button" role="radio" data-value="enter">Enter</button>
                 <button type="button" role="radio" data-value="mod"><span class="mod-key">Ctrl</span>+Enter</button>
@@ -319,19 +321,33 @@
               <label class="toggle"><input id="prefStarters" type="checkbox" data-pref="starters" /><span></span></label>
             </div>
           </div>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><span id="stFolderTitle">Folder</span><small>Where Cagentic reads and changes files.</small><code class="st-path" id="stWorkspace"></code></div>
+              <span class="st-btns">
+                <button id="stWorkspaceCopy" class="st-btn" type="button" hidden><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy path</span></button>
+                <button id="stWorkspaceOpen" class="st-btn" type="button" aria-describedby="stFolderTitle" hidden>Open</button>
+                <button id="stWorkspaceChange" class="st-btn" type="button" aria-describedby="stFolderTitle" hidden>Change&#8230;</button>
+              </span>
+            </div>
+          </div>
           <div class="st-group desktop-only" id="stDesktopGeneral">
             <div class="st-row">
-              <div class="st-label"><label for="setAutostart">Start when I sign in</label><small>Cagentic opens in the tray, so reminders, routines and paired devices keep working.</small></div>
+              <div class="st-label"><label for="setAutostart">Start when I sign in</label><small>Cagentic starts without a window, so reminders and routines keep working.</small></div>
               <label class="toggle"><input id="setAutostart" type="checkbox" /><span></span></label>
             </div>
           </div>
-          <div class="st-group">
-            <div class="st-row">
-              <div class="st-label"><span>Workspace</span><small>The folder Cagentic reads and edits files in. To use another one, ask for it in a chat.</small></div>
-              <span class="st-value-row"><code class="st-value" id="stWorkspace"></code>
-                <button id="stWorkspaceCopy" class="st-btn" type="button" hidden><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy path</span></button></span>
+          <details class="st-fold">
+            <summary><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg>Advanced</summary>
+            <div class="st-fold-in">
+              <div class="st-group">
+                <div class="st-row">
+                  <div class="st-label"><label for="setGwPort">Port</label><small id="stPortHint">Applies the next time Cagentic starts.</small></div>
+                  <input id="setGwPort" class="st-input mono narrow" type="number" min="1" max="65535" placeholder="8700" data-setting="gateway_port" />
+                </div>
+              </div>
             </div>
-          </div>
+          </details>
         </section>
 
         <section class="st-pane" id="stPane-appearance" role="tabpanel" aria-labelledby="stTab-appearance" data-pane="appearance" hidden>
@@ -345,7 +361,7 @@
           </div>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><span id="lblTextSize">Text size</span><small>The size of messages in a conversation.</small></div>
+              <div class="st-label"><span id="lblTextSize">Text size</span><small>The size of the messages in a chat.</small></div>
               <div class="seg" role="radiogroup" aria-labelledby="lblTextSize" data-pref="textSize">
                 <button type="button" role="radio" data-value="small">Small</button>
                 <button type="button" role="radio" data-value="default">Default</button>
@@ -353,7 +369,7 @@
               </div>
             </div>
             <div class="st-row">
-              <div class="st-label"><span id="lblWidth">Conversation width</span><small>How wide messages run on a large window.</small></div>
+              <div class="st-label"><span id="lblWidth">Chat width</span><small>How wide messages run on a large window.</small></div>
               <div class="seg" role="radiogroup" aria-labelledby="lblWidth" data-pref="width">
                 <button type="button" role="radio" data-value="narrow">Narrow</button>
                 <button type="button" role="radio" data-value="default">Default</button>
@@ -361,7 +377,7 @@
               </div>
             </div>
             <div class="st-row">
-              <div class="st-label"><span id="lblDensity">Density</span><small>Compact fits more of a conversation on screen.</small></div>
+              <div class="st-label"><span id="lblDensity">Density</span><small>Compact fits more of a chat on the screen.</small></div>
               <div class="seg" role="radiogroup" aria-labelledby="lblDensity" data-pref="density">
                 <button type="button" role="radio" data-value="comfortable">Comfortable</button>
                 <button type="button" role="radio" data-value="compact">Compact</button>
@@ -382,13 +398,12 @@
               <label class="toggle"><input id="prefMotion" type="checkbox" data-pref="reduceMotion" /><span></span></label>
             </div>
           </div>
-          <p class="st-note">Appearance is saved on this device, so a paired phone can keep its own.</p>
         </section>
 
         <section class="st-pane" id="stPane-personalization" role="tabpanel" aria-labelledby="stTab-personalization" data-pane="personalization" hidden>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><span id="lblStyle">Response style</span><small>How much Cagentic says by default.</small></div>
+              <div class="st-label"><span id="lblStyle">Reply style</span><small>How much Cagentic says by default.</small></div>
               <div class="seg" role="radiogroup" aria-labelledby="lblStyle" data-setting="response_style">
                 <button type="button" role="radio" data-value="concise">Concise</button>
                 <button type="button" role="radio" data-value="default">Default</button>
@@ -411,7 +426,7 @@
               <label class="toggle"><input id="setMemory" type="checkbox" data-setting="memory_enabled" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setMemoryLearn">Learn from chats</label><small>Every few messages, Cagentic looks back for anything worth keeping, and writes down how it did a job worth repeating as a skill.</small></div>
+              <div class="st-label"><label for="setMemoryLearn">Learn from chats</label><small>Cagentic notes useful facts from your chats, and the steps of a job that went well so it can repeat them. Both are listed below.</small></div>
               <label class="toggle"><input id="setMemoryLearn" type="checkbox" data-setting="memory_learn" /><span></span></label>
             </div>
           </div>
@@ -426,7 +441,7 @@
           <div class="st-group st-mem" id="stMemList" aria-labelledby="stMemTitle" aria-live="polite"></div>
           <div class="st-section-head"><h4 id="stSkillTitle">Skills Cagentic wrote</h4></div>
           <div class="st-group st-mem" id="stSkillList" aria-labelledby="stSkillTitle"></div>
-          <p class="st-note">Memories and skills stay on this computer. Say "forget that" in any chat to remove something, or edit it here.</p>
+          <p class="st-note">Memories and skills stay on this computer. Say “forget that” in any chat to remove something, or edit it here.</p>
         </section>
 
         <section class="st-pane" id="stPane-models" role="tabpanel" aria-labelledby="stTab-models" data-pane="models" hidden>
@@ -444,14 +459,14 @@
               </div>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setStream">Stream responses</label><small>Show a reply as it is written rather than all at once.</small></div>
+              <div class="st-label"><label for="setStream">Show replies as they are written</label><small>Off shows each reply all at once, when it is done.</small></div>
               <label class="toggle"><input id="setStream" type="checkbox" data-setting="stream" /><span></span></label>
             </div>
           </div>
 
           <div class="st-section-head">
             <h4>Providers</h4>
-            <button id="stBrowseModels" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-download"/></svg>Browse and download models</button>
+            <button id="stBrowseModels" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-download"/></svg>Get models</button>
           </div>
           <div class="st-group" id="stProviders">
             <div class="st-provider" data-provider="ollama">
@@ -635,18 +650,22 @@
         <section class="st-pane" id="stPane-tools" role="tabpanel" aria-labelledby="stTab-tools" data-pane="tools" hidden>
           <div class="st-group">
             <div class="st-row st-risk">
-              <div class="st-label"><label for="setYolo">Auto-approve tool actions</label><small id="setYoloHint">Skips the confirmation before tools make changes. Leave this off unless you trust the active workspace and prompt.</small></div>
-              <label class="toggle"><input id="setYolo" type="checkbox" aria-describedby="setYoloHint" data-setting="yolo" /><span></span></label>
+              <div class="st-label"><label for="setYolo">Act without asking</label><small id="setYoloHint"></small></div>
+              <label class="toggle"><input id="setYolo" type="checkbox" aria-describedby="setYoloHint" /><span></span></label>
             </div>
             <div class="st-approvals" id="stApprovals" hidden></div>
             <div class="st-row" id="stWinSandboxRow" hidden>
-              <div class="st-label"><label for="setWinSandbox">Confine commands</label><small id="setWinSandboxHint">Runs shell commands in a Windows AppContainer: they can only change files in the workspace and can't use the internet unless they ask. Tools installed just for you, like Python or Node in your user folder, can't run inside it.</small></div>
+              <div class="st-label"><label for="setWinSandbox">Confine commands</label><small id="setWinSandboxHint">Commands can then change files only in Cagentic’s folder, and ask before they use the internet. Programs installed just for you, often Python or Node, don’t run this way.</small></div>
               <label class="toggle"><input id="setWinSandbox" type="checkbox" aria-describedby="setWinSandboxHint" data-setting="windows_sandbox" /><span></span></label>
             </div>
           </div>
-          <div class="st-section-head"><h4>What Cagentic can use</h4></div>
-          <div class="st-group" id="stToolGroups"></div>
-          <p class="st-note">Fewer tools leave more room for the conversation, which matters most on small local models.</p>
+          <div class="st-section-head"><h4 id="stToolsTitle">What Cagentic can use</h4></div>
+          <div class="st-group" id="stToolGroups" role="group" aria-labelledby="stToolsTitle"></div>
+          <details class="st-fold" id="tgMore">
+            <summary><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg>More</summary>
+            <div class="st-fold-in"><div class="st-group" id="stToolGroupsMore" role="group" aria-labelledby="stToolsTitle"></div></div>
+          </details>
+          <p class="st-note">Fewer tools leave more room for the chat, which matters most with small local models.</p>
         </section>
 
         <section class="st-pane" id="stPane-voice" role="tabpanel" aria-labelledby="stTab-voice" data-pane="voice" hidden>
@@ -678,15 +697,15 @@
         <section class="st-pane" id="stPane-notifications" role="tabpanel" aria-labelledby="stTab-notifications" data-pane="notifications" hidden>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><label for="setProactive">Watch my schedule and deadlines</label><small>Cagentic checks reminders, deadlines and routines in the background. With this off, none of them go off on their own.</small></div>
+              <div class="st-label"><label for="setProactive">Reminders, deadlines and routines</label><small>With this off, nothing reminds you and routines don’t run.</small></div>
               <label class="toggle"><input id="setProactive" type="checkbox" data-setting="proactive_enabled" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setDesktopNotifications">Desktop notifications</label><small>Show a system notification when something needs you. With this off, reminders stay silent.</small></div>
+              <div class="st-label"><label for="setDesktopNotifications">Desktop notifications</label><small>Show them on the desktop, also when Cagentic’s window is closed.</small></div>
               <label class="toggle"><input id="setDesktopNotifications" type="checkbox" data-setting="desktop_notifications" /><span></span></label>
             </div>
           </div>
-          <p class="st-note" id="stNotifyNote" hidden>Cagentic can't set reminders or deadlines for you while "Reminders" and "Goals and calendar" are off under Tools.</p>
+          <div class="st-note st-note-act" id="stNotifyNote" hidden><span>Cagentic can’t set reminders yet: “Reminders” is off under Tools.</span><button id="stRemindersOn" class="st-btn" type="button">Turn on</button></div>
         </section>
 
         <section class="st-pane" id="stPane-devices" role="tabpanel" aria-labelledby="stTab-devices" data-pane="devices" hidden>
@@ -718,13 +737,6 @@
             </div>
           </div>
           <div class="st-group st-mem" id="stDevices" aria-label="Paired devices" aria-live="polite"></div>
-          <div class="st-group">
-            <div class="st-row">
-              <div class="st-label"><label for="setGwPort">Port</label><small id="stPortHint">Applies the next time Cagentic starts.</small></div>
-              <input id="setGwPort" class="st-input mono narrow" type="number" min="1" max="65535" placeholder="8700" data-setting="gateway_port" />
-            </div>
-          </div>
-          <p class="st-note">The desktop app is what the Chrome extension connects to. Pairing a phone over Wi-Fi returns, encrypted, with the phone app.</p>
         </section>
 
         <section class="st-pane" id="stPane-shortcuts" role="tabpanel" aria-labelledby="stTab-shortcuts" data-pane="shortcuts" hidden>
@@ -739,11 +751,11 @@
           </div>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><span>Export chats</span><small>Save every conversation as one JSON file.</small></div>
+              <div class="st-label"><span>Export chats</span><small>Save every chat as one JSON file.</small></div>
               <button id="stExport" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-download"/></svg>Export</button>
             </div>
             <div class="st-row">
-              <div class="st-label"><span>Export everything</span><small>Chats, memories, notes, goals, calendar, inbox and tasks in one JSON file. Passwords and keys are left out.</small></div>
+              <div class="st-label"><span>Export everything</span><small>Chats, memories, notes, goals, calendar, inbox and tasks in one JSON file, without passwords and keys. Cagentic can’t read it back in.</small></div>
               <button id="stExportAll" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-download"/></svg>Export</button>
             </div>
             <div class="st-row desktop-only">
@@ -757,15 +769,15 @@
           </div>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><span>Delete all chats</span><small>Removes every conversation and its attachments. The daily backups keep a copy for up to 7 days. This can't be undone.</small></div>
+              <div class="st-label"><span>Delete all chats</span><small>Every chat and the files you attached. Projects stay. Backups keep a copy for up to 7 days.</small></div>
               <button id="stDeleteAll" class="st-btn danger" type="button">Delete all</button>
             </div>
             <div class="st-row">
-              <div class="st-label"><span>Erase all data</span><small>Chats and their attachments, memories, skills, notes, tasks, goals, calendar, inbox, paired devices and backups. Your settings and keys stay. This can't be undone.</small></div>
+              <div class="st-label"><span>Erase all data</span><small>Chats, projects, memories, skills, notes, tasks, goals, calendar, reminders, routines, inbox, paired devices and backups. Your settings and keys stay.</small></div>
               <button id="stEraseAll" class="st-btn danger" type="button">Erase all</button>
             </div>
           </div>
-          <p class="st-note">Everything stays on this computer, with a copy of the last 7 days kept in the data folder's backups. Messages leave it only when you pick a cloud model, and searches or pages the assistant opens go to those sites.</p>
+          <p class="st-note">Everything stays on this computer. A message leaves it only when you use a cloud model, and a search or a page Cagentic opens goes to that site.</p>
         </section>
 
         <section class="st-pane" id="stPane-about" role="tabpanel" aria-labelledby="stTab-about" data-pane="about" hidden>
@@ -921,25 +933,23 @@
 </div>
 
 <!-- Project config modal -->
-<div id="projConfigModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="projConfigTitle">
+<div id="projConfigModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Project settings">
   <div class="modal-card lg">
     <div class="modal-head">
-      <span class="modal-title" id="projConfigTitle">Project settings</span>
+      <input id="projConfigName" class="pc-name" type="text" maxlength="120" aria-label="Name of the project" title="Rename the project" autocomplete="off" spellcheck="false" />
+      <span id="projConfigStatus" class="settings-status" role="status" aria-live="polite"></span>
       <button id="projConfigClose" class="icon-btn" type="button" aria-label="Close project settings"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
     <div class="modal-body">
+      <p class="field-hint">Every chat in this project gets these, on top of your own custom instructions.</p>
       <div class="field">
-        <label class="field-label" for="projConfigPrompt">Custom instructions</label>
-        <textarea id="projConfigPrompt" rows="5" class="modal-textarea" placeholder="How Cagentic should work in this project's chats&#10;(added to your own custom instructions)"></textarea>
+        <label class="field-label" for="projConfigPrompt">Instructions</label>
+        <textarea id="projConfigPrompt" rows="6" class="modal-textarea" placeholder="How Cagentic should work here. For example: Answer in German, and keep every plan under one page."></textarea>
       </div>
       <div class="field">
         <label class="field-label" for="projConfigContext">Background</label>
-        <textarea id="projConfigContext" rows="5" class="modal-textarea" placeholder="Reference material always included in this project's chats&#10;(e.g. coding standards, project background, key contacts)"></textarea>
+        <textarea id="projConfigContext" rows="6" class="modal-textarea" placeholder="What it should always know: who is involved, dates, links, how things are done."></textarea>
       </div>
-    </div>
-    <div class="modal-foot">
-      <button id="projConfigCancel" class="btn-ghost" type="button">Cancel</button>
-      <button id="projConfigSave" class="btn-primary" type="button">Save changes</button>
     </div>
   </div>
 </div>

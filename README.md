@@ -314,7 +314,7 @@ Cagentic launches each server as a subprocess on first use and keeps a long-live
 | `/plan on\|off` | read-only mode |
 | `/effort low\|medium\|high` | how hard the model works per turn |
 | `/todo [add <text>\|done <n>\|clear]` | manage the per-session todo list |
-| `/yolo [on\|off]` | toggle auto-approve for tool calls |
+| `/yolo [on\|off]` | act without asking first |
 
 ### System
 | | |

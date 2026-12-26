@@ -404,7 +404,7 @@ def test_the_commands_row_says_what_a_command_can_reach_here(
     settings = gw.get_settings()
     row = next(g for g in settings["tool_groups"] if g["name"] == "shell")
     assert settings["commands_confined"] is confined
-    assert ("only change files in the workspace" in row["hint"]) is confined
+    assert ("only change files in its folder" in row["hint"]) is confined
     assert ("any of your files" in row["hint"]) is not confined
     assert gw._confinement("run_bash", {}).get("unconfined", False) is (backend == "none")
 

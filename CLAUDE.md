@@ -168,6 +168,9 @@ intended ordering survives. One exception to "read-only never asks":
 has been read, asks (`permissions.fetch_is_novel`), because a composed URL can
 carry what the model read out of the machine. Such a call also runs serially.
 
+In the app `yolo` is "Act without asking": `Gateway._act_without_asking` never saves it as on, so it
+ends with the process, and the page shows it in the header for as long as it lasts.
+
 Because the terminal resolver identifies "the engine that owns the tty", a tool
 that needs stdin (`ask_user_question`) must check for it — the gateway's engine
 runs on an HTTP worker thread and would steal or block the REPL's input.
@@ -417,7 +420,9 @@ group.
 ### Workspaces, the browser bridge, and discovery
 
 `workspaces.py` enforces canonical, allow-listed workspace roots (the gateway can
-switch directories, so this is a real boundary). `browser.py` runs an HTTP server
+switch directories, so this is a real boundary). The one way past the list is Settings > General >
+Folder: the desktop shell opens the system's own folder window and hands the pick to
+`Gateway.choose_workspace`, which no HTTP route reaches. `browser.py` runs an HTTP server
 bound to `127.0.0.1` that the unpacked `extension/` long-polls; reads are
 unprompted, anything that acts goes through the permission gate. The gateway
 additionally requires a per-process token plus Host/Origin checks on `/api/*`.
@@ -439,7 +444,10 @@ before when only one of them did.
 - **New tool** — body `t_<name>(args, ctx) -> str` in `tools.py` or
   `coding_tools.py`; schema registration; membership in a `TOOL_GROUPS` entry;
   a `READ_ONLY` listing if it is safe to run concurrently and without approval;
-  a label in `tool_labels.py`. Paths through `_resolve_contained()`, errors as
+  a label in `tool_labels.py`. A new group also gets its name and one line in
+  `Gateway._TOOLS_SHOWN` or `_TOOLS_FOLDED`, and if it needs more than its switch
+  (a token, an extension), `Gateway.connections()` and `ST_NEEDS` in `app.js` say
+  what. Paths through `_resolve_contained()`, errors as
   `ERROR: …`. A person never sees that answer as it is: `steps.told()` turns it into the
   line of the step and what opens under it, live and in a reopened chat alike, so look at
   what it makes of the new tool's answers (`tests/test_steps_you_can_open.py`).

@@ -2352,6 +2352,8 @@ kbd {
 .header-actions { position: relative; }
 /* Every item in it acts on the chat, and there is none yet. A new chat is what this already is. */
 #app.empty-chat :is(.header-actions, #newMissionBtn) { visibility: hidden; }
+#app.empty-chat .hdr-free { margin-right: 0; }
+#app.empty-chat .hdr-free:not(.hidden) ~ * { display: none; }
 .workspace-content .hud-window { max-width: none; }
 .icon-btn:disabled, .icon-action:disabled, .model-switch:disabled,
 .sidebar-new-chat:disabled, .sidebar-utility:disabled,
@@ -2798,7 +2800,7 @@ kbd {
    explanation on the left and exactly one control on the right, so every pane
    scans the same way. */
 .modal-card.st-card {
-  width: 880px; max-width: calc(100vw - var(--s-6)); height: min(640px, calc(100dvh - var(--s-6)));
+  width: 880px; max-width: calc(100vw - var(--s-6)); height: min(860px, calc(100dvh - 96px));
   display: grid; grid-template-columns: 208px minmax(0, 1fr); overflow: hidden;
 }
 .st-nav { border-right: 1px solid var(--border); padding: var(--s-4) var(--s-2); display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
@@ -2810,6 +2812,7 @@ kbd {
   color: var(--text-2); font: var(--fs-sm) var(--ui); text-align: left;
   transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
 }
+.st-tab[hidden] { display: none; }
 .st-tab .ico { width: 16px; height: 16px; }
 .st-tab:hover { background: var(--surface); color: var(--text); }
 .st-tab.active { background: var(--surface-2); color: var(--text); font-weight: 500; }
@@ -2834,11 +2837,60 @@ kbd {
 .st-label > label, .st-label > span { color: var(--text); font-size: var(--fs-sm); font-weight: 500; }
 .st-label > small { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.45; max-width: 46ch; text-wrap: pretty; }
 .st-label > small.pending { color: var(--warn); overflow-wrap: anywhere; }
-.st-tag { margin-left: var(--s-2); color: var(--text-dim); font: 400 var(--fs-xs) var(--code); }
-.st-row.st-risk .st-label > small { color: var(--warn); }
+/* The project before the title: "House move / Compare the movers". */
+.conversation-heading { display: flex; align-items: center; justify-content: center; }
+.hdr-project { display: inline-flex; flex: none; align-items: center; height: 28px; padding: 0 0 0 var(--s-2); background: none; border: 0; border-radius: var(--r-control); color: var(--text-dim); font: var(--fs-sm) var(--ui); cursor: pointer; }
+.hdr-project[hidden] { display: none; }
+.hdr-project > span { display: block; max-width: 18ch; margin: 0; overflow: hidden; color: inherit; font-size: inherit; text-overflow: ellipsis; white-space: nowrap; }
+.hdr-project::after { content: "/"; margin-left: var(--s-2); color: var(--border-h); }
+.hdr-project:hover { color: var(--text); }
+.hdr-project:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@container header (max-width: 760px) { .hdr-project { display: none; } }
+/* The name of a project is its settings' title, and can be typed over right there. */
+.pc-name { flex: 1; min-width: 0; height: 32px; margin: 0 var(--s-3) 0 calc(-1 * var(--s-2) - 1px); padding: 0 var(--s-2); background: transparent; border: 1px solid transparent; border-radius: var(--r-control); color: var(--text); font: 600 var(--fs-base)/1.2 var(--ui); text-overflow: ellipsis; }
+.pc-name:hover { border-color: var(--border); }
+.pc-name:focus { border-color: var(--accent); outline: 0; }
+#projConfigStatus { flex: none; max-width: 60%; margin: 0 var(--s-3) 0 0; }
+.j-link { padding: 0; background: none; border: 0; color: var(--text); font: inherit; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--border-h); cursor: pointer; }
+.j-link:hover { text-decoration-color: currentColor; }
+.j-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+/* In the header on every screen while nothing is asked: one click ends it. */
+.hdr-free {
+  display: inline-flex; align-items: center; gap: var(--s-2); flex: none; height: 28px; margin-right: var(--s-1); padding: 0 var(--s-3) 0 10px;
+  background: transparent; border: 1px solid var(--border); border-radius: var(--r-control); color: var(--text); cursor: pointer;
+  font: 500 var(--fs-xs)/1 var(--ui); white-space: nowrap; transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
+}
+.hdr-free.hidden { display: none; }
+.hdr-free:hover { background: var(--surface); border-color: var(--border-h); }
+.hdr-free:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.hdr-free-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); flex: none; }
+@media (max-width: 640px) { .hdr-free > span:last-child { position: absolute; clip-path: inset(50%); } .hdr-free { padding: 0 10px; } }
+/* Orange once it is on. As a warning beside a switch that is off it only made the page shout. */
+.st-row.st-risk.on .st-label > small { color: var(--warn); }
+.st-btns { display: inline-flex; flex: none; gap: var(--s-2); }
+/* A whole path: cut short, the part that tells two folders apart was missing. */
+.st-path { display: block; margin-top: 2px; color: var(--text-2); font: var(--fs-xs)/1.5 var(--code); overflow-wrap: anywhere; user-select: all; }
 .st-value { font: var(--fs-xs) var(--code); color: var(--text-2); max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #stLanAddress { user-select: all; }
 .st-note { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.5; padding: 0 var(--s-1); }
+.st-note-act { display: flex; align-items: center; gap: var(--s-3); }
+.st-note-act[hidden] { display: none; }
+.st-note-act .st-btn { flex: none; }
+/* What a tool still needs, under its switch. */
+.st-needs { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s-2); padding: 0 var(--s-4) var(--s-4); }
+.st-needs[hidden] { display: none; }
+.st-needs + .st-row { border-top: 1px solid var(--border); }
+.st-needs .st-inline { align-self: stretch; max-width: 460px; }
+.st-needs-line { display: flex; align-items: center; gap: var(--s-2); color: var(--text-2); font-size: var(--fs-xs); line-height: 1.5; }
+.st-needs-line a { color: var(--text); text-underline-offset: 2px; }
+.st-needs-line .st-dot { margin: 0 3px; }
+.st-steps { display: flex; flex-direction: column; gap: var(--s-2); margin: 0; padding-left: 20px; color: var(--text-2); font-size: var(--fs-xs); line-height: 1.7; }
+.st-steps.one { list-style: none; padding-left: 0; }
+.st-steps li::marker { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.st-steps a { color: var(--text); text-underline-offset: 2px; }
+.st-steps code { font: var(--fs-xs)/1.5 var(--code); color: var(--text); }
+.st-steps .st-path { color: var(--text-dim); }
+.st-steps .st-btn { height: 24px; min-height: 24px; margin-left: var(--s-1); padding: 0 var(--s-2); vertical-align: baseline; }
 .st-note-row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s-4); }
 .st-note-row .st-btn { flex: none; }
 /* A part of a pane that stays closed until someone wants it. */
@@ -3677,6 +3729,9 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .chat-item-j { padding: 0 var(--s-1) 0 0; }
 .chat-item-j .ci-title { align-self: stretch; padding: 0 var(--s-1) 0 var(--s-2); border-radius: inherit; }
 .sess-in-project .ci-title { padding-left: var(--row-in); }
+/* The chat being started, which is no button: it is what is open. */
+.chat-item-j > span.ci-title { line-height: var(--row-h); }
+.chat-item-j:has(> span.ci-title) { cursor: default; }
 .sess-in-project { margin-bottom: var(--s-1); }
 .ci-menu-btn, .sess-group-head :is(.sg-menu, .sg-new, .sg-add) {
   display: grid; place-items: center; flex: none; width: 28px; min-width: 28px; height: 28px; min-height: 28px; padding: 0;
