@@ -767,6 +767,18 @@ def test_a_provider_row_says_what_is_known_about_its_key(gw, pg, monkeypatch):
     assert not row.locator("[data-act=remove-key]").is_visible()
     # Switched off while it is checked, the button dropped the keyboard on the way.
     assert pg.evaluate("document.activeElement.dataset.act") == "save-base"
+    # It is started and closed all day long: opened again, Settings said "Connected" of one that is off.
+    known["http://localhost:1234/v1"] = providers.Cloud("unreachable", "Nothing answers there.")
+    pg.evaluate("closeSettings()")
+    pg.evaluate("openSettings('models')")
+    until(lambda: says.inner_text() == "Can\u2019t be reached")
+    # And before its first model it is at the right address.
+    known["http://localhost:1234/v1"] = providers.Cloud("empty", "It has no model yet.")
+    row.locator("[data-act=check]").click()
+    until(lambda: says.inner_text() == "No models yet")
+    assert pg.get_attribute("#setOpenaiBase", "aria-invalid") is None
+    assert problem.bounding_box()["y"] > pg.locator("#setOpenaiBase").bounding_box()["y"]
+    assert row.locator("[data-act=check]").is_visible()
 
 
 def test_a_service_of_ones_own_is_called_by_its_name_everywhere(gw, pg, monkeypatch):

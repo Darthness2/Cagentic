@@ -6243,7 +6243,7 @@ function stPromptCount(){
 }
 // What a provider's row says beside its name: only what is known about the key. "Connected, 7 models"
 // used to stand beside any made-up key without internet, from a list of names Cagentic knew.
-const ST_CLOUD={works:'Connected',listed:'Key not tried yet',refused:'Key refused',no_credit:'No credit',unreachable:'Can’t be reached',unsuitable:'Wrong address',unchecked:'Not checked yet'};
+const ST_CLOUD={works:'Connected',listed:'Key not tried yet',refused:'Key refused',no_credit:'No credit',unreachable:'Can’t be reached',unsuitable:'Wrong address',empty:'No models yet',unchecked:'Not checked yet'};
 const _stChecking=new Set();
 // An address somebody typed stays in its box until it is saved or Settings is opened again, and what
 // is wrong with it (by provider) stands under it. The look at Ollama every few seconds put the saved
@@ -6280,7 +6280,7 @@ function stRenderProviders(){
       const own=name==='openai'&&p.name&&p.name!=='OpenAI';  // LM Studio's address was "OpenAI, Connected"
       label=checking?'Checking…':!saved?'Not connected':[p.status==='refused'&&!p.has_key?'Needs a key':(ST_CLOUD[p.status]||ST_CLOUD.unchecked)+(own&&on?' to '+p.name:''),p.key_hint?'key ending '+p.key_hint:'',good?count:''].filter(Boolean).join(' · ');
       const key=card.querySelector('input[type="password"]'), base=name==='openai'?$('#setOpenaiBase'):null;
-      const at=(refused||p.problem_field==='address')&&base?base:key;
+      const at=(refused||p.problem_field==='address'||p.status==='empty')&&base?base:key;
       const says=checking?'':refused||p.problem||'';
       let again=card.querySelector('[data-act="check"]');
       if(!again){
@@ -6317,7 +6317,8 @@ async function stCheckProvider(name){
 }
 function stCheckUnknown(){
   const info=(state.settings&&state.settings.providers)||{};
-  for(const name of ['openai','anthropic']) if(info[name]&&info[name].configured&&/^(unchecked|unreachable)$/.test(info[name].status)) stCheckProvider(name);
+  // A program of one's own is started and closed all day long: “Connected” was said of one that is off.
+  for(const name of ['openai','anthropic']) if(info[name]&&info[name].configured&&(info[name].at_home||/^(unchecked|unreachable|empty)$/.test(info[name].status))) stCheckProvider(name);
 }
 function stRenderToolGroups(){
   const groups=(state.settings&&state.settings.tool_groups)||[], names=groups.map(g=>g.name+(g.more?'-':'')).join(' ');
@@ -6609,7 +6610,7 @@ $('#stProviders').addEventListener('click',async e=>{
   // A button that is switched off for a moment drops the keyboard, and the next Tab began at the top.
   if(from===btn&&document.activeElement===document.body) (btn.hidden?key:btn).focus();
   const works=now().models>0&&/^(works|listed)$/.test(now().status);
-  if(ok&&base&&asks&&now().configured&&!works){ stStatus(''); if(!elsewhere) (now().problem_field==='address'?base:key).focus(); } // the line under it says what is wrong
+  if(ok&&base&&asks&&now().configured&&!works){ stStatus(''); if(!elsewhere&&now().status!=='empty') (now().problem_field==='address'?base:key).focus(); } // the line under it says what is wrong
   else if(ok) stStatus(act==='remove-key'?'Key removed':act==='save-key'?'Key saved':'Saved');
   // Somebody without a model came for this one's, so the next step is to choose it.
   if(ok&&base&&asks&&!elsewhere&&!state.settings.model&&works&&!$('#settingsModal').classList.contains('hidden')){

@@ -10,6 +10,7 @@ the prompt an untouched install sends.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -594,6 +595,25 @@ def test_the_address_of_a_service_is_found_from_what_was_typed(gw, cloud, typed,
     else:
         assert (row["status"], row["models"], row["problem"]) == ("works", 1, "")
         assert build_client(gw.config, "openai").base_url == kept
+
+
+def test_a_program_without_a_model_is_not_at_a_wrong_address(gw, cloud, monkeypatch) -> None:
+    # LM Studio before its first model: "Wrong address", in red around the right one.
+    there = "http://localhost:1234/v1"
+    cloud["http://localhost:1234/models"] = {"": _Answer(200, {"error": "Unexpected endpoint"})}
+    cloud[f"{there}/models"] = {"": _list()}
+    row = gw.update_settings({"openai_base_url": "localhost:1234"})["providers"]["openai"]
+    assert (row["status"], row["problem_field"], row["base_url"]) == ("empty", "", there)
+    assert row["problem"].endswith("Load or download one there, then check again.")
+    # Once it has one, the menu finds it by itself.
+    cloud[f"{there}/models"] = {"": _list("qwen/qwen3-8b")}
+    monkeypatch.setattr(providers, "_LOOKED_AT", {})
+    providers.look_again(gw.config)
+    for _ in range(100):
+        if providers.cloud_status(gw.config, "openai").status == "works":
+            break
+        time.sleep(0.02)
+    assert providers.cloud_status(gw.config, "openai").models == ("openai:qwen/qwen3-8b",)
 
 
 def test_an_address_corrected_while_it_was_asked_stays_corrected(gw, cloud, monkeypatch) -> None:
