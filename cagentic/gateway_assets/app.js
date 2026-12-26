@@ -3174,8 +3174,12 @@ function loadWaits(spec,why){
     :why==='program'?'Waiting for another program’s answer to finish'
     :why==='silent'?'Waiting for Ollama to answer':'';
 }
+// Behind another chat's reply, while its own model is loaded beside the one that writes there: then the
+// loading is what it waits for. The chat named that reply, and the header above it said "Loading".
+function loadsInLine(){ const row=wait.phase==='line'&&memRow(wait.spec); return !!row&&row.state==='loading'&&!row.waits_for; }
 function waitLabel(){
-  if(wait.phase==='loading') return loadWaits(wait.spec,wait.waitsFor)
+  const beside=loadsInLine();
+  if(beside||wait.phase==='loading') return loadWaits(wait.spec,beside?'':wait.waitsFor)
     ||'Loading '+modelTitle(wait.spec)+' into memory'+(wait.size?' ('+fmtSize(wait.size)+')':'');
   if(wait.phase==='reading'&&!wait.again) return 'Reading your message';
   if(wait.phase==='tool') return toolNow()?._tool.doing||'Working';
@@ -3187,14 +3191,15 @@ function waitLabel(){
 }
 function toolNow(){ return [...live.toolRows.values()].find(row=>row.classList.contains('pending')&&!row._asking); }
 function waitHint(seconds){
-  if(wait.phase==='loading'&&wait.waitsFor==='silent') return 'It is open but doesn’t react. If it stays like this, quit Ollama and start it again.';
-  if(wait.phase==='line'&&seconds>=4) return 'Models on this computer answer one chat after the other.';
-  if(wait.phase==='pause') return wait.why;
-  if(wait.phase==='loading'&&wait.waitsFor==='load') return seconds>=4?'Models are loaded one after the other.':'';
-  if(wait.phase==='loading'&&wait.waitsFor==='program') return 'This model is loaded as soon as that is done.';
-  if(wait.phase==='loading'&&seconds>=4) return loadStep(wait.spec,wait.waitsFor)||(firstLoad(wait.spec)?'The first time can take a few minutes: Magnitude tries out what runs fastest here.'
+  const beside=loadsInLine(), phase=beside?'loading':wait.phase, why=beside?'':wait.waitsFor;
+  if(phase==='loading'&&why==='silent') return 'It is open but doesn’t react. If it stays like this, quit Ollama and start it again.';
+  if(phase==='line'&&seconds>=4) return 'Models on this computer answer one chat after the other.';
+  if(phase==='pause') return wait.why;
+  if(phase==='loading'&&why==='load') return seconds>=4?'Models are loaded one after the other.':'';
+  if(phase==='loading'&&why==='program') return 'This model is loaded as soon as that is done.';
+  if(phase==='loading'&&seconds>=4) return loadStep(wait.spec,why)||(firstLoad(wait.spec)?'The first time can take a few minutes: Magnitude tries out what runs fastest here.'
     :seconds>=60&&!usualLoadTime(wait.spec)&&!(wait.size&&wait.size<4e9)?'Large models can take a few minutes.':'The next messages won’t wait for this.');
-  if(wait.phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
+  if(phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
     ?'It reads the whole chat before it answers.':'The first message takes longest: the model reads Cagentic’s instructions too.';
   return '';
 }
@@ -3202,7 +3207,7 @@ function paintWait(){
   const row=live.thinking; if(!row) return;
   const left=wait.phase==='pause'?Math.ceil((wait.until-Date.now())/1000):0;
   if(wait.phase==='pause'&&left<1) return setWaitPhase('thinking');
-  const loads=wait.phase==='loading', seconds=(Date.now()-(loads&&loadSince(wait.spec)||wait.since))/1000, usual=loads&&!wait.waitsFor?usualLoadTime(wait.spec):0;
+  const loads=wait.phase==='loading'||loadsInLine(), seconds=(Date.now()-(loads&&loadSince(wait.spec)||wait.since))/1000, usual=loads&&!wait.waitsFor?usualLoadTime(wait.spec):0;
   if(loads) paintModelState();
   const label=row.querySelector('.thinking-label'), text=waitLabel();
   if(label.textContent!==text){
@@ -3238,7 +3243,7 @@ function syncWait(){
 function waitForModel(d){
   if(!live.thinking) return;
   if(wait.spec!==d.model) wait.since=clock(); // another one was chosen, and its load begins now
-  else if(wait.waitsFor) noteHeld(d.model,wait.waitsFor,clock());
+  else if(wait.waitsFor&&!loadsInLine()) noteHeld(d.model,wait.waitsFor,clock());
   wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||(catalogRow(d.model)||{}).size||0; wait.chat={id:d.chat,title:d.title};
   // At the end of the line it says that it is this chat's turn, and nothing about its model.
   if(d.state==='ready'&&wait.phase!=='line') memHeard();
