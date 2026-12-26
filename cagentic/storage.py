@@ -772,14 +772,23 @@ def erase_all() -> int:
     return removed
 
 
-def compact() -> None:
-    """Take deleted text out of the files as well.
+def compact(worth: float = 0.0) -> None:
+    """Take deleted text out of the files as well, and give back the room it took. Best effort: an
+    open terminal can hold the file.
 
-    SQLite only marks the space as free, so every chat stayed readable in the file. Best effort:
-    an open terminal can hold the file.
+    *worth* is the share of the file that has to be empty for it. All of the file is written anew,
+    1.4 seconds for 300 MB, and until then nothing else is stored: too much for each chat that is
+    deleted, and what is deleted is overwritten at once (see `_connect`). Only what an older
+    version deleted can still be read in there, so each file gets it once in any case.
     """
     try:
         with _LOCK, _connect() as db:
-            db.execute("VACUUM")
+            empty, pages, cleaned = (
+                db.execute(f"PRAGMA {what}").fetchone()[0]
+                for what in ("freelist_count", "page_count", "user_version")
+            )
+            if not cleaned or empty >= pages * worth:
+                db.execute("VACUUM")
+                db.execute("PRAGMA user_version=1")
     except sqlite3.Error:
         _log.warning("could not compact after erasing", exc_info=True)

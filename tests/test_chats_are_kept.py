@@ -690,6 +690,27 @@ def test_a_deleted_chat_leaves_no_copy_behind(home):
     assert left == []
 
 
+def test_one_deleted_chat_is_gone_from_the_file_without_writing_all_of_it_anew(home):
+    """Every deleted chat had the whole file written again, over a second with a year of chats and
+    photos in it, and until then no reply could be stored."""
+    gw, file = make_gateway(home), storage.database_path()
+    small, large, _kept = (seed(f"SECRET {n} " + "x" * n, "ok") for n in (5_000, 900_000, 900_000))
+    old = seed("WORDS an older version only marked as free")
+    with contextlib.closing(sqlite3.connect(file)) as db, db:
+        db.execute("PRAGMA secure_delete=OFF")
+        db.execute("DELETE FROM objects WHERE key=?", (old,))
+    sessions._path(old).unlink()
+    assert b"WORDS an older" in file.read_bytes()
+    gw.delete_chat(seed("the first one cleans up after that"))
+    assert b"WORDS an older" not in file.read_bytes()
+    size = file.stat().st_size
+
+    gw.delete_chat(small)
+    assert b"SECRET 5000 " not in file.read_bytes() and file.stat().st_size == size
+    gw.delete_chat(large)
+    assert b"SECRET 900000 " in file.read_bytes() and file.stat().st_size < size * 0.7
+
+
 # -- names ---------------------------------------------------------------------------
 
 

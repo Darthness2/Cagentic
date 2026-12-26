@@ -3147,9 +3147,7 @@ class Gateway:
                 return {"error": storage.cannot_save(exc) or in_use}
             for copies in attachments:
                 shutil.rmtree(copies, ignore_errors=True)
-            # The page says the chat is deleted, and SQLite only marks its place as free: every
-            # word stayed readable in the file. A third of a second for 400 long chats.
-            storage.compact()
+            storage.compact(worth=0.25)
             # Remove from any project
             for proj in projects.list_all():
                 if chat_id in proj.get("chats", []):
