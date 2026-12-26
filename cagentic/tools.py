@@ -3408,25 +3408,103 @@ def t_todo_write(args: dict, ctx: ToolContext) -> str:
     return f"OK: {len(todos)} todo(s):\n{out}"
 
 
-def t_tool_search(args: dict, ctx: ToolContext) -> str:
-    from .coding_tools import CODING_TOOL_SCHEMAS
-    from .git_tools import GIT_TOOL_SCHEMAS
-    from .github import GITHUB_TOOL_SCHEMAS
+# What a request for a tool says besides the thing that it is about.
+_SAID_ANYWAY = frozenset(
+    "all and any are can for from get give how into make need please set show some that the this "
+    "tool tools use using want what which with you".split()
+)
+_TOOLS_AT_ONCE = 6
 
-    q = (args.get("query") or "").lower().strip()
-    # Search every schema — searching only this module made optional coding and
-    # GitHub tools undiscoverable through the very tool meant to find them.
-    out: list[str] = []
-    for s in TOOL_SCHEMAS + CODING_TOOL_SCHEMAS + GIT_TOOL_SCHEMAS + GITHUB_TOOL_SCHEMAS:
-        fn = s.get("function") or {}
-        name = fn.get("name", "")
-        desc = fn.get("description", "")
-        hay = f"{name} {desc}".lower()
-        if not q or q in hay:
-            out.append(f"{name}  —  {desc.splitlines()[0][:140] if desc else ''}")
-    if not out:
-        return f"(no tool matches {q!r}) — call tool_search with no query to list them all"
-    return _truncate("\n".join(out))
+
+def _same_word(a: str, b: str) -> bool:
+    """charts and chart, searching and search. "fun" isn't the start of "function"."""
+    if min(len(a), len(b)) > 3:
+        return a.startswith(b) or b.startswith(a)
+    return a.removesuffix("s") == b.removesuffix("s")
+
+
+def _call_form(fn: dict) -> str:
+    """name(what it needs, what it takes?): enough to call a tool that the model was not shown."""
+    takes = fn.get("parameters") or {}
+    needs = takes.get("required") or []
+    names = [n if n in needs else f"{n}?" for n in takes.get("properties") or {}]
+    return f"{fn.get('name', '')}({', '.join(sorted(names, key=lambda n: n.endswith('?')))})"
+
+
+def t_tool_search(args: dict, ctx: ToolContext) -> str:
+    """Which tool does this? The best few, for words in any order.
+
+    It compared the whole request with the descriptions, so "bar chart with rent 900" found nothing.
+    The way out that it offered was the list of all hundred tools, five thousand tokens of it, and
+    those that are switched off stood among them as if they could be called.
+    """
+    from .engine import _PANEL_TOOLS
+    from .permissions import tool_is_enabled
+    from .tool_labels import GROUP_LABELS
+
+    state: Any = ctx.state
+    # Optional coding and GitHub tools too: this is the tool meant to find them.
+    known = {
+        fn["name"]: fn
+        for fn in (s["function"] for s in all_tool_schemas(set(TOOL_GROUPS), compact=False))
+        if fn["name"] not in _PANEL_TOOLS or getattr(state, "panels_enabled", False)
+    }
+    have = {name for name in known if state is None or tool_is_enabled(name, state)}
+    group_of = {name: group for group, names in TOOL_GROUPS.items() for name in names}
+
+    def label(group: str) -> str:
+        return GROUP_LABELS.get(group, (group,))[0]
+
+    def switched_off(groups: list[str]) -> str:
+        return (
+            "Switched off, so you can't call these. Only the user can switch them on: "
+            f"{', '.join(label(g) for g in groups)} in Settings > Tools, or in the terminal "
+            + ", ".join(f"/groups enable {g}" for g in groups)
+        )
+
+    def words(text: str) -> set[str]:
+        return set(re.findall(r"[^\W\d_]{3,}", text.lower()))
+
+    if not (wanted := words(str(args.get("query") or "")) - _SAID_ANYWAY):
+        off = [g for g, names in TOOL_GROUPS.items() if set(names) & (known.keys() - have)]
+        out = [
+            f"{g}: {', '.join(n for n in names if n in have)}" for g, names in TOOL_GROUPS.items()
+        ]
+        out = [line for line in out if not line.endswith(": ")]
+        return "\n".join(["You have:", *out, *([switched_off(off)] if off else [])])
+
+    hits: dict[str, dict[str, int]] = {}
+    for name, fn in known.items():
+        named = words(name)
+        said = words(f"{fn.get('description')} {label(group_of[name])}")
+        for word in wanted:
+            if any(_same_word(word, w) for w in named):
+                hits.setdefault(name, {})[word] = 2
+            elif any(_same_word(word, w) for w in said):
+                hits.setdefault(name, {})[word] = 1
+    # A word that few tools know says more than one that many do.
+    knows = {word: sum(word in found for found in hits.values()) for word in wanted}
+    score = {name: sum(n / knows[w] for w, n in found.items()) for name, found in hits.items()}
+    best = sorted(score, key=lambda name: -score[name])[:_TOOLS_AT_ONCE]
+    best = [name for name in best if score[name] * 2 >= score[best[0]]]
+    if not best:
+        return (
+            "No tool is described in these words. Try others, in English, or do it with the tools "
+            "you were given."
+        )
+    out = [
+        f"{_call_form(known[name])}: {_in_short(known[name].get('description') or '')}"
+        for name in sorted(best, key=lambda name: name not in have)
+    ]
+    here = sum(name in have for name in best)
+    if here < len(best):
+        off = list(dict.fromkeys(group_of[name] for name in best if name not in have))
+        out.insert(here, switched_off(off) + ":")
+    if here:
+        out.insert(0, "You have these, call them directly:")
+    if len(hits[best[0]]) < len(wanted):
+        out.insert(0, "Not all of these words fit one tool. The nearest there are:")
+    return "\n".join(out)
 
 
 def t_config_get(args: dict, ctx: ToolContext) -> str:
@@ -5189,7 +5267,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "tool_search",
-            "description": "Search the registered tools by keyword.",
+            "description": "Find out whether there is a tool for something that yours can't do, "
+            "also one that is switched off. You don't need it for the tools you were given.",
             "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
         },
     },

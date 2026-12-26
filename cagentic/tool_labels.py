@@ -11,6 +11,32 @@ Phrases are past tense: by the time one is rendered the tool has run.
 
 from __future__ import annotations
 
+# Settings > Tools shows the groups by what they let the assistant do, not by their internal names,
+# and the model is told the same name for one that is off. A group missing here still appears (under
+# its own name), so adding one to TOOL_GROUPS cannot hide it.
+GROUP_LABELS: dict[str, tuple[str, str]] = {
+    "files": ("Files", "Read, search and edit files in the workspace"),
+    "web": ("Web", "Search the web and fetch pages"),
+    "shell": ("Shell", "Run commands, each one confined to the workspace"),
+    "coding": ("Coding", "Code-aware edits, diffs and project checks"),
+    "git": ("Git", "Status, diffs, commits and branches"),
+    "github": ("GitHub", "Issues, pull requests and repository files"),
+    "workspace": ("Workspaces", "Switch folders and work in isolated copies"),
+    "tasks": ("Tasks", "Keep a task list for longer jobs"),
+    "planning": ("Planning", "Draft a plan before acting"),
+    "subagent": ("Sub-agents", "Hand part of a job to a helper"),
+    "teams": ("Teams", "Long-lived teammates with their own inbox"),
+    "memory": ("Memory", "Remember things about you between chats"),
+    "notes": ("Notes", "Save and search notes and past chats"),
+    "reminders": ("Reminders", "Set and manage reminders"),
+    "life": ("Goals and calendar", "Goals, events, scheduled routines and your inbox"),
+    "browser": ("Browser", "See and act in your Chrome, signed in as you are there"),
+    "mcp": ("MCP servers", "Tools from the MCP servers you configured"),
+    "interaction": ("Questions", "Ask you a question when a choice is yours"),
+    "widgets": ("Charts and tables", "Draw charts, tables and cards in replies"),
+    "system": ("System", "Time, diagnostics and environment facts"),
+}
+
 # name -> (one, many). `many` carries a `{n}` slot for the collapsed form.
 _LABELS: dict[str, tuple[str, str]] = {
     # -- files and code ----------------------------------------------------

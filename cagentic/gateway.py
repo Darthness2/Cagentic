@@ -108,6 +108,7 @@ from .services.compact import (
     summarised_turn,
 )
 from .token_count import count_messages
+from .tool_labels import GROUP_LABELS
 from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups, widget_call
 from .workspaces import WorkspaceError, WorkspacePolicy
 
@@ -2962,32 +2963,6 @@ class Gateway:
             "data_problem": storage.problem(),
         }
 
-    # The settings page shows the tool groups by what they let the assistant do,
-    # not by their internal names. A group missing from this table still appears
-    # (under its own name), so adding one to TOOL_GROUPS cannot hide it.
-    _TOOL_GROUP_LABELS: dict[str, tuple[str, str]] = {
-        "files": ("Files", "Read, search and edit files in the workspace"),
-        "web": ("Web", "Search the web and fetch pages"),
-        "shell": ("Shell", "Run commands, each one confined to the workspace"),
-        "coding": ("Coding", "Code-aware edits, diffs and project checks"),
-        "git": ("Git", "Status, diffs, commits and branches"),
-        "github": ("GitHub", "Issues, pull requests and repository files"),
-        "workspace": ("Workspaces", "Switch folders and work in isolated copies"),
-        "tasks": ("Tasks", "Keep a task list for longer jobs"),
-        "planning": ("Planning", "Draft a plan before acting"),
-        "subagent": ("Sub-agents", "Hand part of a job to a helper"),
-        "teams": ("Teams", "Long-lived teammates with their own inbox"),
-        "memory": ("Memory", "Remember things about you between chats"),
-        "notes": ("Notes", "Save and search notes and past chats"),
-        "reminders": ("Reminders", "Set and manage reminders"),
-        "life": ("Goals and calendar", "Goals, events, scheduled routines and your inbox"),
-        "browser": ("Browser", "See and act in your Chrome, signed in as you are there"),
-        "mcp": ("MCP servers", "Tools from the MCP servers you configured"),
-        "interaction": ("Questions", "Ask you a question when a choice is yours"),
-        "widgets": ("Charts and tables", "Draw charts, tables and cards in replies"),
-        "system": ("System", "Time, diagnostics and environment facts"),
-    }
-
     def _tool_group_settings(self) -> list[dict]:
         active = (
             self.agent.state.tool_groups
@@ -2996,7 +2971,7 @@ class Gateway:
         )
         groups = []
         for name, names in TOOL_GROUPS.items():
-            label, hint = self._TOOL_GROUP_LABELS.get(name, (name.capitalize(), ""))
+            label, hint = GROUP_LABELS.get(name, (name.capitalize(), ""))
             groups.append(
                 {
                     "name": name,
