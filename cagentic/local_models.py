@@ -698,7 +698,8 @@ class Memory:
     def rows(self, patience: float = 60.0) -> list[dict]:
         """Every model in memory or on its way in or out. Never raises, and waits no longer than
         *patience* seconds: what Magnitude said last stands in for an answer that takes longer."""
-        listed = magnitude.engine.look(patience).value or []
+        answer = magnitude.engine.look(patience)
+        listed = answer.value or []
         # Outside the lock, because it looks through the chats.
         writing = any(
             m["state"] in ("loaded", "unloading") and self._answering(PREFIX + m["id"])
@@ -716,7 +717,11 @@ class Memory:
                     if op.get("state") == "watched" and m["state"] == "loaded":
                         del self._ops[model]
                     rows[model] = _held(m)
-                elif op.get("state") == "watched" and now - op["since"] > self.SETTLE:
+                elif (
+                    op.get("state") == "watched"
+                    and now - op["since"] > self.SETTLE
+                    and not answer.late  # or this is what it said before the load
+                ):
                     if m["error"]:
                         op.update(state="error", error=m["error"], code=m["code"], since=now)
                         _log.warning("Magnitude couldn't load %s: %s", model, m["said"])

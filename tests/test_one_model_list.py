@@ -1018,6 +1018,22 @@ def test_a_load_that_magnitude_did_not_survive_ends_and_says_so(gateway, engine,
     assert _big_row(gateway)["error"] == failed["error"]
 
 
+def test_a_load_keeps_its_row_until_magnitude_has_been_asked_again(gateway, engine, monkeypatch):
+    # Its list is a process that takes seconds while a big model comes off the disk. The one from
+    # before the load stands in until then, and says "installed": the row was dropped for that, and
+    # the button said "Load" while the model was loading.
+    monkeypatch.setattr(local_models.Memory, "SETTLE", 0.05)
+    engine.shown = [row()]
+    late = [True]
+    monkeypatch.setattr(engine, "look", lambda _wait: Answer(1, engine.rows(), None, late[0]))
+    gateway.load_model(BIG)
+    until(lambda: gateway.big_memory._ops[BIG_ID]["state"] == "watched")
+    time.sleep(0.1)
+    assert _big_row(gateway)["state"] == "loading"
+    late[0] = False  # asked since, and it isn't loading at all: somebody else has ended that
+    assert _big_row(gateway) is None
+
+
 @pytest.mark.parametrize("code", ["no_service_running", "service_unavailable"])
 def test_a_magnitude_that_goes_as_it_is_told_to_load_says_the_same(
     gateway, engine, monkeypatch, code
