@@ -282,6 +282,11 @@ def test_what_a_switch_says_is_what_happens(gw, pg):
     assert pg.evaluate("pickVoice('The weather is fine and you can go.')") is None
     pg.click("#stVoiceTest")
     pg.wait_for_selector("#settingsStatus.error:has-text('only online voices')", timeout=5000)
+    # Without the web tools nothing on the empty chat offers to search the web.
+    looking = pg.locator(".qcard:has-text('Look something up')")
+    assert looking.count() == 1
+    pg.evaluate("saveSetting({tool_groups:{web:false}})")
+    sync_api.expect(looking).to_have_count(0)
     # Without suggestions the empty chat doesn't point at any.
     pg.click("#closeSettings")
     sync_api.expect(pg.locator("#starterPromptsTitle")).to_be_visible()

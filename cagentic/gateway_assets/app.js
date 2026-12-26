@@ -1641,9 +1641,11 @@ function calendarCard(p){
 // anybody read here, developer or not.
 const QUICK=[
   {icon:'i-attach',title:'Ask about a file',sub:'Get a summary, or find something in it',run:()=>{ _fileQuestion=true; $('#fileInput').click(); }},
-  {icon:'i-search',title:'Look something up',sub:'Search the web and sum up what it finds',run:()=>startWith('Look up ')},
+  {icon:'i-search',title:'Look something up',needs:'web',sub:'Search the web and sum up what it finds',run:()=>startWith('Look up ')},
   {icon:'i-edit',title:'Write something',sub:'An email, a post, a plan, a first draft',run:()=>startWith('Help me write ')},
 ];
+// Without its tools it could only be answered with a no.
+function quickNow(){ const off=((state.settings||{}).tool_groups||[]).filter(g=>!g.enabled).map(g=>g.name); return QUICK.filter(q=>!off.includes(q.needs)); }
 // Without a model there is nobody to talk to, so the first screen is about getting one. The model
 // that suits this computer is one click away right on it (#firstModel, above the message box), and
 // these are the other ways.
@@ -1679,7 +1681,7 @@ function showEmpty() {
   log.appendChild(wrap);
   syncModelNeed(); drawFirstModel();
   $('#starterPromptsTitle').hidden=none;
-  if(!none) drawCards(QUICK);
+  if(!none) drawCards(quickNow());
   syncJump();
 }
 let _cards='';
@@ -6543,7 +6545,7 @@ function stAfterSave(){
   state.userName=s.user_name||'';
   refreshModelMenu(); refreshContextMeter();
   const title=document.querySelector('.j-empty-title');
-  if(title&&s.model) title.textContent=emptyTitle();
+  if(title&&s.model){ title.textContent=emptyTitle(); drawCards(quickNow()); }
   stFill();
 }
 function stSetRadio(group,value){
