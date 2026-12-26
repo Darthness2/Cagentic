@@ -590,7 +590,6 @@ log.addEventListener('scroll',()=>{
   if(top<_lastTop){ if(log.scrollHeight-top-log.clientHeight>1.5) _stick=false; }
   else if(top>_lastTop&&gapBelow()<=END_SLACK) _stick=true;
   _lastTop=top; syncJump();
-  $('#app').classList.toggle('scrolled',top>0);
 });
 // Before the scroll it causes: text arriving in between would take the step back.
 log.addEventListener('wheel',e=>{
@@ -607,6 +606,9 @@ log.addEventListener('click',e=>{
   else setTimeout(()=>{ if(gapBelow()<=END_SLACK) _stick=true; syncJump(); });
 },true);
 function syncJump(){
+  // The line under the header. Not every way back to the top is a scroll: emptied for a new chat, the
+  // log was at its top and the line stayed across the first screen.
+  $('#app').classList.toggle('scrolled',log.scrollTop>0);
   const btn=$('#jumpBtn'); if(!btn) return;
   // The first screen has no end to jump to; the button lay across its greeting.
   const away=(!_stick||_held)&&!$('#app').classList.contains('empty-chat')&&gapBelow()>END_SLACK, card=away&&openCard();
@@ -2437,15 +2439,17 @@ function placeToast(t){
   const dialog=_visibleDialog(), over=(dialog&&dialog.querySelector('.modal-card')||$('#mainContent')).getBoundingClientRect();
   const bar=dialog?dialog.querySelector('.st-head,.mb-head,.modal-head'):$('.hud-header');
   const line=(bar&&bar.offsetHeight?bar:$('.hud-header')).getBoundingClientRect(), half=t.offsetWidth/2+8;
+  // What stands beside it may still grow: how many models are installed comes a moment later.
+  const room=half+16;
   let from=0, to=window.innerWidth, middle=(over.left+over.right)/2, top=line.bottom+8;
   if(bar){
     // A chat's own title may be covered for three seconds, a button and a dialog's title may not.
     const taken=[...bar.querySelectorAll('button,h2')].filter(n=>!n.closest('.conversation-heading')&&n.offsetWidth).map(n=>n.getBoundingClientRect());
     const mid=(line.left+line.right)/2, left=Math.max(line.left,...taken.filter(r=>r.left<mid).map(r=>r.right)), right=Math.min(line.right,...taken.filter(r=>r.left>=mid).map(r=>r.left));
-    if(right-left>=2*half){
+    if(right-left>=2*room){
       from=left; to=right; top=line.top+Math.max(8,(line.height-t.offsetHeight)/2);
       // Close beside the tabs it looked like one more of them.
-      middle=mid-half>=left&&mid+half<=right?mid:(left+right)/2;
+      middle=mid-room>=left&&mid+room<=right?mid:(left+right)/2;
     }
   }
   t.style.left=Math.max(from+half,Math.min(to-half,middle))+'px';  // never past the edge
@@ -2589,7 +2593,7 @@ function closeCard(row,t){ const close=row._closeCard; row._closeCard=null; row.
 // this line is the same live and after coming back to it, where the reason used to be gone and
 // only the question was left. The sentences are written for the terminal too, so the part that only
 // says what a button here does is left out.
-const SAID_BY_BUTTON=/ (?:Start Ollama, then send|Download it under Models|Unload other models|Lower the context length in|Delete the model and download it again|Turn thinking off, or raise|Then send your message again\.$|Give the model a longer context length|Say "continue"|Pick another model\.$|Try again, or pick another model\.$)[^]*$/;
+const SAID_BY_BUTTON=/ (?:Start Ollama, then send|Download it under Models|Unload other models|Lower the context length in|Delete the model and download it again|Turn thinking off, or raise|Then send your message again\.$|Give the model a longer context length|Start a new chat, or pick a model that can read more|Say "continue"|Pick another model\.$|Try again, or pick another model\.$)[^]*$/;
 function endingText(text,ways){
   // LM Studio and its like load a model with a length that is set there, so no button here says that.
   if(!ways.length||atHome(state.settings.model)&&text.includes('a longer context length')) return text;
@@ -8254,7 +8258,7 @@ function showModelCtx(e,name){
   const item=(act,id,text,cls='')=>'<button class="ctx-item'+cls+'" type="button" role="menuitem" data-do="'+act+'">'+icon(id)+text+'</button>';
   _ctxMode='model'; _ctxOpen(e.currentTarget);
   const menu=$('#ctxMenu'); menu.inert=false;
-  menu.innerHTML=(m.remote||m.unsupported||!memCan(name)?'':item('mem','i-cube',inside?'Free its memory':'Load into memory'))+
+  menu.innerHTML=(m.remote||m.unsupported||!memCan(name)?'':item('mem','i-cube',inside?'Unload from memory':'Load into memory'))+
     (page?'<a class="ctx-item" role="menuitem" href="'+esc(page)+'" target="_blank" rel="noopener noreferrer">'+icon('i-external')+'Model page</a>':'')+
     item('copy','i-copy','Copy its exact name')+(m.external?'':'<div class="ctx-sep"></div>'+item('delete','i-trash','Delete',' ctx-danger'));
   menu.classList.remove('hidden'); positionCtxMenu(menu,e);

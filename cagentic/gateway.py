@@ -7225,12 +7225,6 @@ _FAVICONS = {
 }
 
 
-def _asset_bytes(name: str) -> bytes:
-    from importlib.resources import files
-
-    return files("cagentic.gateway_assets").joinpath(name).read_bytes()
-
-
 def _load_fonts() -> dict[str, bytes]:
     """The web copies of the app's typefaces, read once at import.
 

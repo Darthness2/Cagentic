@@ -1627,8 +1627,8 @@ kbd {
   .hdr-left .wordmark { display: none; }
   .hdr-right #newMissionBtn { display: none; }
   .hdr-right .toggle-btn { display: inline-flex; }
-  .model-switch { max-width: 132px; min-height: 44px; padding-inline: var(--s-2); }
-  .ms-name { max-width: 11ch; }
+  .model-switch { max-width: 100%; min-height: 44px; padding-inline: var(--s-2); }
+  .ms-name { max-width: none; } /* the chat's title isn't there, so it has the room */
   .chat-log { padding-top: var(--s-3); }
   .j-thread { padding-inline: var(--s-3); }
   .j-empty { padding: clamp(40px, 9vh, 76px) var(--s-3) var(--s-5); }
@@ -1653,11 +1653,6 @@ kbd {
   .modal-card { width: 100%; max-width: none; max-height: calc(100dvh - var(--s-4)); }
   .modal-body { max-height: calc(100dvh - 148px); }
   .restore-pill { right: max(var(--s-2), env(safe-area-inset-right)); }
-}
-
-@media (max-width: 360px) {
-  .model-switch { max-width: 88px; }
-  .ms-name { max-width: 7ch; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2065,7 +2060,7 @@ kbd {
 .mb-fit { display: inline-flex; align-items: center; gap: 6px; font: var(--fs-xs) var(--ui); color: var(--text-2); white-space: nowrap; }
 .mb-fit i { width: 6px; height: 6px; border-radius: var(--r-pill); background: var(--text-dim); flex: none; }
 .mb-fit-good i { background: var(--ok); }
-.mb-fit-slow i, .mb-fit-big i, .mb-fit-maybe i { background: var(--warn); }
+.mb-fit-slow i { background: var(--warn); }
 .mb-fit-no i { background: var(--hot); }
 .mb-fit-no { color: var(--text-dim); }
 
@@ -2252,6 +2247,17 @@ kbd {
   .mb-dl-meta { order: 3; flex-basis: 100%; }
   .mb-dl-actions { margin-left: auto; }
 }
+/* As narrow as Chrome's side panel, the fourth tab lay beyond the edge and nothing said so. */
+@media (max-width: 480px) {
+  .mb-head { flex-wrap: wrap; row-gap: var(--s-2); }
+  .mb-head h2 { position: static; flex: 1; width: auto; height: auto; clip-path: none; }
+  .mb-tabs { order: 1; flex: 1 0 100%; margin: 0; }
+  .mb-tab { flex: 1 1 auto; justify-content: center; padding-inline: 4px; font-size: var(--fs-xs); }
+  .mb-head { padding-right: var(--s-3); }
+  /* "Ge…" was left of the name beside all the buttons. Unload is behind the dots as well. */
+  .mb-installed > .mb-btn.quiet { display: none; }
+  .mb-row-size { min-width: 0; }
+}
 @media (prefers-reduced-motion: reduce) {
   .mb-skel-lines i, .mb-bar.indeterminate i { animation: none; }
   .mb-toast, .mb-bar i, .mb-inline-progress i, .mb-fold .ico { transition: none; }
@@ -2354,6 +2360,8 @@ kbd {
 .st-group:empty { display: none; }
 .st-group[hidden] { display: none; }
 .st-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s-5); min-height: 60px; padding: var(--s-3) var(--s-4); }
+/* One that was looked for doesn't stand right under the line of the title. */
+.st-row, .st-provider, .st-block, .st-section-head { scroll-margin-top: var(--s-4); }
 .st-row[hidden], .st-provider[hidden] { display: none; }
 .st-row + .st-row, .st-row + .st-pair, .st-pair + .st-row, .st-provider + .st-provider, .st-provider + .st-row { border-top: 1px solid var(--border); }
 .st-approvals, .st-approvals + .st-row { border-top: 1px solid var(--border); }
@@ -2363,7 +2371,8 @@ kbd {
 .st-label > small { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.45; max-width: 46ch; text-wrap: pretty; }
 .st-label > small.pending { color: var(--warn); overflow-wrap: anywhere; }
 /* The project before the title: "House move / Compare the movers". */
-.conversation-heading { display: flex; align-items: center; justify-content: center; }
+/* Not on a narrow screen: it pushed the chat's menu out of the header there. */
+@media (min-width: 601px) { .conversation-heading { display: flex; align-items: center; justify-content: center; } }
 .hdr-project { display: inline-flex; flex: none; align-items: center; height: 28px; padding: 0 0 0 var(--s-2); background: none; border: 0; border-radius: var(--r-control); color: var(--text-dim); font: var(--fs-sm) var(--ui); cursor: pointer; }
 .hdr-project[hidden] { display: none; }
 .hdr-project > span { display: block; max-width: 18ch; margin: 0; overflow: hidden; color: inherit; font-size: inherit; text-overflow: ellipsis; white-space: nowrap; }
@@ -2653,6 +2662,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
   .st-head { min-height: 48px; padding-left: var(--s-4); }
   .modal-body.st-body { padding: var(--s-4); }
   .st-row { flex-wrap: wrap; gap: var(--s-2) var(--s-4); }
+  .st-row:has(> .toggle) { flex-wrap: nowrap; } /* some stood beside their words, others below */
   .st-provider-body { grid-template-columns: minmax(0, 1fr); }
   .st-provider-note { grid-column: 1; }
   .st-provider-kind { display: none; }
@@ -2688,7 +2698,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
    hover for the rest, so the transcript is not a column of buttons. */
 .msg-act-btn span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .msg-act-btn { position: relative; width: 32px; justify-content: center; padding: 0; }
-.msg-act-btn.edit-save span, .msg-act-btn.edit-cancel span { position: static; width: auto; height: auto; clip: auto; }
+.msg-act-btn.edit-save span, .msg-act-btn.edit-cancel span { position: static; display: inline; width: auto; height: auto; clip: auto; }
 .msg-act-btn.edit-save, .msg-act-btn.edit-cancel { width: auto; padding: var(--s-1) var(--s-2); }
 .j-thread > .msg-row.assistant:last-child .msg-actions { opacity: 1; transform: none; }
 .conversation-heading h1 { font-weight: 500; }
@@ -3092,11 +3102,19 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .tname { flex-shrink: 0; font-weight: 500; }
 .tool-line .tname { color: var(--text); }
 .tsum, .tres { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tsum { flex: 0 1 auto; font-weight: 400; color: var(--text-2); }
+.tsum { flex: 0 1000 auto; font-weight: 400; color: var(--text-2); }
 .tsum.code { font: var(--fs-xs) var(--code); }
 /* What it was about gives way first: the end of a sentence says how it went. */
-.tres { flex: 0 0 auto; max-width: 60%; font-weight: 400; color: var(--text-dim); }
+.tres { flex: 0 1 auto; max-width: 60%; font-weight: 400; color: var(--text-dim); }
 .tres:not(:empty)::before { content: "\00b7"; margin-right: var(--s-2); }
+/* A narrow screen gives it a line of its own when it needs one: cut off, nobody could read there why
+   a step didn't work. The dot lies in the gap before it, so at the start of a line it is out of view. */
+@media (max-width: 600px) {
+  .tool-line, .tool-activity.one .tool-summary { flex-wrap: wrap; row-gap: 0; overflow: hidden; }
+  .tsum { max-width: 60%; margin-right: 10px; }
+  .tres { position: relative; max-width: calc(100% - 24px); overflow: visible; white-space: normal; }
+  .tres:not(:empty)::before { position: absolute; left: -13px; margin: 0; }
+}
 .tool-icon { display: inline-grid; place-items: center; width: 16px; height: 16px; flex-shrink: 0; color: var(--text-dim); }
 .tool-icon > * { grid-area: 1 / 1; display: none; }
 .tool-row:not(.pending):not(.bad) .tool-ok { display: block; }

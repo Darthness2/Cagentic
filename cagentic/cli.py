@@ -1250,7 +1250,9 @@ def repl(
     # When the last unconfirmed Ctrl-C arrived at the prompt, so a second press
     # within the window exits and a stray one does not.
     interrupted_at: float = 0.0
-    told_until = time.time()
+    # Not a time to compare with: a clock that ticks every 16 ms, as on Windows, lost what was
+    # kept right after a look.
+    told = set(_learn.noticed())
     while True:
         if queued is not None:
             # Submitted mid-turn via type-ahead — run it straight away rather
@@ -1268,10 +1270,10 @@ def repl(
             if waiting := typeahead.waiting():
                 rest = "message waits" if waiting == 1 else "messages wait"
                 ui.meta(f"{waiting} more {rest}, and will be sent after your next one")
-            if news := _learn.noticed_since(told_until):
+            if news := [kept for kept in _learn.noticed() if kept not in told]:
                 # Kept while nobody was here, so nobody saw it happen. The app says it too.
-                told_until = time.time()
-                what = f"{len(news)} things" if len(news) > 1 else news[0]
+                told.update(news)
+                what = f"{len(news)} things" if len(news) > 1 else news[0][1]
                 ui.meta(f"noticed in your chats: {what}  (/memory, /skills)")
             print()
             try:

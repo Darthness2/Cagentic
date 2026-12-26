@@ -749,6 +749,12 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
     ]
     # One made for 2,048 tokens can't be given more, and in a new chat it may be too much as well.
     assert _ending(full_chat, longer=False)[1:] == ["Ask in a new chat", "Try another model"]
+    at_most = {"how": "failed", "code": "too_long", "text": engine.TOO_LONG_AS_IT_IS}
+    assert _ending(at_most, longer=False) == [
+        "This chat is too long for this model, even with the older messages summed up.",
+        "Ask in a new chat",
+        "Try another model",
+    ]
     # LM Studio loads it with a length that is set there, so there the advice helps.
     said, *ways = _ending(full_chat, model="openai:qwen/qwen3-8b", longer=False, at_home=True)
     assert said == engine.TOO_LONG and ways == ["Ask in a new chat", "Try another model"]
