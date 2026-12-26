@@ -151,7 +151,7 @@ def create_routine(
     for known in list_routines():
         # A model that repeats its call would have it run twice every morning, also when it only
         # adds the second time that the web is needed.
-        if known["name"].casefold() != routine["name"].casefold():
+        if known["name"].casefold() != clean_name[:160].casefold():
             continue
         if any(known.get(key) != routine[key] for key in ("schedule_time", "days")):
             continue

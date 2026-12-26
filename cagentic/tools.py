@@ -2018,21 +2018,23 @@ def times_and_names(tool: str, args: dict) -> dict:
             text, said = _reminders.apart(
                 str(shown.get("text") or ""), str(shown.get("when") or "")
             )
-            shown.pop("when", None)
-            if text:
-                shown["text"] = text
-            moment, rhythm = when.parse(said), when.parse_repeat(said)
-            if found and said.lower() in ("", "never", *_NOTHING):
-                said = "without a time" if "when" in args else ""
-            elif said and (known := _reminders.get(found)):
-                at, repeat = _reminders.moved(known, said)
-                said = when.say_repeat(repeat["days"], repeat["time"]) if repeat else when.say(at)
-            elif rhythm:
-                said = when.say_repeat(rhythm.days, rhythm.clock)
-            elif moment and moment.kind != "offset":  # "in 20 minutes" counts from the yes
-                said = when.say(moment.at)
             if said:
                 shown["when"] = said
+            else:
+                shown.pop("when", None)
+            if text:
+                shown["text"] = text if found else _reminders.thing(text)
+            known, moment = _reminders.get(found), when.parse(said)
+            from_the_yes = moment and moment.kind == "offset"  # "in 20 minutes"
+            if known and known.due_at and when.shifted(said, known.due_at):
+                from_the_yes = False  # "an hour later" counts from the time it has
+            if found and said.lower() in ("", "never", *_NOTHING):
+                shown |= {"when": "without a time"} if "when" in args else {}
+            elif said and not from_the_yes:
+                at, repeat = _reminders.moved(known, said) if known else _reminders.time_of(said)
+                shown["when"] = (
+                    when.say_repeat(repeat["days"], repeat["time"]) if repeat else when.say(at)
+                )
         if kind == "event" and (times := _event_times(shown)):
             event = _personal_os.get_event(found)
             span = (
@@ -2121,6 +2123,11 @@ def t_reminder_list(args: dict, ctx: ToolContext) -> str:
     lines = [r.short() for r in rems[:80]] or ["(no reminders)"]
     if len(rems) > 80:
         lines.append(f"  … {len(rems) - 80} more")
+    # Asked for those that are done, "(no reminders)" was passed on as "you have none", with three
+    # of them open.
+    if status not in (None, "pending") and (left := len(_reminders.list_all())):
+        lines[0] = f"(none are {status})" if not rems else lines[0]
+        lines.append(f"[{left} are open: reminder_list without a status lists them.]")
     return "\n".join(lines + _elsewhere(ctx, "reminder_list"))
 
 
@@ -2209,9 +2216,11 @@ def t_goal_create(args: dict, ctx: ToolContext) -> str:
         title = str(args["title"]).strip()
         again = next((g for g in _personal_os.list_goals() if _same_goal(g, title)), None)
         if again:
-            changes = {"target_at": args["target"]} if target else {}
-            if args.get("progress"):
-                changes["progress"] = args["progress"]
+            changes = {
+                key: args[key] for key in ("description", "category", "progress") if args.get(key)
+            }
+            if target:
+                changes["target_at"] = args["target"]
             goal = _personal_os.update_goal(again["id"], **changes) or again
             return f"OK: {goal['id']}  {_goal_line(goal, 'it was there already')}"
         goal = _personal_os.create_goal(
@@ -2274,7 +2283,7 @@ def _event_line(event: dict, calendars: dict[str, str] | None = None, note: str 
 def _saved_event(event: dict, note: str = "") -> str:
     # A model writes the year it was trained in. Yesterday is a slip as well, more often than not.
     over = float(event.get("end_at") or 0) < time.time()
-    return f"OK: {event['id']}  {_event_line(event, note=note)}" + (
+    return f"OK: {event['id']}  {_event_line(event, _integrations.names(), note)}" + (
         f"\n[That is in the past, it is now {when.say_now()}. Unless the user meant that, "
         "correct it with calendar_event_update]"
         if over
@@ -2335,15 +2344,15 @@ def t_calendar_event_add(args: dict, ctx: ToolContext) -> str:
             ),
             None,
         )
+        about = {key: args[key] for key in ("description", "location") if args.get(key)}
         if again:
+            if times.keys() & {"end_at", "length"}:
+                about |= {"start_at": start, "end_at": end, "all_day": all_day}
+            if about and again.get("source") not in _integrations.names():
+                again = _personal_os.update_event(again["id"], **about) or again
             return _saved_event(again, "it was there already")
         event = _personal_os.create_event(
-            title,
-            description=args.get("description", ""),
-            location=args.get("location", ""),
-            start_at=start,
-            end_at=end,
-            all_day=all_day,
+            title, start_at=start, end_at=end, all_day=all_day, **about
         )
     except ValueError as e:
         return _unclear(e)
@@ -2784,8 +2793,8 @@ def _saved_routine(routine: dict, ctx: ToolContext) -> str:
             "Notifications. Tell the user."
         )
     said += (
-        f"\nIt runs next {when.say(routine['next_run_at'])}, while the Cagentic app is open or in the "
-        "tray. The result comes as a notification and is kept in a chat of that name."
+        f"\nThe next time is {when.say(routine['next_run_at'])}, while the Cagentic app is open or in "
+        "the tray. The result comes as a notification and is kept in a chat of that name."
     )
     if routine.get("web"):
         return said + " It can use the web, and doesn't see the calendar, notes or chats."
@@ -2987,7 +2996,9 @@ def _nothing_to_say_yes_to(name: str, args: dict, ctx: ToolContext) -> str:
             _routine_times(args, _routines.get_routine(found))
         elif kind == "goal" and args.get("target"):
             _personal_os.target_day(args["target"])
-        elif kind == "event" and name.endswith(("_add", "_update")) and (times := _event_times(args)):
+        elif (
+            kind == "event" and name.endswith(("_add", "_update")) and (times := _event_times(args))
+        ):
             event = _personal_os.get_event(found)
             if event:
                 _personal_os.moved_span(event, times)

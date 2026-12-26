@@ -102,3 +102,12 @@ def test_reading_notes_needs_no_approval(tmp_path) -> None:
     state = AppState(workspace=tmp_path, home=tmp_path, tool_groups={"notes"})
     assert can_use_tool("note_get", {"name": "x"}, state, auto_deny_resolver)[0]
     assert not can_use_tool("note_write", {"name": "x", "body": "y"}, state, auto_deny_resolver)[0]
+
+
+def test_a_note_that_is_not_there_names_those_that_are() -> None:
+    """A model makes the name up from what the person said, and "no such note" was the end of it."""
+    assert "no notes at all" in _call("note_get", name="heating")
+    _call("note_write", name="Boiler", body="Vaillant, filled to 1.5 bar")
+    assert "Vaillant" in _call("note_get", name="boiler.md")
+    for tool in ("note_get", "note_delete"):
+        assert "The notes there are: boiler" in _call(tool, name="heating")

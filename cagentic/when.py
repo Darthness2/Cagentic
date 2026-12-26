@@ -125,6 +125,16 @@ _PARTS = {
     "night": 22,
     "midnight": 24,
 }
+# When a part of the day is over. Until then "this evening", said at eight, still lies ahead.
+_PART_ENDS = {
+    "morning": 12,
+    "noon": 14,
+    "afternoon": 18,
+    "workday": 18,
+    "evening": 23,
+    "tonight": 24,
+    "night": 24,
+}
 # Phrases that say something the word by word reading below would get wrong, longest first.
 _PHRASES = tuple(
     (re.compile(rf"\b(?:{phrase})\b"), f" {plain} ")
@@ -169,7 +179,10 @@ _PHRASES = tuple(
             "nextweek",
         ),
         (r"haftaya", "nextweek"),
-        (r"(?:next|coming|nachste[rn]?|kommende[rn]?|gelecek|onumuzdeki) (?:month|monat|ay)", "nextmonth"),
+        (
+            r"(?:next|coming|nachste[rn]?|kommende[rn]?|gelecek|onumuzdeki) (?:month|monat|ay)",
+            "nextmonth",
+        ),
         (r"(?:next|nachstes|kommendes|gelecek|onumuzdeki) (?:year|jahr|yil)", "nextyear"),
         (r"(?:the |this )?weekend|(?:dieses |am )?wochenende|(?:bu )?hafta sonu", "weekend"),
         (r"monatsende|ay sonu", "endof month"),
@@ -380,6 +393,8 @@ def _normal(plain: str) -> str:
 def _read(plain: str, base: datetime) -> Moment | None:
     read = _Reader(plain)
     day = _iso_day(read)
+    if day and re.fullmatch(r"\d{1,2}:\d\d ?- ?\d{1,2}:\d\d", read.rest):
+        return None  # "2027-01-07 14:00-15:30" is from when to when, and no time zone
     if day and (
         exact := read.take(r"^t?(\d{1,2}):(\d{2})(?::\d{2}(?:\.\d+)?)?(z|[+-]\d{2}:?\d{2})?$")
     ):
@@ -398,6 +413,11 @@ def _read(plain: str, base: datetime) -> Moment | None:
         return Moment(offset[0].timestamp(), kind="offset")
     if clock is None and part:
         clock = (_PARTS[part[1]] * 60, False)
+        if named == base.date():
+            begun = base.hour * 60 + base.minute
+            ends = _PART_ENDS.get(part[1], 0) * 60 - 1
+            if clock[0] <= begun < ends:
+                clock = (min(begun + 60, ends), False)
     if clock is None:
         assert named is not None
         return _day_only(named, base)
@@ -510,15 +530,15 @@ def _day(read: _Reader, base: datetime) -> date | None:
     today, month = base.date(), _any(_MONTHS)
     if read.take(r"\btoday2\b"):
         return today + timedelta(days=2)
-    if found := read.take(
+    if whole := read.take(
         rf"\bendof ((?:next)?(?:week|month|year)|(?:{month})(?: 20\d\d)?|20\d\d(?:-\d\d)?)(?= |$)"
     ):
-        span = period(found[1], base.timestamp())
+        span = period(whole[1], base.timestamp())
         assert span is not None
-        last = span[0] + timedelta(days=span[1] - 1)
-        if found[1].endswith("week") and last - timedelta(days=2) >= today:
-            last -= timedelta(days=2)  # the end of a week of work
-        return last if last >= today else last.replace(year=last.year + 1)
+        ends = span[0] + timedelta(days=span[1] - 1)
+        if whole[1].endswith("week") and ends - timedelta(days=2) >= today:
+            ends -= timedelta(days=2)  # the end of a week of work
+        return ends if ends >= today else ends.replace(year=ends.year + 1)
     for word, days in (("today", 0), ("tonight", 0), ("tomorrow", 1), ("yesterday", -1)):
         if read.take(rf"\b{word}\b"):
             if word == "tonight" and not re.search(rf"\b(?:{'|'.join(_PARTS)})\b", read.rest):
@@ -546,13 +566,15 @@ def _day(read: _Reader, base: datetime) -> date | None:
     if read.take(r"\bnextyear\b"):
         return date(today.year + 1, 1, 1)
     if read.rest != "may" and (
-        found := read.take(
+        named := read.take(
             rf"\b(?:({month})(?: (20\d\d))?|(20\d\d)[-/](\d{{1,2}})|(20\d\d))(?= |$)"
         )
     ):
         # "In April" is its first day, or today when it has begun.
-        number = _MONTHS[found[1]] if found[1] else int(found[4] or 1)
-        year = int(found[2] or found[3] or found[5] or today.year + (number < today.month))
+        number = _MONTHS[named[1]] if named[1] else int(named[4] or 1)
+        year = int(named[2] or named[3] or named[5] or today.year + (number < today.month))
+        if named[5] and year <= today.year:
+            return None  # "in 2008" is what somebody reads about, and no time to be reminded at
         day = date(year, number, 1)
         return today if (day.year, day.month) == (today.year, today.month) else day
     if read.take(r"\bmorgen\b"):
@@ -697,7 +719,9 @@ def _of_cron(minute: str, hour: str, on: str) -> Repeat | None:
     """ "0 8 * * 1-5": how a model that knows servers writes a time that comes back."""
     days: set[int] = set(range(7)) if on == "*" else set()
     for part in re.split(r"[. ]", on) if on != "*" else ():  # between numbers, "," is "." by now
-        ends = [_WEEKDAYS.get(end, int(end) - 1 if end.isdigit() else None) for end in part.split("-")]
+        ends = [
+            _WEEKDAYS.get(end, int(end) - 1 if end.isdigit() else None) for end in part.split("-")
+        ]
         if None in ends or len(ends) > 2:
             return None
         first, last = int(ends[0] or 0) % 7, int(ends[-1] or 0) % 7
@@ -718,6 +742,8 @@ def parse_repeat(text: str) -> Repeat | None:
         r"\b(?:hafta ici|is gunu|werktags?|work(?:ing )?days?)\b", "weekday", read.rest
     )
     read.rest = re.sub(r"\b(?:weekends|hafta sonlari)\b", "every weekend", read.rest)
+    read.rest = re.sub(r"\b(?:every|each|once a|once every) week on\b", "weekly on", read.rest)
+    read.rest = re.sub(r"\b(morning|afternoon|evening|night)s\b", r"\1", read.rest)
     read.rest = _normal(read.rest)
     days: tuple[int, ...]
     if read.take(
@@ -725,6 +751,12 @@ def parse_repeat(text: str) -> Repeat | None:
         r"|\b(?:monday|mon|montag|pazartesi) ?(?:to|through|bis|-) ?(?:friday|fri|freitag|cuma)\b"
     ):
         days = (0, 1, 2, 3, 4)
+        read.take(rf"\b{_EVERY} (?:day|tag|gun)\b")  # "hafta içi her gün"
+    elif found := read.take(
+        rf"\b(?:{_EVERY} )?({_any(_WEEKDAYS)}) ?(?:to|through|bis|-) ?({_any(_WEEKDAYS)})\b"
+    ):
+        first, last = _WEEKDAYS[found[1]], _WEEKDAYS[found[2]]
+        days = tuple(sorted({day % 7 for day in range(first, last + 1 + 7 * (last < first))}))
     elif read.take(rf"\b{_EVERY} weekend\b"):
         days = (5, 6)
     elif found := read.take(
@@ -784,6 +816,10 @@ def split(text: str, now: float | None = None) -> tuple[str, str]:
                 continue
             if parse(said, now) is None and parse_repeat(said) is None:
                 continue
+            if period(said, now):
+                continue  # "Ask Ben about the trip in March" is not for the first of March
+            if rest[-1].isdigit() and re.match(r"(?:am|pm|uhr)\b", said, re.I):
+                return str(text), ""  # "at 8 am and 8 pm" are two, and "8" belongs to the first
             if _plain(rest[-1]) in _DANGLING:
                 return str(text), ""  # "Prepare for tomorrow": the day belongs to the sentence
             return " ".join(rest).strip(" ,;:-"), said.strip(" ,;.")

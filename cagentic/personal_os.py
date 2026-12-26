@@ -101,12 +101,19 @@ def _until(
 ) -> tuple[float, float, bool]:
     first = replace(first, at=first.at - first.at % 60)  # "in an hour" is no matter of seconds
     last = read_time(end_at, "end")
-    if last and first.timed and not last.timed and not all_day and _midnight(last.at) == _midnight(first.at):
+    if (
+        last
+        and first.timed
+        and not last.timed
+        and not all_day
+        and _midnight(last.at) == _midnight(first.at)
+    ):
         last = None  # "tomorrow at 15:00" to "tomorrow": the day a second time
     if last and last.kind != "day":
         last = read_time(end_at, "end", first.at)  # "16:00" and "in an hour" count from the start
     elif last and last.at < first.at:
-        last = when.coming(last, first.at)  # from December 30 to January 2
+        # From December 30 to January 2, or Monday to Friday when it is Wednesday.
+        last = read_time(end_at, "end", first.at, ahead=True)
     if last and last.kind == "clock":
         if last.at - first.at > 23 * 3600 and when.clock(last.at) == when.clock(first.at):
             last = None  # a small model repeats the start: 15:00 to 15:00 is not a whole day
@@ -157,8 +164,8 @@ def moved_span(event: dict, changes: dict) -> tuple[float, float, bool]:
     whole = bool(event.get("all_day"))
     all_day = bool(changes.get("all_day", whole))
     end = changes.get("end_at")
-    if isinstance(end, str) and not whole and (to := when.shifted(end, close)):
-        end = to  # "an hour later" is from where it ends now
+    if isinstance(end, str) and not whole and (later := when.shifted(end, close)):
+        end = later  # "an hour later" is from where it ends now
     if at := when.shifted(str(changes.get("start_at") or ""), begin):
         first: when.Moment | None = when.Moment(at, timed=not whole)
     else:
