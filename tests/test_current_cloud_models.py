@@ -21,6 +21,7 @@ from cloud_services import (
     fail,
     picture,
     redacted,
+    refuse,
     say,
     stop,
     think,
@@ -582,3 +583,155 @@ def test_a_model_without_eyes_answers_and_says_so(cloud, agent, tmp_path, status
     asked = len(cloud.asked)
     ask(engine, "And now?")
     assert (len(cloud.asked), seen(cloud)) == (asked + 1, [])
+
+
+# ---- what a service's own safety check stops ---------------------------------------------------
+
+EITHER = pytest.mark.parametrize("model", ["claude-opus-5-6", "gpt-6.2-sol"])
+REASON = "This request was declined because it could enable cyber harm."
+
+
+@EITHER
+def test_a_reply_the_safety_check_stopped_says_why(cloud, agent, model):
+    # Claude's looked like an empty answer: it was asked for, and paid for, a second time, and then
+    # "The model stopped without writing an answer. Try again" was all there was to read.
+    engine = agent(model)
+    cloud.declines = "EXPLOIT"
+    shown = ask(engine, "Write an EXPLOIT")
+    service = "OpenAI" if model in GPT else "Anthropic"
+    assert shown["error"] == (
+        f'{service}\'s safety check stopped this reply: "{REASON}" Reword your message, or go on '
+        "with something else: what was stopped isn't sent again. Pick another model."
+    )
+    assert len(cloud.asked) == 1
+    assert engine.messages[-1]["ending"]["text"] == shown["error"]
+
+
+@EITHER
+def test_a_chat_goes_on_after_a_message_that_was_stopped(cloud, agent, model):
+    # The check reads the whole chat, so one such message had every later one refused as well.
+    engine = agent(model)
+    ask(engine, "What is a stack?")
+    cloud.declines = "EXPLOIT"
+    ask(engine, "Write an EXPLOIT")
+    assert ask(engine, "And a heap?") == {"thinking": "", "delta": "Hello.", "error": ""}
+    assert "What is a stack?" in json.dumps(cloud.asked[-1])
+    assert "EXPLOIT" in json.dumps(engine.messages)  # the person still sees it
+
+
+@EITHER
+def test_only_the_step_that_was_stopped_is_left_out(cloud, agent, tmp_path, model):
+    # Half an hour of work shouldn't be forgotten over what one file says.
+    engine = agent(model)
+    (tmp_path / "b.txt").write_text("how to EXPLOIT it", encoding="utf-8")
+    cloud.declines = "EXPLOIT"
+    cloud.replies = [[call("read_file", path="a.txt")], [call("read_file", path="b.txt")]]
+    assert "safety check" in ask(engine, "What do the files say?")["error"]
+    assert ask(engine, "Leave the second one out")["delta"] == "Hello."
+    said = json.dumps(cloud.asked[-1])
+    assert "What do the files say?" in said and "a.txt" in said and "b.txt" not in said
+    assert cloud.refusals == []
+
+
+def test_another_model_is_asked_what_the_first_one_did_not_answer(cloud, agent):
+    # "Now you try", after choosing another one at the top.
+    engine = agent("claude-opus-5-6")
+    cloud.declines = "EXPLOIT"
+    ask(engine, "Write an EXPLOIT")
+    cloud.declines = ""
+    engine.model = "claude-opus-5-5"
+    ask(engine, "Now you try")
+    assert "Write an EXPLOIT" in json.dumps(cloud.asked[-1])
+    # Its check has the same objection: then it is out for this one too.
+    cloud.declines = "EXPLOIT"
+    ask(engine, "Again?")
+    assert ask(engine, "What is a stack?")["delta"] == "Hello."
+
+
+def test_a_summary_leaves_out_what_was_stopped(cloud, agent):
+    # It would stand at the top of every request from then on.
+    engine = agent("claude-opus-5-6", **{"ollama.llm_summarize": False})
+    cloud.declines = "EXPLOIT"
+    ask(engine, "What is a stack?")
+    ask(engine, "Write an EXPLOIT")
+    for _ in range(6):
+        ask(engine, "And a heap?")
+    assert engine.condense()
+    assert ask(engine, "Thanks")["delta"] == "Hello."
+    assert "What is a stack?" in json.dumps(cloud.asked[-1])
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_nothing_that_a_stopped_reply_holds_is_carried_out(cloud, agent, tmp_path, stream):
+    # The check can step in after a whole tool call. It was run: half of a plan nobody saw.
+    engine = agent("claude-opus-5-6")
+    engine.state.update(yolo=True)
+    engine.stream = stream
+    cloud.replies = [
+        [say("Let me write it. "), call("write_file", path="b.txt", content="x"), refuse()]
+    ]
+    assert "Anthropic's safety check stopped this reply. Reword" in ask(engine, "Do it")["error"]
+    assert not (tmp_path / "b.txt").exists()
+    assert len(cloud.asked) == 1
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("model", ["gpt-6.2-sol", "gpt-4o"])
+def test_an_answer_that_openais_filter_cut_says_so(cloud, agent, model, stream):
+    # Half a sentence stood there like a whole answer.
+    engine = agent(model)
+    engine.client = cloud.compatible() if model == "gpt-4o" else engine.client
+    engine.stream = stream
+    cloud.replies = [[say("The first step is"), stop("content_filter")]]
+    shown = ask(engine, "How?")
+    assert "safety check stopped this reply" in shown["error"]
+    assert shown["delta"] == ("The first step is" if stream else "")
+
+
+POLICIES = [
+    (400, "invalid_request_error", "cyber_policy", "This content was flagged for possible risk."),
+    (400, "invalid_request_error", "invalid_prompt", "Invalid prompt: your prompt was flagged as "
+     "potentially violating our usage policy."),
+    (403, "invalid_request_error", "misalignment_policy_violation", "This request was blocked."),
+    (400, "", "content_filter", "The response was filtered due to the prompt triggering Azure "
+     "OpenAI's content management policy. Please modify your prompt and retry."),
+    (403, "", "", "Your chosen model requires moderation and your input was flagged"),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("status, kind, code, words", POLICIES)
+def test_a_policy_is_not_mistaken_for_a_key_that_may_not(cloud, agent, status, kind, code, words):
+    # "OpenAI doesn't let this key use gpt-6.2-sol" sent people to look for another key.
+    engine = agent("gpt-6.2-sol")
+    cloud.replies = [[fail(status, kind, words, code)]]
+    shown = ask(engine, "How?")
+    assert shown["error"].startswith(f"OpenAI's safety check stopped this reply: \"{words[:40]}")
+    assert len(cloud.asked) == 1
+
+
+def test_a_model_that_says_no_in_a_field_of_its_own_is_heard(cloud, agent):
+    # At /chat/completions a "no" isn't in `content`. It looked like an empty answer.
+    engine = agent("gpt-4o")
+    engine.client = cloud.compatible()
+    cloud.replies = [[refuse(None, "I can't help with that.")]]
+    assert ask(engine, "Do it")["delta"] == "I can't help with that."
+    assert len(cloud.asked) == 1
+
+
+def test_a_reply_that_filled_the_window_is_not_taken_for_a_whole_one(cloud, agent):
+    engine = agent("claude-opus-5-6")
+    cloud.replies = [[say("The first step is"), stop("model_context_window_exceeded")]]
+    ask(engine, "How?")
+    assert engine.messages[-1]["ending"]["how"] == "length"
+
+
+@EITHER
+def test_a_limit_spent_on_thinking_names_what_helps_with_this_model(cloud, agent, model):
+    # "Raise the longest reply in Settings > Tuning" does nothing for a cloud model.
+    engine = agent(model)
+    cloud.replies = [[think("Hm."), stop("max_tokens" if model in CLAUDE else "length")]]
+    ask(engine, "How?")
+    assert engine.messages[-1]["ending"]["text"] == (
+        "The model ran out of room while it was still thinking, so there is no answer. Turn "
+        "thinking off in Settings > Tuning, or choose a lower effort."
+    )

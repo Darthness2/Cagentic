@@ -235,7 +235,7 @@ class _Reply:
 
 
 def _reply_end(stop_reason: Any, truncated: Any) -> str:
-    if stop_reason in ("length", "max_tokens"):
+    if stop_reason in ("length", "max_tokens", "model_context_window_exceeded"):
         return "length"
     return "cut" if truncated else ""
 
@@ -1296,15 +1296,15 @@ def event_payload(event: "Message") -> dict:
     return payload
 
 
-def normalize_messages_for_api(messages: list[dict]) -> list[dict]:
-    """The chat as a request: the part the model still sees, in a shape every model accepts.
+def normalize_messages_for_api(messages: list[dict], model: str = "") -> list[dict]:
+    """The chat as a request: the part *model* still sees, in a shape every model accepts.
 
     All of it on copies. Merging and dropping used to be done to the chat itself, so two
     messages sent while a model wouldn't load became one bubble, and Edit and Delete then
     acted on the wrong message.
     """
     keep_keys = {"role", "tool_calls", "name", "tool_call_id"}
-    shown = view(messages)
+    shown = view(messages, model)
     # A model that is part-way through a request (it called a tool) picks up where its reasoning
     # left off. For an answered request the reasoning is spent: chat templates drop it, and
     # sending it anyway fills a small window with thoughts about old questions. A client whose
@@ -1772,7 +1772,7 @@ class QueryEngine:
         # What this turn's requests go over, so that a stop ends the one that is open.
         self._call = hang_up.Call()
         self._partial = _PartialReply()
-        self._turn_open = False
+        self._turn_open = self._declined = False
         self._plan_shown_this_turn = False
         self._nudge = ""
         self._usage = dict(_NO_USAGE)
@@ -1916,7 +1916,7 @@ class QueryEngine:
 
         # A copy: the gateway asks from another thread while a turn may be appending.
         parts = {"instructions": 0, "tools": 0, "conversation": 0, "results": 0}
-        for message in normalize_messages_for_api(list(self.messages)):
+        for message in normalize_messages_for_api(list(self.messages), self.model):
             if is_result(message):
                 part = "results"
             elif message.get("role") == "system":
@@ -2267,7 +2267,7 @@ class QueryEngine:
             prompt, display_prompt=display_prompt, page_context=page_context
         )
         ending: dict | None = STOPPED
-        self._turn_open = False
+        self._turn_open = self._declined = False
         learn.passes.reply_begins()
         try:
             for event in turn:
@@ -2276,6 +2276,8 @@ class QueryEngine:
                 elif event.kind == "error":
                     event.data.setdefault("code", "other")
                     ending = _failed(event.data["text"], event.data["code"])
+                    if self._declined:
+                        ending["declined"] = self.model  # see `compact.view`
                 yield event
         except Exception as exc:
             _log.warning("a turn failed", exc_info=True)
@@ -2562,6 +2564,7 @@ class QueryEngine:
                 continue
             except OllamaError as e:
                 if e.code != "too_long" and _context_overflow(str(e)) is None:
+                    self._declined = getattr(e, "declined", False)
                     yield Message("error", {"text": str(e), "code": e.code})
                     return
                 # The refusal says how much too long the request was, so the next one is shorter.
@@ -2700,6 +2703,14 @@ class QueryEngine:
         the middle of a sentence, and nothing said why or how to get the rest."""
         if reply.end == "length":
             if not answered:
+                if getattr(self.client, "takes_effort", False) and not hasattr(
+                    self.client, "num_predict"
+                ):
+                    # OpenAI and Anthropic set the limit, not the person.
+                    return _failed(
+                        "The model ran out of room while it was still thinking, so there is no "
+                        "answer. Turn thinking off in Settings > Tuning, or choose a lower effort."
+                    )
                 # Only Ollama lets a reply run until its context is full.
                 capped = tuning.read(self.config, "num_predict") > 0
                 room = "context length" if hasattr(self.client, "num_ctx") and not capped else ""
@@ -2894,7 +2905,7 @@ class QueryEngine:
         return options
 
     def _request_messages(self) -> list[dict]:
-        messages = normalize_messages_for_api(self.messages)
+        messages = normalize_messages_for_api(self.messages, self.model)
         if any(m.get("images") for m in messages) and self.sees_pictures() is False:
             # Ollama drops the picture without a word, and the model describes one it never saw.
             for m in messages:

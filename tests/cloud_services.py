@@ -747,6 +747,7 @@ class CloudServices:
         self.paths: list[str] = []
         self.refusals: list[str] = []  # what was wrong with a request, in the service's words
         self.verified = True  # an OpenAI organisation that may have summaries of the reasoning
+        self.declines = ""  # what the safety check lets nobody say, wherever in a request it is
         self.usage = {"input": 1200, "output": 34, "read": 0, "written": 0}
         self._counter = 0
         services = self
@@ -849,7 +850,13 @@ class CloudServices:
             self.refusals.append(no.message)
             self._json(handler, no.status, self._error(claude, no))
             return
-        reply = self.replies.pop(0) if self.replies else self.otherwise(body)
+        if self.declines and self.declines in json.dumps(body, ensure_ascii=False):
+            why = "This request was declined because it could enable cyber harm."
+            reply = [refuse("cyber", why)]
+            if not claude:
+                reply = [fail(400, "invalid_request_error", why, "cyber_policy")]
+        else:
+            reply = self.replies.pop(0) if self.replies else self.otherwise(body)
         for piece in reply:
             if piece[0] == "wait":
                 time.sleep(piece[1])

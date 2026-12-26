@@ -29,6 +29,7 @@ from .openai_client import (
     CloudError,
     Eyes,
     as_bytes,
+    declined,
     explain_no_answer,
     name_of,
     picture_type,
@@ -66,6 +67,14 @@ _NOT_ANTHROPIC = (
 
 # Anthropic wants the first word from the person. A routine's report begins a chat by itself.
 _BEGINNING = {"type": "text", "text": "(The chat begins with your message.)"}
+
+
+def _why(reply: dict) -> str:
+    """Why the safety check stopped *reply*, in Anthropic's words. Not every reason has some."""
+    details = reply.get("stop_details")
+    said = details.get("explanation") if isinstance(details, dict) else ""
+    return said if isinstance(said, str) else ""
+
 
 # The ways a reply ends that is all there. Only such a one goes back word for word.
 _WHOLE = ("end_turn", "tool_use", "stop_sequence")
@@ -634,6 +643,8 @@ class AnthropicClient:
         if not isinstance(data, dict):
             raise AnthropicError(_NOT_ANTHROPIC, retry=False)
         message = self._parse_response(data)
+        if data.get("stop_reason") == "refusal":
+            raise declined(AnthropicError, "Anthropic", _why(data))
         if data.get("stop_reason") in _WHOLE:
             self._keep(asked, message, data.get("content") or [])
         return message
@@ -719,6 +730,9 @@ class AnthropicClient:
                 elif etype == "message_delta":
                     usage |= {k: v for k, v in (event.get("usage") or {}).items() if v is not None}
                     stop_reason = (event.get("delta") or {}).get("stop_reason") or stop_reason
+                    if stop_reason == "refusal":
+                        # Also after some text, or a whole tool call. Neither counts then.
+                        raise declined(AnthropicError, "Anthropic", _why(event["delta"]))
 
                 elif etype == "message_stop":
                     finished = True

@@ -34,6 +34,8 @@ class CloudError(OllamaError):
 
     # Seconds it asked to be left alone for, before the same request can work.
     wait = 0.0
+    # The service's own safety check stopped it, and would stop every request that holds it.
+    declined = False
 
 
 class OpenAIError(CloudError):
@@ -86,6 +88,12 @@ _NO_CREDIT = (
 _SPENT = ("spend_limit", "usage_limit_exceeded", "specified api usage limits", "billing_hard_limit")
 _BUSY = ("overloaded", "slow_down", "at capacity")
 _NOT_FROM_HERE = ("unsupported_country", "territory not supported", "location is not supported")
+# OpenAI's names for it, Azure's, and the words of those that have no name for it.
+_DECLINED_RX = re.compile(
+    r"\b(?:cyber|bio|misalignment|content)_policy|content_filter|content management policy"
+    r"|(?:prompt|input) was flagged"
+)
+_CHECKED = "'s safety check stopped this reply"
 
 # In the middle of a stream there is only the name; the status was sent long before.
 _STATUS_OF = {
@@ -189,6 +197,8 @@ def explain_refusal(
             )
     if has(_TOO_LONG):
         return f"{_CHAT_TOO_LONG} {model or 'this model'}. Start a new chat.", False
+    if _DECLINED_RX.search(about):
+        return str(declined(CloudError, service, said.text)), False
     reason, name = _reason(said.text), f'"{model}"' if model else "this model"
     if status == 401:
         return f"{service} refused the API key. Check it in Settings > Models.", False
@@ -284,6 +294,20 @@ def refusal(
     error.wait = wait
     if words.startswith(_CHAT_TOO_LONG):
         error.code = "too_long"
+    error.declined = _CHECKED in words
+    return error
+
+
+def declined(kind: type[CloudError], service: str, why: str = "") -> CloudError:
+    """The error for a reply that the service's safety check stopped: before it began, or in the
+    middle, when what is there so far may be half a sentence or a tool call that must not run."""
+    said = f': "{_reason(why)}."' if why.strip() else "."
+    error = kind(
+        f"{service}{_CHECKED}{said} Reword your message, or go on with something else: what was "
+        "stopped isn't sent again. Pick another model.",
+        retry=False,
+    )
+    error.declined = True
     return error
 
 
@@ -881,7 +905,7 @@ class OpenAIClient:
             msg = choice.get("message") or {}
             message = {
                 "role": msg.get("role", "assistant"),
-                "content": msg.get("content") or "",
+                "content": msg.get("content") or msg.get("refusal") or "",
                 "thinking": _reasoning_in(msg),
                 "tool_calls": [
                     self._call(tc.get("id"), tc.get("function") or {})
@@ -889,6 +913,8 @@ class OpenAIClient:
                 ],
             }
             end = choice.get("finish_reason") or ""
+        if end == "content_filter":
+            raise declined(OpenAIError, self._service)
         usage = read_usage(data.get("usage"))
         message["usage"] = {
             "input": usage["prompt_eval_count"],
@@ -976,6 +1002,8 @@ class OpenAIClient:
                 done = yield from self._read_responses(asked, model)
             else:
                 done = yield from self._read_chat(asked.response, model)
+        if done["stop_reason"] == "content_filter":
+            raise declined(OpenAIError, self._service)
         yield ("done", {**done, "total_duration_ns": int((time.monotonic() - started) * 1e9)})
 
     def _read_responses(self, asked: _Asked, model: str) -> Generator[tuple[str, Any], None, dict]:
@@ -1061,7 +1089,8 @@ class OpenAIClient:
                 if thought:
                     thinking += thought
                     yield ("thinking", thought)
-                text = delta.get("content") or ""
+                # A model that says no does so in a field of its own.
+                text = delta.get("content") or delta.get("refusal") or ""
                 if text:
                     full += text
                     yield ("delta", text)
