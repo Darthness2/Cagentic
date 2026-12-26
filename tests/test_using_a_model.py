@@ -467,9 +467,10 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     const LOAD_TIMES_KEY='k', localStorage={getItem:()=>kept.k||'{}',setItem:(k,v)=>{ kept.k=v; }};
     const live={thinking:{}}, mbKey=n=>n, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{};
     const loadHeld=new Map(), loadWaited=new Map(), state={chats:[]};
-    const memKey=mbKey;
+    const memKey=mbKey, mm={catalog:{groups:[{models:[{spec:'gemma3:12b',size:8e9}]}]}};
     """
     names = ("loadTimes", "noteLoadTime", "setWaitPhase", "waitForModel", "noteHeld", "loadWaits")
+    names += ("catalogRow",)
 
     def learned(*steps: str) -> dict:
         said = f"({', '.join(steps)}, [loadTimes(), Math.round((Date.now()-wait.since)/1000)])"
@@ -484,6 +485,9 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     # What a load waited for before it began, such as the reply in another chat, is no part of it.
     begins = "(wait.waitsFor='reply', waitForModel({model:'gemma3:12b',state:'loading'}))"
     assert learned(begins, ready)[0] == {}
+    # "(8 GB)" stands there before Ollama has been asked for it, or it came a second or two later.
+    begins = "waitForModel({model:'gemma3:12b',state:'loading',size:0})"
+    assert page(f"({begins}, wait.size)", *names, before=setup) == 8e9
 
 
 @needs_node
@@ -497,7 +501,7 @@ def test_the_clock_of_a_load_begins_with_the_loading() -> None:
       also:new Map(),since:new Map([['gemma3:12b',now-146000]])};
     const mbKey=n=>n, plainTitle=t=>t, modelTitle=n=>n, clock=()=>Date.now();
     const setWaitPhase=()=>{}, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{};
-    const loadHeld=new Map(), loadWaited=new Map(), secs=()=>Math.round((Date.now()-loadSince('gemma3:12b'))/1000);
+    const mm={catalog:null}, loadHeld=new Map(), loadWaited=new Map(), secs=()=>Math.round((Date.now()-loadSince('gemma3:12b'))/1000);
     const told=why=>{ mem.rows.get('gemma3:12b').waits_for=why; waitForModel({model:'gemma3:12b',state:'loading',waits_for:why}); return secs(); };
     """
     names = (
@@ -509,6 +513,7 @@ def test_the_clock_of_a_load_begins_with_the_loading() -> None:
         "loadWaits",
         "noteHeld",
         "waitForModel",
+        "catalogRow",
     )
     # Its own steps, such as starting the engine, are part of the loading.
     assert page("[secs(), told('reply'), told('engine'), told('')]", *names, before=setup) == [
