@@ -4884,7 +4884,8 @@ class Gateway:
         The token handed over is the device's own (paired_devices), not the
         gateway's, so one device can be removed without touching the others.
         """
-        supplied = "".join(ch for ch in str(supplied) if ch.isdigit())
+        # A phone set to Arabic types digits of its own.
+        supplied = "".join(str(int(ch)) for ch in str(supplied) if ch.isdecimal())
         client = str(client or "")
         with self._pair_lock:
             expired = self._pair_code is None or time.monotonic() > self._pair_expires_at
@@ -7250,7 +7251,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not supplied:
             _log.warning("rejected /api request with missing/invalid token")
             return False
-        if secrets.compare_digest(str(supplied), str(expected)):
+        if secrets.compare_digest(str(supplied).encode(), str(expected).encode()):
             return True
         # A paired device presents its own token (paired_devices).
         if paired_devices.token_is_paired(str(supplied)):
