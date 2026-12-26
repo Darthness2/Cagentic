@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 from . import (
     __version__,
+    background,
     command_utils,
     config,
     model_choice,
@@ -3198,6 +3199,8 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         permission_rules=copy.deepcopy(config.get_value(cfg, "permissions", {}) or {}),
     )
     _apply_automation_options(agent, args)
+    if not args.dry_run:
+        background.catch_up()
     resumed_session = _resume_session(agent, args)
     if args.resume_id and resumed_session is None:
         return 1  # it used to answer in an empty chat instead
@@ -3285,6 +3288,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         steps: dict[str, Callable[[], Any] | None] = {
             "models": None if args.dry_run else _free_used_models,
             "replies": getattr(gateway, "end_replies", None),
+            "work in the background": None if gateway else background.close_all,
             "gateway": getattr(gateway, "stop", None),  # it ends our Magnitude, too
             "downloads": terminal_models.close,
             "Magnitude": None if gateway else magnitude.engine.stop,

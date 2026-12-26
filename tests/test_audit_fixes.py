@@ -14,17 +14,13 @@ from cagentic.teams import TeamRegistry
 from cagentic.tools import ToolContext, t_set_workspace
 
 
-def test_background_bash_with_task_graph(tmp_path):
-    tasks = TaskGraph(root=tmp_path / "tasks")
-    executor = BackgroundExecutor(tasks)
+def test_background_bash(tmp_path):
+    executor = BackgroundExecutor()
     job_id = executor.submit_bash("printf audit-ok", tmp_path)
     job = executor.wait(job_id, timeout=5)
     assert job is not None
     assert job.status == "done"
     assert "audit-ok" in job.result
-    task = tasks.get(job.task_id or "")
-    assert task is not None
-    assert task.status == "done"
 
 
 def test_session_ids_cannot_escape_storage(tmp_path, monkeypatch):

@@ -7,6 +7,9 @@ Two kinds of work, each on a thread of its own, so that the chat goes on meanwhi
 When one ends, its chat is told with a message (`message`). The model reads it, and the page and the
 terminal make a step of it. A reply that is being written takes it up before its next request;
 otherwise `reported` has the front end put it into the chat, where it is kept.
+
+What runs is written down until its chat knows how it ended. Closing Cagentic ends it all, and so
+does a computer that restarts; the next start then says so (`catch_up`).
 """
 
 from __future__ import annotations
@@ -21,19 +24,20 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, ContextManager, List, Optional
+from typing import Any, Callable, ContextManager, List, Optional
 
-from . import hang_up, processes
+from . import hang_up, processes, storage
 from .hang_up import Call
-from .steps import STOPPED
-from .tasks import TaskGraph, TaskKind, new_id
+from .pull_records import _lives, _sign
+from .steps import STOPPED, reported
+from .tasks import TaskKind, new_id
 
 logger = logging.getLogger(__name__)
 
 # Cap how many background jobs may run at once so a runaway caller can't spawn
 # unbounded threads/subprocesses.
 MAX_INFLIGHT = 8
-
+_NS = "background"
 
 # Daemon threads die with Cagentic, the servers they started don't: the dev server from
 # this morning still held its port in the next session.
@@ -41,13 +45,13 @@ _EXECUTORS: "weakref.WeakSet[BackgroundExecutor]" = weakref.WeakSet()
 
 
 @atexit.register
-def _close_all() -> None:
-    for executor in list(_EXECUTORS):
+def close_all() -> None:
+    for executor in executors():
         executor.close()
 
 
 @contextmanager
-def _own_call() -> Iterator[Call]:
+def _own_call(_chat: str = "") -> Iterator[Call]:
     """A helper's requests go over a call of their own, by which they can be ended."""
     with hang_up.on(call := Call()):
         yield call
@@ -63,7 +67,9 @@ def message(note: dict, apart: bool = False) -> dict:
     """
     title, status, result = note["label"], note["status"], note["result"]
     what = f'command "{title}"' if note["kind"] == "bash" else f'helper for "{title}"'
-    if status == "cancelled":
+    if status == "closed":
+        said = f"The {what} was still at work when Cagentic was closed, and ended with it."
+    elif status == "cancelled":
         said = f"The user stopped the {what}."
         if note["kind"] != "bash":
             result = result.partition("\n")[2]  # what it did, without a second reason
@@ -88,22 +94,12 @@ def message(note: dict, apart: bool = False) -> dict:
     }
 
 
-def executors() -> "list[BackgroundExecutor]":
-    return list(_EXECUTORS)
-
-
-def jobs_of(chat: str) -> "list[BackgroundJob]":
-    """What a chat has started, oldest first, whichever engine it was that started it."""
-    jobs = [job for executor in executors() for job in executor.list() if job.chat == chat]
-    return sorted(jobs, key=lambda job: job.started_at)
-
-
 @dataclass
 class BackgroundJob:
     id: str
     kind: str  # "bash" | "dream"
     label: str  # the command, or what the helper is called
-    status: str = "running"  # running | done | failed | cancelled
+    status: str = "running"  # running | done | failed | cancelled | closed (with Cagentic)
     result: str = ""
     # The chat that started it. The app keeps one executor for all its chats, and a
     # job that finished after a switch was reported to the chat that was open then.
@@ -115,15 +111,28 @@ class BackgroundJob:
     quiet: bool = False  # whoever ended it knows, so its chat needn't be told
     started_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
-    # The concrete TaskGraph task id this job maps to (if any). Matching the
-    # task to update by id avoids the bug where two jobs sharing a command
-    # collided on `description == label`.
-    task_id: str | None = None
+
+
+def _write_down(job: BackgroundJob, **facts: Any) -> None:
+    """Keep what runs, or how it ended until its chat knows. That must never end the work itself."""
+    record = {"id": job.id, "chat": job.chat, "kind": job.kind, "label": job.label}
+    if not job.chat:
+        return
+    try:
+        storage.put(_NS, job.id, {**record, "sign": _sign(), **facts})
+    except Exception:
+        logger.warning("job %s could not be written down", job.id, exc_info=True)
+
+
+def _forget(job_id: str) -> None:
+    try:
+        storage.delete(_NS, job_id)
+    except Exception:
+        logger.warning("the record of job %s could not be deleted", job_id, exc_info=True)
 
 
 class BackgroundExecutor:
-    def __init__(self, tasks: TaskGraph | None = None) -> None:
-        self.tasks = tasks
+    def __init__(self) -> None:
         self._jobs: dict[str, BackgroundJob] = {}
         self._notifications: list[dict] = []
         self._lock = threading.Lock()
@@ -131,21 +140,41 @@ class BackgroundExecutor:
         # Bound concurrency; acquired before starting a worker, released in
         # the runners' finally block.
         self._slots = threading.BoundedSemaphore(MAX_INFLIGHT)
-        # A front end where a person waits for the same model says here how a dream asks it.
-        self.errand: Callable[[], ContextManager[Call]] = _own_call
+        # A front end where a person waits for the same model says here how a dream asks it, given
+        # the chat that sent it off.
+        self.errand: Callable[[str], ContextManager[Call]] = _own_call
         # And what to do when something has ended in a chat: on a thread that may wait.
         self.reported: Callable[[str], None] = lambda _chat: None
         _EXECUTORS.add(self)
 
     # -- internal helpers -----------------------------------------------
 
-    def _take_slot(self) -> None:
+    def _start(self, job: BackgroundJob, run: Callable[..., None], *args: Any) -> str:
+        """Have a thread do *run(job, *args)*, which gives the slot back at its end."""
         if not self._slots.acquire(blocking=False):
             raise RuntimeError(
                 f"{MAX_INFLIGHT} jobs are running in the background already, and more at once "
                 "isn't possible. Wait until one of them has ended."
             )
         self._reap_threads()
+        _write_down(job)
+        with self._lock:
+            self._jobs[job.id] = job
+        try:
+            thread = threading.Thread(target=run, args=(job, *args), daemon=True)
+            thread.start()
+        except BaseException:
+            # Never leak a semaphore slot if we failed before the worker took
+            # ownership of releasing it — nor a job stuck in "running" that
+            # task_status would report forever and task_wait would block on.
+            self._slots.release()
+            with self._lock:
+                self._jobs.pop(job.id, None)
+            _forget(job.id)
+            raise
+        with self._lock:
+            self._threads.append(thread)
+        return job.id
 
     def _reap_threads(self) -> None:
         """Drop references to threads that have finished. Call under no lock;
@@ -166,60 +195,18 @@ class BackgroundExecutor:
         config: object = None,
         chat: str = "",
     ) -> str:
-        self._take_slot()
-        job_id = new_id(TaskKind.BASH)
-        job = BackgroundJob(id=job_id, kind="bash", label=command, chat=chat)
-        try:
-            if self.tasks is not None:
-                task = self.tasks.create(
-                    title=f"bash: {command[:60]}",
-                    kind=TaskKind.BASH,
-                    description=command,
-                    worktree=str(cwd),
-                )
-                self.tasks.update(task.id, status="active")
-                job.task_id = task.id
-            with self._lock:
-                self._jobs[job_id] = job
-            t = threading.Thread(
-                target=self._run_bash,
-                args=(job, command, cwd, timeout, sandbox, network, config),
-                daemon=True,
-            )
-            t.start()
-        except BaseException:
-            # Never leak a semaphore slot if we failed before the worker took
-            # ownership of releasing it — nor a job stuck in "running" that
-            # task_status would report forever and task_wait would block on.
-            self._slots.release()
-            with self._lock:
-                self._jobs.pop(job_id, None)
-            raise
-        with self._lock:
-            self._threads.append(t)
-        return job_id
+        job = BackgroundJob(id=new_id(TaskKind.BASH), kind="bash", label=command, chat=chat)
+        return self._start(job, self._run_bash, command, cwd, timeout, sandbox, network, config)
 
     def submit_dream(
         self, prompt: str, run: Callable[[str], str], chat: str = "", title: str = ""
     ) -> str:
         """Run a helper in the background: `run(prompt)` gives its result, as `agent_call` does.
         *title* is what a person knows it by."""
-        self._take_slot()
-        job_id = new_id(TaskKind.DREAM)
-        job = BackgroundJob(id=job_id, kind="dream", label=title or prompt[:120], chat=chat)
-        try:
-            with self._lock:
-                self._jobs[job_id] = job
-            t = threading.Thread(target=self._run_dream, args=(job, prompt, run), daemon=True)
-            t.start()
-        except BaseException:
-            self._slots.release()
-            with self._lock:
-                self._jobs.pop(job_id, None)
-            raise
-        with self._lock:
-            self._threads.append(t)
-        return job_id
+        label = title or prompt[:120]
+        job = BackgroundJob(id=new_id(TaskKind.DREAM), kind="dream", label=label, chat=chat)
+        # Asked for now: the chat may have been left by the time the thread gets going.
+        return self._start(job, self._run_dream, prompt, run, self.errand(chat))
 
     def status(self, job_id: str) -> Optional[BackgroundJob]:
         with self._lock:
@@ -261,21 +248,35 @@ class BackgroundExecutor:
         """The model has read how a job ended, so its chat isn't told that once more."""
         with self._lock:
             self._notifications = [n for n in self._notifications if n["id"] != job_id]
+        _forget(job_id)
+
+    def end(self, jobs: List[BackgroundJob]) -> None:
+        """End these, and forget them with all they had to say."""
+        for job in jobs:
+            job.stopping = job.quiet = True
+            if job.call is not None:
+                job.call.hang_up()
+        until = time.monotonic() + 3
+        for job in jobs:
+            self.wait(job.id, timeout=max(0.0, until - time.monotonic()))
+            self._finish(job.id, "cancelled", "")
+            self.heard(job.id)
+            with self._lock:
+                self._jobs.pop(job.id, None)
 
     def close(self) -> None:
-        """End every command still running, when Cagentic goes away."""
-        with self._lock:
-            running = [j for j in self._jobs.values() if j.status == "running"]
-        for job in running:
+        """End everything that is still running, when Cagentic goes away."""
+        at_work = [job for job in self.list() if job.status == "running"]
+        for job in at_work:
+            # Before any is ended, or its own thread would say how that looks from in there.
             job.stopping = job.quiet = True
+            self._finish(job.id, "closed", "")
+        for job in at_work:
             if job.call is not None:
                 job.call.hang_up()
             command = job.command
             if command is not None and command.proc.poll() is None:
                 command.kill()
-            # Written here: the thread that ran it gets no more turns while Python
-            # goes down, and the task stood in the list as "active" for ever.
-            self._finish(job.id, "cancelled", "It ended when Cagentic was closed.")
 
     def untold(self, chat: str) -> bool:
         """Whether something has ended that this chat doesn't know of yet."""
@@ -287,6 +288,8 @@ class BackgroundExecutor:
         with self._lock:
             out = [n for n in self._notifications if n["chat"] == chat]
             self._notifications = [n for n in self._notifications if n["chat"] != chat]
+        for note in out:
+            _forget(note["id"])
         return out
 
     # -- runners ---------------------------------------------------------
@@ -298,28 +301,16 @@ class BackgroundExecutor:
                 return
             if job.stopping and status == "failed":
                 status = "cancelled"  # it was killed, which looks like an error from in there
-            task_id = job.task_id
-        # Update the concrete task by id — not by matching description, which
-        # collided when two jobs shared the same command. This happens *before*
-        # the job is marked finished: wait() returns the moment job.status
-        # leaves "running", and a caller that then read the task saw it still
-        # "active" (caught on Windows CI, where the task write is slow enough
-        # to lose that race).
-        if self.tasks is not None and task_id is not None:
-            try:
-                self.tasks.update(
-                    task_id,
-                    status=status,
-                    result=result[:2000],
-                )
-            except Exception:
-                logger.warning("background: failed updating task %s", task_id, exc_info=True)
-        with self._lock:
             job.status = status
             job.result = result
             job.finished_at = time.time()
+            if status == "closed":
+                return _write_down(job, quit=True)
             if job.quiet:
-                return
+                return _forget(job_id)
+            # In this order, and in one step for whoever waits for the job: who has read how it
+            # ended takes the note away, and the record with it.
+            _write_down(job, status=status, result=result)
             self._notifications.append(
                 {
                     "id": job_id,
@@ -390,10 +381,16 @@ class BackgroundExecutor:
             job.command = None
             self._slots.release()
 
-    def _run_dream(self, job: BackgroundJob, prompt: str, run: Callable[[str], str]) -> None:
+    def _run_dream(
+        self,
+        job: BackgroundJob,
+        prompt: str,
+        run: Callable[[str], str],
+        errand: ContextManager[Call],
+    ) -> None:
         nothing = "ERROR: the helper ended without an answer: "
         try:
-            with self.errand() as call:
+            with errand as call:
                 job.call = call
                 if job.stopping:
                     call.hang_up()
@@ -409,3 +406,69 @@ class BackgroundExecutor:
             self._finish(job.id, "failed", f"{nothing}{type(e).__name__}: {e}")
         finally:
             self._slots.release()
+
+
+def executors() -> list[BackgroundExecutor]:
+    return list(_EXECUTORS)
+
+
+def end_quietly(unwanted: Callable[[BackgroundJob], bool]) -> None:
+    """End jobs and tell nobody, because their chat is deleted or the message that asked for them.
+
+    They worked on for nobody. A server kept its port, with nothing left on the page to stop it.
+    """
+    for executor in executors():
+        executor.end([job for job in executor.list() if unwanted(job)])
+
+
+def catch_up() -> None:
+    """Say in their chats what was at work when Cagentic was closed or the computer went down.
+
+    There was no trace of it: whoever had said "tell me when it's done" waited for nothing.
+    """
+    from . import sessions
+
+    try:
+        for record in storage.list_values(_NS):
+            if not isinstance(record, dict) or _lives(str(record.get("sign") or "")):
+                continue  # it belongs to a terminal or an app that is open
+            _forget(record["id"])
+            chat = sessions.load(str(record["chat"]))
+            if chat is None:
+                continue
+            ended = message({"status": "closed", "result": "", **record}, apart=True)
+            chat["messages"].append(ended)
+            sessions.save(chat)
+            if not record.get("quit"):  # that asks first, so then it is known
+                notice(chat["id"], ended)
+    except Exception:
+        logger.warning("could not say what was at work before", exc_info=True)
+
+
+def notice(chat: str, ended: dict) -> dict | None:
+    """A notice for the bell that leads to *chat*, where *ended* says how a job went. None when it
+    is known already, as about what the person has stopped."""
+    from . import proactive
+
+    if ended["_job"]["status"] == "cancelled":
+        return None
+    step = reported(ended)
+    return proactive.create_notification(
+        f"{step['step']}: {step['summary']}",
+        (step["body"] or {}).get("text") or step["outcome"],
+        severity="info" if step["ok"] else "attention",
+        fingerprint=f"background:{step['job']}",
+        expires_at=time.time() + 7 * 86400,
+        kind="background",
+        ref=chat,
+    )
+
+
+def running() -> list[BackgroundJob]:
+    return [job for executor in executors() for job in executor.list() if job.status == "running"]
+
+
+def jobs_of(chat: str) -> list[BackgroundJob]:
+    """What a chat has started, oldest first, whichever engine it was that started it."""
+    jobs = [job for executor in executors() for job in executor.list() if job.chat == chat]
+    return sorted(jobs, key=lambda job: job.started_at)

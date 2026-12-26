@@ -1782,7 +1782,7 @@ class QueryEngine:
             self.task_graph = TaskGraph(dry_run_root / "tasks")
         else:
             self.task_graph = TaskGraph()
-        self.background = BackgroundExecutor(tasks=self.task_graph)
+        self.background = BackgroundExecutor()
         from .teams import TeamRegistry
 
         self.teams = (

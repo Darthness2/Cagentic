@@ -35,6 +35,7 @@ import secrets
 import select
 import shutil
 import socket
+import textwrap
 import threading
 import time
 import unicodedata
@@ -1133,7 +1134,7 @@ class Gateway:
         self.session = sessions.make(self._model_spec)
         self.engine.session_id = self.session["id"]
         # What a chat has running in the background makes way for a message, in whichever chat.
-        self.engine.background.errand = lambda: self._errand(
+        self.engine.background.errand = lambda _chat: self._errand(
             self.engine, lambda: bool(self._unanswered)
         )
         self.engine.background.reported = lambda chat: self._hear(self.engine, chat)
@@ -1243,6 +1244,7 @@ class Gateway:
             _log.warning("could not advertise the gateway over mDNS", exc_info=True)
 
     def stop(self) -> None:
+        background.close_all()  # before the errands: a helper is one, and has its own way to end
         self._stop_learning()
         for errand in list(self._errands):  # a routine that isn't done is due at the next start
             errand.hang_up()
@@ -2013,7 +2015,9 @@ class Gateway:
         """
         # A restart would kill a model download mid-stream. Ollama keeps the
         # layers, but the user would see their progress bar silently vanish.
-        return self._answering() or self.pulls.active() or self.big_pulls.active()
+        if self.pulls.active() or self.big_pulls.active():
+            return True
+        return self._answering() or bool(background.running())
 
     def waiting(self) -> dict[str, dict]:
         """What stands still until the person answers, by the id of its card in the chat."""
@@ -2032,6 +2036,9 @@ class Gateway:
         take all night.
         """
         if any(p["state"] == "running" and not p["waiting"] for p in self.list_pulls()):
+            return True
+        # A command may be a server, which has no end to stay awake for.
+        if any(job.kind != "bash" for job in background.running()):
             return True
         return self._answering() and not self.waiting()
 
@@ -2129,9 +2136,8 @@ class Gateway:
         if not self.proactive_monitor.enabled:
             return
         with self._chat_lock:
-            unseen = [] if chat in self._seen else [steps.reported(message) for message in ended]
-            # What the person has stopped themselves is no news.
-            notices = [self._notice_of(chat, step) for step in unseen if step["went"] != "unrun"]
+            unseen = [] if chat in self._seen else ended
+            notices = [background.notice(chat, message) for message in unseen]
         for notice in notices:
             self.proactive_monitor._show(notice)
 
@@ -2165,18 +2171,6 @@ class Gateway:
         finally:
             lock.release()
 
-    @staticmethod
-    def _notice_of(chat: str, step: dict) -> dict | None:
-        return proactive.create_notification(
-            f"{step['step']}: {step['summary']}",
-            (step["body"] or {}).get("text") or step["outcome"],
-            severity="info" if step["ok"] else "attention",
-            fingerprint=f"background:{step['job']}",
-            expires_at=time.time() + 7 * 86400,
-            kind="background",
-            ref=chat,
-        )
-
     def beside(self, chat: str, looking: bool = False) -> dict:
         """What goes on in the background of a chat, and what has ended there since the person's
         last message, for the page that shows it. *looking*: the person has it before them."""
@@ -2200,6 +2194,12 @@ class Gateway:
                 self._seen.add(chat)
                 proactive.dismiss_about("background", chat)
         return {"running": running, "ended": ended, "more": more}
+
+    def _end_beside(self, unwanted: Callable[[background.BackgroundJob], bool]) -> None:
+        """End work in the background whose chat, or the message that asked for it, goes away."""
+        background.end_quietly(unwanted)
+        with self._chat_lock:
+            pass  # a result on its way into the chat (`_take_in`) is in there now, not after it
 
     def stop_beside(self, data: dict) -> dict:
         """The person ends something in the background of a chat."""
@@ -2736,6 +2736,8 @@ class Gateway:
                 if actor is not None and actor["lock"].locked():
                     return {"error": _CHAT_BUSY}
                 self._actors.pop(chat_id, None)
+            self._end_beside(lambda job: job.chat == chat_id)
+            proactive.dismiss_about("background", chat_id)
             # Asked while the chat is still there to say where it kept them.
             folder = _safe_upload_name(chat_id)
             attachments = [kept / folder for kept in self._upload_folders()] if folder else []
@@ -3743,6 +3745,21 @@ class Gateway:
         so_far = f"{fmt_bytes(row['completed'])} of {fmt_bytes(row['total'])}"
         return f"{row['label']} is still downloading: {_percent(row)}%, {so_far}. {lost}"
 
+    def background_warning(self) -> str:
+        """The same about what works on in the background, in whichever chat."""
+        said, jobs = [], background.running()
+        for kind, one, many in (
+            ("dream", "A helper is still at work", "helpers are still at work"),
+            ("bash", "A command is still running", "commands are still running"),
+        ):
+            names = [textwrap.shorten(j.label, 60, placeholder="…") for j in jobs if j.kind == kind]
+            if names:
+                listed = ", ".join(names[:3]) + (f" and {len(names) - 3} more" * (len(names) > 3))
+                said.append(f"{one if len(names) == 1 else f'{len(names)} {many}'}: {listed}.")
+        if said:
+            said.append(f"If you quit now, {'it stops' if len(jobs) == 1 else 'they stop'}.")
+        return " ".join(said)
+
     def cancel_pull(self, model: str) -> dict:
         (self.big_pulls if local_models.is_big(model) else self.pulls).cancel(model)
         return {"pulls": self.list_pulls()}
@@ -4739,6 +4756,8 @@ class Gateway:
                 if any(actor["lock"].locked() for actor in self._actors.values()):
                     return {"error": _SOME_CHAT_BUSY}
                 self._actors.clear()
+            self._end_beside(lambda job: True)
+            proactive.dismiss_about("background")
             _learn.passes.drop()  # nothing deleted here comes back as something "noticed"
             # Detach the chat on screen first, or the save that precedes opening a
             # new one would write it straight back (the same trap delete_chat avoids).
@@ -4921,6 +4940,7 @@ class Gateway:
                 if any(actor["lock"].locked() for actor in self._actors.values()):
                     return {"error": _SOME_CHAT_BUSY}
                 self._actors.clear()
+            self._end_beside(lambda job: True)
             _learn.passes.drop()  # nothing deleted here comes back as something "noticed"
             self._detach_current_session()
             with self._context_lock:
@@ -5564,8 +5584,15 @@ class Gateway:
             messages[at]["_replaced"] = [
                 {k: v for k, v in m.items() if k != "_replaced"} for m in removed
             ]
+            self._end_started_in(removed)
         else:
             self.engine.messages = messages[:at] + removed
+
+    def _end_started_in(self, removed: list[dict]) -> None:
+        """End what replies had started that are taken out of the chat. After Regenerate a second
+        helper did the same work beside the first, and each brought its answer."""
+        said = "\n".join(str(m.get("content")) for m in removed if m.get("role") == "tool")
+        self._end_beside(lambda job: job.id in said)
 
     def swap_version(self, message_id: str) -> dict:
         """Show what the last Edit or Regenerate replaced, and keep what replaced it instead."""
@@ -5600,6 +5627,7 @@ class Gateway:
             if target is None:
                 return {"error": "This message is no longer in the saved chat."}
             # Truncate everything from this user message onward
+            self._end_started_in(self.engine.messages[target:])
             self.engine.messages = chat_before(self.engine.messages, target)
             self._save_current()
             return self.current_chat()
@@ -5893,7 +5921,9 @@ class Gateway:
             )
             engine.executor.widget_action = self.engine.executor.widget_action
             engine.executor.ask_user = self.ask_user
-            engine.background.errand = lambda: self._errand(engine, lambda: bool(self._unanswered))
+            engine.background.errand = lambda _chat: self._errand(
+                engine, lambda: bool(self._unanswered)
+            )
             engine.background.reported = lambda chat: self._hear(engine, chat)
             engine.system_suffix = self._composed_suffix(engine=engine)
             _load(engine, data.get("messages", []))

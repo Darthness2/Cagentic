@@ -4956,12 +4956,14 @@ async function lookBeside(answer){
     if(beside.busy) lookAtNotices();
     beside.chat=chat; beside.busy=false; paintBeside([]);
   }
-  let r;
-  try{ r=await (answer||api('/api/background?chat='+encodeURIComponent(chat)+(document.hidden||!document.hasFocus()?'':'&looking=1'))); }
+  const looking=!document.hidden&&document.hasFocus(); let r;
+  try{ r=await (answer||api('/api/background?chat='+encodeURIComponent(chat)+(looking?'&looking=1':''))); }
   catch(e){ if(answer) toast(e.message||'That didn\u2019t work. Try again.',true); r=null; }
   if(seq!==beside.seq||chat!==state.currentId) return;
   if(r){
     paintBeside(r.running); beside.busy=!!r.running.length||r.more;
+    // The bell has nothing to say any more about what is on the screen now.
+    if(looking&&(notices.items||[]).some(n=>n.kind==='background'&&n.chat===chat)) lookAtNotices();
     // Not into the middle of a reply: its end looks again.
     const news=state.busy?[]:r.ended.filter(m=>!beside.told.has(m.tool_details[0].job));
     if(news.length){

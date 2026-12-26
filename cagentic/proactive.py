@@ -294,10 +294,11 @@ def dismiss(notification_id: str) -> bool:
     return True
 
 
-def dismiss_about(kind: str, ref: str) -> None:
-    """Take away the notices about something the person has looked at by now, or that is gone."""
+def dismiss_about(kind: str, ref: str = "") -> None:
+    """Take away the notices about something the person has looked at by now, or that is gone.
+    Without *ref*, all of that kind."""
     for item in list_notifications(limit=200):
-        if item.get("kind") == kind and item.get("ref") == ref:
+        if item.get("kind") == kind and ref in ("", item.get("ref")):
             dismiss(str(item["id"]))
 
 

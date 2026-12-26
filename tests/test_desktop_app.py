@@ -1700,6 +1700,17 @@ def test_a_quit_that_throws_a_download_away_asks_first(tmp_path, monkeypatch):
     assert app._stop.is_set() and app.window.destroyed
 
 
+def test_a_quit_that_ends_a_helper_asks_first(tmp_path, monkeypatch):
+    app = downloading_app(tmp_path, monkeypatch, answers=[False])
+    app.gateway.quit_warning = lambda: ""
+    app.gateway.background_warning = lambda: "A helper is still at work."
+    app.quit()
+    [question] = app.window.questions
+    assert (question["message"], question["no"]) == ("A helper is still at work.", "Not now")
+    app.gateway.quit_warning = lambda: LOST
+    assert app._lost_by_quitting() == f"{LOST} A helper is still at work."
+
+
 def test_nothing_is_asked_when_nothing_is_lost(tmp_path, monkeypatch):
     app = downloading_app(tmp_path, monkeypatch, answers=[False])
     app.gateway.quit_warning = lambda: ""

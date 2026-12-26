@@ -200,11 +200,14 @@ def _helped(about: str, failed: bool, error: str, result: str) -> dict[str, Any]
     return _step("agent_call", "bad" if failed else "ok", "ok", about, outcome, shown)
 
 
+_ENDED_BY = {"cancelled": "You stopped it", "closed": "Cagentic was closed"}
+
+
 def reported(message: dict) -> dict[str, Any]:
     """The step that a chat shows for a job in the background that has ended: all that an ordinary
     one has, from its call and from its result. *message* is one of `background.message`."""
     job, result = message["_job"], str(message.get("content") or "").partition("\n")[2]
-    title, stopped = job["title"], job["status"] == "cancelled"
+    title, stopped = job["title"], _ENDED_BY.get(job["status"], "")
     failed, first = job["status"] == "failed", result.partition("\n")[0]
     did: tuple[str, ...]
     if job["kind"] == "bash":
@@ -212,10 +215,11 @@ def reported(message: dict) -> dict[str, Any]:
         said = told("run_bash", {"command": title}, result, title) | {"step": did[0]}
     else:
         name, did = "helper_report", HELPER_UNFINISHED if failed or stopped else HELPER_ENDED
-        said = _helped(title, failed or stopped, first[6:].strip() if failed else "", result)
+        why = first[6:].strip() if failed else ""
+        said = _helped(title, failed or bool(stopped), why, result)
         said["step"] = did[0]
     if stopped:
-        said |= {"went": "unrun", "outcome": "You stopped it"}
+        said |= {"went": "unrun", "outcome": stopped}
     return {
         "id": job["id"],
         "job": job["id"],

@@ -7,14 +7,15 @@ the page showed of it was "background d39f00d3b done - injected".
 
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
 
 import pytest
 from test_before_the_first_word import FakeOllama, Turn, _until
 
+from cagentic import background, proactive, sessions
 from cagentic import gateway as gateway_module
-from cagentic import proactive, sessions
 from cagentic.agent import Agent, _RenderState, render_event
 from cagentic.background import BackgroundExecutor, message
 from cagentic.engine import Message, QueryEngine
@@ -23,6 +24,12 @@ from cagentic.ollama_client import OllamaClient, OllamaError
 from cagentic.state import AppState
 from cagentic.steps import reported
 from cagentic.tools import ToolContext, dispatch
+
+
+@pytest.fixture(autouse=True)
+def nothing_left_over():
+    yield
+    background.end_quietly(lambda _job: True)
 
 
 @pytest.fixture
@@ -44,6 +51,25 @@ def gw(ollama, tmp_path, monkeypatch) -> Gateway:
     gw.engine.learning = False
     gw.engine.state.permissions["agent_call_async"] = "always"
     return gw
+
+
+def run_a_command(gw: Gateway, ollama: FakeOllama, folder: Path) -> str:
+    """A chat in which the model has started a server, and the file that says it still runs."""
+    gw.engine.state.permissions["bash_async"] = "always"
+    beat = folder / "root" / "beat"
+    command = "while true; do date +%N > beat; sleep 0.05; done"
+    call = {"name": "bash_async", "arguments": {"command": command}}
+    ollama.tool_calls = [{"function": call}]
+    assert Turn(gw, "Start the server").ends_within(5)
+    _until(beat.exists)
+    return beat
+
+
+def beats(beat: Path) -> bool:
+    """Whether the server from above is still at it."""
+    before = beat.read_text()
+    time.sleep(0.4)
+    return beat.read_text() != before
 
 
 def send_a_helper(gw: Gateway, ollama: FakeOllama, title: str = "Read it all") -> str:
@@ -232,11 +258,126 @@ def test_the_bell_is_quiet_about_what_the_person_sees_or_stopped(
 def test_a_chat_that_was_deleted_stays_deleted(gw, ollama) -> None:
     send_a_helper(gw, ollama)
     chat = gw.session["id"]
-    gw.delete_chat(chat)
+    sessions.delete(chat)  # in the terminal
+    gw._detach_current_session()
+    gw.new_chat()
     ollama.can_work.set()
-    _until(lambda: gw.engine.background.list()[-1].status != "running")
+    _until(lambda: gw.engine.background.list()[-1].status == "done")
     time.sleep(0.3)
     assert sessions.load(chat) is None and rung() == []
+
+
+# ------------------------------------------------------- when its chat is there no more --
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in for a server is a sh loop")
+@pytest.mark.parametrize("how", ["delete_chat", "delete_all_chats", "erase_all_data"])
+def test_what_runs_ends_with_its_chat(gw, ollama, tmp_path, how) -> None:
+    # A server kept its port and a helper the model, with nothing on the page to stop either.
+    beat = run_a_command(gw, ollama, tmp_path)
+    send_a_helper(gw, ollama)
+    chat = gw.session["id"]
+    args = [chat] if how == "delete_chat" else []
+    assert "error" not in getattr(gw, how)(*args)
+    assert background.running() == [] and not beats(beat)
+    _until(lambda: "/api/chat" in ollama.hung_up)
+    assert background.jobs_of(chat) == [], "what it found is erased, too"
+    assert sessions.load(chat) is None and rung() == []
+
+
+def test_deleting_one_chat_leaves_the_work_of_another(gw, ollama) -> None:
+    send_a_helper(gw, ollama)
+    gw.new_chat()
+    gw.engine.messages.append({"role": "user", "content": "Something else"})
+    gw.delete_chat(gw.session["id"])
+    assert len(background.running()) == 1
+
+
+def test_a_reply_that_is_written_anew_ends_what_the_old_one_had_started(gw, ollama) -> None:
+    # Two helpers did the same work beside each other, and each brought its answer.
+    first = send_a_helper(gw, ollama)
+    job = {"title": "Read it all", "prompt": "ERRAND: read it all"}
+    ollama.tool_calls = [{"function": {"name": "agent_call_async", "arguments": job}}]
+    gw.edit_and_resend(0, "Do it in the background", lambda *_: None)
+    [left] = background.running()
+    assert left.id != first
+
+
+# --------------------------------------------------------- when Cagentic was closed --
+
+
+def next_start(monkeypatch) -> None:
+    """What the next start does, in a process of its own: the one that wrote it down is gone."""
+    monkeypatch.setattr(background, "_lives", lambda _sign: False)
+    background.catch_up()
+
+
+def test_a_quit_says_what_it_would_end(gw, ollama, tmp_path) -> None:
+    assert gw.background_warning() == "" and not gw.is_busy()
+    send_a_helper(gw, ollama)
+    assert gw.background_warning() == (
+        "A helper is still at work: Read it all. If you quit now, it stops."
+    )
+    assert gw.is_busy(), "an update restarted the app in the middle of it"
+    assert gw.works_alone(), "the computer went to sleep in the middle of it"
+    gw.engine.background.submit_dream("look", lambda _: time.sleep(9) or "", title="Look twice")
+    assert gw.background_warning() == (
+        "2 helpers are still at work: Read it all, Look twice. If you quit now, they stop."
+    )
+
+
+def test_a_command_is_no_reason_to_stay_awake(gw) -> None:
+    gw.engine.background.submit_bash("sleep 9", gw.agent.state.workspace)
+    assert gw.background_warning() == (
+        "A command is still running: sleep 9. If you quit now, it stops."
+    )
+    assert gw.is_busy() and not gw.works_alone()
+
+
+@pytest.mark.parametrize("quit_first", [True, False], ids=["quit", "power cut"])
+def test_the_next_start_says_what_was_cut_off(gw, ollama, monkeypatch, quit_first) -> None:
+    send_a_helper(gw, ollama)
+    chat = gw.session["id"]
+    if quit_first:
+        background.close_all()
+    next_start(monkeypatch)
+    ended = sessions.load(chat)["messages"][-1]
+    assert "was still at work when Cagentic was closed" in ended["content"]
+    [shown] = gw.render_messages([ended])
+    step = shown["tool_details"][0]
+    assert (step["step"], step["outcome"]) == (
+        "A helper didn\u2019t finish",
+        "Cagentic was closed",
+    )
+    # A quit asks first. After a power cut nobody knows.
+    assert [n["title"] for n in rung()] == (
+        [] if quit_first else ["A helper didn\u2019t finish: Read it all"]
+    )
+    background.catch_up()
+    assert sessions.load(chat)["messages"][-2].get("_job") is None  # said once
+
+
+def test_a_result_that_came_while_the_app_was_closing_is_kept(gw, ollama, monkeypatch) -> None:
+    send_a_helper(gw, ollama)
+    chat = gw.session["id"]
+    gw.end_replies(0.1)  # nothing is written into a chat from here on
+    ollama.can_work.set()
+    _until(lambda: gw.engine.background.list()[-1].status == "done")
+    background.close_all()
+    next_start(monkeypatch)
+    ended = sessions.load(chat)["messages"][-1]
+    assert ended["content"].endswith("All done.") and ended["_job"]["status"] == "done"
+    assert [n["title"] for n in rung()] == ["A helper finished: Read it all"]
+
+
+def test_what_a_chat_has_been_told_is_not_told_again(gw, ollama, monkeypatch) -> None:
+    send_a_helper(gw, ollama)
+    chat = gw.session["id"]
+    ollama.can_work.set()
+    _until(lambda: gw.beside(chat, looking=True)["ended"])
+    before = len(sessions.load(chat)["messages"])
+    next_start(monkeypatch)
+    assert len(sessions.load(chat)["messages"]) == before
 
 
 def test_it_waits_for_the_reply_that_is_being_written(gw, ollama) -> None:
