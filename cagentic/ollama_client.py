@@ -459,6 +459,14 @@ def _explain_known_error(status: int, body: str) -> str:
     # mentions Metal.
     if status == 500 and (_is_out_of_memory(body) or ("metal" in b and not _is_load_failure(b))):
         return _explain_no_memory(body)
+    if status == 500 and "timed out waiting for llama" in b:
+        # Its own limit: five minutes in which the load got no further.
+        return (
+            "Ollama gave up loading this model, because it got no further. The disk may be busy, or "
+            "too little memory free. Close other programs, then try again."
+        )
+    if status == 503 and "server busy" in b:
+        return "Ollama has too many requests waiting already. Wait a moment, then try again."
     if status == 500 and "read gguf metadata" in b:
         return _explain_bad_file(body)
     # A GGUF that Ollama's bundled llama.cpp can't read, such as extra tensors (multi-token
