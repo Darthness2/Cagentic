@@ -213,6 +213,16 @@ def test_typescript_is_asked_only_about_how_it_is_written(ctx, tmp_path, monkeyp
     (tmp_path / "a.ts").write_text("source.ts(3,5): error TS1005: ';' expected.\n")
     said = t_check_syntax({"path": "a.ts"}, ctx)
     assert "FAIL" in said and "a.ts:3: TS1005: ';' expected." in said and "TS2307" not in said
+    # It is started by node, and that isn't on the path of every program. This was "ok".
+    script.write_text("@node_is_not_here\n" if os.name == "nt" else "#!/bin/sh\nnode_is_not_here\n")
+    said = t_check_syntax({"path": "a.ts"}, ctx)
+    assert said.startswith("syntax check: nothing was checked\nSKIP  a.ts"), said
+    assert "skipped (TypeScript's tsc didn't answer)" in said, said
+    (tmp_path / "b.json").write_text("{}")
+    said = t_check_syntax({"paths": ["a.ts", "b.json"]}, ctx)
+    assert said.startswith("syntax check: 1 passed, 1 not checked\n"), said
+    said = t_check_syntax({"content": "let a = 1", "language": "typescript"}, ctx)
+    assert said.startswith("SKIP  <inline:typescript>"), said
 
 
 def test_braces_in_quotation_marks_and_comments_close_nothing(ctx):

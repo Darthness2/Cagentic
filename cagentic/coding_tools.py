@@ -185,6 +185,8 @@ def _check_with_tsc(src: str, label: str, kind: str) -> tuple[bool, str]:
     args = [*settings.split(), "--target", "esnext", "--module", "esnext", name]
     tsc = processes.program("tsc.cmd" if os.name == "nt" else "tsc")
     code, words = _asked(tsc, args, src, name)
+    if code > 0 and "error TS" not in words:  # it is there, but the node it runs on isn't
+        code, words = -1, "didn't answer"
     if code == -1:
         return True, f"skipped (TypeScript's tsc {words})"
     wrong = re.findall(r"^\S*\((\d+),\d+\): error (TS(?:1|17)\d{3}: .*)", words, re.MULTILINE)
@@ -295,6 +297,11 @@ _SYNTAX_CHECKERS = {
 }
 
 
+def _verdict(ok: bool, msg: str) -> str:
+    """Not a PASS where nobody looked: the app has no PyYAML, and most computers no tsc."""
+    return "FAIL" if not ok else "SKIP" if msg.startswith("skipped (") else "PASS"
+
+
 def t_check_syntax(args: dict, ctx: ToolContext) -> str:
     """Parser-only syntax check across one or more files / inline snippets.
     Read-only — never executes the code under test."""
@@ -309,7 +316,7 @@ def t_check_syntax(args: dict, ctx: ToolContext) -> str:
         if not checker:
             return f"ERROR: unsupported language '{language}'. Known: {', '.join(sorted(_SYNTAX_CHECKERS))}"
         ok, msg = checker(content, f"<inline:{language}>")
-        return f"{'PASS' if ok else 'FAIL'}  <inline:{language}>  {msg}"
+        return f"{_verdict(ok, msg)}  <inline:{language}>  {msg}"
 
     if not paths:
         return "ERROR: provide 'paths' (list of files) or 'content' + 'language'."
@@ -333,14 +340,15 @@ def t_check_syntax(args: dict, ctx: ToolContext) -> str:
             lines.append(f"SKIP  {raw}  no checker for '{lang}'")
             continue
         ok, msg = checker(src, str(p))
-        if ok:
-            lines.append(f"PASS  {raw}  [{lang}]  {msg}")
-        else:
-            any_fail = True
-            lines.append(f"FAIL  {raw}  [{lang}]  {msg}")
+        any_fail = any_fail or not ok
+        lines.append(f"{_verdict(ok, msg)}  {raw}  [{lang}]  {msg}")
 
-    header = "syntax check: " + ("FAILED" if any_fail else "all passed")
-    return _truncate(header + "\n" + "\n".join(lines))
+    found = "FAILED" if any_fail else "all passed"
+    if not any_fail and (skipped := sum(line.startswith("SKIP") for line in lines)):
+        found = "nothing was checked"
+        if len(lines) > skipped:
+            found = f"{len(lines) - skipped} passed, {skipped} not checked"
+    return _truncate(f"syntax check: {found}\n" + "\n".join(lines))
 
 
 # ============================================================================
