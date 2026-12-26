@@ -2437,8 +2437,8 @@ function toast(text,isErr,action){
 // pressed there. Below that line it stood over the question, which is at the top of the window while
 // its answer is being written. It still goes below when the line has no room for it.
 function placeToast(t){
-  const dialog=_visibleDialog(), over=(dialog&&dialog.querySelector('.modal-card')||$('#mainContent')).getBoundingClientRect();
-  const bar=dialog?dialog.querySelector('.st-head,.mb-head,.modal-head'):$('.hud-header');
+  const dialog=_windowWithALine(), over=(dialog?dialog.querySelector('.modal-card'):$('#mainContent')).getBoundingClientRect();
+  const bar=dialog?dialog.querySelector('.st-head,.mb-head'):$('.hud-header');
   const line=(bar&&bar.offsetHeight?bar:$('.hud-header')).getBoundingClientRect(), half=t.offsetWidth/2+8;
   // Enough air that the number on the Installed tab, which comes a moment later, doesn't move it.
   const room=half+16;
@@ -2461,11 +2461,13 @@ function placeToast(t){
 const _toastLine=new ResizeObserver(()=>{ const t=$('#appToast.show'); if(t&&!t.matches(':hover')) placeToast(t); });
 function keepToastClear(t){
   _toastLine.disconnect();
-  const dialog=_visibleDialog(), bar=dialog?dialog.querySelector('.st-head,.mb-head,.modal-head'):$('.hud-header');
+  const dialog=_windowWithALine(), bar=dialog?dialog.querySelector('.st-head,.mb-head'):$('.hud-header');
   if(bar) [bar,...bar.querySelectorAll('button,h2')].forEach(n=>_toastLine.observe(n));
 }
-// A dialog that opens has a line of its own: a notice from before it lay over the tabs of the Models
-// window, and took the click on "Hugging Face".
+// Settings and the Models window have a line of their own: a notice from before them lay over the tabs
+// of the Models window, and took the click on "Hugging Face". A question in the middle of the window
+// has none, and a notice below its title lay on its buttons: that one stays with what is under it.
+function _windowWithALine(){ return [...document.querySelectorAll('.modal:not(.hidden)')].reverse().find(m=>m.querySelector('.st-head,.mb-head'))||null; }
 function moveToast(){ const t=$('#appToast.show'); if(t){ placeToast(t); keepToastClear(t); } }
 // Three seconds are enough for "Deleted Gemma 3 4B." and not for why a model couldn't be loaded.
 function toastTime(t,least){

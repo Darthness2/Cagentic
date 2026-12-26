@@ -681,10 +681,13 @@ def test_a_model_removed_or_added_elsewhere_is_noticed_while_the_dialog_is_open(
     for _ in range(24):  # two minutes, in steps in which a request still gets its answer
         dialog.page.clock.run_for(5_000)
         dialog.page.wait_for_timeout(30)
-    dialog.page.evaluate("() => { window.dispatchEvent(new Event('focus')); }")
-    dialog.page.wait_for_timeout(100)
     # Closed, with nothing downloading. The header still follows its own model.
     assert not {path for path, _ in dialog.asked[before:]} & {INSTALLED, PULLS, RECOMMENDED}
+    dialog.page.evaluate("() => { window.dispatchEvent(new Event('focus')); }")
+    dialog.page.wait_for_timeout(100)
+    # A download can have been started in another window, so that is asked once.
+    asked = [path for path, _ in dialog.asked[before:]]
+    assert asked.count(PULLS) == 1 and not {*asked} & {INSTALLED, RECOMMENDED}
 
 
 def test_ollama_stopped_or_started_later_is_noticed_while_the_dialog_is_open(
