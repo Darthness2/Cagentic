@@ -32,6 +32,7 @@ from . import (
     tuning,
     ui,
     versions,
+    written_calls,
 )
 from .background import BackgroundExecutor
 from .background import message as background_message
@@ -332,39 +333,14 @@ class _PartialReply:
 # Tools that only make sense when something renders their output.
 _PANEL_TOOLS = frozenset({"show_widget"})
 
-# <tool_call> is what Qwen and Hermes models were trained to write.
-_TOOL_TAG_RX = re.compile(r"<(tool|tool_call)>\s*(\{.*?\})\s*</\1>", re.DOTALL)
 _PLAN_RX = re.compile(r"<plan>(.*?)</plan>", re.DOTALL | re.IGNORECASE)
 _FENCE_RX = re.compile(r"```(?:json|JSON)?\s*\n?(.*?)\n?\s*```", re.DOTALL)
 _DS_BAR = r"[｜|]"
-_DEEPSEEK_CALL_RX = re.compile(
-    rf"<{_DS_BAR}tool▁call▁begin{_DS_BAR}>"
-    rf"\s*(?:function\s*<{_DS_BAR}tool▁sep{_DS_BAR}>\s*)?"
-    rf"([A-Za-z_][\w-]*)"
-    rf".*?```(?:json)?\s*(\{{.*?\}})\s*```"
-    rf".*?<{_DS_BAR}tool▁call▁end{_DS_BAR}>",
-    re.DOTALL,
-)
-_DEEPSEEK_WRAP_RX = re.compile(rf"<{_DS_BAR}tool▁calls▁(?:begin|end){_DS_BAR}>")
 _DEEPSEEK_OUTPUTS_BLOCK_RX = re.compile(
     rf"<{_DS_BAR}tool▁outputs?▁begin{_DS_BAR}>.*?<{_DS_BAR}tool▁outputs?▁end{_DS_BAR}>",
     re.DOTALL,
 )
 _DEEPSEEK_STRAY_TOKEN_RX = re.compile(rf"<{_DS_BAR}tool▁outputs?▁(?:begin|end){_DS_BAR}>")
-
-
-def _looks_like_call(obj):
-    if not isinstance(obj, dict):
-        return None
-    name = obj.get("name") or obj.get("tool") or obj.get("function")
-    if not isinstance(name, str) or not name:
-        return None
-    args = obj.get("arguments")
-    if args is None:
-        args = obj.get("args") or obj.get("parameters") or {}
-    if not isinstance(args, dict):
-        return None
-    return name, args
 
 
 def _is_tool(name: str) -> bool:
@@ -377,15 +353,14 @@ def _json_calls(content: str) -> Iterator[tuple[str, dict, int, int]]:
     An object with a name is not a call: {"name": "Ada", "age": 36} was run, and the person who
     had asked for an example got "unknown tool 'Ada'" instead.
     """
-    decoder = json.JSONDecoder()
     fenced = [(m.start(1), m.end(1), m.start(), m.end()) for m in _FENCE_RX.finditer(content)]
     bare = ((m.start(), 0, m.start(), 0) for m in re.finditer("{", content))
     for at, limit, start, end in (*fenced, *bare):
         try:
-            obj, stop = decoder.raw_decode(content, at)
+            obj, stop = written_calls.JSON.raw_decode(content, at)
         except ValueError:
             continue
-        call = _looks_like_call(obj)
+        call = written_calls.as_call(obj)
         if call is None or not _is_tool(call[0]) or content[stop:limit].strip():
             continue
         if not {"arguments", "args", "parameters"} & set(obj) and len(obj) > 1:
@@ -404,21 +379,18 @@ def _text_calls(content: str, native: bool) -> tuple[list[tuple[str, dict]], str
     calls: list[tuple[str, dict]] = []
     kept: list[str] = []
     at = 0
-    for rx, name_group, body_group in ((_TOOL_TAG_RX, 0, 2), (_DEEPSEEK_CALL_RX, 1, 2)):
-        for m in rx.finditer(content):
-            if native and _in_code(content, m.start()):
-                continue
-            try:
-                body = json.loads(m.group(body_group))
-            except ValueError:
-                continue
-            call = (m.group(1), body) if name_group else _looks_like_call(body)
-            if call and isinstance(call[1], dict):
-                calls.append(call)
-                kept.append(content[at : m.start()])
-                at = m.end()
-        if calls:
-            return calls, _DEEPSEEK_WRAP_RX.sub("", "".join([*kept, content[at:]])).strip()
+    for m in written_calls.CALL_RX.finditer(content):
+        if m.start() < at or (native and _in_code(content, m.start())):
+            continue
+        found, end = written_calls.read(content, m)
+        if native and m["tag"] not in ("tool", "tool_call"):
+            found = [call for call in found if _is_tool(call[0])]  # or it is told about one
+        if found:
+            calls += found
+            kept.append(content[at : m.start()])
+            at = end
+    if calls:
+        return calls, written_calls.WRAP_RX.sub("", "".join([*kept, content[at:]])).strip()
     if not native or content.lstrip()[:1] in ("{", "`"):
         for name, args, start, end in _json_calls(content):
             rest = (content[:start] + content[end:]).strip()
@@ -463,20 +435,31 @@ _TURN_MARKS = (
     "<|end|>",
     "<end_of_turn>",
     "<start_of_turn>",
+    "<turn|>",
+    "<|turn>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|observation|>",
+    "<|return|>",
+    "<｜end▁of▁sentence｜>",
+    "<｜User｜>",
+    "<｜Assistant｜>",
 )
 # Only with nothing behind it on the line: "the <|im_end|> token means…" is an answer about it.
 _TURN_MARK_RX = re.compile("(?:" + "|".join(map(re.escape, _TURN_MARKS)) + r")(?=[ \t]*(?:\n|<|$))")
-_BLOCKS = {
-    "<plan>": "</plan>",
-    "<tool>": "</tool>",
-    "<tool_call>": "</tool_call>",
-    "<|tool▁calls▁begin|>": "<|tool▁calls▁end|>",
-    "<|tool▁call▁begin|>": "<|tool▁call▁end|>",
-    "<｜tool▁calls▁begin｜>": "<｜tool▁calls▁end｜>",
-    "<｜tool▁call▁begin｜>": "<｜tool▁call▁end｜>",
-}
-_MARKUP_RX = re.compile("|".join(map(re.escape, (*_BLOCKS, *_TURN_MARKS))), re.IGNORECASE)
-_LONGEST_MARK = max(map(len, (*_BLOCKS, *_TURN_MARKS)))
+_BLOCKS = {"<plan>": "</plan>", **written_calls.BLOCKS}
+_MARKS = (*_BLOCKS, *written_calls.WRAPS, *_TURN_MARKS)
+# A call in plain JSON, which a model without tool support is told to write (see `_TEXT_TOOLS`).
+_JSON_CALL = r'(?P<json>(?:```(?:json)?\s*)?\{\s*"(?:name|tool|function)"\s*:\s*")'
+_JSON_BEGINS = tuple(
+    f'{fence}{{"{key}":"'
+    for fence in ("", "```", "```json")
+    for key in ("name", "tool", "function")
+)
+_JSON_LINE_RX = re.compile(r"^(?=[ \t]*[`{])", re.MULTILINE)
+_MARKUP_RX = re.compile("|".join((*map(re.escape, _MARKS), _JSON_CALL)), re.IGNORECASE)
+_LONGEST_MARK = max(map(len, _MARKS))
+_CALL_BEGINS_WITHIN = 120  # characters behind such a mark, by which it says what it calls
 
 
 def _until_turn_mark(text: str) -> str:
@@ -499,6 +482,7 @@ class _Markup:
         self._native = native
         self._at = 0  # how much of it has been shown or put away
         self._looked = 0  # how far the end of an open block has been looked for
+        self._put_away = False  # a call, so what stands around it goes as well
 
     def feed(self, piece: str, final: bool = False) -> list[tuple[str, Any]]:
         self.text += piece
@@ -514,10 +498,26 @@ class _Markup:
         while not self.over:
             mark = _MARKUP_RX.search(text, search)
             if mark is None:
-                show(len(text) - (0 if final else _begun_mark(text, self._at)))
+                show(len(text) - (0 if final else _begun_mark(text, self._at, self._native)))
                 break
             kind, start = mark[0].lower(), mark.start()
+            if mark["json"]:
+                stop = self._json_call(start, mark.end(), final)
+                if stop is None:
+                    show(start)
+                    break
+                if stop:
+                    show(start)
+                    self._at, self._put_away = stop, True
+                search = max(stop, mark.end())
+                continue
             if _in_code(text, start) and (self._native or kind not in _BLOCKS or kind == "<plan>"):
+                search = mark.end()
+                continue
+            if kind in written_calls.WRAPS:
+                if self._put_away or not kind.startswith("</"):
+                    show(start)
+                    self._at = mark.end()
                 search = mark.end()
                 continue
             if kind not in _BLOCKS:
@@ -531,30 +531,71 @@ class _Markup:
                 continue
             show(start)
             closing = _BLOCKS[kind]
-            found = re.compile(re.escape(closing), re.IGNORECASE).search(
+            found = closing and re.compile(re.escape(closing), re.IGNORECASE).search(
                 text, max(mark.end(), self._looked)
             )
-            if found is None:
-                self._looked = len(text) - len(closing)
-                if final:
+            if not found:
+                behind = mark.end() + _CALL_BEGINS_WITHIN
+                if (
+                    len(text) > behind
+                    and kind != "<plan>"
+                    and not written_calls.CALL_RX.search(text, start, behind)
+                ):
+                    search = mark.end()  # it is being talked about
+                    continue
+                self._looked = max(mark.end(), len(text) - len(closing))
+                if final and kind != "<plan>" and _text_calls(text[start:], self._native)[0]:
+                    self._at = len(text)  # only the end of it is missing
+                elif final:
                     show(len(text))
                 break
             end = found.end()
             if kind == "<plan>":
                 out.append(("plan", _plan_steps(text[mark.end() : found.start()])))
                 self._at = end
-            elif _text_calls(text[start:end], native=False)[0]:
-                self._at = end
+            elif _text_calls(text[start:end], self._native)[0]:
+                self._at, self._put_away = end, True
             search = end
         return out
 
+    def _json_call(self, start: int, named: int, final: bool) -> int | None:
+        """Where the call in plain JSON ends that begins at `start`. 0 when it is none, and None as
+        long as it can still be one. It must be what `_text_calls` takes for a call at the end."""
+        text = self.text
+        name, quote, _ = text[named : named + 80].partition('"')
+        if (
+            self._put_away
+            or (self._native and text[:start].strip())
+            or (_in_code(text, start) and not text.startswith("```", start))
+            or (quote and not _is_tool(name))
+        ):
+            return 0
+        waits = 0 if final else None
+        try:
+            _call, stop = written_calls.JSON.raw_decode(text, text.index("{", start))
+        except ValueError:
+            return waits
+        if text.startswith("```", start):
+            fence = re.compile(r"\s*```").match(text, stop)
+            if not fence:
+                return 0 if text[stop:].strip(" \n`") else waits
+            stop = fence.end()
+        if self._native and (text[stop:].strip() or not final):
+            return 0 if text[stop:].strip() else None  # with words behind it, it is an example
+        return stop if _text_calls(text[start:stop], self._native)[0] else 0
 
-def _begun_mark(text: str, start: int) -> int:
+
+def _begun_mark(text: str, start: int, native: bool) -> int:
     """How much of the end of `text` could still turn into one of our marks."""
-    at = text.rfind("<", max(start, len(text) - _LONGEST_MARK))
-    tail = text[at:].lower()
-    marks = (*_BLOCKS, *_TURN_MARKS)
-    return len(text) - at if at >= 0 and any(m.startswith(tail) for m in marks) else 0
+    for line in _JSON_LINE_RX.finditer(text, max(start, len(text) - 60)):
+        at = line.start()
+        begun = "".join(text[at:].split()).lower()
+        if any(b.startswith(begun) for b in _JSON_BEGINS) and not (native and text[:at].strip()):
+            return len(text) - at
+    for at in range(max(start, len(text) - _LONGEST_MARK), len(text)):
+        if text[at] in "<[" and any(m.startswith(text[at:].lower()) for m in _MARKS):
+            return len(text) - at
+    return 0
 
 
 def _strip_fakes(text: str) -> tuple[bool, str]:
@@ -562,27 +603,6 @@ def _strip_fakes(text: str) -> tuple[bool, str]:
     out = _DEEPSEEK_OUTPUTS_BLOCK_RX.sub("", text)
     out = _DEEPSEEK_STRAY_TOKEN_RX.sub("", out)
     return had, out
-
-
-class _Unreadable(dict):
-    """The arguments of a call that didn't come as an object: it is answered, never run."""
-
-
-def _call_arguments(raw: Any) -> dict:
-    """What a model sent as a tool's arguments, as the object every tool takes.
-
-    Nothing at all ("" or null) is how some models call a tool that needs none. Anything else
-    that isn't an object used to go on as it was: a list of paths ended the turn, was saved
-    with the chat, and then neither that chat nor the app would open again.
-    """
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw) if raw.strip() else {}
-        except ValueError:
-            return _Unreadable()
-    if raw is None or raw == []:
-        return {}
-    return raw if isinstance(raw, dict) else _Unreadable()
 
 
 def _tidy_calls(message: dict) -> dict:
@@ -595,7 +615,7 @@ def _tidy_calls(message: dict) -> dict:
         # Some builds of gpt-oss leave their template's marker on the name:
         # "read_file<|channel|>commentary".
         name = str(function.get("name") or "").split("<|")[0].strip()
-        arguments = _call_arguments(function.get("arguments"))
+        arguments = written_calls.arguments(function.get("arguments"))
         calls.append({**call, "function": {**function, "name": name, "arguments": arguments}})
     return {**message, "tool_calls": calls} if calls else message
 
@@ -606,7 +626,7 @@ def _cannot_run(name: str, args: dict) -> str:
         # Said as what it is. It used to come back as "permission denied", which reads as if
         # the person had refused a tool that doesn't exist.
         return dispatch(name, {}, None)  # type: ignore[arg-type]
-    if isinstance(args, _Unreadable):
+    if isinstance(args, written_calls.Unreadable):
         return "ERROR: the arguments have to be one JSON object. Nothing was run; call it again."
     return ""
 
@@ -3464,7 +3484,7 @@ class QueryEngine:
         """
         name, args = function["name"], function["arguments"]
         find = getattr(self.state.mcp, "find_tool", None)
-        if find is None or _is_tool(name) or isinstance(args, _Unreadable):
+        if find is None or _is_tool(name) or isinstance(args, written_calls.Unreadable):
             return
         if found := find(name):
             function["name"] = "mcp_call"

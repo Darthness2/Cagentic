@@ -1,0 +1,162 @@
+"""A model's own way to call a tool, where nothing has made a call of it on the way.
+
+Of a model file from Hugging Face, Ollama often knows neither how it writes a call nor how it marks
+its thoughts. The person read "<function=read_file> <parameter=path>" as the answer, and nothing
+had been done.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from cagentic import written_calls
+from cagentic.engine import _Markup, _text_calls
+from cagentic.gateway import Gateway
+
+NOTES = {"path": "notes.txt"}
+BAR, SEP = "\uff5c", "\u2581"
+
+# How it is written -> what it calls.
+WRITTEN = {
+    "hermes": (
+        '<tool_call>\n{"name": "read_file", "arguments": {"path": "notes.txt"}}\n</tool_call>',
+        NOTES,
+    ),
+    "hermes, never closed": (
+        '<tool_call>\n{"name": "read_file", "arguments": {"path": "notes.txt"}}',
+        NOTES,
+    ),
+    "arguments as text": (
+        '<tool>{"name": "read_file", "arguments": "{\\"path\\": \\"notes.txt\\"}"}</tool>',
+        NOTES,
+    ),
+    "qwen 3.5": (
+        "<tool_call>\n<function=read_file>\n<parameter=path>\nnotes.txt\n</parameter>\n"
+        "<parameter=start_line>\n2\n</parameter>\n</function>\n</tool_call>",
+        {**NOTES, "start_line": "2"},
+    ),
+    "qwen coder, which forgets how it begins": (
+        "<function=read_file>\n<parameter=path>\nnotes.txt\n</parameter>\n</function>\n</tool_call>",
+        NOTES,
+    ),
+    "llama": ('<function=read_file>{"path": "notes.txt"}</function>', NOTES),
+    "llama's other way": (
+        '<|python_tag|>{"name": "read_file", "parameters": {"path": "notes.txt"}}',
+        NOTES,
+    ),
+    "glm": (
+        "<tool_call>read_file\n<arg_key>path</arg_key>\n<arg_value>notes.txt</arg_value>\n</tool_call>",
+        NOTES,
+    ),
+    "gemma 4": (
+        '<|tool_call>call:read_file{path:<|"|>notes.txt<|"|>,start_line:2}<tool_call|>',
+        {**NOTES, "start_line": 2},
+    ),
+    "lfm": ('<|tool_call_start|>[read_file(path="notes.txt")]<|tool_call_end|>', NOTES),
+    "mistral": ('[TOOL_CALLS]read_file[ARGS]{"path": "notes.txt"}', NOTES),
+    "older mistral": (
+        '[TOOL_CALLS] [{"name": "read_file", "arguments": {"path": "notes.txt"}}]',
+        NOTES,
+    ),
+    "granite": ('<|tool_call|>[{"name": "read_file", "arguments": {"path": "notes.txt"}}]', NOTES),
+    "minimax": (
+        '<minimax:tool_call>\n<invoke name="read_file">\n<parameter name="path">notes.txt'
+        "</parameter>\n</invoke>\n</minimax:tool_call>",
+        NOTES,
+    ),
+    "deepseek": (
+        f"<{BAR}tool{SEP}calls{SEP}begin{BAR}><{BAR}tool{SEP}call{SEP}begin{BAR}>function"
+        f'<{BAR}tool{SEP}sep{BAR}>read_file\n```json\n{{"path": "notes.txt"}}\n```'
+        f"<{BAR}tool{SEP}call{SEP}end{BAR}><{BAR}tool{SEP}calls{SEP}end{BAR}>",
+        NOTES,
+    ),
+}
+
+
+def _shown(text: str, native: bool, size: int) -> str:
+    """What a person reads of it when it comes in pieces of *size* letters."""
+    markup, out = _Markup(native), []
+    for at in range(0, len(text), size):
+        out += markup.feed(text[at : at + size])
+    out += markup.feed("", final=True)
+    return "".join(piece for kind, piece in out if kind == "delta")
+
+
+@pytest.mark.parametrize("how", WRITTEN)
+@pytest.mark.parametrize("native", [True, False])
+def test_every_way_to_write_a_call_is_one_and_never_on_the_screen(how, native) -> None:
+    text, args = WRITTEN[how]
+    for before in ("", "I'll read it.\n"):
+        assert _text_calls(before + text, native) == ([("read_file", args)], before.strip())
+        for size in (1, 4, 9, len(before + text)):
+            assert _shown(before + text, native, size).strip() == before.strip(), (before, size)
+
+
+def test_two_calls_in_one_message_are_both_there() -> None:
+    text = "\n".join([WRITTEN["qwen 3.5"][0], WRITTEN["hermes"][0]])
+    calls, rest = _text_calls(text, native=True)
+    assert [name for name, _args in calls] == ["read_file", "read_file"] and rest == ""
+    assert _shown(text, native=True, size=5).strip() == ""
+
+
+def test_words_about_the_marks_are_words() -> None:
+    for text in (
+        "Mistral writes [TOOL_CALLS] before a call, and Llama <function=name>. That is how the "
+        "program that runs a model tells a call from the answer. The person never sees any of it, "
+        "as long as that program knows the model, and it is why the marks are so odd.",
+        "Use <function=no_such_tool>{}</function> for it.",
+        'It looks like this: `<function=read_file>{"path": "a"}</function>`',
+        '```xml\n<invoke name="read_file"><parameter name="path">a</parameter></invoke>\n```',
+    ):
+        assert _text_calls(text, native=True) == ([], text)
+        assert _shown(text, native=True, size=3) == text
+
+
+def test_half_a_file_is_not_written_when_the_reply_was_cut_off() -> None:
+    text = "<tool_call>\n<function=write_file>\n<parameter=path>a.txt</parameter>\n<parameter=content>one\ntw"
+    assert _text_calls(text, native=False)[0] == []
+
+
+def test_small_slips_in_a_call_do_not_end_the_reply() -> None:
+    """Both were shown as the answer, tags and all, and the model never heard that it went wrong."""
+    line_break = (
+        '<tool>{"name": "write_file", "arguments": {"path": "a", "content": "one\ntwo"}}</tool>'
+    )
+    assert _text_calls(line_break, False)[0] == [
+        ("write_file", {"path": "a", "content": "one\ntwo"})
+    ]
+    quotes = (
+        '<tool>{"name": "write_file", "arguments": {"path": "a", "content": "say "hi""}}</tool>'
+    )
+    [(name, args)] = _text_calls(quotes, native=False)[0]
+    assert name == "write_file" and isinstance(args, written_calls.Unreadable)
+    assert _shown(quotes, native=False, size=6) == ""
+
+
+@pytest.mark.parametrize("fence", ["", "```json\n"])
+def test_a_call_in_plain_json_is_not_typed_out_before_it_runs(fence) -> None:
+    """A model without tool support writes a file that way. The person watched it as one long line
+    of JSON, which then went away."""
+    call = '{"name": "write_file", "arguments": {"path": "a.py", "content": "x = {\\"name\\": 1}"}}'
+    text = f"I'll write it.\n{fence}{call}" + ("\n```" if fence else "")
+    for size in (1, 6, len(text)):
+        assert _shown(text, native=False, size=size).strip() == "I'll write it."
+        # With tools of its own it only means it when that is all it writes.
+        assert _shown(text, native=True, size=size) == text
+        assert _shown(text[15:], native=True, size=size) == ""
+    # An example is there from its first letters on, not when it is complete.
+    markup = _Markup(native=False)
+    assert "".join(p for _k, p in markup.feed('```json\n{\n  "name": "my-app",\n  "ver')) != ""
+
+
+def test_a_chat_opened_again_shows_the_step_and_not_the_marks() -> None:
+    said = "I'll read it.\n" + WRITTEN["qwen 3.5"][0]
+    messages = [
+        {"role": "user", "content": "read my notes"},
+        {"role": "assistant", "content": said},
+        {"role": "user", "content": "Tool result for read_file:\none\ntwo"},
+        {"role": "assistant", "content": "Two lines."},
+    ]
+    shown = Gateway.render_messages(object(), messages)  # type: ignore[arg-type]
+    assert [m["content"] for m in shown] == ["read my notes", "I'll read it.", "Two lines."]
+    assert [step["name"] for step in shown[1]["tool_details"]] == ["read_file"]

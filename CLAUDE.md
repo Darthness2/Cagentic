@@ -256,9 +256,11 @@ has the same duty: a view must never hold a call without its result.
 rebuilding the client, in *both* directions — cloud→local included.
 
 Models without native tool calls raise `ToolsUnsupportedError`; the engine falls
-back to a **text tool protocol** (`<tool>{…}</tool>`, fenced JSON, DeepSeek's
-`<|tool▁call▁begin|>` — see the extractors at the top of `engine.py`) and
-persists the fact per-model in config.
+back to a **text tool protocol** (`<tool>{…}</tool>` or fenced JSON) and
+persists the fact per-model in config. `written_calls.py` also knows how each
+family of models writes a call by itself (`<function=…>`, `[TOOL_CALLS]`, …):
+Ollama often passes those on as text for a file from Hugging Face. A new way goes
+there, into `CALL_RX` and `BLOCKS` (what stays off the screen) together.
 
 ### Context, tokens, effort
 
