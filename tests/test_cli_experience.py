@@ -1883,7 +1883,7 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
 
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     # /whoami sends the token of whoever runs the tests to GitHub.
-    monkeypatch.setattr(github, "_request", lambda *_a, **_k: (200, {"login": "somebody"}))
+    monkeypatch.setattr(github, "_json", lambda *_a, **_k: {"login": "somebody"})
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
     monkeypatch.setattr(cli.config, "save", lambda _cfg: None)
     monkeypatch.setattr(cli.sessions, "save", lambda _session, **_: None)
