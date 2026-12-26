@@ -57,6 +57,7 @@ class Ollama:
         self.loading = 0.0  # seconds a load takes
         self.refuses = ""  # why a load fails
         self.script = ScriptedClient()  # what it answers in a chat
+        self.read: list[list[dict]] = []  # what it read before there was a message
 
     def _answers(self) -> None:
         if not self.up:
@@ -117,6 +118,9 @@ def ollama(monkeypatch) -> Ollama:
     monkeypatch.setattr(OllamaClient, "model_limits", lambda _s, m: pretend.limits(m))
     monkeypatch.setattr(OllamaClient, "delete_model", lambda _s, m: pretend.names.remove(m))
     monkeypatch.setattr(OllamaClient, "model_vram_status", lambda _s, m: pretend.inside.get(m))
+    monkeypatch.setattr(
+        OllamaClient, "read_ahead", lambda _s, messages, **_k: pretend.read.append(messages)
+    )
     script = pretend.script
     for name in ("chat", "chat_stream", "chat_stream_assembled"):
         monkeypatch.setattr(
@@ -331,6 +335,35 @@ def answering(monkeypatch, ollama) -> list[str]:
 
     monkeypatch.setattr(ollama.script, "chat_stream_assembled", stream)
     return asked
+
+
+def test_the_model_reads_the_chat_while_you_write(gw, pg, ollama) -> None:
+    """It began with Send: on a slow computer the first word came a minute later."""
+    read = ollama.read
+
+    def has_read(times: int) -> bool:
+        for _ in range(100):
+            if len(read) >= times:
+                break
+            pg.wait_for_timeout(20)
+        pg.wait_for_timeout(200)  # and no more often than that
+        return len(read) == times
+
+    pg.type("#input", "Hel")  # which loads the model, and then there is something to read
+    assert has_read(1)
+    pg.type("#input", "lo")
+    assert has_read(1)
+    pg.keyboard.press("Enter")
+    expect(pg.locator(".msg-row.assistant .msg-actions")).to_have_count(1)
+    pg.type("#input", "And now?")
+    assert has_read(2)
+    assert [m["role"] for m in read[1]] == ["system", "user", "assistant", "user"]
+    # A chat it may not have read yet, also when a message was begun in the other one.
+    pg.evaluate("newChat()")
+    until(pg, "!document.querySelector('.msg-row')&&!state.creatingChat")
+    pg.type("#input", "Something else")
+    assert has_read(3)
+    assert [m["role"] for m in read[2]] == ["system", "user"]
 
 
 def test_a_message_sent_right_after_a_choice_is_for_the_model_just_chosen(
