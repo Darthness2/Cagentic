@@ -2875,7 +2875,8 @@ class Gateway:
             (open_file.open_file if opens else open_file.show_in_folder)(found)
         except (OSError, ValueError):
             _log.warning("could not open a file", exc_info=True)
-            return {"error": f"{found.name} couldn\u2019t be opened."}, 500
+            instead = " You can still show it in its folder." if how == "open" else ""
+            return {"error": f"{found.name} couldn\u2019t be opened.{instead}"}, 500
         return {"ok": True}, 200
 
     def _note_upload_folder(self, workspace: Path) -> None:

@@ -12,6 +12,7 @@ import subprocess
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -347,6 +348,61 @@ def test_nothing_that_runs_is_opened_by_a_click() -> None:
         open_file.open_file(Path("run.bat"))
 
 
+def programs(monkeypatch, *ends: int | None) -> list:
+    """What was started. *ends* are their exit codes, 0 after that; None goes on running."""
+    started: list = []
+    codes = iter(ends)
+
+    def start(command, **_kw):
+        started.append(command)
+        code = next(codes, 0)
+
+        def wait(seconds):
+            if code is None:
+                raise subprocess.TimeoutExpired(command, seconds)
+            return code
+
+        return SimpleNamespace(wait=wait)
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+    return started
+
+
+def test_a_file_without_a_program_for_it(monkeypatch) -> None:
+    """Windows' own "how do you want to open this?" on Windows, the text editor on a Mac, and an
+    error where nothing opens. "Open" did nothing at all, or said that it couldn't."""
+    monkeypatch.setattr(open_file.sys, "platform", "win32")
+    why = 1155
+
+    def startfile(path: str) -> None:
+        problem = OSError(22, "No application is associated with the specified file")
+        problem.winerror = why  # type: ignore[attr-defined]
+        raise problem
+
+    monkeypatch.setattr(open_file.os, "startfile", startfile, raising=False)
+    monkeypatch.setenv("SystemRoot", "C:/Windows")
+    started = programs(monkeypatch)
+    open_file.open_file(Path("notes.md"))
+    assert [Path(started[0][0]).name, started[0][1]] == ["OpenWith.exe", "notes.md"]
+    why = 5  # access denied, which picking a program doesn't help
+    with pytest.raises(OSError):
+        open_file.open_file(Path("notes.md"))
+    monkeypatch.setattr(open_file.sys, "platform", "darwin")
+    started = programs(monkeypatch, 1)
+    open_file.open_file(Path("notes.md"))
+    assert started == [["open", "notes.md"], ["open", "-t", "notes.md"]]
+    programs(monkeypatch, 1)
+    with pytest.raises(OSError):
+        open_file.open_file(Path("report.docx"))
+    monkeypatch.setattr(open_file.sys, "platform", "linux")
+    programs(monkeypatch, 3)
+    with pytest.raises(OSError):
+        open_file.open_file(Path("report.docx"))
+    started = programs(monkeypatch, None)
+    open_file.open_file(Path("page.html"))  # a browser that xdg-open stays with
+    assert started == [["xdg-open", "page.html"]]
+
+
 @pytest.mark.parametrize(
     "system, wanted",
     [
@@ -356,9 +412,8 @@ def test_nothing_that_runs_is_opened_by_a_click() -> None:
     ],
 )
 def test_the_folder_opens_with_the_file_selected(tmp_path, monkeypatch, system, wanted) -> None:
-    started: list = []
     monkeypatch.setattr(open_file.sys, "platform", system)
-    monkeypatch.setattr(subprocess, "Popen", lambda command, **_kw: started.append(command))
+    started = programs(monkeypatch)
     file = tmp_path / "my report.pdf"
     file.write_text("x")
     open_file.show_in_folder(file)
