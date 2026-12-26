@@ -1109,6 +1109,31 @@ def test_of_two_loads_that_are_waited_for_the_first_does_not_wait(gateway, engin
     until(lambda: engine.asked == [("load", BIG_ID)])
 
 
+def test_a_second_big_model_does_not_push_out_the_one_a_message_waits_for(
+    gateway, engine, monkeypatch
+):
+    # Magnitude drops a load for the next one it hears of. The message then asked for its model
+    # again, which dropped the other one, and of the press on Load nothing was left (Dec 2026).
+    other = "hf:a/b/other-Q4_K_M.gguf"
+    waited_for = [BIG]
+    monkeypatch.setattr(gateway, "_at_work", lambda spec: spec in waited_for)
+    engine.shown = [row(state="loading"), row(other, state="installed")]
+    gateway.load_model(BIG)
+    until(lambda: engine.asked == [("load", BIG_ID)])
+    gateway.load_model("magnitude:" + other)
+
+    def waits():
+        rows = gateway.big_memory.rows()
+        return next((m["waits_for"] for m in rows if m["name"].endswith(other)), None)
+
+    until(lambda: waits() == "load")
+    engine.shown[0] = row(state="loaded")
+    until(lambda: waits() == "reply")
+    assert engine.asked == [("load", BIG_ID)]
+    waited_for.clear()
+    until(lambda: engine.asked[1:] == [("load", other)])
+
+
 def test_a_load_waits_until_one_that_was_called_off_has_left(gateway, engine, monkeypatch):
     # A load that is called off has no row any more, so the next one didn't wait for the 20 GB
     # that had arrived: Ollama fitted its model into what was free beside them.

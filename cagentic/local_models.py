@@ -570,8 +570,9 @@ class Memory:
                 if not running:
                     raise OllamaUnreachableError(engine.trouble)
                 # Magnitude has one model in memory. Once it has heard of the next one it throws
-                # the last one out after its answer, also when nobody wants the next any more.
-                while self._another_answers(model) and hold("reply"):
+                # the last one out after its answer, also when nobody wants the next any more, and
+                # one that is still on its way at once.
+                while (first := self._goes_first(model, op["since"])) and hold(first):
                     time.sleep(0.25)
                 if hold(""):
                     op["asked"] = True
@@ -607,12 +608,22 @@ class Memory:
         with self._lock:
             return any(op["state"] == "cancelled" for op in self._ops.values())
 
-    def _another_answers(self, model: str) -> bool:
-        """Is a reply of ours being written by another model that Magnitude has in memory?"""
-        return any(
-            state == "loaded" and other != model and self._answering(PREFIX + other)
-            for other, state in _states().items()
-        )
+    def _goes_first(self, model: str, began: float) -> str:
+        """What a load that *began* then has to wait for among Magnitude's own models: "reply"
+        while another one writes an answer of ours, "load" while one that such an answer waits for
+        comes in and was asked for earlier, or ""."""
+        states = _states()
+        with self._lock:
+            others = {*states, *self._ops} - {model}
+        first = ""
+        for other in others:
+            since, state = self.loading_since(other), states.get(other)
+            if state == "loaded" and self._answering(PREFIX + other):
+                return "reply"
+            coming = since is not None or state == "loading"
+            if coming and (since or 0) < began and self._answering(PREFIX + other):
+                first = "load"
+        return first
 
     def unload(self, spec: str) -> None:
         """Free a model, or stop loading it. Never waits: its row says how far that is, and why
