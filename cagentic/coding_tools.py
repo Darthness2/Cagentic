@@ -19,6 +19,7 @@ import textwrap
 import uuid
 from typing import Any, Callable
 
+from .tasks import OPEN, status_of
 from .tools import (
     _EDIT_NOT_FOUND,
     PathEscapeError,
@@ -34,10 +35,14 @@ from .tools import (
     _resolve_contained,
     _restore_eol,
     _stale_file_error,
+    _task_items,
     _truncate,
+    _which,
     _write_text_raw,
     apply_change,
     folder_to_open,
+    job_meant,
+    job_told,
 )
 
 # ============================================================================
@@ -752,52 +757,111 @@ def _task_graph(ctx: ToolContext):
     return getattr(ctx, "tasks", None)
 
 
+def _task_details(args: dict, tg: Any) -> tuple[dict, str]:
+    """What a call says about a task besides its title, or what is wrong with it."""
+    details: dict[str, Any] = {
+        key: args[key].strip()
+        for key in ("description", "result", "worktree")
+        if isinstance(args.get(key), str)
+    }
+    if said := args.get("status"):
+        details["status"] = status_of(said)
+        if not details["status"]:
+            states = "pending, active, done, blocked, failed, cancelled"
+            return {}, f"ERROR: status is one of {states}, and not '{said}'"
+    after = []
+    for dep in args.get("deps") or []:
+        # By its title as well. One that isn't there was kept, and nothing ever came after it.
+        found, problem = _which("task", {"id": dep}, _task_items(tg)) if dep else ("", "")
+        if problem:
+            return {}, problem
+        after += [found] if found else []
+    if after or args.get("deps") == []:
+        details["deps"] = after
+    return details, ""
+
+
 def t_task_create(args: dict, ctx: ToolContext) -> str:
     tg = _task_graph(ctx)
     if tg is None:
         return "ERROR: task graph not available"
-    task = tg.create(
-        title=args["title"],
-        description=args.get("description", ""),
-        deps=args.get("deps") or [],
-        parent_id=args.get("parent_id"),
-        worktree=args.get("worktree"),
+    title = " ".join(str(args.get("title") or "").split())
+    if not title:
+        return "ERROR: missing argument 'title': what there is to do"
+    details, problem = _task_details(args, tg)
+    if problem:
+        return problem
+    parent = _which("task", {"id": args.get("parent_id")}, _task_items(tg))[0] or None
+    # Asked a second time, or after the first answer was lost: one task, not two.
+    again = next(
+        (
+            t
+            for t in tg.list()
+            if t.status in OPEN and t.parent_id == parent and t.title.casefold() == title.casefold()
+        ),
+        None,
     )
-    return f"OK: created {task.id}  {task.short()}"
+    if again:
+        tg.update(again.id, **details)
+        return f"OK: created {again.id}  {title}  (it was on the list already)"
+    task = tg.create(
+        title=title,
+        description=details.pop("description", ""),
+        deps=details.pop("deps", []),
+        parent_id=parent,
+        worktree=details.pop("worktree", "") or None,
+    )
+    if details:  # it has begun already, or is over
+        task = tg.update(task.id, **details)
+    return f"OK: created {task.short(about=False)}"
 
 
 def t_task_update(args: dict, ctx: ToolContext) -> str:
     tg = _task_graph(ctx)
     if tg is None:
         return "ERROR: task graph not available"
-    tid = args["id"]
-    changes = {k: v for k, v in args.items() if k != "id"}
-    task = tg.update(tid, **changes)
-    if not task:
-        return f"ERROR: no task with id {tid}"
-    return f"OK: updated {task.short()}"
+    tid, problem = _which("task", args, _task_items(tg))
+    changes, wrong = _task_details(args, tg)
+    if problem or wrong:
+        return problem or wrong
+    # Without an id, the title is what says which one it is.
+    if args.get("id") and str(args.get("title") or "").strip():
+        changes["title"] = " ".join(str(args["title"]).split())
+    if not changes:
+        return "ERROR: nothing to change: give a status, title, description, result or deps"
+    changed = tg.update(tid, **changes)
+    if not changed:
+        return f"ERROR: no task {tid}"
+    return f"OK: {changed.short(about=False)}"
 
 
 def t_task_delete(args: dict, ctx: ToolContext) -> str:
     tg = _task_graph(ctx)
     if tg is None:
         return "ERROR: task graph not available"
-    return "OK: deleted" if tg.delete(args["id"]) else f"ERROR: no task {args['id']}"
+    tid, problem = _which("task", args, _task_items(tg))
+    task = tg.get(tid)
+    if not task or not tg.delete(tid):
+        return problem or f"ERROR: no task {tid}"
+    return f"OK: deleted: {task.title}"
 
 
 def t_task_stop(args: dict, ctx: ToolContext) -> str:
     """End a background job, or mark a task cancelled."""
-    bg = getattr(ctx, "background", None)
-    tid = args["id"]
-    if bg is not None and (job := bg.stop(tid)) is not None:
+    job, problem = job_meant(args, ctx)
+    if job is not None:
+        bg: Any = ctx.background
+        was_running = job.status == "running"
+        job = bg.stop(job.id)
         if job.status == "running":
-            return f"ERROR: {tid} is still running: it did not end when asked to"
-        return f"OK: {tid} is not running any more (it {job.status})\n{job.result}".rstrip()
+            return f"ERROR: {job.id} is still running: it did not end when asked to"
+        return job_told(job, "stopped" if was_running else "")
     tg = _task_graph(ctx)
-    if tg is not None:
-        if tg.update(tid, status="cancelled"):
-            return f"OK: task {tid} marked cancelled"
-    return f"ERROR: no task/job with id {tid}"
+    tid, no_task = _which("task", args, _task_items(tg)) if tg else ("", "")
+    task = tg.update(tid, status="cancelled") if tid else None
+    if task:
+        return f"OK: {task.id}  {task.title}  (cancelled)"
+    return f"{problem}\n{no_task.removeprefix('ERROR: ')}".rstrip()
 
 
 def t_brief(args: dict, ctx: ToolContext) -> str:
@@ -1192,7 +1256,7 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "task_create",
-            "description": "Create a persistent task with status tracking and optional dependencies. Returns the new task id (e.g. t9f3e2c1).",
+            "description": "Note down a step of a longer project of yours, for other chats too. deps: the tasks that come first. What the user has to do goes to reminder_add.",
             "parameters": {
                 "type": "object",
                 "properties": {

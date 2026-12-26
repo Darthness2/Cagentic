@@ -774,7 +774,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Reminders
     (
         "reminders",
-        '- **Reminders** (reminder_add, reminder_list, reminder_done, reminder_delete,\n  reminder_update): always use reminder_add when the user says "remind me to\n  X", with the time in their words. It rings while the Cagentic app is running,\n  also in the tray, once or on days of the week. Tell them the time it is set for.',
+        '- **Reminders** (reminder_add, reminder_list, reminder_done, reminder_delete,\n  reminder_update): always use reminder_add when the user says "remind me to\n  X", with the time in their words. It rings while the Cagentic app is running,\n  also in the tray, once or on days of the week. Tell them the time it is set for.\n  Their to-do list is the same list: what has no time just stays on it.',
     ),
     # Personal OS
     (
@@ -832,7 +832,9 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Persistent tasks
     (
         "tasks",
-        "- **Persistent tasks** (task_create, task_update, task_get, task_list,\n  task_delete, brief): a cross-session task graph for multi-step projects —\n  create tasks with dependencies, mark them done as you go.",
+        "- **Persistent tasks** (task_create, task_update, task_get, task_list,\n"
+        "  task_delete, brief): your own steps in a project that takes more than one chat.\n"
+        "  Mark each one done as you go.",
     ),
 )
 

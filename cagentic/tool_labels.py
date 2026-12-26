@@ -94,16 +94,17 @@ _LABELS: dict[str, tuple[str, str]] = {
     "note_search": ("Searched notes", "Ran {n} note searches"),
     "note_delete": ("Deleted a note", "Deleted {n} notes"),
     # -- tasks -------------------------------------------------------------
-    "task_create": ("Started a task", "Started {n} tasks"),
+    "task_create": ("Added a task", "Added {n} tasks"),
     "task_list": ("Listed tasks", "Listed tasks {n} times"),
     "task_get": ("Checked a task", "Checked {n} tasks"),
-    "task_status": ("Checked a task", "Checked {n} tasks"),
-    "task_output": ("Read task output", "Read output from {n} tasks"),
+    # These four are about a server or a helper in the background, not about the list of tasks.
+    "task_status": ("Checked on a background job", "Checked on background jobs {n} times"),
+    "task_output": ("Checked on a background job", "Checked on background jobs {n} times"),
     "task_update": ("Updated a task", "Updated {n} tasks"),
     "task_delete": ("Deleted a task", "Deleted {n} tasks"),
-    "task_stop": ("Stopped a task", "Stopped {n} tasks"),
-    "task_wait": ("Waited for a task", "Waited for {n} tasks"),
-    "todo_write": ("Updated the todo list", "Updated the todo list {n} times"),
+    "task_stop": ("Stopped a background job", "Stopped {n} background jobs"),
+    "task_wait": ("Waited for a background job", "Waited for background jobs {n} times"),
+    "todo_write": ("Updated its checklist", "Updated its checklist {n} times"),
     # -- goals, calendar, email, inbox -------------------------------------
     "goal_create": ("Added a goal", "Added {n} goals"),
     "goal_list": ("Listed goals", "Listed goals {n} times"),

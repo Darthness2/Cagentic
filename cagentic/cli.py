@@ -1953,12 +1953,7 @@ def repl(
                         print()
                         for i, t in enumerate(todos, 1):
                             status = t.get("status", "pending")
-                            mark = {
-                                "done": "✓",
-                                "pending": "•",
-                                "active": "→",
-                                "blocked": "×",
-                            }.get(status, "?")
+                            mark = {"done": "✓", "pending": "•", "active": "→"}.get(status, "×")
                             ui.list_item(
                                 f"{i}. {t.get('text', '')}",
                                 detail=status,
@@ -1971,7 +1966,7 @@ def repl(
                     if not text:
                         ui.warn("usage: /todo add <text>")
                         continue
-                    todos.append({"text": text, "status": "pending"})
+                    todos.append({"text": text, "status": "pending", "by": "user"})
                     agent.state.update(todos=todos)
                     ui.info(f"added: {text}")
                     continue

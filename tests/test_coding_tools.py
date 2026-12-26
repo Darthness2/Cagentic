@@ -316,7 +316,7 @@ def test_task_graph_crud_via_tools(ctx):
     assert "port everything" in t_task_get({"id": tid}, ctx)
     assert "port everything" in t_task_list({}, ctx)
     assert t_task_update({"id": tid, "status": "done"}, ctx).startswith("OK")
-    assert t_task_delete({"id": tid}, ctx) == "OK: deleted"
+    assert t_task_delete({"id": tid}, ctx) == "OK: deleted: port everything"
 
 
 def test_brief_set_get_delete(ctx):

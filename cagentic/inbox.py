@@ -34,7 +34,40 @@ _log = logging.getLogger(__name__)
 ITEM_NS = "os_inbox_items"
 CONNECTION_NS = "os_inbox_connections"
 ITEM_STATUSES = {"new", "read", "done", "archived"}
+OPEN = ("new", "read")
 ITEM_KINDS = {"capture", "email", "task", "message", "document"}
+# What models call these. Each of them was an error, and the thing was not put down at all.
+STATUSES = {
+    word: status
+    for status, words in {
+        "new": "new unread open pending todo active",
+        "read": "read seen",
+        "done": "done completed complete finished closed resolved handled",
+        "archived": "archived archive dismissed hidden",
+    }.items()
+    for word in words.split()
+}
+PRIORITIES = {
+    word: level
+    for level, words in enumerate(
+        (
+            "none low normal default",
+            "medium moderate",
+            "high important",
+            "urgent critical highest top",
+        )
+    )
+    for word in words.split()
+}
+
+
+def priority_of(said: Any) -> int:
+    """0 to 3, from a number or from "high"."""
+    word = str(said or "").strip().lower().removesuffix(" priority")
+    try:
+        return max(0, min(3, PRIORITIES.get(word) or int(float(word or 0))))
+    except (ValueError, OverflowError):
+        return 0
 
 
 def _new_id(prefix: str) -> str:
@@ -138,7 +171,7 @@ def create_item(
         external_id=clean_external,
         sender=str(sender or "").strip()[:500],
         url=str(url or "").strip()[:2000],
-        priority=max(0, min(3, int(priority or 0))),
+        priority=priority_of(priority),
         tags=[str(tag)[:80] for tag in (tags or [])][:20],
         received_at=received,
         created_at=now,
@@ -146,6 +179,11 @@ def create_item(
     )
     storage.put(ITEM_NS, item.id, item.to_dict(), item.updated_at)
     return item.to_dict()
+
+
+def every_item() -> list[dict]:
+    """All there is, also what was put off or archived, in no order."""
+    return [item for item in storage.list_values(ITEM_NS) if isinstance(item, dict)]
 
 
 def list_items(
@@ -156,7 +194,7 @@ def list_items(
     now: float | None = None,
 ) -> list[dict]:
     now = float(now or time.time())
-    items = [item for item in storage.list_values(ITEM_NS) if isinstance(item, dict)]
+    items = every_item()
     if status:
         items = [item for item in items if item.get("status") == status]
     elif not include_archived:
@@ -198,7 +236,7 @@ def update_item(item_id: str, **changes: Any) -> dict | None:
             raise ValueError(f"invalid inbox status: {status}")
         item["status"] = status
     if "priority" in changes:
-        item["priority"] = max(0, min(3, int(changes["priority"] or 0)))
+        item["priority"] = priority_of(changes["priority"])
     if "tags" in changes:
         item["tags"] = [str(tag)[:80] for tag in (changes["tags"] or [])][:20]
     if "snoozed_until" in changes:
@@ -218,6 +256,11 @@ def delete_item(item_id: str) -> bool:
 
 def unread_count() -> int:
     return len([item for item in list_items(limit=500) if item.get("status") == "new"])
+
+
+def put_aside() -> list[dict]:
+    """What was put here for later and is still open. A mail wasn't: it came by itself."""
+    return [i for i in every_item() if i.get("status") in OPEN and i.get("kind") != "email"]
 
 
 # ------------------------------------------------------------- mailboxes ----
@@ -720,7 +763,7 @@ def sync_due_email(*, insecure: bool = False) -> list[dict]:
 
 
 def system_context(limit: int = 12) -> str:
-    items = list_items(limit=limit)
+    items = [item for item in list_items(limit=500) if item.get("status") in OPEN][:limit]
     if not items:
         return ""
     lines = ["=== UNIFIED INBOX ===", f"{unread_count()} unread items:"]

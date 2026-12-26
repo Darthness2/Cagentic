@@ -11,14 +11,14 @@ from __future__ import annotations
 import json
 import re
 import secrets
+import textwrap
 import time
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from . import storage
+from . import storage, when
 from .config import config_dir
-from .fmt import status_mark
 
 
 class TaskKind(str, Enum):
@@ -31,6 +31,56 @@ class TaskKind(str, Enum):
 
 
 VALID_STATUS = {"pending", "active", "done", "blocked", "failed", "cancelled"}
+# What is still to be done, in the order it is listed.
+OPEN = ("active", "pending", "blocked")
+# What models call these. "completed" was refused, so what they had finished stayed open.
+STATUSES = {
+    word: status
+    for status, words in {
+        "pending": "pending open todo to_do new not_started planned queued",
+        "active": "active in_progress inprogress wip started doing running ongoing working",
+        "done": "done completed complete finished closed resolved checked",
+        "blocked": "blocked waiting on_hold paused stuck",
+        "failed": "failed error",
+        "cancelled": "cancelled canceled dropped skipped removed deleted",
+    }.items()
+    for word in words.split()
+}
+
+
+def status_of(said: object) -> str:
+    """The state that *said* means, or "" when it is none of them."""
+    return STATUSES.get(re.sub(r"[\s-]+", "_", str(said or "").strip().lower()), "")
+
+
+# How models call the text of a line of their checklist, and say that it is done.
+_TEXT = "text content task title name step item todo description".split()
+_TICKED = "done completed complete checked".split()
+_MARK = re.compile(r"\s*(?:[-*\u2022]\s+|\d+[.)]\s+)?(?:\[([ xX\u2713])\]\s*)?(.*)")
+
+
+def checklist(items: object) -> list[dict]:
+    """The lines of a checklist, `{"text", "status"}` each, however a model has written them.
+
+    Most write {"content", "status"}, as other assistants have it. Every line of that was skipped,
+    and the list was empty under an "OK". ValueError for a line without anything to read.
+    """
+    lines: list[dict] = []
+    for item in items if isinstance(items, list) else [items]:
+        if isinstance(item, dict):
+            text = next((item[key] for key in _TEXT if isinstance(item.get(key), str)), "").strip()
+            if not text:
+                raise ValueError("each item is {text, status}, with status pending, active or done")
+            said = next((item[key] for key in ("status", "state") if item.get(key)), "")
+            ticked = "done" if any(item.get(key) is True for key in _TICKED) else "pending"
+            lines.append({"text": text, "status": status_of(said) or ticked})
+            continue
+        # One string for a line, or for all of them: "1. Read it", "- [x] Read it".
+        for line in str(item or "").splitlines():
+            if (found := _MARK.fullmatch(line)) and found[2].strip():
+                ticked = "done" if (found[1] or "").strip() else "pending"
+                lines.append({"text": found[2].strip(), "status": ticked})
+    return lines
 
 
 _ID_RX = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -76,10 +126,25 @@ class Task:
     def to_dict(self) -> dict:
         return asdict(self)
 
-    def short(self) -> str:
-        title = self.title if len(self.title) < 60 else self.title[:57] + "…"
-        wt = f"  [wt:{self.worktree}]" if self.worktree else ""
-        return f"{status_mark(self.status)} {self.id}  [{self.status:<8}]  {title}{wt}"
+    def line(self, about: bool = True) -> str:
+        """ "Write the tests — in Rust  (in progress, last changed on Friday 4 December)".
+
+        The day is there because nothing else says it: a step that a chat never got back to was
+        "active" for ever, and looked like one of today's.
+        """
+        more = " ".join(self.description.split()) if about else ""
+        more = f" \u2014 {textwrap.shorten(more, 100, placeholder='…')}" if more else ""
+        state = {"pending": "", "active": "in progress"}.get(self.status, self.status)
+        at = self.created_at if self.status == "pending" else self.updated_at
+        if time.localtime(at)[:3] != time.localtime()[:3]:
+            day = when.say(at, timed=False, fixed=True)
+            changed = f"{state}, last changed" if self.status in OPEN else state
+            state = f"{changed} {day}" if state else f"added {day}"
+        title = textwrap.shorten(self.title, 200, placeholder="…")
+        return title + more + (f"  ({state})" if state else "")
+
+    def short(self, about: bool = True) -> str:
+        return f"{self.id}  {self.line(about)}"
 
 
 class TaskGraph:

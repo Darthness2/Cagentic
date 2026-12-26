@@ -17,6 +17,7 @@ from typing import Any
 
 from . import diff, open_file
 from .permissions import EDIT_TOOLS, SHELL_TOOLS
+from .tasks import checklist
 from .tool_labels import COMMAND_ENDED, HELPER_ENDED, HELPER_UNFINISHED, step_name
 
 # Characters of one step that the page gets. The tools cut their own answers at about as many.
@@ -35,8 +36,8 @@ _SIZE = re.compile(r".+ {2}\(([^()]+)\)(?: {2}(.+))?$")  # notes.md  (5 lines), 
 _CHANGE = re.compile(r"\S+ .* \+(\d+) -(\d+)(?: |$)")  # wrote notes.md +3 -0
 _ITEMS = re.compile(r"(\d+) ([\w-]+)\(s\)")  # 2 todo(s):
 # The number a tool gave a thing. The model names it by that later; to anybody else it is noise.
-_ID = re.compile(r"\b(?=\w*\d)[a-z]{0,10}_?[0-9a-f]{6,}(?:  | \u2014 )")
-_HAS_IDS = re.compile(r"(?:goal|calendar|reminder|routine|inbox|notification|email)_")
+_ID = re.compile(r"\b(?:created )?(?=\w*\d)[a-z]{0,10}_?[0-9a-f]{6,}(?:  | \u2014 )")
+_HAS_IDS = re.compile(r"(?:goal|calendar|reminder|routine|inbox|notification|email|task)_")
 RAISED = re.compile(r"^[A-Z]\w*(?:Error|Exception): ")
 _NOT_THERE = re.compile(r"\(no [\w ]+ (?:named|with id)\b")
 # What only the model needs to hear, behind the answer: a line in brackets, or an instruction.
@@ -52,6 +53,8 @@ _ROWS = {
     "reminder_list": ("reminder",),
     "goal_list": ("goal",),
     "calendar_event_list": ("event",),
+    "task_list": ("task",),
+    "inbox_list": ("item",),
 }
 
 # An answer that only says again what the step is called.
@@ -263,7 +266,7 @@ def _outcome(tool: str, args: dict, first: str, result: str, about: str) -> str:
     if tool == "todo_write":
         marks = [mark for mark, _ in _checklist(args)]
         done = marks.count("\u2713")
-        return f"{done} of {len(marks)} done" if done else _count(len(marks), "step")
+        return f"{done} of {len(marks)} done" if done else _count(len(marks), "step") * bool(marks)
     if tool == "web_search":
         return _count(sum(row.startswith("- ") for row in rows), "result")
     if tool in _ROWS:
@@ -344,11 +347,11 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
             _HTTP.match(first) or tool not in _ROWS and _SIZE.match(first)
         )
         text = rest if said_already else result
+        if _HAS_IDS.match(tool):
+            text = _FOR_THE_MODEL.sub("", _ID.sub("", text)).strip("\n")
         if first.startswith("(no ") and "\n" not in text or text.strip() == "(empty)":
             text = ""
-        if _HAS_IDS.match(tool):
-            text = _FOR_THE_MODEL.sub("", _ID.sub("", text))
-        elif tool == "note_get":
+        if tool == "note_get":
             text = re.sub(r"^--- .+ ---\n", "", text)  # the file it is kept in
         text = textwrap.dedent(text)
         if tool == "todo_write":
@@ -368,13 +371,13 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
 
 
 def _checklist(args: dict) -> list[tuple[str, str]]:
-    """The model's checklist, a mark and a text for each line. The tool answers "[c] Read it"."""
-    marks = {"pending": "\u25cb", "completed": "\u2713", "done": "\u2713", "cancelled": "\u2717"}
-    lines = []
-    for item in args.get("items") or []:
-        item = item if isinstance(item, dict) else {"text": item}
-        lines.append((marks.get(str(item.get("status") or "pending"), "\u2192"), item.get("text")))
-    return [(mark, str(text)) for mark, text in lines if text]
+    """The model's checklist, a mark and a text for each line."""
+    marks = {"pending": "\u25cb", "done": "\u2713", "cancelled": "\u2717", "failed": "\u2717"}
+    try:
+        items = checklist(args.get("items") or [])
+    except ValueError:
+        return []
+    return [(marks.get(item["status"], "\u2192"), item["text"]) for item in items]
 
 
 def _printed(result: str) -> str:
