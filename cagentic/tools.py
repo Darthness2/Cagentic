@@ -37,7 +37,7 @@ from . import routines as _routines
 from . import search as _search
 from . import text_files, ui, web_text, when
 from . import web as _web
-from .config import config_dir
+from .config import config_dir, config_path
 from .fmt import fmt_bytes
 
 logger = logging.getLogger(__name__)
@@ -1481,7 +1481,9 @@ def t_chat_search(args: dict, ctx: ToolContext) -> str:
             f"--- chat '{chat['title']}' "
             f"({_sessions.fmt_time(chat['updated_at'])}, id {chat['id']}) ---"
         )
-        around = _sessions.snippets(chat["messages"], query, before=80, after=160, most=3)
+        around = _sessions.snippets(
+            chat["messages"], query, before=80, after=160, most=3, title=chat["title"]
+        )
         out.extend(f"  [{role}] {text}" for role, text in around)
         if len(out) >= 40:
             break
@@ -1559,9 +1561,15 @@ def _goal_items() -> _Items:
 
 
 def _event_items() -> _Items:
-    since = time.time() - 7 * 86400
+    since, copied = time.time() - 7 * 86400, _integrations.names()
     return [
-        (e["id"], e["title"], _event_line(e), float(e.get("end_at") or 0) > since)
+        (
+            e["id"],
+            e["title"],
+            _event_line(e, copied),
+            # A copy of another calendar's event can't be changed here, so it isn't what is meant.
+            float(e.get("end_at") or 0) > since and e.get("source") not in copied,
+        )
         for e in _personal_os.list_events(include_cancelled=True)
     ]
 
@@ -1570,12 +1578,37 @@ def _routine_items() -> _Items:
     return [(r["id"], r["name"], _routine_line(r), True) for r in _routines.list_routines()]
 
 
+def _calendar_items() -> _Items:
+    return [
+        (c["id"], c["name"], f"{c['name']} (from {c['endpoint']})", True)
+        for c in _integrations.list_connections()
+    ]
+
+
+def _mailbox_items() -> _Items:
+    return [
+        (c["id"], c["name"], f"{c['name']} (at {c['endpoint']})", True)
+        for c in _inbox.list_email_connections()
+    ]
+
+
 _KINDS: dict[str, Callable[[], _Items]] = {
     "reminder": _reminder_items,
     "goal": _goal_items,
     "event": _event_items,
     "routine": _routine_items,
+    "calendar": _calendar_items,
+    "mailbox": _mailbox_items,
 }
+
+
+def _kind_of(tool: str) -> str:
+    """What a tool is about, as `_KINDS` has it."""
+    if tool.startswith("calendar_connection_"):
+        return "calendar"
+    if tool.startswith("email_connection_"):
+        return "mailbox"
+    return tool.removeprefix("calendar_").split("_")[0]
 
 
 def times_and_names(tool: str, args: dict) -> dict:
@@ -1584,8 +1617,8 @@ def times_and_names(tool: str, args: dict) -> dict:
     The card before "Delete a reminder" said "id: rc3e8f7b5", and the one before adding an event
     "start: friday", without the day that was going to be.
     """
-    kind = tool.removeprefix("calendar_").split("_")[0]
-    if kind not in _KINDS or tool.startswith("calendar_connection") or tool.endswith("_list"):
+    kind = _kind_of(tool)
+    if kind not in _KINDS or tool.endswith("_list"):
         return args
     shown, found = dict(args), ""
     if not tool.endswith(("_add", "_create")):
@@ -1824,9 +1857,12 @@ def t_goal_delete(args: dict, ctx: ToolContext) -> str:
     return f"OK: deleted: {goal['title']}"
 
 
-def _event_line(event: dict) -> str:
+def _event_line(event: dict, calendars: dict[str, str] | None = None) -> str:
+    """An event in one line. *calendars* names those whose events are copies (`names`)."""
     status = str(event.get("status") or "confirmed")
     more = [event.get("location"), status if status != "confirmed" else ""]
+    if name := (calendars or {}).get(str(event.get("source"))):
+        more.append(f"in {name}")
     said = ", ".join(str(part) for part in (_personal_os.say_span(event), *more) if part)
     return f"{event['title']}  ({said})"
 
@@ -1880,15 +1916,45 @@ def t_calendar_event_list(args: dict, ctx: ToolContext) -> str:
     except ValueError:  # "this week": showing more than was asked beats an error
         start, end, _ = _personal_os.event_span("today", "in 30 days", all_day=True)
     events = _personal_os.list_events(start_at=start + 1, end_at=end - 1)
+    behind = "".join(f"\n[{line}]" for line in _integrations.behind())
     if not events:
         span = {"start_at": start, "end_at": end, "all_day": True}
-        return f"(no calendar events {_personal_os.say_span(span).removesuffix(', all day')})"
+        said = _personal_os.say_span(span).removesuffix(", all day")
+        return f"(no calendar events {said}){behind}"
+    calendars = _integrations.names()
     more = f"\n… {len(events) - 100} more" if len(events) > 100 else ""
-    return "\n".join(f"{e['id']}  {_event_line(e)}" for e in events[:100]) + more
+    lines = [f"{e['id']}  {_event_line(e, calendars)}" for e in events[:100]]
+    return "\n".join(lines) + more + behind
+
+
+def _event_to_change(args: dict) -> tuple[str, str]:
+    """The event a call may change, or "" and why it can't.
+
+    A copy of an event from another calendar was changed with an "OK", and the next update put it
+    back without a word: the meeting was said to be moved, and wasn't.
+    """
+    event_id, problem = _which("event", args)
+    calendars = _integrations.names()
+    asked = str(args.get("id") or args.get("title") or "").strip().casefold()
+    if not calendars or not asked:
+        return event_id, problem
+    fitting = [
+        event
+        for event in _personal_os.list_events(include_cancelled=True)
+        if (asked in event["title"].casefold() if problem else event["id"] == event_id)
+    ]
+    copies = [event for event in fitting if event.get("source") in calendars]
+    if not copies or len(copies) < len(fitting):
+        return event_id, problem
+    title, name = copies[0]["title"], calendars[copies[0]["source"]]
+    return "", (
+        f"ERROR: '{title}' is in the calendar '{name}', and this is only a copy of it. Nothing was "
+        "changed. Tell the user to change it there: the copy follows by itself."
+    )
 
 
 def t_calendar_event_update(args: dict, ctx: ToolContext) -> str:
-    event_id, problem = _which("event", args)
+    event_id, problem = _event_to_change(args)
     if problem:
         return problem
     changes = {key: args[key] for key in ("description", "location", "status") if key in args}
@@ -1903,7 +1969,7 @@ def t_calendar_event_update(args: dict, ctx: ToolContext) -> str:
 
 
 def t_calendar_event_delete(args: dict, ctx: ToolContext) -> str:
-    event_id, problem = _which("event", args)
+    event_id, problem = _event_to_change(args)
     event = _personal_os.get_event(event_id)
     if event is None or not _personal_os.delete_event(event_id):
         return problem or f"ERROR: no calendar event {event_id}"
@@ -1922,53 +1988,93 @@ def t_personal_briefing(args: dict, ctx: ToolContext) -> str:
 
 
 def t_calendar_connection_create(args: dict, ctx: ToolContext) -> str:
-    if not args.get("name") or not args.get("url"):
-        return "ERROR: calendar_connection_create requires 'name' and 'url'"
-    connection = _integrations.create_connection(
-        args["name"],
-        args.get("kind", "ical"),
-        args["url"],
-        username=args.get("username", ""),
-        password=args.get("password", ""),
-        direction=args.get("direction"),
-        auto_sync=bool(args.get("auto_sync", True)),
-        sync_interval=args.get("sync_interval", 900),
-    )
-    return f"OK: {connection['id']} — {connection['name']} ({connection['kind']})"
+    if not args.get("url"):
+        return "ERROR: missing argument 'url': the address of the calendar"
+    try:
+        result = _integrations.connect(
+            str(args.get("name") or ""),
+            str(args["url"]),
+            kind=str(args.get("kind") or ""),
+            username=str(args.get("username") or ""),
+            password=str(args.get("password") or ""),
+            direction=args.get("direction") or None,
+            auto_sync=bool(args.get("auto_sync", True)),
+            sync_interval=args.get("sync_interval"),
+            insecure=ctx.insecure_ssl,
+        )
+    except ValueError as e:
+        return f"ERROR: {str(e).rstrip('.')}. Nothing was connected."
+    made = result["connection"]
+    now = time.time()
+    source = _integrations.source_of(made)
+    soon = [
+        event
+        for event in _personal_os.list_events(start_at=now, end_at=now + 7 * 86400)
+        if event.get("source") == source
+    ]
+    lines = [
+        f"OK: connected {made['name']}: {made['detail'].split(',')[0]}, "
+        f"{len(soon)} of them in the next 7 days"
+    ]
+    if made["auto_sync"]:
+        lines.append(f"It is read again every {made['sync_interval'] // 60} minutes.")
+    if result["writes_to"] or made["direction"] != "pull" and not made["note"]:
+        to = f"its calendar '{result['writes_to']}'" if result["writes_to"] else "it"
+        lines.append(f"Events the user adds here are added to {to} as well.")
+    if made["note"]:
+        lines.append(made["note"])
+    return "\n".join(lines)
 
 
 def t_calendar_connection_list(args: dict, ctx: ToolContext) -> str:
     connections = _integrations.list_connections()
     if not connections:
-        return "(no calendar connections)"
+        return "(no calendars are connected)"
     return "\n".join(
-        f"{item['id']}  [{item['status']}]  {item['name']}  {item['kind']}  {item['detail']}"
+        f"{item['id']}  {item['name']}  ({_calendar_words(item)}: {item['detail']})"
+        + (f" {item['note']}" if item["note"] else "")
         for item in connections
     )
 
 
+def _calendar_words(connection: dict) -> str:
+    ways = {"pull": "only read", "push": "only written to", "both": "both ways"}
+    return f"{connection['endpoint']}, {ways[connection['direction']]}"
+
+
 def t_calendar_connection_sync(args: dict, ctx: ToolContext) -> str:
-    connection_id = str(args.get("id", ""))
-    if not connection_id:
-        return "ERROR: calendar_connection_sync requires 'id'"
-    result = _integrations.sync_connection(connection_id)
-    if not result.get("ok"):
-        return f"ERROR: {result.get('error', 'sync failed')}"
-    return (
-        f"OK: imported {result['imported']}, updated {result['updated']}, "
-        f"removed {result['removed']}, pushed {result['pushed']}"
+    connection_id, problem = _which("calendar", args)
+    if problem:
+        return problem
+    try:
+        result = _integrations.sync_connection(connection_id, insecure=ctx.insecure_ssl)
+    except ValueError as e:
+        return f"ERROR: {e}"
+    name = result["connection"]["name"]
+    if not result["ok"]:
+        return f"ERROR: {result['error']}"
+    counted = {"new": "imported", "changed": "updated", "gone": "removed", "sent there": "pushed"}
+    said = [f"{result[key]} {word}" for word, key in counted.items() if result[key]]
+    note = result["connection"]["note"]
+    return f"OK: {name} is up to date ({', '.join(said) or 'nothing new'})" + (
+        f"\n{note}" if note else ""
     )
 
 
 def t_calendar_connection_delete(args: dict, ctx: ToolContext) -> str:
-    connection_id = str(args.get("id", ""))
-    if not connection_id:
-        return "ERROR: calendar_connection_delete requires 'id'"
-    deleted = _integrations.delete_connection(
-        connection_id,
-        remove_imported_events=bool(args.get("remove_imported_events", False)),
+    connection_id, problem = _which("calendar", args)
+    if problem:
+        return problem
+    # Its events stayed behind by themselves: never brought up to date again, and in every answer.
+    remove = args.get("remove_imported_events") is not False
+    named = {c["id"]: c["name"] for c in _integrations.list_connections()}
+    if not _integrations.delete_connection(connection_id, remove_imported_events=remove):
+        return f"ERROR: there is no calendar '{connection_id}'"
+    what = "Its events are gone from here" if remove else "Copies of its events stay here"
+    return (
+        f"OK: disconnected {named.get(connection_id, connection_id)}\n"
+        f"{what}. The calendar itself is as it was."
     )
-    return "OK: deleted" if deleted else f"ERROR: no connection {connection_id}"
 
 
 def t_notification_list(args: dict, ctx: ToolContext) -> str:
@@ -2016,12 +2122,19 @@ def t_inbox_list(args: dict, ctx: ToolContext) -> str:
         include_archived=bool(args.get("include_archived", False)),
         limit=args.get("limit", 100),
     )
+    about = "".join(f"\n[{line}]" for line in _inbox.about_mail())
     if not items:
-        return "(inbox is empty)"
-    return "\n".join(
+        return "(inbox is empty)" + about
+    return "\n".join(_inbox_line(item) for item in items) + about
+
+
+def _inbox_line(item: dict) -> str:
+    came = item.get("kind") == "email" and item.get("received_at")
+    return (
         f"{item['id']}  [{item.get('status', 'new')}/{item.get('kind', 'item')}]  "
-        f"{item['title']}" + (f" — {item['sender']}" if item.get("sender") else "")
-        for item in items
+        f"{item['title']}"
+        + (f" — {item['sender']}" if item.get("sender") else "")
+        + (f" ({when.say(float(came))})" if came else "")
     )
 
 
@@ -2045,51 +2158,72 @@ def t_inbox_delete(args: dict, ctx: ToolContext) -> str:
     return "OK: deleted" if _inbox.delete_item(item_id) else f"ERROR: no inbox item {item_id}"
 
 
+_MAILBOX = ("username", "password", "host")
+
+
 def t_email_connection_create(args: dict, ctx: ToolContext) -> str:
-    if not args.get("name") or not args.get("host") or not args.get("username"):
-        return "ERROR: email_connection_create requires name, host, and username"
-    connection = _inbox.create_email_connection(
-        args["name"],
-        args["host"],
-        args["username"],
-        args.get("password", ""),
-        port=args.get("port", 993),
-        use_ssl=bool(args.get("use_ssl", True)),
-        folder=args.get("folder", "INBOX"),
-        auto_sync=bool(args.get("auto_sync", True)),
-        sync_interval=args.get("sync_interval", 900),
-    )
-    return f"OK: {connection['id']} — {connection['name']}"
+    try:
+        result = _inbox.connect(
+            *(str(args.get(key) or "") for key in _MAILBOX[:2]),
+            host=str(args.get("host") or ""),
+            name=str(args.get("name") or ""),
+            port=args.get("port"),
+            folder=str(args.get("folder") or ""),
+            auto_sync=bool(args.get("auto_sync", True)),
+            sync_interval=args.get("sync_interval"),
+            insecure=ctx.insecure_ssl,
+        )
+    except ValueError as e:
+        return f"ERROR: {str(e).rstrip('.')}. Nothing was connected."
+    made, shown = result["connection"], result["imported"] + result["updated"]
+    was = "read again" if result["again"] else "connected"
+    lines = [f"OK: {was} {made['name']}: {made['unread'] or 'nothing'} unread"]
+    if shown < made["unread"]:
+        lines.append(f"The newest {shown} are in the inbox.")
+    if made["auto_sync"]:
+        lines.append(f"It is read again every {made['sync_interval'] // 60} minutes.")
+    lines.append("Who wrote, when and about what is read, never the text of a mail.")
+    return "\n".join(lines)
 
 
 def t_email_connection_list(args: dict, ctx: ToolContext) -> str:
     connections = _inbox.list_email_connections()
     if not connections:
-        return "(no email connections)"
+        return "(no mailboxes are connected)"
     return "\n".join(
-        f"{item['id']}  [{item['status']}]  {item['name']}  {item['detail']}"
+        f"{item['id']}  {item['name']}  ({item['endpoint']}: {item['detail']})"
         for item in connections
     )
 
 
 def t_email_connection_sync(args: dict, ctx: ToolContext) -> str:
-    connection_id = str(args.get("id", ""))
-    if not connection_id:
-        return "ERROR: email_connection_sync requires 'id'"
-    result = _inbox.sync_email_connection(connection_id)
-    if not result.get("ok"):
-        return f"ERROR: {result.get('error', 'sync failed')}"
-    return f"OK: imported {result['imported']}, updated {result['updated']}"
+    connection_id, problem = _which("mailbox", args)
+    if problem:
+        return problem
+    try:
+        result = _inbox.sync_email_connection(connection_id, insecure=ctx.insecure_ssl)
+    except ValueError as e:
+        return f"ERROR: {e}"
+    if not result["ok"]:
+        return f"ERROR: {result['error']}"
+    made = result["connection"]
+    return f"OK: {made['name']}: {result['imported'] or 'nothing'} new, {made['unread']} unread"
 
 
 def t_email_connection_delete(args: dict, ctx: ToolContext) -> str:
-    connection_id = str(args.get("id", ""))
-    if not connection_id:
-        return "ERROR: email_connection_delete requires 'id'"
-    deleted = _inbox.delete_email_connection(
-        connection_id, remove_items=bool(args.get("remove_items", False))
+    connection_id, problem = _which("mailbox", args)
+    if problem:
+        return problem
+    # Its mails stayed behind by themselves: "new" for ever, with nothing to say they were read.
+    remove = args.get("remove_items") is not False
+    named = {c["id"]: c["name"] for c in _inbox.list_email_connections()}
+    if not _inbox.delete_email_connection(connection_id, remove_items=remove):
+        return f"ERROR: there is no mailbox '{connection_id}'"
+    what = "Its mails are gone from the inbox here" if remove else "Its mails stay in the inbox"
+    return (
+        f"OK: disconnected {named.get(connection_id, connection_id)}\n"
+        f"{what}. The mailbox itself is as it was."
     )
-    return "OK: deleted" if deleted else f"ERROR: no email connection {connection_id}"
 
 
 def _routine_line(routine: dict) -> str:
@@ -2212,175 +2346,181 @@ def _mcp_manager(ctx: ToolContext):
     return state.mcp
 
 
+def _mcp_tool(ask: Callable[..., str]) -> Callable[[dict, ToolContext], str]:
+    """A tool that asks one MCP server something: `ask(server, args, ctx)`.
+
+    What can go wrong with a server has been put into words by then, so it isn't an exception."""
+
+    def tool(args: dict, ctx: ToolContext) -> str:
+        from .mcp_client import MCPError
+
+        manager = _mcp_manager(ctx)
+        if manager is None:
+            return "ERROR: MCP manager unavailable"
+        name = str(args.get("server") or args.get("name") or "")
+        try:
+            return ask(manager.get(name), args, ctx)
+        except MCPError as exc:
+            return f"ERROR: {exc}"
+
+    tool.__name__, tool.__doc__ = ask.__name__, ask.__doc__
+    return tool
+
+
 def t_mcp_list_servers(args: dict, ctx: ToolContext) -> str:
-    mgr = _mcp_manager(ctx)
-    if mgr is None:
+    manager = _mcp_manager(ctx)
+    if manager is None:
         return "ERROR: MCP manager unavailable"
-    names = mgr.names()
-    if not names:
+    if not (servers := manager.overview()):
         return (
-            "(no MCP servers configured — add one under mcp.servers in "
-            "~/.config/cagentic/config.json, e.g. notion / gdrive / slack)"
+            "(no MCP server is set up yet. The user adds one in Settings > Tools > MCP servers, or in "
+            f"{config_path()} under mcpServers)"
         )
-    return "\n".join(f"  - {n}" for n in names)
+    return "\n".join(f"- {one['name']}: {one['said']}" for one in servers)
 
 
-def t_mcp_list_tools(args: dict, ctx: ToolContext) -> str:
-    mgr = _mcp_manager(ctx)
-    if mgr is None:
-        return "ERROR: MCP manager unavailable"
-    server = args.get("server")
-    if not server:
-        return "ERROR: mcp_list_tools requires 'server'"
-    try:
-        tools = mgr.list_tools(server)
-    except Exception as e:
-        return f"ERROR: {e}"
+@_mcp_tool
+def t_mcp_list_tools(server: Any, args: dict, ctx: ToolContext) -> str:
+    from .mcp_text import describe_tools
+
+    # Anew: a server at an address has no way to say that its tools have changed.
+    tools = server.list_tools(force=True, stopping=stop_requested(ctx))
     if not tools:
-        return f"(server '{server}' exposes no tools)"
-    lines = []
-    for t in tools[:60]:
-        n = t.get("name", "?")
-        d = (t.get("description") or "").splitlines()[0][:160]
-        lines.append(f"  - {n}  —  {d}")
-    return "\n".join(lines)
+        return f"(no tools: {server.name} has none)"
+    return describe_tools(server.name, tools, str(args.get("query") or ""))
 
 
-def t_mcp_call(args: dict, ctx: ToolContext) -> str:
-    mgr = _mcp_manager(ctx)
-    if mgr is None:
-        return "ERROR: MCP manager unavailable"
-    server = args.get("server")
-    name = args.get("tool") or args.get("name")
-    arguments = args.get("arguments") or {}
-    if not server or not name:
-        return "ERROR: mcp_call requires 'server' and 'tool'"
-    if not ctx.confirm("MCP call", f"{server}/{name}  {str(arguments)[:80]}"):
+@_mcp_tool
+def t_mcp_call(server: Any, args: dict, ctx: ToolContext) -> str:
+    from .mcp_client import Refused
+    from .mcp_text import as_it_takes, call_form, read_result
+
+    if problem := _mcp_problem(server, args, ctx):
+        return f"ERROR: {problem}"
+    name = str(args["tool"])
+    tool = next((one for one in server.tools or [] if one.get("name") == name), {"name": name})
+    if not ctx.confirm("MCP call", f"{server.name}/{name}"):
         return "ERROR: user denied"
+    given = as_it_takes(tool, args.get("arguments") or {}, _as_type)
     try:
-        from .mcp_client import format_tool_result
+        said, pictures = read_result(server.call_tool(name, given, stopping=stop_requested(ctx)))
+    except Refused as exc:
+        said, pictures = f"ERROR: {exc}", []
+    ctx.pending_images += pictures
+    if said.startswith("ERROR"):
+        # Most often an argument is wrong, and now it knows which ones there are.
+        return f"{_truncate(said)}\nIt takes: {call_form(tool)}"
+    return _truncate(said)
 
-        result = mgr.call_tool(server, name, arguments)
-    except Exception as e:
-        return f"ERROR: {e}"
-    return _truncate(format_tool_result(result))
+
+def _mcp_problem(server: Any, args: dict, ctx: ToolContext) -> str:
+    """Why this server can't be asked this, by its own list of tools, or ""."""
+    from .mcp_text import wrong_call
+
+    if not (name := str(args.get("tool") or "")):
+        return "missing argument 'tool': which tool? mcp_list_tools names them"
+    problem = ""
+    for anew in (False, True):  # the list we have may be old
+        tools = server.list_tools(force=anew, stopping=stop_requested(ctx))
+        problem = wrong_call(server.name, tools, name, args.get("arguments") or {})
+        if not problem:
+            break
+    return problem
 
 
-def t_mcp_list_prompts(args: dict, ctx: ToolContext) -> str:
+def call_problem(name: str, args: dict, ctx: ToolContext) -> str:
+    """What a call would come back with whatever the person answers, or "".
+
+    Asked before they are: nobody should have to think about a change that can't be made, or a
+    connected tool that doesn't exist.
+    """
+    name = TOOL_ALIASES.get(name.lower(), name)
+    if name in ("calendar_event_update", "calendar_event_delete"):
+        return _event_to_change(args)[1]
+    if name == "email_connection_create":
+        problem = _inbox.not_possible(*(str(args.get(key) or "") for key in _MAILBOX))
+        return f"ERROR: {problem}" if problem else ""
+    if name != "mcp_call":
+        return change_problem(name, args, ctx)
+
+    @_mcp_tool
+    def ask(server: Any, args: dict, ctx: ToolContext) -> str:
+        problem = _mcp_problem(server, args, ctx)
+        return f"ERROR: {problem}" if problem else ""
+
+    return ask(args, ctx)
+
+
+@_mcp_tool
+def t_mcp_list_prompts(server: Any, args: dict, ctx: ToolContext) -> str:
     """Prompt templates the server authored — its own idea of how to ask it."""
-    mgr = _mcp_manager(ctx)
-    if mgr is None:
-        return "ERROR: MCP manager unavailable"
-    server = args.get("server")
-    if not server:
-        return "ERROR: mcp_list_prompts requires 'server'"
-    try:
-        items = mgr.list_prompts(server)
-    except Exception as e:
-        return f"ERROR: {e}"
-    if not items:
-        return f"(server '{server}' exposes no prompts)"
+    prompts = server.list_prompts(stopping=stop_requested(ctx))
+    if not prompts:
+        return f"(no prompts: {server.name} has none)"
     lines = []
-    for prompt in items[:60]:
-        name = prompt.get("name", "?")
-        desc = (prompt.get("description") or "").strip().splitlines()
-        arg_names = [a.get("name", "?") for a in (prompt.get("arguments") or [])]
-        suffix = f"  ({', '.join(arg_names)})" if arg_names else ""
-        lines.append(f"- {name}{suffix}" + (f" — {desc[0]}" if desc else ""))
+    for prompt in prompts:
+        takes = [one for one in prompt.get("arguments") or [] if isinstance(one, dict)]
+        form = ", ".join(f"{a.get('name')}{'' if a.get('required') else '?'}" for a in takes)
+        about = " ".join(str(prompt.get("description") or "").split())[:200]
+        lines.append(f"- {prompt.get('name')}({form})" + (f": {about}" if about else ""))
     return _truncate("\n".join(lines))
 
 
-def t_mcp_get_prompt(args: dict, ctx: ToolContext) -> str:
+@_mcp_tool
+def t_mcp_get_prompt(server: Any, args: dict, ctx: ToolContext) -> str:
     """Render one prompt template and hand back its messages as text."""
-    mgr = _mcp_manager(ctx)
-    if mgr is None:
-        return "ERROR: MCP manager unavailable"
-    server, name = args.get("server"), args.get("name")
-    if not server or not name:
-        return "ERROR: mcp_get_prompt requires 'server' and 'name'"
-    arguments = args.get("arguments")
-    try:
-        result = mgr.get_prompt(server, name, arguments if isinstance(arguments, dict) else {})
-    except Exception as e:
-        return f"ERROR: {e}"
+    from .mcp_text import read_result
+
+    if not (name := args.get("name")):
+        return "ERROR: missing argument 'name': which prompt? mcp_list_prompts names them"
+    given = args.get("arguments")
+    # The protocol has only texts here.
+    given = {k: str(v) for k, v in given.items()} if isinstance(given, dict) else {}
+    result = server.get_prompt(str(name), given, stopping=stop_requested(ctx))
     parts = []
     for message in result.get("messages") or []:
-        role = message.get("role", "?")
-        content = message.get("content")
-        if isinstance(content, dict):
-            text = content.get("text") or json.dumps(content)[:400]
-        elif isinstance(content, list):
-            text = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
-        else:
-            text = str(content)
-        parts.append(f"{role}: {text}")
-    return _truncate("\n".join(parts) or "(prompt rendered to nothing)")
+        if isinstance(message, dict):
+            content = message.get("content")
+            content = content if isinstance(content, list) else [content]
+            said, pictures = read_result({"content": content})
+            ctx.pending_images += pictures
+            parts.append(f"{message.get('role', '?')}: {said}")
+    return _truncate("\n".join(parts) or "(empty prompt)")
 
 
-def t_mcp_list_resources(args: dict, ctx: ToolContext) -> str:
-    mgr = _mcp_manager(ctx)
-    if mgr is None:
-        return "ERROR: MCP manager unavailable"
-    server = args.get("server")
-    if not server:
-        return "ERROR: mcp_list_resources requires 'server'"
-    try:
-        items = mgr.list_resources(server)
-    except Exception as e:
-        return f"ERROR: {e}"
-    if not items:
-        return f"(server '{server}' exposes no resources)"
+@_mcp_tool
+def t_mcp_list_resources(server: Any, args: dict, ctx: ToolContext) -> str:
+    resources = server.list_resources(stopping=stop_requested(ctx))
+    if not resources:
+        return f"(no resources: {server.name} has none)"
     lines = []
-    for r in items[:60]:
-        uri = r.get("uri", "?")
-        name = r.get("name") or ""
-        mime = r.get("mimeType") or ""
-        lines.append(f"  - {uri}  {name}  [{mime}]".rstrip())
-    return "\n".join(lines)
+    for one in resources:
+        name, kind = one.get("title") or one.get("name") or "", one.get("mimeType") or ""
+        lines.append(f"- {one.get('uri') or one.get('uriTemplate')}  {name}  {kind}".rstrip())
+    return _truncate("\n".join(lines))
 
 
-def t_mcp_read_resource(args: dict, ctx: ToolContext) -> str:
-    mgr = _mcp_manager(ctx)
-    if mgr is None:
-        return "ERROR: MCP manager unavailable"
-    server = args.get("server")
-    uri = args.get("uri")
-    if not server or not uri:
-        return "ERROR: mcp_read_resource requires 'server' and 'uri'"
-    try:
-        res = mgr.read_resource(server, uri)
-    except Exception as e:
-        return f"ERROR: {e}"
-    contents = res.get("contents") or []
-    parts: list[str] = []
-    for c in contents:
-        if not isinstance(c, dict):
-            continue
-        if "text" in c:
-            parts.append(c["text"])
-        elif "blob" in c:
-            parts.append(f"[binary blob: {len(c['blob'])} chars b64]")
-    return _truncate("\n".join(parts) if parts else "(empty resource)")
+@_mcp_tool
+def t_mcp_read_resource(server: Any, args: dict, ctx: ToolContext) -> str:
+    from .mcp_text import read_contents
+
+    if not (uri := args.get("uri")):
+        return "ERROR: missing argument 'uri': which resource? mcp_list_resources names them"
+    result = server.read_resource(str(uri), stopping=stop_requested(ctx))
+    said, pictures = read_contents(result.get("contents"))
+    ctx.pending_images += pictures
+    return _truncate(said or "(empty resource)")
 
 
-def t_mcp_restart(args: dict, ctx: ToolContext) -> str:
+@_mcp_tool
+def t_mcp_restart(server: Any, args: dict, ctx: ToolContext) -> str:
     """Stop and re-spawn one configured MCP server. Handy after editing its
     environment or upgrading the server binary."""
-    mgr = _mcp_manager(ctx)
-    if mgr is None:
-        return "ERROR: MCP manager unavailable"
-    name = args.get("name") or args.get("server")
-    if not name:
-        return "ERROR: missing argument 'name'"
-    if not ctx.confirm("restart MCP server", str(name)):
+    if not ctx.confirm("restart MCP server", server.name):
         return "ERROR: user denied"
-    try:
-        srv = mgr.get(str(name), start=False)
-        srv.stop()
-        srv.start()
-    except Exception as e:
-        return f"ERROR: {e}"
-    return f"OK: restarted MCP server '{name}'"
+    server.stop()
+    server.start(stop_requested(ctx))
+    return f"OK: restarted {server.name}"
 
 
 # ============================================================================
@@ -3515,7 +3655,7 @@ def t_config_get(args: dict, ctx: ToolContext) -> str:
     engine = getattr(ctx, "engine", None)
     if engine is None or engine.config is None:
         return "ERROR: config not available"
-    from .config import get_value
+    from .config import get_value, redact_secrets
 
     key = args["key"]
     if key == "model":
@@ -3526,13 +3666,11 @@ def t_config_get(args: dict, ctx: ToolContext) -> str:
         active = getattr(state, "active_model_spec", None) or getattr(engine, "model", None)
         if active:
             return f"model = {active}"
-    v = get_value(engine.config, key, None)
+    # Without the keys, and by what each value is: only the name that was asked for used to count,
+    # so "github.token" was masked, and "github" had the token in it.
+    v = get_value(redact_secrets(engine.config), key, None)
     if v is None:
         return f"(unset: {key})"
-    # Redact obvious secrets
-    if "token" in key.lower() or "secret" in key.lower() or "key" in key.lower():
-        s = str(v)
-        v = s[:4] + "…" + s[-4:] if len(s) > 8 else "••••"
     return f"{key} = {v}"
 
 
@@ -4443,7 +4581,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_connection_create",
-            "description": "Connect an iCalendar feed or CalDAV calendar. Credentials remain local. Ask the user for approval before creating it.",
+            "description": "Connect the user's calendar. kind ical: the secret iCal address of a Google or Outlook calendar, only read. kind caldav: an account with a password, like iCloud (caldav.icloud.com), Fastmail or Nextcloud, both ways; most want an app password.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4454,9 +4592,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "password": {"type": "string"},
                     "direction": {"type": "string", "enum": ["pull", "push", "both"]},
                     "auto_sync": {"type": "boolean"},
-                    "sync_interval": {"type": "integer"},
+                    "sync_interval": {"type": "integer", "description": "seconds"},
                 },
-                "required": ["name", "url"],
+                "required": ["url"],
             },
         },
     },
@@ -4464,7 +4602,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_connection_list",
-            "description": "List calendar connections and their last sync state without exposing credentials.",
+            "description": "List the connected calendars, when each was last read, and what is wrong with it.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -4472,10 +4610,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_connection_sync",
-            "description": "Synchronize one calendar connection now.",
+            "description": "Read a connected calendar again now, instead of at its next turn.",
             "parameters": {
                 "type": "object",
-                "properties": {"id": {"type": "string"}},
+                "properties": {"id": {"type": "string", "description": "its id or its name"}},
                 "required": ["id"],
             },
         },
@@ -4484,12 +4622,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_connection_delete",
-            "description": "Delete a calendar connection, optionally removing its imported events.",
+            "description": "Disconnect a calendar. Its events go away here, the calendar itself is not touched.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "id": {"type": "string"},
-                    "remove_imported_events": {"type": "boolean"},
+                    "id": {"type": "string", "description": "its id or its name"},
+                    "remove_imported_events": {
+                        "type": "boolean",
+                        "description": "false keeps copies of its events",
+                    },
                 },
                 "required": ["id"],
             },
@@ -4590,21 +4731,29 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "email_connection_create",
-            "description": "Connect an email inbox over IMAP. Credentials remain local and sync fetches headers only.",
+            "description": (
+                "Connect the user's mailbox (IMAP), so that inbox_list shows their unread mail: who "
+                "wrote, when and about what, not the text. Needs their e-mail address and a "
+                "password. Gmail, iCloud and Yahoo want an app password, made on their website. "
+                "Outlook.com and Hotmail can't be connected."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string"},
-                    "host": {"type": "string"},
-                    "port": {"type": "integer"},
-                    "username": {"type": "string"},
+                    "username": {"type": "string", "description": "The e-mail address."},
                     "password": {"type": "string"},
-                    "use_ssl": {"type": "boolean"},
-                    "folder": {"type": "string"},
+                    "host": {
+                        "type": "string",
+                        "description": "The IMAP server. Found by the address, so only when the "
+                        "user names one.",
+                    },
+                    "port": {"type": "integer"},
+                    "name": {"type": "string", "description": "What to call it here."},
+                    "folder": {"type": "string", "description": "INBOX unless said otherwise."},
                     "auto_sync": {"type": "boolean"},
-                    "sync_interval": {"type": "integer"},
+                    "sync_interval": {"type": "integer", "description": "In seconds."},
                 },
-                "required": ["name", "host", "username"],
+                "required": ["username", "password"],
             },
         },
     },
@@ -4612,7 +4761,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "email_connection_list",
-            "description": "List email connections and sync state without exposing credentials.",
+            "description": "The mailboxes that are connected: their ids, how many mails are unread, and whether they can be read.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -4620,10 +4769,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "email_connection_sync",
-            "description": "Synchronize unread email headers from one IMAP connection now.",
+            "description": "Look into a connected mailbox now. It is done every 15 minutes by itself.",
             "parameters": {
                 "type": "object",
-                "properties": {"id": {"type": "string"}},
+                "properties": {"id": {"type": "string", "description": "Its id or its name."}},
                 "required": ["id"],
             },
         },
@@ -4632,12 +4781,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "email_connection_delete",
-            "description": "Delete an email connection, optionally removing its imported inbox items.",
+            "description": "Disconnect a mailbox. Its mails leave the inbox here; the mailbox itself isn't touched.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "id": {"type": "string"},
-                    "remove_items": {"type": "boolean"},
+                    "id": {"type": "string", "description": "Its id or its name."},
+                    "remove_items": {
+                        "type": "boolean",
+                        "description": "false keeps its mails in the inbox here.",
+                    },
                 },
                 "required": ["id"],
             },
@@ -4713,7 +4865,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "mcp_list_servers",
-            "description": "List configured MCP servers (Notion, Google Drive, Slack, etc.).",
+            "description": "The connected services (MCP servers) and how each one is doing.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -4721,10 +4873,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "mcp_list_tools",
-            "description": "List the tools an MCP server exposes.",
+            "description": "The tools of an MCP server, with what each one takes. Look here before mcp_call.",
             "parameters": {
                 "type": "object",
-                "properties": {"server": {"type": "string"}},
+                "properties": {
+                    "server": {"type": "string"},
+                    "query": {
+                        "type": "string",
+                        "description": "Only the tools with one of these words, or the one of this name.",
+                    },
+                },
                 "required": ["server"],
             },
         },
@@ -4733,13 +4891,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "mcp_call",
-            "description": "Call a tool on an MCP server. Asks for approval.",
+            "description": "Call a tool of an MCP server. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "server": {"type": "string"},
                     "tool": {"type": "string"},
-                    "arguments": {"type": "object"},
+                    "arguments": {
+                        "type": "object",
+                        "description": "What the tool takes, as mcp_list_tools says.",
+                    },
                 },
                 "required": ["server", "tool"],
             },
@@ -5780,6 +5941,9 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "end_line": ("end", "line_end"),
     "pattern": ("query", "regex", "name", "glob"),
     "command": ("cmd",),
+    "server": ("server_name", "mcp_server", "mcp"),
+    "tool": ("name", "tool_name", "function", "method"),
+    "arguments": ("args", "parameters", "params", "input", "inputs"),
     "url": ("address", "link", "uri", "href", "page_url", "website"),
     "query": ("q", "search_query", "search_term", "search", "keywords", "question"),
     "part": ("page", "part_number"),
@@ -5822,8 +5986,28 @@ def tidy_arguments(name: str, args: dict) -> dict:
     Every one of those was an error, or worse: "false" counts as true, so an edit meant for one
     place was made everywhere. Only what can mean one thing is changed.
     """
-    schema = _argument_schemas().get(canonical_name(name), {})
-    return _tidy(args, schema) if args and isinstance(args, dict) else args
+    if not args or not isinstance(args, dict):
+        return args
+    name = canonical_name(name)
+    tidy = _tidy(args, _argument_schemas().get(name, {}))
+    return _tidy_mcp_call(tidy) if name == "mcp_call" else tidy
+
+
+def _tidy_mcp_call(args: dict) -> dict:
+    """A call to a connected tool, with all that is meant for it under `arguments`.
+
+    Models put it beside the name of the tool, and the server got none of it. A rule for a server
+    or a tool goes by the names as they are here.
+    """
+    told = {key: value for key, value in args.items() if key in ("server", "tool", "arguments")}
+    for key in ("server", "tool"):
+        if isinstance(told.get(key), str):
+            told[key] = told[key].strip()
+    beside = {key: value for key, value in args.items() if key not in told}
+    given = told.get("arguments") or {}
+    if not told.get("tool") or not isinstance(given, dict):
+        return args  # it is answered with what is missing
+    return {**told, "arguments": {**beside, **given}}
 
 
 def _join_times(tidy: dict, takes: dict) -> None:

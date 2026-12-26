@@ -123,11 +123,11 @@ def test_settings_say_where_the_update_stands_after_remind_me_later(pg):
     update_is(pg, "available", later=True)
     pg.evaluate("openSettings('about')")
     row = pg.locator("#cu-settings")
-    sync_api.expect(row).to_contain_text("0.8.0 is available")
+    sync_api.expect(row).to_contain_text("Version 0.8.0 is available")
     pg.click("#cu-settings-btn")
     assert called(pg)[-1] == ["install_update"]
     update_is(pg, "downloading", done=5, total=100)
-    sync_api.expect(row).to_contain_text("downloading 0.8.0")
+    sync_api.expect(row).to_contain_text("Downloading version 0.8.0")
     pg.click("#cu-settings-btn:has-text('Cancel')")
     assert called(pg) == [["cancel_update"]]
 

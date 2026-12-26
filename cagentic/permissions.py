@@ -41,9 +41,10 @@ import re
 import shutil
 import subprocess
 import time
+from collections.abc import Iterable
 from dataclasses import replace
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from .state import AppState
 
@@ -1146,7 +1147,36 @@ def _in_words(name: str, args: dict) -> dict:
         return args
 
 
-def describe_request(name: str, args: dict) -> str:
+def _mcp_request(args: dict, state: AppState | None) -> str:
+    """A call to a connected tool: which one, what its server says it does, and what is sent there.
+
+    It was a line of JSON under two names, for something that can delete a page or write to a
+    colleague.
+    """
+    server, tool = str(args.get("server") or "?"), str(args.get("tool") or "?")
+    lines = [f"{tool} in {server}"]
+    about = getattr(getattr(state, "mcp", None), "about", None)
+    if about is not None and (said := about(server, tool)):
+        lines.append(f"What {server} says it does: {said}")
+    given = args.get("arguments")
+    if isinstance(given, dict) and given:
+        # What is empty too: an empty text can be what empties a page.
+        lines += ["", *_lines({k: '""' if v == "" else v for k, v in given.items()}.items())]
+    return "\n".join(lines)
+
+
+def _lines(items: Iterable[tuple[str, Any]]) -> list[str]:
+    lines = []
+    for key, value in items:
+        if _SECRET_ARG.search(str(key)):
+            value = "••••"
+        elif not isinstance(value, str):
+            value = json.dumps(value, ensure_ascii=False, default=str)
+        lines.append(f"{str(key).replace('_', ' ')}: {value}")
+    return lines
+
+
+def describe_request(name: str, args: dict, state: AppState | None = None) -> str:
     """Everything the call would do, in full, for an approval prompt.
 
     The one-line summary stops at 77 characters and is empty for a dozen tools,
@@ -1157,23 +1187,17 @@ def describe_request(name: str, args: dict) -> str:
         text = str(args.get("command") or "")
     elif name == "exit_plan_mode":
         text = str(args.get("plan") or "")
+    elif name == "mcp_call":
+        text = _mcp_request(args, state)
     else:
         if name in ("agent_call", "agent_call_async") and args.get("prompt"):
             # A name for the job and a narrower set of tools give nobody more to decide.
             args = {k: v for k, v in args.items() if k not in ("title", "tools")}
-        lines = []
-        for key, value in _in_words(name, args).items():
-            if value in (None, "", [], {}):
-                continue
-            if _SECRET_ARG.search(str(key)):
-                value = "••••"
-            elif not isinstance(value, str):
-                value = json.dumps(value, ensure_ascii=False, default=str)
-            lines.append((str(key), value))
-        if len(lines) == 1 and lines[0][0] in _SAYS_IT_ALL:
-            text = lines[0][1]
-        else:
-            text = "\n".join(f"{key.replace('_', ' ')}: {value}" for key, value in lines)
+        said = {k: v for k, v in _in_words(name, args).items() if v not in (None, "", [], {})}
+        key = next(iter(said), "")
+        text = "\n".join(_lines(said.items()))
+        if len(said) == 1 and key in _SAYS_IT_ALL:
+            text = text.partition(": ")[2]
     text = _INVISIBLE.sub(lambda m: f"\\u{ord(m.group()):04x}", text).strip()
     if len(text) > REQUEST_MAX_CHARS:
         keep = REQUEST_MAX_CHARS // 2
@@ -1333,7 +1357,7 @@ def terminal_resolver(name: str, args: dict, state: AppState) -> str:
     # the biggest trust gap in the REPL. As much of it as leaves the question on the screen.
     rows = shutil.get_terminal_size((80, 24)).lines
     patch = describe_change(name, args, state, max_lines=min(PREVIEW_MAX_LINES, max(8, rows - 10)))
-    request = "" if patch else describe_request(name, args)
+    request = "" if patch else describe_request(name, args, state)
     if patch:
         print(patch)
     elif planned and request:

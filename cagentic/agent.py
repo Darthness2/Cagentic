@@ -86,7 +86,8 @@ class Agent:
             def _watch(state, key, val):
                 if key == "tools_enabled" and val is False:
                     try:
-                        on_tools_disabled(self)
+                        # A chat in the app has a state and a model of its own.
+                        on_tools_disabled(state.active_model_spec or self.model)
                     except Exception:
                         pass
 
@@ -599,7 +600,7 @@ def render_event(event: Message, rs: _RenderState) -> None:
         # draw a meter from it.
         pass
     elif k == "warn":
-        ui.warn(d["text"])
+        ui.warn(" ".join(filter(None, (d["text"], d.get("hint")))))
     elif k == "error":
         rs.failed = True
         ui.error(d["text"])

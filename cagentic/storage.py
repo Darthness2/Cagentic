@@ -211,6 +211,45 @@ def edit(
             db.execute(_UPSERT, (namespace, name, payload, updated_at))
 
 
+def amend(namespace: str, key: str, fields: dict, *, forget: tuple[str, ...] = ()) -> dict | None:
+    """Set some fields of a record and leave the others to whoever else changes them. None when it is
+    not there any more: what was still working on it wrote it back, and it had been deleted."""
+    after: list[dict] = []
+
+    def change(stored: str | None) -> list[tuple[str, str, float]]:
+        after.clear()
+        if stored is None:
+            return []
+        now = time.time()
+        item = {**json.loads(stored), **fields, "updated_at": now}
+        for name in forget:
+            item.pop(name, None)
+        after.append(item)
+        return [(key, json.dumps(item, ensure_ascii=False), now)]
+
+    edit(namespace, key, change)
+    return after[0] if after else None
+
+
+@_survives_damage
+def edit_all(
+    namespace: str,
+    change: Callable[[dict[str, str]], tuple[Iterable[tuple[str, str, float]], Iterable[str]]],
+) -> None:
+    """`edit` for everything in a namespace: *change* gets each stored text by its key, and returns
+    the rows to write and the keys to delete."""
+    with _LOCK, _connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        rows = db.execute(
+            "SELECT key, payload FROM objects WHERE namespace=?", (namespace,)
+        ).fetchall()
+        written, gone = change({str(key): str(payload) for key, payload in rows})
+        db.executemany(_UPSERT, [(namespace, *row) for row in written])
+        db.executemany(
+            "DELETE FROM objects WHERE namespace=? AND key=?", [(namespace, key) for key in gone]
+        )
+
+
 @_survives_damage
 def text(namespace: str, key: str) -> str | None:
     """One record exactly as it is stored."""

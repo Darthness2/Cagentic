@@ -224,46 +224,37 @@ When you launch Cagentic, overdue reminders are surfaced in the greeting so they
 
 ## Configuring MCP servers
 
-[Model Context Protocol](https://modelcontextprotocol.io/) servers let Cagentic talk to outside services. Add them under `mcp.servers` in `~/.config/cagentic/config.json`:
+[Model Context Protocol](https://modelcontextprotocol.io/) servers let Cagentic talk to outside services. A server's own page usually shows a block that starts with `"mcpServers"`, for Claude Desktop, Cursor or VS Code. Paste it into **Settings > Tools > MCP servers** in the app, with your own key in it. Settings also shows how each server is doing, and has its switch.
+
+Or put the block into `~/.config/cagentic/config.json` as it is (on Windows: `%USERPROFILE%\.config\cagentic\config.json`). It counts at once, without a restart:
 
 ```json
 {
-  "mcp": {
-    "servers": {
-      "notion": {
-        "command": ["npx", "-y", "@notionhq/notion-mcp-server"],
-        "env": {"NOTION_TOKEN": "secret_xxxxxxxxxxxx"},
-        "enabled": true
-      },
-      "gdrive": {
-        "command": ["npx", "-y", "@modelcontextprotocol/server-gdrive"],
-        "env": {},
-        "enabled": true
-      },
-      "slack": {
-        "command": ["npx", "-y", "@modelcontextprotocol/server-slack"],
-        "env": {
-          "SLACK_BOT_TOKEN": "xoxb-...",
-          "SLACK_TEAM_ID": "T..."
-        },
-        "enabled": true
-      }
+  "mcpServers": {
+    "notion": {
+      "command": "npx",
+      "args": ["-y", "@notionhq/notion-mcp-server"],
+      "env": {"NOTION_TOKEN": "secret_xxxxxxxxxxxx"}
+    },
+    "hosted": {
+      "url": "https://example.com/mcp",
+      "headers": {"Authorization": "Bearer ..."}
     }
   }
 }
 ```
 
-Then in the REPL:
+Servers can also stand under `mcp.servers`, where older versions had them. `"enabled": false` or `"disabled": true` switches one off, and `${NAME}` takes a value from the environment.
+
+Then ask for something the server can do, or look at it first:
 
 ```
-› /mcp                          # list configured servers
-› /mcp notion                   # list the tools notion exposes
+› /mcp                          # the servers and how each one is doing
+› /mcp notion                   # start notion and list its tools
 › summarize the last 5 docs I touched in google drive
-  → Listed MCP tools  gdrive
-  → Called a connected service  gdrive/search …
 ```
 
-Cagentic launches each server as a subprocess on first use and keeps a long-lived JSON-RPC connection going. Tokens in `env` are redacted when `/config` prints them.
+A server starts when it is first needed. With `npx` or `uvx` in front, the first start downloads it, which can take a few minutes. Every call to a tool asks first, with what will be sent. Only add servers you trust: each one is a program that runs on your computer, or a service that gets what is sent to it. `/config` and the model see that a server is set up, never its keys.
 
 ## Slash commands
 
@@ -289,8 +280,8 @@ Cagentic launches each server as a subprocess on first use and keeps a long-live
 ### MCP, browser & web
 | | |
 |---|---|
-| `/mcp` | list configured MCP servers |
-| `/mcp <server>` | list tools on that server |
+| `/mcp` | the MCP servers and how each one is doing |
+| `/mcp <server>` | start that server and list its tools |
 | `/browser` | Chrome extension status + setup steps |
 | `/token` | pair a phone with the desktop app (`/token off` to cancel) |
 

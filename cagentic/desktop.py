@@ -32,6 +32,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import errno
+import functools
 import io
 import json
 import logging
@@ -167,6 +168,14 @@ def _is_a_service(host: str) -> bool:
     return usual and any(Path(folder, "ollama.service").exists() for folder in _SERVICE_FOLDERS)
 
 
+# What Ollama's Mac app makes at its first start, with the password of whoever sits there. It starts
+# no server before that is answered.
+_MAC_LINK = "/usr/local/bin/ollama"
+_MAC_APP = Path("/Applications/Ollama.app")
+# Where Homebrew puts it. An app that was opened from the Dock has neither on its PATH.
+_MAC_FOLDERS = "/opt/homebrew/bin:/usr/local/bin"
+
+
 def ollama_launch_command() -> list[str] | None:
     """How to start an installed-but-idle Ollama, or None if it isn't installed.
 
@@ -182,9 +191,13 @@ def ollama_launch_command() -> list[str] | None:
         if local and app.is_file():
             return [str(app), "hidden", "--fast-startup"]
     elif sys.platform == "darwin":
-        if Path("/Applications/Ollama.app").is_dir():
-            return ["open", "-g", "-j", "-a", "Ollama", "--args", "--fast-startup"]
+        if _MAC_APP.is_dir():
+            # By its path: "Unable to find application named 'Ollama'" was the answer to its name
+            # on a Mac that had only just got it.
+            return ["open", "-g", "-j", "-a", str(_MAC_APP), "--args", "--fast-startup"]
     binary = shutil.which("ollama")
+    if binary is None and sys.platform == "darwin":
+        binary = shutil.which("ollama", path=_MAC_FOLDERS)
     return [binary, "serve"] if binary else None
 
 
@@ -223,6 +236,8 @@ def start_ollama(command: list[str], host: str = "") -> Any:
         "close_fds": True,
         "env": env,
     }
+    if command[0] == "open":  # a Mac's, which ends at once and says why when it couldn't
+        kwargs["stderr"] = subprocess.PIPE
     if sys.platform == "win32":
         flags = 0
         for name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
@@ -314,9 +329,16 @@ def _bring_up(client: Any) -> str:
         if state == "running":
             return ""
         if ended and state == "stopped":
+            said = getattr(process, "stderr", None)
+            _log.warning("starting Ollama ended with %s: %s", ended, said.read() if said else "")
             return "Ollama was started but stopped again. Open it yourself to see what it says."
     if service and state == "stopped":
         return _not_running(client.host)
+    if process and sys.platform == "darwin" and not os.path.lexists(_MAC_LINK):
+        return (
+            "Ollama was started, but it doesn't answer. It may be waiting for your Mac's password, "
+            "which it asks for once. Enter it there, then try again."
+        )
     did = "was started, but it" if process else "is running, but it"
     return f"Ollama {did} doesn't answer. Restart it, then try again."
 
@@ -910,6 +932,7 @@ class DesktopApp:
         self._loaded = threading.Event()
         self._screen = ""  # what the start screen shows, or will once it is loaded
         self._skipped = False  # open without Ollama: the person said so
+        self._for_a_key = False  # "Use ChatGPT or Claude instead" is what that button said
         self._runtime: threading.Thread | None = None
         self._runtime_code: int | None = None
         self._geometry: dict[str, int] = {}
@@ -997,6 +1020,8 @@ class DesktopApp:
     def skip_setup(self) -> None:
         """Open the app as it is. Ollama can be installed or started later, from in there."""
         self._skipped = True
+        # The other screen, which has a title of its own, says "Open Cagentic anyway".
+        self._for_a_key = "title" not in json.loads(self._screen or "{}")
         self._retry.set()
 
     def set_theme(self, theme: str) -> None:
@@ -1285,10 +1310,13 @@ class DesktopApp:
             self._quit_now()
 
     def _lost_by_quitting(self) -> str:
-        """The gateway's sentences about the downloads a quit would throw away and the work in the
-        background that it would end, or "" for nothing."""
-        said = [self._warning("quit_warning"), self._warning("background_warning")]
-        return " ".join(filter(None, said))
+        """The gateway's sentences about what a quit would throw away or end, or "" for nothing."""
+        return " ".join(filter(None, self._what_quitting_ends()))
+
+    def _what_quitting_ends(self) -> list[str]:
+        """Downloads first, then the replies being written, then the work in the background."""
+        which = ("quit_warning", "replies_warning", "background_warning")
+        return [self._warning(name) for name in which]
 
     def _warning(self, which: str) -> str:
         warning = getattr(self.gateway, which, None)
@@ -1310,11 +1338,12 @@ class DesktopApp:
         asked = False
         self._answered.clear()
         try:
-            while (lost := self._lost_by_quitting()) and not self._stop.is_set():
+            while any(ends := self._what_quitting_ends()) and not self._stop.is_set():
                 if not asked:
                     self.bring_forward()
                     asked = True
-                no = "Keep downloading" if "downloading" in lost else "Not now"
+                lost = " ".join(filter(None, ends))
+                no = "Keep downloading" if ends[0] else "Not now"
                 question = {"title": title, "message": lost, "yes": yes, "no": no}
                 if not self._ask_page(question):
                     return self._ask_in_a_box(title, f"{lost}\n\n{yes}?")
@@ -1589,6 +1618,8 @@ class DesktopApp:
         # 127.0.0.1 rather than the gateway's own localhost URL: on Windows "localhost" can try
         # ::1 first, and the gateway binds IPv4 — a second of nothing on every launch.
         url = f"http://127.0.0.1:{gateway.port}/?shell=desktop"
+        if self._for_a_key:
+            url += "&open=keys"
         # The webview may still be coming up. An address given to it before it has its first page
         # would race with that one.
         self._wait(self._loaded, 15.0)
@@ -1668,6 +1699,10 @@ class DesktopApp:
         self.bring_forward()
         self._run_js("lookAtNotices().then(openNotices)")
 
+    def open_chat(self, chat_id: str) -> None:
+        self.bring_forward()
+        self._run_js(f"loadChat({json.dumps(chat_id)})")
+
     def _watch_prompts(self, gateway: Any) -> None:
         """Say it when an approval or a question waits in a window that nobody is looking at.
 
@@ -1680,7 +1715,8 @@ class DesktopApp:
             new = [waiting[prompt] for prompt in waiting if prompt not in known]
             known = set(waiting)
             if new and gateway.proactive_monitor.desktop_notifications and not self.in_front():
-                self.announce(new[:1], clicked=self.bring_forward)
+                # The window can show another chat than the one that waits.
+                self.announce(new[:1], clicked=functools.partial(self.open_chat, new[0]["chat"]))
 
     def _keep_awake(self, gateway: Any) -> None:
         """Keep Windows from sending the computer to sleep while Cagentic works.

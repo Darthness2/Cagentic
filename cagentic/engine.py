@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Generator, Iterator, Literal, NamedTuple
 
-from . import hang_up, hooks, learn, permissions, reasoning, text_files, tuning, ui
+from . import hang_up, hooks, learn, mcp_config, permissions, reasoning, text_files, tuning, ui
 from .background import BackgroundExecutor
 from .background import message as background_message
 from .config import set_model_capability
@@ -30,6 +30,7 @@ from .ollama_client import (
     OllamaError,
     ToolsUnsupportedError,
 )
+from .openai_client import CloudError
 from .permissions import (
     CONCURRENT_SAFE,
     EDIT_TOOLS,
@@ -71,8 +72,8 @@ from .tools import (
     _all_tools,
     active_groups,
     all_tool_schemas,
+    call_problem,
     canonical_name,
-    change_problem,
     dispatch,
     tidy_arguments,
 )
@@ -123,11 +124,17 @@ SMALL_WINDOW_GROUPS = frozenset({"files", "web", "shell", "memory", "interaction
 MAX_REFUSALS = 2
 SENT_IN_PART = (
     "Your message is longer than this model can read at once, so it only gets the beginning and "
-    "the end. Send it in parts, or give the model a longer context length, to have all of it read."
+    "the end. To have all of it read, send it in parts, raise the context length, or pick a model "
+    "that can read more."
 )
 TOO_LONG = (
     "This chat is too long for this model, even with the older messages summed up. Give the model "
     "a longer context length, or start a new chat."
+)
+# The same for a model that already reads as much as it can: a longer length doesn't help there.
+TOO_LONG_AS_IT_IS = (
+    "This chat is too long for this model, even with the older messages summed up. Start a new "
+    "chat, or pick a model that can read more."
 )
 # The parts of a usage record that add up to the whole request, whether it was read or cached.
 _PROMPT_COUNTS = ("input", "cache_read", "cache_write")
@@ -237,7 +244,7 @@ class _Reply:
 
 
 def _reply_end(stop_reason: Any, truncated: Any) -> str:
-    if stop_reason in ("length", "max_tokens"):
+    if stop_reason in ("length", "max_tokens", "model_context_window_exceeded"):
         return "length"
     return "cut" if truncated else ""
 
@@ -782,7 +789,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # MCP
     (
         "mcp",
-        "- **MCP** (mcp_list_servers, mcp_list_tools, mcp_call, mcp_list_resources,\n  mcp_read_resource): bridges to Notion, Google Drive, Slack, etc. If a\n  request needs one of those, run mcp_list_servers first to see what's\n  configured, then mcp_list_tools to discover the right call, then mcp_call.",
+        "- **MCP** (mcp_list_tools, mcp_call, mcp_list_resources, mcp_read_resource): other\n  services, each behind a server. {servers}",
     ),
     # Browser
     (
@@ -917,7 +924,21 @@ def _coding_section(groups: set[str]) -> str:
     return _CODING_WORKFLOW if {"files", "coding"} & groups else ""
 
 
-def _tool_sections(groups: set[str], user_name: str) -> str:
+def _about_servers(names: list[str], user_name: str) -> str:
+    """What the prompt says about MCP. It named Notion and Slack to everybody, and a model that
+    believed it went looking for them, or promised them."""
+    if names:
+        return (
+            f"Set up: {', '.join(names)}. For something\n  one of them can do, see with "
+            "mcp_list_tools what it takes, then use mcp_call."
+        )
+    return (
+        f"None is set up. If {user_name}\n  asks for one, such as Notion or Slack, say that it can "
+        "be added (Settings >\n  Tools > MCP servers in the app, /mcp in the terminal)."
+    )
+
+
+def _tool_sections(groups: set[str], user_name: str, servers: str = "") -> str:
     """Describe only the tools the model actually has this turn.
 
     The prompt used to list every tool group unconditionally — roughly a
@@ -932,7 +953,7 @@ def _tool_sections(groups: set[str], user_name: str) -> str:
     for group, text in _TOOL_SECTIONS:
         if group in groups and text not in seen:
             seen.add(text)
-            out.append(text.format(user_name=user_name))
+            out.append(text.format(user_name=user_name, servers=servers))
     return "\n".join(out)
 
 
@@ -1113,10 +1134,12 @@ def fetch_system_prompt_parts(
             "- For ambiguous requests, ask ONE specific clarifying question rather than\n"
             "  guessing.\n"
         )
-    can = [what for group, what in _ABILITIES if group in groups]
+    entries = mcp_config.servers_in(config or {})
+    servers = [name for name, entry in entries.items() if mcp_config.switched_on(entry)]
+    can = [what for group, what in _ABILITIES if group in groups and (servers or group != "mcp")]
     can.append("drafting messages, planning the day and answering questions")
     abilities = ", ".join(can[:-1]) + (", and " if can[1:] else "") + can[-1]
-    tool_sections = _tool_sections(groups, user_name)
+    tool_sections = _tool_sections(groups, user_name, _about_servers(servers, user_name))
     coding_workflow = _coding_section(groups)
     skills = ""
     if "system" in groups:
@@ -1368,20 +1391,23 @@ def event_payload(event: "Message") -> dict:
     return payload
 
 
-def normalize_messages_for_api(messages: list[dict]) -> list[dict]:
-    """The chat as a request: the part the model still sees, in a shape every model accepts.
+def normalize_messages_for_api(
+    messages: list[dict], model: str = "", old_thoughts: bool = False
+) -> list[dict]:
+    """The chat as a request: the part *model* still sees, in a shape every model accepts.
 
     All of it on copies. Merging and dropping used to be done to the chat itself, so two
     messages sent while a model wouldn't load became one bubble, and Edit and Delete then
     acted on the wrong message.
     """
     keep_keys = {"role", "tool_calls", "name", "tool_call_id"}
-    shown = view(messages)
+    shown = view(messages, model)
     # A model that is part-way through a request (it called a tool) picks up where its reasoning
     # left off. For an answered request the reasoning is spent: chat templates drop it, and
     # sending it anyway fills a small window with thoughts about old questions. A client whose
-    # provider has no field for it leaves it out.
-    request = max((i for i, m in enumerate(shown) if m.get("role") == "user"), default=-1)
+    # provider has no field for it leaves it out, and one that must have all of it says so.
+    asked = (i for i, m in enumerate(shown) if m.get("role") == "user" and not old_thoughts)
+    request = max(asked, default=-1)
     out: list[dict] = []
     for i, m in enumerate(shown):
         cleaned = {k: v for k, v in m.items() if k in keep_keys}
@@ -1654,7 +1680,8 @@ class StreamingToolExecutor:
         def ask(name: str, args: dict, state: AppState) -> str:
             # Nobody should be asked about a change that can't be made. They approved an edit
             # that came without a diff, and then read that its text wasn't in the file.
-            if problem := change_problem(name, args, ToolContext(state.workspace, state=state)):
+            ctx = ToolContext(state.workspace, state=state, engine=self.engine)
+            if problem := call_problem(name, args, ctx):
                 impossible.append(problem)
                 return "no"
             return self._waiting(self.resolver)(name, args, state)
@@ -1775,8 +1802,11 @@ class QueryEngine:
         permission_resolver: Resolver | None = None,
         stream: bool = True,
         compact_schemas: bool = True,
+        beside: QueryEngine | None = None,
         sent_from: list[dict] | None = None,
     ) -> None:
+        """*beside* is another chat's engine in the same app. What was started in the background
+        there and what was found out about the models is this one's as well."""
         self.client = client
         self.state = state
         self.model = model
@@ -1787,20 +1817,23 @@ class QueryEngine:
         self.stream = stream
         self.permission_resolver: Resolver = permission_resolver or auto_deny_resolver
         self._dry_run_storage: Any = None
-        if state.dry_run:
+        from .teams import TeamRegistry
+
+        if beside is not None:
+            self._dry_run_storage = beside._dry_run_storage
+            self.task_graph: TaskGraph = beside.task_graph
+            self.background: BackgroundExecutor = beside.background
+            self.teams: TeamRegistry = beside.teams
+        elif state.dry_run:
             self._dry_run_storage = tempfile.TemporaryDirectory(prefix="cagentic-dry-run-")
             dry_run_root = Path(self._dry_run_storage.name)
             self.task_graph = TaskGraph(dry_run_root / "tasks")
+            self.background = BackgroundExecutor()
+            self.teams = TeamRegistry(dry_run_root / "teams")
         else:
             self.task_graph = TaskGraph()
-        self.background = BackgroundExecutor()
-        from .teams import TeamRegistry
-
-        self.teams = (
-            TeamRegistry(Path(self._dry_run_storage.name) / "teams")
-            if self._dry_run_storage is not None
-            else TeamRegistry()
-        )
+            self.background = BackgroundExecutor()
+            self.teams = TeamRegistry()
         self.executor = StreamingToolExecutor(
             state,
             self.permission_resolver,
@@ -1831,6 +1864,10 @@ class QueryEngine:
         self._own_window: dict[str, tuple[int, float]] = {}
         self._refused_window: dict[str, tuple[int, int]] = {}
         self._token_scale: dict[str, float] = {}
+        self._sight: dict[tuple[str, str], bool] = {}  # see sees_pictures
+        if beside is not None:
+            self._own_window, self._refused_window = beside._own_window, beside._refused_window
+            self._token_scale, self._sight = beside._token_scale, beside._sight
         # Sections of the prompt as this chat first had them; see `_as_the_chat_began`.
         self._sections: dict[str, tuple[dict[str, str], str]] = {}
         self.messages: list[dict] = [{"role": "system", "content": self._system_content()}]
@@ -1866,7 +1903,7 @@ class QueryEngine:
         # What this turn's requests go over, so that a stop ends the one that is open.
         self._call = hang_up.Call()
         self._partial = _PartialReply()
-        self._turn_open = False
+        self._turn_open = self._declined = False
         self._plan_shown_this_turn = False
         self._nudge = ""
         self._usage = dict(_NO_USAGE)
@@ -1878,7 +1915,6 @@ class QueryEngine:
         self._warned_window = 0
         self._told_cut: list[str] = []
         self._said_in_part = False
-        self._sight: dict[tuple[str, str], bool] = {}  # see sees_pictures
 
     def history(self) -> list[dict]:
         """What the model has been told and by whom, for the permission gate.
@@ -2025,7 +2061,7 @@ class QueryEngine:
 
         # A copy: the gateway asks from another thread while a turn may be appending.
         parts = {"instructions": 0, "tools": 0, "conversation": 0, "results": 0}
-        for message in normalize_messages_for_api(list(self.messages)):
+        for message in normalize_messages_for_api(list(self.messages), self.model):
             if is_result(message):
                 part = "results"
             elif message.get("role") == "system":
@@ -2046,9 +2082,29 @@ class QueryEngine:
             # The window is too small for all the tools that are switched on.
             "fewer_tools": self.tool_groups() != active_groups(self.state.tool_groups),
             "files": self.instruction_labels(),
-            # Only a local model's window is a setting; a cloud model's is fixed.
-            "adjustable": parse_model(self._spec)[0] == "ollama",
+            # Only a local model's window is a setting here.
+            "adjustable": parse_model(self._spec)[0] == "ollama" and not self._reads_no_more(),
         }
+
+    def _reads_no_more(self) -> bool:
+        """Whether nothing lets this model read more at once, so that no sentence advises it.
+
+        An Ollama model reads as much as the setting says, up to what it was made for. A server
+        of one's own, such as LM Studio, loads a model with a length that is set there.
+        """
+        from .providers import is_public, own_service, parse_model
+
+        provider = parse_model(self._spec)[0]
+        if provider == "ollama":
+            return self._model_maximum() == self.context_window()
+        own = own_service(self.config or {}) if provider == "openai" else ""
+        return not own or is_public(own)
+
+    def _more_room(self) -> str:
+        """What to do about a window that is too small, as the end of a sentence."""
+        if self._reads_no_more():
+            return "pick a model that can read more"
+        return "give the model a longer context length, or pick another model"
 
     def compact_threshold(self) -> int:
         """How full the window gets, in tokens, before older messages are condensed.
@@ -2095,8 +2151,8 @@ class QueryEngine:
             {
                 "text": (
                     f"This model can only read {window:,} tokens at once, and what Cagentic "
-                    f"tells it before the chat takes about {round(fixed):,} of them. Give it a "
-                    "longer context length, or pick another model."
+                    f"tells it before the chat takes about {round(fixed):,} of them. To chat "
+                    f"with room to spare, {self._more_room()}."
                 )
             },
         )
@@ -2114,8 +2170,7 @@ class QueryEngine:
             {
                 "text": (
                     "This model has no room for all the instructions in this folder, and gets "
-                    f"only this much: {', '.join(cut)}. Make them shorter, give the model a "
-                    "longer context length, or pick another model."
+                    f"only this much: {', '.join(cut)}. Make them shorter, or {self._more_room()}."
                 )
             },
         )
@@ -2191,13 +2246,16 @@ class QueryEngine:
         The refusal says how long the request really was and how much fits. With those numbers
         `_make_room` shortens it before the next attempt.
         """
-        overflow = _context_overflow(str(error))
-        if overflow is None or self._refusals >= MAX_REFUSALS:
+        if self._refusals >= MAX_REFUSALS:
             return False
         from .providers import context_window_for
 
         self._refusals += 1
-        counted, limit = overflow
+        # LM Studio and OpenAI's newer API don't say by how much. A good part shorter, then, and
+        # shorter again if that wasn't enough.
+        sent = int(self._request_tokens * self._token_scale.get(self._spec, 1.0))
+        guess = sent, int(min(sent, self.context_window() or sent) * 0.7)
+        counted, limit = _context_overflow(str(error)) or guess
         self._learn_size(counted)
         self._refused_window[self._spec] = (
             limit,
@@ -2365,7 +2423,6 @@ class QueryEngine:
         prompt: str,
         *,
         display_prompt: str | None = None,
-        page_context: str = "",
     ) -> Iterator[Message]:
         """Run one user turn, firing the Stop hook however the turn ends.
 
@@ -2375,11 +2432,9 @@ class QueryEngine:
         next to each `done` yield would have missed two of them.
         """
         start = len(self.messages)
-        turn = self._submit_message(
-            prompt, display_prompt=display_prompt, page_context=page_context
-        )
+        turn = self._submit_message(prompt, display_prompt=display_prompt)
         ending: dict | None = STOPPED
-        self._turn_open = False
+        self._turn_open = self._declined = False
         learn.passes.reply_begins()
         try:
             for event in turn:
@@ -2388,6 +2443,8 @@ class QueryEngine:
                 elif event.kind == "error":
                     event.data.setdefault("code", "other")
                     ending = _failed(event.data["text"], event.data["code"])
+                    if self._declined:
+                        ending["declined"] = self.model  # see `compact.view`
                 yield event
         except Exception as exc:
             _log.warning("a turn failed", exc_info=True)
@@ -2462,9 +2519,7 @@ class QueryEngine:
             self._sight[key] = sight
         return self._sight.get(key)
 
-    def user_message(
-        self, prompt: str, visible_prompt: str, page_context: str = ""
-    ) -> tuple[dict, list[Message]]:
+    def user_message(self, prompt: str, visible_prompt: str) -> tuple[dict, list[Message]]:
         """The message a turn adds to the chat, and what to say about the files with it."""
         prompt = self._command_filled_in(prompt)
         user_msg = process_user_input(prompt, workspace=self.state.workspace, home=self.state.home)
@@ -2479,14 +2534,9 @@ class QueryEngine:
         pictures = user_msg.pop("_attachment_pictures", ())
         if pictures and self.sees_pictures() is False:
             it = "the name of " + pictures[0] if len(pictures) == 1 else "their names"
-            said = f"This model can't see pictures, so it only got {it}. "
-            said += "Choose a model with vision and ask again."
-            notes.append(Message("warn", {"text": said}))
-        if page_context:
-            # Added after the @mentions are read: a web page that says "@~/notes.txt" must not
-            # attach that file. Kept by itself too, so Edit and Regenerate can send it again.
-            user_msg["content"] = f"{page_context}\n\n{user_msg['content']}"
-            user_msg["_page_context"] = page_context
+            said = f"This model can't see pictures, so it only got {it}."
+            hint = "Choose one that can, and ask again."  # the app has a button for it
+            notes.append(Message("warn", {"text": said, "topic": "unseen", "hint": hint}))
         if str(user_msg.get("content") or "") != visible_prompt:
             # Display-only metadata is deliberately stripped by
             # normalize_messages_for_api, so providers still receive the full
@@ -2527,16 +2577,14 @@ class QueryEngine:
         prompt: str,
         *,
         display_prompt: str | None = None,
-        page_context: str = "",
     ) -> Generator[Message, None, None]:
         """Run one user turn.
 
-        ``prompt`` is the model-facing text and may contain expanded file or
-        browser-page context. ``display_prompt`` is the text the user actually
-        submitted. Keeping the two separate prevents a saved web chat from
-        changing shape after reload and exposing a large inline attachment as
-        if the user had pasted it into the composer. ``page_context`` is the
-        text of the web pages added to the message.
+        ``prompt`` is the model-facing text and may contain expanded files.
+        ``display_prompt`` is the text the user actually submitted. Keeping the
+        two separate prevents a saved web chat from changing shape after reload
+        and exposing a large inline attachment as if the user had pasted it into
+        the composer.
         """
         # `_usage` accumulates for the whole session, so a per-turn figure has
         # to be a delta against this snapshot. Without it the "tokens ... in"
@@ -2582,7 +2630,7 @@ class QueryEngine:
             # Allowed, with something to say. It goes in as context the model
             # reads rather than as chat the user has to scroll past.
             prompt = f"{prompt}\n\n[hook] {prompt_note}"
-        user_msg, notes = self.user_message(prompt, visible_prompt, page_context)
+        user_msg, notes = self.user_message(prompt, visible_prompt)
         # In the chat before anyone is told: a front end that is gone by then (Stop pressed, window
         # closed) ends the turn at the next line, and the message was on the page but never saved.
         self.messages.append(user_msg)
@@ -2606,8 +2654,10 @@ class QueryEngine:
                 return
             self._listen()  # another model can have been chosen meanwhile
             # The time a reply took is what is compared between models. Loading isn't part of it,
-            # as it happens once, and has a line of its own.
+            # as it happens once, and has a line of its own. Nor is the reply in another chat that
+            # came first.
             self._turn_started = time.monotonic()
+            self.executor.waited = 0.0
 
         # Asks the model once how much it can read. That, another model or a new day (the app
         # stays open for weeks) changes what the prompt has to say.
@@ -2649,7 +2699,7 @@ class QueryEngine:
                 },
             )
             try:
-                reply = yield from self._one_reply()
+                reply = yield from self._one_reply(patient=step > 0)
             except _Stopped:
                 return
             except ToolsUnsupportedError:
@@ -2674,13 +2724,18 @@ class QueryEngine:
                     )
                 continue
             except OllamaError as e:
-                if _context_overflow(str(e)) is None:
-                    yield Message("error", {"text": str(e), "code": e.code})
+                if e.code != "too_long" and _context_overflow(str(e)) is None:
+                    text = str(e)
+                    if isinstance(e, CloudError):
+                        self._declined = e.declined
+                        text = e.after_some_steps() if step else text
+                    yield Message("error", {"text": text, "code": e.code})
                     return
                 # The refusal says how much too long the request was, so the next one is shorter.
                 if self._too_long(e):
                     continue
-                yield Message("error", {"text": TOO_LONG, "code": "too_long"})
+                text = TOO_LONG_AS_IT_IS if self._reads_no_more() else TOO_LONG
+                yield Message("error", {"text": text, "code": "too_long"})
                 return
 
             msg, usage = reply.message, reply.usage
@@ -2813,6 +2868,14 @@ class QueryEngine:
         the middle of a sentence, and nothing said why or how to get the rest."""
         if reply.end == "length":
             if not answered:
+                if getattr(self.client, "takes_effort", False) and not hasattr(
+                    self.client, "num_predict"
+                ):
+                    # OpenAI and Anthropic set the limit, not the person.
+                    return _failed(
+                        "The model ran out of room while it was still thinking, so there is no "
+                        "answer. Turn thinking off in Settings > Tuning, or choose a lower effort."
+                    )
                 # Only Ollama lets a reply run until its context is full.
                 capped = tuning.read(self.config, "num_predict") > 0
                 room = "context length" if hasattr(self.client, "num_ctx") and not capped else ""
@@ -2829,24 +2892,50 @@ class QueryEngine:
             return _failed(NO_ANSWER)
         return dict(CUT_OFF) if reply.end == "cut" else None
 
-    def _one_reply(self) -> Generator[Message, None, _Reply]:
-        """Ask the model once. The reply's pieces are yielded as they come."""
-        self._partial.forget()
-        answer, usage = self._chat_once(yield_deltas=self.stream)
-        if not isinstance(answer, _StreamGen):
-            return self._whole_reply(answer, usage)
-        try:
-            return (yield from self._stream_reply(answer))
-        except ToolsUnsupportedError:
-            raise
-        except OllamaError as e:
-            # What is on screen stays there. It used to be wiped, for a second try that said
-            # nothing for as long as the whole reply took and then said something else.
-            if not e.retry or self._partial.answer.strip() or _context_overflow(str(e)):
+    def _one_reply(self, patient: bool = False) -> Generator[Message, None, _Reply]:
+        """Ask the model, and again where that can help, for longer when *patient*. The reply's
+        pieces are yielded as they come."""
+        streamed, tried = self.stream, 0
+        while True:
+            self._partial.forget()
+            try:
+                answer, usage = self._chat_once(yield_deltas=streamed)
+                if isinstance(answer, _StreamGen):
+                    return (yield from self._stream_reply(answer))
+                return self._whole_reply(answer, usage)
+            except ToolsUnsupportedError:
                 raise
+            except OllamaError as e:
+                # What is on screen stays there. It used to be wiped, for a second try that said
+                # nothing for as long as the whole reply took and then said something else.
+                if not e.retry or self._partial.answer.strip() or _context_overflow(str(e)):
+                    raise
+                if isinstance(e, CloudError):
+                    yield from self._sit_out(e, tried, patient)
+                    tried += 1
+                    continue
+                if not streamed:
+                    raise
+            streamed = False
+            text = "no answer came back; trying once more."
+            yield Message("warn", {"text": text, "restart": True})
+
+    def _sit_out(self, error: CloudError, tried: int, patient: bool) -> Iterator[Message]:
+        """Wait until a service may answer the same request, or raise *error* where that is not
+        worth it. A limit per minute used to end a job of thirty steps in the middle."""
+        seconds = error.pause(tried, patient)
+        if seconds is None:
+            raise error
         self._partial.forget()
-        yield Message("warn", {"text": "no answer came back; trying once more.", "restart": True})
-        return self._whole_reply(*self._chat_once(yield_deltas=False))
+        text = error.in_the_meantime(seconds)
+        yield Message("warn", {"text": text, "restart": True, "wait": seconds})
+        until = time.monotonic() + seconds
+        while not self.stopping():
+            left = until - time.monotonic()
+            if left <= 0:
+                return
+            self._call.wait(min(left, 0.1))
+        raise _Stopped
 
     @staticmethod
     def _whole_reply(message: dict, usage: dict) -> _Reply:
@@ -3000,10 +3089,18 @@ class QueryEngine:
     def _reply_options(self) -> dict:
         """Sampling for a reply. Read from the config each time, so a change in Settings
         reaches the next reply, sub-agents included. Cloud clients take what they know."""
-        return {**tuning.sample_options(self.config), "temperature": self.temperature}
+        options = {**tuning.sample_options(self.config), "temperature": self.temperature}
+        if getattr(self.client, "takes_effort", False):
+            # What these models have of their own. The dial was only told to them in words, and
+            # the switch in Settings did nothing.
+            options["effort"] = self.state.effort or "medium"
+            options["think"] = tuning.read(self.config, "think")
+        return options
 
     def _request_messages(self) -> list[dict]:
-        messages = normalize_messages_for_api(self.messages)
+        insists = getattr(self.client, "wants_old_thoughts", None)
+        old = insists is not None and insists(self.model)
+        messages = normalize_messages_for_api(self.messages, self.model, old_thoughts=old)
         if any(m.get("images") for m in messages) and self.sees_pictures() is False:
             # Ollama drops the picture without a word, and the model describes one it never saw.
             for m in messages:
@@ -3074,11 +3171,13 @@ class QueryEngine:
 
         def work() -> None:
             try:
-                # Only the Ollama client takes `think`. A reasoning model would otherwise spend
-                # its whole answer thinking about the summary.
+                # A reasoning model would otherwise spend its whole answer thinking about the
+                # summary.
                 if "think" in inspect.signature(self.client.chat).parameters:
                     extra["think"] = False
                     options["num_predict"] = 700
+                elif getattr(self.client, "takes_effort", False):
+                    options.update(think=False, effort="low")
                 with hang_up.on(self._call):
                     reply = self.client.chat(
                         model=self.model, messages=ask, tools=None, options=options, **extra
@@ -3101,6 +3200,8 @@ class QueryEngine:
     def _extract_calls(self, msg: dict, content: str):
         native = [call["function"] for call in msg.get("tool_calls") or []]
         if native:
+            for fn in native:
+                self._by_its_server(fn)
             return [(fn["name"], fn["arguments"], "tool") for fn in native], content
         found, rest = _text_calls(content, native=self.state.tools_enabled)
         if not found:
@@ -3108,9 +3209,27 @@ class QueryEngine:
         # The model has to see the calls the way it wrote them. A person never did, while it
         # streamed, and after a reload the tool was gone and its markup was in the reply.
         calls = [{"function": {"name": name, "arguments": args}} for name, args in found]
+        for call in calls:
+            self._by_its_server(call["function"])
         msg["_text_calls"] = _tidy_calls({"tool_calls": calls})["tool_calls"]
         msg["_shown"] = rest
-        return [(name, args, "user") for name, args in found], rest
+        written = [call["function"] for call in calls]
+        return [(fn["name"], fn["arguments"], "user") for fn in written], rest
+
+    def _by_its_server(self, function: dict) -> None:
+        """A connected tool that was called by its own name, as the `mcp_call` it has to be.
+
+        Models do that once they have read what a server can do, and got "unknown tool". It is
+        changed in the message itself: the rules, the question, the chat when it is opened again
+        and the model all see one and the same call.
+        """
+        name, args = function["name"], function["arguments"]
+        find = getattr(self.state.mcp, "find_tool", None)
+        if find is None or _is_tool(name) or isinstance(args, _Unreadable):
+            return
+        if found := find(name):
+            function["name"] = "mcp_call"
+            function["arguments"] = {"server": found[0], "tool": found[1], "arguments": args}
 
     def _check_loop(self, name: str, args: dict) -> bool:
         key = (name, json.dumps(args, sort_keys=True, default=str))

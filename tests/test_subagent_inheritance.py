@@ -21,7 +21,7 @@ from cagentic import subagent
 from cagentic.coding_tools import t_agent_call
 from cagentic.engine import QueryEngine
 from cagentic.permissions import can_use_tool
-from cagentic.state import AppState
+from cagentic.state import AppState, ChatState
 from cagentic.tools import ToolContext
 
 
@@ -237,6 +237,23 @@ def test_what_is_switched_off_while_a_helper_works_is_off(tmp_path):
     said, ran = _send(chat)
     assert ran == [] and "Not done: run a command dir." in said
     assert chat.state._listeners == []
+
+
+def test_what_is_changed_in_another_chat_is_nothing_to_a_helper(tmp_path):
+    """The chats of the app hear of each other's changes, and a helper took over the plan mode of
+    whichever chat it was switched on in."""
+    app = AppState(workspace=tmp_path, home=tmp_path, yolo=True)
+    chat = _chat(tmp_path, _Page())
+    chat.state, other = ChatState(app, tmp_path), ChatState(app, tmp_path)
+
+    class Client(_Page):
+        def chat(self, **kwargs):
+            other.update(plan_mode=True)
+            return super().chat(**kwargs)
+
+    chat.client = Client(("run_bash", {"command": "echo hello"}))
+    said, ran = _send(chat)
+    assert ran == ["run_bash"] and "Not done" not in said
 
 
 def test_a_helper_uses_the_connections_of_its_chat(tmp_path):

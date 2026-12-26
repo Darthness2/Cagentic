@@ -89,7 +89,7 @@ def test_the_sidebar_opens_the_one_search(page) -> None:
         "Tax deductions",
     ]
     hints = page.locator("#paletteList .pal-hint").all_inner_texts()
-    assert hints[2] == "Yesterday" and hints[3].startswith("Lisbon trip · ")
+    assert hints[1] == "Yesterday" and hints[2].startswith("Lisbon trip · ")
     page.keyboard.press("Control+k")
     expect(page.locator("#paletteModal")).to_be_hidden()
 

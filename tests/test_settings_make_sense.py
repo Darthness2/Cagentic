@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -25,6 +26,7 @@ from cagentic import (
     config,
     desktop,
     github,
+    paired_devices,
     sessions,
     storage,
     workspaces,
@@ -32,6 +34,7 @@ from cagentic import (
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
+from cagentic.tool_labels import GROUP_LABELS
 
 DAY = 24 * 3600
 
@@ -457,6 +460,81 @@ def test_browser_says_whether_chrome_is_there(make_gateway):
         bridge.stop()
 
 
+# A server with one tool, for a computer without npx.
+SERVER = r"""
+import json, sys
+for line in sys.stdin:
+    asked = json.loads(line)
+    result = {"protocolVersion": "2025-06-18", "capabilities": {}, "tools": [{"name": "search"}]}
+    if "id" in asked:
+        print(json.dumps({"jsonrpc": "2.0", "id": asked["id"], "result": result}), flush=True)
+"""
+
+
+def test_a_server_is_added_where_it_is_switched_on(make_gateway, tmp_path):
+    """The only way was to write into a file whose place Settings didn't name, and to restart."""
+    key = "ntn_" + "5" * 30
+    (tmp_path / "server.py").write_text(SERVER, encoding="utf-8")
+    entry = {"command": sys.executable, "args": [str(tmp_path / "server.py")], "env": {"KEY": key}}
+    gw = make_gateway(config.load())
+
+    def servers(said: dict) -> dict[str, str]:
+        assert key not in json.dumps(said), "a key never goes to the page"
+        return {one["name"]: one["said"] for one in said["connections"]["mcp"]["servers"]}
+
+    try:
+        assert (
+            "isn't a whole block" in gw.change_server({"do": "add", "text": '{"notes": {'})["error"]
+        )
+        said = gw.change_server({"do": "add", "text": json.dumps({"mcpServers": {"notes": entry}})})
+        assert servers(said) == {"notes": "1 tool"}
+        assert config.load()["mcp"]["servers"] == {"notes": entry}
+        running = gw.agent.state.mcp.servers["notes"]
+        assert running.running
+
+        said = gw.change_server({"do": "switch", "name": "notes", "on": False})
+        assert servers(said) == {"notes": "Switched off"}
+        group = next(g for g in said["tool_groups"] if g["name"] == "mcp")
+        assert "notes" not in group["hint"] and not group["more"], "and it is still to be found"
+        until = time.monotonic() + 5
+        while running.running and time.monotonic() < until:
+            time.sleep(0.02)
+        assert not running.running
+        assert servers(gw.change_server({"do": "switch", "name": "notes", "on": True})) == {
+            "notes": "1 tool"
+        }
+
+        assert servers(gw.change_server({"do": "remove", "name": "notes"})) == {}
+        assert config.load()["mcp"]["servers"] == {}
+        assert "error" in gw.change_server({"do": "remove", "name": "notes"})
+        assert "error" in gw.change_server({})
+    finally:
+        gw.agent.state.mcp.shutdown()
+
+
+def test_only_this_computer_can_be_told_to_start_a_server(make_gateway):
+    """A server is a program. A paired phone, or whoever holds its key, mustn't get to name one."""
+    gw = make_gateway()
+    gw.port = gw.requested_port = 18975
+    assert gw.start()
+    try:
+        phone, _device = paired_devices.pair("phone")
+        add = {"do": "add", "text": '{"x": {"command": "calc"}}'}
+
+        def ask(token: str) -> requests.Response:
+            headers = {"X-Cagentic-Token": token}
+            url = f"http://127.0.0.1:{gw.port}/api/servers"
+            return requests.post(url, json=add, headers=headers, timeout=5)
+
+        assert ask("wrong").status_code == 403
+        refused = ask(phone)
+        assert refused.status_code == 403 and "on the computer" in refused.json()["error"]
+        assert "servers" not in gw.config.get("mcp", {})
+        assert ask(gw.token).status_code == 200
+    finally:
+        gw.stop()
+
+
 def test_the_extension_comes_with_the_app():
     assert browser._shipped_version()
     root = Path(__file__).resolve().parent.parent
@@ -525,3 +603,14 @@ def test_a_github_token_from_the_environment_is_named_as_that(make_gateway, monk
     monkeypatch.setitem(os.environ, "GH_TOKEN", "from-the-shell-0123")
     said = make_gateway().connections()["github"]
     assert said["token"] and said["from_env"] and said["hint"] == "0123"
+
+
+def test_a_tool_that_a_sentence_sends_you_to_is_there_under_that_name():
+    """ "Goals and calendar" had become "Calendar and goals" in the list it told you to look in."""
+    page = "".join(
+        gateway_module._asset_text(name).replace(r"\u201c", "“").replace(r"\u201d", "”")
+        for name in ("index.html", "app.js")
+    )
+    named = re.findall(r"“([^”]+)”(?: is off)? under Tools", page)
+    assert len(named) == page.count("under Tools") >= 3
+    assert set(named) <= {label for label, _hint in GROUP_LABELS.values()}

@@ -24,6 +24,7 @@ from unittest import mock
 
 import pytest
 import requests
+from cloud_services import CloudServices
 
 
 class TestRequestErrorMessages(unittest.TestCase):
@@ -243,6 +244,35 @@ class TestOllamaLoadFailure(unittest.TestCase):
         self.assertIn("couldn't load this model", text)
         self.assertIn("Update Ollama", text)
         self.assertNotIn("out of memory", text)
+
+    def test_a_load_ollama_gives_up_itself(self) -> None:
+        # Real words of 0.40.25, after five minutes in which the load got nowhere. They were shown
+        # as they are, "timed out waiting for llama-server to start -" and all.
+        from cagentic.ollama_client import _explain_http_error
+
+        for body in ("llama-server to start - ", "llama runner to start - progress 0.42 - "):
+            text = _explain_http_error(500, f'{{"error":"timed out waiting for {body}"}}')
+            self.assertIn("gave up loading this model", text)
+            self.assertNotIn("timed out", text)
+        short = (
+            "timed out waiting for llama-server to start - ggml_aligned_malloc: insufficient memory"
+        )
+        self.assertIn("ran out of memory", _explain_http_error(500, f'{{"error":"{short}"}}'))
+        busy = '{"error":"server busy, please try again.  maximum pending requests exceeded"}'
+        self.assertIn("too many requests waiting", _explain_http_error(503, busy))
+
+    def test_an_ollama_that_lost_its_runner_says_how_to_get_it_back(self) -> None:
+        # Real words of 0.40.25 with that one file gone, as a virus scanner leaves it.
+        from cagentic.ollama_client import _explain_http_error
+
+        body = (
+            '{"error":"error starting llama-server: llama-server binary not found (checked: '
+            'C:\\\\Users\\\\Ann\\\\AppData\\\\Local\\\\Programs\\\\Ollama\\\\llama-server.exe)"}'
+        )
+        text = _explain_http_error(500, body)
+        self.assertIn("install it over this one", text)
+        self.assertNotIn("another model", text)
+        self.assertNotIn("llama-server", text)
 
     def test_the_chat_keeps_the_reason_after_restoring(self) -> None:
         js = (
@@ -603,7 +633,7 @@ class _Reply:
 
     def __init__(self, lines=(), status=200, body="", breaks=None):
         self.lines, self.status_code, self.text, self.breaks = lines, status, body, breaks
-        self.ok = status < 400
+        self.ok, self.headers = status < 400, {}
 
     def __enter__(self):
         return self
@@ -706,7 +736,7 @@ class TestWhatAFailedChatSays(unittest.TestCase):
                 list(client.chat_stream_assembled("m", [{"role": "user", "content": "hi"}]))
         return caught.exception
 
-    def _cloud(self, reply, base_url="https://api.openai.com/v1") -> Exception:
+    def _cloud(self, reply, base_url="https://openrouter.ai/api/v1") -> Exception:
         from cagentic.openai_client import OpenAIClient, OpenAIError
 
         client = OpenAIClient("key", base_url=base_url)
@@ -785,12 +815,12 @@ class TestWhatAFailedChatSays(unittest.TestCase):
                 ]
             )
         )
-        self.assertIn("overloaded", str(err))
+        self.assertIn("too much to do", str(err))
 
     def test_a_cloud_reply_reports_its_tokens_and_why_it_ended(self) -> None:
         from cagentic.openai_client import OpenAIClient
 
-        client = OpenAIClient("key")
+        client = OpenAIClient("key", base_url="https://openrouter.ai/api/v1")
         lines = [
             b'data: {"choices":[{"delta":{"content":"Half an"}}]}',
             b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
@@ -810,9 +840,303 @@ class TestWhatAFailedChatSays(unittest.TestCase):
             piece = {"tool_calls": [{"index": 0, "id": cid, "function": fn}]}
             return b"data: " + json.dumps({"choices": [{"delta": piece}]}).encode()
 
-        client = OpenAIClient("key")
+        client = OpenAIClient("key", base_url="https://openrouter.ai/api/v1")
         lines = [call("1", "a.txt"), call("2", "b.txt"), b"data: [DONE]"]
         with mock.patch.object(client._session, "post", return_value=_Reply(lines)):
             _kind, done = list(client.chat_stream_assembled("m", []))[-1]
         paths = [c["function"]["arguments"]["path"] for c in done["message"]["tool_calls"]]
         self.assertEqual(paths, ["a.txt", "b.txt"])
+
+
+# -- what a cloud service answers, said so that a person knows what to do ------
+
+
+def _claude_says(status: int, kind: str, message: str, code: str = "", **headers: str) -> list:
+    from cloud_services import fail
+
+    return [fail(status, kind, message, code, **headers)]
+
+
+@pytest.mark.parametrize(
+    ("reply", "says"),
+    [
+        (
+            _claude_says(
+                400,
+                "invalid_request_error",
+                "Your credit balance is too low to access the Anthropic API. Please go to Plans & "
+                "Billing to upgrade or purchase credits.",
+            ),
+            "Your Anthropic account has no credit left. Add some on their website, or pick "
+            "another model.",
+        ),
+        (
+            _claude_says(
+                400,
+                "invalid_request_error",
+                "You have reached your specified API usage limits. You will regain access on "
+                "2027-01-01 at 00:00 UTC.",
+            ),
+            "Your Anthropic account has reached its spending limit, until 1 January 2027. Raise "
+            "the limit on their website, or pick another model.",
+        ),
+        (
+            _claude_says(429, "rate_limit_error", "Spend cap.", "enforced_spend_limit_reached"),
+            "Your Anthropic account has reached its spending limit. Raise the limit on their "
+            "website, or pick another model.",
+        ),
+        (
+            _claude_says(403, "permission_error", "Your API key does not have permission."),
+            'Anthropic doesn\'t let this key use "claude-opus-5-6" (Your API key does not have '
+            "permission). Pick another model.",
+        ),
+        (
+            _claude_says(500, "api_error", "Internal server error"),
+            "Anthropic has a problem on its side (Internal server error). Try again in a minute.",
+        ),
+        (
+            _claude_says(529, "overloaded_error", "Overloaded"),
+            "Anthropic has too much to do right now. Try again in a minute.",
+        ),
+    ],
+)
+@pytest.mark.parametrize("streamed", [True, False])
+def test_what_anthropic_refuses_is_a_sentence_with_a_next_step(reply, says, streamed, monkeypatch):
+    # "Anthropic streaming error: 400 Client Error: Bad Request for url:
+    # https://api.anthropic.com/v1/messages" was all there was for an account without credit.
+    from cagentic import anthropic_client
+
+    monkeypatch.setattr(anthropic_client, "_API_URL", "")  # put back afterwards
+    asked = "claude-opus-5-6", [{"role": "user", "content": "Hello"}]
+    with CloudServices() as cloud:
+        client = cloud.anthropic()
+        cloud.replies = [list(reply)]
+        with pytest.raises(anthropic_client.AnthropicError) as caught:
+            client.chat(*asked) if not streamed else list(client.chat_stream_assembled(*asked))
+    assert str(caught.value) == says
+
+
+def test_a_wrong_key_and_an_unknown_model_are_named(monkeypatch):
+    from cagentic import anthropic_client
+
+    monkeypatch.setattr(anthropic_client, "_API_URL", "")
+    ask = [{"role": "user", "content": "Hello"}]
+    with CloudServices() as cloud:
+        client = cloud.anthropic()
+        with pytest.raises(anthropic_client.AnthropicError, match='doesn.t offer "claude-9"'):
+            client.chat("claude-9", ask)
+        client._session.headers["x-api-key"] = "a-secret-key"
+        with pytest.raises(anthropic_client.AnthropicError) as caught:
+            client.chat("claude-opus-5-6", ask)
+    assert str(caught.value) == "Anthropic refused the API key. Check it in Settings > Models."
+
+
+def test_an_error_in_the_middle_of_anthropics_answer_is_not_skipped(monkeypatch):
+    # The event was read past, so half an answer looked like all of it.
+    from cloud_services import fail_in_stream, say
+
+    from cagentic import anthropic_client
+
+    monkeypatch.setattr(anthropic_client, "_API_URL", "")
+    got = []
+    with CloudServices() as cloud:
+        client = cloud.anthropic()
+        cloud.replies = [[say("Half an"), fail_in_stream("overloaded_error", "Overloaded")]]
+        with pytest.raises(anthropic_client.AnthropicError, match="too much to do") as caught:
+            for piece in client.chat_stream_assembled(
+                "claude-opus-5-6", [{"role": "user", "content": "Hello"}]
+            ):
+                got.append(piece)
+    assert "".join(text for kind, text in got if kind == "delta") == "Half an"
+    assert caught.value.retry
+    # "Try again" would throw the first half away.
+    assert str(caught.value).endswith('Say "continue" in a minute to go on.')
+
+
+@pytest.mark.parametrize(
+    ("service", "status", "body", "says"),
+    [
+        ("OpenAI", 429, {"code": "credit_balance_exhausted"}, "no credit left"),
+        ("OpenAI", 429, {"code": "project_spend_limit_exceeded"}, "spending limit"),
+        ("OpenAI", 403, {"code": "unsupported_country_region_territory"}, "from where you are"),
+        ("OpenAI", 503, {"code": "server_is_overloaded"}, "too much to do"),
+        ("openrouter.ai", 402, {"message": "Insufficient credits"}, "no credit left"),
+        ("api.deepseek.com", 402, {"message": "Insufficient Balance"}, "no credit left"),
+        # A tool or a model with money in its name is not an empty account.
+        ("OpenAI", 400, {"message": "Invalid schema for 'credit_card_check'"}, "credit_card_check"),
+    ],
+)
+def test_money_places_and_busy_services_are_told_apart(service, status, body, says):
+    from cagentic.openai_client import explain_refusal
+
+    words, _again = explain_refusal(service, status, json.dumps({"error": body}), "gpt-9")
+    assert says in words
+    assert words.endswith((".", "?"))
+
+
+def test_what_a_provider_behind_openrouter_said_is_what_is_shown():
+    # "Provider returned error" says nothing; the reason is beside it.
+    from cagentic.openai_client import explain_refusal
+
+    inner = {"error": {"message": "messages[1].content must be a string"}}
+    error = {"message": "Provider returned error", "code": 400}
+    error["metadata"] = {"raw": json.dumps(inner), "provider_name": "Groq"}
+    words, _again = explain_refusal("openrouter.ai", 400, json.dumps({"error": error}), "llama")
+    assert "messages[1].content must be a string" in words
+    assert "Provider returned error" not in words
+
+
+@pytest.mark.parametrize(
+    ("headers", "body", "seconds"),
+    [
+        ({"retry-after": "20"}, "", 20),
+        ({"retry-after-ms": "1500"}, "", 1.5),
+        ({}, "Rate limit reached. Please try again in 1m30.5s. Visit example.com", 90.5),
+        ({}, "Please retry in 33.4s.", 33.4),
+        ({}, "Slow down", 0),
+    ],
+)
+def test_a_limit_says_how_long_it_lasts(headers, body, seconds):
+    # "Wait a minute" was said for eight seconds and for five hours alike.
+    from cagentic.openai_client import asked_to_wait, explain_refusal
+
+    wait = asked_to_wait(headers, body)
+    assert wait == pytest.approx(seconds)
+    words, _again = explain_refusal(
+        "OpenAI", 429, json.dumps({"error": {"message": body}}), "", wait
+    )
+    assert ("Wait a minute" in words) is (not seconds)
+
+
+def _pool_error(reason: str, kind=requests.ConnectionError):
+    """As `requests` words it: the reason sits at the end of a wall of text."""
+    return kind(
+        "HTTPSConnectionPool(host='x', port=443): Max retries exceeded with url: /v1/messages "
+        f"(Caused by {reason})"
+    )
+
+
+def _bad_certificate(why: str):
+    text = f"[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: {why} (_ssl.c:1035)"
+    return _pool_error(
+        f"SSLError(SSLCertVerificationError(1, '{text}'))", requests.exceptions.SSLError
+    )
+
+
+_ABORTED = (
+    "('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))"
+)
+
+
+@pytest.mark.parametrize(
+    ("exc", "says", "again"),
+    [
+        (
+            _pool_error("NameResolutionError(\"Failed to resolve 'x'\")"),
+            "Check your internet",
+            True,
+        ),
+        (requests.ConnectionError(_ABORTED), "was lost before it answered", True),
+        (requests.ConnectTimeout("timed out"), "your network blocks it", False),
+        (requests.ReadTimeout("Read timed out."), "took too long to answer", False),
+        (
+            _pool_error("ProxyError('Unable to connect to proxy')", requests.exceptions.ProxyError),
+            "The proxy that this computer goes online through",
+            False,
+        ),
+        (requests.exceptions.InvalidProxyURL("Please check proxy URL."), "The proxy that", False),
+        (_bad_certificate("certificate is not yet valid"), "Set the date and time", False),
+        (_bad_certificate("certificate has expired"), "Set the date and time", False),
+        (
+            _bad_certificate("self-signed certificate in certificate chain"),
+            "Something stands between this computer and Anthropic, so nothing was sent.",
+            False,
+        ),
+        (
+            _pool_error(
+                "SSLError(SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred'))",
+                requests.exceptions.SSLError,
+            ),
+            "was lost before it answered",
+            True,
+        ),
+    ],
+)
+def test_each_way_not_to_reach_a_service_has_its_own_advice(exc, says, again):
+    # "The secure connection to Anthropic failed. Check your network, then try again." was said for
+    # a clock that is wrong as well, where no network helps and trying again even less.
+    from cagentic.openai_client import explain_no_answer
+
+    words, retry = explain_no_answer("Anthropic", exc)
+    assert says in words
+    assert retry is again
+    assert not any(noise in words for noise in ("Error", "SSL", "HTTPSConnectionPool", "Errno"))
+
+
+@pytest.mark.parametrize(
+    ("base", "exc", "says"),
+    [
+        (
+            "http://192.168.1.20:1234/v1",
+            requests.ConnectTimeout("timed out"),
+            "Nothing answers at LM. Start the program that runs there",
+        ),
+        (
+            "https://192.168.1.20:1234/v1",
+            _pool_error(
+                "SSLError(SSLError(1, '[SSL: WRONG_VERSION_NUMBER] wrong version number'))",
+                requests.exceptions.SSLError,
+            ),
+            "use http:// and not https://",
+        ),
+        (
+            "https://ai.example.org/v1",
+            _bad_certificate("self-signed certificate"),
+            "This computer doesn't trust the certificate of LM",
+        ),
+        (
+            "https://ai.example.org/v1",
+            _bad_certificate("certificate has expired"),
+            "the certificate has to be renewed",
+        ),
+        (
+            "localhost:1234/v1",
+            requests.exceptions.InvalidSchema("No connection adapters were found"),
+            '"LM" isn\'t an address that can be asked.',
+        ),
+    ],
+)
+def test_a_service_of_ones_own_that_is_not_reached_says_what_to_change(base, exc, says):
+    from cagentic.openai_client import explain_no_answer
+
+    words, retry = explain_no_answer("LM", exc, base)
+    assert says in words
+    assert not retry
+
+
+def test_an_address_that_is_none_is_named_without_the_password_in_it():
+    from cagentic.openai_client import OpenAIClient
+
+    for base in ("localhost:1234/v1", "http://me:secret@localhost:123456/v1"):
+        with pytest.raises(Exception) as failed:
+            OpenAIClient("sk-test", base).chat("m", [{"role": "user", "content": "Hi"}])
+        assert "isn't an address that can be asked" in str(failed.value)
+        assert "localhost" in str(failed.value)
+        assert "secret" not in str(failed.value)
+
+
+def test_one_damaged_certificate_does_not_cut_the_connection_to_everybody(monkeypatch):
+    # Python gives up on the whole store of Windows over it, with an error.
+    import ssl
+
+    from cagentic import hang_up
+
+    def damaged(_context, *_args):
+        raise ssl.SSLError("[ASN1: NOT_ENOUGH_DATA] not enough data")
+
+    monkeypatch.setattr(ssl.SSLContext, "load_default_certs", damaged)
+    hang_up.trusted.cache_clear()
+    try:
+        assert hang_up.trusted().verify_mode.name == "CERT_REQUIRED"
+    finally:
+        hang_up.trusted.cache_clear()

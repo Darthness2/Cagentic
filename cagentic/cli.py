@@ -30,6 +30,7 @@ from . import (
     background,
     command_utils,
     config,
+    mcp_config,
     model_choice,
     sessions,
     storage,
@@ -1273,7 +1274,9 @@ def repl(
     # When the last unconfirmed Ctrl-C arrived at the prompt, so a second press
     # within the window exits and a stray one does not.
     interrupted_at: float = 0.0
-    told_until = time.time()
+    # Not a time to compare with: a clock that ticks every 16 ms, as on Windows, lost what was
+    # kept right after a look.
+    told = set(_learn.noticed())
     while True:
         if queued is not None:
             # Submitted mid-turn via type-ahead — run it straight away rather
@@ -1292,10 +1295,10 @@ def repl(
                 rest = "message waits" if waiting == 1 else "messages wait"
                 ui.meta(f"{waiting} more {rest}, and will be sent after your next one")
             beside.take_in()  # what has ended during the last step of a reply
-            if news := _learn.noticed_since(told_until):
+            if news := [kept for kept in _learn.noticed() if kept not in told]:
                 # Kept while nobody was here, so nobody saw it happen. The app says it too.
-                told_until = time.time()
-                what = f"{len(news)} things" if len(news) > 1 else news[0]
+                told.update(news)
+                what = f"{len(news)} things" if len(news) > 1 else news[0][1]
                 ui.meta(f"noticed in your chats: {what}  (/memory, /skills)")
             print()
             try:
@@ -1754,47 +1757,60 @@ def repl(
                     agent.state.update(mcp=MCPManager(cfg))
                 mgr = cast(MCPManager, agent.state.mcp)
                 if not full_arg:
-                    names = mgr.names()
-                    if not names:
-                        ui.info("no MCP servers configured.")
+                    if not mgr.names() and not mcp_config.servers_in(cfg):
+                        ui.info("no MCP server is set up yet.")
+                        if mgr.file_problem:
+                            ui.warn(mgr.file_problem)
                         ui.info(
-                            "add one under mcp.servers in ~/.config/cagentic/config.json, e.g.:"
+                            "put the block from the server's own page into "
+                            f"{config.config_path()}, for example:"
                         )
                         ui.code_block(
                             "{\n"
-                            '  "mcp": {\n'
-                            '    "servers": {\n'
-                            '      "notion": {\n'
-                            '        "command": ["npx", "-y", "@notionhq/notion-mcp-server"],\n'
-                            '        "env": {"NOTION_TOKEN": "secret_xxx"},\n'
-                            '        "enabled": true\n'
-                            "      }\n"
+                            '  "mcpServers": {\n'
+                            '    "notion": {\n'
+                            '      "command": "npx",\n'
+                            '      "args": ["-y", "@notionhq/notion-mcp-server"],\n'
+                            '      "env": {"NOTION_TOKEN": "ntn_..."}\n'
                             "    }\n"
                             "  }\n"
                             "}"
                         )
+                        ui.meta("or paste it in the desktop app: Settings > Tools > MCP servers")
                     else:
                         print()
                         ui.heading("MCP servers")
                         print()
-                        for n in names:
-                            ui.list_item(n)
-                        ui.meta(f"{len(names)} configured · use /mcp <server> to inspect tools")
+                        for one in mgr.overview():
+                            ui.list_item(
+                                one["name"],
+                                detail=one["said"],
+                                marker={"ready": "✓", "failed": "×"}.get(one["state"], "•"),
+                                active=one["state"] != "off",
+                            )
+                        if mgr.file_problem:
+                            ui.warn(mgr.file_problem)
+                        ui.meta("/mcp <server> starts one and lists its tools")
                 else:
+                    slow = f"starting {full_arg}. The first time can take a few minutes"
                     try:
-                        tools = mgr.list_tools(full_arg)
+                        with ui.Spinner(f"asking {full_arg}", escalations=[(5, slow)]):
+                            tools = mgr.list_tools(full_arg)
+                    except KeyboardInterrupt:
+                        print()
+                        continue
                     except Exception as e:
                         ui.error(str(e))
                         continue
                     if not tools:
-                        ui.info(f"(server '{full_arg}' exposes no tools)")
+                        ui.info(f"{full_arg} has no tools")
                     else:
                         print()
                         ui.heading(full_arg)
                         print()
                         for t in tools[:40]:
                             n = t.get("name", "?")
-                            d = (t.get("description") or "").splitlines()[0][:140]
+                            d = " ".join(str(t.get("description") or "").split())[:140]
                             ui.list_item(n, detail=d)
                         if len(tools) > 40:
                             ui.meta(f"{len(tools) - 40} more tools")
@@ -2085,7 +2101,7 @@ def repl(
                     _row(
                         "provider", f"{_client_provider(agent.client)} (cloud — no local VRAM info)"
                     )
-                mcp_servers = list(command_utils.mcp_server_config(cfg))
+                mcp_servers = list(mcp_config.servers_in(cfg))
                 _row("mcp", f"{len(mcp_servers)} configured ({', '.join(mcp_servers) or 'none'})")
                 notes_n = len(_notes.list_all())
                 rems_n = len(_reminders.list_all())
@@ -2215,7 +2231,7 @@ def repl(
                 print()
                 ui.heading("Configuration")
                 print()
-                ui.code_block(_json.dumps(_redact(cfg), indent=2))
+                ui.code_block(_json.dumps(_redact(cfg), indent=2, ensure_ascii=False))
                 ui.meta(f"file · {config.config_path()}")
                 continue
             if cmd == "set":
@@ -3155,7 +3171,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         # choice stays as it is saved: with the key the model is there again.
         from .gateway import client_problem
 
-        problems.append(client_problem(provider, exc))
+        problems.append(client_problem(provider, exc, cfg))
         ui.warn(f"starting without {model_raw}: {problems[-1]}")
         model_raw, provider = None, "ollama"
         client = _build_client(cfg, provider)
@@ -3198,13 +3214,13 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         name = terminal_models.display_name(active_model_spec)
         ui.meta(f"{name} can't use tools by itself, so Cagentic describes them to it in words")
 
-    def _remember_no_tools(_a):
-        # Persist under the agent's CURRENT model, not the startup `model` this
+    def _remember_no_tools(spec):
+        # Persist under the CURRENT model, not the startup `model` this
         # closure captured — otherwise switching to a tool-less model B records
         # the flag against model A and penalizes the wrong one next launch.
         if args.dry_run:
             return
-        _remember_tools_unsupported(cfg, _a.state.active_model_spec or _a.model)
+        _remember_tools_unsupported(cfg, spec)
         try:
             _save_settings(cfg, "models")
         except (OSError, TypeError, ValueError) as exc:
@@ -3281,11 +3297,11 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
     for _line in apply_project_settings(agent.state, cfg):
         logging.getLogger(__name__).info("project settings: %s", _line)
 
-    # Wire MCP manager onto state, but lazy-start servers
-    if command_utils.mcp_server_config(cfg):
-        from .mcp_client import MCPManager
+    # One for the whole program, also when no server is set up yet. The chats share this state's:
+    # each would otherwise start copies of its own later, and nobody stopped those on the way out.
+    from .mcp_client import MCPManager
 
-        agent.state.update(mcp=MCPManager(cfg))
+    agent.state.update(mcp=MCPManager(cfg))
 
     # Start the browser bridge so the Chrome extension can connect.
     configured_browser = cfg.get("browser")

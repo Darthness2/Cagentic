@@ -675,9 +675,10 @@ class ProactiveMonitor:
                 _log.warning("proactive notification callback failed", exc_info=True)
 
     def sync(self) -> dict:
+        insecure = bool(self.config.get("insecure_ssl"))
         return {
-            "sync_results": integrations.sync_due(),
-            "email_results": inbox.sync_due_email(),
+            "sync_results": integrations.sync_due(insecure=insecure),
+            "email_results": inbox.sync_due_email(insecure=insecure),
         }
 
     def run_routines(self) -> list[dict]:

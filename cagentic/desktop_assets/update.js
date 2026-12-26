@@ -223,20 +223,20 @@
     var step = (s && s.step) || 'idle';
     var label2 = document.getElementById('cu-settings-text');
     var btn2 = document.getElementById('cu-settings-btn');
-    var version = 'Cagentic ' + ((s && s.current) || '');
-    var status = {
-      checking: ' · checking…',
-      current: ' · up to date',
-      available: ' · ' + (s && s.version) + ' is available',
-      downloading: ' · downloading ' + (s && s.version) + '…',
-      waiting: ' · ' + (s && s.version) + ' installs ' + ({
+    var next = 'Version ' + ((s && s.version) || '');
+    // The version that is running stands above this row.
+    label2.textContent = {
+      checking: 'Checking for updates…',
+      current: 'Cagentic is up to date',
+      available: next + ' is available',
+      downloading: 'Downloading version ' + (s && s.version) + '…',
+      waiting: next + ' installs ' + ({
         download: 'when your model has finished downloading',
         reply: 'when Cagentic has finished its reply'
       }[s && s.reason] || 'when your terminal sessions close'),
-      restarting: ' · restarting to finish…',
-      error: s && s.doing === 'install' ? ' · couldn’t update' : ' · couldn’t check for updates'
-    }[step] || '';
-    label2.textContent = version + status;
+      restarting: 'Restarting to finish the update…',
+      error: s && s.doing === 'install' ? 'The update didn’t work' : 'Couldn’t check for updates'
+    }[step] || 'Updates';
     btn2.disabled = step === 'checking' || step === 'restarting';
     // Primary only when there is something to install, as AnyGear's Settings row does.
     btn2.className = step === 'available' ? 'st-btn primary' : 'st-btn';

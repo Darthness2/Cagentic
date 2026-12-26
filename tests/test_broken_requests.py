@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from cagentic import gateway as gateway_module
-from cagentic import sessions, storage
+from cagentic import sessions
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient
@@ -119,7 +119,7 @@ def test_an_edit_of_no_message_in_particular_does_not_block_the_chat(gw) -> None
 def test_a_failure_inside_is_a_sentence_for_the_page_and_a_line_in_the_log(
     gw, monkeypatch, caplog
 ) -> None:
-    def fail():
+    def fail(_chat):
         raise RuntimeError("secret detail")
 
     monkeypatch.setattr(gw, "context_status", fail)
@@ -132,31 +132,38 @@ def test_a_failure_inside_is_a_sentence_for_the_page_and_a_line_in_the_log(
 
 
 def test_a_failure_halfway_through_a_reply_reaches_the_page(gw, monkeypatch) -> None:
-    def fail(message, emit, prelocked=False, panels=None):
-        gw._turn_lock.release()
+    def fail(message, emit, chat, *_how):
+        chat.lock.release()
         emit("delta", {"text": "half a"})
         raise RuntimeError("secret detail")
 
     monkeypatch.setattr(gw, "run_turn", fail)
     status, stream = ask(gw, "POST", "/api/chat", {"message": "hello"})
     events = [json.loads(line[6:]) for line in stream.decode().splitlines() if line]
-    assert status == 200 and [event["kind"] for event in events] == ["delta", "error"]
-    assert "Something went wrong" in events[-1]["data"]["text"]
+    # And its end: without one the page took it for a connection that broke.
+    assert status == 200 and [event["kind"] for event in events] == ["delta", "error", "end"]
+    assert "Something went wrong" in events[1]["data"]["text"]
 
 
-def test_a_full_disk_is_the_reason_given_when_the_open_chat_can_not_be_left(gw, monkeypatch):
-    # New chat stores the open one first. With no room for that, the connection just closed.
+def test_a_full_disk_takes_nothing_from_a_chat_that_is_left(gw, monkeypatch):
+    # New chat stored the open one first and dropped it from memory. With no room for that, the
+    # connection just closed, and then no other chat could be opened at all.
     def full(*_args, **_kwargs):
         raise OSError(28, "No space left on device")
 
     gw.engine.messages.append({"role": "user", "content": "keep me"})
     before = gw.session["id"]
+    save = sessions.save
     monkeypatch.setattr(sessions, "save", full)
-    monkeypatch.setattr(storage, "cannot_save", lambda: "Your disk is full.")
-    assert ask(gw, "POST", "/api/chats/new", {}) == (500, {"error": "Your disk is full."})
-    assert gw.session["id"] == before
-    assert [m["content"] for m in gw.engine.messages if m["role"] == "user"] == ["keep me"]
-    assert not gw._turn_lock.locked()
+    assert ask(gw, "POST", "/api/chats/new", {})[0] == 200
+    assert gw.session["id"] != before
+    status, back = ask(gw, "POST", "/api/chats/load", {"id": before})
+    assert status == 200
+    assert [m["content"] for m in back["current"]["messages"]] == ["keep me"]
+    # And stored as soon as there is room again.
+    monkeypatch.setattr(sessions, "save", save)
+    assert ask(gw, "POST", "/api/chats/new", {})[0] == 200
+    assert [m["content"] for m in sessions.load(before)["messages"][-1:]] == ["keep me"]
 
 
 def test_start_ollama_starts_it_or_says_why_not(gw, monkeypatch) -> None:

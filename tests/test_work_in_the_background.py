@@ -297,11 +297,42 @@ def test_the_bell_is_quiet_about_what_the_person_sees_or_stopped(
     assert rung() == []
 
 
+def test_the_list_of_chats_says_where_a_helper_works_and_what_it_left(
+    gw, ollama, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(gateway_module, "LOOKING", 0.2)
+    send_a_helper(gw, ollama)
+    chat = gw.session["id"]
+    gw.new_chat()
+    assert gw.chat_marks() == {chat: "helping"}
+    ollama.can_work.set()
+    _until(lambda: gw.chat_marks() == {chat: "new"})
+    gw.load_chat(chat)
+    assert gw.chat_marks() == {}
+
+    # A server has no end to wait for, and one that somebody looks at is no news.
+    run_a_command(gw, ollama, tmp_path)
+    assert gw.chat_marks() == {}
+    gw.beside(chat, looking=True)
+    gw.engine.background.stop(gw.engine.background.list()[-1].id, quiet=False)
+    _until(lambda: gw.beside(chat, looking=True)["ended"])
+    time.sleep(0.5)
+    assert gw.chat_marks() == {}
+
+
+def test_a_chat_that_was_cleared_hears_nothing_of_what_it_had_started(gw, ollama) -> None:
+    send_a_helper(gw, ollama)
+    assert gw.handle_cmd("clear")["ok"]
+    assert gw.engine.background.list() == []
+    ollama.can_work.set()
+    time.sleep(0.3)
+    assert gw.current_chat()["messages"] == []
+
+
 def test_a_chat_that_was_deleted_stays_deleted(gw, ollama) -> None:
     send_a_helper(gw, ollama)
     chat = gw.session["id"]
     sessions.delete(chat)  # in the terminal
-    gw._detach_current_session()
     gw.new_chat()
     ollama.can_work.set()
     _until(lambda: gw.engine.background.list()[-1].status == "done")
@@ -427,17 +458,18 @@ def test_it_waits_for_the_reply_that_is_being_written(gw, ollama) -> None:
     # Anthropic refuse such a chat from then on.
     send_a_helper(gw, ollama)
     said = len(gw.engine.messages)
-    assert gw._claim_turn()
+    chat = gw._claim(gw._open)
+    assert chat is not None
     try:
-        gw._active_emit = lambda *_: None
+        chat.emit = lambda *_: None
         ollama.can_work.set()
         _until(lambda: gw.engine.background.list()[-1].status == "done")
         time.sleep(0.3)
         assert len(gw.engine.messages) == said
-        assert not gw._claim_turn()  # it is a reply that holds this
-        gw._active_emit = None
+        assert gw._claim(chat) is None  # it is a reply that holds this
+        chat.emit = None
     finally:
-        gw._turn_lock.release()
+        chat.lock.release()
     _until(lambda: len(gw.engine.messages) == said + 1)
 
 

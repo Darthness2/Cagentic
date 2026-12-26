@@ -200,20 +200,14 @@ def address(typed: str) -> str:
 # --------------------------------------------------------------- asking ----
 
 
-@lru_cache(maxsize=1)
-def _trusted() -> Any:
-    """The certificates this computer trusts. `requests` adds its own list to them."""
-    context = urllib3.util.ssl_.create_urllib3_context()
-    context.load_default_certs()
-    return context
-
-
-class _Adapter(hang_up._Adapter):
-    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
-        super().init_poolmanager(*args, ssl_context=_trusted(), **kwargs)
-
-    def proxy_manager_for(self, proxy: str, **kwargs: Any) -> Any:
-        return super().proxy_manager_for(proxy, ssl_context=_trusted(), **kwargs)
+def new_call(verify: bool = True) -> hang_up.Call:
+    """A call whose requests go by the certificates this computer trusts, like its browsers do."""
+    call = hang_up.Call()
+    if verify:
+        call.adapter = hang_up.Trusting(call)
+    else:  # chosen by the person, who doesn't need to read it again under every request
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    return call
 
 
 @contextlib.contextmanager
@@ -223,11 +217,7 @@ def _within(seconds: float, verify: bool) -> Iterator[tuple[requests.Session, ha
     `requests` counts from one piece of data to the next, so a server that sends a letter now and
     then kept a reply waiting for as long as it liked.
     """
-    reply, call, done = hang_up.current(), hang_up.Call(), threading.Event()
-    if verify:
-        call.adapter = _Adapter(call)
-    else:  # chosen by the person, who doesn't need to read it again under every request
-        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    reply, call, done = hang_up.current(), new_call(verify), threading.Event()
 
     def watch() -> None:
         until = time.monotonic() + seconds

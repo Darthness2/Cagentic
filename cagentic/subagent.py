@@ -388,10 +388,11 @@ def fork_subagent(
     if call is not None:
         hang_up.turns[sub] = call
 
-    def follow(chat: AppState, changed: str, _value: Any) -> None:
-        # "Act without asking" switched off, or Web, also stops what is under way.
+    def follow(_whose: AppState, changed: str, _value: Any) -> None:
+        # "Act without asking" switched off, or Web, also stops what is under way. In the app this
+        # hears of the other chats too, and what they changed there is their own.
         if changed in _RULES:
-            sub_state.update(**_rules(chat, tool_groups))
+            sub_state.update(**_rules(parent.state, tool_groups))
 
     unfollow = parent.state.subscribe(follow)
     final = failed = cut = ""

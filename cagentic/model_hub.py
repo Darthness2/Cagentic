@@ -123,7 +123,7 @@ def valid_model_name(name: str) -> bool:
 # What is around a name in a chat, a post or a terminal.
 _AROUND_RX = re.compile(r"""^[`"'“”‘’(<\[]+|[`"'“”‘’)>\],;.!?]+$""")
 _HUB_PAGE_RX = re.compile(
-    r"(?:hf://|(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)(?=[/?#]|$)/?)([^?#]*)\??([^#]*)",
+    r"(?:hf:(?://)?|(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)(?=[/?#]|$)/?)([^?#]*)\??([^#]*)",
     re.IGNORECASE,
 )
 _OLLAMA_PAGE_RX = re.compile(
@@ -284,9 +284,7 @@ def _hf_ask(url: str, params: Any = None) -> requests.Response:
             headers={"User-Agent": f"cagentic/{__version__}", "Accept": "application/json"},
         )
     except requests.RequestException as exc:
-        raise HubError(
-            "Hugging Face could not be reached. Check your internet connection."
-        ) from exc
+        raise HubError("Couldn't reach Hugging Face. Check your internet connection.") from exc
     # Without an account a name that doesn't exist gets 401, and one that wants its terms accepted
     # answers: "private or gated" sent whoever had mistyped looking for a licence.
     if r.status_code in (401, 403, 404):
@@ -355,6 +353,8 @@ _CANNOT_CHAT = {
     "pictures": "This model makes pictures or videos, so you can't chat with it.",
     "search": "This model sorts text or searches it, so you can't chat with it.",
     "part": "These files are only a part that goes with another model, so you can't chat with them.",
+    "layers": "This is a model cut up layer by layer, for programs that spread it over several "
+    "computers. Look for the same one in whole files.",
     "small": "The file here is far too small to be the model that it is named after.",
     "none": "This repository has no GGUF files.",
     "unknown": "Nothing here says that this is a model you can talk to.",
@@ -420,6 +420,8 @@ def _not_for_chat(item: dict, files: list[str] | None) -> str:
         whole = [f for f in files if not _is_projector(f) and not _is_helper_file(f)]
         if not whole:
             return "part" if files else "none"
+        if not _uncut(whole):
+            return "layers"
         # All of its files are one thing, so that is what it read: "gemma-4-12B-it-assistant" in
         # five sizes only guesses ahead for gemma-4-12B-it.
         if _is_helper_kind(kind) and len({" ".join(_name_words(f)) for f in files}) == 1:
@@ -994,11 +996,78 @@ class Here(NamedTuple):
     cannot_run: Callable[[str, str], str] = lambda architecture, repo: ""
 
 
+# The smallest model of each repository whose files were listed, in bytes; 0 for one without any.
+_smallest: dict[str, int] = {}
+
+
+class Listings:
+    """Looks into the repositories of a search that doesn't tell whether anything in them fits.
+
+    A search gives no sizes. Where a name has none either ("DeepSeek-V4.1-Flash"), the row looked
+    like any other, and whoever opened it found that nothing in it is under 100 GB. So the files of
+    such rows are listed on a thread, one after the other and only the first few: Hugging Face
+    counts 500 questions in five minutes for everybody behind one address.
+    """
+
+    MOST = 12
+    REST = 300.0  # seconds without a question, after one that went wrong
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._open: list[str] = []  # what to look into, the next one first
+        self._at_it = False
+        self._rests_until = 0.0
+
+    def about(self, rows: Iterable[dict], hw: hardware.Hardware) -> bool:
+        """Look into those of *rows* (see `find`) that need it; they replace the ones of the search
+        before. Whether there may be more to say about them in a moment."""
+        if hardware.fit(hw, 10**15) != "no":
+            return False  # nothing is known about the computer, so sizes would say nothing
+        # With those that are known by now: else each answer would bring the next dozen.
+        doubtful = [
+            row
+            for row in rows
+            if row["fit_guess"] in ("no", "unknown")
+            and not row["unsupported"]
+            and (row["fit"] == "unknown" or row["id"] in _smallest)
+        ]
+        doubtful.sort(key=lambda r: r["fit_guess"] != "no")
+        first = [row["id"] for row in doubtful][: self.MOST]
+        with self._lock:
+            self._open = [repo for repo in first if repo not in _smallest]
+            if time.monotonic() < self._rests_until:
+                self._open = []
+            if self._open and not self._at_it:
+                self._at_it = True
+                threading.Thread(target=self._work, name="cagentic-sizes", daemon=True).start()
+            return bool(self._open)
+
+    def _work(self) -> None:
+        while True:
+            with self._lock:
+                if not self._open:
+                    self._at_it = False
+                    return
+                repo = self._open[0]
+            try:
+                hf_files(repo)
+            except NoSuchRepo:
+                _smallest[repo] = 0
+            except Exception:  # too many questions, or no internet: the labels can wait
+                _log.info("could not look into %s", repo, exc_info=True)
+                with self._lock:
+                    self._open, self._rests_until = [], time.monotonic() + self.REST
+                continue
+            with self._lock:
+                self._open = [other for other in self._open if other != repo]
+
+
 def _judged(rows: list[dict], here: Here) -> list[dict]:
     """*rows* with what speaks against each on this computer, as far as one can tell from a search.
 
     `fit` and `fit_note` (see `hardware.verdict`) say "no" when even the smallest file is too big,
-    and nothing else: more than that takes a look at the files. `unsupported` is why it can't run.
+    and nothing else: more than that takes a look at the files (see `Listings`). `unsupported` is
+    why it can't run.
     `fit_guess` is how a decent copy of it probably does, which is only good for an order.
     """
     keys = [_model_key(row) for row in rows]
@@ -1019,7 +1088,7 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
         why = here.cannot_run(kind, row["id"]) if kind and row["context_length"] else ""
         # What is too big stays that, also when an update of Ollama brings support for its kind.
         fit, note = "unknown", why
-        verdict = hardware.verdict(here.hw, least, **model)
+        verdict = hardware.verdict(here.hw, _smallest.get(row["id"]) or least, **model)
         if verdict["fit"] == "no":
             fit, note = "no", re.sub(r"(?<=eeds )about", "at least", verdict["fit_note"])
         guess = "no" if why else hardware.fit(here.hw, likely or known.get(key, 0), **model)
@@ -1224,6 +1293,7 @@ _HELPER_PREFIXES = ("mtp-", "dflash-", "draft-", "dspark-", "eagle-", "eagle3-",
 _HELPER_WORDS = frozenset(
     {"draft", "drafter", "dflash", "dflash2", "dspark", "lora", "loras", "adapter"}
 )
+_LAYER_RX = re.compile(r"(?:^|/)(?:layers?|blk|blocks?)[-_.]?\d+(?![a-z0-9])[^/]*$", re.I)
 # Tables of n-grams, as large as a model. After the quantization the same words say that a
 # model has its table inside: "…-PLE-Q4" is the table, "…-IQ2_XS-PLE" the model.
 _TABLE_WORDS = frozenset({"ngram", "engram", "ple"})
@@ -1288,6 +1358,18 @@ def _is_helper_file(path: str) -> bool:
         or re.search(r"(^|[._])imatrix$", _stem(name))
         or _is_table_file(path)
     )
+
+
+def _uncut(paths: list[str]) -> list[str]:
+    """*paths* without the layers of a model that is cut into them, and what goes with those.
+
+    Programs that spread a model over several computers have one file for each layer, and a few for
+    the rest. No name says that these aren't models: "layer-00010" of Kimi K3 ran well here.
+    """
+    layers = {path for path in paths if _LAYER_RX.search(path)}
+    if len(layers) < 8:
+        return paths
+    return [p for p in paths if p not in layers and (quant_of(p) or _SHARD_RX.search(p))]
 
 
 def _parameters(model: dict, unlabelled: float = 16) -> float:
@@ -1504,9 +1586,7 @@ def _file_head(repo: str, path: str) -> bytes:
         with requests.get(url, headers=headers, timeout=_HF_TIMEOUT, stream=True) as r:
             return next(r.iter_content(65536), b"") if r.status_code == 206 else b""
     except requests.RequestException as exc:
-        raise HubError(
-            "Hugging Face could not be reached. Check your internet connection."
-        ) from exc
+        raise HubError("Couldn't reach Hugging Face. Check your internet connection.") from exc
 
 
 # What Hugging Face reports when the one file it looked at goes with a model and isn't one.
@@ -1792,7 +1872,8 @@ def hf_files(repo: str) -> dict:
                 tables.append(file)
             elif not _is_helper_file(path):
                 files.append(file)
-        models = _without_parts(_models(files))
+        uncut = set(_uncut([file["path"] for file in files]))
+        models = _without_parts(_models([file for file in files if file["path"] in uncut]))
         models = [m for m in models if _is_that_model(repo, m)]
         # llama.cpp dropped these in 2024, because it makes them from Q4_0 while it loads one.
         current = [m for m in models if not _DROPPED_RX.fullmatch(m["quant"])]
@@ -1822,6 +1903,9 @@ def hf_files(repo: str) -> dict:
         for model in models:
             model["size"] += projector["size"]
         quants = sorted(models, key=lambda m: (m["size"], m["label"]))
+        if len(_smallest) > 2000:
+            _smallest.clear()
+        _smallest[repo] = next((q["size"] for q in quants if q["downloadable"]), 0)
         return {
             "repo": repo,
             "url": f"https://huggingface.co/{repo}",
@@ -2327,7 +2411,7 @@ def recommend(
         "alt": (alt, "The best from another maker for this computer."),
         "fast": (fast, "Answers quicker, for everyday questions."),
         "code": (code, "Trained for writing and fixing code."),
-        "vision": (vision, "Reads images and screenshots."),
+        "vision": (vision, "Sees pictures and screenshots."),
         "big": (big, hardware.patience(machine, about(big)) if big else ""),
     }
     picks = []
@@ -2515,6 +2599,8 @@ MOVING = "moving"  # its bytes come in
 WAITING = "waiting"  # for the next try
 BUSY = "busy"  # with something that needs no line: its status is what was written there
 
+OUT_OF_REACH = "Cancelled. Ollama keeps what had arrived, in a folder that Cagentic can't change."
+
 
 class _Run:
     """One download from the click to its end: what its worker knows and the page doesn't need.
@@ -2530,6 +2616,7 @@ class _Run:
         self.cancel = threading.Event()
         self.nudge = threading.Event()  # ends the wait before the next try
         self.call = hang_up.Call()  # the connection it is on: a cancel hangs up
+        self.client: Any = None  # the Ollama it goes through, wherever the settings point by now
         self.at = BUSY
         self.meter = pull_progress.Meter()
         # Ollama reports progress per layer (digest). Summing every layer it has
@@ -2588,6 +2675,10 @@ class _Run:
         arrived = sum(self.layers[name][0] - first for name, first in began.items())
         self.meter.count(arrived)
         return arrived > 0
+
+
+def _host_of(client: Any) -> str:
+    return str(getattr(client, "host", ""))
 
 
 class PullManager:
@@ -2704,14 +2795,17 @@ class PullManager:
         with self._lock:
             current = self._pulls.get(run.key)
             if current and current["state"] == "running":
-                self._runs[run.key].nudge.set()  # it may be waiting for its next try: now, then
+                running = self._runs[run.key]
+                running.nudge.set()  # it may be waiting for its next try: now, then
+                if self._row(run.key)["stalled"] >= self.QUIET and not running.finishing:
+                    running.call.hang_up()  # or sit on a line that is dead: a new one, then
                 return self._row(run.key)
             self._pulls[run.key] = self._entry(run.model, label)
             earlier = self._runs.get(run.key)
             if earlier is not None and not earlier.over:
                 # Cancelled a moment ago and still winding down. If Ollama has installed the
                 # model meanwhile, that was this download's doing, not the person's.
-                run.had = earlier.had
+                run.had, run.client = earlier.had, earlier.client
             self._runs[run.key] = run
             row = self._row(run.key)
         run.thread = threading.Thread(
@@ -2875,7 +2969,9 @@ class PullManager:
                 return f"{problem.text} {goes_on}"
             left = run.next_try - time.monotonic()
             if run.at == WAITING and left > 0:
-                return f"{problem.text} Trying again in {math.ceil(left)}s…"
+                # A clock that stands still between two looks, as on Windows, makes 60 seconds
+                # 60.000000000001, and those are not 61.
+                return f"{problem.text} Trying again in {math.ceil(left - 0.001) or 1}s…"
             return f"{problem.text} Trying again…"
         if silent >= self.QUIET:
             if run.at == LOOKING:
@@ -3160,12 +3256,14 @@ class PullManager:
                 again = ", so a retry starts over" if problem.can_retry else ""
                 error = f"{error} What had arrived was removed{again}."
             self._say(run, error=error)
-        elif run.had is False and self._was_installed(self._client_factory(), run.model):
+        elif run.had is False and self._was_installed(run.client, run.model):
             # The last byte and the Cancel crossed, and Ollama went on to install it.
             self._take_back(run)
         elif self._records.elsewhere(run.key):
             other = "Another Cagentic, such as one in a terminal, is still downloading it."
             self._say(run, f"Cancelled here. {other}")
+        elif run.here and getattr(tracked, "out_of_reach", False):
+            self._say(run, OUT_OF_REACH)
         else:
             self._say(run, "Cancelled. Nothing was kept." if gone else "Cancelled")
 
@@ -3195,7 +3293,9 @@ class PullManager:
                     self._say(run, said, state="done", can_retry=False)
                     break
                 try:
-                    self._client_factory().delete_model(run.model)
+                    # Where it was installed. The settings can name another computer by now, and
+                    # the model of that name there has nothing to do with this download.
+                    run.client.delete_model(run.model)
                 except Exception:
                     _log.warning("deleting the cancelled %s failed", run.model, exc_info=True)
                     if delay is None:
@@ -3455,13 +3555,19 @@ class PullManager:
             run.call = call = hang_up.Call()
             run.finishing = False  # it was, and one of the files turned out to be damaged
         run.meter.fresh()
+        if run.at == BUSY:  # with Ollama, for half a minute while that was loading a model
+            run.meter.begin()
         run.at = LOOKING
         # Nobody but the registry ends this wait, and it may be waiting on a dead line itself.
         silence = threading.Timer(self.SILENCE, call.hang_up)
         silence.daemon = True
         try:
             with hang_up.on(call):
-                return self._pull(run, self._client_factory(), silence)
+                client = self._client_factory()
+                if run.client is not None and _host_of(run.client) != _host_of(client):
+                    run.had = None  # what another Ollama had says nothing about this one
+                run.client = client
+                return self._pull(run, client, silence)
         except Exception as exc:
             if call.ended and not run.cancel.is_set():
                 raise _Silence("the download server didn't say what the model is made of") from exc
@@ -3561,19 +3667,31 @@ class PullManager:
 
 
 class _UntilNeeded:
-    """The cancel of a check that also ends it when somebody needs the memory it takes."""
+    """The cancel of a check that also ends it when somebody needs the memory it takes.
+
+    A *first* model is what the person waits for, so it is tried out for a moment only: what can't
+    run says so at once or nearly, and a big one that can was read from the disk twice.
+    """
 
     LOOK_EVERY = 0.5
+    MOMENT = 8.0
 
-    def __init__(self, cancel: threading.Event, unused: Callable[[], bool]) -> None:
-        self._cancel, self._unused, self._looked = cancel, unused, time.monotonic()
+    def __init__(
+        self, cancel: threading.Event, unused: Callable[[], bool], first: bool = False
+    ) -> None:
+        self._cancel, self._unused, self._first = cancel, unused, first
+        self._began = self._looked = self._clock()
+
+    def _clock(self) -> float:
+        return time.monotonic()
 
     def is_set(self) -> bool:
-        if self._cancel.is_set():
+        now = self._clock()
+        if self._cancel.is_set() or self._first and now - self._began > self.MOMENT:
             return True
-        if time.monotonic() - self._looked < self.LOOK_EVERY:
+        if now - self._looked < self.LOOK_EVERY:
             return False
-        self._looked = time.monotonic()
+        self._looked = now
         return not self._unused()
 
 
@@ -3584,6 +3702,7 @@ def ollama_downloads(
     on_ready: Callable[[str], None] | None = None,
     ensure_ollama: Callable[[], str] | None = None,
     unused: Callable[[str], bool] | None = None,
+    first: Callable[[], bool] = lambda: False,
     closes: str = "its terminal",
 ) -> PullManager:
     """The downloads of the Ollama that *client* returns, with all the help they get.
@@ -3592,7 +3711,8 @@ def ollama_downloads(
     together for themselves, and each lacked something the others had learned.
 
     `unused(model)` says whether nothing but *model* is in memory, and nobody waits for one. A
-    model is only loaded to see that it runs while that holds.
+    model is only loaded to see that it runs while that holds, and for a moment only when it is the
+    `first()` one, which somebody is waiting for.
     *closes* is what somebody closed when a download didn't finish because of that.
     """
     from . import model_memory, ollama_support, split_models  # the last two import this module
@@ -3613,7 +3733,7 @@ def ollama_downloads(
         # background cost people the model they were chatting with. When something is in memory the
         # question stays open: whoever chooses the model has it loaded, and is told then.
         if not problem and pull_key(name).startswith("hf.co/") and free(""):
-            problem = ollama.load_check(name, _UntilNeeded(cancel, lambda: free(name)))
+            problem = ollama.load_check(name, _UntilNeeded(cancel, lambda: free(name), first()))
             if problem == "":
                 ollama_support.remember_failure(ollama, name, None)
         if problem:
