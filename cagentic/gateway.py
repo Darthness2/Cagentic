@@ -478,7 +478,7 @@ class _Chat:
         self.behind: _Chat | None = None
         self.held_up = 0.0
         self.free = 0.0  # since when a step of its reply is at work, 0 while its model is needed
-        self.saved_mark: tuple[list[str], str] = ([], "")  # how it was when it was last stored
+        self.saved_mark: tuple[list[str], str, str] = ([], "", "")  # as it was last stored
         # Where it began, to see that it was moved, and the folder it should have.
         self.opened_in: Path = engine.state.workspace
         self.missing_folder = ""
@@ -2041,13 +2041,16 @@ class Gateway:
         finally:
             chat.lock.release()
 
-    def _chat_mark(self, chat: _Chat) -> tuple[list[str], str]:
-        """What was said in a chat, and everything else that is stored with it."""
+    def _chat_mark(self, chat: _Chat) -> tuple[list[str], str, str]:
+        """What was said in a chat, all there is to those messages, and what is stored beside them."""
         messages = self._stored_messages(chat.engine)
+        whole = json.dumps(messages, default=str)
+        return sessions.said(messages), whole, self._setup_mark(chat.session)
+
+    @staticmethod
+    def _setup_mark(session: dict) -> str:
         kept = ("model", "title", "project_id", "project", "chat_config", "uploads")
-        setup = [chat.session.get(key) for key in kept]
-        rest = json.dumps([*setup, messages], default=str)
-        return sessions.said(messages), rest
+        return json.dumps([session.get(key) for key in kept], default=str)
 
     def _save_current(
         self, chat: _Chat | None = None, *, allow_empty: bool = False, touch: bool = True
@@ -2064,10 +2067,13 @@ class Gateway:
         chat = chat or self._open
         session, engine = chat.session, chat.engine
         with self._chat_lock:
+            # Before it is stored, and before the list is taken that will be. A chat can be named by
+            # another thread while its reply is written: what that reply added in those milliseconds
+            # counted as stored, and never was.
+            mark = self._chat_mark(chat)
             messages = self._stored_messages(engine)
             if not messages and not allow_empty:
                 return  # don't persist empty chats
-            mark = self._chat_mark(chat)
             if mark == chat.saved_mark or (chat.emit is not None and sessions.newer(session)):
                 return
             session["messages"] = messages
@@ -2076,9 +2082,8 @@ class Gateway:
             if session["messages"] is not messages:
                 _load(engine, session["messages"])  # somebody else added to it
                 mark = self._chat_mark(chat)
-            # As it was before it was stored. A chat can be named while its reply is written, and what
-            # that reply added in those few milliseconds counted as stored, and never was.
-            chat.saved_mark = mark
+            # The rest as it is now: a chat without a name has just been given one.
+            chat.saved_mark = (*mark[:2], self._setup_mark(session))
 
     def _note_folder(self, chat: _Chat) -> None:
         """Keep where a chat was moved to ("use my site folder"), for when it is opened again.
@@ -3133,9 +3138,11 @@ class Gateway:
             return self._ask_title(client, model, said, engine.count_cost)
 
         def give(title: str) -> None:
-            if title and not self._named_by_hand(chat.session, words):
+            with self._chat_lock:
+                if not title or self._named_by_hand(chat.session, words):
+                    return
                 chat.session["title"] = title
-                self._show_title(chat.session, emit, save)
+            self._show_title(chat.session, emit, save)
 
         if is_paid(spec, engine.config or {}) or re.search(r"[:-]cloud$", model):
             # From its own thread: a model can think for a minute before the reply has its next event.
@@ -3176,8 +3183,9 @@ class Gateway:
         title = (title or "").strip()
         chat = self._known(chat_id)
         if chat is not None:
-            chat.session["title"] = title or "New chat"
-            self._save_current(chat)
+            with self._chat_lock:  # a step of its reply can be on its way to the disk
+                chat.session["title"] = title or "New chat"
+                self._save_current(chat)
         else:
             data = sessions.load(chat_id)
             if data:
