@@ -573,6 +573,26 @@ def test_the_address_of_a_service_is_found_from_what_was_typed(gw, cloud, typed,
         assert build_client(gw.config, "openai").base_url == kept
 
 
+def test_an_address_corrected_while_it_was_asked_stays_corrected(gw, cloud, monkeypatch) -> None:
+    # The finding that the first one has to end in /v1 was saved over the second one.
+    cloud["http://localhost:1234/models"] = {"": _Answer(404, "404 page not found")}
+    cloud["http://localhost:1234/v1/models"] = {"": _list("old")}
+    cloud["http://localhost:8000/v1/models"] = {"": _list("new")}
+    check, corrected = gateway_module.check_cloud, []
+
+    def take_a_while(cfg, provider):
+        found = check(cfg, provider)
+        if not corrected:
+            corrected.append(True)
+            gw.update_settings({"openai_base_url": "localhost:8000/v1"})
+        return found
+
+    monkeypatch.setattr(gateway_module, "check_cloud", take_a_while)
+    row = gw.update_settings({"openai_base_url": "localhost:1234"})["providers"]["openai"]
+    assert row["base_url"] == "http://localhost:8000/v1"
+    assert _config.load()["providers"]["openai"]["base_url"] == "http://localhost:8000/v1"
+
+
 def test_an_address_that_gives_the_key_away_says_so(gw, cloud) -> None:
     cloud["http://far.example/v1/models"] = {"sk-good": _list("some-model")}
     row = gw.update_settings(

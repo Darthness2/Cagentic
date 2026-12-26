@@ -3252,13 +3252,16 @@ class Gateway:
 
     def _check_key(self, provider: str) -> bool:
         """Have a key checked. Returns whether that put its service's address right."""
+        place = "providers.openai.base_url"
+        asked = _config.get_value(self.config, place)
         try:
             address = check_cloud(self.config, provider).address
         except MissingKeyError:
             return False
-        if address:
-            _config.set_value(self.config, "providers.openai.base_url", address)
-        return bool(address)
+        if not address or asked != _config.get_value(self.config, place):
+            return False  # or it was corrected meanwhile, and this is about the one before
+        _config.set_value(self.config, place, address)
+        return True
 
     # -- model browser --------------------------------------------------------
 
