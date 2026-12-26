@@ -2074,7 +2074,10 @@ class Gateway:
             sessions.save(session, touch=touch and mark[0] != chat.saved_mark[0])
             if session["messages"] is not messages:
                 _load(engine, session["messages"])  # somebody else added to it
-            chat.saved_mark = self._chat_mark(chat)
+                mark = self._chat_mark(chat)
+            # As it was before it was stored. A chat can be named while its reply is written, and what
+            # that reply added in those few milliseconds counted as stored, and never was.
+            chat.saved_mark = mark
 
     def _note_folder(self, chat: _Chat) -> None:
         """Keep where a chat was moved to ("use my site folder"), for when it is opened again.

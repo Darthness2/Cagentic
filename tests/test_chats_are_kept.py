@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -330,6 +331,38 @@ def test_a_name_given_while_the_title_is_written_stays(home, where, which):
 
     assert {c["id"]: c["title"] for c in gw.list_chats()}[chat_id] == "My name for it"
     assert said(chat_id) == ["the first words of a chat", "re: the first words of a chat"]
+
+
+def test_a_reply_that_ends_while_its_chat_is_being_named_is_stored(home, monkeypatch):
+    # A name is saved by a thread of its own. What the reply added while that was writing to the
+    # disk counted as stored: after a restart the chat ended with the question.
+    client = ScriptedClient()
+    gw = make_gateway(home, client)
+    chat_id, asked, go = gw.session["id"], threading.Event(), threading.Event()
+    answer, store = client.chat_stream_assembled, sessions.save
+
+    def wait_first(*args, **kwargs):
+        asked.set()
+        assert go.wait(5)
+        yield from answer(*args, **kwargs)
+
+    def the_reply_ends_meanwhile(session, **kwargs):
+        store(session, **kwargs)
+        go.set()
+        deadline = time.monotonic() + 5
+        while gw.engine.messages[-1]["role"] != "assistant" and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    monkeypatch.setattr(client, "chat_stream_assembled", wait_first)
+    turn = threading.Thread(target=say, args=(gw, "what is a monad?"))
+    turn.start()
+    assert asked.wait(5)
+    monkeypatch.setattr(sessions, "save", the_reply_ends_meanwhile)
+    gw.rename_chat(chat_id, "My name for it")
+    turn.join(5)
+
+    assert said(chat_id) == ["what is a monad?", "re: what is a monad?"]
+    assert sessions.load(chat_id)["title"] == "My name for it"
 
 
 def test_a_long_turn_is_stored_step_by_step(home):
