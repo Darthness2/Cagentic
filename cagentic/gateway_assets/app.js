@@ -470,6 +470,7 @@ log.addEventListener('scroll',()=>{
   if(top<_lastTop){ if(log.scrollHeight-top-log.clientHeight>1.5) _stick=false; }
   else if(top>_lastTop&&gapBelow()<=END_SLACK) _stick=true;
   _lastTop=top; syncJump();
+  $('#app').classList.toggle('scrolled',top>0);
 });
 // Before the scroll it causes: text arriving in between would take the step back.
 log.addEventListener('wheel',e=>{
@@ -492,7 +493,7 @@ function syncJump(){
   btn.classList.toggle('hidden',!away);
   // The reply waits for an answer nobody can see from here.
   const text=card?(card.classList.contains('ask-box')?'Question for you':'Approval needed'):'Latest', label=btn.querySelector('span');
-  if(label&&label.textContent!==text){ label.textContent=text; btn.setAttribute('aria-label',card?text+', jump to it':'Jump to latest message'); }
+  if(label&&label.textContent!==text){ label.textContent=text; btn.classList.toggle('calls',!!card); btn.setAttribute('aria-label',card?text+', jump to it':'Jump to latest message'); }
 }
 let _drawing=false;      // a saved chat is being put together: measured once, at its end
 // To the end of what was written: at once when asked to (true), else only if the view follows it.
@@ -580,7 +581,7 @@ function showContextMeter(d){
   const el=$('#tokenStats'), share=Math.min(1,used/limit), pct=ctxPercent(used,limit);
   // Only coloured once it matters; a permanently amber meter stops meaning anything.
   const level=share>=0.9?'hot':share>=0.75?'warn':'';
-  $('#ctxRing').style.strokeDashoffset=String(100-share*100);
+  $('#ctxFill').style.width=share*100+'%';
   $('#ctxText').textContent='Context '+pct;
   // Half of a window is no news, and "Context 23%" after one short question reads like a warning.
   el.classList.toggle('quiet',share<0.5);
@@ -1976,8 +1977,7 @@ function showEmpty() {
   $('#app').classList.toggle('no-model',none);
   wrap.innerHTML=none
     ?'<h1 class="j-empty-title"></h1><p class="j-empty-sub"></p><div id="firstModel" class="first-model"></div>'
-    :'<h1 class="j-empty-title">'+esc(greeting())+'</h1>'+
-      '<p class="j-empty-sub">Ask anything<span class="j-empty-or">, or start with one of these</span>.</p>';
+    :'<h1 class="j-empty-title">'+esc(greeting())+'</h1>';
   log.appendChild(wrap);
   syncModelNeed(); drawFirstModel();
   $('#starterPromptsTitle').hidden=none;
@@ -2589,30 +2589,34 @@ async function showFile(path,how){
 // One app-wide toast for things that are about the app, not about the reply:
 // "Now using llama3.2", "Moved to Thesis". They used to be written into the
 // transcript, where they read as part of the conversation and were gone after
-// a reload. Same look and timer bar as the Models dialog's toast.
+// a reload. Same look as the Models dialog's toast.
 // An optional action ({label, run}) adds one button, for Undo: it keeps the
 // toast up twice as long, because reading and reaching for it takes longer.
+// It stays while the pointer is on it, and a click puts it away.
 function toast(text,isErr,action){
   let t=$('#appToast');
   if(!t){ t=document.createElement('div'); t.id='appToast'; t.className='mb-toast app-toast'; document.body.appendChild(t); }
   t.setAttribute('role',isErr?'alert':'status');
   t.textContent=text||''; t.classList.toggle('err',!!isErr);
   t.classList.toggle('has-action',!!action);
+  const away=()=>{ clearTimeout(t._h); t.classList.remove('show'); };
   if(action){
     const b=document.createElement('button'); b.type='button'; b.className='toast-act'; b.textContent=action.label;
-    b.onclick=()=>{ clearTimeout(t._h); t.classList.remove('show'); action.run(); };
+    // Not on to the notice behind it: what the button does may have put up the next one.
+    b.onclick=e=>{ e.stopPropagation(); away(); action.run(); };
     t.appendChild(b);
   }
-  // Restart the timer bar when one toast replaces another.
-  const time=toastTime(t,action?6400:3200);
+  t.onclick=away; t.onmouseenter=()=>clearTimeout(t._h); t.onmouseleave=()=>{ clearTimeout(t._h); t._h=setTimeout(away,1500); };
+  // Over what it is about: the open dialog, or else the chat. The window's middle is neither.
+  const over=(document.querySelector('.modal:not(.hidden) .modal-card')||$('#mainContent')).getBoundingClientRect();
+  t.style.left=over.left+over.width/2+'px';
+  const time=toastTime(t,isErr?8000:action?6400:3200);
   t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
-  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),time);
+  clearTimeout(t._h); t._h=setTimeout(away,time);
 }
 // Three seconds are enough for "Deleted Gemma 3 4B." and not for why a model couldn't be loaded.
 function toastTime(t,least){
-  const time=Math.max(least,Math.min(15000,t.firstChild?t.firstChild.textContent.length*60:0));
-  t.style.setProperty('--toast-time',time+'ms');
-  return time;
+  return Math.max(least,Math.min(15000,t.firstChild?t.firstChild.textContent.length*60:0));
 }
 // Where the model's own view of a long chat begins, above *row*. It said "Older messages condensed,
 // 35 tokens freed" over reply after reply, which told nobody what had happened to their chat.
@@ -3670,6 +3674,7 @@ async function newChatInProject(projectId){
     renderSessions(); toast('New chat in '+p.name);
   }catch(e){ toast(e.message||'The chat could not be added to the project.',true); }
 }
+$('#sessionList').addEventListener('scroll',e=>$('#sessionsPanel').classList.toggle('scrolled',e.target.scrollTop>0),{passive:true});
 // Right-click is what a desktop app's sidebar rows are expected to answer to.
 $('#sessionList').addEventListener('contextmenu',e=>{
   const chat=e.target.closest('.chat-item-j'), head=e.target.closest('.sess-group-head');
@@ -3737,7 +3742,7 @@ async function showProjectPicker(chatId){
       d.type='button';
       d.className='proj-item-j';
       const here=!!chat&&chat.project_id===p.id;
-      d.innerHTML='<span class="proj-dot" style="background:'+esc(p.color)+'"></span><span class="proj-name">'+esc(p.name)+'</span>'+
+      d.innerHTML='<svg class="ico sm" aria-hidden="true"><use href="#i-folder"/></svg><span class="proj-name">'+esc(p.name)+'</span>'+
         (here?'<svg class="ico sm proj-here" aria-hidden="true"><use href="#i-check"/></svg><span class="sr-only">Current project</span>':'');
       if(here) d.setAttribute('aria-current','true');
       d.onclick=async()=>{
@@ -4991,12 +4996,12 @@ function toggleHeaderMenu(){
   if(opening) syncHeaderMenu();
   menu.classList.toggle('hidden',!opening);
   trigger.setAttribute('aria-expanded',opening?'true':'false');
-  if(opening) requestAnimationFrame(()=>menu.querySelector('.header-menu-item:not([disabled]):not([hidden])')?.focus());
+  if(opening) requestAnimationFrame(()=>menu.querySelector('.ctx-item:not([disabled]):not([hidden])')?.focus());
 }
 $('#headerMenuBtn').addEventListener('click',e=>{ e.stopPropagation(); toggleHeaderMenu(); });
 $('#headerMenu').addEventListener('click',e=>e.stopPropagation());
 $('#headerMenu').addEventListener('keydown',e=>{
-  const items=[...e.currentTarget.querySelectorAll('.header-menu-item:not([disabled]):not([hidden])')]; if(!items.length) return;
+  const items=[...e.currentTarget.querySelectorAll('.ctx-item:not([disabled]):not([hidden])')]; if(!items.length) return;
   const at=Math.max(0,items.indexOf(document.activeElement));
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){
     e.preventDefault(); items[(at+(e.key==='ArrowDown'?1:-1)+items.length)%items.length].focus();
@@ -5080,10 +5085,7 @@ window.addEventListener('resize',()=>requestAnimationFrame(clampHudWindows));
 function toggleVoiceOut(){
   state.voiceOut=!state.voiceOut;
   const vb=$('#voiceOutBtn');
-  vb.classList.toggle('active', state.voiceOut);
-  vb.setAttribute('aria-pressed', state.voiceOut?'true':'false');
-  vb.title='Read replies aloud: '+(state.voiceOut?'on':'off');
-  const stateLabel=$('#voiceOutState'); if(stateLabel) stateLabel.textContent=state.voiceOut?'On':'Off';
+  vb.setAttribute('aria-checked', state.voiceOut?'true':'false');
   const pref=$('#prefVoiceOut'); if(pref) pref.checked=state.voiceOut;
   if(!state.voiceOut && window.speechSynthesis){ _speechRun++; speechSynthesis.cancel(); window.__jSpeak=false; }
   try{ localStorage.setItem('cagentic_voiceout', state.voiceOut?'1':'0'); }catch(e){}
@@ -5428,7 +5430,7 @@ function desktopThemeChanged(dark){
 (function(){
   const kbd=document.getElementById('newChatKbd');
   const mac=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
-  if(kbd) kbd.textContent=mac?'\u21e7 \u2318 O':'Ctrl \u21e7 O';
+  if(kbd) kbd.textContent=mac?'\u21e7 \u2318 O':'Ctrl Shift O';
 })();
 function applyTheme(t){
   document.documentElement.setAttribute('data-theme',t);
@@ -5629,7 +5631,7 @@ $('#hmProject').onclick=()=>{ closeHeaderMenu(); showProjectPicker(state.current
 $('#hmUnfile').onclick=()=>{ closeHeaderMenu(true); removeFromProject(state.currentId); };
 $('#hmCopy').onclick=()=>{
   closeHeaderMenu(true);
-  copyText(conversationText()).then(()=>toast('Conversation copied')).catch(()=>toast('The conversation could not be copied.',true));
+  copyText(conversationText()).then(()=>toast('Chat copied')).catch(()=>toast('The chat couldn\u2019t be copied.',true));
 };
 $('#hmDelete').onclick=()=>{ closeHeaderMenu(); confirmDeleteChat(state.currentId); };
 // The title is the chat's name; clicking it renames, as a file name would.
@@ -5898,7 +5900,13 @@ function stFill(){
     ? 'Shows a one-time code to enter on the device.'
     : 'Turn on network access above and restart Cagentic first.';
   stLoadDevices();
-  stRenderProviders(); stRenderToolGroups(); stRenderMemory(); tnFill();
+  stRenderProviders(); stRenderToolGroups(); stRenderMemory(); tnFill(); stFoldNote();
+}
+// What was changed in there still counts while Advanced is closed, so its line says so.
+function stFoldNote(){
+  const now=state.settings.tuning||{}, was=state.settings.tuning_defaults||{};
+  const n=[...document.querySelectorAll('#tnMore [data-tune]')].filter(el=>(now[el.dataset.tune]??null)!==(was[el.dataset.tune]??null)).length;
+  $('#tnChanged').textContent=n?n+' changed':'';
 }
 function stFillModels(){
   const s=state.settings||{}, sel=$('#setModel'); if(!sel||sel===document.activeElement) return;
@@ -5994,21 +6002,21 @@ function stRenderToolGroups(){
   });
 }
 const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
-const MOD_KEY=IS_MAC?'⌘':'Ctrl';
+const MOD_KEY=IS_MAC?'⌘':'Ctrl', SHIFT_KEY=IS_MAC?'⇧':'Shift';
 document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
 function stRenderKeys(){
   const send=prefs.sendKey==='mod';
   const keys=[
     ['Send a message',send?[MOD_KEY,'Enter']:['Enter']],
-    ['New line',send?['Enter']:['Shift','Enter']],
+    ['New line',send?['Enter']:[SHIFT_KEY,'Enter']],
     ['Stop a response',['Esc']],
     ['Search chats, models and actions',[MOD_KEY,'K']],
-    ['New chat',[MOD_KEY,'Shift','O']],
-    ['Switch model',[MOD_KEY,'Shift','M']],
+    ['New chat',[MOD_KEY,SHIFT_KEY,'O']],
+    ['Switch model',[MOD_KEY,SHIFT_KEY,'M']],
     ['Show or hide the sidebar',[MOD_KEY,'B']],
     ['See the commands',['/']],
     ['Edit your last message',['\u2191']],
-    ['Copy the last reply',[MOD_KEY,'Shift','C']],
+    ['Copy the last reply',[MOD_KEY,SHIFT_KEY,'C']],
     ['Open settings',[MOD_KEY,',']],
     ['Voice input',[MOD_KEY,'M']],
     ['Close a dialog or menu',['Esc']],
@@ -6032,7 +6040,8 @@ function openSettings(pane,opts={}){
   openDialog('#settingsModal','.st-tab.active',returnFocus);
   // A link to one part of a pane ("Manage" on a memory chip) lands on it
   // rather than at the top of a long page.
-  const target=opts&&opts.focus&&$(opts.focus);
+  const target=opts&&opts.focus&&$(opts.focus), fold=target&&target.closest('details');
+  if(fold) fold.open=true;
   if(target) requestAnimationFrame(()=>{
     const field=target.tagName==='INPUT'; // the box to paste a key into: ready to paste
     (field?target.closest('.st-provider,.st-row'):target).scrollIntoView({block:'start',behavior:motionOK()?'smooth':'auto'});
@@ -6568,9 +6577,9 @@ function paletteActions(){
   const chosen=document.documentElement.dataset.theme||'auto';
   const theme=chosen==='auto'?(THEME_MEDIA.matches?'dark':'light'):chosen;
   const acts=[
-    {icon:'i-plus',label:'New chat',hint:MOD_KEY+' ⇧ O',run:()=>newChat()},
+    {icon:'i-plus',label:'New chat',hint:MOD_KEY+' '+SHIFT_KEY+' O',run:()=>newChat()},
     // Once the palette has closed: closing hands focus back, and the menu's search box wants it.
-    {icon:'i-cube',label:'Switch model',hint:MOD_KEY+' ⇧ M',run:()=>toggleModelMenuSoon(60)},
+    {icon:'i-cube',label:'Switch model',hint:MOD_KEY+' '+SHIFT_KEY+' M',run:()=>toggleModelMenuSoon(60)},
     {icon:'i-settings',label:'Open settings',hint:MOD_KEY+' ,',run:()=>openSettings()},
     {icon:'i-download',label:'Get models',run:()=>openModels('recommended')},
     {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',run:()=>applyTheme(theme==='dark'?'light':'dark')},
@@ -7456,7 +7465,7 @@ function mbToast(text,isErr){
   let t=$('#mbToast');
   // In the panel, not the window: at the window's bottom edge it lay over the downloads.
   if(!t){ t=document.createElement('div'); t.id='mbToast'; t.className='mb-toast'; t.setAttribute('role','status'); t.setAttribute('aria-live','polite'); $('#mbPanel').appendChild(t); }
-  t.textContent=text; const time=toastTime(t,3200);
+  t.textContent=text; const time=toastTime(t,isErr?8000:3200);
   t.classList.toggle('err',!!isErr); t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
   clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),time);
 }

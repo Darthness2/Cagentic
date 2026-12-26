@@ -27,9 +27,9 @@ def test_rich_outputs_use_a_responsive_accessible_workspace() -> None:
 def test_compact_header_menu_exposes_state_and_keyboard_navigation() -> None:
     assert 'id="headerMenu" role="menu"' in _HTML
     # The theme row left this menu in the Dec 2026 review (it cycled the theme blindly and
-    # belonged to Settings); the menu's one stateful row is now read-aloud.
+    # belonged to Settings); the menu's one stateful row is now read-aloud, with a tick.
     assert 'id="themeState"' not in _HTML
-    assert 'id="voiceOutState"' in _HTML
+    assert 'id="voiceOutBtn" type="button" role="menuitemcheckbox" aria-checked="false"' in _HTML
     assert "e.key==='ArrowDown'||e.key==='ArrowUp'" in _JS
     assert "closeHeaderMenu(true)" in _JS
 

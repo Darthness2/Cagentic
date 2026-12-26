@@ -32,6 +32,16 @@ publishes a release.
   once more by hand.
 - Ollama's cloud models have their own heading in the menu. They stood under "On this computer".
 
+### One look
+
+- **Menus, dialogs and buttons are drawn once.** The "⋮" menus, the model menu and the list behind
+  "/" were four designs, and buttons came in three sizes. Dialogs open and close without a flash.
+- **The title of a chat makes room for the model's name.** With a long name the two were written on
+  top of each other.
+- The search window (Ctrl+K) leaves the chat behind it readable.
+- A notice stays as long as it takes to read and while the pointer is on it, and a click puts it
+  away. It stands over what it is about.
+
 ### When a model uses tools
 
 - **A reply says what it did,** "Read 2 files, ran a command", and what it is doing, "Running a
@@ -126,8 +136,8 @@ publishes a release.
 - The sidebar has one left edge, and the first line of code blocks is no longer indented.
 - The chat and the message box share their edges, with less empty space before a reply. The box
   no longer moves up when the first reply ends.
-- The context meter is a small ring until half of the window is used. "Context 23%" after one short
-  question read like a warning.
+- The context meter is a small bar until half of the window is used. "Context 23%" after one short
+  question read like a warning, and a ring looked like something was still loading.
 - A message that Cagentic refused, because it had been restarted, is still there after Reload.
 - **What you type lands in the message box**, wherever you clicked last. After a click on a reply or
   on an empty spot the letters went nowhere. Page Up, Page Down and Ctrl+Home and End move the chat.
@@ -157,8 +167,11 @@ publishes a release.
   "Tools", with nothing to show that there was more.
 - Connecting OpenAI or Anthropic links to the page where you get a key and says that it is paid by
   use. A key that doesn't work says so under its field, and after a good one you choose a model.
-- Tuning has one "Reset this page" button at the top, and names the model as the rest of the app
-  does. A model that Magnitude runs is no longer called a cloud model there.
+- **Tuning starts with the four settings people come for:** context length, thinking, temperature
+  and how long the model stays loaded. The other 18 are under Advanced, which says how many of them
+  you changed.
+- Tuning has one "Reset this page" button, and names the model as the rest of the app does. A model
+  that Magnitude runs is no longer called a cloud model there.
 - Models says when Ollama isn't running, with a button to start it. It said "No models found".
 
 ### One place for all local models
