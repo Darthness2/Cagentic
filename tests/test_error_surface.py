@@ -977,3 +977,137 @@ def test_a_limit_says_how_long_it_lasts(headers, body, seconds):
         "OpenAI", 429, json.dumps({"error": {"message": body}}), "", wait
     )
     assert ("Wait a minute" in words) is (not seconds)
+
+
+def _pool_error(reason: str, kind=requests.ConnectionError):
+    """As `requests` words it: the reason sits at the end of a wall of text."""
+    return kind(
+        "HTTPSConnectionPool(host='x', port=443): Max retries exceeded with url: /v1/messages "
+        f"(Caused by {reason})"
+    )
+
+
+def _bad_certificate(why: str):
+    text = f"[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: {why} (_ssl.c:1035)"
+    return _pool_error(
+        f"SSLError(SSLCertVerificationError(1, '{text}'))", requests.exceptions.SSLError
+    )
+
+
+_ABORTED = (
+    "('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))"
+)
+
+
+@pytest.mark.parametrize(
+    ("exc", "says", "again"),
+    [
+        (
+            _pool_error("NameResolutionError(\"Failed to resolve 'x'\")"),
+            "Check your internet",
+            True,
+        ),
+        (requests.ConnectionError(_ABORTED), "was lost before it answered", True),
+        (requests.ConnectTimeout("timed out"), "your network blocks it", False),
+        (requests.ReadTimeout("Read timed out."), "took too long to answer", False),
+        (
+            _pool_error("ProxyError('Unable to connect to proxy')", requests.exceptions.ProxyError),
+            "The proxy that this computer goes online through",
+            False,
+        ),
+        (requests.exceptions.InvalidProxyURL("Please check proxy URL."), "The proxy that", False),
+        (_bad_certificate("certificate is not yet valid"), "Set the date and time", False),
+        (_bad_certificate("certificate has expired"), "Set the date and time", False),
+        (
+            _bad_certificate("self-signed certificate in certificate chain"),
+            "Something stands between this computer and Anthropic, so nothing was sent.",
+            False,
+        ),
+        (
+            _pool_error(
+                "SSLError(SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred'))",
+                requests.exceptions.SSLError,
+            ),
+            "was lost before it answered",
+            True,
+        ),
+    ],
+)
+def test_each_way_not_to_reach_a_service_has_its_own_advice(exc, says, again):
+    # "The secure connection to Anthropic failed. Check your network, then try again." was said for
+    # a clock that is wrong as well, where no network helps and trying again even less.
+    from cagentic.openai_client import explain_no_answer
+
+    words, retry = explain_no_answer("Anthropic", exc)
+    assert says in words
+    assert retry is again
+    assert not any(noise in words for noise in ("Error", "SSL", "HTTPSConnectionPool", "Errno"))
+
+
+@pytest.mark.parametrize(
+    ("base", "exc", "says"),
+    [
+        (
+            "http://192.168.1.20:1234/v1",
+            requests.ConnectTimeout("timed out"),
+            "Nothing answers at LM. Start the program that runs there",
+        ),
+        (
+            "https://192.168.1.20:1234/v1",
+            _pool_error(
+                "SSLError(SSLError(1, '[SSL: WRONG_VERSION_NUMBER] wrong version number'))",
+                requests.exceptions.SSLError,
+            ),
+            "use http:// and not https://",
+        ),
+        (
+            "https://ai.example.org/v1",
+            _bad_certificate("self-signed certificate"),
+            "This computer doesn't trust the certificate of LM",
+        ),
+        (
+            "https://ai.example.org/v1",
+            _bad_certificate("certificate has expired"),
+            "the certificate has to be renewed",
+        ),
+        (
+            "localhost:1234/v1",
+            requests.exceptions.InvalidSchema("No connection adapters were found"),
+            '"LM" isn\'t an address that can be asked.',
+        ),
+    ],
+)
+def test_a_service_of_ones_own_that_is_not_reached_says_what_to_change(base, exc, says):
+    from cagentic.openai_client import explain_no_answer
+
+    words, retry = explain_no_answer("LM", exc, base)
+    assert says in words
+    assert not retry
+
+
+def test_an_address_that_is_none_is_named_without_the_password_in_it():
+    from cagentic.openai_client import OpenAIClient
+
+    for base in ("localhost:1234/v1", "http://me:secret@localhost:123456/v1"):
+        with pytest.raises(Exception) as failed:
+            OpenAIClient("sk-test", base).chat("m", [{"role": "user", "content": "Hi"}])
+        assert "isn't an address that can be asked" in str(failed.value)
+        assert "localhost" in str(failed.value)
+        assert "secret" not in str(failed.value)
+
+
+def test_one_damaged_certificate_does_not_cut_the_connection_to_everybody(monkeypatch):
+    # Python gives up on the whole store of Windows over it, with an error.
+    import ssl
+
+    from cagentic import hang_up
+
+    def damaged(_context, *_args):
+        raise ssl.SSLError("[ASN1: NOT_ENOUGH_DATA] not enough data")
+
+    monkeypatch.setattr(ssl.SSLContext, "load_default_certs", damaged)
+    hang_up.trusted.cache_clear()
+    try:
+        assert hang_up.trusted().verify_mode.name == "CERT_REQUIRED"
+    finally:
+        hang_up.trusted.cache_clear()

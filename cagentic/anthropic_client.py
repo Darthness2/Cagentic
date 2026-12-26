@@ -25,6 +25,7 @@ from typing import Any, Generator, Iterator, NamedTuple
 
 import requests
 
+from . import hang_up
 from .openai_client import (
     CloudError,
     Eyes,
@@ -32,6 +33,7 @@ from .openai_client import (
     declined,
     explain_no_answer,
     name_of,
+    patience,
     picture_type,
     read_error,
     read_events,
@@ -239,6 +241,7 @@ class AnthropicClient:
         self._thoughts: dict[str, _Thought] = {}
         self._keeping = threading.Lock()
         self._session = requests.Session()
+        hang_up.listen(self._session)
         self._session.headers.update(
             {
                 "x-api-key": api_key,
@@ -585,17 +588,20 @@ class AnthropicClient:
         thoughts = True
         while True:
             body, name, place = self._compose(model, messages, tools, options, stream, thoughts)
+            data = as_bytes(body)
             try:
                 r = self._session.post(
-                    _API_URL, data=as_bytes(body), stream=stream, timeout=self.timeout
+                    _API_URL, data=data, stream=stream, timeout=patience(self.timeout)
                 )
                 if r.ok:
                     return _Asked(r, name, place)
                 with r:
                     status, text, headers = r.status_code, r.text[:20_000], r.headers
-            except requests.RequestException as e:
+            except (requests.RequestException, ValueError) as e:
                 words, retry = explain_no_answer("Anthropic", e)
-                raise AnthropicError(words, retry=retry) from e
+                # Not "from" one about a header: it repeats the key, and could end up in the log.
+                failed = AnthropicError(words, retry=retry)
+                raise failed from (None if isinstance(e, ValueError) else e)
             if status == 400:
                 said = read_error(text)
                 if said.text.startswith("messages.") and thoughts and "`thinking`" in said.text:

@@ -12,6 +12,7 @@ import base64
 import json
 import re
 import time
+import traceback
 from types import SimpleNamespace
 
 import pytest
@@ -27,9 +28,10 @@ from cloud_services import (
     say,
     stop,
     think,
+    vanish,
 )
 
-from cagentic import anthropic_client
+from cagentic import anthropic_client, hang_up
 from cagentic.engine import QueryEngine
 from cagentic.ollama_client import OllamaError
 from cagentic.openai_client import OpenAIError
@@ -757,9 +759,9 @@ def pauses(monkeypatch):
         now[0] += seconds
         return False
 
-    def timed(self, error, tried):
+    def timed(self, error, *how):
         began = now[0]
-        yield from sit_out(self, error, tried)
+        yield from sit_out(self, error, *how)
         waited.append(round(now[0] - began))
 
     clock = SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0]})
@@ -862,3 +864,77 @@ def test_stop_ends_a_pause(cloud, agent):
     assert time.monotonic() - began < 5
     assert engine.messages[-1]["ending"]["how"] == "stopped"
     assert len(cloud.asked) == 1
+
+
+# -- the way there -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "gpt-6.2-sol"])
+def test_a_connection_that_breaks_is_made_again(cloud, agent, pauses, model):
+    # A laptop that was just opened, a Wi-Fi that changes: "Check your internet connection and
+    # try again", said at once and never tried.
+    engine = agent(model)
+    cloud.replies = [[vanish()], [say("Hello.")]]
+    assert ask(engine, "Hello") == {"thinking": "", "delta": "Hello.", "error": ""}
+    assert pauses == [2]
+
+
+def test_a_short_outage_does_not_end_a_long_job(cloud, agent, pauses):
+    # Who has just sent a message would rather know. A job that is under way is worth a minute.
+    engine = agent("claude-opus-5-6")
+    lost = "The connection to Anthropic was lost before it answered."
+    cloud.replies = [[vanish()]] * 3
+    error = ask(engine, "Hello")["error"]
+    assert (error, pauses) == (f"{lost} Try again in a minute, or use another network.", [2, 5])
+    pauses.clear()
+    cloud.replies = [[call("read_file", path="a.txt")], *[[vanish()]] * 5, [say("One.")]]
+    assert ask(engine)["delta"] == "One."
+    assert pauses == [2, 5, 10, 20, 40]
+    cloud.replies = [[call("read_file", path="a.txt")], *[[vanish()]] * 6]
+    assert ask(engine)["error"] == f'{lost} Say "continue" in a minute to go on.'
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "gpt-6.2-sol"])
+def test_a_network_that_swallows_everything_is_not_waited_for(cloud, model, monkeypatch):
+    # The ten minutes that a reply may take between two words also went for the connection.
+    client = cloud.openai() if model in GPT else cloud.anthropic()
+    client.timeout = 600.0  # as it is outside of tests
+    given, post = [], client._session.post
+    monkeypatch.setattr(
+        client._session, "post", lambda *a, **kw: given.append(kw["timeout"]) or post(*a, **kw)
+    )
+    cloud.replies = [[say("Hello.")]]
+    client.chat(model, [{"role": "user", "content": "Hi"}])
+    assert given == [(15.0, 600.0)]
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "gpt-6.2-sol"])
+def test_the_certificates_of_this_computer_are_trusted(cloud, model):
+    """In a school, an office or behind some antivirus programs https is read on its way, and the
+    computer knows the certificate for that. Every browser went on, here no message got through."""
+    client = cloud.openai() if model in GPT else cloud.anthropic()
+    adapter = client._session.get_adapter("https://api.example.com")
+    call = hang_up.Call()
+    cloud.replies = [[say("Hello.")]]
+    with hang_up.on(call):  # as a turn is
+        client.chat(model, [{"role": "user", "content": "Hi"}])
+    for one in (adapter, call.adapter):
+        for pools in (one.poolmanager, one.proxy_manager_for("http://proxy.test:8080")):
+            context = pools.connection_pool_kw["ssl_context"]
+            assert context is hang_up.trusted()
+            assert context.check_hostname and context.verify_mode.name == "CERT_REQUIRED"
+
+
+@pytest.mark.parametrize("key", ["sk-\u2026abcd", "sk-abcd\nefgh", "\u201csk-abcd\u201d"])
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "gpt-6.2-sol"])
+def test_a_key_that_no_request_can_hold_is_said_to_be_wrong(cloud, model, key):
+    # Out of an environment variable, say. "'latin-1' codec can't encode character", or an
+    # exception that repeats the whole key, which then stood in the log.
+    client = cloud.openai() if model in GPT else cloud.anthropic()
+    name, scheme = ("Authorization", "Bearer ") if model in GPT else ("x-api-key", "")
+    client._session.headers[name] = scheme + key
+    with pytest.raises(OllamaError) as failed:
+        client.chat(model, [{"role": "user", "content": "Hi"}])
+    assert "refused the API key. Check it in Settings > Models." in str(failed.value)
+    assert "abcd" not in "".join(traceback.format_exception(failed.value))
+    assert not failed.value.retry

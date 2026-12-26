@@ -26,10 +26,12 @@ from urllib.parse import urlparse
 
 import requests
 
+from . import hang_up
 from .ollama_client import OllamaError, _error_text, _reason
 
 # How long to wait before asking a service again, each time that didn't help. All of them while
-# it takes no more for the moment, the first two after any other trouble on its side.
+# it takes no more for the moment, or where a job in the middle would be lost. Otherwise the first
+# two: who has just sent a message would rather know.
 _PAUSES = (2, 5, 10, 20, 40)
 # A limit for a day is not waited out, one for a minute is.
 _LONGEST_WAIT = 120
@@ -45,17 +47,18 @@ class CloudError(OllamaError):
     # The service's own safety check stopped it, and would stop every request that holds it.
     declined = False
 
-    def pause(self, tried: int) -> float | None:
+    def pause(self, tried: int, patient: bool = False) -> float | None:
         """Seconds to wait before asking again, which was done *tried* times. None to give up."""
-        pauses = _PAUSES if self.busy else _PAUSES[:2]
+        pauses = _PAUSES if self.busy or patient else _PAUSES[:2]
         if not self.retry or tried >= len(pauses) or self.wait > _LONGEST_WAIT:
             return None
         return max(self.wait, pauses[tried])
 
     @property
     def _what(self) -> str:
-        """What happened, without the advice at the end."""
-        return re.sub(r" (?:Try again|Wait|Check|Say)\b[^.]*\.$", "", str(self))
+        """What happened, without the advice at the end on when to try again."""
+        text = re.sub(r", then try again\.$", ".", str(self))
+        return re.sub(r" (?:Try again|Wait|Say)\b[^.]*\.$", "", text)
 
     def in_the_meantime(self, seconds: float) -> str:
         return f"{self._what} Trying again in {_how_long(seconds)}."
@@ -282,27 +285,93 @@ def explain_refusal(
     return f"{service} refused the request: {reason}. Try again, or pick another model.", ""
 
 
-def explain_no_answer(service: str, exc: Exception, began: bool = False) -> tuple[str, bool]:
-    """The same for a request that got no answer, or lost the connection during one."""
-    if isinstance(exc, requests.Timeout) or "Read timed out" in str(exc):
-        return f"{service} took too long to answer. Try again in a minute.", False
+def patience(seconds: float) -> tuple[float, float]:
+    """How long to wait for a connection, and then for each piece of an answer. With one number for
+    both, a network that swallows what it doesn't let through kept a message waiting for minutes."""
+    return min(15.0, seconds), seconds
+
+
+def explain_no_answer(
+    service: str, exc: Exception, base: str = "", began: bool = False
+) -> tuple[str, bool]:
+    """The same for a request that got no answer from *service*, or lost the connection during
+    one, and whether to ask again. *base* is the address, where the person chose it."""
+    from .providers import is_public
+
+    if isinstance(exc, (UnicodeError, requests.exceptions.InvalidHeader)):
+        # The key: "sk-…abcd", say, as a website lists it. No request can hold that.
+        return explain_refusal(service, 401, "")[0], False
+    if isinstance(exc, (requests.exceptions.ProxyError, requests.exceptions.InvalidProxyURL)):
+        return (
+            f"The proxy that this computer goes online through didn't let Cagentic reach {service}. "
+            "Check the proxy in this computer's network settings, or your VPN, then try again.",
+            False,
+        )
+    if isinstance(exc, ValueError):
+        return (
+            f'"{service}" isn\'t an address that can be asked. It has to start with http:// or '
+            "https://. Change the address in Settings > Models.",
+            False,
+        )
+    about = str(exc).lower()
+    nearby = bool(base) and not is_public(base)
+    later = _LATER if nearby else " Try again in a minute, or use another network."
+    if isinstance(exc, requests.ConnectTimeout):
+        if not nearby:
+            return f"{service} doesn't answer. It may be down, or your network blocks it.{later}", (
+                False
+            )
+    elif isinstance(exc, requests.Timeout) or "read timed out" in about:
+        return f"{service} took too long to answer.{_LATER}", False
     if began:
         return (
             f"The connection to {service} was lost in the middle of the reply. Say "
             '"continue" to go on, or send your message again.',
             True,
         )
+    # It was there and ended: "eof" while it was being secured, the others later.
+    if re.search(r"connection (?:aborted|broken)|ended prematurely|\beof\b", about):
+        return f"The connection to {service} was lost before it answered.{later}", True
     if isinstance(exc, requests.exceptions.SSLError):
-        return f"The secure connection to {service} failed. Check your network, then try again.", (
-            False
-        )
-    if service.partition(":")[0] in ("localhost", "127.0.0.1", "::1"):
+        return _not_secure(service, about, base), False
+    if nearby:
         return (
             f"Nothing answers at {service}. Start the program that runs there, or change the "
             "address in Settings > Models.",
             False,
         )
-    return f"Cagentic can't reach {service}. Check your internet connection and try again.", False
+    return f"Cagentic can't reach {service}. Check your internet connection, then try again.", True
+
+
+def _not_secure(service: str, about: str, base: str) -> str:
+    """Why there is no secure connection. Nothing was sent then, the key least of all."""
+    today = f"{date.today().day} {date.today():%B %Y}"
+    if "not yet valid" in about or "has expired" in about:
+        if base:
+            return (
+                f"The certificate of {service} isn't valid on {today}, the date of this "
+                "computer's clock. Set the clock if that is wrong. If it is right, the "
+                "certificate has to be renewed."
+            )
+        return (
+            f"This computer's clock says {today}, and on that date there is no safe connection to "
+            f"{service}. Set the date and time of this computer, then try again."
+        )
+    if not base:
+        return (
+            f"Something stands between this computer and {service}, so nothing was sent. It can be "
+            "a Wi-Fi where you have to sign in first, an antivirus program, or the network of a "
+            "school or an office. Open a page in your browser to see, or use another network."
+        )
+    if "certificate" not in about:  # "wrong version number", "record layer failure"
+        return (
+            f"{service} takes no secure connection. If it is a program of your own that runs "
+            "there, use http:// and not https:// for its address in Settings > Models."
+        )
+    return (
+        f"This computer doesn't trust the certificate of {service}, so nothing was sent. Install "
+        "it on this computer, or use an address that has a certificate everybody trusts."
+    )
 
 
 def refusal(
@@ -634,6 +703,7 @@ class OpenAIClient:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._session = requests.Session()
+        hang_up.listen(self._session)
         self._session.headers.update(
             {
                 "Authorization": f"Bearer {api_key}",
@@ -652,11 +722,19 @@ class OpenAIClient:
     @property
     def _service(self) -> str:
         """Who answers here, for a sentence a person reads."""
-        where = urlparse(self.base_url)
-        host = where.hostname or self.base_url
+        try:
+            where = urlparse(self.base_url)
+            host, port = where.hostname or self.base_url, where.port
+        except ValueError:  # "http://localhost:123456", out of a file somebody edited by hand
+            return re.sub(r"//[^/]*@", "//", self.base_url)  # never with a password in it
         if host == "openai.com" or host.endswith(".openai.com"):
             return "OpenAI"
-        return f"{host}:{where.port}" if where.port else host
+        return f"{host}:{port}" if port else host
+
+    def _no_answer(self, exc: Exception, began: bool = False) -> OpenAIError:
+        base = "" if self._service == "OpenAI" else self.base_url
+        words, retry = explain_no_answer(self._service, exc, base, began)
+        return OpenAIError(words, retry=retry)
 
     def _ask(
         self,
@@ -686,21 +764,21 @@ class OpenAIClient:
                     body["stream_options"] = {"include_usage": True}
             body = _without(body, self._refused.get(model, ()))
             path = "responses" if responses else "chat/completions"
-            streamed = bool(body.get("stream"))
+            streamed, data = bool(body.get("stream")), as_bytes(body)
             try:
                 r = self._session.post(
                     f"{self.base_url}/{path}",
-                    data=as_bytes(body),
+                    data=data,
                     stream=stream,
-                    timeout=self.timeout,
+                    timeout=patience(self.timeout),
                 )
                 if r.ok:
                     return _Asked(r, responses, streamed, name)
                 with r:
                     status, text, headers = r.status_code, r.text[:20_000], r.headers
-            except requests.RequestException as e:
-                words, retry = explain_no_answer(self._service, e)
-                raise OpenAIError(words, retry=retry) from e
+            except (requests.RequestException, ValueError) as e:
+                # Not "from" one about a header: it repeats the key, and could end up in the log.
+                raise self._no_answer(e) from (None if isinstance(e, ValueError) else e)
             said = read_error(text)
             if not moved and self._belongs_elsewhere(responses, status, said, model):
                 self._at_responses[model] = not responses
@@ -1071,8 +1149,7 @@ class OpenAIClient:
                     whole = event.get("response") or {}
                     whole.setdefault("status", kind.partition(".")[2])
         except requests.RequestException as e:
-            words, retry = explain_no_answer(self._service, e, began=True)
-            raise OpenAIError(words, retry=retry) from e
+            raise self._no_answer(e, began=True) from e
         if not understood:
             raise OpenAIError(self._not_a_service(), retry=False)
         finished = bool(whole)
@@ -1135,8 +1212,7 @@ class OpenAIClient:
                     call["function"]["name"] += fn_d.get("name") or ""
                     call["function"]["arguments"] += fn_d.get("arguments") or ""
         except requests.RequestException as e:
-            words, retry = explain_no_answer(self._service, e, began=True)
-            raise OpenAIError(words, retry=retry) from e
+            raise self._no_answer(e, began=True) from e
         if not understood:
             raise OpenAIError(self._not_a_service(), retry=False)
         return {

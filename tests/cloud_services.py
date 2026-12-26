@@ -68,6 +68,11 @@ def cut() -> tuple:
     return ("cut",)
 
 
+def vanish() -> tuple:
+    """The connection goes before there is any reply."""
+    return ("vanish",)
+
+
 def fail(status: int, kind: str, message: str, code: str = "", **headers: str) -> tuple:
     """The request is answered with an error."""
     return ("fail", status, kind, message, code, headers)
@@ -860,6 +865,10 @@ class CloudServices:
         for piece in reply:
             if piece[0] == "wait":
                 time.sleep(piece[1])
+            elif piece[0] == "vanish":
+                handler.close_connection = True
+                handler.connection.close()
+                return
             elif piece[0] == "fail":
                 _, status, kind, message, code, headers = piece
                 no = Refused(status, kind, message, code=code)

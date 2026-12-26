@@ -2539,7 +2539,7 @@ class QueryEngine:
                 },
             )
             try:
-                reply = yield from self._one_reply()
+                reply = yield from self._one_reply(patient=step > 0)
             except _Stopped:
                 return
             except ToolsUnsupportedError:
@@ -2731,9 +2731,9 @@ class QueryEngine:
             return _failed(NO_ANSWER)
         return dict(CUT_OFF) if reply.end == "cut" else None
 
-    def _one_reply(self) -> Generator[Message, None, _Reply]:
-        """Ask the model, and once more where that can help. The reply's pieces are yielded as they
-        come."""
+    def _one_reply(self, patient: bool = False) -> Generator[Message, None, _Reply]:
+        """Ask the model, and again where that can help, for longer when *patient*. The reply's
+        pieces are yielded as they come."""
         streamed, tried = self.stream, 0
         while True:
             self._partial.forget()
@@ -2750,7 +2750,7 @@ class QueryEngine:
                 if not e.retry or self._partial.answer.strip() or _context_overflow(str(e)):
                     raise
                 if isinstance(e, CloudError):
-                    yield from self._sit_out(e, tried)
+                    yield from self._sit_out(e, tried, patient)
                     tried += 1
                     continue
                 if not streamed:
@@ -2759,10 +2759,10 @@ class QueryEngine:
             text = "no answer came back; trying once more."
             yield Message("warn", {"text": text, "restart": True})
 
-    def _sit_out(self, error: CloudError, tried: int) -> Iterator[Message]:
+    def _sit_out(self, error: CloudError, tried: int, patient: bool) -> Iterator[Message]:
         """Wait until a service may answer the same request, or raise *error* where that is not
         worth it. A limit per minute used to end a job of thirty steps in the middle."""
-        seconds = error.pause(tried)
+        seconds = error.pause(tried, patient)
         if seconds is None:
             raise error
         self._partial.forget()

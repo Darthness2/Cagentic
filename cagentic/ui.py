@@ -976,7 +976,7 @@ _HERE: list[tuple[str, str]] = [
     ("(?<=Anthropic refused the API key. )Check it" + _MODELS, "Put it in again: /login anthropic"),
     ("Check it" + _MODELS, "Put it in again: /login openai"),
     (
-        "(OpenAI-style service.*|that runs there, .*)" + _MODELS,
+        "(OpenAI-style service.*|that runs there, .*|address that can be asked.*)" + _MODELS,
         r"\1: /set providers.openai.base_url",
     ),
     ("the address" + _MODELS, "the address: /host"),

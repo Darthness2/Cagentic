@@ -200,22 +200,6 @@ def address(typed: str) -> str:
 # --------------------------------------------------------------- asking ----
 
 
-@lru_cache(maxsize=1)
-def _trusted() -> Any:
-    """The certificates this computer trusts. `requests` adds its own list to them."""
-    context = urllib3.util.ssl_.create_urllib3_context()
-    context.load_default_certs()
-    return context
-
-
-class _Adapter(hang_up._Adapter):
-    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
-        super().init_poolmanager(*args, ssl_context=_trusted(), **kwargs)
-
-    def proxy_manager_for(self, proxy: str, **kwargs: Any) -> Any:
-        return super().proxy_manager_for(proxy, ssl_context=_trusted(), **kwargs)
-
-
 @contextlib.contextmanager
 def _within(seconds: float, verify: bool) -> Iterator[tuple[requests.Session, hang_up.Call]]:
     """A session whose requests end after `seconds`, or with the reply they are made for.
@@ -225,7 +209,7 @@ def _within(seconds: float, verify: bool) -> Iterator[tuple[requests.Session, ha
     """
     reply, call, done = hang_up.current(), hang_up.Call(), threading.Event()
     if verify:
-        call.adapter = _Adapter(call)
+        call.adapter = hang_up.Trusting(call)
     else:  # chosen by the person, who doesn't need to read it again under every request
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
