@@ -789,7 +789,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Personal OS
     (
         "life",
-        '- **Personal OS** (goal_create, goal_list, goal_update, goal_delete,\n  calendar_event_add, calendar_event_list, calendar_event_update,\n  calendar_event_delete, personal_briefing, calendar_connection_create,\n  calendar_connection_list, calendar_connection_sync, inbox_capture, inbox_list,\n  inbox_update, email_connection_create, email_connection_list,\n  email_connection_sync, routine_create, routine_list, routine_update): maintain the user\'s goals and\n  schedule as durable structured data. Use these whenever the user sets a\n  goal, reports progress, plans an event, or asks what deserves attention.\n  Check personal_briefing when planning the day and proactively mention real\n  conflicts or urgent deadlines without manufacturing urgency. The user\n  connects their own calendar or mailbox in the app, in Settings > Tools under\n  "Calendar and goals": tell them so instead of asking for a password or a\n  private address, which would stay in the chat. The\n  unified inbox stores quick captures and email headers locally; IMAP sync does\n  not download message bodies. For something the user wants done every day or\n  week by itself ("every weekday at 8 give me the news"), use routine_create.',
+        '- **Personal OS** (goal_create, goal_list, goal_update, goal_delete,\n  calendar_event_add, calendar_event_list, calendar_event_update,\n  calendar_event_delete, personal_briefing, calendar_connection_create,\n  calendar_connection_list, calendar_connection_sync, inbox_capture, inbox_list,\n  inbox_update, email_connection_create, email_connection_list,\n  email_connection_sync, routine_create, routine_list, routine_update): maintain the user\'s goals and\n  schedule as durable structured data. Use these whenever the user sets a\n  goal, reports progress, plans an event, or asks what deserves attention.\n  Check personal_briefing when planning the day and proactively mention real\n  conflicts or urgent deadlines without manufacturing urgency.\n  {accounts}\n  The unified inbox stores quick captures and email headers locally; IMAP sync does\n  not download message bodies. For something the user wants done every day or\n  week by itself ("every weekday at 8 give me the news"), use routine_create.',
     ),
     # Web
     (
@@ -948,6 +948,28 @@ def _about_servers(names: list[str], user_name: str) -> str:
     )
 
 
+def _about_accounts() -> str:
+    """What the prompt says about the user's own calendar and mail.
+
+    It only said where they are connected, and a small model answered "connect your calendar
+    first" to somebody who had.
+    """
+    from . import inbox, integrations
+
+    there = []
+    if integrations.names():
+        there.append("Their calendar is connected: calendar_event_list has its events.")
+    if inbox.list_email_connections():
+        there.append("Their mailbox is connected: inbox_list has the unread mail.")
+    what = "connects others" if there else "connects their own calendar or mailbox"
+    there.append(
+        f'The user {what} in the app,\n  in Settings > Tools under "Calendar and goals": tell '
+        "them so instead of asking\n  for a password or a private address, which would stay in "
+        "the chat."
+    )
+    return "\n  ".join(there)
+
+
 def _tool_sections(groups: set[str], user_name: str, servers: str = "") -> str:
     """Describe only the tools the model actually has this turn.
 
@@ -963,7 +985,8 @@ def _tool_sections(groups: set[str], user_name: str, servers: str = "") -> str:
     for group, text in _TOOL_SECTIONS:
         if group in groups and text not in seen:
             seen.add(text)
-            out.append(text.format(user_name=user_name, servers=servers))
+            accounts = _about_accounts() if "{accounts}" in text else ""
+            out.append(text.format(user_name=user_name, servers=servers, accounts=accounts))
     return "\n".join(out)
 
 
