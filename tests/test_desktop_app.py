@@ -2130,14 +2130,15 @@ def test_a_question_in_a_window_behind_others_is_said(tmp_path, monkeypatch):
     gateway._active_emit = lambda kind, data: asked.append(data["id"])
     app, opened = app_in_the_corner(tmp_path, monkeypatch, gateway)
 
-    def ask(answer: str, call, *args) -> None:
+    def ask(answer: str, call, *args, notes: int) -> None:
+        """Ask, and answer once there are that many *notes* in all."""
         count = len(asked)
         turn = threading.Thread(target=call, args=args, daemon=True)
         turn.start()
         deadline = time.monotonic() + 5
-        while len(asked) == count and time.monotonic() < deadline:
+        while (len(asked) == count or len(app.tray.notes) < notes) and time.monotonic() < deadline:
             time.sleep(0.01)
-        time.sleep(0.2)  # several looks
+        time.sleep(0.2)  # several looks more
         if answer:
             gateway.deliver_answer(answer, asked[-1])
         else:
@@ -2150,19 +2151,19 @@ def test_a_question_in_a_window_behind_others_is_said(tmp_path, monkeypatch):
     try:
         with left.lock:  # its reply is being written, while the window shows another chat
             gateway.new_chat()
-            ask("Red", gateway.ask_user, "Which colour?", ["Red", "Blue"], left)
+            ask("Red", gateway.ask_user, "Which colour?", ["Red", "Blue"], left, notes=1)
         assert app.tray.titles == ["Waiting for your answer"]
         assert app.tray.notes == ["Cagentic has a question in \u201cPaint\u201d."]
         app.tray.clicked()
         assert opened == ["window"] and app.window.scripts[-1] == f'loadChat("{left.id}")'
         gateway._active_emit = left.emit
-        ask("", gateway._resolve, "run_bash", {"command": "ls"}, gateway.engine.state)
+        ask("", gateway._resolve, "run_bash", {"command": "ls"}, gateway.engine.state, notes=2)
         assert app.tray.titles[1:] == ["Waiting for your OK"], "once, however long it waits"
         app.window.focused = True
-        ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"])
+        ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"], notes=2)
         app.window.focused = False
         gateway.proactive_monitor.desktop_notifications = False
-        ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"])
+        ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"], notes=2)
         assert len(app.tray.notes) == 2
     finally:
         app._stop.set()
