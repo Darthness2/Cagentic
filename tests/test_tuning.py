@@ -130,6 +130,17 @@ def test_an_empty_context_length_is_automatic(gw, sent) -> None:
     assert command_utils.validate_config_value("ollama.num_ctx", None) is None
 
 
+def test_the_length_0_7_0_saved_for_everybody_is_automatic(gw) -> None:
+    # 0.7.0 wrote its default into every settings file. After the update Tuning showed the number as
+    # the person's own choice, with an orange warning for every model made for less than 32K.
+    gw.config["ollama"] = {"num_ctx": 32768}
+    assert gw.get_settings()["tuning"]["num_ctx"] is None
+    assert tuning.context_length(gw.config) == 32768
+    # The file keeps the number, because 0.7.0 goes down to 8,192 when there is none.
+    gw.update_settings({"tuning": {"top_k": 20}})
+    assert gw.config["ollama"]["num_ctx"] == 32768
+
+
 @pytest.mark.parametrize(("made_for", "automatic"), [(262144, 32768), (8192, 8192), (0, 32768)])
 def test_the_page_is_told_what_automatic_is(gw, monkeypatch, made_for: int, automatic: int) -> None:
     # The page had no number for it and took 0: "0K tokens", in orange, on every new installation.

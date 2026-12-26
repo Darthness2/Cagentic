@@ -815,6 +815,11 @@ class Engine:
                 return True
             if state == "downloading":
                 self.act("cancel", model)
+            elif state == "available":
+                # Still on its list from before this start: it stands there like this for a second
+                # and then begins, from zero. A "cancel" in that second says that it went well and
+                # ends nothing (0.3.51); "rm" ends it, also when it has begun meanwhile.
+                self.act("rm", model)
         busy = _fetching(states) | {magnitude_files.repository(m) for m in others}
         gone = self._clear(model, busy)
         if state == "failed":
