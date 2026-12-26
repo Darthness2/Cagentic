@@ -24,6 +24,7 @@ from typing import Any, Callable, Generator, Iterator, Literal, NamedTuple
 from . import (
     hang_up,
     hooks,
+    known_folders,
     learn,
     mcp_config,
     permissions,
@@ -1161,7 +1162,7 @@ Environment:
 - Computer:       {shell_description(config, "run_bash" in named)}
 - User home dir:  {state.home}
 - Working dir:    {state.workspace}
-- The model behind you is {parse_model(model)[1]}.
+{known_folders.for_the_prompt()}- The model behind you is {parse_model(model)[1]}.
 """
     if named and not state.tools_enabled:
         # Without definitions of their own, so this is all that such a model hears about them.
@@ -1242,7 +1243,7 @@ Environment:
 - Computer:       {shell_description(config, "shell" in groups)}
 - User home dir:  {home}
 - Working dir:    {workspace}
-{f"- The model behind you is {model_name}." + chr(10) if model_name else ""}{chatting}- Address them as "{user_name}" (or "you" — both fine). Use their name lightly,
+{known_folders.for_the_prompt()}{f"- The model behind you is {model_name}." + chr(10) if model_name else ""}{chatting}- Address them as "{user_name}" (or "you" — both fine). Use their name lightly,
   the way a person would — not in every sentence.{here}
 
 Tone & style:

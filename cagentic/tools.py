@@ -31,6 +31,7 @@ from . import diff as _diff
 from . import documents as _documents
 from . import inbox as _inbox
 from . import integrations as _integrations
+from . import known_folders, text_files, ui, web_text, when
 from . import notes as _notes
 from . import personal_os as _personal_os
 from . import proactive as _proactive
@@ -38,7 +39,6 @@ from . import reminders as _reminders
 from . import routines as _routines
 from . import search as _search
 from . import tasks as _task_store
-from . import text_files, ui, web_text, when
 from . import web as _web
 from .config import config_dir, config_path
 from .fmt import fmt_bytes
@@ -174,7 +174,7 @@ def _resolve(path: str, root: Path) -> Path:
     p = Path(_from_git_bash(expanded) if _WINDOWS else expanded)
     if not p.is_absolute():
         p = root / p
-    return p
+    return known_folders.really(p, root)
 
 
 def _resolve_contained(path: str, root: Path) -> Path:
