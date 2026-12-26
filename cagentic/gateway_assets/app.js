@@ -6019,7 +6019,7 @@ function stStatus(text,isErr){
   if(isErr&&text&&$('#settingsModal').classList.contains('hidden')){ toast((/^Not saved/.test(text)?'':'Your last change is not saved. ')+text,true); return; }
   clearTimeout(_stStatusTimer);
   el.textContent=text||''; el.classList.toggle('error',!!isErr);
-  if(text&&!isErr) _stStatusTimer=setTimeout(()=>{ el.textContent=''; },1800);
+  if(text&&!isErr&&!/…$/.test(text)) _stStatusTimer=setTimeout(()=>{ el.textContent=''; },1800);
 }
 function stSelectPane(name,{focus=false}={}){
   if(!ST_PANES[name]||$('#stTab-'+name).hidden) name='general';
@@ -6262,9 +6262,9 @@ function stRenderProviders(){
       if(p.host_from_env) label+=' · set by OLLAMA_HOST';
     } else {
       saved=!!p.configured; on=saved&&p.status==='works';
-      const good=on||p.status==='listed', checking=saved&&_stChecking.has(name);
+      const good=on||p.status==='listed', checking=_stChecking.has(name);
       const own=name==='openai'&&p.name&&p.name!=='OpenAI';  // LM Studio's address was "OpenAI, Connected"
-      label=!saved?'Not connected':checking?'Checking…':[p.status==='refused'&&!p.has_key?'Needs a key':(ST_CLOUD[p.status]||ST_CLOUD.unchecked)+(own&&on?' to '+p.name:''),p.key_hint?'key ending '+p.key_hint:'',good?count:''].filter(Boolean).join(' · ');
+      label=checking?'Checking…':!saved?'Not connected':[p.status==='refused'&&!p.has_key?'Needs a key':(ST_CLOUD[p.status]||ST_CLOUD.unchecked)+(own&&on?' to '+p.name:''),p.key_hint?'key ending '+p.key_hint:'',good?count:''].filter(Boolean).join(' · ');
       const key=card.querySelector('input[type="password"]'), base=name==='openai'?$('#setOpenaiBase'):null;
       const at=(refused||p.problem_field==='address')&&base?base:key;
       const says=checking?'':refused||p.problem||'';

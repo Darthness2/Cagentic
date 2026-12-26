@@ -755,6 +755,8 @@ def test_a_provider_row_says_what_is_known_about_its_key(gw, pg, monkeypatch):
     known["http://localhost:1234/v1"] = providers.Cloud("works", models=lm_studio)
     pg.fill("#setOpenaiBase", "localhost:1234/v1")
     row.locator("[data-act=save-base]").click()
+    # The first time, "Not connected" stood there until the service had answered.
+    until(lambda: says.inner_text() == "Checking\u2026")
     until(lambda: says.inner_text() == "Connected to localhost:1234 \u00b7 2 models")
     assert asked == [("", "http://localhost:1234/v1")] and problem.inner_text() == ""
     assert not row.locator("[data-act=remove-key]").is_visible()
@@ -885,6 +887,17 @@ def test_a_number_that_is_too_large_is_told_the_limit(gw, pg):
     pg.fill("#tn-num_ctx", "12")
     pg.press("#tn-num_ctx", "Tab")
     until(lambda: "1,024 or more" in pg.inner_text(".st-field-error"))
+
+
+def test_a_save_that_takes_a_while_goes_on_saying_so(gw, pg, monkeypatch):
+    # "Saving…" went after two seconds like "Saved" does, while a silent address takes ten.
+    save = gw.update_settings
+    monkeypatch.setattr(gw, "update_settings", lambda data: (time.sleep(2.5), save(data))[1])
+    pg.evaluate("openSettings('models')")
+    pg.evaluate("void saveSetting({effort: 'high'})")
+    pg.wait_for_timeout(2100)
+    assert pg.inner_text("#settingsStatus") == "Saving\u2026"
+    until(lambda: pg.inner_text("#settingsStatus") == "Saved")
 
 
 def test_a_refused_number_waits_to_be_corrected(gw, pg):
