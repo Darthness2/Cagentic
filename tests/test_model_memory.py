@@ -190,7 +190,7 @@ def test_cancel_that_comes_too_late_still_frees_the_model() -> None:
     fake.load = slow_answer  # type: ignore[method-assign]
     memory.load("big")
     _until(lambda: fake.unloads == ["big"])
-    assert _states(memory) == {}
+    _until(lambda: _states(memory) == {})  # "unloading" until Ollama says that it is gone
 
 
 @pytest.mark.parametrize("shutting_ends_the_read", [True, False], ids=["posix", "windows"])
