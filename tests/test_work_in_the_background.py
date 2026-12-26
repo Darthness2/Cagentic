@@ -8,20 +8,22 @@ the page showed of it was "background d39f00d3b done - injected".
 from __future__ import annotations
 
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 import pytest
 from test_before_the_first_word import FakeOllama, Turn, _until
 
-from cagentic import background, proactive, sessions
+from cagentic import background, cli, proactive, sessions, terminal_background, terminal_models
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent, _RenderState, render_event
 from cagentic.background import BackgroundExecutor, message
 from cagentic.engine import Message, QueryEngine
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient, OllamaError
+from cagentic.prompt import above_the_prompt
 from cagentic.state import AppState
 from cagentic.steps import reported
 from cagentic.tools import ToolContext, dispatch
@@ -473,3 +475,176 @@ def test_a_command_that_ended_says_how(status, title, result, words) -> None:
     assert (step["step"], step["outcome"]) == words
     assert step["ok"] is (status == "done")
     assert step["body"]["command"] == title
+
+
+# -------------------------------------------------------------------- in the terminal --
+
+
+class Typed:
+    """The prompt, with somebody who types these lines. A call among them happens while it is open."""
+
+    status_note = None
+
+    def __init__(self, *lines: str | Callable[[], object]) -> None:
+        self.lines = list(lines)
+
+    def ask(self, _prefix: str, default: str = "") -> str:
+        while callable(line := self.lines.pop(0)):
+            line()
+        return line
+
+
+@pytest.fixture
+def terminal(ollama, tmp_path, monkeypatch) -> Iterator[Agent]:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    (tmp_path / "root").mkdir()
+    config = {"host": ollama.url, "ollama": {"num_ctx": 32768}}
+    client = OllamaClient(ollama.url, num_ctx=32768)
+    agent = Agent(client, "big", tmp_path / "root", config=config)
+    agent.engine.learning = False
+    agent.state.permissions["agent_call_async"] = "always"
+    agent.state.update(yolo=False)
+    yield agent
+    background.end_quietly(lambda _job: True)
+    terminal_models.close()
+
+
+def typed(agent: Agent, monkeypatch, *lines: str | Callable[[], object]) -> None:
+    monkeypatch.setattr(cli, "Prompt", lambda: Typed(*lines, "/quit"))
+    assert cli.repl(agent, agent.engine.config) == 0
+
+
+def one_helper(ollama: FakeOllama) -> None:
+    """What the next reply does: it sends a helper off, which is at work until `can_work`."""
+    ollama.can_work.clear()
+    job = {"title": "Read it all", "prompt": "ERRAND: read it all"}
+    ollama.tool_calls = [{"function": {"name": "agent_call_async", "arguments": job}}]
+
+
+def its_end(ollama: FakeOllama) -> None:
+    ollama.can_work.set()
+    _until(lambda: not background.running())
+
+
+def test_the_terminal_says_it_as_soon_as_it_is_done(terminal, ollama, monkeypatch, capsys) -> None:
+    # "Tell me when it's done" was answered with the next message, whenever that came.
+    one_helper(ollama)
+    typed(terminal, monkeypatch, "In the background", lambda: its_end(ollama), "")
+    said = capsys.readouterr().out
+    assert "✓ A helper finished  Read it all\n  ● All done.\n" in said
+    [chat] = sessions.list_all()
+    told = [m for m in sessions.load(chat["id"])["messages"] if m.get("_job")]
+    assert len(told) == 1 and "The user sees it too." in told[0]["content"]
+
+
+def test_what_ended_is_printed_above_the_open_prompt() -> None:
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    assert above_the_prompt(lambda: None) is False  # nothing is open
+    where: list[threading.Thread] = []
+    with create_pipe_input() as keys:
+        session: PromptSession = PromptSession(input=keys, output=DummyOutput())
+
+        def ends() -> None:
+            keys.send_text("half a sen")
+            _until(lambda: session.default_buffer.text == "half a sen")
+            above_the_prompt(lambda: where.append(threading.current_thread()))
+            _until(lambda: bool(where))
+            keys.send_text("tence\r")
+
+        threading.Thread(target=ends, daemon=True).start()
+        assert session.prompt("> ") == "half a sentence"
+    assert where == [threading.main_thread()]
+
+
+def test_a_helper_of_another_chat_says_where_its_answer_is(
+    terminal, ollama, monkeypatch, capsys
+) -> None:
+    monkeypatch.setattr(terminal_background, "above_the_prompt", lambda show: show() or True)
+    one_helper(ollama)
+
+    said: list[str] = []
+
+    def told() -> bool:
+        said.append(capsys.readouterr().out)
+        return "/resume" in "".join(said)
+
+    typed(
+        terminal,
+        monkeypatch,
+        "In the background",
+        "/new",
+        lambda: its_end(ollama),
+        lambda: _until(told),
+    )
+    [chat] = sessions.list_all()
+    assert "A helper finished: Read it all" in "".join(said)
+    assert f"/resume {chat['id']}" in "".join(said)
+    assert sessions.load(chat["id"])["messages"][-1]["_job"]["title"] == "Read it all"
+    assert not [m for m in terminal.messages if m.get("_job")]
+
+
+def test_a_message_in_the_terminal_goes_before_a_helper(terminal, ollama, monkeypatch) -> None:
+    """One local model answers one request after the other: the person waited for the helper's."""
+    one_helper(ollama)
+
+    def ask() -> None:
+        _until(lambda: len(ollama.worked()) == 1)
+
+    typed(
+        terminal,
+        monkeypatch,
+        "In the background",
+        ask,
+        "Meanwhile",
+        lambda: _until(lambda: len(ollama.worked()) == 2),  # it is asked again after that
+        lambda: its_end(ollama),
+        "",
+    )
+    assert ollama.hung_up == ["/api/chat"]
+    assert "All done." in str(terminal.messages[-1]["content"])
+
+
+def test_quitting_the_terminal_asks_about_what_it_ends(terminal, ollama, monkeypatch) -> None:
+    one_helper(ollama)
+    asked: list[str] = []
+
+    def no_then_yes(question: str) -> bool:
+        asked.append(question)
+        return len(asked) > 1
+
+    monkeypatch.setattr(cli, "_agreed", no_then_yes)
+    typed(terminal, monkeypatch, "In the background", "/exit", "quit")
+    assert (
+        asked
+        == ["A helper is still at work: Read it all. If you quit now, it stops. Quit anyway?"] * 2
+    )
+
+
+@pytest.mark.parametrize("command", ["/clear", "/retry", "/rewind 1", "/delete"])
+def test_what_runs_ends_with_what_asked_for_it(terminal, ollama, monkeypatch, command) -> None:
+    monkeypatch.setattr(cli, "_agreed", lambda _question: True)
+    one_helper(ollama)
+    lines = [command]
+    if command == "/delete":
+        monkeypatch.setattr(sessions, "delete", lambda _id: True)
+        lines = ["/new", "/sessions", "/delete 1"]
+    typed(terminal, monkeypatch, "In the background", *lines)
+    assert background.running() == []
+
+
+@pytest.mark.parametrize("tool", ["agent_call_async", "bash_async"])
+def test_where_cagentic_ends_with_its_answer_nothing_goes_on(
+    ollama, tmp_path, tool, capsys
+) -> None:
+    """`cagentic -p` said that it would tell when it was done, and ended."""
+    job = {"title": "Look", "prompt": "ERRAND: look", "command": "echo hi"}
+    ollama.tool_calls = [{"function": {"name": tool, "arguments": job}}]
+    options = {"prompt": "In the background", "host": ollama.url, "model": "big", "yolo": True}
+    assert cli._run_runtime(cli.RuntimeOptions(mode="chat", cwd=tmp_path, **options)) == 0
+    assert background.running() == [] and ollama.worked() == []
+    [answer] = [m for m in ollama.chats()[-1]["messages"] if m["role"] == "tool"]
+    assert "nothing can go on in the background here" in answer["content"]
+    assert "Error" not in capsys.readouterr().out

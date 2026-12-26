@@ -49,7 +49,7 @@ from . import (
 )
 from .agent import Agent
 from .ollama_client import OllamaClient, OllamaError, _is_apple_silicon, _normalize_host
-from .prompt import ALL_COMMANDS, LEAVE_WORDS, Prompt, leave_open_prompt
+from .prompt import ALL_COMMANDS, LEAVE_WORDS, Closed, Prompt, leave_open_prompt
 from .providers import (
     build_client as _build_client,
 )
@@ -60,6 +60,7 @@ from .providers import (
     parse_model as _parse_model_provider,
 )
 from .services.compact import SUMMARY_MARKER
+from .terminal_background import Beside
 
 OUTPUT_FORMAT = click.Choice(("text", "json", "stream-json"), case_sensitive=False)
 SERVICE = click.Choice(("github", "openai", "anthropic"), case_sensitive=False)
@@ -1039,6 +1040,13 @@ def _settle_in(agent: Agent, greet: bool = True) -> None:
             ui.meta(f"{len(overdue) - 5} more · use /remind to see all")
 
 
+# For the model that wants something to go on in the background where nobody will be left to hear
+# of it: `cagentic -p`, or a file as the input. It said it would, and the program ended.
+_ENDS_WITH_ITS_ANSWER = (
+    "nothing can go on in the background here, because Cagentic ends as soon as it has answered. Do "
+    "it now instead: agent_call and run_bash wait until it is done."
+)
+
 # How long a first Ctrl-C stays "armed" at the prompt. Long enough to be a
 # deliberate second press, short enough that an accidental one earlier in the
 # session cannot quit you much later.
@@ -1185,6 +1193,7 @@ def repl(
     agent.on_step = _on_step
     agent.on_turn_complete = _on_turn
     agent.engine.session_id = session["id"]
+    beside = Beside(agent, session, _persist_session, terminal_models.engines(cfg))
     agent.engine.get_ready = lambda: terminal_models.engines(cfg).get_ready(agent.engine)
 
     if resumed:
@@ -1214,6 +1223,7 @@ def repl(
                     else "ask changes"
                 ),
                 "tools": "tools on" if _has_tools() else "tools off",
+                "beside": beside.footer(),
                 # Cached for a few seconds inside branch_label — the toolbar
                 # repaints per keystroke and must not shell out to git that often.
                 "branch": _branch_label(agent.state.workspace),
@@ -1221,6 +1231,8 @@ def repl(
         )
     if prompt.status_note:
         ui.warn(prompt.status_note)
+    if getattr(prompt, "_piped", False):
+        agent.engine.background.closed_to_new = _ENDS_WITH_ITS_ANSWER
     if not agent.engine.stream:
         ui.warn("streaming is OFF — use /stream on to see tokens live.")
     if agent.state.dry_run:
@@ -1231,6 +1243,11 @@ def repl(
     # The chats, from /sessions, /resume or /search. Counted in a new list, "/delete 2" took
     # whatever had become the second since, because the app or a save had changed the order.
     shown_chats: list[dict] | None = None
+
+    def _may_leave() -> bool:
+        """Quitting ends what goes on in the background. Whoever has it running may not know."""
+        ends = background.ends_with_us()
+        return not ends or _agreed(f"{ends} Quit anyway?")
 
     def _saved_chat(arg: str) -> dict | None:
         """The saved chat that *arg* names, by number or id. Says so when there is none."""
@@ -1274,6 +1291,7 @@ def repl(
             if waiting := typeahead.waiting():
                 rest = "message waits" if waiting == 1 else "messages wait"
                 ui.meta(f"{waiting} more {rest}, and will be sent after your next one")
+            beside.take_in()  # what has ended during the last step of a reply
             if news := _learn.noticed_since(told_until):
                 # Kept while nobody was here, so nobody saw it happen. The app says it too.
                 told_until = time.time()
@@ -1283,17 +1301,21 @@ def repl(
             try:
                 line = prompt.ask(ui.prompt_prefix(), default=carried).strip()
                 interrupted_at = 0.0
-            except EOFError:
+            except EOFError as end:
                 # Ctrl-D is "end of input" and means it. Only Ctrl-C, which is
                 # far easier to hit by accident, has to be confirmed.
                 print()
-                return 0
+                if isinstance(end, Closed) or _may_leave():
+                    return 0
+                continue
             except KeyboardInterrupt:
                 print()
                 now = time.monotonic()
                 if now - interrupted_at <= _QUIT_CONFIRM_SECONDS:
                     return 0
                 interrupted_at = now
+                if ends := background.ends_with_us():
+                    ui.warn(ends)
                 ui.meta("press Ctrl-C again to exit, or /quit")
                 carried = ""
                 continue
@@ -1305,7 +1327,9 @@ def repl(
                 continue
 
         if line.lower() in LEAVE_WORDS:
-            return 0
+            if _may_leave():
+                return 0
+            continue
 
         # A project command (.cagentic/commands/*.md) runs as an ordinary turn, and the engine
         # fills it in. Looked up every time, so that a file counts as soon as it is there; the
@@ -1407,7 +1431,9 @@ def repl(
                 continue
 
             if cmd in ("quit", "exit", "bye", "q"):
-                return 0
+                if _may_leave():
+                    return 0
+                continue
             if cmd == "init":
                 from .project_scope import PROJECT_DIR, instruction_files
                 from .tools import apply_change
@@ -2342,6 +2368,7 @@ def repl(
                 ):
                     ui.meta("kept")
                     continue
+                background.end_quietly(background.started_for(session["id"]))
                 agent.reset()
                 if not _persist_session():
                     continue
@@ -2567,6 +2594,7 @@ def repl(
                     continue
                 try:
                     if sessions.delete(session_target["id"]):
+                        background.end_quietly(background.started_for(session_target["id"]))
                         ui.info(f"deleted “{title}”")
                     else:
                         ui.warn("delete failed")
@@ -2607,6 +2635,11 @@ def repl(
                     ui.warn("nothing to retry yet")
                     continue
                 ui.info(f"retrying: {last_user_input[:80]}")
+                kept = {m.get("_id") for m in retry_messages}
+                for index in _user_message_indices(agent.messages):
+                    if agent.messages[index].get("_id") not in kept:
+                        background.end_quietly(background.started_in(agent.messages[index:]))
+                        break
                 agent.load_messages(copy.deepcopy(retry_messages))
                 line = last_user_input
             else:
@@ -2832,6 +2865,7 @@ def _truncate_to_turn(agent: Agent, target: int) -> int:
         return 0
     cut = indices[target - 1]
     dropped = len(agent.messages) - cut
+    background.end_quietly(background.started_in(agent.messages[cut:]))
     agent.load_messages(agent.messages[:cut])
     return dropped
 
@@ -3365,6 +3399,8 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         return 0
 
     agent.engine.get_ready = lambda: terminal_models.engines(cfg).get_ready(agent.engine)
+    if args.prompt is not None:
+        agent.engine.background.closed_to_new = _ENDS_WITH_ITS_ANSWER
 
     def _keep(a: Agent) -> None:
         """What is said with -p in a chat that is continued belongs into that chat."""

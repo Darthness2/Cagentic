@@ -17,6 +17,7 @@ from __future__ import annotations
 import atexit
 import logging
 import subprocess
+import textwrap
 import threading
 import time
 import weakref
@@ -149,12 +150,16 @@ class BackgroundExecutor:
         self.errand: Callable[[str], ContextManager[Call]] = _own_call
         # And what to do when something has ended in a chat: on a thread that may wait.
         self.reported: Callable[[str], None] = lambda _chat: None
+        # Why nothing can go on here, where Cagentic ends with the reply. Else "".
+        self.closed_to_new = ""
         _EXECUTORS.add(self)
 
     # -- internal helpers -----------------------------------------------
 
     def _start(self, job: BackgroundJob, run: Callable[..., None], *args: Any) -> str:
         """Have a thread do *run(job, *args)*, which gives the slot back at its end."""
+        if self.closed_to_new:
+            raise RuntimeError(self.closed_to_new)
         if not self._slots.acquire(blocking=False):
             raise RuntimeError(
                 f"{MAX_INFLIGHT} jobs are running in the background already, and more at once "
@@ -424,6 +429,18 @@ def end_quietly(unwanted: Callable[[BackgroundJob], bool]) -> None:
         executor.end([job for job in executor.list() if unwanted(job)])
 
 
+def started_for(chat: str) -> Callable[[BackgroundJob], bool]:
+    """Which jobs belong to a *chat* that is deleted or emptied."""
+    return lambda job: job.chat == chat
+
+
+def started_in(removed: List[dict]) -> Callable[[BackgroundJob], bool]:
+    """Which jobs were started by replies that are taken out of their chat. After Regenerate a second
+    helper did the same work beside the first, and each brought its answer."""
+    said = "\n".join(str(m.get("content")) for m in removed if m.get("role") == "tool")
+    return lambda job: job.id in said
+
+
 def catch_up() -> None:
     """Say in their chats what was at work when Cagentic was closed or the computer went down.
 
@@ -441,7 +458,7 @@ def catch_up() -> None:
                 continue
             ended = message({"status": "closed", "result": "", **record}, apart=True)
             chat["messages"].append(ended)
-            sessions.save(chat)
+            sessions.save(chat, touch=False)  # `--continue` opened it, not the one used last
             if not record.get("quit"):  # that asks first, so then it is known
                 notice(chat["id"], ended)
     except Exception:
@@ -465,6 +482,22 @@ def notice(chat: str, ended: dict) -> dict | None:
         kind="background",
         ref=chat,
     )
+
+
+def ends_with_us() -> str:
+    """What quitting would end, for the question before it, or ""."""
+    said, jobs = [], running()
+    for kind, one, many in (
+        ("dream", "A helper is still at work", "helpers are still at work"),
+        ("bash", "A command is still running", "commands are still running"),
+    ):
+        names = [textwrap.shorten(j.label, 60, placeholder="…") for j in jobs if j.kind == kind]
+        if names:
+            listed = ", ".join(names[:3]) + (f" and {len(names) - 3} more" * (len(names) > 3))
+            said.append(f"{one if len(names) == 1 else f'{len(names)} {many}'}: {listed}.")
+    if said:
+        said.append(f"If you quit now, {'it stops' if len(jobs) == 1 else 'they stop'}.")
+    return " ".join(said)
 
 
 def running() -> list[BackgroundJob]:

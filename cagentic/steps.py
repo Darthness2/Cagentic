@@ -37,7 +37,7 @@ _ITEMS = re.compile(r"(\d+) ([\w-]+)\(s\)")  # 2 todo(s):
 # The number a tool gave a thing. The model names it by that later; to anybody else it is noise.
 _ID = re.compile(r"\b(?=\w*\d)[a-z]{0,10}_?[0-9a-f]{6,}(?:  | \u2014 )")
 _HAS_IDS = re.compile(r"(?:goal|calendar|reminder|routine|inbox|notification|email)_")
-_RAISED = re.compile(r"^[A-Z]\w*(?:Error|Exception): ")
+RAISED = re.compile(r"^[A-Z]\w*(?:Error|Exception): ")
 _NOT_THERE = re.compile(r"\(no [\w ]+ (?:named|with id)\b")
 # What only the model needs to hear, behind the answer: a line in brackets, or an instruction.
 _FOR_THE_MODEL = re.compile(r"^\[[^\]\n]{20,}\]\n?| Tell the user\.$", re.MULTILINE)
@@ -155,7 +155,7 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
     result = _ALIAS.sub("", str(result or ""))
     first = result.split("\n", 1)[0].strip()
     failed = first.startswith("ERROR")
-    error = _RAISED.sub("", first[6:].strip()) if failed else ""
+    error = RAISED.sub("", first[6:].strip()) if failed else ""
     denied = re.sub(r"^permission denied \((.+)\)$", r"\1", error)
     refused = _reason(_NOT_RUN, denied) or (_sentence(denied) if denied != error else "")
     if refused:
@@ -325,7 +325,7 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
         if "NOTE: NOT sandboxed" in result:
             shown["note"] = "Nothing limited what this command could reach."
     elif first.startswith("ERROR"):
-        text = _RAISED.sub("", first[6:].strip()) + ("\n" + rest if rest else "")
+        text = RAISED.sub("", first[6:].strip()) + ("\n" + rest if rest else "")
         if _sentence(text, 10_000) == outcome:
             return None
         if _HAS_IDS.match(tool):

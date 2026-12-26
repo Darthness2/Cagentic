@@ -17,7 +17,7 @@ from . import ui
 from .engine import STOPPED, Message, QueryEngine
 from .ollama_client import OllamaClient
 from .state import AppState
-from .steps import HELPER_DID
+from .steps import HELPER_DID, RAISED, reported
 from .tools import ToolContext, ask_at_the_terminal, last_truncated, was_cut
 
 
@@ -27,6 +27,8 @@ class Agent:
     # at each step, when every tool call has its result.
     on_step: Optional[Callable[["Agent"], None]] = None
     answering = False  # until the turn is over and stored
+    # Told True when the model is asked for the next piece of a reply, and False when that begins.
+    on_request: Optional[Callable[[bool], None]] = None
     prompt_follows = True  # where Ctrl-O shows the rest of a result; not after `cagentic -p`
 
     def __init__(
@@ -170,6 +172,8 @@ class Agent:
         self.answering = True
         try:
             for msg in gen:
+                if self.on_request:
+                    self.on_request(msg.kind == "context")
                 if msg.kind == "delta" or msg.data.get("delta"):
                     bar.on_delta(msg.data.get("text", ""))
                 elif msg.kind in ("context", "done"):
@@ -202,6 +206,8 @@ class Agent:
             _say_stopped(rs)
         finally:
             self.engine.stop_asked = None
+            if self.on_request:
+                self.on_request(False)
             if active_ta:
                 active_ta.stop()
                 # Whatever is left is a half-typed line: no Enter, no Ctrl-C,
@@ -376,6 +382,7 @@ def _outcome(result: str) -> str:
     first = re.sub(
         r"^(?:ERROR:(?: the helper ended without an answer:)?|OK:)\s*", "", first
     ).strip()
+    first = RAISED.sub("", first) if failed else first
     if size := re.fullmatch(r"(?:.+ {2})?\(([^()]+)\)(?: {2}(.+))?", first):
         return ui.single_line(size[1] + (f", {size[2]}" if size[2] else ""))
     if change := re.match(r"\S+ .* (\+\d+) (-\d+)(?: |$)", first):
@@ -474,8 +481,10 @@ def _render_result(call: dict, result: str, first_line: str, ok: bool, rs: _Rend
             _print_tool_line("×", heading, about, ended, ui.ERR)
         _show_printed(printed, rs.prompt_follows)
         return
+    in_short = str(call.get("outcome") or "")
     if not ok:
-        _print_tool_line("×", heading, about, _outcome(result), ui.ERR)
+        why = in_short if call.get("apart") else _outcome(result)
+        _print_tool_line("×", heading, about, why, ui.ERR)
         return
 
     if run is not None and run.name == name and about and ui.supports_cursor_control():
@@ -491,14 +500,28 @@ def _render_result(call: dict, result: str, first_line: str, ok: bool, rs: _Rend
         _print_tool_line("✓", many, ", ".join(named), "", ui.OK)
         return
     rs.run = _ToolRun(name, [about])
-    # What starts something in the background answers the model alone, with a number to ask by.
-    beside = name.endswith("_async")
-    outcome = str(call.get("outcome") or "") if beside else _outcome(result)
-    if name in ("agent_call", "helper_report") and call.get("outcome"):  # "1 step not done"
-        outcome = f"{call['outcome']} · {outcome}"
+    # What starts something in the background answers the model alone, with a number to ask by. And
+    # what stands apart follows as a whole.
+    outcome = in_short if name.endswith("_async") or call.get("apart") else _outcome(result)
+    if name in ("agent_call", "helper_report") and in_short != outcome:  # "1 step not done"
+        outcome = " · ".join(filter(None, (in_short, outcome)))
     if was_cut(result) and rs.prompt_follows:
         outcome = "Ctrl-O shows all of it" + (f" · {outcome}" if outcome else "")
     _print_tool_line("✓", heading, about, outcome, ui.OK)
+
+
+def show_ended(message: dict, rs: _RenderState | None = None) -> None:
+    """How a job in the background has ended, as its chat has it (`background.message`). Where no
+    reply passes on what a helper has found, all of that follows."""
+    rs, step = rs or _RenderState(), reported(message)
+    found = str((step["body"] or {}).get("text") or "") if step["name"] == "helper_report" else ""
+    if not message["_job"].get("apart"):
+        found = ""
+    for kind in ("tool_call", "tool_result"):
+        render_event(Message(kind, {**step, "apart": bool(found)}), rs)
+    if found:
+        rs.run = None
+        ui.assistant(found)
 
 
 def _say_stopped(rs: _RenderState) -> None:

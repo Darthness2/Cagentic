@@ -35,7 +35,6 @@ import secrets
 import select
 import shutil
 import socket
-import textwrap
 import threading
 import time
 import unicodedata
@@ -2750,7 +2749,7 @@ class Gateway:
                 if actor is not None and actor["lock"].locked():
                     return {"error": _CHAT_BUSY}
                 self._actors.pop(chat_id, None)
-            self._end_beside(lambda job: job.chat == chat_id)
+            self._end_beside(background.started_for(chat_id))
             proactive.dismiss_about("background", chat_id)
             # Asked while the chat is still there to say where it kept them.
             folder = _safe_upload_name(chat_id)
@@ -3761,18 +3760,7 @@ class Gateway:
 
     def background_warning(self) -> str:
         """The same about what works on in the background, in whichever chat."""
-        said, jobs = [], background.running()
-        for kind, one, many in (
-            ("dream", "A helper is still at work", "helpers are still at work"),
-            ("bash", "A command is still running", "commands are still running"),
-        ):
-            names = [textwrap.shorten(j.label, 60, placeholder="…") for j in jobs if j.kind == kind]
-            if names:
-                listed = ", ".join(names[:3]) + (f" and {len(names) - 3} more" * (len(names) > 3))
-                said.append(f"{one if len(names) == 1 else f'{len(names)} {many}'}: {listed}.")
-        if said:
-            said.append(f"If you quit now, {'it stops' if len(jobs) == 1 else 'they stop'}.")
-        return " ".join(said)
+        return background.ends_with_us()
 
     def cancel_pull(self, model: str) -> dict:
         (self.big_pulls if local_models.is_big(model) else self.pulls).cancel(model)
@@ -5598,15 +5586,9 @@ class Gateway:
             messages[at]["_replaced"] = [
                 {k: v for k, v in m.items() if k != "_replaced"} for m in removed
             ]
-            self._end_started_in(removed)
+            self._end_beside(background.started_in(removed))
         else:
             self.engine.messages = messages[:at] + removed
-
-    def _end_started_in(self, removed: list[dict]) -> None:
-        """End what replies had started that are taken out of the chat. After Regenerate a second
-        helper did the same work beside the first, and each brought its answer."""
-        said = "\n".join(str(m.get("content")) for m in removed if m.get("role") == "tool")
-        self._end_beside(lambda job: job.id in said)
 
     def swap_version(self, message_id: str) -> dict:
         """Show what the last Edit or Regenerate replaced, and keep what replaced it instead."""
@@ -5641,7 +5623,7 @@ class Gateway:
             if target is None:
                 return {"error": "This message is no longer in the saved chat."}
             # Truncate everything from this user message onward
-            self._end_started_in(self.engine.messages[target:])
+            self._end_beside(background.started_in(self.engine.messages[target:]))
             self.engine.messages = chat_before(self.engine.messages, target)
             self._save_current()
             return self.current_chat()

@@ -370,6 +370,11 @@ class Engines:
             rows, tells = status["models"], status["ollama"] != "slow"
         return next((r for r in rows if _key(r["name"]) == _key(spec)), {}), tells
 
+    def is_there(self, spec: str) -> bool:
+        """Whether *spec* can be asked without a load, which can push another model out."""
+        row, tells = self._inside(spec)
+        return not tells or (row.get("state") == "loaded" and not row.get("reload"))
+
     def bring_in(self, spec: str, stopping: Callable[[], bool] = lambda: False) -> float:
         """Have a local model in memory, and say meanwhile what that waits for.
 
