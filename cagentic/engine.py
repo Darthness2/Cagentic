@@ -2493,8 +2493,10 @@ class QueryEngine:
                 return
             self._listen()  # another model can have been chosen meanwhile
             # The time a reply took is what is compared between models. Loading isn't part of it,
-            # as it happens once, and has a line of its own.
+            # as it happens once, and has a line of its own. Nor is the reply in another chat that
+            # came first.
             self._turn_started = time.monotonic()
+            self.executor.waited = 0.0
 
         # Asks the model once how much it can read. That, another model or a new day (the app
         # stays open for weeks) changes what the prompt has to say.

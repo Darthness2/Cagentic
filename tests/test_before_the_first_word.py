@@ -61,6 +61,8 @@ class FakeOllama:
         self.reply = ["Hello", " there."]
         self.tool_calls: list[dict] = []  # what the next reply asks for, instead of words
         self.work_calls: list[list[dict]] = []  # the same for a routine or a helper, step by step
+        self.one_at_a_time = False  # as the real one, which has several requests wait in line
+        self.line: list[threading.Event] = []
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -139,8 +141,21 @@ class FakeOllama:
 
             def do_POST(self) -> None:  # noqa: N802
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                model = body.get("model", "")
                 fake.asked.append((self.path, body))
+                if not fake.one_at_a_time or self.path != "/api/chat":
+                    return self.respond(body)
+                turn = threading.Event()
+                fake.line.append(turn)
+                fake.line[0].set()
+                if self.wait(turn):
+                    self.respond(body)
+                fake.line.remove(turn)
+                for following in fake.line[:1]:
+                    following.set()
+                return None
+
+            def respond(self, body: dict) -> None:
+                model = body.get("model", "")
                 if self.path == "/v1/chat/completions":  # a cloud model, for once
                     if self.wait(fake.can_answer):
                         self.answer({"error": {"message": "no"}}, 400)
@@ -280,6 +295,11 @@ class Turn:
 
     def text(self, kind: str) -> str:
         return "".join(str(d.get("text") or "") for k, d in self.events if k == kind)
+
+    def told(self) -> list[tuple[str, str]]:
+        """What its page was told about the model: the state, and what or whom that waits for."""
+        told = [d for k, d in self.events if k == "model"]
+        return [(d["state"], d.get("chat") or d["waits_for"]) for d in told]
 
 
 def _until(check, seconds: float = 5) -> None:
@@ -942,6 +962,144 @@ def test_a_summary_is_not_worth_loading_a_model(gw, ollama) -> None:
     assert ollama.loaded == {"small": 8192}
     ollama.loaded = {"big": 32768}
     assert gw._summarize_compaction(chat, "big") == "A short name"
+
+
+# -- two chats at once ------------------------------------------------------------------------
+
+
+def _elsewhere(gw: Gateway, message: str, model: str = "") -> Turn:
+    """Leave the chat that is being answered, and ask something in a new one."""
+    _until(gw._turn_lock.locked)
+    gw.new_chat()
+    if model:
+        assert "error" not in gw.set_model(model)
+    return Turn(gw, message)
+
+
+def test_a_second_chat_says_whose_reply_comes_first(gw, ollama, monkeypatch) -> None:
+    # Ollama answers one request after the other. The second chat said "Reading your message" for
+    # as long as the first reply took. Its name counted as too slow, and no chat got one any more.
+    monkeypatch.setattr(gateway_module, "TITLE_PATIENCE", 0.2)
+    assert Turn(gw, "Is a heat pump loud?").ends_within(5)
+    ollama.one_at_a_time = True
+    ollama.can_answer.clear()
+    first, asked_in = Turn(gw, "And in winter?"), gw.session["id"]
+    _until(lambda: ollama.line)
+    second = _elsewhere(gw, "What is a comet made of?")
+    _until(second.told)
+    assert second.told() == [("queued", asked_in)]
+    [told] = [d for k, d in second.events if k == "model"]
+    assert told["title"] == "A short name"
+    time.sleep(0.6)
+
+    ollama.can_answer.set()
+
+    assert first.ends_within(5) and second.ends_within(5)
+    assert first.told() == [], "nobody came before the first one"
+    assert second.told() == [("queued", asked_in), ("ready", "")]
+    assert first.text("delta") == second.text("delta") == "Hello there."
+    assert gw.session["title"] == "A short name"
+    assert not gw._slow_to_name
+    assert dict(second.events)["done"]["stats"]["seconds"] < 0.5, "that time was another reply's"
+
+
+def test_stop_in_a_chat_that_waits_leaves_the_other_reply_alone(gw, ollama) -> None:
+    ollama.one_at_a_time = True
+    assert Turn(gw, "Is a heat pump loud?").ends_within(5)
+    ollama.can_answer.clear()
+    first = Turn(gw, "And in winter?")
+    _until(lambda: ollama.line)
+    second = _elsewhere(gw, "What is a comet made of?")
+    _until(second.told)
+    gw.abort_generation()
+    assert second.ends_within(2)
+    assert gw.engine.messages[-1] == {"role": "assistant", "content": "", "ending": STOPPED}
+    assert not first.ends_within(0.2)
+    ollama.can_answer.set()
+    assert first.ends_within(5)
+    assert first.text("delta") == "Hello there."
+
+
+def test_two_chats_do_not_push_out_each_others_model(gw, ollama) -> None:
+    # Between two steps of a reply Ollama takes its model for free. So each step of both chats
+    # began with loading: minutes, every time.
+    ollama.can_answer.clear()
+    ollama.tool_calls = [{"function": {"name": "list_dir", "arguments": {"path": "."}}}]
+    first, asked_in = Turn(gw, "What is in here?"), gw.session["id"]
+    _until(lambda: ollama.loads == ["big"])
+    second = _elsewhere(gw, "What is a comet made of?", model="small")
+    _until(second.told)
+    assert second.told() == [("queued", asked_in)]
+    # Whatever the first one has going on must not wait for somebody who waits for it.
+    assert gw._at_work("big") and not gw._at_work("small")
+    assert not gw._unanswered - {id(gw._known(asked_in).engine)}
+    time.sleep(0.6)
+    assert ollama.loads == ["big"]
+
+    ollama.can_answer.set()
+
+    assert first.ends_within(5) and second.ends_within(5)
+    assert ollama.loads == ["big", "small"]
+    assert [state for state, _ in second.told()] == ["queued", "ready", "loading", "ready"]
+    assert first.text("delta") == second.text("delta") == "Hello there."
+
+
+def test_models_that_are_both_in_memory_answer_side_by_side(gw, ollama) -> None:
+    assert Turn(gw, "Is a heat pump loud?").ends_within(5)
+    ollama.can_answer.clear()
+    first = Turn(gw, "And in winter?")
+    _until(lambda: len(ollama.chats()) == 2)
+    ollama.loaded["small"] = 8192
+    second = _elsewhere(gw, "What is a comet made of?", model="small")
+    _until(lambda: ollama.chats()[-1]["model"] == "small" or _named(ollama) == 2)
+    assert not first.ends_within(0)
+    ollama.can_answer.set()
+    assert first.ends_within(5) and second.ends_within(5)
+    assert second.told() == []
+    assert ollama.loads == ["big"]
+
+
+def test_a_reply_that_waits_for_the_person_lets_the_other_chat_go_first(gw, ollama) -> None:
+    ollama.tool_calls = [{"function": {"name": "run_bash", "arguments": {"command": "echo 1"}}}]
+    first, asked_in = Turn(gw, "Count to one"), gw.session["id"]
+    _until(lambda: first.events and first.events[-1][0] == "permission")
+    ollama.can_answer.clear()
+    second = _elsewhere(gw, "What is a comet made of?", model="small")
+    _until(lambda: ollama.loads == ["big", "small"])
+    assert "queued" not in dict(second.told())
+
+    # The answer comes while the other chat is being written: now that one goes first.
+    before = len(first.told())
+    assert gw.deliver_permission("yes", first.events[-1][1]["id"])
+    _until(lambda: len(first.told()) > before)
+    assert first.told()[before:] == [("queued", gw.session["id"])]
+    time.sleep(0.6)
+    assert ollama.loads == ["big", "small"]
+    ollama.can_answer.set()
+
+    assert first.ends_within(5) and second.ends_within(5)
+    assert ollama.loads == ["big", "small", "big"]
+    states = [state for state, _ in first.told()[before:]]
+    assert states == ["queued", "ready", "loading", "ready"]
+    assert first.text("delta") == second.text("delta") == "Hello there."
+    said = gw.load_chat(asked_in)["messages"]
+    assert said[-1]["content"] == "Hello there."
+
+
+def test_a_reply_keeps_its_model_when_that_has_to_be_loaded_again(gw, ollama) -> None:
+    # A model that is chosen during a reply is for the next message, also after a wait in which
+    # another chat had the memory.
+    ollama.tool_calls = [{"function": {"name": "run_bash", "arguments": {"command": "echo 1"}}}]
+    turn = Turn(gw, "Count to one")
+    _until(lambda: turn.events and turn.events[-1][0] == "permission")
+    ollama.loaded.clear()
+    assert gw.set_model("small") == {"model": "small", "after_reply": True}
+    assert gw.deliver_permission("yes", turn.events[-1][1]["id"])
+    assert turn.ends_within(5)
+    assert ollama.loads == ["big", "big"]
+    assert [body["model"] for body in ollama.chats()] == ["big", "big"]
+    assert Turn(gw, "Next").ends_within(5)
+    assert ollama.chats()[-1]["model"] == "small"
 
 
 # -- a model that can't do everything ---------------------------------------------------------

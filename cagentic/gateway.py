@@ -26,6 +26,7 @@ import contextlib
 import errno
 import functools
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -148,6 +149,8 @@ LAN_PAUSED = (
 
 # The events that show that a reply has begun: from then on others get their turn, too.
 _FIRST_WORDS = {"delta", "thinking", "tool_call", "assistant", "done", "error"}
+# What comes while the model is still answering. Everything else says that it is done with that.
+_WHILE_ASKED = {"delta", "thinking", "plan", "warn", "model"}
 STILL_WORKING = "Cagentic is still working on the previous message."
 # How many seconds a finished reply can still be read, by a page that was told that it is written.
 REPLY_KEPT = 60.0
@@ -408,6 +411,11 @@ def _asked_so_far(messages: list[dict], reply: Reply) -> list[dict]:
     return [*messages, {"role": "user", "content": reply.message}]
 
 
+def _shown_title(session: dict) -> str:
+    title = session.get("title")
+    return title if title not in (None, "", "untitled") else "New chat"
+
+
 def _goes_on(messages: list[dict]) -> bool:
     """Whether a message that waited for the last reply can follow it. It was written for a reply
     that comes to its end, and not for one that was stopped or failed."""
@@ -446,11 +454,20 @@ class _Chat:
         self.session, self.engine = session, engine
         # Held for as long as a reply is written, and by all else that changes the messages.
         self.lock = threading.Lock()
-        # The model that was chosen for it. A reply keeps the one it began with: see
-        # Gateway._use_chosen_model.
+        # The model that was chosen for it. A reply keeps the one it began with, and that is the one
+        # it `asked` first: see Gateway._use_chosen_model.
         self.spec, self.client, self.model = spec, engine.client, engine.model
+        self.asked = False
         self.emit: Any = None  # what its reply is written to, while there is one
         self.waiting = False  # for its model to be loaded, so nothing is asked yet
+        # Replies by models on this computer take turns: see Gateway._ahead_of. `place` says since
+        # when this one is at work, 0 while there is none, and it `rests` while it waits for the
+        # person. `behind` is the chat that comes first, for as long as this one waits for it, and
+        # `held_up` is when that began.
+        self.place = 0
+        self.rests = False
+        self.behind: _Chat | None = None
+        self.held_up = 0.0
         self.saved_mark: tuple[list[str], str] = ([], "")  # how it was when it was last stored
         # Where it began, to see that it was moved, and the folder it should have.
         self.opened_in: Path = engine.state.workspace
@@ -1067,6 +1084,10 @@ class Gateway:
         # Turns whose model hasn't said a word yet, and what makes way for them: see `_errand`.
         self._unanswered: set[int] = set()
         self._errands: set[hang_up.Errand] = set()
+        self._places = itertools.count(1)  # see _Chat.place
+        # The chats that have asked a model on this computer and wait for all of its answer.
+        self._line: list[_Chat] = []
+        self._line_lock = threading.Lock()
         self._slow_to_name: set[str] = set()  # models that aren't asked for a chat's name
         self._last_reply = 0.0  # when one ended, whichever chat it was in
         self._quitting = False
@@ -1477,16 +1498,20 @@ class Gateway:
         """
         emit = chat.emit
         deadline = time.monotonic() + 300
-        while True:
-            with cv:
-                if prompt_id not in answers:
-                    cv.wait(1.0)
-                if prompt_id in answers:
-                    return answers.pop(prompt_id)
-            if chat.engine.stopping():
-                return None  # the Stop came just before the prompt, and found nothing to wake
-            if not isinstance(emit, Reply) and time.monotonic() >= deadline:
-                return None
+        chat.rests = True
+        try:
+            while True:
+                with cv:
+                    if prompt_id not in answers:
+                        cv.wait(1.0)
+                    if prompt_id in answers:
+                        return answers.pop(prompt_id)
+                if chat.engine.stopping():
+                    return None  # the Stop came just before the prompt, and found nothing to wake
+                if not isinstance(emit, Reply) and time.monotonic() >= deadline:
+                    return None
+        finally:
+            chat.place, chat.rests = next(self._places), False
 
     def _drop_prompts(self, engine: object) -> None:
         """Wake a stopped turn that is waiting on the person, unanswered."""
@@ -2257,7 +2282,8 @@ class Gateway:
     def _at_work(self, spec: str) -> bool:
         """Is this very model needed right now, for a reply or for an errand?"""
         # The one the reply began with; another can have been chosen for the next message.
-        needed = [self._spec_of(c.engine) for c in self._all_chats() if c.emit is not None]
+        chats = [c for c in self._all_chats() if c.emit is not None]
+        needed = [self._spec_of(c.engine) for c in chats if not (c.rests or c.behind)]
         needed += [errand.model for errand in list(self._errands) if not errand.ended]
         return self._model_id(spec) in [self._model_id(model) for model in needed if model]
 
@@ -2325,7 +2351,7 @@ class Gateway:
             out.append(
                 {
                     "id": s["id"],
-                    "title": s["title"] if s["title"] not in (None, "", "untitled") else "New chat",
+                    "title": _shown_title(s),
                     "updated_at": s["updated_at"],
                     "turns": s["turns"],
                     "project_id": s.get("project_id", ""),
@@ -2935,7 +2961,7 @@ class Gateway:
         save()
         emit("chat_titled", {k: session.get(k) for k in ("id", "title", "project_id")})
 
-    def _name_chat(self, engine, session: dict, words: str, emit, call, save) -> None:
+    def _name_chat(self, chat: _Chat, words: str, emit, call, save) -> None:
         """Have the model name a new chat, which has been called *words* so far.
 
         Mete's call (Dec 21): the title used to be written after the reply, and
@@ -2946,6 +2972,7 @@ class Gateway:
         Not every client's request can be hung up on, so it runs on its own thread while
         this waits for Stop: New chat still answers at once.
         """
+        engine, session = chat.engine, chat.session
         client, model, spec = engine.client, engine.model, self._spec_of(engine)
         if spec in self._slow_to_name:
             return
@@ -2965,7 +2992,9 @@ class Gateway:
         worker.start()
         patience = time.monotonic() + TITLE_PATIENCE
         while worker.is_alive() and not call.ended:
-            if time.monotonic() > patience:
+            if chat.behind is not None:  # it isn't slow, it answers another chat first
+                patience = time.monotonic() + TITLE_PATIENCE
+            elif time.monotonic() > patience:
                 self._slow_to_name.add(spec)
                 break
             worker.join(0.1)
@@ -5120,7 +5149,7 @@ class Gateway:
             save_error = self._set_default(self._model_spec)
         if save_error:
             return {"error": save_error, "model": self._model_spec}
-        if self._open.emit is not None and not self._open.waiting:
+        if self._open.emit is not None and (self._open.asked or not self._open.waiting):
             # The reply on screen is still the other model's, so the page can say from when on.
             return {"model": self._model_spec, "after_reply": True}
         return {"model": self._model_spec}
@@ -5212,6 +5241,8 @@ class Gateway:
         a reply that was using tools carried on with the new model after its next one, and what
         the first model couldn't do was saved as the second one's shortcoming (Dec 2026).
         """
+        if chat.asked:
+            return
         engine = chat.engine
         before = str(engine.state.active_model_spec or "")
         if engine.client is chat.client and before == chat.spec:
@@ -5249,7 +5280,7 @@ class Gateway:
     def _begin_reply(self, emit: Any, chat: _Chat | None = None) -> None:
         chat = chat or self._open
         with self._model_lock:
-            chat.emit = emit
+            chat.emit, chat.place = emit, next(self._places)
             self._use_chosen_model(chat)
             if chat.spec:
                 chat.session["model"] = chat.spec  # the chat goes on with this one
@@ -5257,7 +5288,7 @@ class Gateway:
     def _end_reply(self, chat: _Chat | None = None) -> None:
         chat = chat or self._open
         with self._model_lock:
-            chat.emit = None
+            chat.emit, chat.place, chat.asked = None, 0, False
             self._last_reply = time.time()
             self._use_chosen_model(chat)  # another one may have been chosen meanwhile
 
@@ -5898,6 +5929,95 @@ class Gateway:
             tell("ready")
         return int((time.monotonic() - since) * 1000) if since else 0
 
+    def _ahead_of(self, chat: _Chat) -> _Chat | None:
+        """The chat whose reply comes first: it is being written by another model on this
+        computer, and that one would have to make room for this chat's.
+
+        Ollama frees a model as soon as nobody asks it anything, and a reply that uses tools leaves
+        it free between two steps. So two such replies at once pushed each other's model out with
+        every step, a minute of loading each time. When both models are in memory nobody waits.
+        """
+        engine = chat.engine
+        mine = self._spec_of(engine)
+        if not self._runs_here(engine):
+            return None
+        for other in sorted(self._all_chats(), key=lambda c: c.place):
+            theirs = self._spec_of(other.engine)
+            if not 0 < other.place < chat.place or other.rests or not self._runs_here(other.engine):
+                continue
+            if self._model_id(theirs) != self._model_id(mine) and not all(
+                known is False or row.get("state") == "loaded"
+                for row, known in map(self._in_memory, (mine, theirs))
+            ):
+                return other
+        return None
+
+    def _wait_in_line(self, chat: _Chat, call: hang_up.Call) -> bool:
+        """Wait until no reply comes before the one in *chat*. Returns whether there was any."""
+        waited, mine = False, id(chat.engine)
+        try:
+            while not call.ended:
+                with self._model_lock:  # as in `_bring_in_model`: one that needs no waiting, maybe
+                    self._use_chosen_model(chat)
+                ahead = self._ahead_of(chat)
+                if ahead is None:
+                    break
+                if not waited:
+                    waited = chat.waiting = True
+                    chat.held_up = time.monotonic()
+                    # What that reply has going on in the background must not wait for this one.
+                    self._unanswered.discard(mine)
+                if ahead is not chat.behind:
+                    self._tell_whose_turn(chat, ahead)
+                call.wait(0.5)
+        finally:
+            if waited:
+                chat.waiting = False
+                self._unanswered.add(mine)
+                self._tell_whose_turn(chat, None)
+        return waited
+
+    def _line_up(self, chat: _Chat) -> None:
+        """*chat*'s model is asked something. On this computer a model answers one request after
+        the other, so a second chat hears nothing for as long as the first one's answer takes."""
+        if self._runs_here(chat.engine):
+            with self._line_lock:
+                chat.held_up = time.monotonic()
+                self._line = [c for c in self._line if c is not chat] + [chat]
+                self._tell_the_line()
+
+    def _step_out(self, chat: _Chat) -> None:
+        """The model has answered."""
+        with self._line_lock:
+            if chat in self._line:
+                self._line.remove(chat)
+                chat.behind = None
+                self._tell_the_line()
+
+    def _tell_the_line(self) -> None:
+        first: dict[str, _Chat] = {}
+        for chat in self._line:
+            ahead = first.setdefault(self._model_id(self._spec_of(chat.engine)), chat)
+            now = ahead if ahead is not chat else None
+            if now is not chat.behind:
+                self._tell_whose_turn(chat, now)
+
+    def _tell_whose_turn(self, chat: _Chat, ahead: _Chat | None) -> None:
+        """*chat* waits for the reply in *ahead*, or not any longer. Its page is told."""
+        chat.behind = ahead
+        spec = self._spec_of(chat.engine)
+        told: dict[str, Any] = {"model": spec, "name": model_display_name(spec)[0], "size": 0}
+        if ahead is None:
+            told.update(state="ready", waits_for="")
+            # That time isn't the reply's, as little as the time it waits for the person.
+            chat.engine.executor.waited += time.monotonic() - chat.held_up
+        else:
+            told.update(state="queued", waits_for="reply", chat=ahead.id)
+            told["title"] = _shown_title(ahead.session)
+        emit = chat.emit
+        if emit is not None:
+            emit("model", told)
+
     @staticmethod
     def _runs_here(engine) -> bool:
         """Is this engine's model one that has to be in this computer's (or its server's) memory?"""
@@ -5946,14 +6066,17 @@ class Gateway:
             def get_ready() -> int:
                 """The message is in the chat. What there is to do before its model is asked."""
                 words = self._list_chat(engine, chat.session, emit, save)
+                self._wait_in_line(chat, call)
                 loading = self._bring_in_model(engine, emit, call)
                 if not call.ended:
                     self._fit_to_model(engine)
                 if words and not call.ended:
-                    self._name_chat(engine, chat.session, words, emit, call, save)
+                    self._line_up(chat)
+                    self._name_chat(chat, words, emit, call, save)
                 return loading
 
             engine.get_ready = get_ready
+            place = 0  # in the line, when the model was last asked
             try:
                 # Refresh the user's live goals/calendar context before every turn.
                 self._rebuild_suffix(chat)
@@ -5969,6 +6092,18 @@ class Gateway:
                         if ev.kind == "context" or (asked and not is_first):
                             save()
                         emit(ev.kind, ev.data)
+                        if ev.kind == "context":  # the model is asked next
+                            waited = place and self._wait_in_line(chat, call)
+                            if waited or place not in (0, chat.place):
+                                # Another chat's model can have pushed this one out meanwhile. If
+                                # it can't be loaded again, the request says why.
+                                with contextlib.suppress(_NoReply):
+                                    loading = self._bring_in_model(engine, emit, call)
+                                    engine.executor.waited += loading / 1000
+                            place, chat.asked = chat.place, True
+                            self._line_up(chat)
+                        elif ev.kind not in _WHILE_ASKED:
+                            self._step_out(chat)
             except Exception as e:
                 # The emit callback may discard this (a headless caller, a test
                 # stub), so log the traceback too. Flattening every failure into
@@ -5979,6 +6114,7 @@ class Gateway:
             finally:
                 engine.get_ready = None
                 record.close()
+                self._step_out(chat)
                 self._unanswered.discard(id(engine))
                 if call.ended:  # Stop is for everything the model does
                     self._stop_learning()

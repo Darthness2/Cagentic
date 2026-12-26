@@ -8,6 +8,7 @@ Skipped unless Playwright is installed, like test_browser_smoke.py.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 import time
@@ -37,6 +38,7 @@ class Storyteller:
     def __init__(self) -> None:
         self._gates: dict[str, threading.Event] = {}
         self.asked: list[str] = []
+        self.turn = contextlib.nullcontext()  # a lock: it answers one chat after the other
 
     def gate(self, message: str) -> threading.Event:
         return self._gates.setdefault(message, threading.Event())
@@ -75,14 +77,15 @@ class Storyteller:
         elif messages[-1]["role"] != "tool" and "plan" in said:
             calls = [{"name": "exit_plan_mode", "arguments": {"plan": "1. Pack\n2. Drive"}}]
         else:
-            yield "thinking", "Let me see."
-            text = f"First of {said}. "
-            yield "delta", text
-            self.gate(said).wait(30)
-            if "break" in said:
-                raise OllamaError("model runner has unexpectedly stopped")
-            yield "delta", "And the rest."
-            text += "And the rest."
+            with self.turn:
+                yield "thinking", "Let me see."
+                text = f"First of {said}. "
+                yield "delta", text
+                self.gate(said).wait(30)
+                if "break" in said:
+                    raise OllamaError("model runner has unexpectedly stopped")
+                yield "delta", "And the rest."
+                text += "And the rest."
         message = {"role": "assistant", "content": text}
         if calls:
             message["tool_calls"] = [{"function": call} for call in calls]
@@ -500,6 +503,36 @@ def test_a_message_that_waits_in_two_windows_is_answered_once(app, model, window
     for page in (here, there):
         assert page.locator(".msg-row.user").count() == 2 and waits(page) == []
         assert page.locator(".note-row").count() == 0 and page.input_value("#input") == ""
+
+
+def test_a_chat_says_which_reply_it_waits_for(app, model, window, monkeypatch):
+    model.turn = threading.Lock()
+    monkeypatch.setattr(app, "_runs_here", lambda _engine: True)
+    monkeypatch.setattr(app, "_bring_in_model", lambda *_a: 0)
+    page = window()
+    send_and_leave(page, "a tale of two cities")
+    send(page, "the weather in the alps")
+
+    def says():
+        line = page.locator(".thinking-row")
+        return line.inner_text().split("\n") if line.count() else [""]
+
+    def waits_for_the_other():
+        # By the name it has in the list, which changes when the model has thought of one.
+        name = page.locator(".chat-item-j:not(.active) .ci-title").inner_text()
+        assert "tale of two cities" in name
+        return says()[0] == f"Waiting for the reply in \u201c{name}\u201d"
+
+    until(waits_for_the_other, True)
+    until(lambda: says()[-1], "Models on this computer answer one chat after the other.")
+    page.reload()
+    page.wait_for_selector(".chat-item-j .ci-title")
+    until(waits_for_the_other, True)
+    model.go("a tale of two cities")
+    until(lambda: reply(page), "First of the weather in the alps.")
+    assert says() == [""]
+    model.go("the weather in the alps")
+    until(lambda: answering(page), False)
 
 
 # -- what the list says about the other chats --------------------------------------------------
