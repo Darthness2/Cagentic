@@ -2375,6 +2375,20 @@ def test_a_first_download_that_failed_says_why_and_can_be_tried_again(dialog: Di
     assert "The disk is full" in page.inner_text("#firstModel")
     assert "Start with a smaller one" in page.inner_text("#starterPromptList")
     assert page.is_visible("#firstModel [data-pull]:has-text('Try again')")
+    # "Couldn't download Qwen3 30B. Show why" stood in red right above the reason, and led away from it.
+    notice = page.locator("#appToast.show")
+    assert notice.count() == 0
+    assert (
+        page.text_content("#responseStatus") == "Couldn’t download Qwen3 30B."
+    )  # for a screen reader
+    # Behind a window nobody sees that row.
+    dialog.says[PULL] = dialog.says[PULLS] = {"pulls": [{**row, "state": "running", "error": ""}]}
+    page.click("#firstModel [data-pull]:has-text('Try again')")
+    page.wait_for_selector("#firstModel .mb-bar")
+    page.evaluate("openSettings('general')")
+    dialog.says[PULLS] = {"pulls": [row]}
+    sync_api.expect(notice).to_contain_text("Couldn’t download Qwen3 30B.")
+    page.evaluate("closeSettings()")
     dialog.says["/api/models/pull/dismiss"] = dialog.says[PULLS] = {"pulls": []}
     page.click("#firstModel [data-dismiss]")
     page.wait_for_selector("#firstModel .first-card [data-pull]")

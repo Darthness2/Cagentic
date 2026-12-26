@@ -9102,20 +9102,22 @@ function mbAfterCancel(p){
   if(!mbIsOpen()) toast(modelTitle(p.model)+': '+p.status);
   mbRefreshInstalled();
 }
-// The row in the window tells how a download ended. A message is for when nobody is looking at it.
+// The row in the window tells how a download ended, and so does the one on the first screen. A message is
+// for when nobody is looking at either.
 async function mbEnded(p){
-  const name=modelTitle(p.model), look={label:'Show why',run:()=>openModels()};
+  const name=modelTitle(p.model), look={label:'Show why',run:()=>openModels()}, told=mbIsOpen()||!!$('#firstModel')&&!_visibleDialog();
   const waited=!state.settings.model&&_queue.length; // what was written goes out now, which says it all
   if(p.state==='cancelled'&&!mbNotGone(p)) mbToast('Stopped downloading '+name+'.');
   if(mbNotGone(p)) mbAfterCancel(p);
-  if(p.state==='error'&&!mbIsOpen()){ toast('Couldn’t download '+name+'.',true,look); $('#appToast')._about='download'; }
+  if(p.state==='error'&&!told){ toast('Couldn’t download '+name+'.',true,look); $('#appToast')._about='download'; }
+  else if(p.state==='error'&&!mbIsOpen()) $('#responseStatus').textContent='Couldn’t download '+name+'.'; // for whoever hears the screen
   if(p.state!=='done') return;
   // It isn't in the list of installed models yet, and its button would say Download again.
   mb.settling.add(mbKey(p.model));
   if(isBig(p.model)&&!mem.big) await memPoll();  // the first one brings the program that runs it
   await mbRefreshInstalled(); await mbRefreshSettings();
   mb.settling.delete(mbKey(p.model)); mbRenderDownloads(); mbRerender();
-  if(p.warning){ if(!mbIsOpen()) toast(name+' is downloaded, but can’t run here.',true,look); return; }
+  if(p.warning){ if(!told) toast(name+' is downloaded, but can’t run here.',true,look); return; }
   if(!state.settings.model) await takeModel(mbOwnName(p.model)); // nobody else to answer
   // Chosen while it was tried out: "is ready" stood beside "Loading 14s" in the header.
   const inUse=/^(?:loading|loaded)$/.test(modelState(state.settings.model).kind);
