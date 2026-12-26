@@ -63,6 +63,7 @@ def page(expr: str, *names: str, before: str = ""):
 
 
 _NAMING = (
+    "isBig",
     "_MODEL_WORDS",
     "_MODEL_SPACED",
     "_MODEL_BUILD",
@@ -138,6 +139,16 @@ def test_two_builds_of_one_model_can_be_told_apart() -> None:
     assert titles("qwen3:8b", "qwen3-8b:latest", installed=("qwen3:8b", "qwen3-8b:latest")) == [
         "Qwen3 8B (qwen3:8b)",
         "Qwen3 8B (qwen3-8b)",
+    ]
+    # One model in both engines was told apart by "(Qwen4-35B-A3B-UD-Q4_K_M.gguf)", or not at all.
+    big = "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf"
+    for ours in (q4, "qwen4:35b-a3b"):
+        both = ["Qwen4 35B A3B (Ollama)", "Qwen4 35B A3B (Magnitude)"]
+        assert titles(ours, big, installed=(ours, big)) == both
+    assert titles(q4, q6, big, installed=(q4, q6, big)) == [
+        "Qwen4 35B A3B (Q4_K_M, Ollama)",
+        "Qwen4 35B A3B (Q6_K)",
+        "Qwen4 35B A3B (Magnitude)",
     ]
 
 
@@ -381,7 +392,7 @@ const wait={phase:'loading',spec:'gemma3:12b',since:0,again:false};
 const LOAD_TIMES_KEY='k', localStorage={getItem:()=>SAVED,setItem(){}};
 const getThread=()=>({querySelectorAll:()=>({length:1})});
 """
-_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "waitLabel")
+_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "loadStep", "waitLabel")
 _WAITING += ("isBig", "firstLoad", "waitHint")
 
 
@@ -410,6 +421,30 @@ def test_a_model_that_is_loading_is_not_called_thinking() -> None:
     # After a step it goes on thinking, also while it reads what came back: one word, one clock.
     assert at("reading", 2, again=True)[0] == "Thinking"
     assert at("thinking", 2)[0] == "Thinking"
+
+
+@needs_node
+def test_the_line_keeps_the_model_while_its_engine_starts_and_room_is_made() -> None:
+    """Within thirteen seconds one message read "Loading LFM2.5", "Starting Magnitude", "Making room in
+    memory", "Starting Magnitude" and "Loading LFM2.5 into memory", in the chat and in the header.
+    Somebody had chosen a model, and no Magnitude."""
+    big = "magnitude:hf:LiquidAI/LFM2.5-350M-GGUF/LFM2.5-350M-Q4_K_M.gguf"
+    for spec, name, engine in (
+        (big, "LFM2.5 350M", "Magnitude"),
+        ("gemma3:12b", "Gemma 3 12B", "Ollama"),
+    ):
+        setup = _WAIT.replace("SAVED", json.dumps(json.dumps({spec.lower(): 9}))).replace(
+            "gemma3:12b", spec
+        )
+        steps = """['engine','room',''].map(why=>{ wait.waitsFor=why;
+            return [waitLabel(), waitHint(2), waitHint(5), memDetail({name:wait.spec,state:'loading',waits_for:why})]; })"""
+        names = (*_WAITING, "memStays", "memSlow", "memDetail")
+        line, menu = f"Loading {name} into memory", "Loading into memory…"
+        assert page(steps, *names, before=setup + "const mem={unified:false,rows:new Map()};") == [
+            [line, "", f"{engine}, which runs this model, is starting.", menu],
+            [line, "", "Making room in memory first.", menu],
+            [line, "", "The next messages won’t wait for this.", menu],
+        ]
 
 
 @needs_node
@@ -442,9 +477,11 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     const clock=()=>Date.now();
     const LOAD_TIMES_KEY='k', localStorage={getItem:()=>kept.k||'{}',setItem:(k,v)=>{ kept.k=v; }};
     const live={thinking:{}}, mbKey=n=>n, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{};
-    const loadHeld=new Map();
+    const loadHeld=new Map(), loadWaited=new Map(), state={chats:[]};
+    const memKey=mbKey, mm={catalog:{groups:[{models:[{spec:'gemma3:12b',size:8e9}]}]}};
     """
-    names = ("loadTimes", "noteLoadTime", "setWaitPhase", "waitForModel")
+    names = ("loadTimes", "noteLoadTime", "setWaitPhase", "waitForModel", "noteHeld", "loadWaits")
+    names += ("catalogRow",)
 
     def learned(*steps: str) -> dict:
         said = f"({', '.join(steps)}, [loadTimes(), Math.round((Date.now()-wait.since)/1000)])"
@@ -459,6 +496,48 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     # What a load waited for before it began, such as the reply in another chat, is no part of it.
     begins = "(wait.waitsFor='reply', waitForModel({model:'gemma3:12b',state:'loading'}))"
     assert learned(begins, ready)[0] == {}
+    # "(8 GB)" stands there before Ollama has been asked for it, or it came a second or two later.
+    begins = "waitForModel({model:'gemma3:12b',state:'loading',size:0})"
+    assert page(f"({begins}, wait.size)", *names, before=setup) == 8e9
+
+
+@needs_node
+def test_the_clock_of_a_load_begins_with_the_loading() -> None:
+    """ "Waiting for the reply in “A lighthouse keeper” 2m 24s" went on as "Loading LFM2.5 350M into memory
+    2m 25s" in the first second of loading it."""
+    setup = r"""
+    const now=Date.now(), state={chats:[],busy:false}, live={thinking:{}};
+    const wait={phase:'loading',spec:'gemma3:12b',since:now-145000,waitsFor:'reply',size:0};
+    const mem={rows:new Map([['gemma3:12b',{name:'gemma3:12b',state:'loading',waits_for:'reply'}]]),
+      also:new Map(),since:new Map([['gemma3:12b',now-146000]])};
+    const mbKey=n=>n, plainTitle=t=>t, modelTitle=n=>n, clock=()=>Date.now();
+    const setWaitPhase=()=>{}, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{};
+    const mm={catalog:null}, loadHeld=new Map(), loadWaited=new Map(), secs=()=>Math.round((Date.now()-loadSince('gemma3:12b'))/1000);
+    const told=why=>{ mem.rows.get('gemma3:12b').waits_for=why; waitForModel({model:'gemma3:12b',state:'loading',waits_for:why}); return secs(); };
+    """
+    names = (
+        "isBig",
+        "memKey",
+        "memRow",
+        "memSince",
+        "loadHeldBy",
+        "loadSince",
+        "loadWaits",
+        "noteHeld",
+        "waitForModel",
+        "catalogRow",
+    )
+    # Its own steps, such as starting the engine, are part of the loading.
+    assert page("[secs(), told('reply'), told('engine'), told('')]", *names, before=setup) == [
+        146,
+        146,
+        0,
+        0,
+    ]
+    before = setup.replace("waitsFor:'reply'", "waitsFor:''").replace(
+        "waits_for:'reply'", "waits_for:''"
+    )
+    assert page("[secs(), told('engine'), told('')]", *names, before=before) == [146, 146, 146]
 
 
 _STATE = r"""
@@ -486,6 +565,7 @@ _STATES = (
     "providerName",
     "atHome",
     "loadWaits",
+    "loadStep",
     "isFirstPull",
     "firstPull",
     "comingModel",
@@ -514,6 +594,9 @@ def test_the_dot_beside_the_model_is_about_the_model() -> None:
     assert look(gemma) == ("idle", "")
     assert look(gemma, rows=[{"name": gemma, "state": "loaded"}]) == ("ready", "")
     assert look(gemma, rows=[{"name": gemma, "state": "loading"}]) == ("busy", "Loading…")
+    for step in ("engine", "room"):  # of the loading itself
+        steps = [{"name": gemma, "state": "loading", "waits_for": step}]
+        assert look(gemma, rows=steps) == ("busy", "Loading…")
     assert look(gemma, ollama=False) == ("bad", "Ollama is off")
     assert look(gemma, models=[{"spec": gemma, "missing": True}]) == ("bad", "Not installed")
     assert look("anthropic:claude-opus-5-6") == ("", "Cloud")
@@ -536,7 +619,7 @@ def test_the_clock_of_a_load_starts_when_the_load_does() -> None:
         setup = _STATE.replace("MODELS", "[]").replace("PULLS", "[]").replace("OLLAMA", "true")
         setup = setup.replace("ROWS", json.dumps([[gemma, {"name": gemma, **row}]]))
         clocks = (
-            f"mem.since.set('{gemma}',Date.now()-81000), loadHeld.set('{gemma}',Date.now()-21000)"
+            f"mem.since.set('{gemma}',Date.now()-81000), loadWaited.set('{gemma}',Date.now()-21000)"
         )
         return page(
             f"(state.chats=[], {clocks}, Object.assign(wait,{waiting}), describeModel('{gemma}').text)",

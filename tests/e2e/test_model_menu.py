@@ -1149,6 +1149,27 @@ def test_a_model_that_couldnt_be_loaded_comes_with_the_step_that_helps(
         expect(pg.locator("#tn-num_ctx")).to_be_focused()
 
 
+def test_a_load_that_fails_under_a_message_is_told_once(gw, pg, ollama, monkeypatch) -> None:
+    """The chat gave the reason with its buttons, and a second later a notice with the same words and
+    the same button came up over it."""
+    go = threading.Event()
+
+    def load(*_a, **_k):
+        go.wait(10)
+        raise ModelMemoryError("This model ran out of memory.")
+
+    monkeypatch.setattr(ollama, "load", load)
+    pg.fill("#input", "hi")
+    pg.press("#input", "Enter")
+    until(pg, "(memRow(state.settings.model)||{}).state==='loading'")
+    pg.evaluate("clearTimeout(mem.timer)")  # the next look comes after the end of the reply
+    go.set()
+    expect(pg.locator(".ending .note-text")).to_have_text("This model ran out of memory.")
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#msState")).to_have_text("Couldn\u2019t load")
+    expect(pg.locator("#appToast.show")).to_have_count(0)
+
+
 def test_a_second_try_to_load_takes_back_what_was_said_of_the_first(
     gw, pg, ollama, monkeypatch
 ) -> None:

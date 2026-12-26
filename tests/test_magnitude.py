@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -587,6 +588,50 @@ def test_an_unfamiliar_record_costs_facts_not_the_list():
     assert row["name"] == "local:x:1" and row["fit"] == "checking"
 
 
+def _changed(part, path=()):
+    """*part* with one of its fields renamed, or with another kind of value, for each of them."""
+    for key, value in part.items():
+        yield (*path, key), {**{k: v for k, v in part.items() if k != key}, key + "New": value}
+        for other in (None, "new", 7, 1.5, True, [], ["new"], {}, {"_tag": "New"}):
+            yield (*path, key), {**part, key: other}
+        if isinstance(value, dict):
+            for where, inner in _changed(value, (*path, key)):
+                yield where, {**part, key: inner}
+
+
+def test_a_newer_magnitude_that_says_things_otherwise_costs_facts_not_the_list(cli):
+    # Magnitude updates itself unless Cagentic installed it. A field that was a record and became a
+    # word took the whole list away, and with it every model and every load that was watched.
+    memory = {
+        "_tag": "Failed",
+        "failure": {"code": "memory_shortage", "message": "no"},
+        "fraction": 0.4,
+        "allocation": {
+            "contextWindowTokens": 9,
+            "memoryDomains": [{"kind": "System", "hostBytes": 5}],
+        },
+    }
+    held = {
+        "_tag": "Installed",
+        "residencyState": memory,
+        "progress": {"stage": "queued", "completedBytes": 1, "totalBytes": 2},
+        "failure": {"_tag": "InsufficientDiskSpace", "requiredBytes": 2, "availableBytes": 1},
+    }
+    origin = {"_tag": "External", "source": {"_tag": "Ollama"}}
+    whole = record(held, origin=origin)
+    whole["servingState"]["capabilities"]["reasoning"] = {"efforts": ["none", "high"]}
+    whole["servingState"]["metadata"] = {"quantizationName": "Q4_K_M", "storageBytes": 3}
+    other = record(INSTALLED, modelId=OTHER)
+    for state in ("Installed", "InstallFailed", "Installing", "External"):
+        for where, model in _changed({**whole, "acquisitionState": {**held, "_tag": state}}):
+            cli.models = [model, other]
+            rows = {m["id"]: m for m in magnitude.engine.rows()}
+            assert rows[OTHER]["state"] == "installed", where
+            assert MODEL in rows or where == ("modelId",), where
+            local_models.facts(rows.get(MODEL) or rows[OTHER])
+            local_models._held(rows.get(MODEL) or rows[OTHER])
+
+
 @pytest.mark.parametrize("model", ["--force", "", "hf:a b", "a/b/../../c d", "/etc/passwd"])
 def test_a_name_that_could_be_an_option_or_a_path_is_never_run(cli, model):
     with pytest.raises(magnitude.MagnitudeError):
@@ -1014,11 +1059,107 @@ def test_somebody_elses_magnitude_that_is_just_starting_again_is_waited_for(monk
     assert magnitude.engine.ensure() and not magnitude.engine.broken
 
 
+def test_a_port_that_another_program_has_is_named(monkeypatch):
+    # Only a program that speaks HTTP was found there. With any other one the advice was to install
+    # Magnitude again, and the next download would have done so.
+    with socket.create_server(("127.0.0.1", 0)) as theirs:
+        port = theirs.getsockname()[1]
+        monkeypatch.setenv("MAGNITUDE_PORT", str(port))
+        monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")
+        monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+        monkeypatch.setattr(magnitude, "_health", lambda _url: None)
+        monkeypatch.setattr(magnitude.Engine, "SIGN_OF_LIFE", 0.05)
+        monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: _Process(code=1))
+        assert magnitude.engine.ensure() is False
+    assert magnitude.engine.trouble.startswith(f"Another program is using port {port},")
+    assert not magnitude.engine.broken
+
+
 def test_an_engine_that_was_already_running_is_left_alone(monkeypatch):
     monkeypatch.setattr(magnitude, "alive", lambda _url: True)
     monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: pytest.fail("started"))
     assert magnitude.engine.ensure()
     magnitude.engine.stop()
+
+
+@pytest.fixture()
+def served(cli, monkeypatch):
+    """The copies of `magnitude serve` that this process started, one after the other."""
+    copies: list[_Process] = []
+    start, run = magnitude.subprocess.Popen, magnitude.subprocess.run
+
+    def end(command, **_k):  # as Windows does it
+        return copies[-1].terminate() if command[0] == "taskkill" else run(command, **_k)
+
+    def begin(command, **_k):
+        if command[1:] != ["serve"]:
+            return start(command, **_k)
+        copies.append(_Process())
+        return copies[-1]
+
+    monkeypatch.setattr(magnitude, "alive", lambda _url: any(c.poll() is None for c in copies))
+    monkeypatch.setattr(magnitude.subprocess, "Popen", begin)
+    monkeypatch.setattr(magnitude.subprocess, "run", end)
+    monkeypatch.setattr(magnitude.Engine, "REST", 0.05)
+    yield copies
+    magnitude.engine._over = True
+    for thread in threading.enumerate():
+        if thread.name == "cagentic-magnitude":  # or it goes on with what the next test puts there
+            thread.join(5)
+
+
+def test_the_magnitude_we_started_ends_once_nothing_needs_it(cli, served):
+    # After "Unload" it kept 600 MB and more until Cagentic was closed, while somebody played a game,
+    # and nothing on the page showed that or could end it.
+    busy = [
+        {"_tag": "Installed", "residencyState": {"_tag": "Ready"}},
+        {"_tag": "Installing", "progress": {}},
+        {"_tag": "Optimizing"},
+    ]
+    cli.models = [record(busy[0])]
+    assert magnitude.engine.ensure()
+    for held in busy:
+        cli.models = [record(held)]
+        time.sleep(0.3)
+        assert not served[0].ended
+    cli.models = [record(INSTALLED)]
+    deadline = time.monotonic() + 5
+    while not served[0].ended and time.monotonic() < deadline:
+        magnitude.engine.known_models()  # what the menu asks for doesn't keep it
+        time.sleep(0.01)
+    assert served[0].ended and len(served) == 1
+    assert [m["id"] for m in magnitude.engine.known_models()] == [MODEL]  # still offered
+    assert magnitude.engine.ensure() and len(served) == 2 and not served[1].ended
+
+
+def test_a_magnitude_that_is_too_busy_to_answer_is_not_taken_for_an_idle_one(
+    cli, served, monkeypatch
+):
+    # Its list is empty here for as long as it says nothing, as with a big model on its way in: two
+    # such moments would have ended it in the middle of an answer.
+    cli.models = [record({"_tag": "Installed", "residencyState": {"_tag": "Ready"}})]
+    assert magnitude.engine.ensure()
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    time.sleep(0.4)
+    assert magnitude.engine.rows() == [] and not served[0].ended
+    cli.error = "Magnitude can't be reached"
+    time.sleep(0.4)
+    assert not served[0].ended
+
+
+def test_a_message_in_the_moment_it_ends_starts_it_again(cli, served, monkeypatch):
+    cli.models = [record(INSTALLED)]
+    ending, end = threading.Event(), _Process.terminate
+
+    def slowly(process):
+        ending.set()
+        time.sleep(0.2)  # it still answers for that long
+        end(process)
+
+    monkeypatch.setattr(_Process, "terminate", slowly)
+    assert magnitude.engine.ensure() and ending.wait(5)
+    assert magnitude.engine.ensure() and served[0].ended
+    assert len(served) == 2 and not served[1].ended
 
 
 def test_nothing_starts_it_again_once_the_app_quits(monkeypatch):

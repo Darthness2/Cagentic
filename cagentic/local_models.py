@@ -592,24 +592,19 @@ class Memory:
             if op.get("state") != "loading":
                 self._cancelled.discard(model)
                 self._begin(model, "loading", self._load)
-                # Nothing listed: it isn't running. A message says at once what it waits for, and
-                # said "Loading" for a second before "Starting Magnitude".
-                self._ops[model].setdefault("waits_for", "" if listed else "engine")
 
     def _load(self, model: str, op: dict) -> None:
         engine, error, code = magnitude.engine, "", "other"
-        running = magnitude.alive(magnitude.base_url())
 
         def hold(reason: str) -> bool:
-            op["waits_for"] = reason or ("" if running else "engine")
+            op["waits_for"] = reason
             return op["state"] == "loading"
 
         try:
             if hold("") and self._make_room is not None:
                 self._make_room(hold, op["turn"])
-            if hold(""):
-                running = engine.ensure()
-                if not running:
+            if hold("" if magnitude.alive(magnitude.base_url()) else "engine"):
+                if not engine.ensure():
                     raise OllamaUnreachableError(engine.trouble)
                 # Magnitude has one model in memory. Once it has heard of the next one it throws
                 # the last one out after its answer, also when nobody wants the next any more, and

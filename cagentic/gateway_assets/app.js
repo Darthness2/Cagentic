@@ -3136,12 +3136,17 @@ function showAnswer(text){
 // model only once it is in memory, so "not listed yet" is loading and "listed, but silent" is
 // reading. Each label is something that is really going on (see `showThinking`'s old verbs:
 // "hello" was answered with "Reviewing…").
-const wait={phase:'',spec:'',since:0,timer:0,again:false,told:false,waitsFor:'',size:0,chat:null,why:'',until:0,what:''};
+const wait={phase:'',spec:'',since:0,timer:0,again:false,told:false,waitsFor:'',size:0,chat:null,why:'',until:0,what:'',left:0,leftIn:''};
 const LOAD_TIMES_KEY='cagentic_load_times';
 function loadTimes(){ try{ return JSON.parse(localStorage.getItem(LOAD_TIMES_KEY))||{}; }catch(e){ return {}; } }
 // When a load was last held up by something else. A model that takes four seconds was said to take
 // "about 2m 6s" from the day on which it had to wait for the end of a long answer.
-const loadHeld=new Map();
+// And when it last waited for something that is no step of its own, such as the reply in another chat:
+// the loading begins after that, and its clock with it.
+const loadHeld=new Map(), loadWaited=new Map();
+function noteHeld(spec,why,now){
+  loadHeld.set(mbKey(spec),now); if(loadWaits(spec,why)) loadWaited.set(memKey(spec),now);
+}
 function noteLoadTime(spec,since,now){
   const key=mbKey(spec), seconds=(now-Math.max(since,loadHeld.get(key)||0))/1000;
   if(!spec||seconds<2) return;
@@ -3152,15 +3157,19 @@ function noteLoadTime(spec,since,now){
 // Magnitude tries out what makes a model quickest here before it is used for the first time.
 function firstLoad(spec){ return isBig(spec)&&!usualLoadTime(spec); }
 function usualLoadTime(spec){ return loadTimes()[mbKey(spec)]||0; }
+// Two things are steps of the loading itself. The line goes on naming the model, and they stand below it:
+// for one message it read "Loading", "Starting Magnitude", "Making room in memory", "Starting Magnitude"
+// and "Loading" within thirteen seconds, to somebody who had chosen a model and no Magnitude.
+function loadStep(spec,why){
+  return why==='engine'?(isBig(spec)?'Magnitude':'Ollama')+', which runs this model, is starting.':why==='room'?'Making room in memory first.':'';
+}
 // What a load is held up by, in the same words here, in the header and in the lists; "" while the
 // model is on its way in.
 function loadWaits(spec,why){
   // "Another model" and "an answer" left it open which, and for whom.
   const first=why==='load'&&[...mem.rows.values()].find(r=>r.state==='loading'&&r.waits_for!=='load'&&memKey(r.name)!==memKey(spec));
   const chats=why==='reply'?state.chats.filter(c=>c.mark==='answering'&&c.id!==state.currentId):[];
-  return why==='engine'?'Starting '+(isBig(spec)?'Magnitude':'Ollama')
-    :why==='room'?'Making room in memory'
-    :why==='load'?'Waiting for '+(first?modelTitle(first.name):'another model')+' to load'
+  return why==='load'?'Waiting for '+(first?modelTitle(first.name):'another model')+' to load'
     :why==='reply'?chats.length===1&&!state.busy?'Waiting for the reply in \u201c'+plainTitle(chats[0].title)+'\u201d':'Waiting for an answer to finish'
     :why==='program'?'Waiting for another program’s answer to finish'
     :why==='silent'?'Waiting for Ollama to answer':'';
@@ -3183,8 +3192,8 @@ function waitHint(seconds){
   if(wait.phase==='pause') return wait.why;
   if(wait.phase==='loading'&&wait.waitsFor==='load') return seconds>=4?'Models are loaded one after the other.':'';
   if(wait.phase==='loading'&&wait.waitsFor==='program') return 'This model is loaded as soon as that is done.';
-  if(wait.phase==='loading'&&seconds>=4) return firstLoad(wait.spec)?'The first time can take a few minutes: Magnitude tries out what runs fastest here.'
-    :seconds>=60&&!usualLoadTime(wait.spec)&&!(wait.size&&wait.size<4e9)?'Large models can take a few minutes.':'The next messages won’t wait for this.';
+  if(wait.phase==='loading'&&seconds>=4) return loadStep(wait.spec,wait.waitsFor)||(firstLoad(wait.spec)?'The first time can take a few minutes: Magnitude tries out what runs fastest here.'
+    :seconds>=60&&!usualLoadTime(wait.spec)&&!(wait.size&&wait.size<4e9)?'Large models can take a few minutes.':'The next messages won’t wait for this.');
   if(wait.phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
     ?'It reads the whole chat before it answers.':'The first message takes longest: the model reads Cagentic’s instructions too.';
   return '';
@@ -3229,8 +3238,8 @@ function syncWait(){
 function waitForModel(d){
   if(!live.thinking) return;
   if(wait.spec!==d.model) wait.since=clock(); // another one was chosen, and its load begins now
-  else if(wait.waitsFor) loadHeld.set(mbKey(d.model),clock());
-  wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||0; wait.chat={id:d.chat,title:d.title};
+  else if(wait.waitsFor) noteHeld(d.model,wait.waitsFor,clock());
+  wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||(catalogRow(d.model)||{}).size||0; wait.chat={id:d.chat,title:d.title};
   // At the end of the line it says that it is this chat's turn, and nothing about its model.
   if(d.state==='ready'&&wait.phase!=='line') memHeard();
   setWaitPhase(d.state==='queued'?'line':d.state!=='ready'?'loading':wait.again?'thinking':'reading'); paintWait(); paintModelState();
@@ -3244,6 +3253,7 @@ function waitForService(d){
 function stopWaiting(){
   if(wait.timer){ clearInterval(wait.timer); wait.timer=0; }
   if(!wait.phase) return;
+  if(wait.phase==='loading'){ wait.left=Date.now(); wait.leftIn=state.currentId; }
   setWaitPhase(''); wait.again=false;
 }
 /* The one line at the end of a reply that says what is going on, whenever nothing is being written
@@ -3263,7 +3273,7 @@ function showStatus(phase){ statusLine(); wait.again=true; setWaitPhase(phase); 
 function showThinking(again){
   statusLine(); scrollDown();
   const spec=modelNamed(), row=memRow(spec);
-  wait.spec=spec; wait.again=!!again; wait.told=false; wait.waitsFor=''; wait.size=0;
+  wait.spec=spec; wait.again=!!again; wait.told=false; wait.waitsFor=''; wait.size=(catalogRow(spec)||{}).size||0;
   const local=spec&&!isCloudModel(spec)&&(!isBig(spec)||!mem.known||mem.big);
   if(local&&!isBig(spec)&&(ollamaOff()||mem.ollama==='starting')) wait.waitsFor='engine';
   const phase=!local?'thinking':row&&row.state==='loaded'?'reading':'loading';
@@ -4579,10 +4589,13 @@ function modelTitle(spec){
   const me=modelParts(spec), bare=mbKey(spec);
   const twins=_sameTitle(me).filter(s=>mbKey(s)!==bare);
   if(!twins.length) return me.title;
-  const same=twins.filter(s=>modelParts(s).build===me.build);
+  const big=isBig(spec), engine=big?'Magnitude':'Ollama';
+  const same=twins.filter(s=>modelParts(s).build===me.build), alike=same.filter(s=>modelParts(s).owner===me.owner);
+  // One that was downloaded for both engines read "(LFM2.5-350M-GGUF:Q4_K_M)" and "(LFM2.5-350M-Q4_K_M.gguf)".
   // "qwen3:8b" and a copy of it called "qwen3-8b" are alike in all of that: then it is how they are spelled.
-  const apart=same.some(s=>modelParts(s).owner===me.owner)?spec.split('/').pop().replace(/^(ollama|openai|magnitude:local):|:latest$/g,'')
-    :[me.build,same.length?me.owner:''].filter(Boolean).join(', ');
+  const apart=twins.every(s=>isBig(s)!==big)?engine
+    :alike.some(s=>isBig(s)===big)?spec.split('/').pop().replace(/^(ollama|openai|magnitude:local):|:latest$/g,'')
+    :[me.build,same.length>alike.length?me.owner:'',alike.length?engine:''].filter(Boolean).join(', ');
   return apart?me.title+' ('+apart+')':me.title;
 }
 // Thousands, as Ollama, Hugging Face and LM Studio count, so a file has the size its download page says.
@@ -4799,11 +4812,11 @@ function loadHeldBy(spec){
   return wait.told&&wait.phase==='loading'&&wait.spec===spec?wait.waitsFor:(memRow(spec)||{}).waits_for||'';
 }
 // Since when, for the header and for the message that waits for it: they stood there with 7 and 8 seconds.
-// "Loading Qwen3 into memory 1m 21s" had waited for the end of another answer for a minute of that.
+// "Waiting for the reply in X 2m 24s" went on as "Loading Y into memory 2m 25s" in its first second.
 function loadSince(spec){
   const at=[memSince(spec),wait.phase==='loading'&&wait.spec===spec?wait.since:0].filter(Boolean);
-  if(!at.length||loadHeldBy(spec)) return at.length?Math.min(...at):0;
-  return Math.max(Math.min(...at),loadHeld.get(mbKey(spec))||0,loadHeld.get(memKey(spec))||0);
+  if(!at.length) return 0;
+  return Math.max(Math.min(...at),loadWaits(spec,loadHeldBy(spec))?0:loadWaited.get(memKey(spec))||0);
 }
 // -- what the model in use is doing --
 // The dot beside its name was green whenever this page could reach Cagentic: with the model not
@@ -4853,9 +4866,10 @@ function describeModel(spec){
   if(st.kind==='missing') return {dot:'bad',text:'Not installed',tip:name+' isn’t on this computer any more. Choose another model, or download it again.'};
   if(st.kind==='off') return {dot:'bad',text:isBig(spec)?'Can’t run':'Ollama is off',tip:isBig(spec)?name+' needs Magnitude, which isn’t installed.':mem.problem||'Ollama runs the models on this computer, and it isn’t running.'};
   if(st.kind==='silent') return {dot:'bad',text:'Ollama isn’t answering',tip:'Ollama is open but has stopped answering. If it stays like this, quit it and start it again.'};
-  if(st.kind==='loading'||st.kind==='starting'){
-    const why=st.row?st.row.waits_for:'engine', waits=loadWaits(spec,why);
-    return {dot:'busy',text:(why==='engine'?waits:waits?'Waiting':'Loading')+(secs>=2&&why!=='engine'?' '+fmtSeconds(secs*1000):'…'),tip:waits?waits+'.':name+' is being put into memory.'};
+  if(st.kind==='starting') return {dot:'busy',text:'Starting Ollama…',tip:loadStep(spec,'engine')};
+  if(st.kind==='loading'){
+    const waits=loadWaits(spec,st.row.waits_for), step=loadStep(spec,st.row.waits_for);
+    return {dot:'busy',text:(waits?'Waiting':'Loading')+(secs>=2?' '+fmtSeconds(secs*1000):'…'),tip:waits?waits+'.':name+' is being put into memory.'+(step?' '+step:'')};
   }
   if(st.kind==='unloading') return {dot:'busy',text:memDetail(st.row),tip:name+(st.row.waits_for?' leaves memory as soon as the reply is done.':' is leaving memory.')};
   if(st.kind==='error') return {dot:'bad',text:'Couldn’t load',tip:st.row.error||'Couldn’t load '+name+'.'};
@@ -4902,7 +4916,7 @@ function memApply(r){
   mem.also=new Map(r.models.flatMap(m=>(m.also||[]).map(n=>[mbKey(n),mbKey(m.name)])));
   for(const [key,m] of mem.rows){
     if(m.state==='loading'&&!mem.since.has(key)) mem.since.set(key,Date.now()-(+m.since||0)*1000);
-    if(m.state==='loading'&&m.waits_for) loadHeld.set(key,Date.now());
+    if(m.state==='loading'&&m.waits_for) noteHeld(m.name,m.waits_for,Date.now());
     if(m.state==='loaded'&&mem.since.has(key)) noteLoadTime(m.name,mem.since.get(key),Date.now());
   }
   // Anything on screen that already shows it needs no message on top of it: they used to land on
@@ -4917,7 +4931,10 @@ function memApply(r){
     }
     else if(was.state==='loading'&&now&&now.state==='error'){
       // Some reasons begin with the model's name: "Qwen3 8B couldn't be loaded. Qwen3 8B isn't installed."
-      const fix=loadFix(now), name=modelTitle(was.name), why=now.error||'Try again.'; toast(why.startsWith(name+' ')?why:name+' couldn’t be loaded. '+why,true,fix?{label:fix[0],run:fix[1]}:null); $('#appToast')._about=key;
+      const fix=loadFix(now), name=modelTitle(was.name), why=now.error||'Try again.';
+      // The message that waited for it has just said so, with the same button, and the notice lay over it.
+      if(memKey(wait.spec)===key&&wait.leftIn===state.currentId&&Date.now()-wait.left<5000) continue;
+      toast(why.startsWith(name+' ')?why:name+' couldn’t be loaded. '+why,true,fix?{label:fix[0],run:fix[1]}:null); $('#appToast')._about=key;
     }
     else if(was.state==='unloading'&&now&&now.state==='loaded'&&now.error) toast(modelTitle(was.name)+' is still in memory. '+now.error,true);
     else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is unloaded');
@@ -4932,7 +4949,8 @@ function memApply(r){
 }
 function memDetail(row){
   if(!row) return '';
-  if(row.state==='loading') return row.waits_for?loadWaits(row.name,row.waits_for)+'…':firstLoad(row.name)?'Loading. The first time can take a few minutes.':'Loading into memory…';
+  const waits=row.state==='loading'?loadWaits(row.name,row.waits_for):'';
+  if(row.state==='loading') return waits?waits+'…':firstLoad(row.name)?'Loading. The first time can take a few minutes.':'Loading into memory…';
   if(row.state==='unloading') return row.waits_for==='reply'?'Unloads after the reply':'Unloading…';
   if(row.state==='error'||row.error) return row.error||'It couldn’t be loaded.';
   if(row.state!=='loaded') return '';
