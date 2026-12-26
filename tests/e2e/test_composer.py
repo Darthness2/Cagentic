@@ -184,9 +184,9 @@ def test_editing_after_a_failed_turn_changes_the_message_that_was_picked(page, a
     assert until(lambda: saved(gw) == ["alpha fail", "bravo two", "re: bravo two"])
 
 
-def test_a_condensed_message_keeps_its_text_and_so_does_the_edit(page, app):
-    # The page still shows messages that were condensed out of the saved chat. Editing one
-    # ended in "invalid message index 6" and emptied the page down to what was left.
+def test_an_edit_of_a_message_that_is_gone_shows_the_chat_as_it_is(page, app):
+    # Another window took it out, and this one still shows it. It ended in "invalid message index
+    # 6", and later in a note under a message that could never be sent, however often it was tried.
     gw, _workspace = app
     say(page, "one")
     say(page, "two")
@@ -194,10 +194,8 @@ def test_a_condensed_message_keeps_its_text_and_so_does_the_edit(page, app):
     act(page, 0, "edit")
     page.fill(".edit-area", "one again")
     page.press(".edit-area", "Enter")
-    assert until(
-        lambda: page.query_selector(".note-row.err:has-text('no longer in the saved chat')")
-    )
-    assert rows(page) == ["one", "re: one", "two", "re: two"]
+    assert until(lambda: page.query_selector(".note-row.err:has-text('changed in another window')"))
+    assert rows(page) == ["two", "re: two"]
     assert page.input_value("#input") == "one again"
 
 
@@ -264,8 +262,8 @@ def test_everything_written_during_a_reply_is_sent(page, app):
 
 
 def test_a_waiting_message_never_goes_to_another_chat(page, app):
-    # Opening another chat ended the reply, and the message waiting for it was sent there.
-    gw, _workspace = app
+    # Opening another chat ended the reply, and the message waiting for it was sent there. The
+    # reply goes on now, and the message waits for it in its own chat.
     say(page, "chat one")
     one = page.evaluate("state.currentId")
     page.evaluate("newChat()")
@@ -280,18 +278,26 @@ def test_a_waiting_message_never_goes_to_another_chat(page, app):
     assert rows(page) == ["chat one", "re: chat one"]
     assert page.input_value("#input") == ""
     page.evaluate(f"loadChat('{two}')")
-    assert until(lambda: page.input_value("#input") == "for chat two")
+    assert until(lambda: rows(page)[-2:] == ["for chat two", "re: for chat two"])
+    assert len(rows(page)) == 6 and page.input_value("#input") == ""
 
 
-def test_what_was_not_sent_is_still_there_after_a_reload(page):
+def test_what_was_not_sent_is_still_there_after_a_reload(page, app):
+    gw, _workspace = app
     say(page, "hello")
     start(page, "slow")
     attach(page, "one.txt", b"what the file says")
     say(page, "waiting", wait=False)
+    attach(page, "two.txt", b"for later")
+    page.type("#input", "half a sentence")
     page.reload()
     page.wait_for_selector("#input:enabled")
-    assert until(lambda: page.input_value("#input") == "waiting")
-    assert "one.txt" in attached(page)
+    # The reply goes on, and so does the wait for it.
+    assert until(lambda: busy(page) and page.locator(".queue-row").count() == 1)
+    assert page.input_value("#input") == "half a sentence" and "two.txt" in attached(page)
+    assert until(lambda: len(saved(gw)) == 6 and not busy(page))
+    assert saved(gw)[4].startswith("waiting") and "what the file says" in saved(gw)[4]
+    assert page.input_value("#input") == "half a sentence" and "two.txt" in attached(page)
 
 
 def test_an_attached_file_stays_with_its_chat(page):

@@ -17,6 +17,12 @@ publishes a release.
   `localhost` took that long each time.
 - **An error is one plain sentence and stays with the chat.** A model without tool support can
   answer, and an example in JSON no longer runs as a tool.
+- **A reply goes on without you.** Open another chat and ask something there, reload the page or
+  close the window: the reply is written to its end, and is all there when you come back, with what
+  it wants to ask you. The sidebar shows where one is being written, where one waits for you and
+  where a new one is. All of these used to end it. Quitting asks first.
+- **A second window catches up when you turn to it,** Chrome's side panel beside the app for
+  instance. It joins the reply that is being written, and shows what was changed in the first one.
 - **The first message is never lost,** not even when Cagentic is closed during the reply. An app
   window, a terminal and a phone can use one chat: before, the last one to save won.
 - **A chat looks the same when you open it again.** Steps, times, cards and answered buttons stay as

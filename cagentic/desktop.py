@@ -32,6 +32,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import errno
+import functools
 import io
 import json
 import logging
@@ -1215,7 +1216,7 @@ class DesktopApp:
         """What an update waits for, in `UpdateManager`'s words."""
         if self.gateway is None:
             return ""
-        if self._lost_by_quitting():
+        if self._warning("quit_warning"):
             return "download"
         return "reply" if self.gateway.is_busy() else ""
 
@@ -1309,8 +1310,13 @@ class DesktopApp:
             self._quit_now()
 
     def _lost_by_quitting(self) -> str:
-        """The gateway's sentence about the downloads a quit would throw away, or "" for nothing."""
-        warning = getattr(self.gateway, "quit_warning", None)
+        """The gateway's sentences about the downloads a quit would throw away and the replies it
+        would cut short, or "" for nothing."""
+        said = [self._warning("quit_warning"), self._warning("replies_warning")]
+        return " ".join(filter(None, said))
+
+    def _warning(self, which: str) -> str:
+        warning = getattr(self.gateway, which, None)
         try:
             return str(warning() or "") if callable(warning) else ""
         except Exception:
@@ -1333,7 +1339,9 @@ class DesktopApp:
                 if not asked:
                     self.bring_forward()
                     asked = True
-                question = {"title": title, "message": lost, "yes": yes, "no": "Keep downloading"}
+                only_replies = lost == self._warning("replies_warning")
+                no = "Not now" if only_replies else "Keep downloading"
+                question = {"title": title, "message": lost, "yes": yes, "no": no}
                 if not self._ask_page(question):
                     return self._ask_in_a_box(title, f"{lost}\n\n{yes}?")
                 if self._answered.wait(ASK_AGAIN):
@@ -1688,6 +1696,10 @@ class DesktopApp:
         self.bring_forward()
         self._run_js("lookAtNotices().then(openNotices)")
 
+    def open_chat(self, chat_id: str) -> None:
+        self.bring_forward()
+        self._run_js(f"loadChat({json.dumps(chat_id)})")
+
     def _watch_prompts(self, gateway: Any) -> None:
         """Say it when an approval or a question waits in a window that nobody is looking at.
 
@@ -1700,7 +1712,8 @@ class DesktopApp:
             new = [waiting[prompt] for prompt in waiting if prompt not in known]
             known = set(waiting)
             if new and gateway.proactive_monitor.desktop_notifications and not self.in_front():
-                self.announce(new[:1], clicked=self.bring_forward)
+                # The window can show another chat than the one that waits.
+                self.announce(new[:1], clicked=functools.partial(self.open_chat, new[0]["chat"]))
 
     def _keep_awake(self, gateway: Any) -> None:
         """Keep Windows from sending the computer to sleep while Cagentic works.

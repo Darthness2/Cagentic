@@ -3350,6 +3350,18 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .naming > .sg-disclosure .sg-folder { margin-right: 0; }
 .sess-in-project .name-field { margin-left: calc(var(--row-in) - var(--s-2) + 2px); }
 .conversation-heading .name-field { flex: 0 1 360px; height: 32px; text-align: center; font-weight: 500; }
+/* What goes on in a chat that isn't open, told apart by shape as well as by colour: a ring that
+   turns, a dot with a halo, a plain dot. */
+.chat-mark { flex: none; width: 8px; height: 8px; margin: 0 var(--s-1); border-radius: var(--r-pill); background: var(--text); }
+.chat-mark.waiting { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent); }
+.chat-mark.answering { border: 1.5px solid var(--text-2); border-right-color: transparent; background: none; animation: spin 1.4s linear infinite; }
+#logsBtn { position: relative; }
+#logsBtn:is([data-mark="waiting"], [data-mark="new"])::after {
+  content: ""; position: absolute; top: 6px; right: 6px; width: 7px; height: 7px; border-radius: var(--r-pill);
+  background: var(--text); box-shadow: 0 0 0 2px var(--bg);
+}
+#logsBtn[data-mark="waiting"]::after { background: var(--warn); }
+@media (prefers-reduced-motion: reduce) { .chat-mark.answering { animation: none; } }
 @media (pointer: coarse) {
   .ci-menu-btn, .sess-project :is(.sg-menu, .sg-new) { opacity: 1; }
   .ci-menu-btn, .sess-group-head :is(.sg-menu, .sg-new, .sg-add) { width: 44px; min-width: 44px; height: 44px; }

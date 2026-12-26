@@ -342,7 +342,7 @@ def test_a_model_chosen_during_a_reply_answers_from_the_next_one(tmp_path, monke
         chosen["replying"] = gw.engine.state.active_model_spec
 
     first = _Client("ollama", asked, during=choose)
-    gw.agent.client = gw.engine.client = first
+    gw._open.client = gw.engine.client = first
     monkeypatch.setattr(gateway_module, "_build_client", lambda _cfg, p: _Client(p, asked))
     gw.session["title"] = "Named already"
     events: list = []

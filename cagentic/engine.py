@@ -1687,7 +1687,10 @@ class QueryEngine:
         permission_resolver: Resolver | None = None,
         stream: bool = True,
         compact_schemas: bool = True,
+        beside: QueryEngine | None = None,
     ) -> None:
+        """*beside* is another chat's engine in the same app. What was started in the background
+        there and what was found out about the models is this one's as well."""
         self.client = client
         self.state = state
         self.model = model
@@ -1698,20 +1701,23 @@ class QueryEngine:
         self.stream = stream
         self.permission_resolver: Resolver = permission_resolver or auto_deny_resolver
         self._dry_run_storage: Any = None
-        if state.dry_run:
+        from .teams import TeamRegistry
+
+        if beside is not None:
+            self._dry_run_storage = beside._dry_run_storage
+            self.task_graph: TaskGraph = beside.task_graph
+            self.background: BackgroundExecutor = beside.background
+            self.teams: TeamRegistry = beside.teams
+        elif state.dry_run:
             self._dry_run_storage = tempfile.TemporaryDirectory(prefix="cagentic-dry-run-")
             dry_run_root = Path(self._dry_run_storage.name)
             self.task_graph = TaskGraph(dry_run_root / "tasks")
+            self.background = BackgroundExecutor(tasks=self.task_graph)
+            self.teams = TeamRegistry(dry_run_root / "teams")
         else:
             self.task_graph = TaskGraph()
-        self.background = BackgroundExecutor(tasks=self.task_graph)
-        from .teams import TeamRegistry
-
-        self.teams = (
-            TeamRegistry(Path(self._dry_run_storage.name) / "teams")
-            if self._dry_run_storage is not None
-            else TeamRegistry()
-        )
+            self.background = BackgroundExecutor(tasks=self.task_graph)
+            self.teams = TeamRegistry()
         self.executor = StreamingToolExecutor(
             state,
             self.permission_resolver,
@@ -1738,6 +1744,10 @@ class QueryEngine:
         self._own_window: dict[str, tuple[int, float]] = {}
         self._refused_window: dict[str, tuple[int, int]] = {}
         self._token_scale: dict[str, float] = {}
+        self._sight: dict[tuple[str, str], bool] = {}  # see sees_pictures
+        if beside is not None:
+            self._own_window, self._refused_window = beside._own_window, beside._refused_window
+            self._token_scale, self._sight = beside._token_scale, beside._sight
         # Sections of the prompt as this chat first had them; see `_as_the_chat_began`.
         self._sections: dict[str, tuple[dict[str, str], str]] = {}
         self.messages: list[dict] = [{"role": "system", "content": self._system_content()}]
@@ -1785,7 +1795,6 @@ class QueryEngine:
         self._warned_window = 0
         self._told_cut: list[str] = []
         self._said_in_part = False
-        self._sight: dict[tuple[str, str], bool] = {}  # see sees_pictures
 
     def turn_usage(self) -> dict:
         """Tokens spent by the CURRENT turn alone.
@@ -2270,7 +2279,6 @@ class QueryEngine:
         prompt: str,
         *,
         display_prompt: str | None = None,
-        page_context: str = "",
     ) -> Iterator[Message]:
         """Run one user turn, firing the Stop hook however the turn ends.
 
@@ -2280,9 +2288,7 @@ class QueryEngine:
         next to each `done` yield would have missed two of them.
         """
         start = len(self.messages)
-        turn = self._submit_message(
-            prompt, display_prompt=display_prompt, page_context=page_context
-        )
+        turn = self._submit_message(prompt, display_prompt=display_prompt)
         ending: dict | None = STOPPED
         self._turn_open = False
         learn.passes.reply_begins()
@@ -2365,9 +2371,7 @@ class QueryEngine:
             self._sight[key] = sight
         return self._sight.get(key)
 
-    def user_message(
-        self, prompt: str, visible_prompt: str, page_context: str = ""
-    ) -> tuple[dict, list[Message]]:
+    def user_message(self, prompt: str, visible_prompt: str) -> tuple[dict, list[Message]]:
         """The message a turn adds to the chat, and what to say about the files with it."""
         prompt = self._command_filled_in(prompt)
         user_msg = process_user_input(prompt, workspace=self.state.workspace, home=self.state.home)
@@ -2385,11 +2389,6 @@ class QueryEngine:
             said = f"This model can't see pictures, so it only got {it}."
             hint = "Choose one that can, and ask again."  # the app has a button for it
             notes.append(Message("warn", {"text": said, "topic": "unseen", "hint": hint}))
-        if page_context:
-            # Added after the @mentions are read: a web page that says "@~/notes.txt" must not
-            # attach that file. Kept by itself too, so Edit and Regenerate can send it again.
-            user_msg["content"] = f"{page_context}\n\n{user_msg['content']}"
-            user_msg["_page_context"] = page_context
         if str(user_msg.get("content") or "") != visible_prompt:
             # Display-only metadata is deliberately stripped by
             # normalize_messages_for_api, so providers still receive the full
@@ -2430,16 +2429,14 @@ class QueryEngine:
         prompt: str,
         *,
         display_prompt: str | None = None,
-        page_context: str = "",
     ) -> Generator[Message, None, None]:
         """Run one user turn.
 
-        ``prompt`` is the model-facing text and may contain expanded file or
-        browser-page context. ``display_prompt`` is the text the user actually
-        submitted. Keeping the two separate prevents a saved web chat from
-        changing shape after reload and exposing a large inline attachment as
-        if the user had pasted it into the composer. ``page_context`` is the
-        text of the web pages added to the message.
+        ``prompt`` is the model-facing text and may contain expanded files.
+        ``display_prompt`` is the text the user actually submitted. Keeping the
+        two separate prevents a saved web chat from changing shape after reload
+        and exposing a large inline attachment as if the user had pasted it into
+        the composer.
         """
         # `_usage` accumulates for the whole session, so a per-turn figure has
         # to be a delta against this snapshot. Without it the "tokens ... in"
@@ -2485,7 +2482,7 @@ class QueryEngine:
             # Allowed, with something to say. It goes in as context the model
             # reads rather than as chat the user has to scroll past.
             prompt = f"{prompt}\n\n[hook] {prompt_note}"
-        user_msg, notes = self.user_message(prompt, visible_prompt, page_context)
+        user_msg, notes = self.user_message(prompt, visible_prompt)
         # In the chat before anyone is told: a front end that is gone by then (Stop pressed, window
         # closed) ends the turn at the next line, and the message was on the page but never saved.
         self.messages.append(user_msg)
@@ -2509,8 +2506,10 @@ class QueryEngine:
                 return
             self._listen()  # another model can have been chosen meanwhile
             # The time a reply took is what is compared between models. Loading isn't part of it,
-            # as it happens once, and has a line of its own.
+            # as it happens once, and has a line of its own. Nor is the reply in another chat that
+            # came first.
             self._turn_started = time.monotonic()
+            self.executor.waited = 0.0
 
         # Asks the model once how much it can read. That, another model or a new day (the app
         # stays open for weeks) changes what the prompt has to say.
