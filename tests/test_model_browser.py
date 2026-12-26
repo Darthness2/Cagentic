@@ -1970,7 +1970,9 @@ def test_a_waiting_download_says_what_for_and_goes_on_at_once_when_asked():
     assert row["state"] == "running" and row["rate"] is None and row["eta"] is None
     assert row["status"] == ("The connection to the download server dropped. Trying again in 60s…")
     assert (row["completed"], row["total"]) == (40, 100)
-    manager.start("phi4")  # "Try now"
+    # "Try now": the row went on counting down until somebody looked again, so the press did nothing.
+    said = manager.start("phi4")["status"]
+    assert said == "The connection to the download server dropped. Trying again…"
     _until(lambda: script.connections == 2 and "is kept" in manager.list()[0]["status"])
     assert "goes on as soon as it can" in manager.list()[0]["status"]  # no more counting down
     manager.start("phi4")

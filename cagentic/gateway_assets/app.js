@@ -4794,6 +4794,8 @@ function modelState(spec){
   // What was in memory when it last answered is no news any more once it has been silent for a while.
   // Nor is a failure while a message has it tried again: "Couldn't load" stood over "Loading".
   const silent=ollamaSilent()&&!isBig(spec)&&!state.busy, old=row&&(row.state==='loaded'?silent:row.state==='error'&&waited);
+  // Nothing is wrong with a model that Ollama wasn't there to load.
+  if(row&&!old&&row.code==='not_running'&&ollamaOff()&&!isBig(spec)) return {kind:'off'};
   if(row&&!old&&/^(loading|unloading|loaded|error)$/.test(row.state)) return {kind:row.state,row,since:loadSince(spec)};
   // A message loads its model too, and Ollama says nothing about that until it is done.
   if(waited) return {kind:'loading',row:{waits_for:wait.waitsFor},since:loadSince(spec)};
@@ -5083,7 +5085,9 @@ function memEvery(){
   if(document.hidden) return 120000;  // coming back asks at once, see lookAtModels
   // When a model's time is up it goes by itself, and it was "in memory and ready" for 20 s more.
   const goes=[...mem.rows.values()].filter(r=>r.state==='loaded'&&r.expires_in>0).map(r=>r.expires_in*1000+1500);
-  return Math.min(mem.ollama==='slow'?3000:memWatched()||!mem.known?4000:20000,...goes);
+  // Whoever reads "Ollama is off" is about to start it, and it stood there for 20 s more.
+  const back=ollamaOff()&&/^(off|none)$/.test(modelState(modelNamed()).kind);
+  return Math.min(mem.ollama==='slow'||back?3000:memWatched()||!mem.known?4000:20000,...goes);
 }
 // Back from another window, from the tray or from sleep: models may have come and gone meanwhile.
 let _modelsSeen=-1e9, _lookedAt=-1e9;
@@ -5975,7 +5979,9 @@ function withMentions(text,attachments){
   const mentions=attachments.map(a=>/^[~\w./\\-]+$/.test(a.path)?'@'+a.path:'@"'+a.path+'"').join(' ');
   return [text,mentions].filter(Boolean).join('\n\n');
 }
-$('#attachBtn').onclick=()=>$('#fileInput').click();
+// The keyboard goes back to where it was before the file window: on the paper clip, Enter opened that
+// window once more instead of sending.
+$('#attachBtn').onclick=()=>{ input.focus({preventScroll:true}); $('#fileInput').click(); };
 $('#fileInput').addEventListener('change',e=>{
   if(_fileQuestion&&e.target.files.length&&!input.value.trim()) startWith('Summarize this file');
   _fileQuestion=false; addFiles(e.target.files); e.target.value='';
@@ -9019,7 +9025,8 @@ function mbPaintPulls(){
   const one=running.length===1?(running[0].waiting?is(running[0])+' waits to go on':'Downloading '+is(running[0])):running.length?'Downloading '+running.length+' models'
     :failed?is(failed)+(failed.warning?' can’t run here':' wasn’t downloaded'):trying?is(trying)+': '+trying.status:ready?is(ready)+' is ready to use':'';
   const text=one&&running.length&&pct?one+' \u00b7 '+pct:one, badge=$('#sidebarPullBadge'), strip=$('#mmPulls');
-  const short=running.length?pct||'\u2026':failed?(failed.warning?'Can’t run':'Failed'):trying?'100%':ready?'Ready':'';
+  // One number for two of them goes backwards, with the second one's start and with the first one's end.
+  const short=running.length>1?running.length+' downloads':running.length?pct||'\u2026':failed?(failed.warning?'Can’t run':'Failed'):trying?'100%':ready?'Ready':'';
   badge.classList.toggle('hidden',!short); if(badge.textContent!==short) badge.textContent=short;
   if(state.settings&&!state.settings.model) paintModelState();
   $('#sidebarModelsBtn').title=text;

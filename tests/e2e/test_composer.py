@@ -387,6 +387,20 @@ def test_a_refused_file_says_why_and_does_not_hold_up_the_message(page, app):
     assert saved(gw)[:2] == ["hello", "re: hello"]
 
 
+def test_enter_sends_after_a_file_was_added(page):
+    """The keyboard stayed on the paper clip, so Enter opened the file window once more and the
+    message stayed where it was."""
+    page.fill("#input", "look at this")
+    with page.expect_file_chooser() as window:
+        page.click("#attachBtn")
+    window.value.set_files([{"name": "n.txt", "mimeType": "text/plain", "buffer": b"hello"}])
+    assert until(lambda: "n.txt" in attached(page))
+    assert until(lambda: not page.query_selector(".attach-chip.pending"))
+    page.keyboard.press("Enter")
+    assert until(lambda: len(rows(page)) == 2 and not busy(page)), rows(page)
+    assert rows(page)[0].startswith("look at this")
+
+
 PIXEL = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 )

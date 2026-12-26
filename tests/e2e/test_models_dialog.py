@@ -1539,6 +1539,22 @@ def test_a_download_shows_how_far_it_is_outside_the_window_too(dialog: Dialog) -
     dialog.page.wait_for_selector("#mbDownloads .mb-dl")
 
 
+def test_the_sidebar_counts_two_downloads_instead_of_going_backwards(dialog: Dialog) -> None:
+    """One percentage for both of them: 38% became 2% with the second one's first byte, and 70%
+    after 83% when the smaller one was done."""
+    page, badge = dialog.page, dialog.page.locator("#sidebarPullBadge")
+    small = pull("qwen3:8b", total=4 * GB, completed=3 * GB)
+    dialog.says[PULLS] = {"pulls": [small]}
+    page.reload()
+    sync_api.expect(badge).to_have_text("75%")
+    dialog.says[PULLS] = {"pulls": [small, pull("gemma3:27b", total=16 * GB)]}
+    sync_api.expect(badge).to_have_text("2 downloads")
+    title = "Downloading 2 models \u00b7 15%"
+    sync_api.expect(page.locator("#sidebarModelsBtn")).to_have_attribute("title", title)
+    dialog.says[PULLS] = {"pulls": [pull("gemma3:27b", total=16 * GB, completed=4 * GB)]}
+    sync_api.expect(badge).to_have_text("25%")
+
+
 def test_a_model_that_is_only_tried_out_is_no_download_any_more(dialog: Dialog) -> None:
     """Magnitude tries a new model out for up to five minutes: "Downloading … 100%" all that time,
     and the next download stood at "80%" with its first byte."""
