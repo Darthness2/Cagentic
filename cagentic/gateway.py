@@ -490,11 +490,11 @@ class _Chat:
 
 
 class _Naming(threading.Thread):
-    """A model on its way to a name for a new chat, which is called *instead_of* so far."""
+    """A model on its way to a name for a new chat. *give* is handed it as soon as it is there."""
 
-    def __init__(self, ask: Callable[[], str], instead_of: str) -> None:
+    def __init__(self, ask: Callable[[], str], give: Callable[[str], None] | None = None) -> None:
         super().__init__(name="cagentic-chat-title", daemon=True)
-        self._ask, self.instead_of = ask, instead_of
+        self._ask, self._give = ask, give
         self.title = ""
         self.call = hang_up.Call()
         self.until = time.monotonic() + TITLE_PATIENCE
@@ -503,6 +503,8 @@ class _Naming(threading.Thread):
     def run(self) -> None:
         with hang_up.on(self.call):
             self.title = self._ask()
+        if self._give is not None:
+            self._give(self.title)
 
 
 class _Stream:
@@ -3108,7 +3110,7 @@ class Gateway:
         Not every client's request can be hung up on, so it runs on its own thread while
         this waits for Stop: New chat still answers at once.
 
-        A cloud model can do both at once, so there the reply doesn't wait at all (`_name_at_last`).
+        A cloud model can do both at once, so there the reply doesn't wait at all.
         Most of them think about any question, and every new chat began a few seconds late.
         """
         from . import subagent
@@ -3122,12 +3124,21 @@ class Gateway:
             {"role": role, "content": sessions.plain_words(text)}
             for role, text in sessions.spoken(engine.messages)[-4:]
         ]
+
+        def ask() -> str:
+            return self._ask_title(client, model, said, engine.count_cost)
+
+        def give(title: str) -> None:
+            if title and not self._named_by_hand(chat.session, words):
+                chat.session["title"] = title
+                self._show_title(chat.session, emit, save)
+
         if meanwhile:
             client = subagent.own_client(engine)
-        naming = _Naming(lambda: self._ask_title(client, model, said, engine.count_cost), words)
-        if meanwhile:
-            chat.naming = naming
+            # From its own thread: a model can think for a minute before the reply has its next event.
+            chat.naming = _Naming(ask, give)
             return
+        naming = _Naming(ask)
         while naming.is_alive() and not call.ended:
             if chat.behind is not None:  # it isn't slow, it answers another chat first
                 naming.until = time.monotonic() + TITLE_PATIENCE
@@ -3137,25 +3148,15 @@ class Gateway:
             naming.join(0.1)
         naming.call.hang_up()
         if not call.ended:
-            self._give_name(chat, naming, emit, save)
+            give(naming.title)
 
-    def _give_name(self, chat: _Chat, naming: _Naming, emit, save) -> None:
-        if naming.title and not self._named_by_hand(chat.session, naming.instead_of):
-            chat.session["title"] = naming.title
-            self._show_title(chat.session, emit, save)
-
-    def _name_at_last(self, chat: _Chat, emit, save, call=None) -> None:
-        """Show the name that was being thought of beside the reply, once it is there. With *call*
-        the reply is over: then it has what is left of its time, unless Stop is pressed."""
+    @staticmethod
+    def _wait_for_name(chat: _Chat, call) -> None:
+        """The reply is over, and a name was being thought of beside it: that has what is left of
+        its time, unless Stop is pressed."""
         naming = chat.naming
-        if naming is None:
-            return
-        while call and naming.is_alive() and not call.ended and time.monotonic() < naming.until:
+        while naming and naming.is_alive() and not call.ended and time.monotonic() < naming.until:
             naming.join(0.1)
-        if call or not naming.is_alive():
-            chat.naming = None
-            naming.call.hang_up()
-            self._give_name(chat, naming, emit, save)
 
     @staticmethod
     def _named_by_hand(session: dict, given: str) -> bool:
@@ -6333,8 +6334,7 @@ class Gateway:
                             self._line_up(chat)
                         elif ev.kind not in _WHILE_ASKED:
                             self._step_out(chat)
-                        self._name_at_last(chat, emit, save)
-                    self._name_at_last(chat, emit, save, call)
+                    self._wait_for_name(chat, call)
             except Exception as e:
                 # The emit callback may discard this (a headless caller, a test
                 # stub), so log the traceback too. Flattening every failure into

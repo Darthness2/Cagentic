@@ -791,6 +791,24 @@ def test_a_cloud_model_answers_while_it_thinks_of_a_name(gw, cloud) -> None:
     assert gw.engine.cost_report()["spent"] == pytest.approx(2 * one)
 
 
+def test_the_name_is_shown_while_the_cloud_model_still_thinks(gw, cloud) -> None:
+    # That can take a minute without an event, and the name was shown with the next one.
+    speak = threading.Event()
+
+    def reply(body: dict) -> list[tuple]:
+        if "short title" in str(body["messages"]):
+            return [say("About comets")]
+        speak.wait(5)
+        return [say("A ball of ice.")]
+
+    cloud.otherwise = reply
+    turn = Turn(gw, "What is a comet?")
+    _until(lambda: ("chat_titled", "About comets") in [(k, d.get("title")) for k, d in turn.events])
+    assert turn.text("delta") == ""
+    speak.set()
+    assert turn.ends_within(5) and turn.text("delta") == "A ball of ice."
+
+
 def test_a_name_that_takes_long_does_not_hold_the_end_of_the_reply_up(
     gw, cloud, monkeypatch
 ) -> None:
