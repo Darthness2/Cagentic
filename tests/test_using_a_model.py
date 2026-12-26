@@ -280,7 +280,9 @@ _STATES = (
     "isCloudModel",
     "ollamaSilent",
     "modelState",
-    "PROVIDER_NAMES",
+    "providerOf",
+    "providerName",
+    "atHome",
     "loadWaits",
     "describeModel",
 )
@@ -541,15 +543,19 @@ def _ending(
     model: str = "gemma3:12b",
     fixed: bool = False,
     others: tuple[str, ...] = (),
+    longer: bool = True,
+    at_home: bool = False,
 ):
     """What the page shows for a reply that ended like this: the sentence, then its buttons.
 
-    *fixed*: it has looked since, and what was missing is there. *others* are in memory too."""
+    *fixed*: it has looked since, and what was missing is there. *others* are in memory too.
+    *longer*: this model can read more at once than it does now. *at_home*: LM Studio runs it."""
     if isinstance(error, Exception):
         error = {"how": "failed", "text": str(error), "code": getattr(error, "code", "other")}
     setup = (
-        f"const state={{settings:{{models:[],model:{json.dumps(model)}}}}}, mm={{catalog:null}},"
-        "mem={available:true,rows:new Map()}, _ctxUsage={adjustable:true};"
+        f"const state={{settings:{{models:[],model:{json.dumps(model)},"
+        f"providers:{{openai:{{at_home:{json.dumps(at_home)}}}}}}}}}, mm={{catalog:null}},"
+        f"mem={{available:true,rows:new Map()}}, _ctxUsage={{adjustable:{json.dumps(longer)}}};"
         f"{json.dumps(others)}.forEach(name=>mem.rows.set(name,{{name,state:'loaded'}}));"
         "function modelState(){ return {kind:'idle'}; } function getOllama(){}"
         f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)}}};"
@@ -561,6 +567,10 @@ def _ending(
         "endingText",
         "isBig",
         "memOthers",
+        "providerOf",
+        "providerName",
+        "atHome",
+        "BILLING",
         "waysOut",
         before=setup,
     )
@@ -644,6 +654,24 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
     name, _again = openai_client.explain_refusal("OpenAI", 404, "", "gpt-9")
     assert _ending(RuntimeError(name)) == [
         'OpenAI doesn\'t offer "gpt-9" to this key.',
+        "Try another model",
+    ]
+    full_chat = {"how": "failed", "code": "too_long", "text": engine.TOO_LONG}
+    assert _ending(full_chat) == [
+        "This chat is too long for this model, even with the older messages summed up.",
+        "Ask in a new chat",
+        "Raise the context length",
+    ]
+    # One made for 2,048 tokens can't be given more, and in a new chat it may be too much as well.
+    assert _ending(full_chat, longer=False)[1:] == ["Ask in a new chat", "Try another model"]
+    # LM Studio loads it with a length that is set there, so there the advice helps.
+    said, *ways = _ending(full_chat, model="openai:qwen/qwen3-8b", longer=False, at_home=True)
+    assert said == engine.TOO_LONG and ways == ["Ask in a new chat", "Try another model"]
+    # "Add some on their website", and where that is was left to find out.
+    unpaid, _again = openai_client.explain_refusal("OpenAI", 429, "insufficient_quota", "gpt-9")
+    assert _ending(RuntimeError(unpaid), model="openai:gpt-9")[1:] == [
+        "Add credit",
+        "Try again",
         "Try another model",
     ]
     assert _ending(engine.STOPPED) == ["This reply was stopped.", "Try again"]

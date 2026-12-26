@@ -3115,7 +3115,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         # choice stays as it is saved: with the key the model is there again.
         from .gateway import client_problem
 
-        problems.append(client_problem(provider, exc))
+        problems.append(client_problem(provider, exc, cfg))
         ui.warn(f"starting without {model_raw}: {problems[-1]}")
         model_raw, provider = None, "ollama"
         client = _build_client(cfg, provider)
