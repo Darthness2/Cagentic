@@ -7372,7 +7372,7 @@ $('#tnCtxRange').addEventListener('change',e=>tnSave('num_ctx',tnStops()[+e.targ
 $('#tnReset').onclick=()=>showConfirm('Everything on this page goes back to its original value, temperature included.',
   ()=>{ tnForget(); saveSetting({tuning_reset:true}).then(memPoll); },{title:'Reset this page?',ok:'Reset'});
 $('#tokenStats').onclick=toggleContextPanel;
-$('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettings('tuning'); };
+$('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettingsAt('tuning',()=>$('#tn-num_ctx')); };
 $('#ctxTools').onclick=()=>{ closeContextPanel(true); openSettings('tools'); };
 document.addEventListener('click',e=>{ if(!e.target.closest('#ctxPanel,#tokenStats')) closeContextPanel(); });
 $('#ctxPanel').addEventListener('focusout',e=>{ if(e.relatedTarget&&!e.relatedTarget.closest('#ctxPanel,#tokenStats')) closeContextPanel(); });

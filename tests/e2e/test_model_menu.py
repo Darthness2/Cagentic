@@ -801,6 +801,13 @@ def test_a_second_esc_after_a_window_does_not_stop_the_reply(gw, pg, ollama, ope
     expect(pg.locator("#log")).to_contain_text("This reply was stopped.")
 
 
+def test_change_length_puts_the_keyboard_into_the_length(gw, pg) -> None:
+    # It opened the page of settings with the keyboard on a tab: a length that was typed went nowhere.
+    pg.evaluate("toggleContextPanel()")
+    pg.locator("#ctxLength").click()
+    expect(pg.locator("#tn-num_ctx")).to_be_focused()
+
+
 def test_what_is_typed_in_the_open_menu_looks_for_a_model(gw, pg, ollama) -> None:
     # After a click on Unload the keyboard was on that button: the words of a sentence went nowhere,
     # and each space in it pressed the button, which by then said Load, then Cancel, then Load.
