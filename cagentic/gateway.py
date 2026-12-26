@@ -4406,7 +4406,10 @@ class Gateway:
         repo, path = local_models.hub_parts(spec)
         if not repo:
             return False
-        info = model_hub.fit_quants(model_hub.hf_files(repo), hardware.detect())
+        hw, context = self._computer()
+        # What Magnitude is asked for is a mixture of experts, though not every name says so.
+        about = {"architecture": "moe", "context": context}
+        info = model_hub.fit_quants(model_hub.hf_files(repo), hw, **about)
         for q in info["quants"]:
             if path in q["files"] and q["downloadable"] and q["fit"] != "no":
                 self.pulls.start(q["model"], label)
