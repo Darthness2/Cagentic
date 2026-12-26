@@ -760,6 +760,8 @@ def prepare(
                 trouble = exc  # said beside what there is to choose from without that engine
             else:
                 ui.warn(str(exc))
+                if parse_model(named or saved)[0] in CLOUD:  # no answer to what is asked next
+                    ui.meta(exc.outside)
             among, near = exc.choices, exc.near
     elif not ask:
         raise Unusable(

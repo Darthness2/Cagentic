@@ -1358,6 +1358,15 @@ def test_enter_takes_the_model_that_was_meant(ollama, answers) -> None:
     assert model_choice.prepare({}, named="llama32-3b", ask=True)[0] == "llama3.2:3b"
 
 
+def test_a_saved_cloud_model_without_a_key_says_how_to_add_one(ollama, answers, capsys) -> None:
+    """ "there is no Claude key yet", and then a list of other models. How to add the key was only
+    told to who couldn't be asked anything."""
+    ollama.models = [tag("qwen3:8b")]
+    answers("")
+    assert model_choice.prepare({"model": "anthropic:claude-opus-5-6"}, ask=True)[0] == "qwen3:8b"
+    assert "cagentic --login anthropic" in " ".join(capsys.readouterr().out.split())
+
+
 @pytest.mark.parametrize(
     ("address", "step"),
     [

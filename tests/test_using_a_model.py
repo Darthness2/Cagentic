@@ -113,6 +113,7 @@ def test_a_model_has_one_readable_name() -> None:
         "anthropic:claude-opus-5-6": "Claude Opus 5.6",
         "openai:gpt-4o-mini": "GPT-4o mini",
         "openai:gpt-4.1-nano-2025-04-14": "GPT-4.1 nano",
+        "openai:gpt-6.2-sol": "GPT-6.2 Sol",
         "openai:o3": "o3",
         "": "",
     }
