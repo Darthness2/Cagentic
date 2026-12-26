@@ -4758,6 +4758,8 @@ async function loadModelCatalog(){
     c.groups=cloudApart(c.groups); mm.catalog=c; syncAttachNote();
     if(since===mm.changes) state.settings.effort=c.effort||state.settings.effort;
     adoptModel(c.active,since,c.chat); setModelBadge(); refreshModelMenu(); stFillModels(); drawFirstModel();
+    // Before the Models window opens: a moment after it, the number pushed the tabs aside.
+    if(c.installed!=null&&!mbIsOpen()) mbCountInstalled(c.installed);
     // Another window gave OpenAI's place to somebody else, and who reads a message is in the settings.
     const there=c.groups.find(g=>g.id==='openai'), at=_stNewest;
     if(there&&there.label!==providerName('openai:')) api('/api/settings').then(s=>{ if(at===_stNewest) adoptSettings(s,since); }).catch(()=>{});
@@ -8725,7 +8727,7 @@ function mbTakeInstalled(r){
   mb.installed=r.models||[]; mb.ollamaUp=!!r.available; mb.ollamaReason=r.reason||''; mb.where=(r.where||'').replace(/^O/,'o');
   mb.after={active:r.active||'',next:r.after_delete||''};
   mb.known=true; mb.listError='';
-  const c=$('#mbInstalledCount'); if(c) c.textContent=mb.installed.length?String(mb.installed.length):'';
+  mbCountInstalled(mb.installed.length);
   // Asked again and again while the dialog is open, so only a change may redraw it.
   if(JSON.stringify([mb.known,mb.ollamaUp,mb.installed])===before) return;
   mb.pulls=mbPressed(mb.said).filter(mbPullStands);
@@ -8734,6 +8736,7 @@ function mbTakeInstalled(r){
   if(mb.rec&&mb.rec.best_installed&&!mbInstalledSet().has(mbKey(mb.rec.best_installed))) mbFetchRecommended().then(mbRenderRecommended,()=>{});
   loadModelCatalog(); // or the header goes on saying "Not installed" of a model that just arrived
 }
+function mbCountInstalled(n){ $('#mbInstalledCount').textContent=n?String(n):''; }
 function mbIsOpen(){ return !$('#modelsModal').classList.contains('hidden'); }
 // A model can be removed in a terminal or another window, and Ollama can stop or start, while the
 // dialog is open. Asking costs a list from Ollama and one from Magnitude's own program, so it is

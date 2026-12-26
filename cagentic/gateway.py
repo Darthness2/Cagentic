@@ -4084,6 +4084,9 @@ class Gateway:
             "effort": self.agent.state.effort or "",
             "local_available": found.running,
             "local_problem": found.problem,
+            # How many are on this computer, those that can't chat included. Without an answer from
+            # Ollama this list holds what it had earlier, so nobody knows.
+            "installed": None if found.problem or not found.running else len(facts),
             "groups": groups,
         }
 

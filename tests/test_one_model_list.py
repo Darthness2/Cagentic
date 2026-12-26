@@ -534,6 +534,21 @@ def test_both_engines_share_the_installed_list_and_the_menu(gateway, engine):
     )
 
 
+def test_the_menus_list_knows_how_many_are_installed(gateway, engine, monkeypatch):
+    # The number beside "Installed" came a moment after the window, and moved its tabs aside under
+    # the pointer. The page has the menu's list long before.
+    engine.shown = [row()]
+    here = gateway.installed_models()["models"]
+    assert gateway.model_catalog()["installed"] == len(here) == 2
+
+    def down(_self):
+        raise OllamaUnreachableError("Ollama isn't running.")
+
+    # What Ollama had earlier is only a guess, and the list itself will not show it.
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", down)
+    assert gateway.model_catalog()["installed"] is None
+
+
 def test_ollamas_files_are_not_models_of_magnitudes_until_ollama_has_answered(
     gateway, engine, monkeypatch
 ):

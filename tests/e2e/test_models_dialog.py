@@ -2001,6 +2001,26 @@ def test_a_press_counts_when_the_list_is_drawn_again_under_it(dialog: Dialog) ->
     assert not page.locator("#ctxMenu").is_visible()
 
 
+def test_the_tabs_stand_still_when_the_window_opens(dialog: Dialog) -> None:
+    """The number beside "Installed" came a moment after the window and pushed the tabs aside, under
+    a pointer that was on its way to one of them. The menu's list knows it from the start."""
+    page = dialog.page
+    here = [model(f"m{i}:8b") for i in range(12)]
+    dialog.says[INSTALLED] = {"available": True, "models": here}
+    dialog.says[CATALOG] = {"active": "", "groups": [], "installed": 12}
+    page.evaluate("loadModelCatalog()")
+    dialog.wait_for_request(CATALOG)
+    dialog.hold(INSTALLED)
+    dialog.open()
+    left = "document.querySelector('#mbTabRec').offsetLeft"
+    before = page.evaluate(left)
+    dialog.wait_held(INSTALLED)
+    dialog.let_go(INSTALLED)
+    dialog.until(lambda: page.evaluate("mb.known"), "the installed models")
+    assert page.inner_text("#mbInstalledCount") == "12"
+    assert page.evaluate(left) == before
+
+
 def test_the_window_opens_with_the_keyboard_in_its_search_after_the_first_tab_too(
     dialog: Dialog,
 ) -> None:
