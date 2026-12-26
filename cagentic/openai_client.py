@@ -57,7 +57,7 @@ def explain_refusal(service: str, status: int, body: str, model: str = "") -> tu
     if status == 404:
         name = f'"{model}"' if model else "this model"
         return f"{service} doesn't offer {name} to this key. Pick another model.", False
-    if status == 429 and ("quota" in body or "credit" in body or "billing" in body):
+    if status == 402 or status in (400, 429) and re.search("quota|credit|billing", body):
         return (
             f"Your {service} account has no credit left. Add some on their website, or pick "
             "another model.",
@@ -489,7 +489,9 @@ class OpenAIClient:
     def _stream_error(self, error: Any, model: str) -> OpenAIError:
         error = error if isinstance(error, dict) else {"message": str(error)}
         code = error.get("status") or error.get("code")
-        status = code if isinstance(code, int) else 500
+        # OpenAI names what went wrong during a reply instead of numbering it.
+        named = {"insufficient_quota": 429, "rate_limit_exceeded": 429, "invalid_api_key": 401}
+        status = code if isinstance(code, int) else named.get(str(code), 500)
         words, retry = explain_refusal(self._service, status, json.dumps(error), model)
         return OpenAIError(words, retry=retry)
 

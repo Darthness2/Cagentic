@@ -803,6 +803,22 @@ class TestWhatAFailedChatSays(unittest.TestCase):
         )
         self.assertIn("overloaded", str(err))
 
+    def test_credit_that_ends_during_a_reply_is_called_that(self) -> None:
+        # "OpenAI has a problem on its side (You exceeded your current quota …). Try again in a
+        # minute", and "refused the request" for a service that says 402. No minute helps there.
+        said = [
+            b'data: {"choices":[{"delta":{"content":"Half an"}}]}',
+            b'data: {"error":{"message":"You exceeded your current quota, please check your plan",'
+            b'"type":"insufficient_quota","code":"insufficient_quota"}}',
+        ]
+        refused = b'data: {"error":{"message":"Insufficient credits","code":402}}'
+        for reply in (_Reply(said), _Reply([said[0], refused]), _Reply(status=402, body="{}")):
+            err = self._cloud(reply)
+            self.assertIn("no credit left", str(err))
+            self.assertFalse(err.retry)
+        slow = b'data: {"error":{"message":"Rate limit reached","code":"rate_limit_exceeded"}}'
+        self.assertIn("Wait a minute", str(self._cloud(_Reply([said[0], slow]))))
+
     def test_a_cloud_reply_reports_its_tokens_and_why_it_ended(self) -> None:
         from cagentic.openai_client import OpenAIClient
 
