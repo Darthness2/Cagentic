@@ -459,13 +459,15 @@ def test_bigger_models_are_suggested_beside_the_rest(gateway, engine, roomy):
     assert all("Larger than your graphics card" in p["why"] for p in big)
     # Its own suggestions win once it has some, without the ones that fit the card anyway.
     engine.suggested = [
-        {"id": "hf:a/b/small.gguf", "name": "Small", "size": 2 * GB, "desc": "", "speed": 90.0},
-        {"id": "hf:a/b/large.gguf", "name": "Large", "size": 36 * GB, "desc": "", "speed": 12.0},
-        {"id": "hf:a/b/slow.gguf", "name": "Slow", "size": 60 * GB, "desc": "", "speed": 4.0},
-        {"id": "hf:a/b/huge.gguf", "name": "Huge", "size": 240 * GB, "desc": "", "speed": 2.0},
+        {"id": "hf:a/b/small.gguf", "name": "Small", "size": 2 * GB, "desc": ""},
+        {"id": "hf:a/b/large.gguf", "name": "Large", "size": 36 * GB, "desc": "", "speed": 161.0},
+        {"id": "hf:a/b/slow.gguf", "name": "Slow", "size": 60 * GB, "desc": ""},
+        {"id": "hf:a/b/huge.gguf", "name": "Huge", "size": 240 * GB, "desc": ""},
     ]
     big = [p for p in gateway.model_recommendations()["picks"] if p["role"] == "big"]
-    assert [(p["title"], p["speed"]) for p in big] == [("Large", 12.0)]
+    assert [p["title"] for p in big] == ["Large"]
+    # "Up to 161 tokens a second" stood there, and it wrote 58 (Mete's PC).
+    assert "speed" not in big[0]
 
 
 def test_no_model_is_suggested_twice_or_when_it_is_here(gateway, engine, roomy):

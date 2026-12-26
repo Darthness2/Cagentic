@@ -246,18 +246,6 @@ def _install_env() -> dict[str, str]:
 # ------------------------------------------------------------- its JSON, made flat ----
 
 
-def _speed(performance: Any) -> float | None:
-    """Estimated tokens a second at the longest conversation up to 50K, as Magnitude's app shows."""
-    if not isinstance(performance, dict) or performance.get("_tag") != "Estimated":
-        return None
-    samples = [s for s in performance.get("samples") or [] if isinstance(s, dict)]
-    if not samples:
-        return None
-    nearest = min(samples, key=lambda s: abs(int(s.get("contextTokens") or 0) - 50_000))
-    speed = nearest.get("estimatedTokensPerSecond")
-    return round(float(speed), 1) if isinstance(speed, (int, float)) else None
-
-
 _UNKNOWN = "Magnitude gave a reason that Cagentic doesn't know. It is in Cagentic's log."
 _NO_ANSWER = (
     "Hugging Face can't be reached. Check your internet connection, and any firewall or VPN."
@@ -437,7 +425,6 @@ def simplify(model: dict) -> dict:
         # Whose folder that is ("Ollama", "LMStudio"…); there `name` is that program's name for it.
         "found_in": str(source.get("_tag") or "") if tag == "External" else "",
         "fit": fit,
-        "speed": _speed(residency.get("performance")),
         "streamed": residency.get("_tag") == "Streamed",
         "gpu": int(placement.get("deviceBytes") or 0),
         "ram": int(placement.get("hostBytes") or 0),
@@ -910,7 +897,7 @@ class Engine:
         except MagnitudeError:
             return saved
         rows = [simplify(pick.get("model") or {}) for pick in told.get("models") or []]
-        keep = ("id", "name", "quant", "size", "desc", "speed", "tools")
+        keep = ("id", "name", "quant", "size", "desc", "tools")
         picks = [{key: m[key] for key in keep} for m in rows if m["id"]]
         # Empty while it is still measuring the computer, which is no reason to forget.
         if not picks:

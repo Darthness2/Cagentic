@@ -180,7 +180,6 @@ def big_picks(
                     "desc": m["desc"],
                     "caps": ["tools"] if m.get("tools", True) else [],
                     "size": m["size"],
-                    "speed": m.get("speed"),
                     **verdict,
                 }
             )

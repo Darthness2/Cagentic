@@ -700,12 +700,12 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     monkeypatch.setattr(engine, "act", act)
     monkeypatch.setattr(engine, "delete", lambda _model: shown.clear())
     monkeypatch.setattr(engine, "discard", lambda _model: True)
-    pick = {"id": big, "name": "Big <b>model</b>", "size": 22 * 1024**3, "desc": "", "speed": 12.3}
+    pick = {"id": big, "name": "Big <b>model</b>", "size": 22 * 1024**3, "desc": "Quick."}
     monkeypatch.setattr(engine, "picks", lambda: [pick])
 
     pg.click("#sidebarModelsBtn")
     card = pg.locator(".mb-pick", has_text="Big <b>70B A3B")
-    sync_api.expect(card).to_contain_text("Up to 12.3 tokens a second")
+    sync_api.expect(card).to_contain_text("Quick.")
     assert pg.locator(".mb-tab").count() == 4
     # The first one brings the program that runs it, and says so before installing anything.
     card.get_by_role("button", name="Download").click()

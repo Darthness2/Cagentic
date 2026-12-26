@@ -475,7 +475,7 @@ def test_a_model_record_becomes_one_flat_row():
     row = magnitude.simplify(record(INSTALLED))
     assert (row["name"], row["state"], row["fit"]) == ("Qwen4 35B A3B", "installed", "yes")
     assert (row["gpu"], row["ram"], row["disk"], row["streamed"]) == (13, 20, 11, True)
-    assert row["speed"] == 12.3 and row["active_params"] == 3_000_000_000
+    assert row["active_params"] == 3_000_000_000
 
 
 @pytest.mark.parametrize(
@@ -506,7 +506,7 @@ def test_a_failed_download_says_what_to_do():
 
 def test_an_unfamiliar_record_costs_facts_not_the_list():
     row = magnitude.simplify({"modelId": "local:x:1"})
-    assert row["name"] == "local:x:1" and row["fit"] == "checking" and row["speed"] is None
+    assert row["name"] == "local:x:1" and row["fit"] == "checking"
 
 
 @pytest.mark.parametrize("model", ["--force", "", "hf:a b", "a/b/../../c d", "/etc/passwd"])
