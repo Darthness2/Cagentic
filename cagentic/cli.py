@@ -692,6 +692,37 @@ def _activate_model(agent: Agent, cfg: dict, model_spec: str) -> None:
     agent.state.update(active_model_spec=model_spec if provider != "ollama" else model_name)
 
 
+def _use_saved_tools(agent: Agent, cfg: dict) -> None:
+    """The tools that are switched on in the settings, by the names that exist today."""
+    saved = config.get_value(cfg, "tool_groups", None)
+    if saved is None:
+        agent.state.update(tool_groups=None)
+    if not isinstance(saved, list):
+        return
+    # Ignore group names that no longer exist rather than silently sending
+    # the model an empty toolset from a stale config.
+    from .tools import TOOL_GROUPS, resolve_groups
+
+    # Through resolve_groups first: a config that pinned a since-renamed
+    # group ("worktree" -> "workspace") would otherwise fail the membership
+    # test here and be dropped silently, which is the failure mode the alias
+    # exists to prevent.
+    resolved = resolve_groups(g for g in saved if isinstance(g, str))
+    known = {g for g in resolved if g in TOOL_GROUPS}
+    if known or not saved:
+        agent.state.update(tool_groups=known)
+
+
+def _use_rules(agent: Agent, cfg: dict) -> None:
+    """The saved rules, and those given on the command line for this run. The first rule saved with
+    /rules used to put `--disallowed-tools` out of force."""
+    rules = copy.deepcopy(config.get_value(cfg, "permissions", {}) or {})
+    for bucket, given in agent.rules_for_this_run.items():
+        if given:
+            rules[bucket] = [*(rules.get(bucket) or []), *given]
+    agent.state.update(permission_rules=rules)
+
+
 class _SharedSettings:
     """What the app, or another terminal, changes in the settings while this one is open.
 
@@ -701,6 +732,16 @@ class _SharedSettings:
     """
 
     GROUPS = ("host", "providers", "ollama")
+    # The app follows the same ones: `Gateway._follow_settings_file`.
+    ALSO = {
+        "user_name": "your name",
+        "tool_groups": "the tools",
+        "memory": "learning from chats",
+        "permissions": "what runs without asking",
+        "github": "the GitHub token",
+        "insecure_ssl": "checking certificates",
+        "shell": "the sandbox",
+    }
 
     def __init__(self) -> None:
         self._stamp = self._when()
@@ -723,6 +764,7 @@ class _SharedSettings:
         if stamp in (None, self._stamp):
             return
         then, self._then, self._stamp = self._then, config.load(), stamp
+        self._take_the_rest(agent, cfg)
         old = {key: then[key] for key in self.GROUPS}
         new = {key: self._then[key] for key in self.GROUPS}
         if new == old:
@@ -738,6 +780,30 @@ class _SharedSettings:
             if provider in CLOUD and _set_live_provider_key(agent, provider, None):
                 ui.warn(f"the {service_name(cfg, provider)} key was removed in another window")
                 ui.meta(f"/login {provider} adds one, /model picks another model")
+
+    def _take_the_rest(self, agent: Agent, cfg: dict) -> None:
+        """Who the person is, and what the model may do. "Learn from chats" was switched off in the
+        app, and a terminal went on learning until it was started again."""
+        before = {key: copy.deepcopy(cfg.get(key)) for key in self.ALSO}
+        config.reread(cfg, *self.ALSO)
+        changed = [key for key in self.ALSO if cfg.get(key) != before[key]]
+        if not changed:
+            return
+        if "tool_groups" in changed:
+            from .project_scope import apply_project_settings
+
+            _use_saved_tools(agent, cfg)
+            apply_project_settings(agent.state, cfg)  # the folder's own choice stays the stronger
+        if "permissions" in changed:
+            _use_rules(agent, cfg)
+        name = cfg.get("user_name")
+        agent.state.update(
+            user_name=name.strip() or None if isinstance(name, str) else None,
+            github_token=config.get_value(cfg, "github.token"),
+            insecure_ssl=_configured_bool(cfg, "insecure_ssl", False),
+        )
+        agent.refresh_system_prompt()
+        ui.meta(f"changed in another window: {', '.join(self.ALSO[key] for key in changed)}")
 
 
 def _agreed(question: str) -> bool:
@@ -949,7 +1015,7 @@ def _change_rules(agent: Agent, cfg: dict, action: str, rule: str) -> bool:
         bucket = saved.setdefault(action, [])
         if rule not in bucket:
             bucket.append(rule)
-        agent.state.update(permission_rules=copy.deepcopy(saved))
+        _use_rules(agent, cfg)
         text = "any command" if rule == "run_bash" else rule_title(rule)
         ui.info(
             f"{text}: {'runs without asking' if action == 'allow' else 'never runs'} from now on"
@@ -972,9 +1038,10 @@ def _change_rules(agent: Agent, cfg: dict, action: str, rule: str) -> bool:
         )
         ui.info(f"{entry['text']}: asked about again from now on")
         was = any(rule in (saved.get(key) or []) for key in ("allow", "deny"))
-        for key in ("allow", "deny"):
-            saved[key] = [kept for kept in saved.get(key) or [] if kept != rule]
-        agent.state.update(permission_rules=copy.deepcopy(saved))
+        for rules in (saved, agent.rules_for_this_run):
+            for key in ("allow", "deny"):
+                rules[key] = [kept for kept in rules.get(key) or [] if kept != rule]
+        _use_rules(agent, cfg)
         return was
     ui.warn("usage: /rules [allow <rule> | deny <rule> | remove <number>]")
     return False
@@ -985,7 +1052,11 @@ def _sorted_rules(agent: Agent, allowed: bool) -> list[dict]:
     from .permissions import effective_rules, rule_title, standing_answers
 
     given = [e for e in standing_answers(agent.state) if e["allowed"] == allowed]
-    out = [{**e, "kept": "saved" if e["saved"] else "until you quit"} for e in given]
+    now = agent.rules_for_this_run.get("allow" if allowed else "deny") or []
+    out = [
+        {**e, "kept": "saved" if e["saved"] and e["key"] not in now else "until you quit"}
+        for e in given
+    ]
     known = {e["key"] for e in out}
     for key in effective_rules(agent.state)["allow" if allowed else "deny"]:
         if key not in known:
@@ -3021,6 +3092,7 @@ def _apply_automation_options(agent: Agent, args: RuntimeOptions) -> None:
         rules["allow"] = list(rules.get("allow") or []) + allow
         rules["deny"] = list(rules.get("deny") or []) + deny
         agent.state.update(permission_rules=rules)
+        agent.rules_for_this_run = {"allow": allow, "deny": deny}
 
     if args.append_system_prompt:
         # Appended rather than replacing: the base prompt carries the tool
@@ -3376,20 +3448,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         for said in trouble:
             ui.warn(said)
 
-    saved_groups = config.get_value(cfg, "tool_groups", None)
-    if isinstance(saved_groups, list):
-        # Ignore group names that no longer exist rather than silently sending
-        # the model an empty toolset from a stale config.
-        from .tools import TOOL_GROUPS, resolve_groups
-
-        # Through resolve_groups first: a config that pinned a since-renamed
-        # group ("worktree" -> "workspace") would otherwise fail the membership
-        # test here and be dropped silently, which is the failure mode the alias
-        # exists to prevent.
-        resolved = resolve_groups(g for g in saved_groups if isinstance(g, str))
-        known = {g for g in resolved if g in TOOL_GROUPS}
-        if known or not saved_groups:
-            agent.state.update(tool_groups=known)
+    _use_saved_tools(agent, cfg)
 
     # After the user's own config, so a repo that declares what it needs wins
     # for the directory you are actually in.

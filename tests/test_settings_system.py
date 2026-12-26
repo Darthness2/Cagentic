@@ -139,11 +139,16 @@ def test_what_a_terminal_sets_counts_in_the_app_too(gw) -> None:
     _config.set_value(terminal, "tool_groups", ["files", "web"])
     _config.set_value(terminal, "memory.learn", False)
     _config.set_value(terminal, "mcpServers", {"notes": {"command": "notes"}})
+    _config.set_value(terminal, "permissions.deny", ["run_bash(git push *)"])
+    _config.set_value(terminal, "github.token", "ghp_from_the_terminal")
     _config.save(terminal)
 
     seen = gw.get_settings()
 
     assert seen["user_name"] == "Nora" and not seen["memory_learn"]
+    assert [e["key"] for e in seen["approvals"]] == ["run_bash(git push *)"]
+    assert gw.engine.state.permission_rules["deny"] == ["run_bash(git push *)"]
+    assert gw.engine.state.github_token == "ghp_from_the_terminal"
     assert {g["name"] for g in seen["tool_groups"] if g["enabled"]} == {"files", "web"}
     assert gw.agent.state.user_name == "Nora"
     # Whoever looks at the servers in the file next must not find it "looked at already".

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from cagentic import cli, model_choice, sessions, versions
+from cagentic import cli, config, learn, model_choice, sessions, versions
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.ollama_client import OllamaError
@@ -398,3 +398,53 @@ def test_a_window_closed_in_the_middle_of_an_answer_loses_nothing(folders, monke
         assert "/retry asks it again" in capsys.readouterr().out
     cli._replay_conversation(sessions.load(sessions.list_all()[0]["id"])["messages"])
     assert "/retry" not in capsys.readouterr().out
+
+
+def _set_elsewhere(**values) -> None:
+    """The app, or another terminal, saves these settings."""
+    there = config.load()
+    for key, value in values.items():
+        config.set_value(there, key.replace("__", "."), value)
+    config.save(there)
+
+
+def test_an_open_terminal_follows_what_the_app_changes(folders, monkeypatch, capsys):
+    """It read the settings once, at the start. "Learn from chats" was switched off in the app, and
+    a terminal that was open went on learning, with the old name and the tools that were off."""
+    cfg = config.load()
+    agent = Agent(_Client(), "test-model", folders[0], config=cfg)
+    settings = cli._SharedSettings()
+    _set_elsewhere(
+        user_name="Nora",
+        tool_groups=["files"],
+        memory__learn=False,
+        permissions={"allow": [], "deny": ["run_bash(git push *)"]},
+    )
+
+    settings.take(agent, cfg)
+
+    assert agent.state.user_name == "Nora" and agent.state.tool_groups == {"files"}
+    assert not learn.enabled(agent.engine.config)
+    assert agent.state.permission_rules["deny"] == ["run_bash(git push *)"]
+    assert "Nora" in agent.messages[0]["content"]
+    said = " ".join(capsys.readouterr().out.split())
+    assert "changed in another window: your name, the tools, learning from chats, what" in said
+    settings.take(agent, cfg)
+    assert "another window" not in capsys.readouterr().out
+
+
+def test_rules_for_one_run_stay_in_force_whatever_is_saved_meanwhile(folders, capsys):
+    """`--disallowed-tools run_bash`, then `/rules allow web_search`: commands ran again."""
+    cfg = config.load()
+    agent = Agent(_Client(), "test-model", folders[0], config=cfg)
+    options = cli.RuntimeOptions(mode="chat", disallowed_tools="run_bash")
+    cli._apply_automation_options(agent, options)
+
+    assert cli._change_rules(agent, cfg, "allow", "web_search")
+    assert agent.state.permission_rules == {"allow": ["web_search"], "deny": ["run_bash"]}
+    assert cfg["permissions"].get("deny", []) == []  # for this run, so never saved
+    capsys.readouterr()
+    cli._change_rules(agent, cfg, "", "")
+    assert "until you quit" in capsys.readouterr().out
+    assert not cli._change_rules(agent, cfg, "remove", "run_bash")  # nothing to save
+    assert agent.state.permission_rules["deny"] == []

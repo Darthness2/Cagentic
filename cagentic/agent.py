@@ -75,6 +75,8 @@ class Agent:
             compact_schemas=compact_schemas,
         )
         self.engine.executor.ask_user = ask_at_the_terminal
+        # --allowed-tools and --disallowed-tools: rules that are never saved.
+        self.rules_for_this_run: dict[str, list[str]] = {}
         self.client = client
         self.on_turn_complete = on_turn_complete
         self.on_tools_disabled = on_tools_disabled
