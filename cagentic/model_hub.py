@@ -1027,7 +1027,7 @@ class Listings:
         doubtful = [
             row
             for row in rows
-            if row["fit_guess"] in ("no", "unknown")
+            if row["fit_doubt"]
             and not row["unsupported"]
             and (row["fit"] == "unknown" or row["id"] in _smallest)
         ]
@@ -1068,7 +1068,8 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
     `fit` and `fit_note` (see `hardware.verdict`) say "no" when even the smallest file is too big,
     and nothing else: more than that takes a look at the files (see `Listings`). `unsupported` is
     why it can't run.
-    `fit_guess` is how a decent copy of it probably does, which is only good for an order.
+    `fit_guess` is how a decent copy of it probably does, which is only good for an order, and
+    `fit_doubt` whether the files could still turn out to be too big.
     """
     keys = [_model_key(row) for row in rows]
     weights = [row["weight"]() for row in rows]
@@ -1091,9 +1092,13 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
         verdict = hardware.verdict(here.hw, _smallest.get(row["id"]) or least, **model)
         if verdict["fit"] == "no":
             fit, note = "no", re.sub(r"(?<=eeds )about", "at least", verdict["fit_note"])
-        guess = "no" if why else hardware.fit(here.hw, likely or known.get(key, 0), **model)
+        size = likely or known.get(key, 0)
+        guess = "no" if why else hardware.fit(here.hw, size, **model)
+        # The guess is parameters times bits. A real file holds more, up to half as much again:
+        # Muse Glimmer 1.5 30B "fitted" with 10 GB on a computer with 16, and begins at 14.6.
+        doubt = not likely or hardware.fit(here.hw, size * 3 // 2, **model) in ("no", "unknown")
         marks = {"fit": fit, "fit_note": note, "unsupported": why, "fit_guess": guess}
-        judged.append({**row, **marks})
+        judged.append({**row, **marks, "fit_doubt": doubt})
     return judged
 
 
@@ -1478,7 +1483,9 @@ def _weight(name: str, gguf: dict, files: list[str]) -> tuple[int, int]:
 def _sizes_in(name: str) -> list[float]:
     """The numbers of parameters that a name gives: 0.6e9 for "Qwen3-0.6B" or "qwen3-0_6b"."""
     name = re.sub(r"(?<![a-z0-9.])0[_-](?=\d+b)", "0.", name.lower())
-    return [float(number) * _TIMES[unit] for number, unit in _SIZE_RX.findall(name)]
+    sizes = [float(number) * _TIMES[unit] for number, unit in _SIZE_RX.findall(name)]
+    # "Qwen2.5-7B-Instruct-1M" reads a million tokens at once. It isn't a model of that size.
+    return [size for size in sizes if size > 1e7 or max(sizes) < 1e9]
 
 
 def _is_that_model(repo: str, model: dict) -> bool:
