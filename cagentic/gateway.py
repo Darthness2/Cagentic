@@ -2735,7 +2735,7 @@ class Gateway:
         results = []
         for data, words in found:
             known = f"{data['title']} {names.get(data.get('project_id'), '')}"
-            around = sessions.snippets(data["messages"], words, title=known)
+            around = sessions.snippets(data["said"], words, title=known)
             results.append(
                 {
                     "id": data["id"],

@@ -159,9 +159,7 @@ def _search_sessions(query: str) -> list[dict]:
                 "title": data.get("title", "untitled"),
                 "model": data.get("model", "?"),
                 "updated_at": data.get("updated_at", 0),
-                "turns": sum(
-                    1 for message in data.get("messages", []) if message.get("role") == "user"
-                ),
+                "turns": data.get("turns", 0),
             }
         )
     return results
