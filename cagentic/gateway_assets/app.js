@@ -2069,6 +2069,7 @@ async function streamEdit(idx,text,edit){
 }
 
 async function editMsg(idx,row,origText){
+  const from=document.activeElement===input?input:null;   // with the arrow up, and Esc goes back there
   // On the question being answered the pencil means one thing: stop, I want to ask it differently.
   if(state.busy&&row===[...getThread().querySelectorAll('.msg-row.user')].at(-1)) await abortGeneration();
   if(waitForReply()||!row.isConnected||row.classList.contains('editing')) return;
@@ -2115,7 +2116,7 @@ async function editMsg(idx,row,origText){
     row._rawMessage=originalRaw; row._displayMessage=origText; row._attachments=originalAttachments; row._versions=originalVersions;
     actions.innerHTML=MSG_ACTIONS_HTML;
     wireMsgActions(row,idx,originalRaw,origText);
-    actions.querySelector('[data-act="edit"]').focus();
+    (from||actions.querySelector('[data-act="edit"]')).focus();
   };
   // The second half of a double click on the pencil lands on whatever is there by now. It sent
   // the message again before there was a chance to change it, or took the cursor out of the text.
@@ -2988,7 +2989,7 @@ async function notSent(shown,text,presentation,why){
   if(shown.chat===state.currentId) await reconcileCurrent();
   giveBack(shown,text,presentation);
   const c=state.chats.find(c=>c.id===shown.chat);
-  toast('Couldn’t send your message'+(c&&shown.chat!==state.currentId?' in \u201c'+plainTitle(c.title)+'\u201d':'')+'. '+(why?why+' ':'')+'It is back in its box.',true);
+  toast('Couldn’t send your message'+(c&&shown.chat!==state.currentId?' in \u201c'+plainTitle(c.title)+'\u201d':'')+'. '+(why?why+' ':'')+'What you wrote is back in the box'+(c&&shown.chat!==state.currentId?' there':'')+'.',true);
 }
 
 // ---- LIVE TURN --------------------------------------------------------------
@@ -5867,7 +5868,7 @@ async function send(text,presentation={}){
     if(no.code==='busy'&&await reconcileCurrent()&&state.busy){ _queue.unshift({id:mine.id,message:text,presentation}); saveDraft(); renderQueue(); syncHint(); return; }
     if(no.code==='sent'&&await reconcileCurrent()) return;   // by another window, where it waited too
     restoreComposerDraft(text,presentation);
-    if(chosen&&(!res||res.status!==403)) addNote('Couldn’t send your message. '+why+' It is back in the box.',true);
+    if(chosen&&(!res||res.status!==403)) addNote('Couldn’t send your message. '+why+' What you wrote is back in the box.',true);
     if(state.busy) finishTurn(false);
     return;
   }
@@ -5878,7 +5879,7 @@ async function send(text,presentation={}){
     clearThinking();
     if(outcome.refused){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
     if(state.busy) finishTurn(outcome.ok,!outcome.refused);
-    if(outcome.refused) await reconcileCurrent('Couldn’t send your message. '+outcome.errorText+fullStop(outcome.errorText)+' It is back in the box.');
+    if(outcome.refused) await reconcileCurrent('Couldn’t send your message. '+outcome.errorText+fullStop(outcome.errorText)+' What you wrote is back in the box.');
   }catch(e){ await replyLost(ctrl,mine); }
 }
 

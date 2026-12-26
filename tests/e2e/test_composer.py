@@ -566,6 +566,21 @@ def test_a_double_click_on_the_pencil_opens_the_editor_and_sends_nothing(page, a
     assert len(gw.engine.client.requests) == 1
 
 
+def test_esc_goes_back_to_where_the_editor_was_opened_from(page):
+    # After the arrow up it left the cursor on the pencil, and what was typed next went nowhere.
+    say(page, "hello")
+    page.press("#input", "ArrowUp")
+    page.wait_for_selector(".edit-area:focus")
+    page.keyboard.press("Escape")
+    page.keyboard.type("next")
+    assert page.input_value("#input") == "next"
+    page.hover(".msg-row.user")
+    page.click('[data-act="edit"]')
+    page.wait_for_selector(".edit-area:focus")
+    page.keyboard.press("Escape")
+    assert page.evaluate("document.activeElement.dataset.act") == "edit"
+
+
 def test_a_double_click_on_send_does_not_stop_the_reply(page):
     page.fill("#input", "quiet")
     double_click(page, "#send")
@@ -873,7 +888,7 @@ def test_a_message_that_a_hook_stopped_is_back_in_the_box(page, app):
     page.press("#input", "Enter")
     assert until(lambda: page.is_visible(".note-row.err"))
     said = "Couldn\u2019t send your message. Your hook stopped this message: No names, please. "
-    assert page.inner_text(".note-row.err") == said + "It is back in the box."
+    assert page.inner_text(".note-row.err") == said + "What you wrote is back in the box."
     assert until(lambda: page.input_value("#input") == "Write to Ada")
     assert rows(page) == ["one", "re: one"]
     assert saved(gw) == ["one", "re: one"]
