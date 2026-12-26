@@ -465,6 +465,7 @@ def run(
     timeout: float,
     network: bool,
     stop: "Callable[[], bool] | None" = None,
+    base_env: "dict[str, str] | None" = None,
 ) -> subprocess.CompletedProcess:
     """processes.Command(argv).wait() inside the container.
 
@@ -476,5 +477,5 @@ def run(
     scratch = scratch_dir()
     grant(Path(cwd))
     grant(scratch)
-    env = child_environment(processes.child_environment(), scratch)
+    env = child_environment(base_env or processes.child_environment(), scratch)
     return _run_windows(argv, str(cwd), timeout, network, env, stop)

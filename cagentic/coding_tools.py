@@ -596,6 +596,7 @@ def t_powershell(args: dict, ctx: ToolContext) -> str:
     from .tools import (
         command_result,
         ended_result,
+        not_started,
         seconds_argument,
         shell_sandbox_settings,
         stop_requested,
@@ -604,6 +605,7 @@ def t_powershell(args: dict, ctx: ToolContext) -> str:
     timeout = seconds_argument(args, 120)
     cfg = getattr(getattr(ctx, "engine", None), "config", None)
     enabled, network = shell_sandbox_settings(ctx, args)
+    enabled = enabled and _sandbox.backend(cfg) == "appcontainer"
     # UTF-8, or Turkish letters arrive in the console's old code page. No progress
     # bars, because with nobody to draw them for they come out as pages of XML.
     script = (
@@ -621,17 +623,14 @@ def t_powershell(args: dict, ctx: ToolContext) -> str:
             cwd=Path(ctx.root),
             timeout=timeout,
             network=network,
-            enabled=enabled and _sandbox.backend(cfg) == "appcontainer",
+            enabled=enabled,
             config=cfg,
             stop=stop_requested(ctx),
         )
     except (subprocess.TimeoutExpired, processes.Stopped) as exc:
         return ended_result(exc)
     except OSError as exc:
-        return (
-            f"ERROR: could not start the Windows sandbox ({exc}). Turn off "
-            '"Confine commands" in Settings > Tools to run commands unconfined.'
-        )
+        return not_started(exc, cmd, Path(ctx.root), "appcontainer" if enabled else "none")
     return command_result(proc.returncode, [("stdout", proc.stdout), ("stderr", proc.stderr)])
 
 

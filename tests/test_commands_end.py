@@ -8,6 +8,7 @@ running, and a server started in the background outlived the app.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from cagentic import processes
+from cagentic import processes, tools
 from cagentic.background import BackgroundExecutor
 from cagentic.state import AppState
 from cagentic.tools import ToolContext, _cmd_line, command_result, dispatch, seconds_argument
@@ -258,6 +259,73 @@ def test_a_time_out_on_windows_does_not_wait_for_the_children(tmp_path: Path) ->
     with pytest.raises(subprocess.TimeoutExpired):
         processes.Command(_cmd_line(nested), cwd=tmp_path).wait(2)
     assert time.monotonic() - started < 30
+
+
+# What Git Bash has to get letter by letter. It takes the line that starts it apart itself, and
+# every "\\\\" in there was one backslash for it.
+_LETTER_BY_LETTER = [
+    (r"echo 'C:\Users\x' | sed 's/\\/\//g'", "C:/Users/x"),
+    (r"""printf '%s\n' "it's \"quoted\"" '$HOME' '*'""", 'it\'s "quoted"\n$HOME\n*'),
+    ("cat <<'EOF'\nç – 😀 \\\\ $1\nEOF", "ç – 😀 \\\\ $1"),
+    ("# first\nfalse ||\n  echo two", "two"),
+    ("echo ${CAGENTIC_COMMAND-nothing}", "nothing"),
+]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None and os.name != "nt", reason="needs bash")
+@pytest.mark.parametrize(("command", "printed"), _LETTER_BY_LETTER)
+def test_git_bash_gets_the_command_as_it_was_written(
+    tmp_path: Path, monkeypatch, command: str, printed: str
+) -> None:
+    bash = shutil.which("bash") if os.name != "nt" else tools.windows_posix_shell()
+    if not bash:
+        pytest.skip("no Git Bash here")
+    monkeypatch.setattr(tools, "windows_posix_shell", lambda: bash)
+    with monkeypatch.context() as windows:
+        windows.setattr(tools.os, "name", "nt")
+        args, shell, variables = tools._shell_run_invocation(command)
+    assert not shell and not any(command in arg for arg in args)
+    env = {**processes.child_environment(), **variables}
+    done = processes.Command(args, cwd=tmp_path, env=env).wait(60)
+    assert (done.returncode, done.stdout.strip()) == (0, printed), done.stderr
+
+
+def test_a_folder_that_is_gone_is_not_the_sandboxs_fault(tmp_path: Path) -> None:
+    """The project was renamed, or its stick pulled out: the advice was to switch off a sandbox."""
+    ctx = _context(tmp_path / "gone", "off")
+    ctx.engine.config["shell"]["sandbox"] = "off"
+    result, _ = _run(ctx, "echo hi")
+    assert result.startswith("ERROR: the working dir") and "isn't there any more" in result
+    job = _job(ctx, "echo hi")
+    assert "isn't there any more" in _until(ctx, job, "status=failed")
+
+
+def test_a_command_too_long_for_windows_says_what_to_do_instead(tmp_path: Path) -> None:
+    too_long = OSError(22, "The filename or extension is too long")
+    too_long.winerror = 206
+    said = tools.not_started(too_long, "x" * 40_000, tmp_path, "appcontainer")
+    assert "40,000 characters" in said and "write_file" in said
+    assert "Confine commands" in tools.not_started(OSError("no"), "x", tmp_path, "appcontainer")
+    assert "sandbox" not in tools.not_started(OSError("no"), "x", tmp_path)
+
+
+def test_the_shell_tools_say_what_they_are_on_windows(monkeypatch) -> None:
+    """They told of one shell that keeps its `cd`, and of a sandbox. There it has neither."""
+    monkeypatch.setattr(tools, "_WINDOWS", True)
+    groups = frozenset({"shell"})
+    told = {
+        tool["function"]["name"]: tool["function"]
+        for tool in tools._cached_tool_schemas.__wrapped__(groups, False)
+    }
+    for name in ("run_bash", "bash_async"):
+        assert "persist" not in told[name]["description"], name
+        assert "network" not in told[name]["description"], name
+        assert "session" not in told[name]["parameters"]["properties"], name
+    assert "that folder again" in told["run_bash"]["description"]
+    monkeypatch.setattr(tools, "_WINDOWS", False)
+    elsewhere = tools._cached_tool_schemas.__wrapped__(groups, False)[0]["function"]
+    assert "persist" in elsewhere["description"]
+    assert "session" in elsewhere["parameters"]["properties"], "changed for everybody"
 
 
 # ---------------------------------------------------------- in the background --

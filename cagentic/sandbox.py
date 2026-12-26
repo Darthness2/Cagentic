@@ -266,6 +266,7 @@ def run(
     config: object = None,
     stop: "Callable[[], bool] | None" = None,
     started: "Callable[[processes.Command], None] | None" = None,
+    variables: "dict[str, str] | None" = None,
 ) -> "tuple[subprocess.CompletedProcess, str]":
     """Run a command confined per config: (completed process, confinement note).
 
@@ -273,16 +274,21 @@ def run(
     both with what was printed until then and with the whole tree ended. On
     Windows with the AppContainer on, a failure to start the container raises
     OSError rather than running the command unconfined. `started` is handed the
-    running command, for a caller that wants to watch or end it.
+    running command, for a caller that wants to watch or end it. `variables` go
+    into its environment with the usual ones.
     """
     args, shell, note = wrap(
         run_cmd, use_shell, workspace=cwd, network=network, enabled=enabled, config=config
     )
+    env = {**processes.child_environment(), **(variables or {})}
     if enabled and _kind(config) == "appcontainer":
         from . import appcontainer
 
-        return appcontainer.run(args, cwd=cwd, timeout=timeout, network=network, stop=stop), note
-    command = processes.Command(args, cwd=cwd, shell=shell)
+        done = appcontainer.run(
+            args, cwd=cwd, timeout=timeout, network=network, stop=stop, base_env=env
+        )
+        return done, note
+    command = processes.Command(args, cwd=cwd, shell=shell, env=env)
     if started is not None:
         started(command)
     return command.wait(timeout, stop), note

@@ -3219,8 +3219,14 @@ def windows_posix_shell() -> str | None:
     return None
 
 
-def _shell_run_invocation(cmd: str):
-    """Return (args, shell) for subprocess to execute `cmd` under a shell.
+# Git Bash takes the command line that starts it apart by rules of its own, in which "\\" is one
+# backslash: `sed 's/\\/\//g'` reached it broken. What it finds in a variable it takes as it is.
+_BASH_COMMAND = "CAGENTIC_COMMAND"
+_RUN_IT = f'eval "unset {_BASH_COMMAND}; ${_BASH_COMMAND}"'
+
+
+def _shell_run_invocation(cmd: str) -> "tuple[str | list[str], bool, dict[str, str]]":
+    """Return (args, shell, variables) for subprocess to execute `cmd` under a shell.
 
     On POSIX, shell=True uses /bin/sh. On Windows, shell=True uses cmd.exe,
     which rejects the Unix shell syntax the model often emits (&&, $VAR,
@@ -3236,9 +3242,9 @@ def _shell_run_invocation(cmd: str):
     if os.name == "nt":
         posix_shell = windows_posix_shell()
         if posix_shell:
-            return ([posix_shell, "-c", cmd], False)
-        return (_cmd_line(cmd), False)
-    return (cmd, True)
+            return [posix_shell, "-c", _RUN_IT], False, {_BASH_COMMAND: cmd}
+        return _cmd_line(cmd), False, {}
+    return cmd, True, {}
 
 
 def _cmd_line(cmd: str) -> str:
@@ -3283,6 +3289,8 @@ def shell_description(config: object = None, commands: bool = True) -> str:
         text += " Every command starts in the working dir, so write `cd folder && ...`."
     if sandbox.backend(config or {}) == "none":
         text += " Commands are not sandboxed here, and always have the network."
+    elif windows:
+        text += " Commands write only in the working dir, and have no network without network=true."
     return text
 
 
@@ -3479,8 +3487,9 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         if via_session is not None:
             return via_session
 
-    run_cmd, use_shell = _shell_run_invocation(cmd)
+    run_cmd, use_shell, variables = _shell_run_invocation(cmd)
     enabled, network = shell_sandbox_settings(ctx, args)
+    config = getattr(getattr(ctx, "engine", None), "config", None)
     try:
         # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
         # bubblewrap) or a launch inside the Windows AppContainer.
@@ -3491,23 +3500,15 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
             timeout=timeout,
             network=network,
             enabled=enabled,
-            config=getattr(getattr(ctx, "engine", None), "config", None),
+            config=config,
             stop=stop_requested(ctx),
+            variables=variables,
         )
     except (subprocess.TimeoutExpired, processes.Stopped) as exc:
         return ended_result(exc)
-    except FileNotFoundError as exc:
-        # The sandbox binary vanished between the availability check and the
-        # run. Say so rather than reporting it as the command's own failure.
-        return (
-            f"ERROR: could not start the sandbox ({exc}). Set shell.sandbox=off to run unconfined."
-        )
     except OSError as exc:
-        # The Windows AppContainer couldn't start. Never fall back to running
-        # unconfined behind the user's back: they turned the sandbox on.
-        return (
-            f"ERROR: could not start the Windows sandbox ({exc}). Turn off "
-            '"Confine commands" in Settings > Tools to run commands unconfined.'
+        return not_started(
+            exc, cmd, Path(ctx.root), _sandbox.backend(config) if enabled else "none"
         )
     return command_result(
         proc.returncode,
@@ -3515,6 +3516,35 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         network=network,
         notes=_confinement_note(ctx),
     )
+
+
+def not_started(exc: OSError, cmd: str, folder: Path, sandbox: str = "none") -> str:
+    """Why a command never ran. `sandbox` is the one it was to run in.
+
+    Whatever it was, this used to blame the sandbox: with the project's folder renamed, or its
+    drive unplugged, the advice was to let commands out of a sandbox that wasn't even on.
+    """
+    if not folder.is_dir():
+        return (
+            f"ERROR: the working dir {folder} isn't there any more. It was moved, renamed or "
+            "deleted, or its drive isn't connected. Ask the user which folder to use."
+        )
+    if getattr(exc, "winerror", None) == 206:
+        return (
+            f"ERROR: this command is too long for Windows ({len(cmd):,} characters). Write long "
+            "text into a file with write_file first."
+        )
+    # Never fall back to running unconfined behind the user's back: they turned the sandbox on.
+    if sandbox == "appcontainer":
+        return (
+            f"ERROR: could not start the Windows sandbox ({exc}). Turn off "
+            '"Confine commands" in Settings > Tools to run commands unconfined.'
+        )
+    if sandbox != "none":
+        return (
+            f"ERROR: could not start the sandbox ({exc}). Set shell.sandbox=off to run unconfined."
+        )
+    return f"ERROR: the command could not be started ({exc})."
 
 
 def ended_result(exc: Exception) -> str:
@@ -6135,6 +6165,32 @@ def active_groups(groups) -> set[str]:
     return set(DEFAULT_GROUPS) if groups is None else resolve_groups(groups)
 
 
+def _shell_on_windows(schema: dict) -> dict:
+    """What the shell tools are there. The definitions tell of one shell for all commands and of a
+    sandbox, and the prompt next to them said that Windows has neither."""
+    function = schema["function"]
+    said = {
+        "run_bash": (
+            "Run a shell command in the workspace folder. The user approves each call. Nobody can "
+            "type into it: pass -y and the like. Every call starts in that folder again."
+        ),
+        "bash_async": (
+            "Run a shell command in the background: a server, a watcher, anything slow. Returns a "
+            "job id for task_status (what it printed so far) and task_wait. It ends when Cagentic "
+            "closes."
+        ),
+        "powershell": "Run a PowerShell command. The user approves each call."
+        # What nearly every PC has, and what models write for the newer one.
+        + ("" if shutil.which("pwsh") else " It is version 5.1: `;` between commands, never `&&`."),
+    }.get(function["name"])
+    if not said:
+        return schema
+    parameters = function["parameters"]
+    kept = {name: spec for name, spec in parameters["properties"].items() if name != "session"}
+    parameters = {**parameters, "properties": kept}
+    return {**schema, "function": {**function, "description": said, "parameters": parameters}}
+
+
 @lru_cache(maxsize=32)
 def _cached_tool_schemas(groups: frozenset[str], compact: bool) -> tuple[dict, ...]:
     from .coding_tools import CODING_TOOL_SCHEMAS
@@ -6144,6 +6200,8 @@ def _cached_tool_schemas(groups: frozenset[str], compact: bool) -> tuple[dict, .
     allowed = {n for g in groups for n in TOOL_GROUPS.get(g, ())}
     schemas = TOOL_SCHEMAS + CODING_TOOL_SCHEMAS + GIT_TOOL_SCHEMAS + GITHUB_TOOL_SCHEMAS
     filtered = [s for s in schemas if s.get("function", {}).get("name") in allowed]
+    if _WINDOWS:
+        filtered = [_shell_on_windows(s) for s in filtered]
     result = [_compact_schema(s) for s in filtered] if compact else filtered
     return tuple(result)
 
