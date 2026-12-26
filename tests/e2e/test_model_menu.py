@@ -1505,6 +1505,39 @@ def test_a_model_is_loaded_under_each_of_its_names(gw, pg) -> None:
     expect(ours).to_have_text("Unloading")
 
 
+def test_what_a_model_waits_for_has_a_name(gw, pg) -> None:
+    """ "Waiting for another model to finish loading 30s": which one, and what for? It was the one
+    that the question in the other chat needed. And under a model of 279 MB that waited like this
+    stood "Large models can take a few minutes"."""
+    ours, theirs = QWEN.replace("ollama:", ""), "gemma3:12b"
+    rows = [
+        {"name": theirs, "state": "loading", "since": 9, "waits_for": ""},
+        {"name": ours, "state": "loading", "since": 3, "waits_for": "load"},
+    ]
+    said = {**pg.evaluate("api('/api/models/loaded')"), "ollama": "running", "available": True}
+    pg.route("**/api/models/loaded", lambda r: r.fulfill(json={**said, "models": rows}))
+    pg.click("#modelSwitch")
+    expect(pg.locator("#mmList")).to_contain_text("Waiting for Gemma 3 12B to load")
+
+    line = """([spec,why,size,seconds])=>{ const was={...wait};
+      Object.assign(wait,{phase:'loading',spec,waitsFor:why,size}); const says=[waitLabel(),waitHint(seconds)];
+      Object.assign(wait,was); return says; }"""
+    one, by_one = "Waiting for Gemma 3 12B to load", "Models are loaded one after the other."
+    assert pg.evaluate(line, [QWEN, "load", 279e6, 90]) == [one, by_one]
+    large = "Large models can take a few minutes."
+    assert pg.evaluate(line, [QWEN, "", 279e6, 90])[1] != large
+    assert pg.evaluate(line, [QWEN, "", 36e9, 90])[1] == large
+    assert pg.evaluate(line, [QWEN, "", 0, 90])[1] == large  # nobody has said how big it is
+
+    # The other thing a load waits for is a reply. It is named where it can only be the one.
+    busy = "chats=>{ state.chats=chats; return loadWaits('x:1b','reply'); }"
+    france = {"id": "f", "title": "France's capital", "mark": "answering"}
+    quiet = {"id": "q", "title": "Hello", "mark": "new"}
+    assert pg.evaluate(busy, [france, quiet]).endswith("the reply in \u201cFrance's capital\u201d")
+    assert pg.evaluate(busy, [france, {**france, "id": "g"}]) == "Waiting for an answer to finish"
+    assert pg.evaluate(busy, [quiet]) == "Waiting for an answer to finish"
+
+
 COVERED = """() => {
   const over = document.querySelector('#appToast.show').getBoundingClientRect();
   const under = n => { const r = n.getBoundingClientRect();

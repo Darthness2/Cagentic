@@ -3148,10 +3148,13 @@ function usualLoadTime(spec){ return loadTimes()[mbKey(String(spec||'').replace(
 // What a load is held up by, in the same words here, in the header and in the lists; "" while the
 // model is on its way in.
 function loadWaits(spec,why){
+  // "Another model" and "an answer" left it open which, and for whom.
+  const first=why==='load'&&[...mem.rows.values()].find(r=>r.state==='loading'&&r.waits_for!=='load'&&memKey(r.name)!==memKey(spec));
+  const chats=why==='reply'?state.chats.filter(c=>c.mark==='answering'&&c.id!==state.currentId):[];
   return why==='engine'?'Starting '+(isBig(spec)?'Magnitude':'Ollama')
     :why==='room'?'Making room in memory'
-    :why==='load'?'Waiting for another model to finish loading'
-    :why==='reply'?'Waiting for an answer to finish'
+    :why==='load'?'Waiting for '+(first?modelTitle(first.name):'another model')+' to load'
+    :why==='reply'?chats.length===1&&!state.busy?'Waiting for the reply in \u201c'+plainTitle(chats[0].title)+'\u201d':'Waiting for an answer to finish'
     :why==='silent'?'Waiting for Ollama to answer':'';
 }
 function waitLabel(){
@@ -3170,8 +3173,9 @@ function waitHint(seconds){
   if(wait.phase==='loading'&&wait.waitsFor==='silent') return 'It is open but doesn’t react. If it stays like this, quit Ollama and start it again.';
   if(wait.phase==='line'&&seconds>=4) return 'Models on this computer answer one chat after the other.';
   if(wait.phase==='pause') return wait.why;
+  if(wait.phase==='loading'&&wait.waitsFor==='load') return seconds>=4?'Models are loaded one after the other.':'';
   if(wait.phase==='loading'&&seconds>=4) return firstLoad(wait.spec)?'The first time takes a few minutes.'
-    :seconds>=60&&!usualLoadTime(wait.spec)?'Large models can take a few minutes.':'The next messages won’t wait for this.';
+    :seconds>=60&&!usualLoadTime(wait.spec)&&!(wait.size&&wait.size<4e9)?'Large models can take a few minutes.':'The next messages won’t wait for this.';
   if(wait.phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
     ?'It reads the whole chat before it answers.':'The first message takes longest: the model reads Cagentic’s instructions too.';
   return '';
