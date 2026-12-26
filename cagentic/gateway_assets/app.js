@@ -2317,7 +2317,7 @@ function finishToolRow(row,t){
   if(chip){ showMemoryLine(row,chip,t.undo); return; }
   // The card itself stands below and says what was done. So does a question with its answer: "Asked
   // you a question", with the question once more, came in above it the moment it was answered.
-  if(t.ok===true&&(row._asked||row.dataset.name==='show_widget'&&/^OK: displayed /.test(t.first_line||''))){
+  if(row._asked||t.ok===true&&row.dataset.name==='show_widget'&&/^OK: displayed /.test(t.first_line||'')){
     const box=row.closest('.tool-activity'); row.remove();
     if(box.querySelector('.tool-row')) syncToolActivity(box); else box.remove();
     return;

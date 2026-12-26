@@ -1599,3 +1599,16 @@ def test_the_voice_stops_when_the_person_goes_on(page) -> None:
         assert page.evaluate(reading) == aloud
         page.evaluate(go_on)
         assert page.evaluate(reading) == [False, ""], go_on
+
+
+def test_a_question_that_was_open_at_the_stop_was_asked(app, page) -> None:
+    """The line above its card said "Couldn't ask you a question"."""
+    say(page, "ask")
+    page.wait_for_selector(".ask-box:not(.decided)")
+    page.click("#stopBtn")
+    page.wait_for_selector(".note-row.ending")
+    for _ in ("live", "opened again"):
+        assert page.inner_text(".ask-box") == "Which?\nNot answered"
+        assert "ask you" not in page.inner_text(".j-thread")
+        page.evaluate("loadChat(state.currentId)")
+        page.wait_for_timeout(400)
