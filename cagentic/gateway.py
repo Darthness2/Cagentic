@@ -842,6 +842,7 @@ class Gateway:
         if self._model_spec and not configured_model:
             _config.set_for_this_run(config, "model", self._model_spec)
         self._model_seen_on_file = _model_on_file()
+        self._answered_by: dict[str, tuple[float, str]] = {}  # by chat: see _models_used
         _warm_model_cache(config)
 
         # Per-process secret required on every /api/* request. Bound to
@@ -3504,9 +3505,9 @@ class Gateway:
         ]
         able = {key: able[key] for key in inside if key in able} or able
         if len(able) > 1:
-            for chat in sessions.list_all():  # the last one first
-                if self._model_id(chat["model"]) in able:
-                    return able[self._model_id(chat["model"])]["name"]
+            for model in self._models_used():
+                if self._model_id(model) in able:
+                    return able[self._model_id(model)]["name"]
 
         def rank(m: dict) -> tuple[int, int]:
             if m["fit"] == "good":
@@ -3514,6 +3515,20 @@ class Gateway:
             return {"no": 2}.get(m["fit"], 1), m["size"]
 
         return min(able.values(), key=rank)["name"] if able else ""
+
+    def _models_used(self) -> Iterator[str]:
+        """The models of the saved chats, that of the last one first.
+
+        Each chat is read when it is its turn, and once. All of them, at every look at the list of
+        installed models, took a second and a half with fifty long ones.
+        """
+        for chat_id, date in storage.dates("sessions"):
+            when, model = self._answered_by.get(chat_id, (None, ""))
+            if when != date:
+                chat = storage.get("sessions", chat_id)
+                model = str(chat.get("model") or "") if isinstance(chat, dict) else ""
+                self._answered_by[chat_id] = date, model
+            yield model
 
     def _select_no_model(self) -> None:
         """The last model is gone. An empty choice is one the app opens with, where the deleted
