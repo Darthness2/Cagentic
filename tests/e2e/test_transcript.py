@@ -613,7 +613,9 @@ def test_reading_back_is_left_alone_while_the_reply_goes_on(app, page) -> None:
     assert view(page)["below"] < 100  # it glides, so it is a line or two behind
     page.mouse.move(640, 300)
     page.mouse.wheel(0, -3)
-    until(lambda: view(page)["below"] > 60)
+    # The wheel arrives a moment later. Until then the view follows, some way behind the end, so
+    # only a longer way than that says that it has stopped.
+    until(lambda: page.evaluate("!_stick") and view(page)["below"] > 130)
     top = view(page)["top"]
     app[1].pace = 0.0
     page.wait_for_selector(".perm-box", state="attached")
