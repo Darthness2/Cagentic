@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cagentic import __version__, desktop, ed25519, updater
+from cagentic import __version__, desktop, desktop_background, ed25519, updater
 
 ROOT = Path(__file__).resolve().parents[1]
 SECRET = bytes(range(32))
@@ -610,6 +610,25 @@ def test_an_update_leaves_what_was_changed_since_the_first_installation():
     (icon,) = [line for line in lines if line.startswith('Name: "{autodesktop}')]
     assert entry.endswith("Tasks: autostart; Check: WantsAutostart")
     assert icon.endswith("Tasks: desktopicon; Check: WantsDesktopIcon")
+
+
+def test_the_installers_ticks_say_and_do_what_the_apps_switch_does():
+    """A tick taken out changed nothing, and "Start in the background when I sign in" was ticked
+    while Task Manager had it off, and stayed off."""
+    iss = installer_script()
+    for name, key in (
+        ("RunKey", desktop_background._RUN_KEY),
+        ("ApprovedKey", desktop_background._APPROVED_KEY),
+    ):
+        assert f"  {name} = '{key}';" in iss
+    reads = iss.split("function StartsAtSignIn")[1].split("\nend;")[0]
+    assert "RunKey" in reads and "ApprovedKey" in reads
+    after = iss.split("procedure CurStepChanged")[1].split("\nend;")[0]
+    after = after[after.index("if TicksAreCurrent then") :]  # never for one that nobody saw
+    gone = f"RegDeleteValue(HKEY_CURRENT_USER, {{}}, '{desktop_background.AUTOSTART_NAME}');"
+    assert gone.format("ApprovedKey") in after
+    assert f"not WizardIsTaskSelected('autostart') then\n        {gone.format('RunKey')}" in after
+    assert "not WizardIsTaskSelected('desktopicon') then\n        DeleteFile(" in after
 
 
 def test_uninstalling_has_the_running_app_quit():

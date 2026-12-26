@@ -24,12 +24,13 @@ sys.path.insert(0, str(ROOT))
 
 from cagentic import updater  # noqa: E402
 from cagentic.desktop import RUNNING_MUTEX  # noqa: E402
+from cagentic.desktop_background import _APPROVED_KEY as APPROVED_KEY  # noqa: E402
+from cagentic.desktop_background import _RUN_KEY as RUN_KEY  # noqa: E402
 
 APP = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Cagentic"
 EXE = APP / "Cagentic.exe"
 DESKTOP_ICON = Path(os.environ["USERPROFILE"]) / "Desktop" / "Cagentic.lnk"
 START_ICON = Path(os.environ["APPDATA"], "Microsoft/Windows/Start Menu/Programs/Cagentic.lnk")
-RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 QUIET = ["/SUPPRESSMSGBOXES", "/NORESTART"]
 
 
@@ -92,11 +93,15 @@ def main() -> int:
 
     print("Uninstalling it while it runs", flush=True)
     time.sleep(5)
+    # As if start at sign-in had been turned off in Task Manager.
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, APPROVED_KEY) as key:
+        winreg.SetValueEx(key, "Cagentic", 0, winreg.REG_BINARY, b"\x03" + bytes(11))
     subprocess.run([str(APP / "unins000.exe"), "/VERYSILENT", *QUIET], timeout=600)
     wait_until("the files are gone", lambda: not EXE.exists())
     check("the app has quit", not running())
     wait_until("nothing is left in its folder", lambda: not APP.exists() or not any(APP.iterdir()))
     check("the Start menu icon is gone", not START_ICON.exists())
+    check("no note about sign-in is left", value(APPROVED_KEY, "Cagentic") is None)
     check("the cagentic command is off PATH", str(APP) not in str(value("Environment", "Path")))
     check("the chats and settings are kept", (Path.home() / ".config" / "cagentic").is_dir())
     return 0

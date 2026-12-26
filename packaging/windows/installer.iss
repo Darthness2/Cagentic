@@ -83,6 +83,8 @@ Filename: "{app}\Cagentic.exe"; Flags: nowait runasoriginaluser; Check: ShouldRe
 [Code]
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  // Task Manager and Windows' Settings leave that entry where it is and note here that it is off.
+  ApprovedKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F3A2C1E-9B7D-4E58-A2C4-CA6E471C0A11}_is1';
 
 var
@@ -98,8 +100,14 @@ end;
 // with every update, and so did a desktop icon that had been deleted. So an update leaves both
 // as it finds them.
 function StartsAtSignIn: Boolean;
+var
+  Note: AnsiString;
 begin
   Result := RegValueExists(HKEY_CURRENT_USER, RunKey, 'Cagentic');
+  if RegQueryBinaryValue(HKEY_CURRENT_USER, ApprovedKey, 'Cagentic', Note) then
+    if Length(Note) > 0 then
+      if Ord(Note[1]) mod 2 = 1 then
+        Result := False;
 end;
 
 function HasDesktopIcon: Boolean;
@@ -208,6 +216,16 @@ begin
       AddAppToPath
     else
       RemoveAppFromPath;
+    // A tick that was taken out changed nothing: Inno Setup only doesn't add it again. Nor did one
+    // that was put in for what Windows' own switch had turned off.
+    if TicksAreCurrent then
+    begin
+      RegDeleteValue(HKEY_CURRENT_USER, ApprovedKey, 'Cagentic');
+      if not WizardIsTaskSelected('autostart') then
+        RegDeleteValue(HKEY_CURRENT_USER, RunKey, 'Cagentic');
+      if not WizardIsTaskSelected('desktopicon') then
+        DeleteFile(ExpandConstant('{autodesktop}\Cagentic.lnk'));
+    end;
   end;
 end;
 
@@ -252,6 +270,7 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     RegDeleteValue(HKEY_CURRENT_USER, RunKey, 'Cagentic');
+    RegDeleteValue(HKEY_CURRENT_USER, ApprovedKey, 'Cagentic');
     RemoveAppFromPath;
   end;
   // Chats, memories and settings live in %USERPROFILE%\.config\cagentic, outside {app},
