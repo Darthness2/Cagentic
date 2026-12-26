@@ -163,17 +163,30 @@ def _share(row: dict) -> float:
     return min(1.0, row["completed"] / row["total"]) if row["total"] else 0.0
 
 
+def _why_it_waits(row: dict) -> tuple[str, str]:
+    """Why a download waits, as a sentence, and what of that has room in its line: "trying again in
+    12s". "" and "" for one that doesn't.
+
+    The line said "waiting for the connection" whatever it was, also with a server that was busy,
+    or an Ollama that wasn't running.
+    """
+    if not row["waiting"]:
+        return "", ""
+    why, trying, when = row["status"].partition(" Trying again")
+    return why, (trying + when).strip(" …").lower() or "waiting"
+
+
 def progress(row: dict) -> str:
     """ "42% · 2.2 of 5.2 GB · 38 MB/s · about 2 min left", or what is being done instead."""
     done, total = row["completed"], row["total"]
-    on_its_way = row["waiting"] or row["status"].startswith("Downloading")
-    if not total or done >= total or not on_its_way:
-        return "waiting for the connection" if row["waiting"] else row["status"].rstrip("…")
+    waits = _why_it_waits(row)[1]
+    if not total or done >= total or not (waits or row["status"].startswith("Downloading")):
+        return waits or row["status"].rstrip("…")
     whole = fmt_bytes(total)
     so_far = fmt_bytes(done).removesuffix(whole[whole.index(" ") :])
     going = (
-        ["waiting for the connection"]
-        if row["waiting"] or row["stalled"]
+        [waits or "waiting for the connection"]
+        if waits or row["stalled"]
         else [f"{fmt_bytes(row['rate'])}/s" if row["rate"] else "", _time_left(row["eta"])]
     )
     return " · ".join(filter(None, [f"{int(_share(row) * 100)}%", f"{so_far} of {whole}", *going]))
@@ -632,13 +645,14 @@ class Engines:
                 told.add("")  # not for a look that finds everything here already
                 line.clear()
                 ui.meta("Ctrl+C stops the download")
-            # The line only has room for "waiting". Why, and that it goes on by itself, is said
-            # once above it, when it isn't over in a moment.
-            why = row["status"] if row["waiting"] and "Trying again" not in row["status"] else ""
+            # Why it waits is said above the line, once. After a minute there is more to say: that
+            # what has arrived is kept.
+            why = _why_it_waits(row)[0]
             if why and why not in told:
+                more = next((why.removeprefix(w) for w in told if w and why.startswith(w)), "")
                 told.add(why)
                 line.clear()
-                ui.warn(why)
+                (ui.meta if more else ui.warn)(more.strip() or why)
             line.show(display_name(model), progress(row), _share(row))
             time.sleep(_Line.EVERY)
 

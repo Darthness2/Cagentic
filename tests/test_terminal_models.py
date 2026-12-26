@@ -606,13 +606,15 @@ def test_ctrl_c_stops_a_download_and_says_what_is_left_of_it(
 
 
 def test_a_download_that_waits_says_what_for_and_goes_on(registry, capsys) -> None:
-    """The line itself has room for "waiting for the connection" and no more."""
-    offline = OllamaError("dial tcp: lookup registry.ollama.ai: no such host")
-    registry.steps = [(1 * GB, 5 * GB), offline, offline, offline, (5 * GB, 5 * GB)]
+    """The line itself has room for "trying again in 5s" and no more. For the first minute that was
+    all: "waiting for the connection", also when Hugging Face was busy or Ollama wasn't there."""
+    busy = OllamaError("pull model manifest: 429: too many requests")
+    registry.steps = [(1 * GB, 5 * GB), busy, busy, busy, (5 * GB, 5 * GB)]
     assert terminal_models.engines({}).download("qwen3:8b")
     said = " ".join(capsys.readouterr().out.split())
-    assert said.count("What has arrived is kept, and the download goes on") == 1
-    assert said.endswith("qwen3:8b is ready.")
+    assert said.count("! The download server is limiting downloads right now.") == 1
+    assert said.count("· What has arrived is kept, and the download goes on") == 1
+    assert said.endswith("qwen3:8b is ready.") and "connection" not in said
 
 
 @pytest.mark.parametrize(
@@ -626,12 +628,13 @@ def test_a_download_that_waits_says_what_for_and_goes_on(registry, capsys) -> No
         ({"completed": 440e6}, "8% · 440 MB of 5.2 GB"),
         ({"stalled": 4}, "42% · 2.2 of 5.2 GB · waiting for the connection"),
         (
-            {"status": "No internet. Trying again in 5s…", "waiting": True, "rate": 38e6},
-            "42% · 2.2 of 5.2 GB · waiting for the connection",
+            {"status": "It's busy. Trying again in 5s…", "waiting": True, "rate": 38e6},
+            "42% · 2.2 of 5.2 GB · trying again in 5s",
         ),
+        ({"status": "It's busy. Trying again…", "waiting": True, "total": 0}, "trying again"),
         (
-            {"status": "No internet. Trying again…", "waiting": True, "total": 0},
-            "waiting for the connection",
+            {"status": "It's busy. The download starts as soon as it can.", "waiting": True},
+            "42% · 2.2 of 5.2 GB · waiting",
         ),
         (
             {"completed": 5.2e9, "status": "Downloaded. Checking the files…"},
