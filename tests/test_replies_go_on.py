@@ -427,6 +427,9 @@ def test_a_question_that_was_answered_is_shown_with_its_answer(gw, model) -> Non
     model.say([{"name": "ask_user_question", "arguments": {"question": "Which colour?"}}])
     asked = page.first("question")
     assert ask(gw, "/api/answer", {"id": asked["id"], "answer": "Blue"})[0] == 200
+    # The answer has been taken; the reply hears of it on its own thread a moment later. A page
+    # that opens in between gets the question and this event after it.
+    assert page.first("answered")["answer"] == "Blue"
     late = join(gw, chat)
     assert late.first("question")["answer"] == "Blue"
     model.say("Blue it is.", None)
