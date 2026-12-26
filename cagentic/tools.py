@@ -2627,6 +2627,8 @@ def call_problem(name: str, args: dict, ctx: ToolContext) -> str:
         from . import github
 
         return github.problem(name, args, ctx)
+    if name == "config_set":
+        return _setting_problem(args)
     if name == "git_commit":
         from .git_tools import commit_problem
 
@@ -3281,9 +3283,18 @@ def shell_description(config: object = None, commands: bool = True) -> str:
         )
     if windows:
         text += " Every command starts in the working dir, so write `cd folder && ...`."
-    if sandbox.backend(config or {}) == "none":
+    if sandbox.unconfined(config):
         text += " Commands are not sandboxed here, and always have the network."
     return text
+
+
+def shell_goes_on(config: object = None) -> bool:
+    """Whether `cd` and exported variables last from one run_bash to the next."""
+    from .shell_session import POOL
+
+    shell = config.get("shell") if isinstance(config, dict) else None
+    session = shell.get("session", "auto") if isinstance(shell, dict) else "auto"
+    return POOL.supported() and str(session).lower() != "off"
 
 
 def shell_sandbox_settings(ctx: ToolContext, args: dict) -> tuple[bool, bool]:
@@ -3414,13 +3425,9 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
     from . import sandbox as _sandbox
     from .shell_session import EXITED, NOT_RUNNING, POOL, STOPPED
 
-    if not POOL.supported():
-        return None
     engine = getattr(ctx, "engine", None)
     cfg = getattr(engine, "config", None) or {}
-    shell_cfg = cfg.get("shell") if isinstance(cfg, dict) else None
-    shell_cfg = shell_cfg if isinstance(shell_cfg, dict) else {}
-    if str(shell_cfg.get("session", "auto")).lower() == "off":
+    if not shell_goes_on(cfg):
         return None
     enabled, network = shell_sandbox_settings(ctx, args)
     # The sandbox profile is baked into the shell at launch, so a call whose
@@ -3937,23 +3944,40 @@ def t_config_get(args: dict, ctx: ToolContext) -> str:
     return f"{key} = {v}"
 
 
-# Keys the model is allowed to set via the config_set tool. Anything that
-# affects security posture (insecure_ssl), networking (ports/hosts), secrets
-# (tokens/keys), or process execution (MCP commands) is deliberately excluded —
-# those must be edited in the config file by the user directly.
-_CONFIG_SET_ALLOWLIST = frozenset(
-    {
-        "model",
-        "temperature",
-        "max_tokens",
-        "system_prompt",
-        "theme",
-        "editor",
-        "default_workspace",
-        "yolo",
-        "auto_continue",
-    }
-)
+# All that the model itself may change: it counts from the next message on, in every chat, and gives
+# no permission away. "theme", "editor" and "yolo" were among eight more. Nothing reads some of
+# them, and the others count from the next start only: "dark mode is on now", said the model, and
+# the page stayed light.
+_CONFIG_SET_ALLOWLIST = frozenset({"user_name"})
+# Where the user finds the others, by the words a model may ask with.
+_SETTING_PLACES = {
+    "theme appearance dark light color colour font text_size": "in Settings > Appearance",
+    "keep_alive num_ctx temperature top_ think tuning token": "in Settings > Tuning",
+    "effort": "in Settings > Models, or in the terminal with /effort",
+    "model provider api_key": "in the model menu and in Settings > Models, or in the terminal with /model",
+    "prompt instruction style tone language memory": "in Settings > Personalization",
+    "yolo approv permission sandbox tool mcp github": "in Settings > Tools",
+    "notif proactive sound": "in Settings > Notifications",
+    "voice speech": "in Settings > Voice",
+    "workspace folder director": "in Settings > General",
+}
+
+
+def _setting_problem(args: dict) -> str:
+    """Why the model can't make this change, "" when it can."""
+    key = str(args.get("key") or "").strip()
+    if key in _CONFIG_SET_ALLOWLIST:
+        name = args.get("value")
+        name = name.strip() if isinstance(name, str) else name
+        if name is not None and (not isinstance(name, str) or len(name) > 60 or "\n" in name):
+            return f"ERROR: {key} is a name, on one short line."
+        return ""
+    asked = key.casefold()
+    place = next(
+        (at for words, at in _SETTING_PLACES.items() if any(w in asked for w in words.split())),
+        "in Settings",
+    )
+    return f"ERROR: nothing was changed. '{key}' is for the user to change, {place}."
 
 
 def t_config_set(args: dict, ctx: ToolContext) -> str:
@@ -3962,20 +3986,19 @@ def t_config_set(args: dict, ctx: ToolContext) -> str:
         return "ERROR: config not available"
     from .config import save, set_value
 
-    key = args["key"]
-    val = args["value"]
-    if key not in _CONFIG_SET_ALLOWLIST:
-        return (
-            f"ERROR: config_set refuses to write '{key}'. Only user-facing keys "
-            f"are settable here ({', '.join(sorted(_CONFIG_SET_ALLOWLIST))}). "
-            f"Security/networking/secret/MCP keys must be edited in the config "
-            f"file manually."
-        )
-    if not ctx.confirm("config set", f"{key} = {val}"):
+    if problem := _setting_problem(args):
+        return problem
+    name = str(args.get("value") or "").strip() or None
+    if not ctx.confirm("config set", f"user_name = {name}"):
         return "ERROR: user denied"
-    set_value(engine.config, key, val)
+    set_value(engine.config, "user_name", name)
     save(engine.config)
-    return f"OK: {key} = {val} (saved)"
+    # The next message is asked with it. Building the prompt anew right here would make a local
+    # model read the whole chat again in the middle of its answer.
+    engine.state.update(user_name=name)
+    return (
+        f"OK: the user is called {name} from now on" if name else "OK: the user's name is removed"
+    )
 
 
 def t_sleep(args: dict, ctx: ToolContext) -> str:
@@ -5565,7 +5588,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "session": {
                         "type": "boolean",
-                        "description": "Default true: run in the workspace's persistent shell, so a `cd` or an exported variable carries over to your next call. Pass false to run in a clean one-shot shell instead.",
+                        "description": "false: a clean shell. Otherwise `cd` and exported variables last to your next call.",
                     },
                 },
                 "required": ["command"],
@@ -5751,7 +5774,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "config_get",
-            "description": "Read a value from the persistent config (e.g. 'user_name').",
+            "description": "Read a setting (e.g. 'user_name', 'model').",
             "parameters": {
                 "type": "object",
                 "properties": {"key": {"type": "string"}},
@@ -5763,7 +5786,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "config_set",
-            "description": "Set a config value. Asks for approval.",
+            "description": (
+                "Change what the user is called: key user_name. The user changes every other "
+                "setting; for those the answer says where they find it."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -6107,12 +6133,48 @@ def _compact_schema(schema: dict) -> dict:
     return {**schema, "function": new_fn}
 
 
+# What the shell tools say that isn't so on every computer.
+_CONFINED = (
+    " It has no network unless you pass network=true, and writes only inside the workspace.",
+    " No network unless you pass network=true.",
+    " Like run_bash, it writes only inside the workspace.",
+)
+_LASTING = (
+    " Commands share one persistent shell, so `cd` and exported variables persist between calls."
+)
+
+
+def _as_it_is_here(schema: dict, confined: bool, lasting: bool) -> dict:
+    """A shell tool without the sandbox, or without the lasting shell, where there is none.
+
+    Windows has neither, unless "Confine commands" is on. The model was told there that it can
+    write only inside the workspace, and a small one believed that over the line in its prompt.
+    """
+    fn = schema.get("function") or {}
+    if fn.get("name") not in ("run_bash", "bash_async") or (confined and lasting):
+        return schema
+    text, takes = fn["description"], dict(fn["parameters"]["properties"])
+    if not confined:
+        takes.pop("network")
+        for said in _CONFINED:
+            text = text.replace(said, "")
+    if not lasting:
+        takes.pop("session", None)
+        text = text.replace(_LASTING, "")
+    fn = {**fn, "description": text, "parameters": {**fn["parameters"], "properties": takes}}
+    return {**schema, "function": fn}
+
+
 def all_tool_schemas(
     enabled_groups: set[str] | None = None,
     compact: bool = True,
+    confined: bool = True,
+    lasting: bool = True,
 ) -> list[dict]:
+    """The definitions of the tools in these groups. *confined* and *lasting* say what a command
+    is on this computer: kept to the workspace, and run in a shell that goes on."""
     groups = DEFAULT_GROUPS if enabled_groups is None else resolve_groups(enabled_groups)
-    return list(_cached_tool_schemas(frozenset(groups), compact))
+    return list(_cached_tool_schemas(frozenset(groups), compact, confined, lasting))
 
 
 # Group names that have been renamed. `TOOL_GROUPS.get(g, ())` yields nothing
@@ -6136,14 +6198,20 @@ def active_groups(groups) -> set[str]:
 
 
 @lru_cache(maxsize=32)
-def _cached_tool_schemas(groups: frozenset[str], compact: bool) -> tuple[dict, ...]:
+def _cached_tool_schemas(
+    groups: frozenset[str], compact: bool, confined: bool = True, lasting: bool = True
+) -> tuple[dict, ...]:
     from .coding_tools import CODING_TOOL_SCHEMAS
     from .git_tools import GIT_TOOL_SCHEMAS
     from .github import GITHUB_TOOL_SCHEMAS
 
     allowed = {n for g in groups for n in TOOL_GROUPS.get(g, ())}
     schemas = TOOL_SCHEMAS + CODING_TOOL_SCHEMAS + GIT_TOOL_SCHEMAS + GITHUB_TOOL_SCHEMAS
-    filtered = [s for s in schemas if s.get("function", {}).get("name") in allowed]
+    filtered = [
+        _as_it_is_here(s, confined, lasting)
+        for s in schemas
+        if s.get("function", {}).get("name") in allowed
+    ]
     result = [_compact_schema(s) for s in filtered] if compact else filtered
     return tuple(result)
 

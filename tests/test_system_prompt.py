@@ -423,7 +423,33 @@ def test_what_an_argument_means_is_said_when_it_is_short():
 
     spec = {s["function"]["name"]: s["function"]["parameters"] for s in all_tool_schemas()}
     assert "part" in spec["web_fetch"]["properties"]["part"]["description"]
-    assert "description" not in spec["run_bash"]["properties"]["session"], "long ones cost too much"
+    assert "clean shell" in spec["run_bash"]["properties"]["session"]["description"]
+    assert "description" not in spec["run_bash"]["properties"]["network"], "long ones cost too much"
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_the_shell_tools_say_what_a_command_can_do_on_this_computer(tmp_path, monkeypatch, windows):
+    """On Windows the prompt said that commands aren't confined, and run_bash that it "writes only
+    inside the workspace". Asked for a folder on the desktop, a small model said it can't."""
+    from cagentic import sandbox, shell_session
+
+    monkeypatch.setattr(sandbox, "unconfined", lambda _cfg=None: "Not confined." * windows)
+    monkeypatch.setattr(shell_session.POOL, "supported", lambda: not windows)
+    engine = QueryEngine(
+        client=object(),
+        state=AppState(workspace=tmp_path, home=tmp_path),
+        model="m",
+        temperature=0,
+        config={},
+    )
+    said = {s["function"]["name"]: s["function"] for s in engine._tool_schemas()}
+    assert ("not sandboxed" in fetch_system_prompt_parts(engine.state, {})) == windows
+    for name in ("run_bash", "bash_async"):
+        assert ("network" in said[name]["parameters"]["properties"]) != windows
+        assert ("network" in said[name]["description"]) != windows
+    assert ("inside the workspace" in said["run_bash"]["description"]) != windows
+    assert ("session" in said["run_bash"]["parameters"]["properties"]) != windows
+    assert "approves each call" in said["run_bash"]["description"]
 
 
 def test_the_instructions_of_a_project_are_found_wherever_it_keeps_them(tmp_path):

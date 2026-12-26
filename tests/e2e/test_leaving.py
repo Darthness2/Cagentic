@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import socket
 import threading
 import time
 
@@ -133,6 +134,39 @@ def window(app):
         yield another
         browser.close()
         assert errors == []
+
+
+class Line:
+    """The connections of all windows to the app. The browser cuts them when the computer goes to
+    sleep; `set_offline` only refuses new ones, and a reply went on under it."""
+
+    def __init__(self, server) -> None:
+        self._open: list[socket.socket] = []
+        self._cut = False
+        self._server, self._take = server, server.process_request
+
+    def process_request(self, request, address) -> None:
+        if self._cut:
+            self._server.shutdown_request(request)
+            return
+        self._open.append(request)
+        self._take(request, address)
+
+    def cut(self) -> None:
+        self._cut = True
+        for connection in self._open:
+            with contextlib.suppress(OSError):
+                connection.shutdown(socket.SHUT_RDWR)
+
+    def mend(self) -> None:
+        self._cut = False
+
+
+@pytest.fixture()
+def line(app, monkeypatch):
+    line = Line(app._server)
+    monkeypatch.setattr(app._server, "process_request", line.process_request)
+    return line
 
 
 def until(read, wanted, seconds=10.0):
@@ -287,6 +321,25 @@ def test_a_window_shows_what_another_one_has_done_to_its_chat(app, model, window
     assert versions(here) == ["2/3"] and not answering(here) and len(model.asked) == asked
 
 
+def test_a_message_from_another_window_is_seen_before_one_from_here(model, window):
+    """Only the last question was compared, so the one just before it stayed unseen for good."""
+
+    def ask(page, text):
+        send(page, text)
+        model.go(text)
+        until(lambda: answering(page), False)
+
+    here = window()
+    ask(here, "first")
+    ask(window(), "from there")
+    ask(here, "from here")
+    to_front(here)
+    until(
+        lambda: here.locator(".user-message-text").all_inner_texts(),
+        ["first", "from there", "from here"],
+    )
+
+
 def test_a_question_waits_for_the_next_window(model, window):
     page = window()
     send(page, "ask me")
@@ -340,17 +393,24 @@ def test_stop_in_one_window_is_stop_in_all_of_them(model, window):
         assert not answering(page)
 
 
-def test_a_connection_that_breaks_costs_nothing(app, model, window):
+@pytest.mark.parametrize("away", [0, 2], ids=["for a moment", "for seconds"])
+def test_a_connection_that_breaks_costs_nothing(app, model, window, line, away):
+    # When the second try failed as well, the window said that the app isn't responding and left it
+    # at that, with the message box off, though the app was there and went on with the reply.
     page = window()
     send(page, "a tale")
     until(lambda: reply(page), "First of a tale.")
-    page.context.set_offline(True)
-    time.sleep(0.3)
+    page.fill("#input", "typed meanwhile")
+    line.cut()
+    if away:
+        page.wait_for_selector(".note-row:has-text('isn\u2019t responding')")
+        time.sleep(away)
+    line.mend()
     model.go("a tale")
-    page.context.set_offline(False)
     until(lambda: reply(page), "First of a tale. And the rest.")
     until(lambda: answering(page), False)
     assert page.locator(".note-row").count() == 0
+    assert page.is_enabled("#input") and page.input_value("#input") == "typed meanwhile"
 
 
 # -- another chat ------------------------------------------------------------------------------

@@ -397,6 +397,54 @@ def test_a_page_that_comes_during_a_second_answer_is_told_that_there_are_two(gw,
     assert status == 200 and [m["content"] for m in back["messages"]] == ["tell me", "First."]
 
 
+@pytest.mark.parametrize(
+    "path, change",
+    [
+        ("/api/chats/rename", {"title": "Mine"}),
+        ("/api/chats/config", {"mode": "ask_all"}),
+    ],
+)
+def test_the_answer_that_is_replaced_is_kept_until_the_new_one_is_there(
+    gw, model, path, change
+) -> None:
+    # A new name was stored together with the messages in memory, which end at the question then.
+    # Closed in that moment, the app had lost the old answer and everything that came after it.
+    for text in ("one", "two"):
+        model.say(f"re: {text}", None)
+        send(gw, text).ends()
+    chat = gw.session["id"]
+    first = ask(gw, "/api/bootstrap")[1]["current"]["messages"][0]
+    page = Page(gw, "POST", "/api/chat/edit", {"id": first["id"], "message": "one again"})
+    page.first("user")
+    status, _said = ask(gw, path, {"id": chat, **change})
+    assert status == 200 and saved(chat) == ["one", "re: one", "two", "re: two"]
+    model.say("new", None)
+    page.ends()
+    assert saved(chat) == ["one again", "new"]
+    stored = sessions.load(chat) or {}
+    assert stored["title"] == change.get("title", stored["title"])
+    assert (stored.get("chat_config") or {}).get("mode") == change.get("mode")
+
+
+def test_a_chat_is_stored_step_by_step_after_it_was_put_in_a_project(gw, model, tmp_path) -> None:
+    # Filed while it worked, a chat looked as if somebody else had written in it, and nothing more
+    # of that reply was stored until its end.
+    (tmp_path / "work" / "notes.txt").write_text("hello")
+    page = send(gw, "read my notes")
+    until(lambda: bool(model.asked))
+    chat = gw.session["id"]
+    project = ask(gw, "/api/projects/create", {"name": "Garden"})[1]["project"]["id"]
+    ask(gw, "/api/projects/add_chat", {"project_id": project, "chat_id": chat})
+    model.say([{"name": "read_file", "arguments": {"path": "notes.txt"}}])
+    until(lambda: len(model.asked) == 2)
+    stored = sessions.load(chat) or {}
+    assert [m["role"] for m in stored["messages"]] == ["user", "assistant", "tool"]
+    assert stored["project_id"] == project
+    model.say("done", None)
+    page.ends()
+    assert saved(chat)[-1] == "done" and (sessions.load(chat) or {})["project_id"] == project
+
+
 # -- approvals and questions ------------------------------------------------------------------
 
 

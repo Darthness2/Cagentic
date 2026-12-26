@@ -113,6 +113,20 @@ def test_what_a_helper_found_appears_by_itself(client, pg):
     assert pg.inner_text(".msg-row.apart") in live
 
 
+def test_the_arrows_stay_with_the_reply_when_a_helper_has_finished(client, pg):
+    """After a reload they stood under what the helper had found, and before it under the reply."""
+    ask(pg)
+    pg.click(".msg-row.assistant [data-act='regen']", force=True)
+    reply = pg.locator(".msg-row.assistant:not(.apart) .versions")
+    until(lambda: reply.all_inner_texts() == ["2/2"])
+    client.can_end.set()
+    pg.wait_for_selector(".msg-row.apart", timeout=8000)
+    pg.reload()
+    pg.wait_for_selector(".msg-row.apart")
+    assert reply.all_inner_texts() == ["2/2"]
+    assert not pg.locator(".msg-row.apart .versions").count()
+
+
 def test_the_page_says_what_a_helper_is_at(client, pg):
     looked = "Searched for a <b>date</b>"
     pg.fill("#input", "Which of the three is wrong?")

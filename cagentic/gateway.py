@@ -379,6 +379,15 @@ def _load(engine, messages: list[dict]) -> None:
     _name_user_messages(engine.messages)
 
 
+def _open_stored(chat: _Chat) -> None:
+    """The messages of a chat that was read from the store, for its engine."""
+    cut_off = sessions.was_cut_off(chat.session)
+    if chat.session.get("messages"):
+        _load(chat.engine, chat.session["messages"])
+        if cut_off:
+            chat.engine.settle_cut_off()
+
+
 def _last_asked(messages: list[dict]) -> str:
     """The id of the person's last message, "" in a chat without one."""
     visible = _visible_user_indices(messages)
@@ -548,7 +557,7 @@ class _Refused(Exception):
 
 def _in_plain_words(exc: Exception) -> str:
     """What the person reads when something failed that nobody had foreseen."""
-    if cannot_save := storage.cannot_save():
+    if cannot_save := storage.cannot_save(exc):
         return cannot_save
     if isinstance(exc, storage.InUse):
         return str(exc)
@@ -1740,11 +1749,7 @@ class Gateway:
             "profile": existing["profile"] if profile is None else profile,
         }
         normalised = self.chat_config(data)
-        data["chat_config"] = {**normalised, "mode": own_mode}
-        if target is None:
-            sessions.save(data, touch=False)
-        else:
-            self._save_current(target)
+        self._note_in_chat(data["id"], chat_config={**normalised, "mode": own_mode})
         return {"ok": True, "chat_config": normalised}
 
     def _rebuild_suffix(self, chat: _Chat | None = None) -> None:
@@ -1816,11 +1821,11 @@ class Gateway:
     # -- chats --------------------------------------------------------------
 
     @staticmethod
-    def _stored_messages(engine) -> list[dict]:
+    def _stored_messages(engine, messages: list[dict] | None = None) -> list[dict]:
         """An engine's conversation without the system prompt, which is built anew each time."""
         return [
             m
-            for m in engine.messages
+            for m in (engine.messages if messages is None else messages)
             if m.get("role") != "system" or SUMMARY_MARKER in str(m.get("content") or "")
         ]
 
@@ -1903,8 +1908,7 @@ class Gateway:
             self._fit_to_model(engine, ask=False)
         engine.system_suffix = self._composed_suffix(engine=engine)
         self._activate_session_project(chat, needed)
-        if session.get("messages"):
-            _load(engine, session["messages"])
+        _open_stored(chat)
         chat.saved_mark = self._chat_mark(chat)
         return chat
 
@@ -2043,11 +2047,19 @@ class Gateway:
 
     @staticmethod
     def _setup_mark(session: dict) -> str:
-        kept = ("model", "title", "project_id", "project", "chat_config", "uploads", "todos")
+        kept = (
+            *("model", "title", "project_id", "project", "chat_config", "uploads", "todos"),
+            "answering",
+        )
         return json.dumps([session.get(key) for key in kept], default=str)
 
     def _save_current(
-        self, chat: _Chat | None = None, *, allow_empty: bool = False, touch: bool = True
+        self,
+        chat: _Chat | None = None,
+        *,
+        allow_empty: bool = False,
+        touch: bool = True,
+        replaces: tuple[list[dict], int] | None = None,
     ) -> None:
         """Store a chat if anything in it has changed; the open one when none is named.
 
@@ -2062,11 +2074,14 @@ class Gateway:
         session, engine = chat.session, chat.engine
         with self._chat_lock:
             sessions.keep_checklist(session, engine.state.todos)
+            sessions.answering(session, chat.emit is not None)
             # Before it is stored, and before the list is taken that will be. A chat can be named by
             # another thread while its reply is written: what that reply added in those milliseconds
             # counted as stored, and never was.
             mark = self._chat_mark(chat)
             messages = self._stored_messages(engine)
+            if replaces:  # in the middle of an edit, see `_reply_in`
+                messages = self._stored_messages(engine, engine.edit_so_far(*replaces) or [])
             if not messages and not allow_empty:
                 return  # don't persist empty chats
             if mark == chat.saved_mark or (chat.emit is not None and sessions.newer(session)):
@@ -2090,14 +2105,14 @@ class Gateway:
             chat.opened_in, chat.missing_folder = at, ""
             chat.session["workspace"] = "" if at == self._default_workspace else str(at)
 
-    def _save_step(self, chat: _Chat) -> None:
+    def _save_step(self, chat: _Chat, replaces: tuple[list[dict], int] | None = None) -> None:
         """Store a chat in the middle of a turn.
 
         A turn can run for many minutes, and what the app is closed or killed in the middle of was
         only stored at its end: the question and all the work so far were gone. A step begins with
         every message complete and every tool call answered."""
         try:
-            self._save_current(chat)
+            self._save_current(chat, replaces=replaces)
         except Exception:
             _log.warning("failed to save chat during a turn", exc_info=True)
 
@@ -2125,7 +2140,7 @@ class Gateway:
                 _log.warning("could not read chat %s again", chat.id, exc_info=True)
                 return
             chat.session = newer
-            _load(chat.engine, newer["messages"])
+            _open_stored(chat)
             self._activate_session_project(chat)
             chat.saved_mark = self._chat_mark(chat)
 
@@ -2604,7 +2619,7 @@ class Gateway:
     def list_chats(self) -> list[dict]:
         self._flush()
         out, marks = [], self.chat_marks()
-        for s in sessions.list_all():
+        for s in [*self._never_stored(), *sessions.list_all()]:
             out.append(
                 {
                     "id": s["id"],
@@ -2620,6 +2635,21 @@ class Gateway:
             if mark == "new":  # and deleted, in the terminal
                 self._seen(chat_id)
         return out
+
+    def _never_stored(self) -> list[dict]:
+        """Chats that are only in memory, because the disk is full. They stood in no list, so
+        another click and there was no way back to them, although nothing was lost yet."""
+        with self._chat_lock:
+            kept = [
+                (chat.session, self._stored_messages(chat.engine))
+                for chat in self._chats.values()
+                if not (chat.saved_mark[0] or chat.emit or chat.deleted)
+            ]
+        return [
+            {**session, "turns": len(_visible_user_indices(messages))}
+            for session, messages in kept
+            if messages
+        ]
 
     def render_messages(
         self, messages: list[dict], uploads: dict | None = None, edits: Collection[dict] = ()
@@ -3155,15 +3185,14 @@ class Gateway:
             attachments = [kept / folder for kept in self._upload_folders()] if folder else []
             try:
                 sessions.delete(chat_id)
-            except OSError:
+            except OSError as exc:
                 # Windows won't delete a file another program has open, a backup for instance.
                 _log.warning("could not delete chat %s", chat_id, exc_info=True)
-                return {"error": "Another program is using its file. Try again in a moment."}
+                in_use = "Another program is using its file. Try again in a moment."
+                return {"error": storage.cannot_save(exc) or in_use}
             for copies in attachments:
                 shutil.rmtree(copies, ignore_errors=True)
-            # The page says the chat is deleted, and SQLite only marks its place as free: every
-            # word stayed readable in the file. A third of a second for 400 long chats.
-            storage.compact()
+            storage.compact(worth=0.25)
             # Remove from any project
             for proj in projects.list_all():
                 if chat_id in proj.get("chats", []):
@@ -3323,18 +3352,18 @@ class Gateway:
         return session["title"] != given
 
     def rename_chat(self, chat_id: str, title: str) -> dict:
-        title = (title or "").strip()
-        chat = self._known(chat_id)
-        if chat is not None:
-            with self._chat_lock:  # a step of its reply can be on its way to the disk
-                chat.session["title"] = title or "New chat"
-                self._save_current(chat)
-        else:
-            data = sessions.load(chat_id)
-            if data:
-                data["title"] = title or "New chat"
-                sessions.save(data, touch=False)
+        self._note_in_chat(chat_id, title=(title or "").strip() or "New chat")
         return {"chats": self.list_chats()}
+
+    def _note_in_chat(self, chat_id: str, **fields: Any) -> dict | None:
+        """Change what stands beside the messages of a chat, open or not, also while a reply is
+        written in it. Returns the chat, None when there is no such chat."""
+        with self._chat_lock:  # a step of its reply can be on its way to the disk
+            chat = self._known(chat_id)
+            session = chat.session if chat is not None else sessions.load(chat_id)
+            if session is not None:
+                sessions.note(session, **fields)
+        return session
 
     # -- projects ------------------------------------------------------------
 
@@ -3381,17 +3410,10 @@ class Gateway:
         for other in projects.list_all():
             if other["id"] != project_id and chat_id in other.get("chats", []):
                 projects.remove_chat(other["id"], chat_id)
-        # Also update the session's project_id
-        data = sessions.load(chat_id)
-        if data:
-            data["project_id"] = project_id
-            sessions.save(data, touch=False)
-        chat = self._known(chat_id)
-        if chat is not None:
-            # What is in memory is flushed back to disk (`_save_current`), so without
-            # this the write above was overwritten at once and filing the open chat
-            # did nothing.
-            chat.session["project_id"] = project_id
+        # In the chat as well, and in the copy that is in memory: what is there is flushed back to
+        # disk (`_save_current`), and filing the open chat did nothing.
+        self._note_in_chat(chat_id, project_id=project_id)
+        if (chat := self._known(chat_id)) is not None:
             self._apply_project_text(chat.engine, chat.session)
         return {
             "project": proj,
@@ -3401,16 +3423,11 @@ class Gateway:
 
     def remove_chat_from_project(self, project_id: str, chat_id: str) -> dict:
         proj = projects.remove_chat(project_id, chat_id)
-        data = sessions.load(chat_id)
-        if data and data.get("project_id") == project_id:
-            data["project_id"] = ""
-            sessions.save(data, touch=False)
         chat = self._known(chat_id)
+        data = sessions.load(chat_id) if chat is None else chat.session
+        if data and data.get("project_id") == project_id:
+            self._note_in_chat(chat_id, project_id="")
         if chat is not None:
-            # Same in-memory copy as in add_chat_to_project: clear it too, or
-            # the next flush files the chat straight back.
-            if chat.session.get("project_id") == project_id:
-                chat.session["project_id"] = ""
             self._apply_project_text(chat.engine, chat.session)
         return {
             "project": proj,
@@ -6343,9 +6360,8 @@ class Gateway:
         """
         try:
             self._begin_reply(emit, chat)
-            # An edit is stored when it is done: until then the chat as it was is the one to keep.
-            save = (lambda: None) if replaces else (lambda: self._save_step(chat))
-            self._answer(chat, message, emit, save, panels)
+            # Until an edit has the first step of a new answer, the chat as it was is the one to keep.
+            self._answer(chat, message, emit, lambda: self._save_step(chat, replaces), panels)
         finally:
             try:
                 self._end_reply(chat)

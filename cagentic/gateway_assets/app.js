@@ -16,10 +16,12 @@ window.fetch = (resource, options={}) => {
 };
 // The page's token is made anew each time the app starts. A page left open over a restart was
 // refused everything it asked, as "failed (403)", with no word on what to do.
-let _saidRestarted=false;
+let _saidRestarted=false, _saidGone=null;
 function sayRestarted(){
   if(_saidRestarted) return;
   _saidRestarted=true;
+  _saidGone?.remove();   // it answers again
+  setConnectionState('restarted');
   addNote('Cagentic was restarted. Reload this page to go on. What you typed is kept.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
 }
 let state = {
@@ -1904,7 +1906,7 @@ function addUser(text,presentation={}){
   const parsed=_splitUserPayload(text,presentation.attachments);
   const displayText=presentation.displayText!==undefined?presentation.displayText:parsed.text;
   const idx=_userMsgIdx++;
-  log.querySelectorAll('.allowed-note').forEach(n=>n.remove());
+  if(!_drawing) log.querySelectorAll('.allowed-note').forEach(n=>n.remove());  // looks at all of the chat
   const r=document.createElement('div'); r.className='msg-row user'; r.dataset.idx=idx;
   r._rawMessage=text; r._displayMessage=displayText; r._attachments=parsed.attachments; r._id=presentation.id||'';
   const message=displayText?'<div class="user-message-text">'+esc(displayText)+'</div>':'';
@@ -1957,22 +1959,33 @@ async function reconcileCurrent(message){
     const b=await api(forChat('/api/bootstrap',shown)), current=requireCurrent(b);
     if(shown.chat!==state.currentId) return false;   // left meanwhile
     state.chats=b.chats||[]; state.projects=b.projects||[];
+    if(_saidGone){ _saidGone=null; setBootReady(true); }
     hush(); setCurrent(current); renderSessions(); setConnectionState('online');
     const last=(current.messages||[]).at(-1);
     if(message&&!(last&&last.ending&&last.ending.text===message)) addNote(message,true);
     return true;
   }catch(e){
-    setConnectionState('offline'); setBootReady(false);
-    addNote('Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
+    setConnectionState(_saidRestarted?'restarted':'offline'); setBootReady(false);
+    // "Cagentic was restarted" and, below it, "Cagentic isn't responding".
+    if(_saidRestarted) return false;
+    if(!_saidGone?.isConnected) _saidGone=addNote('Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
+    if(!mem.failed) mem.failed=1;   // from now on it is asked every few seconds
+    clearTimeout(mem.timer); mem.timer=setTimeout(memPoll,memEvery());
     return false;
   }
 }
+// The computer went to sleep in the middle of a reply, say: the browser drops its connections then, and
+// the second try failed with them. The window stayed like that, with the message box off, above an app
+// that was there and had finished the reply.
+async function comeBack(){ if(await reconcileCurrent()&&!state.busy) unqueue(true); }
 // ‹ 2/3 ›: every version of a question, or of its reply, with all that came after it (versions.py).
 // Regenerate used to throw the old reply away, and the best of three is not always the last.
 // row._versions says for each of the two which one this is and where its arrows lead.
 function replyTo(row){
+  // Not the row of what a helper brought later: after a reload the arrows stood there, and before it
+  // under the reply.
   let last=null;
-  for(let el=row.nextElementSibling;el&&!el.matches('.msg-row.user');el=el.nextElementSibling) if(el.matches('.msg-row.assistant')) last=el;
+  for(let el=row.nextElementSibling;el&&!el.matches('.msg-row.user');el=el.nextElementSibling) if(el.matches('.msg-row.assistant')&&!(last&&el.matches('.apart'))) last=el;
   return last;
 }
 function drawVersions(row){
@@ -3364,6 +3377,7 @@ function handle(ev){
     const row=toolRowFor(d); if(row) finishToolRow(row,d);
     if(state.busy) showStatus(toolNow()?'tool':'thinking');
     if(/_async$/.test(d.name)) lookBeside();
+    if(d.name==='config_set') mbRefreshSettings();   // the name the greeting says
   } else if(k==='tool_progress'){
     // "Asking a helper" stood there for minutes, and nothing said whether it got anywhere.
     const row=live.toolRows.get(d.id); if(row){ row._at=d.text; if(live.thinking) paintWait(); }
@@ -4740,10 +4754,10 @@ async function catchUp(){
   try{ b=await api(forChat('/api/bootstrap')); requireCurrent(b); }catch(e){ return; }
   if(state.busy||state.creatingChat||!Array.isArray(b.chats)) return;
   const day=new Date().toDateString(), same=JSON.stringify([b.chats,b.projects])===JSON.stringify([state.chats,state.projects]);
-  // A message that was sent, asked again or taken back elsewhere, or another version of it: the last
-  // question here isn't the last one there.
-  const last=list=>[...list].pop(), row=last(getThread().querySelectorAll('.msg-row.user')), asked=last(b.current.messages.filter(m=>m.role==='user'));
-  const changed=b.current.id===state.currentId&&(b.current.reply||!row!==!asked||row&&row._id&&row._id!==asked.id);
+  // A message that was sent, asked again or taken back elsewhere, or another version of it. All of
+  // them count, not only the last: one that was sent there just before one from here stayed unseen.
+  const rows=[...getThread().querySelectorAll('.msg-row.user')], asked=b.current.messages.filter(m=>m.role==='user');
+  const changed=b.current.id===state.currentId&&(b.current.reply||rows.length!==asked.length||rows.some((row,i)=>row._id&&row._id!==asked[i].id));
   if(same&&!changed&&day===_listDay) return;   // drawing it again could swallow the click that brought them back
   state.chats=b.chats; state.projects=b.projects||[];
   if(changed) setCurrent(b.current);
@@ -5127,6 +5141,7 @@ function memBroke(){ lastWord.at=0; return memPoll(); }
 function memFound(){
   const gone=mem.failed>1; mem.failed=0;
   if(state.bootReady&&appGone()) setConnectionState('online');
+  if(_saidGone) comeBack();
   if(gone){ loadModelCatalog(); mbPoll(); }
 }
 // Every second while something is moving, a few seconds while a list of models is open, and now and

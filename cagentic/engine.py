@@ -28,6 +28,7 @@ from . import (
     mcp_config,
     permissions,
     reasoning,
+    sandbox,
     text_files,
     tuning,
     ui,
@@ -61,6 +62,7 @@ from .services.compact import (
     forget_small_window,
     is_result,
     is_summary,
+    is_turn_start,
     manage_context,
     sent_images,
     sent_text,
@@ -86,6 +88,7 @@ from .tools import (
     call_problem,
     canonical_name,
     dispatch,
+    shell_goes_on,
     tidy_arguments,
 )
 
@@ -251,6 +254,11 @@ _IN_CIRCLES = (
 # as `ending` and shown under it, so a stopped or failed reply looks the same in front of the
 # person and after they come back to it. Never sent to the model.
 STOPPED = {"how": "stopped", "text": "This reply was stopped."}
+CLOSED_AT_ONCE = {"how": "stopped", "text": "Cagentic was closed before it answered."}
+CLOSED = {
+    "how": "cut",
+    "text": 'Cagentic was closed before this reply was finished. Say "continue" to get the rest.',
+}
 CUT_OFF = {
     "how": "cut",
     "text": 'The connection closed before the reply was finished. Say "continue" to get the rest.',
@@ -2188,7 +2196,16 @@ class QueryEngine:
     def _tool_schemas(self) -> list[dict]:
         """The schemas actually offered to the model this turn."""
         groups = self.tool_groups()
-        schemas = all_tool_schemas(groups, compact=self.compact_schemas) if groups else []
+        schemas = (
+            all_tool_schemas(
+                groups,
+                compact=self.compact_schemas,
+                confined=not sandbox.unconfined(self.config),
+                lasting=shell_goes_on(self.config),
+            )
+            if groups
+            else []
+        )
         allowlist = getattr(self.state, "tool_allowlist", None)
         if allowlist is not None:
             schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) in allowlist]
@@ -2569,6 +2586,27 @@ class QueryEngine:
         self._warned_window = 0
         self.learner.restart()
 
+    def settle_cut_off(self) -> None:
+        """Leave a chat in order whose reply ended with the program that wrote it."""
+        self.settle(CLOSED_AT_ONCE if is_turn_start(self.messages[-1]) else CLOSED)
+
+    def _edited_at(self, before: list[dict]) -> int | None:
+        """Where the message is that took the place of one of *before*."""
+        known = {m.get("_id") for m in before}
+        ids = [m.get("_id") for m in self.messages]
+        return next((i for i, one in enumerate(ids) if one and one not in known), None)
+
+    def edit_so_far(self, before: list[dict], target: int) -> list[dict] | None:
+        """The chat as it is kept if this edit ends here (see `settle_edit`). None while there is
+        no word of a new answer: the chat as it was is the one to keep then."""
+        at = self._edited_at(before)
+        if at is None or not any(
+            str(m.get("content") or "").strip() or m.get("tool_calls")
+            for m in self.messages[at + 1 :]
+        ):
+            return None
+        return versions.keep(before[target:], self.messages, at)
+
     def settle_edit(self, before: list[dict], target: int) -> dict | None:
         """What becomes of the messages that an edit, a regenerate or /retry took out of the chat:
         those of *before* from *target* on.
@@ -2578,15 +2616,9 @@ class QueryEngine:
         the edit is undone, and None is returned: a good reply was gone, with nothing in its place.
         """
         messages, removed = self.messages, before[target:]
-        known = {m.get("_id") for m in before}
-        at = next(
-            (i for i, m in enumerate(messages) if m.get("_id") and m["_id"] not in known), None
-        )
-        answer = messages[at + 1 :] if at is not None else []
-        if at is not None and any(
-            str(m.get("content") or "").strip() or m.get("tool_calls") for m in answer
-        ):
-            self.background.leave(removed, self.session_id or "")
+        at = self._edited_at(before)
+        if at is not None and self.edit_so_far(before, target) is not None:
+            self.background.leave(removed, self.session_id or "")  # adds to it what came of that
             self.messages = versions.keep(removed, messages, at)
             return self.messages[at]
         why = messages[-1].get("ending") if at is not None else None
@@ -2661,7 +2693,7 @@ class QueryEngine:
         finally:
             turn.close()
             if ending is not None and self._turn_open:
-                self._settle(ending)
+                self.settle(ending)
             _poke_browser(self.state, activity="idle")
             if self.sent_from is None:
                 # The end of a helper isn't the end of the reply, which this is for: a sound, say.
@@ -2670,7 +2702,7 @@ class QueryEngine:
             self._note_for_learning(self.messages[start:])
             self.maybe_learn()
 
-    def _settle(self, ending: dict) -> None:
+    def settle(self, ending: dict) -> None:
         """Leave the chat in order after a turn that did not reach its end.
 
         Every tool call gets its one result, what was on screen is kept, and the last message
@@ -3573,7 +3605,7 @@ class QueryEngine:
         """Run the calls of one step and write down what came of each.
 
         Asked to stop, it doesn't start the next one: the rest of a step (a file to write, say)
-        used to run after the person had pressed Stop. `_settle` answers what was left.
+        used to run after the person had pressed Stop. `settle` answers what was left.
         """
         # New assistant turn → reset the per-turn dedup sets so a repeated
         # signature is counted once for THIS turn (genuine same-turn fan-out of

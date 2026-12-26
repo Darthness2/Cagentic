@@ -12,6 +12,7 @@ with what this copy was read from, and joins the two when somebody else has writ
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -25,7 +26,7 @@ import uuid
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from . import projects, reasoning, storage
+from . import processes, projects, reasoning, storage
 from .config import config_dir
 from .fmt import fmt_ago
 from .services import transcript
@@ -40,6 +41,9 @@ _SAVE_LOCK = threading.Lock()
 # Kept with a session in memory, never stored: the text it was read from or last saved as. It
 # tells a save whether anyone else has written the chat since, and what they started from.
 _BASE = "_stored"
+
+# Stored with a chat for as long as a reply is written in it: which program writes it.
+_ANSWERING = "answering"
 
 _TITLE_CHARS = 60
 MENTION_RX = re.compile(r'(?<!\S)@(?:"([^"]+)"|(\S*[\\/]\S+))')
@@ -152,6 +156,34 @@ def save(session: dict, *, touch: bool = True) -> Path:
     return p
 
 
+def note(session: dict, **fields: Any) -> None:
+    """Change what stands beside the messages of a chat, such as its name, and nothing else of what
+    is stored.
+
+    `save` stores the messages of this copy with it, and those are not always the ones to keep:
+    while a message is answered again the old answer is only in the store. A new name for the chat
+    wrote over it, and was the end of it when the app was closed before the new answer was there.
+    """
+    session.update(fields)
+    noted: list[tuple[dict, str, bool]] = []
+
+    def change(stored: str | None) -> list[tuple[str, str, float]]:
+        noted.clear()
+        theirs = _read(session["id"], stored) if stored is not None else None
+        if theirs is None:
+            return []  # nothing is stored of it yet: the first save has all of it
+        item = {**theirs, **fields}
+        noted.append((item, _dump(item), stored == session.get(_BASE)))
+        return [(item["id"], text, _as_time(item["updated_at"])) for item, text, _ in noted]
+
+    with _SAVE_LOCK:
+        storage.edit("sessions", session["id"], change)
+        for item, text, only_ours in noted:
+            if only_ours:  # or the next save takes this for somebody else's change
+                session[_BASE] = text
+            _write_file(_path(item["id"]), item)
+
+
 def keep_checklist(session: dict, todos: list[dict]) -> None:
     """Store the checklist of a chat with it: `/todo` was empty when the chat was opened again."""
     if todos:
@@ -164,6 +196,29 @@ def checklist_of(session: dict) -> list[dict]:
     todos = session.get("todos")
     lines = todos if isinstance(todos, list) else []
     return [dict(todo) for todo in lines if isinstance(todo, dict) and todo.get("text")]
+
+
+def answering(session: dict, now: bool) -> None:
+    """Note beside a chat that this program is writing a reply in it, or that it has stopped to."""
+    if now:
+        session[_ANSWERING] = _this_program()
+    else:
+        session.pop(_ANSWERING, None)
+
+
+def was_cut_off(session: dict) -> bool:
+    """Whether a chat was stored in the middle of a reply by a program that is gone: a crash, or a
+    computer that went off. The question stood there without an answer, and without a word about
+    why. A reply that the terminal is writing at this moment is not cut off."""
+    who = session.pop(_ANSWERING, None)
+    if not isinstance(who, list) or len(who) != 2 or not who[1] or who == _this_program():
+        return False
+    return isinstance(who[0], int) and processes.born(who[0]) != who[1]
+
+
+@functools.cache
+def _this_program() -> list:
+    return [os.getpid(), processes.born(os.getpid())]
 
 
 def _dump(session: dict) -> str:
@@ -216,7 +271,7 @@ def _join(ours: dict, before: dict, theirs: dict) -> dict | None:
     Returns a second chat to keep beside this one in the case that can't be joined: both went on
     and one of them also rewrote what the other built on (an edited message, a compaction).
     """
-    for key in theirs.keys() - {"id", "messages", "updated_at", _BASE}:
+    for key in theirs.keys() - {"id", "messages", "updated_at", _ANSWERING, _BASE}:
         if ours.get(key) == before.get(key):
             ours[key] = theirs[key]
     mine, old, other = (said(s.get("messages") or []) for s in (ours, before, theirs))
