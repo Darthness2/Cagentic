@@ -1271,6 +1271,39 @@ def test_a_big_model_that_was_pushed_out_was_not_cancelled(gateway, engine, monk
     assert ended == ["in memory"]
 
 
+def test_a_load_cancelled_as_a_message_begins_to_wait_for_it_stays_cancelled(
+    gateway, engine, monkeypatch
+):
+    # Chosen, sent, cancelled within a second. The message was still taking its first look at what
+    # is in memory, a process of Magnitude's: it found nothing there and had the model loaded again.
+    engine.shown = [row()]
+    assert "error" not in gateway.set_model(BIG)
+    gateway.load_model(BIG)
+    until(lambda: engine.asked == [("load", BIG_ID)])
+    looks, cancelled, ended = threading.Event(), threading.Event(), []
+
+    def look(_patience):
+        if threading.current_thread().name == "message":
+            looks.set()
+            cancelled.wait(5)
+        return Answer(1, engine.rows(), None)
+
+    def message():
+        try:
+            gateway._bring_in_model(gateway.engine, lambda *_told: None, hang_up.Call())
+        except Exception as exc:
+            ended.append(str(exc))
+
+    monkeypatch.setattr(engine, "look", look)
+    threading.Thread(target=message, name="message", daemon=True).start()
+    until(looks.is_set)
+    gateway.unload_model(BIG)
+    cancelled.set()
+    until(lambda: ended)
+    assert ended[0].endswith("was cancelled, so there is no answer.")
+    assert engine.asked.count(("load", BIG_ID)) == 1
+
+
 def test_a_load_says_it_makes_room_only_when_there_is_something_to_free(
     gateway, engine, monkeypatch
 ):

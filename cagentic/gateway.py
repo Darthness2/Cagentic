@@ -5630,6 +5630,8 @@ class Gateway:
                         break
                     if not isinstance(call, hang_up.Errand):
                         self._go_first(spec)
+                    if self._memory_of(spec).turn_of(_parse_model(spec)[1]):
+                        waiting = spec  # already on its way, and a Cancel from here on counts
                 row, known = self._in_memory(spec)
                 state = row.get("state", "")
                 if state == "loaded" and (waiting or not row.get("reload")):
