@@ -3343,7 +3343,10 @@ class QueryEngine:
                     m["content"] = str(m["content"]).replace(_PICTURE_HERE, _PICTURE_UNSEEN)
         if self._nudge:
             # Said to the model, not by the user, so it is never part of the chat.
-            messages.append({"role": "user", "content": self._nudge})
+            if messages[-1]["role"] == "user":  # it said nothing at all, and some insist on turns
+                messages[-1]["content"] += "\n\n" + self._nudge
+            else:
+                messages.append({"role": "user", "content": self._nudge})
         # What we think this request costs, to compare with what the model says it cost.
         self._request_tokens = estimate_tokens(messages) + self._tool_schema_tokens()
         return messages

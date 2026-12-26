@@ -222,6 +222,18 @@ def test_no_answer_at_all_is_tried_once_more(make) -> None:
     assert "ending" not in engine.messages[-1]
 
 
+def test_a_model_that_said_nothing_is_asked_again_in_the_same_message(make) -> None:
+    """Some models insist on taking turns, and two messages of the person's on end broke that."""
+    engine = make([("delta", "")], HI)
+    assert _said(list(engine.submit_message("hello")), "assistant") == "Hello."
+    first, again = (
+        [m for m in r["messages"] if m["role"] != "system"] for r in engine.client.requests
+    )
+    assert [m["role"] for m in again] == ["user"]
+    assert again[0]["content"].startswith("hello\n\n") and first[0]["content"] == "hello"
+    assert [m["content"] for m in engine.messages if m["role"] == "user"] == ["hello"]
+
+
 @pytest.mark.parametrize(
     "error, code",
     [
