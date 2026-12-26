@@ -1998,6 +1998,22 @@ def test_a_press_counts_when_the_list_is_drawn_again_under_it(dialog: Dialog) ->
     assert not page.locator("#ctxMenu").is_visible()
 
 
+def test_the_window_opens_with_the_keyboard_in_its_search_after_the_first_tab_too(
+    dialog: Dialog,
+) -> None:
+    """The first tab has no search box, and the window took the keyboard to it before it had changed
+    the tab: what was typed after the menu's "Search for … to download" went nowhere."""
+    page = dialog.page
+    dialog.open("Rec")
+    page.keyboard.press("Escape")
+    page.click("#modelSwitch")
+    page.keyboard.type("gemma")
+    page.click("[data-mm-find]")
+    dialog.until(lambda: dialog.rows() == ["Gemma 3"], "the library")
+    page.keyboard.type(" 3")
+    assert page.input_value("#mbSearch") == "gemma 3"
+
+
 def test_what_is_typed_in_the_window_looks_for_a_model(dialog: Dialog) -> None:
     """It went nowhere after a click on anything but the search box, and a space in it pressed the
     button that had the keyboard: the three dots, and then the first thing in their menu."""
