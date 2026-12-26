@@ -677,7 +677,8 @@ def group_repos(results: list[dict], first: str = "") -> list[dict]:
     entry with the rest under `variants`, most downloaded first, so nothing is hidden for good.
     The model's own maker leads when they publish a GGUF, then who packs everybody's models, then
     the most downloaded upload. One for which Hugging Face wants an account never does while there
-    is another, and neither does one that can't run on this computer.
+    is another, and neither does one that can't run on this computer, or slowly where another runs
+    well: what the row says is taken for the model.
     *first*, a repository somebody asked for by name, always leads. Groups keep the position of
     their first member, so the order of *results* survives.
     """
@@ -688,14 +689,16 @@ def group_repos(results: list[dict], first: str = "") -> list[dict]:
     for key, members in groups.items():
         bases = [str(member.get("base") or "") for member in members]
         maker = next(filter(None, [key if "/" in key else "", *bases]), "").partition("/")[0]
+        well = any(member.get("fit") == "good" for member in members)
 
-        def rank(member: dict) -> tuple[bool, bool, bool, bool, bool, int]:
+        def rank(member: dict) -> tuple[bool, bool, bool, bool, bool, bool, int]:
             author = str(member.get("author") or "").lower()
             asked = bool(first) and str(member.get("id") or "").lower() == first.lower()
             loads = int(member.get("downloads") or 0)
             known = author in _MAKERS or author in _PACKERS
             gated, hopeless = bool(member.get("gated")), is_hopeless(member)
-            return not asked, gated, hopeless, author != maker.lower(), not known, -loads
+            slow = well and member.get("fit") == "slow"
+            return not asked, gated, hopeless, slow, author != maker.lower(), not known, -loads
 
         ordered = sorted(members, key=rank)
         out.append({**ordered[0], "variants": [dict(m) for m in ordered[1:]]})
@@ -1062,12 +1065,23 @@ class Listings:
                 self._open = [other for other in self._open if other != repo]
 
 
+def _advice(repo: str, hw: hardware.Hardware, model: dict[str, Any]) -> dict:
+    """The file that the page of *repo* recommends, if its files have been listed lately."""
+    with _cache_lock:
+        listed = _cache.get(f"files\0{repo}")
+    if not listed:
+        return {}
+    info = fit_quants(listed[1], hw, **model)
+    return next((q for q in info["quants"] if q["model"] == info["recommended"]), {})
+
+
 def _judged(rows: list[dict], here: Here) -> list[dict]:
-    """*rows* with what speaks against each on this computer, as far as one can tell from a search.
+    """*rows* with how each does on this computer, as far as one can tell from a search.
 
     `fit` and `fit_note` (see `hardware.verdict`) say "no" when even the smallest file is too big,
-    and "none" when there is no file to download; more than that takes a look at the files (see
-    `Listings`). `unsupported` is why it can't run.
+    and "none" when there is no file to download. "good" and "slow" are only said where every file
+    of that size comes to it, or where the files have been listed already (see `Listings`): then it
+    is what the page of the model will say. `unsupported` is why it can't run.
     `fit_guess` is how a decent copy of it probably does, which is only good for an order, and
     `fit_doubt` whether the files could still turn out to be too big.
     """
@@ -1098,7 +1112,14 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
         guess = "no" if why else hardware.fit(here.hw, size, **model)
         # The guess is parameters times bits. A real file holds more, up to half as much again:
         # Muse Glimmer 1.5 30B "fitted" with 10 GB on a computer with 16, and begins at 14.6.
-        doubt = not likely or hardware.fit(here.hw, size * 3 // 2, **model) in ("no", "unknown")
+        most = hardware.verdict(here.hw, size * 3 // 2, **model)
+        doubt = not likely or most["fit"] in ("no", "unknown")
+        if fit == "unknown" and not why:
+            # A size that was read from a part which only goes with the model is not the model's.
+            sure = most if most["fit"] == guess and row["context_length"] else {}
+            told = _advice(row["id"], here.hw, model) or sure
+            if told.get("fit") in ("good", "slow"):
+                fit, note = told["fit"], told["fit_note"]
         marks = {"fit": fit, "fit_note": note, "unsupported": why, "fit_guess": guess}
         judged.append({**row, **marks, "fit_doubt": doubt})
     return judged

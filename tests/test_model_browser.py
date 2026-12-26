@@ -1173,9 +1173,15 @@ def test_a_search_says_what_is_too_big_before_it_is_opened(monkeypatch):
     assert giant["fit_note"] == (
         "Needs at least 132 GB; this computer has 64 GB of memory and 16 GB on the graphics card"
     )
-    # What fits takes a look at the files, so nothing is said of it yet.
-    assert {row["fit"] for name, row in rows.items() if row is not giant} == {"unknown"}
-    assert all(row["fit_note"] == "" for row in rows.values() if row is not giant)
+    # What one looks for is what runs well, and a click on each row was the way to learn it. It is
+    # said where any file of that size does. 284 billion parameters take a look at the files.
+    small = {name: row["fit"] for name, row in rows.items() if row is not giant}
+    assert small == {
+        "DeepSeek-V4-GGUF": "unknown",
+        "DeepSeek-Q-14B-GGUF": "good",
+        "DeepSeek-7B-GGUF": "good",
+    }
+    assert rows["DeepSeek-7B-GGUF"]["fit_note"] == "Fits your graphics card"
     # With the models on another computer nothing is known.
     away = model_hub.Here(Hardware(elsewhere=True))
     assert {row["fit"] for row in model_hub.find("", here=lambda: away)["results"]} == {"unknown"}
@@ -1202,9 +1208,9 @@ def test_a_build_that_fits_stands_for_one_that_does_not(monkeypatch):
         rows = model_hub.find("deepseek 7b", here=lambda: here)["results"]
         return rows[0]["author"], rows[0]["fit"], [row["fit"] for row in rows[0]["variants"]]
 
-    # The maker's has 16 bits: 15 GB.
-    assert leader(BIG_PC) == ("deepseek-ai", "unknown", ["unknown"])
-    assert leader(LAPTOP) == ("bartowski", "unknown", ["no"])
+    # The maker's has 16 bits, 15 GB: slow on the card's 16, where the other one runs well.
+    assert leader(BIG_PC) == ("bartowski", "good", ["slow"])
+    assert leader(LAPTOP) == ("bartowski", "slow", ["no"])
 
 
 def test_a_part_of_a_model_says_nothing_about_the_model(monkeypatch):

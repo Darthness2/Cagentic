@@ -967,6 +967,25 @@ def test_the_results_say_what_cannot_run_as_soon_as_it_is_known(dialog: Dialog) 
     assert sum(path == SEARCH for path, _ in dialog.asked) == asked
 
 
+def test_the_results_say_what_runs_well(dialog: Dialog) -> None:
+    """Only what can't run was marked. What one looks for took a click on every row."""
+    page, expect = dialog.page, sync_api.expect
+    good = repo("acme/Tiny-GGUF", fit="good", fit_note="Fits your graphics card")
+    dialog.says[SEARCH] = {"results": [good, repo("other/Big-GGUF", fit="unknown", fit_note="")]}
+    dialog.says[FILES] = lambda q: {
+        "quants": [file(q["repo"], "Q4_K_M", fit="slow", fit_note="Bigger than your card")],
+        "recommended": f"hf.co/{q['repo']}:Q4_K_M",
+    }
+    dialog.open("Hf")
+    rows = page.locator("#mbList .mb-row")
+    expect(rows.nth(0)).to_contain_text("Runs well")
+    expect(rows.nth(1).locator(".mb-fit")).to_have_count(0)
+    # Its files told, and the row keeps that.
+    rows.nth(1).click()
+    expect(rows.nth(1)).to_contain_text("Runs slowly")
+    expect(rows.nth(1)).to_be_focused()
+
+
 def test_labels_that_are_still_to_come_survive_a_look_at_another_tab(dialog: Dialog) -> None:
     dialog.says[SEARCH] = {"results": [repo("nvidia/Dory-GGUF")], "asking": True}
     dialog.open("Hf")

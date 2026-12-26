@@ -1026,7 +1026,9 @@ def test_a_row_says_that_nothing_in_it_fits_before_it_is_opened(gw, monkeypatch)
     lists = {"a/Flash-GGUF": [105, 140], "a/Lite-GGUF": [9, 140], "a/Lite-7B-GGUF": [4]}
     _without_sizes(monkeypatch, lists, asked)
     first = gw.hub_search("", "trending")
-    assert first["asking"] and {row["fit"] for row in first["results"]} == {"unknown"}
+    fits = {row["id"]: row["fit"] for row in first["results"]}
+    assert first["asking"] and fits["a/Flash-GGUF"] == fits["a/Lite-GGUF"] == "unknown"
+    assert fits["a/Lite-7B-GGUF"] == "good"  # its name tells
     said = _fits(gw)
     assert list(said) == ["a/Flash-GGUF"] and "at least 111 GB" in said["a/Flash-GGUF"]
     # Each once, and only those that a search can't tell about.
@@ -1059,7 +1061,7 @@ def test_a_row_says_that_there_is_nothing_to_download_in_it(gw, monkeypatch) -> 
     )
     assert _fits(gw) == {}
     rows = {row["id"]: row for row in gw.hub_search("", "trending")["results"]}
-    assert (rows["a/Flash-GGUF"]["fit"], rows["a/Lite-GGUF"]["fit"]) == ("none", "unknown")
+    assert (rows["a/Flash-GGUF"]["fit"], rows["a/Lite-GGUF"]["fit"]) == ("none", "good")
     assert "Nothing here can be downloaded" in rows["a/Flash-GGUF"]["fit_note"]
 
 
