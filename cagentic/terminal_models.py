@@ -36,6 +36,7 @@ from . import (
     model_memory,
     ollama_support,
     tuning,
+    typeahead,
     ui,
 )
 from .fmt import fmt_bytes
@@ -178,9 +179,23 @@ def progress(row: dict) -> str:
     return " · ".join(filter(None, [f"{int(_share(row) * 100)}%", f"{so_far} of {whole}", *going]))
 
 
+@contextlib.contextmanager
+def busy(label: str) -> Iterator[ui.Spinner]:
+    """A spinner beside *label*, which what is typed meanwhile doesn't end up in."""
+    with typeahead.unseen(), ui.Spinner(label) as line:
+        yield line
+
+
+def ask(question: str, default: str = "") -> str:
+    """Answers can only be given to a question that is there to read: these come after a wait, and
+    an Enter from before it said yes to "Delete it?"."""
+    typeahead.forget_typed()
+    return ui.input_prompt(question, default).strip()
+
+
 def _yes(question: str, *, enter: bool = False) -> bool:
     """*enter* is what Enter alone means."""
-    answer = ui.input_prompt(question, "Y/n" if enter else "y/N").strip().casefold()
+    answer = ask(question, "Y/n" if enter else "y/N").casefold()
     return answer in ("y", "yes") or enter and not answer
 
 
@@ -360,7 +375,7 @@ class Engines:
         began, loaded = time.monotonic(), False
         memory.load(name)
         try:
-            with ui.Spinner(_on_its_way(spec, {})) as line:
+            with busy(_on_its_way(spec, {})) as line:
                 while not loaded and not stopping():
                     row, tells = self._inside(spec)
                     if row.get("state") == "error":
@@ -435,7 +450,7 @@ class Engines:
         spec, name, size = row["name"], display_name(row["name"]), size_text(row["size"])
         try:
             self._memory_of(spec).unload(spec)
-            with ui.Spinner(f"unloading {name}") as line:
+            with busy(f"unloading {name}") as line:
                 while (row := self._inside(spec)[0]) and not row["error"]:
                     if row["waits_for"] == "reply":
                         line.set_label(f"unloading {name}: {_WAITS['reply']}")
@@ -468,7 +483,7 @@ class Engines:
         download one. What costs more than the time is asked in any case. Raises NoSuchModel.
         """
         try:
-            with ui.Spinner("looking it up"):
+            with busy("looking it up"):
                 offer = self._look_up(typed)
         except NoSuchModel:
             raise
@@ -598,7 +613,7 @@ class Engines:
             return False
         model = row["model"]
         try:
-            with _closing_is_ctrl_c(), _Line() as line:
+            with _closing_is_ctrl_c(), typeahead.unseen(), _Line() as line:
                 self._watch(model, line)
         except KeyboardInterrupt:
             self._stop(model)
@@ -632,7 +647,7 @@ class Engines:
         pulls.cancel(model)
         end = time.monotonic() + self.TIDYING
         with contextlib.suppress(KeyboardInterrupt):  # a second one: then it goes on by itself
-            with ui.Spinner("stopping, and removing what had arrived"):
+            with busy("stopping, and removing what had arrived"):
                 while not pulls.over(model) and time.monotonic() < end:
                     time.sleep(0.05)
 
@@ -642,7 +657,7 @@ class Engines:
         if not _yes("Delete it?", enter=not row["status"].startswith("Already")):
             return
         try:
-            with ui.Spinner("deleting"):
+            with busy("deleting"):
                 if local_models.is_big(model):
                     magnitude.engine.delete(local_models.bare(model))
                 else:
