@@ -428,6 +428,7 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     const clock=()=>Date.now();
     const LOAD_TIMES_KEY='k', localStorage={getItem:()=>kept.k||'{}',setItem:(k,v)=>{ kept.k=v; }};
     const live={thinking:{}}, mbKey=n=>n, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{};
+    const loadHeld=new Map();
     """
     names = ("loadTimes", "noteLoadTime", "setWaitPhase", "waitForModel")
 
@@ -441,6 +442,9 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     assert learned(ready)[0] == {"gemma3:12b": 5}
     assert learned(other) == [{}, 0]
     assert learned(other, other.replace("loading", "ready"))[0] == {}
+    # What a load waited for before it began, such as the reply in another chat, is no part of it.
+    begins = "(wait.waitsFor='reply', waitForModel({model:'gemma3:12b',state:'loading'}))"
+    assert learned(begins, ready)[0] == {}
 
 
 _STATE = r"""
