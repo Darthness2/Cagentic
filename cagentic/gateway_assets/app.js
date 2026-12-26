@@ -820,8 +820,10 @@ function _visibleDialog(){ const open=document.querySelectorAll('.modal:not(.hid
 function _focusableIn(el){
   // tabIndex: the tabs and radio buttons that are not chosen are reached with the arrow keys.
   // Counting them as "first" and "last" let Shift+Tab walk out of the dialog.
-  return [...el.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]')]
-    .filter(node=>node.tabIndex>=0&&!node.hidden&&node.getClientRects().length);
+  // What a closed <details> hides has a place on the page all the same. Taken for the last one, it let
+  // Tab walk out behind "Advanced" at the end of a settings page.
+  return [...el.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, a[href], [tabindex]')]
+    .filter(node=>node.tabIndex>=0&&!node.hidden&&node.getClientRects().length&&!node.closest('details:not([open])>:not(summary)'));
 }
 function openDialog(target, initialSelector, returnFocus){
   const modal=typeof target==='string'?$(target):target; if(!modal) return;

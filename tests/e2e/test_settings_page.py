@@ -1517,3 +1517,27 @@ def test_an_ollama_on_another_computer_is_not_called_this_one(gw, pg, monkeypatc
         pg.evaluate("mbDelete('small:1b')")
         question = pg.locator("#confirmModal")
         sync_api.expect(question).to_contain_text("on the computer Ollama runs on.")
+
+
+def test_tab_reaches_everything_in_the_settings_and_stays_in_them(gw, pg):
+    """With "Advanced" folded at the end of a page, Tab walked out of the window from there, and the
+    links under About were never reached: from the button before them Tab went back to the start."""
+    here = (
+        "const a=document.activeElement; return a===document.body?'out':"
+        "(a.matches('summary')?'folded: ':'')+(a.id||a.getAttribute('href')||a.textContent.trim())"
+    )
+    walked = {}
+    for pane in ("general", "about"):
+        pg.evaluate("p=>openSettings(p)", pane)
+        pg.locator(f"#stTab-{pane}").focus()
+        walked[pane] = []
+        for _ in range(12):
+            pg.keyboard.press("Tab")
+            walked[pane].append(pg.evaluate(f"()=>{{{here}}}"))
+        assert "out" not in walked[pane]
+        assert f"stTab-{pane}" in walked[pane], "it never came round"
+    after = walked["general"].index("folded: Advanced") + 1
+    assert walked["general"][after] in ("closeSettings", "stTab-general")
+    links = pg.locator("#stPane-about a[href]:visible")
+    assert links.count() == 2
+    assert {one.get_attribute("href") for one in links.all()} <= set(walked["about"])
