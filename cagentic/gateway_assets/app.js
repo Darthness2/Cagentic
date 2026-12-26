@@ -5190,8 +5190,9 @@ function renderModelMenu(again){
   const list=$('#mmList'); if(!list) return;
   const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value.trim();
   let groups=modelMenuFilter(catalog,query);
-  // Opened from a picture: only those that see it, and those nobody knows it of.
-  if(mm.sees) groups=groups.map(g=>({...g,models:g.models.filter(m=>m.sees!==false&&canAnswer(m))})).filter(g=>g.models.length);
+  // Opened from a picture: only those that see it, and those nobody knows it of. The upload can know
+  // more than the list: "LFM2.5 can't see pictures. Choose one that can" had LFM2.5 on top.
+  if(mm.sees) groups=groups.map(g=>({...g,models:g.models.filter(m=>m.sees!==false&&!_attachments.some(a=>a.unseenBy===m.spec)&&canAnswer(m))})).filter(g=>g.models.length);
   let html='', n=0;
   groups.forEach(g=>{
     html+='<div class="mm-group" role="presentation">'+esc(g.label)+'</div>';
@@ -5307,7 +5308,8 @@ async function takeModel(m,again=false){
   // Two models at once would fight over the memory in the middle of a reply. A message that still waits
   // for its model gets this one, and the gateway loads it.
   if(state.busy){ if(later) toast(modelTitle(state.settings.model)+' will answer your next message'); return {}; }
-  if(m!==before&&modelState(before).kind==='loading') await memAct('/api/models/unload',{model:before.replace(/^ollama:/,'')});
+  // The one before isn't loaded to the end for nobody. A message in another chat may wait for it, though.
+  if(m!==before&&modelState(before).kind==='loading') await memAct('/api/models/unload',{model:before.replace(/^ollama:/,''),unless_needed:true});
   loadModel(state.settings.model);
   return {};
 }
@@ -6367,6 +6369,12 @@ function scrollsChat(e){
   if((e.ctrlKey||e.metaKey)&&!input.value&&(e.key==='Home'||e.key==='End')){ if(e.key==='End') scrollDown(true); else log.scrollTo({top:0}); return true; }
   return false;
 }
+// When Esc last found something open. A window takes a moment to fade away, and many press Esc twice:
+// the second one threw away the answer somebody had been waiting for.
+let _escClosed=-1e4;
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&(_visibleDialog()||menuOpen()||findIsOpen()||document.querySelector('#noticePanel:not(.hidden),#ctxPanel:not(.hidden)'))) _escClosed=performance.now();
+},true);
 document.addEventListener('keydown',e=>{
   if(e.isComposing) return;   // Esc drops the word an input method is offering, not the reply
   // Dialogs own the keyboard while open; global chat shortcuts must not
@@ -6412,7 +6420,7 @@ document.addEventListener('keydown',e=>{
     // With nothing open, Escape ends the reading aloud and, mid-reply, means "stop", as it does in
     // the other chat apps, unless the reply is waiting for a yes or a no. Held down, the no must
     // not become a stop.
-    else if(!refuseByKey(e)){ hush(); if(state.busy&&!e.repeat) abortGeneration(); }
+    else if(performance.now()-_escClosed>700&&!refuseByKey(e)){ hush(); if(state.busy&&!e.repeat) abortGeneration(); }
   }
 });
 
@@ -7389,7 +7397,7 @@ $('#tnCtxRange').addEventListener('change',e=>tnSave('num_ctx',tnStops()[+e.targ
 $('#tnReset').onclick=()=>showConfirm('Everything on this page goes back to its original value, temperature included.',
   ()=>{ tnForget(); saveSetting({tuning_reset:true}).then(memPoll); },{title:'Reset this page?',ok:'Reset'});
 $('#tokenStats').onclick=toggleContextPanel;
-$('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettings('tuning'); };
+$('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettingsAt('tuning',()=>$('#tn-num_ctx')); };
 $('#ctxTools').onclick=()=>{ closeContextPanel(true); openSettings('tools'); };
 document.addEventListener('click',e=>{ if(!e.target.closest('#ctxPanel,#tokenStats')) closeContextPanel(); });
 $('#ctxPanel').addEventListener('focusout',e=>{ if(e.relatedTarget&&!e.relatedTarget.closest('#ctxPanel,#tokenStats')) closeContextPanel(); });
@@ -8699,14 +8707,18 @@ function mbRenderLibraryList(){
   const direct=exact?'<div class="mb-direct" data-row="'+esc(name)+'"><span class="mb-direct-text"><span>Download by its exact name</span><code>'+esc(name)+'</code></span>'+mbActionButton(name,{primary:true})+'</div>':'';
   const rows=mb.results.map((m,i)=>{
     const sizes=m.sizes.map(s=>s.toUpperCase()), fits=Object.values(m.fits||{});
-    return mbRow({i,raw:m.name,title:modelParts(m.name).title,desc:m.desc,on:mb.selected===m.name,have:here.some(n=>(n===m.name||n.startsWith(m.name+':'))&&!(mbInstalledRow(n)||{}).remote),
+    // The size that was typed is what the row answers for: "gpt-oss 120b" was told "20B runs well",
+    // and "gemma 27b" that it is installed, because the 4B was.
+    const own=mbKey(m.name+(m.asked?':'+m.asked:'')), rest=m.asked?'-':':', judged=m.asked&&sizes.length>1?m.fits[m.asked]:'';
+    return mbRow({i,raw:m.name,title:modelParts(m.name).title,desc:m.desc,on:mb.selected===m.name,have:here.some(n=>(n===own||n.startsWith(own+rest))&&!(mbInstalledRow(n)||{}).remote),
       line:[sizes.length>1?sizes[0]+' to '+sizes[sizes.length-1]:sizes[0]||'',...mbCaps((m.caps||[]).filter(c=>c==='vision'||c==='embedding'))],
-      side:m.best?'<span class="mb-fit mb-fit-good" title="The largest size that runs well on this computer"><i aria-hidden="true"></i>'+(sizes.length>1?esc(m.best.toUpperCase())+' runs well':'Runs well')+'</span>':mbFit(fits.includes('slow')?'slow':fits.length&&fits.every(f=>f==='no')?'no':'')});
+      side:FIT[judged]?'<span class="mb-fit mb-fit-'+judged+'" title="'+esc((m.fit_notes||{})[m.asked]||FIT[judged][1])+'"><i aria-hidden="true"></i>'+esc(m.asked.toUpperCase())+' '+(judged==='no'?'is too big':FIT[judged][0].toLowerCase())+'</span>'
+        :m.best?'<span class="mb-fit mb-fit-good" title="The largest size that runs well on this computer"><i aria-hidden="true"></i>'+(sizes.length>1?esc(m.best.toUpperCase())+' runs well':'Runs well')+'</span>':mbFit(fits.includes('slow')?'slow':fits.length&&fits.every(f=>f==='no')?'no':'')});
   }).join('');
   mbDraw(list,direct+(rows||mbEmpty('Not in this list','The list has Ollama’s best known models. Hugging Face has many more.',
     typed?'<button class="mb-btn" type="button" data-hub>Search Hugging Face instead</button>':'')));
   mbBindActions(list);
-  list.querySelectorAll('.mb-row').forEach(b=>b.onclick=e=>mbOpenFamily(mb.results[+b.dataset.i],!e.detail));
+  list.querySelectorAll('.mb-row').forEach(b=>b.onclick=e=>mbOpenFamily(mb.results[+b.dataset.i],!e.detail,mb.results[+b.dataset.i].asked));
   const hub=list.querySelector('[data-hub]'); if(hub) hub.onclick=()=>{ mb.query.hf=typed; mbSelectTab('hf'); };
 }
 function mbOpenFamily(m,byKey,want){

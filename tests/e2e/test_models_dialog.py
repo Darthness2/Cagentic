@@ -1163,6 +1163,31 @@ def test_the_library_search_finds_the_family_of_a_name_with_a_size(dialog: Dialo
     assert "above" not in empty.inner_text()
 
 
+def test_a_row_of_the_library_answers_for_the_size_that_was_typed(dialog: Dialog) -> None:
+    """ "gpt-oss 120b" was told "20B runs well", and "gemma 27b" that it is installed: the 4B was."""
+    family = {
+        **FAMILIES[1],
+        "sizes": ["4b", "12b", "27b"],
+        "fits": {"4b": "good", "12b": "good", "27b": "slow"},
+        "best": "12b",
+    }
+    dialog.says[INSTALLED] = {"available": True, "reason": "", "models": [model("gemma3:4b")]}
+    dialog.says[LIBRARY] = lambda q: {
+        "results": [{**family, "asked": next((s for s in family["sizes"] if s in q["q"]), "")}]
+    }
+    side = dialog.page.locator("#mbList .mb-row-side")
+    dialog.open("Lib")
+    dialog.until(lambda: side.inner_text() == "Installed", "the family: one size of it is here")
+    for typed, answer in (
+        ("gemma 27b", "27B runs slowly"),
+        ("gemma 12b", "12B runs well"),
+        ("gemma 4b", "Installed"),
+    ):
+        dialog.page.fill("#mbSearch", typed)
+        dialog.until(lambda answer=answer: side.inner_text() == answer, answer)
+    assert dialog.errors == []
+
+
 def test_the_installed_filter_takes_words_in_any_order_and_links(dialog: Dialog) -> None:
     """ "gemma 4b" found nothing with gemma3:4b in the list, though the model menu finds it."""
     here = [model("gemma3:4b", params="4.3B"), model("hf.co/acme/Tiny-GGUF:Q8_0", quant="Q8_0")]

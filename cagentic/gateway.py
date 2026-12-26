@@ -4394,13 +4394,19 @@ class Gateway:
         ]
         return {**status, "big": True, "models": rows, "total": sum(r["size"] for r in rows)}
 
-    def unload_model(self, model: str, everything: bool = False) -> tuple[dict, int]:
+    def unload_model(
+        self, model: str, everything: bool = False, unless_needed: bool = False
+    ) -> tuple[dict, int]:
+        """*unless_needed*: for a chat that has turned to another model. What a message in another
+        chat waits for, or is being answered by, stays."""
         provider, name = _parse_model((model or "").strip())
         big = provider == "magnitude" and magnitude.valid_model(name)
         if not (everything or big) and (
             provider != "ollama" or not model_hub.valid_model_name(name)
         ):
             return {"error": "That isn't a model on this computer."}, 400
+        if unless_needed and self._at_work(model):
+            return self.memory_status(wait=False), 200
         self._end_errands("Its model was unloaded meanwhile.", only="" if everything else model)
         if everything or not big:
             self.model_memory.unload_all() if everything else self.model_memory.unload(name)
@@ -7824,7 +7830,9 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/models/unload":
             data = self._body()
             result, status = gw.unload_model(
-                str(data.get("model") or ""), everything=data.get("all") is True
+                str(data.get("model") or ""),
+                everything=data.get("all") is True,
+                unless_needed=data.get("unless_needed") is True,
             )
             self._json(result, status=status)
             return

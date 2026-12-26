@@ -835,6 +835,61 @@ def test_a_reply_that_ends_leaves_the_open_menu_alone(gw, pg, ollama) -> None:
     assert pg.input_value("#input") == ""
 
 
+def test_a_model_picked_in_a_new_chat_leaves_the_question_of_another_alone(gw, pg, ollama) -> None:
+    # The page called off the load of the model it turned away from, also when a message in another
+    # chat was waiting for it. That one read "Loading Qwen3 0.6B was cancelled, so there is no
+    # answer.", and nobody had cancelled anything.
+    ollama.loading = 1.5
+    pg.fill("#input", "hi there")
+    pg.press("#input", "Enter")
+    until(pg, "modelState(state.settings.model).kind === 'loading'")
+    pg.evaluate("newChat()")
+
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    until(pg, f"state.settings.model === '{LLAMA}'")
+    pg.click("#sessionList .ci-title:has-text('hi there')")
+
+    expect(pg.locator("#log")).to_contain_text("Hello from the fake model.")
+    assert "cancelled" not in pg.inner_text("#log")
+
+
+@pytest.mark.parametrize("opens", ["openModels()", "toggleModelMenu(true)"])
+def test_a_second_esc_after_a_window_does_not_stop_the_reply(gw, pg, ollama, opens) -> None:
+    # Closed with a double Esc, or with one more because the window was still fading away: the answer
+    # that somebody had waited for was gone.
+    ollama.script.reply_delay = 2.5
+    pg.fill("#input", "hi there")
+    pg.press("#input", "Enter")
+    until(pg, "state.busy")
+    pg.evaluate(opens)
+
+    pg.keyboard.press("Escape")
+    until(pg, "!_visibleDialog() && !menuOpen()")
+    pg.wait_for_timeout(100)
+    pg.keyboard.press("Escape")
+
+    expect(pg.locator("#log")).to_contain_text("Hello from the fake model.")
+    assert "stopped" not in pg.inner_text("#log")
+
+    # Alone, and a moment later, it does.
+    pg.fill("#input", "once more")
+    pg.press("#input", "Enter")
+    until(pg, "state.busy")
+    pg.evaluate(opens)
+    pg.keyboard.press("Escape")
+    pg.wait_for_timeout(800)
+    pg.keyboard.press("Escape")
+    expect(pg.locator("#log")).to_contain_text("This reply was stopped.")
+
+
+def test_change_length_puts_the_keyboard_into_the_length(gw, pg) -> None:
+    # It opened the page of settings with the keyboard on a tab: a length that was typed went nowhere.
+    pg.evaluate("toggleContextPanel()")
+    pg.locator("#ctxLength").click()
+    expect(pg.locator("#tn-num_ctx")).to_be_focused()
+
+
 def test_what_is_typed_in_the_open_menu_looks_for_a_model(gw, pg, ollama) -> None:
     # After a click on Unload the keyboard was on that button: the words of a sentence went nowhere,
     # and each space in it pressed the button, which by then said Load, then Cancel, then Load.
@@ -1430,6 +1485,18 @@ PHOTO = {
 
 def offered(pg) -> list[str]:
     return pg.eval_on_selector_all("#mmList [data-m]", "rows => rows.map(r => r.dataset.m)")
+
+
+def test_a_model_that_was_said_not_to_see_a_picture_isnt_offered_for_it(gw, pg) -> None:
+    # Its row in the list didn't say either way; only the answer to the upload did.
+    pg.set_input_files("#fileInput", files=[PHOTO])
+    until(pg, "_attachments.length === 1 && !_attachments[0].pending")
+    pg.evaluate("_attachments[0].unseenBy = state.settings.model; renderAttachments()")
+    note = pg.locator("#attachNote")
+    expect(note).to_contain_text("Qwen3 0.6B can’t see pictures.")
+    note.get_by_role("button").click()
+    expect(pg.locator("#mmOnly")).to_be_visible()
+    assert sorted(offered(pg)) == sorted([LLAMA, GEMMA])
 
 
 def test_a_picture_for_a_model_that_cant_see_it_says_so_before_it_is_sent(gw, pg, ollama) -> None:

@@ -230,6 +230,38 @@ def test_two_loads_that_messages_wait_for_do_not_wait_for_each_other(monkeypatch
     _until(lambda: _states(memory).get("second") == "loaded")
 
 
+@pytest.mark.parametrize("asked", [True, False], ids=["a message", "its first letter"])
+def test_a_load_that_nobody_waits_for_ends_when_another_is_asked_for(monkeypatch, asked) -> None:
+    # A model picked in a second chat, where nothing was asked. Then a message in the first one
+    # waited a minute until it was in, and its own model threw it out again (Dec 2026).
+    fake, busy, memory = _beside_a_reply(monkeypatch, vram=8)
+    fake.inside.clear()
+    fake.files.append({"name": "first", "size": 6 * GB})
+    fake.gate.clear()
+    if not asked:
+        busy.clear()
+    memory.load("second")
+    _until(lambda: fake.asked == ["second"])
+    memory.load("first")
+    _until(lambda: fake.asked == ["second", "first"])
+    assert _states(memory) == {"first": "loading"}
+    fake.gate.set()
+    _until(lambda: _states(memory) == {"first": "loaded"})
+
+
+def test_a_load_goes_on_beside_the_one_for_a_message_where_both_fit(monkeypatch) -> None:
+    fake, _busy, memory = _beside_a_reply(monkeypatch, vram=24)
+    fake.inside.clear()
+    fake.files.append({"name": "first", "size": 6 * GB})
+    fake.gate.clear()
+    memory.load("second")
+    _until(lambda: fake.asked == ["second"])
+    memory.load("first")
+    _until(lambda: fake.asked == ["second", "first"])
+    fake.gate.set()
+    _until(lambda: _states(memory) == {"first": "loaded", "second": "loaded"})
+
+
 def test_cancel_ends_a_load_at_once() -> None:
     # It used to be only noted: Ollama went on loading for minutes, and nothing else could load.
     fake = FakeOllama()

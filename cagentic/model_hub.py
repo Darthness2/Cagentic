@@ -2522,8 +2522,11 @@ def search_library(
     """The library families that fit *query* by name, then by description, judged for *hw*.
 
     `about` (bytes), `fits` and `fit_notes` have an answer for every size, under "" for a family
-    without named ones, and `best` is the largest model that runs well.
+    without named ones, `best` is the largest model that runs well, and `asked` the size that
+    *query* names.
     """
+    at = read_pasted(query)
+    size = _name_parts(at.get("name") or at.get("words") or "")[1]
     out = []
     for entry in _library_matches(query):
         verdicts = {
@@ -2538,6 +2541,11 @@ def search_library(
                 "fits": {size: verdict["fit"] for size, verdict in verdicts.items()},
                 "fit_notes": {size: verdict["fit_note"] for size, verdict in verdicts.items()},
                 "best": good[-1] if good else "",
+                "asked": next(
+                    (s for s in entry["sizes"] if size == identity(_library_name(entry, s))[1]), ""
+                )
+                if size
+                else "",
                 "url": f"https://ollama.com/library/{entry['name']}",
             }
         )
