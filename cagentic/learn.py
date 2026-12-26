@@ -513,7 +513,9 @@ class _Passes:
         because the model is freed right after a reply: that has to wait for it."""
         with self._changed:
             client, model, _ = self._with
-            at_once = self._asked and _patience(client) <= 0
+            # Not while a reply is being written, though. It waits for quiet then, and that reply can
+            # be waiting for this very model to leave the memory: both waited for ever (Dec 2026).
+            at_once = self._asked and not self._replies and _patience(client) <= 0
             return (client, model) if self._call is not None or at_once else None
 
     def drop(self) -> None:

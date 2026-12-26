@@ -919,6 +919,28 @@ def test_unload_right_away_waits_for_it_and_does_not_load_twice(gw, ollama, monk
     assert ollama.loads == ["big"]
 
 
+def test_a_message_and_a_pass_that_waits_for_quiet_do_not_wait_for_each_other(
+    gw, ollama, monkeypatch
+) -> None:
+    # With "Unload right away" a model stays for the pass that is about to begin. While another
+    # chat's message waited to have its own model loaded that pass didn't begin, the model stayed
+    # all the same, and the message waited for it to go.
+    monkeypatch.setattr(learn, "LEARN_EVERY_TURNS", 1)
+    monkeypatch.setattr(hardware, "has_room_beside", lambda *_a, **_kw: False)
+    gw.update_settings({"tuning": {"keep_alive": 0}})
+    gw.engine.learning = True
+    ollama.can_answer.clear()
+    first = Turn(gw)
+    _until(ollama.chats)
+    gw.new_chat()
+    gw.set_model("small")
+    second = Turn(gw)
+    _until(lambda: ("model", "queued") in [(k, d.get("state")) for k, d in second.events])
+    ollama.can_answer.set()
+    assert first.ends_within(5) and second.ends_within(5)
+    assert second.text("delta") == "Hello there."
+
+
 def test_a_pass_that_unload_ended_does_not_begin_again(gw, ollama, learning) -> None:
     gw.unload_model("big")
     _until(lambda: not ollama.loaded and learn.passes.thread is None)
