@@ -1917,7 +1917,8 @@ kbd {
 .mb-tab:hover { color: var(--text); }
 .mb-tab[aria-selected="true"] { background: var(--elev-4); color: var(--text); box-shadow: var(--e-1); }
 .mb-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.mb-count { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+/* On the grey of the tabs --text-dim is a shade too light. */
+.mb-count { color: color-mix(in srgb, var(--text-dim) 85%, var(--text)); font-variant-numeric: tabular-nums; }
 .mb-tab[aria-selected="true"] .mb-count { color: var(--text-2); }
 .mb-count:empty { display: none; }
 
@@ -2374,7 +2375,7 @@ kbd {
 .st-mem-text > span { color: var(--text); font-size: var(--fs-sm); line-height: 1.45; overflow-wrap: anywhere; }
 .st-mem-text > small { color: var(--text-dim); font-size: var(--fs-xs); overflow-wrap: anywhere; }
 .st-mem-text > input { width: 100%; }
-.st-mem-acts { display: flex; gap: 2px; flex-shrink: 0; opacity: .55; transition: opacity var(--t-fast) var(--ease); }
+.st-mem-acts { display: flex; gap: 2px; flex-shrink: 0; opacity: .8; transition: opacity var(--t-fast) var(--ease); }
 .st-mem-row:hover .st-mem-acts, .st-mem-row:focus-within .st-mem-acts { opacity: 1; }
 .st-mem-text > small.pending { color: var(--hot); }
 .st-mem-text .st-btn-row { display: flex; flex-wrap: wrap; gap: var(--s-2); margin-top: var(--s-2); }
