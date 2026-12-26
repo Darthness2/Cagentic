@@ -4558,7 +4558,7 @@ function comingModel(){
 }
 function paintModelState(){
   const sw=$('#modelSwitch'), dot=$('#msDot'), text=$('#msState'); if(!sw||!dot||!text||!state.settings) return;
-  const spec=modelNamed();
+  const spec=modelNamed(); if(spec===undefined&&!appGone()) return; // it hasn't said yet, and "Choose a model" isn't so
   const now=appGone()?{dot:'bad',text:'',tip:'Cagentic isn’t responding'}:describeModel(spec);
   const named=spec||(comingModel()||{}).model, title=named?modelTitle(named):'Choose a model', name=$('#msName');
   if(name.textContent!==title) name.textContent=title;
