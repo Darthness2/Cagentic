@@ -5264,7 +5264,7 @@ async function chooseModel(spec){
   if(!error) mm.taken={chat:here.chat,model,at:mm.changes};
   adoptModel(model===undefined?state.settings.model:model,mm.changes,here.chat);
   // The gateway takes the chat of a choice for the one on screen, and new windows open with that.
-  if(here.chat!==state.currentId) api('/api/chats/shown',shownChat()).catch(()=>{});
+  if(here.chat!==state.currentId&&!_openingId) api('/api/chats/shown',shownChat()).catch(()=>{});
   done(!error);
   return {error,later,left:here.chat!==state.currentId};
 }
