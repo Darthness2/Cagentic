@@ -347,7 +347,39 @@ def test_tuning_says_when_a_model_leaves_no_choice(monkeypatch) -> None:
         assert OllamaClient().model_limits(name).get("thinks") == says
     told = {"template": "{{ .Prompt }}", "capabilities": ["completion"]}
     assert OllamaClient().model_limits("gemma3").get("thinks") == "never"
+    # Gemma 4 from Hugging Face, which Ollama doesn't list as thinking.
+    told["template"] = "{%- if not enable_thinking -%}{{- '<|channel>thought\\n<channel|>' -}}"
+    assert "thinks" not in OllamaClient().model_limits("gemma4")
     assert 'id="tnThinkHint"' in _HTML
+
+
+def test_thinking_off_reaches_a_model_that_is_not_listed_as_thinking(monkeypatch) -> None:
+    """Gemma 4 from Hugging Face isn't, and thinks unless it is told not to. "Ollama refuses the
+    field" was only true of the yes: with thinking off it went on, and its chats got no name."""
+    bodies: list[dict] = []
+
+    def post(url, json=None, **kwargs):
+        if url.endswith("/api/show"):
+            return _Reply({"capabilities": ["completion", "tools"]})
+        bodies.append(json)
+        if json.get("think"):
+            return _Reply({"error": '"gemma4" does not support thinking'}, 400)
+        return _Reply({"message": {"role": "assistant", "content": "Cat names"}})
+
+    monkeypatch.setattr("cagentic.ollama_client.requests.post", post)
+    client = OllamaClient()
+    assert client.short_answer("gemma4", "Name it") == "Cat names"
+    for client.think in (True, False, False):  # the first time it isn't known what the model can
+        assert list(client.chat_stream_assembled("gemma4", []))
+    asked = [body.get("think") for body in bodies]
+    assert asked == [False, True, None, False, False]
+    bodies.clear()
+    monkeypatch.setattr(
+        "cagentic.ollama_client.known_facts", lambda *_a: {"can": ["completion"], "context": 0}
+    )
+    for client.think in (True, False):
+        assert list(client.chat_stream_assembled("gemma4", []))
+    assert [body.get("think") for body in bodies] == [None, False]
 
 
 def test_thinking_off_survives_a_model_that_refuses_the_field(monkeypatch) -> None:

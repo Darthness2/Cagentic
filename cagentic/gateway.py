@@ -78,6 +78,7 @@ from . import (
     versions,
     web,
     when,
+    written_calls,
 )
 from . import config as _config
 from . import learn as _learn
@@ -174,7 +175,7 @@ LAN_PAUSED = (
 )
 
 # What comes while the model is still answering. Everything else says that it is done with that.
-_WHILE_ASKED = {"delta", "thinking", "plan", "warn", "model"}
+_WHILE_ASKED = {"delta", "thinking", "plan", "writing", "warn", "model"}
 # What works in the background gets the model that replies use when a step of a reply takes longer
 # than this many seconds, a command for instance. And after so many in any case: a reply can go on
 # asking whether that has come to an end.
@@ -564,7 +565,6 @@ from .engine import (
     SMALL_WINDOW,
     _calls_of,
     _extract_plan,
-    _text_calls,
     normalize_messages_for_api,
     without_plans,
 )
@@ -855,7 +855,7 @@ def _written_call(messages: list[dict], start: int, content: str) -> tuple[list[
     if following.get("role") == "user" and str(following.get("content") or "").startswith(
         "Tool result for "
     ):
-        found, rest = _text_calls(content, native=False)
+        found, rest = written_calls.find(content, native=False)
         if found:
             return [{"function": {"name": n, "arguments": a}} for n, a in found], rest
     return [], content
@@ -1628,9 +1628,12 @@ class Gateway:
         style = _RESPONSE_STYLE_PROMPTS.get(self._response_style)
         if style:
             parts.append(style)
-        # A thousand tokens about panels are more than a small model has to spare for looks.
+        # A thousand tokens about panels are more than a small model has to spare for looks. And one
+        # that has to write its calls down made a card of the reminder it was asked for, and no
+        # reminder.
         window = engine.context_window(ask=False)
-        if (self.panels_enabled if panels is None else panels) and not 0 < window < SMALL_WINDOW:
+        spare = engine.state.tools_enabled and not 0 < window < SMALL_WINDOW
+        if (self.panels_enabled if panels is None else panels) and spare:
             parts.append(_HUD_INSTRUCTIONS)
         return "\n\n".join(part for part in parts if part)
 

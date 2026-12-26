@@ -159,6 +159,10 @@ as `thinking` beside `content`). `reasoning.py` is the only place that reads `<t
 models that write them into their answer and for old chats; nothing else may cut them out again.
 Thoughts that go round (`reasoning.in_circles`: one passage, letter by letter, again and again) end
 the request, and the rest of that turn goes without. An answer is never judged that way.
+A tool call on its way is a third channel: clients hand on its pieces (`("call", (number, name,
+text))`) and the engine says `writing` (which tool, what about, how many lines). Ollama hands on
+nothing before a call is complete (`OllamaClient.silent_calls`), for a whole file that is a minute,
+so with its models the page goes by the silence (`quietSoon` in `app.js`).
 A reply that was stopped, failed or cut off keeps what was written and says so in `ending`
 (`{how, text, code?}`, the codes are `ollama_client.ERROR_CODES`) on its last message, so it looks
 the same live and when the chat is opened again. Every user message has an `_id`: edits,
@@ -256,10 +260,13 @@ has the same duty: a view must never hold a call without its result.
 `chat_stream`, `chat_stream_assembled`, `list_models`. Switching provider means
 rebuilding the client, in *both* directions — cloud→local included.
 
-Models without native tool calls raise `ToolsUnsupportedError`; the engine falls
-back to a **text tool protocol** (`<tool>{…}</tool>`, fenced JSON, DeepSeek's
-`<|tool▁call▁begin|>` — see the extractors at the top of `engine.py`) and
-persists the fact per-model in config.
+Models without native tool calls raise `ToolsUnsupportedError`; the engine
+persists the fact per-model in config and falls back to a **text tool protocol**.
+`written_calls.py` tells such a model every tool with an example, as the last thing
+in its instructions, and reads what it makes of that: `<tool>{…}</tool>`, code blocks,
+Python calls, DeepSeek's `<|tool▁call▁begin|>`, JSON that is nearly right. A call ends
+the reply, because what a model writes behind one is made up. It also finds the calls
+that a model with native ones writes as text now and then.
 
 ### Context, tokens, effort
 

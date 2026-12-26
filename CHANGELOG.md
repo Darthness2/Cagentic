@@ -11,9 +11,10 @@ publishes a release.
 - **Thinking no longer turns up in the answer.** When a model mentioned a think tag in its own
   thoughts, Cagentic took them for finished, and the rest of them appeared as the reply, down to a
   stray `</think>`. Thinking now travels apart from the answer all the way, also in saved chats.
-- **With thinking switched off, a model doesn't think.** Some from Hugging Face, Qwen3 for one, did
-  anyway, and their thoughts stood there as the answer until they were done. Now they answer right
-  away, and their chats get a name. Tuning says when a model always thinks, or never does.
+- **With thinking switched off, a model doesn't think.** Some from Hugging Face, Qwen3 and Gemma 4
+  for two, did anyway, and their thoughts stood there as the answer until they were done. Now they
+  answer right away, and their chats get a name. Tuning says when a model always thinks, or never
+  does.
 - **Stop works at once,** also while a model loads, a command runs or a page is being fetched, and
   what was written so far is kept. On Windows it waited until the model had finished.
 - **Every request to a local model starts about two seconds sooner on Windows,** where looking for
@@ -47,6 +48,9 @@ publishes a release.
 - **You can see what the model is doing.** A reply that waits for the model to be read from the
   disk says "Loading Qwen4 35B A3B into memory" with how long that usually takes, then "Reading
   your message", and "Thinking" only when it thinks.
+- **Also while it writes a file.** That takes a minute or more, nothing can be shown before the file
+  is complete, and until then there was one sentence with a dot behind it, or "Thinking 12s" that
+  stood still. Now the line says "Writing a file tea.html" and counts on.
 - **A model that thinks in circles is stopped** and asked for its answer, without more thoughts. A
   small one went through the same paragraph thirty times in six minutes, and would have gone on until
   its context was full. All there was to see was "Thinking".
@@ -138,6 +142,13 @@ publishes a release.
 
 ### When a model uses tools
 
+- **Models that can't call tools by themselves can use them now.** Gemma 3, Phi 4 and many from
+  Hugging Face were never told how. Asked to read a file they made up what was in it, and asked for
+  a reminder they said "I'll set it" and set none. They are shown how to write a call, one that is
+  nearly right is understood, and nothing they make up behind it is shown.
+- A call that Llama 3 writes behind a sentence is made. It stood there as code, and nothing happened.
+- A model asked to read a file "to the end" gets it. It asked for the lines up to "inf", and got an
+  error.
 - **A reply says what it did,** "Read 2 files, ran a command", and what it is doing, "Running a
   command…". It said "Used 3 tools", and you had to open that to learn which.
 - **A step says what it was about and what came of it, once:** "Read notes.md · 5 lines", "Couldn't

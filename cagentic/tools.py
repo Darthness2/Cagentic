@@ -344,6 +344,8 @@ def t_read_file(args: dict, ctx: ToolContext) -> str:
     try:
         start = max(1, _as_line(args.get("start_line"), "start_line") or 1)
         end = _as_line(args.get("end_line"), "end_line")
+        if end == -1:  # the last line, as in many other tools
+            end = None
         if end is not None and end < start:
             return f"ERROR: end_line ({end}) is before start_line ({start})"
         p = _find_file(path, ctx.root)
@@ -4072,8 +4074,11 @@ def t_memory(args: dict, ctx: ToolContext) -> str:
         # Copies from before, because remember() and update() change the record itself.
         old = {m.id: m for m in _mem.list_memories(everything=True)}
         if op == "remember":
+            text = str(args.get("text") or "")
+            if text.strip() and _mem.says_nothing(text):
+                return "(there is nothing to remember in that, so nothing was saved)"
             m, action = _mem.remember(
-                str(args.get("text") or ""),
+                text,
                 str(args.get("kind") or "about"),
                 workspace=_memory_scope(args, ctx),
                 source="told",
@@ -6387,12 +6392,19 @@ def _can_be(value: Any, spec: dict) -> bool:
     return spec.get("type") != "object" or isinstance(_as_type(value, spec), dict)
 
 
+_NUMBERS = ("integer", "number")
+# "Up to the end", which is what leaving the number out means. Llama 3 reads a file to line "inf".
+_NO_LIMIT = frozenset(
+    "inf infinity nan undefined n/a all end eof last max auto default any".split()
+)
+
+
 def _as_type(value: Any, spec: dict) -> Any:
     """`value` as the type the schema asks for, or as it is when that isn't clear."""
     kind, items = spec.get("type"), spec.get("items") or {}
     if isinstance(value, str) and kind not in (None, "string"):
         word = value.strip().lower()
-        if word in ("", "null", "none"):
+        if word in ("", "null", "none") or kind in _NUMBERS and word.lstrip("+-") in _NO_LIMIT:
             return None
         if kind == "boolean":
             return {

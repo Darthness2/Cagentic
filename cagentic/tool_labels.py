@@ -587,6 +587,29 @@ def running_label(name: str) -> str:
     return verb + "ing" + space + rest
 
 
+# While a model still writes down what a step is to do, the step hasn't begun, and "Running a
+# command" would be wrong. Where a file or a note comes of it, the writing is the work.
+_WRITING: dict[str, str] = {
+    "write_file": "Writing a file",
+    "note_write": "Writing a note",
+    "edit_file": "Editing a file",
+    "multi_edit": "Editing a file",
+    "replace_lines": "Editing a file",
+    "notebook_edit": "Editing a notebook",
+    "run_bash": "Writing a command",
+    "bash_async": "Writing a command",
+    "powershell": "Writing a command",
+    "show_widget": "Making a card",
+    "exit_plan_mode": "Making a plan",
+}
+WRITES_TEXT = frozenset({"write_file", "note_write"})  # all of it new, so its lines can be counted
+
+
+def writing_label(name: str) -> str:
+    """What a model is doing that still writes a call of this tool."""
+    return _WRITING.get(str(name or "").strip(), "Preparing the next step")
+
+
 def always_label(name: str) -> str:
     """What "Always allow" covers, on its button: "writing any file", not "this tool"."""
     words = running_label(name)

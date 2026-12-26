@@ -60,8 +60,10 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
   - `qwen3:14b` — ~9 GB. The best of the small options.
   - `qwen3:8b` / `llama3.1:8b` — ~5 GB. Fine for chat; expect dropped and
     malformed tool calls on longer agentic runs.
-  - `llama3.2` — ~2 GB. Chat only. Cagentic will fall back to its text tool
-    protocol and the experience will be poor.
+  - `llama3.2` — ~2 GB. Fine for chat, shaky with tools.
+
+  A model without native tool calling, Gemma 3 for one, is shown how to write its
+  calls down and can use tools as well, less reliably.
 
 ```bash
 ollama pull qwen3-coder:30b

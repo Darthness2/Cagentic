@@ -563,7 +563,7 @@ def render_event(event: Message, rs: _RenderState) -> None:
 
     # Any event that prints something else closes the in-place tool run —
     # the next same-name tool can no longer reach the line above with \r↑.
-    if k not in ("tool_call", "tool_result", "user", "context"):  # these print nothing
+    if k not in ("writing", "tool_call", "tool_result", "user", "context"):  # these print nothing
         rs.run = None
 
     if streams:
@@ -596,6 +596,8 @@ def render_event(event: Message, rs: _RenderState) -> None:
             rs.streamed_visible = False
             if d["text"].strip():
                 ui.assistant(d["text"])
+    elif k == "writing":
+        pass  # the engine's own line says it, for as long as it takes
     elif k == "tool_call":
         # Nothing is printed yet: how it went decides what the line looks like.
         rs.pending_tool_calls[d.get("id", "")] = d

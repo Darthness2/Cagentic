@@ -270,7 +270,7 @@ def test_a_4k_model_can_still_hold_a_conversation(tmp_path, monkeypatch):
     list(engine.submit_message("hello"))
     assert engine.client.request["tools"] == []
     prompt = engine.client.request["messages"][0]["content"]
-    assert "Tools you have:" not in prompt and "TEXT TOOL PROTOCOL" not in prompt
+    assert "Tools you have:" not in prompt and "HOW YOU USE A TOOL" not in prompt
     usage = engine.context_usage()
     assert usage["used"] < 4096 * 0.4
     for i in range(12):
@@ -372,7 +372,7 @@ def test_a_helper_without_tool_calls_hears_what_its_tools_take(helped):
     assert asked["tools"] == []
     system = asked["messages"][0]["content"]
     assert "- read_file(path, start_line?, end_line?): Read a file" in system
-    assert '<tool>{"name":"TOOL_NAME","arguments":{...}}</tool>' in system
+    assert '<tool>{"name": "read_file", "arguments": {"path": "notes.txt"}}</tool>' in system
 
 
 def test_a_helper_that_is_lost_comes_to_an_end_with_what_it_has(helped, monkeypatch):

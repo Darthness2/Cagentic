@@ -159,6 +159,8 @@ _OPENS_THOUGHTS = re.compile(
     r"(?:\{\{-?\s*end\s*-?\}\}\s*|\{%-?\s*endif\s*-?%\}\s*)*$"
 )
 _WRITES_THOUGHTS = re.compile(r"<think>\s*\{\{-?\s*\.Thinking\s*-?\}\}\s*</think>")
+# Any chat template that knows thoughts, also where Ollama doesn't list "thinking" (Gemma 4).
+_KNOWS_THOUGHTS = re.compile(r"think|thought|reasoning", re.IGNORECASE)
 _NO_THOUGHTS = {"role": "assistant", "content": "", "thinking": "\n\n"}
 # What `_skips_thoughts` said, by server and file.
 _SKIPS_THOUGHTS: dict[tuple[str, str], bool | None] = {}
@@ -829,6 +831,10 @@ class ToolsUnsupportedError(OllamaError):
 
 
 class OllamaClient:
+    # Ollama reads a model's tool calls for us and hands on each as a whole. While one is written,
+    # for a file that is a minute or more, nothing arrives. The other services say what is coming.
+    silent_calls = True
+
     def __init__(
         self,
         host: str = "http://localhost:11434",
@@ -882,9 +888,9 @@ class OllamaClient:
         self.load_options = dict(load_options or {})
         self.think = think
         self._alone = False  # see for_one_request
-        # Models that answered a `think` request with a 400. Asking again every turn would be a
-        # wasted round trip, so a refusal is remembered for the life of the client.
-        self._no_thinking: set[str] = set()
+        # Models that answered this `think` with a 400. Asking again every turn would be a wasted
+        # round trip, so a refusal is remembered for the life of the client.
+        self._refused_think: set[tuple[str, bool]] = set()
 
     @property
     def host(self) -> str:
@@ -1004,8 +1010,10 @@ class OllamaClient:
             # Ollama's own way is to cut the start off, instructions first, and to say nothing.
             # That is left to it where the instructions alone hardly fit.
             payload.setdefault("truncate", False)
-        if facts["can"] is not None and "thinking" not in facts["can"]:
-            payload.pop("think", None)
+        # It refuses only the yes. Gemma 4 from Hugging Face isn't listed as thinking and thinks
+        # unless it is told not to: with thinking off it went on, and its chats got no name.
+        if payload.get("think") and facts["can"] is not None and "thinking" not in facts["can"]:
+            del payload["think"]
         if payload.get("think") is False:
             self._without_thoughts(payload)
 
@@ -1626,7 +1634,7 @@ class OllamaClient:
             out["vision"] = "vision" in data["capabilities"]
             if _skips_thoughts(data) is False:
                 out["thinks"] = "always"
-            elif "thinking" not in data["capabilities"]:
+            elif not _KNOWS_THOUGHTS.search(f"{data['capabilities']} {data.get('template')}"):
                 out["thinks"] = "never"
         for line in str(data.get("parameters") or "").splitlines():
             name, _, raw = line.strip().partition(" ")
@@ -1716,7 +1724,7 @@ class OllamaClient:
             payload["tools"] = tools
         if options:
             payload["options"] = options
-        if think is None and self.think is False and model not in self._no_thinking:
+        if think is None and self.think is False and (model, False) not in self._refused_think:
             think = False
         if think is not None:
             payload["think"] = think
@@ -1742,7 +1750,7 @@ class OllamaClient:
             if r.status_code == 400 and think is not None and _looks_like_think_error(body):
                 # A model with no reasoning switch can refuse the field itself.
                 # Remembered, or a saved "thinking off" would be added right back.
-                self._no_thinking.add(model)
+                self._refused_think.add((model, think))
                 return self.chat(model, messages, tools, options)
             raise self._failed(r.status_code, body, model)
         try:
@@ -1823,9 +1831,10 @@ class OllamaClient:
         # "Thinking off" has to be said out loud: a reasoning model reasons when the field is
         # merely left out. An explicit think=False from the caller is the retry after a refusal,
         # and that one does leave it out.
-        wants_thinking = think is not False and model not in self._no_thinking
-        if wants_thinking:
-            payload["think"] = wanted is not False
+        wanted = wanted is not False
+        asks = think is not False and (model, wanted) not in self._refused_think
+        if asks:
+            payload["think"] = wanted
         self._apply_keep_alive(payload)
         began = answering = False
         try:
@@ -1845,9 +1854,9 @@ class OllamaClient:
                     body = r.text[:3000]
                     if r.status_code == 400 and tools and _looks_like_tools_error(body):
                         raise ToolsUnsupportedError(body)
-                    if r.status_code == 400 and wants_thinking and _looks_like_think_error(body):
+                    if r.status_code == 400 and asks and _looks_like_think_error(body):
                         # Remember, then let the caller retry without it.
-                        self._no_thinking.add(model)
+                        self._refused_think.add((model, wanted))
                         raise _ThinkingUnsupported(body)
                     raise self._failed(r.status_code, body, model)
                 began = True

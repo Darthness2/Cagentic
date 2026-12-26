@@ -946,7 +946,7 @@ function addThinking(row,text,ms){
 }
 function liveThinking(d){
   let text=d.text||'';
-  const old=live.row&&thinkBoxOf(live.row), more=!!(old&&(old._from||d.reclaim));
+  const old=live.row&&thinkBoxOf(live.row), more=!!(old&&(old._from||old===live.paused||d.reclaim));
   // Each step's thoughts are a paragraph of their own, without the blank lines models wrap
   // them in: those were on screen while it streamed and gone in the saved chat.
   if(!more) text=text.replace(/^\s+/,'');
@@ -966,13 +966,15 @@ function liveThinking(d){
     if(!partsBelow(box)){ box.classList.add('live'); clearThinking(); }
     else showStatus('thinking');
   }
-  addThinking(row,text,d.ms);
+  addThinking(row,text,d.ms); box._last=clock(); quietSoon();
 }
 function partsBelow(box){ return [...box.parentElement.children].slice([...box.parentElement.children].indexOf(box)+1).some(el=>!el.matches('.thinking-row,.msg-actions')); }
-function finishThinking(){
+function finishThinking(goesOn){
   const box=live.thinkBox; live.thinkBox=null; if(!box||!box._from) return;
-  box._ended=clock(); box._ms+=Math.max(1,box._ended-box._from); box._from=0;
-  box._said=box._said.trimEnd(); paintThoughts(box);
+  const now=clock(); box._ended=callsAreSilent()&&now-box._last>QUIET_MS?box._last:now;
+  box._ms+=Math.max(1,box._ended-box._from); box._from=0;
+  if(!goesOn) box._said=box._said.trimEnd();
+  paintThoughts(box);
   box.classList.remove('live'); labelThinkBox(box);
 }
 // The plan of a reply, above the text it came with. One per reply, like the gateway's: a model
@@ -2990,14 +2992,15 @@ async function notSent(shown,text,presentation,why){
 // ---- LIVE TURN --------------------------------------------------------------
 // The reply being drawn. `toolRows` holds its rows by call id; `planned` is set once the plan is
 // final; `seen` counts its events, and the first `old` of them were there before this page was.
-// `sending`: the message is on its way, and the gateway hasn't said yet that it has it.
-const newLive=()=>({chat:'',id:'',sending:false,stopping:false,began:0,old:0,seen:0,row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,tokensIn:0,tokensOut:0});
+// `sending`: the message is on its way, and the gateway hasn't said yet that it has it. `writing`
+// and `quiet`: see `quietSoon`.
+const newLive=()=>({chat:'',id:'',writing:null,quiet:0,word:0,paused:null,sending:false,stopping:false,began:0,old:0,seen:0,row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,tokensIn:0,tokensOut:0});
 let live=newLive();
 let _liveRenderFrame=0;
 let _liveLastPaint=0;
 function resetLive(){
   if(_liveRenderFrame) clearTimeout(_liveRenderFrame);
-  _liveRenderFrame=0;
+  _liveRenderFrame=0; clearTimeout(live.quiet);
   live=newLive();
 }
 function ensureLiveAssistant(){
@@ -3083,6 +3086,7 @@ function paintLiveBody(final){
   if(drawing){ wait.what=/"(?:panel|type)"\s*:\s*"(?:bar|column|line|area|pie|donut|chart)/.test(live.raw.slice(card))?'Drawing a chart':'Making a card'; if(wait.phase!=='card') showStatus('card'); }
   else if(blocks.length) clearThinking();
   live.body.classList.toggle('cursor',!drawing); scrollDown();
+  if(!final&&!drawing) quietSoon();
 }
 // Re-parsing and re-inserting the whole answer at 60fps is both wasteful and
 // uneven on a long reply — a frame that overruns its budget lands the next one
@@ -3167,6 +3171,7 @@ function waitLabel(){
   if(wait.phase==='line') return 'Waiting for the reply in \u201c'+plainTitle((state.chats.find(c=>c.id===wait.chat.id)||wait.chat).title)+'\u201d';
   if(wait.phase==='pause') return 'Trying again';
   if(wait.phase==='card') return wait.what;
+  if(wait.phase==='writing') return live.writing?live.writing.doing:'Writing';
   return 'Thinking';
 }
 function toolNow(){ return [...live.toolRows.values()].find(row=>row.classList.contains('pending')&&!row._asking); }
@@ -3174,6 +3179,7 @@ function waitHint(seconds){
   if(wait.phase==='loading'&&wait.waitsFor==='silent') return 'It is open but doesn’t react. If it stays like this, quit Ollama and start it again.';
   if(wait.phase==='line'&&seconds>=4) return 'Models on this computer answer one chat after the other.';
   if(wait.phase==='pause') return wait.why;
+  if(wait.phase==='writing'&&!live.writing&&seconds>=8) return 'If it’s writing a file, you’ll see it when it’s done.';
   if(wait.phase==='loading'&&seconds>=4) return firstLoad(wait.spec)?'The first time takes a few minutes.'
     :seconds>=60&&!usualLoadTime(wait.spec)?'Large models can take a few minutes.':'The next messages won’t wait for this.';
   if(wait.phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
@@ -3196,7 +3202,8 @@ function paintWait(){
   row.querySelector('.thinking-timer').textContent=left?'in '+fmtSeconds(left*1000):seconds<1?'':fmtSeconds(Math.floor(seconds)*1000)+(usual>seconds?' of about '+fmtSeconds(usual*1000):'');
   // What a step is about: "Running a command", then the command.
   const tool=wait.phase==='tool'&&toolNow(), about=row.querySelector('.thinking-about'), at=row.querySelector('.thinking-at');
-  const what=tool&&tool.querySelector('.tsum')?.textContent||'', step=tool&&tool._at?'\u00b7 '+tool._at:'';
+  const call=wait.phase==='writing'&&live.writing, lines=call&&call.lines>4?call.lines.toLocaleString(UI_LANG)+' lines':'';
+  const what=tool&&tool.querySelector('.tsum')?.textContent||call&&call.summary||'', far=tool&&tool._at||lines, step=far?'\u00b7 '+far:'';
   if(about.textContent!==what) about.textContent=what;
   if(at.textContent!==step) at.textContent=step;
   const hint=row.querySelector('.thinking-hint'), more=waitHint(seconds);
@@ -3210,7 +3217,7 @@ function setWaitPhase(phase,since){
 }
 // What the last look at the engines says about the model being waited for.
 function syncWait(){
-  if(!wait.phase||/^(?:thinking|tool|card)$/.test(wait.phase)||wait.told) return;
+  if(!wait.phase||/^(?:thinking|tool|card|writing)$/.test(wait.phase)||wait.told) return;
   const row=memRow(wait.spec);
   if(row&&row.state==='loaded') setWaitPhase('reading');
   else if(memCan(wait.spec)&&mem.known) setWaitPhase('loading',memSince(wait.spec));
@@ -3249,7 +3256,25 @@ function statusLine(){
   }
   keepThinkingLast(); clearInterval(wait.timer); wait.timer=setInterval(paintWait,250);
 }
-function showStatus(phase){ statusLine(); wait.again=true; setWaitPhase(phase); scrollDown(); }
+function showStatus(phase,since){ statusLine(); wait.again=true; setWaitPhase(phase,since); scrollDown(); }
+// None of a tool call can be read while a model writes it, and a whole file takes it a minute or
+// more: there was one sentence with a dot behind it, or "Thinking 12s" that didn't count on, as if
+// it were stuck. Magnitude and the services say what is coming (`live.writing`). Ollama says
+// nothing until it is complete, so there a silence means that.
+const QUIET_MS=3000;
+function callsAreSilent(){ const spec=modelNamed(); return !!spec&&!isCloudModel(spec)&&!isBig(spec); }
+function quietSoon(){
+  clearTimeout(live.quiet); if(!live.writing&&!callsAreSilent()&&live.thinkBox) return;
+  // Not at every breath of a model that takes seconds for a word.
+  const from=clock(), mine=live, slow=Math.min(5000,from-(live.word||from)); live.word=from;
+  live.quiet=setTimeout(()=>{
+    if(mine!==live||!state.busy||!(live.writing||live.thinkBox||live.body&&!live.thinking)) return;
+    if(live.thinkBox){ live.paused=live.thinkBox; finishThinking(true); }
+    if(live.body) live.body.classList.remove('cursor');
+    // A service that would have said so has gone back to thinking.
+    showStatus(live.writing||callsAreSilent()?'writing':'thinking',from);
+  },live.writing?600:Math.max(QUIET_MS,slow*3));
+}
 function showThinking(again){
   statusLine(); scrollDown();
   const spec=modelNamed(), row=memRow(spec);
@@ -3314,7 +3339,8 @@ function handle(ev){
   // Every step of a turn starts with one. After a tool has run, a local model reads the result for
   // seconds or minutes, and the screen showed nothing at all.
   if(k==='context'&&state.busy&&live.row&&wait.phase!=='thinking') showThinking(true);
-  if(k!=='thinking'&&k!=='chat_titled') finishThinking();
+  if(k!=='thinking'&&k!=='chat_titled'){ finishThinking(); live.paused=null; }
+  if(k!=='writing'&&k!=='chat_titled'){ live.writing=null; clearTimeout(live.quiet); if(k!=='delta'&&k!=='thinking') live.word=0; }
   if(live.retrying&&!['info','warn','error','compact','chat_titled'].includes(k)) dropStep();
   if(k==='user'){
     if(d.id&&live.userRow) live.userRow._id=d.id;
@@ -3336,6 +3362,9 @@ function handle(ev){
     liveThinking(d);
   } else if(k==='plan'){
     addPlanBlock(d.steps||[],true);
+  } else if(k==='writing'){
+    // Shown when it takes longer than a blink: most calls are one line.
+    const first=!live.writing; live.writing=d; if(first&&wait.phase!=='writing') quietSoon();
   } else if(k==='tool_call'){
     // Text still open here was the call itself, written out by a model without tool support:
     // anything meant for the reader has arrived as `assistant` by now.
@@ -5090,7 +5119,7 @@ function memFound(){
 // then for the header, so that it notices Ollama stopping or a model timing out by itself.
 function memEvery(){
   if(mem.failed) return document.hidden?20000:Math.min(5000,mem.failed*1000);
-  if(mem.stale||memPending()||mem.ollama==='starting'||(wait.phase&&wait.phase!=='thinking')) return 1000;
+  if(mem.stale||memPending()||mem.ollama==='starting'||(wait.phase&&!/^(?:thinking|writing)$/.test(wait.phase))) return 1000;
   if(document.hidden) return 120000;  // coming back asks at once, see lookAtModels
   // When a model's time is up it goes by itself, and it was "in memory and ready" for 20 s more.
   const goes=[...mem.rows.values()].filter(r=>r.state==='loaded'&&r.expires_in>0).map(r=>r.expires_in*1000+1500);

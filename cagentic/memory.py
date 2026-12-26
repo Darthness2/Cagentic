@@ -233,6 +233,12 @@ _NEGATIONS = frozenset(
     "no not never longer without don doesn didn isn aren wasn won can cannot stopped "
     "nicht kein keine keinen nie pas jamais nunca non degil yok artik".split()
 )
+# "Nothing yet", which a small model saved in answer to "hi", because its instructions said so where
+# the memories will stand.
+_SAYS_NOTHING = frozenset(
+    "nothing none no not any yet n na null empty unknown so far new saved known "
+    "info information fact facts memory memories".split()
+)
 
 
 def words(text: str) -> list[str]:
@@ -253,6 +259,10 @@ def words(text: str) -> list[str]:
 def content_words(text: str) -> set[str]:
     """The words that say what a sentence is about."""
     return {w for w in words(text) if w not in _STOPWORDS}
+
+
+def says_nothing(text: str) -> bool:
+    return not content_words(text) - _SAYS_NOTHING
 
 
 def similarity(a: str, b: str) -> float:
@@ -297,6 +307,8 @@ def _clean_text(text: object) -> str:
             "that looks like a password, key, or account number. Secrets are never "
             "saved to memory, because memory goes into every future prompt."
         )
+    if says_nothing(cleaned):
+        raise MemoryRefused("there is nothing to remember in that")
     return cleaned
 
 
@@ -546,8 +558,8 @@ def prompt_section(
     if not items:
         return (
             f"\n\n=== WHAT YOU REMEMBER ABOUT {who.upper()} ===\n"
-            f"Nothing yet. This is a fresh start: save durable facts with the `memory`\n"
-            f"tool as you learn them.\n"
+            f"You have no memories of {who} so far. When {who} tells you something about\n"
+            f"themselves that will still matter in a later chat, save it with the `memory` tool.\n"
         )
     kept: list[Memory] = []
     used = len(header)
