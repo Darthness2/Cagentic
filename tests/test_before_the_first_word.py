@@ -1089,17 +1089,17 @@ def test_the_newest_chat_is_the_one_that_is_read(gw, ollama) -> None:
 class Routine:
     """One that is due, run on the monitor's thread."""
 
-    def __init__(self, gw: Gateway) -> None:
+    def __init__(self, gw: Gateway, asked: bool = True) -> None:
         self.said: str | None = None
         self.error = ""
-        self.thread = threading.Thread(target=self._run, args=(gw,), daemon=True)
+        self.thread = threading.Thread(target=self._run, args=(gw, asked), daemon=True)
         self.thread.start()
 
-    def _run(self, gw: Gateway) -> None:
+    def _run(self, gw: Gateway, asked: bool) -> None:
         try:
-            # Asked for by hand, so it doesn't wait for minutes of silence after a message.
-            routine = {"id": "u1", "name": "Morning", "prompt": "ERRAND: plan my day", "asked": 1.0}
-            self.said = gw._run_proactive_routine(routine)
+            # Asked for by hand, it doesn't wait for minutes of silence after a message.
+            routine = {"id": "u1", "name": "Morning", "prompt": "ERRAND: plan my day"}
+            self.said = gw._run_proactive_routine({**routine, "asked": asked})
         except Exception as exc:
             self.error = str(exc)
 
@@ -1138,13 +1138,13 @@ def test_loading_the_model_a_routine_is_loading_ends_neither(gw, ollama) -> None
 
 def test_a_routine_pushes_no_other_model_out(gw, ollama, monkeypatch) -> None:
     ollama.loaded = {"small": 8192}  # somebody uses it, here or in another program
-    routine = Routine(gw)
+    routine = Routine(gw, asked=False)
     assert routine.ends_within(5)
     assert routine.said is None and not routine.error  # it is due again in a minute
     assert ollama.loaded == {"small": 8192}
 
     monkeypatch.setattr(gateway_module, "ROUTINE_PATIENCE", 0)
-    late = Routine(gw)
+    late = Routine(gw, asked=False)
     assert late.ends_within(5)
     assert late.error == "Small stayed in memory, so Big wasn't loaded for it."
 
@@ -1152,6 +1152,14 @@ def test_a_routine_pushes_no_other_model_out(gw, ollama, monkeypatch) -> None:
     free = Routine(gw)
     assert free.ends_within(5)
     assert free.said == "All done."
+
+
+def test_run_now_waits_for_no_model_to_leave(gw, ollama) -> None:
+    # "Starting…" stood there for up to two hours, as long as any other model was in memory.
+    ollama.loaded = {"small": 8192}
+    routine = Routine(gw)
+    assert routine.ends_within(5)
+    assert routine.said == "All done." and ollama.loads == ["big"]
 
 
 def test_a_message_goes_before_a_routine(gw, ollama) -> None:

@@ -335,7 +335,7 @@ def test_a_model_that_is_gone_is_told_at_once(monkeypatch):
 def test_a_missing_model_has_its_name_from_the_lists(gateway, monkeypatch):
     # '"qwen3:14b" isn't installed' stood in Settings and in the notice, for "Qwen3 14B".
     spec = "hf.co/unsloth/Qwen3-14B-GGUF:Q4_K_M"
-    told = f"\"{spec}\" isn't installed. Download it under Models, or pick another one."
+    told = f'"{spec}" isn\'t installed. Download it under Models, or pick another one.'
 
     def run(*_args, **_kwargs):
         raise routine_agent.RoutineFailed(told, "not_installed")

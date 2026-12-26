@@ -3484,7 +3484,9 @@ class Gateway:
                 self._routine_call = call
                 try:
                     if self._runs_here(worker):
-                        if not self._routine_may_load(self._routine_id, spec):
+                        # "Run now" is the person's own word, as a message to that model is.
+                        asked = routine.get("asked")
+                        if not asked and not self._routine_may_load(self._routine_id, spec):
                             return None
                         self._bring_in_model(worker, lambda *_: None, call)
                     if not call.ended:
