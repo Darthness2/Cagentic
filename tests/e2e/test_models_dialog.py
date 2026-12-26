@@ -1311,6 +1311,27 @@ def test_a_model_that_the_library_does_not_list_is_said_to_be_missing(dialog: Di
     )
 
 
+def test_the_library_offers_the_file_of_a_model_that_runs_well(dialog: Dialog) -> None:
+    """One model was "Runs well" for this computer and "Runs slowly" in the library, by two files."""
+    page, expect = dialog.page, sync_api.expect
+    theirs = "magnitude:hf:unsloth/Big-95B-A7B-GGUF/Big-95B-A7B-UD-Q4_K_XL.gguf"
+    family = {**FAMILIES[1], "sizes": ["95b-a7b"], "about": {"95b-a7b": 58 * GB}, "best": ""}
+    family["fits"] = {"95b-a7b": "slow"}
+    family["better"] = {"95b-a7b": {"model": theirs, "size": 53 * GB, "fit": "good"}}
+    dialog.says[LIBRARY] = {"results": [family]}
+    dialog.open("Lib")
+    row = page.locator("#mbList [role=option]")
+    expect(row).to_contain_text("Runs well")
+    row.click()
+    sizes = page.locator("#mbQuants .mb-quant")
+    expect(sizes).to_have_count(2)
+    for text in ("Recommended for this computer", "95B-A7B from unsloth", "Runs well", "53 GB"):
+        expect(sizes.nth(0)).to_contain_text(text)
+    for text in ("95B-A7B", "Runs slowly", "about 58 GB"):
+        expect(sizes.nth(1)).to_contain_text(text)
+    assert sizes.nth(0).locator("[data-pull]").get_attribute("data-pull") == theirs
+
+
 def test_the_installed_filter_takes_words_in_any_order_and_links(dialog: Dialog) -> None:
     """ "gemma 4b" found nothing with gemma3:4b in the list, though the model menu finds it."""
     here = [model("gemma3:4b", params="4.3B"), model("hf.co/acme/Tiny-GGUF:Q8_0", quant="Q8_0")]

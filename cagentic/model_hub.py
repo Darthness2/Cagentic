@@ -2321,6 +2321,10 @@ def _name_parts(name: str) -> tuple[list[str], str]:
     return [word for word in words if word], size
 
 
+# What the makers of a model call it on Hugging Face, and everybody else.
+_BETTER_KNOWN_AS = {"nemochonknano": "mistral5nano"}
+
+
 def identity(name: str) -> tuple[str, str]:
     """A model's family and size, whoever packed it and whichever engine has it.
 
@@ -2329,7 +2333,8 @@ def identity(name: str) -> tuple[str, str]:
     doesn't tell it. A changed model ("…-abliterated") is a family of its own.
     """
     words, size = _name_parts(name)
-    return "".join(words), size
+    family = "".join(words)
+    return _BETTER_KNOWN_AS.get(family, family), size
 
 
 def which_model(name: str, size: int = 0) -> str:

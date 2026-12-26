@@ -200,6 +200,22 @@ def big_picks(
     return picks[:limit]
 
 
+def runs_better(model: str, hw: hardware.Hardware, context: int) -> dict | None:
+    """A file of a model that runs well here, for one that is slow as Ollama's library has it.
+
+    *model* is what `model_hub.which_model` calls it. Mistral 5 Nano was "Runs well, about 53.4 GB"
+    on the first tab and "Runs slowly, about 58 GB" in the library: two files of one model, which
+    nobody could know.
+    """
+    for m in _BIG:
+        if model_hub.which_model(PREFIX + m["id"]) == model:
+            about: dict[str, Any] = {"name": m["name"], "architecture": "moe", "context": context}
+            verdict = hardware.verdict(hw, m["size"], **about)
+            if verdict["fit"] == "good":
+                return {"model": PREFIX + m["id"], "size": m["size"], **verdict}
+    return None
+
+
 # --------------------------------------------------------------- the list ----
 
 

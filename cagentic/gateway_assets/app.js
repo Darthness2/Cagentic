@@ -8753,14 +8753,16 @@ function mbRenderLibraryList(){
   const whole=exact?'':' If you know its exact name at Ollama, type that.';
   const direct=exact?'<div class="mb-direct" data-row="'+esc(name)+'"><span class="mb-direct-text"><span>Download by its exact name</span><code>'+esc(name)+'</code></span>'+mbActionButton(name,{primary:true})+'</div>':'';
   const rows=mb.results.map((m,i)=>{
+    // Where Ollama's own file is slow here, another one of the same model may not be.
+    const better=m.better||{}, fitOf=s=>better[s]?'good':(m.fits||{})[s], best=m.best||m.sizes.filter(s=>better[s]).pop();
     const sizes=m.sizes.map(s=>s.toUpperCase()), fits=Object.values(m.fits||{});
     // The size that was typed is what the row answers for: "gpt-oss 120b" was told "20B runs well",
     // and "gemma 27b" that it is installed, because the 4B was.
-    const own=mbKey(m.name+(m.asked?':'+m.asked:'')), rest=m.asked?'-':':', judged=m.asked&&sizes.length>1?m.fits[m.asked]:'';
-    return mbRow({i,raw:m.name,title:modelParts(m.name).title,desc:m.desc,on:mb.selected===m.name,have:here.some(n=>(n===own||n.startsWith(own+rest))&&!(mbInstalledRow(n)||{}).remote)||Object.entries(m.identities||{}).some(([s,is])=>(!m.asked||s===m.asked)&&mbMine(is)),
+    const own=mbKey(m.name+(m.asked?':'+m.asked:'')), rest=m.asked?'-':':', judged=m.asked&&sizes.length>1?fitOf(m.asked):'';
+    return mbRow({i,raw:m.name,title:modelParts(m.name).title,desc:m.desc,on:mb.selected===m.name,have:here.some(n=>(n===own||n.startsWith(own+rest))&&!(mbInstalledRow(n)||{}).remote)||Object.values(better).some(b=>here.includes(mbKey(b.model)))||Object.entries(m.identities||{}).some(([s,is])=>(!m.asked||s===m.asked)&&mbMine(is)),
       line:[sizes.length>1?sizes[0]+' to '+sizes[sizes.length-1]:sizes[0]||'',...mbCaps((m.caps||[]).filter(c=>c==='vision'||c==='embedding'))],
       side:FIT[judged]?'<span class="mb-fit mb-fit-'+judged+'" title="'+esc((m.fit_notes||{})[m.asked]||FIT[judged][1])+'"><i aria-hidden="true"></i>'+esc(m.asked.toUpperCase())+' '+(judged==='no'?'is too big':FIT[judged][0].toLowerCase())+'</span>'
-        :m.best?'<span class="mb-fit mb-fit-good" title="The largest size that runs well on this computer"><i aria-hidden="true"></i>'+(sizes.length>1?esc(m.best.toUpperCase())+' runs well':'Runs well')+'</span>':mbFit(fits.includes('slow')?'slow':fits.length&&fits.every(f=>f==='no')?'no':'')});
+        :best?'<span class="mb-fit mb-fit-good" title="The largest size that runs well on this computer"><i aria-hidden="true"></i>'+(sizes.length>1?esc(best.toUpperCase())+' runs well':'Runs well')+'</span>':mbFit(fits.includes('slow')?'slow':fits.length&&fits.every(f=>f==='no')?'no':'')});
   }).join('');
   const others=close?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-info"/></svg><span>“'+esc(asked.hub||asked.name||asked.words)+'” isn’t in this list of Ollama’s best known models. These come closest.'+whole+'</span><button class="mb-btn" type="button" data-hub>Search Hugging Face</button></div>':'';
   mbDraw(list,direct+others+(rows||mbEmpty('Not in this list','The list has Ollama’s best known models. Hugging Face has many more.'+whole,
@@ -8786,10 +8788,12 @@ function mbOpenFamily(m,byKey,want){
 function mbRenderFamily(){
   const m=mb.results.find(r=>r.name===mb.selected), box=$('#mbQuants'); if(!m||!box) return;
   const sizes=m.sizes.length?m.sizes:[''];
-  mbRenderChoices(box,sizes.map(s=>{
+  mbRenderChoices(box,sizes.flatMap(s=>{
     const model=s?m.name+':'+s:m.name, mine=mbInstalledSet().has(mbKey(model))?null:mbMine((m.identities||{})[s]);
-    return {name:s?s.toUpperCase():'Standard',best:!!s&&s===m.best,wanted:!!s&&s===mb.want,
-      ...(mine?{model:mine.name,size:mine.size,fit:mine.fit,from:mbFrom(mine)}:{model,size:(m.about||{})[s],about:true,fit:(m.fits||{})[s]})};
+    const row={name:s?s.toUpperCase():'Standard',best:!!s&&s===m.best,wanted:!!s&&s===mb.want}, better=(m.better||{})[s];
+    if(mine) return {...row,model:mine.name,size:mine.size,fit:mine.fit,from:mbFrom(mine)};
+    const its={...row,model,size:(m.about||{})[s],about:true,fit:(m.fits||{})[s]};
+    return better?[{...better,name:row.name+' from '+mbFrom({name:better.model}),note:better.fit_note,best:!m.best,wanted:row.wanted},{...its,wanted:false}]:its;
   }),
     {sizes:'Bigger models answer better, but more slowly.'});
 }

@@ -4292,7 +4292,15 @@ class Gateway:
         }
 
     def library_search(self, query: str) -> dict:
-        return {"results": model_hub.search_library(query, *self._computer())}
+        """The library families for *query*. `better` has, by size, another file of the model that
+        runs well here where the library's own doesn't."""
+        hw, context = self._computer()
+        rows = model_hub.search_library(query, hw, context)
+        for row in rows:
+            slow = [size for size, fit in row["fits"].items() if fit in ("slow", "no")]
+            found = {s: local_models.runs_better(row["identities"][s], hw, context) for s in slow}
+            row["better"] = {size: better for size, better in found.items() if better}
+        return {"results": rows}
 
     def _memory_unused(self, besides: str = "") -> bool:
         """Whether nothing but *besides* is in memory or on its way there, in either engine, and
