@@ -4285,9 +4285,8 @@ function adoptModel(spec,since=mm.changes){
 }
 // The gateway's settings, as a request sent at *since* got them.
 function adoptSettings(settings,since){
-  const model=state.settings&&state.settings.model;
-  state.settings={...settings,model:model===undefined?settings.model:model};
-  if(mm.catalog&&settings.effort) mm.catalog.effort=settings.effort;
+  const {model=settings.model,effort}=state.settings||{};
+  state.settings={...settings,model,effort:since===mm.changes?settings.effort:effort};
   adoptModel(settings.model,since);
 }
 async function boot(){
@@ -4401,7 +4400,7 @@ window.addEventListener('focus',()=>setTimeout(catchUp,300));
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,wish:'',chosenAt:-1e9,why:''};
+const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,wish:'',effort:'',chosenAt:-1e9,why:''};
 const MM_GROUPS=[['local','On this computer'],['openai','OpenAI'],['anthropic','Anthropic']];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -4409,7 +4408,7 @@ function fallbackCatalog(){
     const p=/^(openai|anthropic):/.exec(m);
     by[p?p[1]:'local'].push({spec:m,name:modelTitle(m),owner:modelParts(m).owner,source:'',size:0,params:'',quant:''});
   });
-  return {active:state.settings.model,effort:state.settings.effort||'',local_available:true,
+  return {active:state.settings.model,local_available:true,
     groups:MM_GROUPS.filter(g=>by[g[0]].length).map(g=>({id:g[0],label:g[1],models:by[g[0]]}))};
 }
 // Ollama lists its cloud models with the rest, but they aren't "On this computer".
@@ -4426,7 +4425,7 @@ async function loadModelCatalog(){
     const c=await api('/api/models/catalog');
     if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
     c.groups=cloudApart(c.groups); mm.catalog=c;
-    state.settings.effort=c.effort||state.settings.effort;
+    if(since===mm.changes) state.settings.effort=c.effort||state.settings.effort;
     adoptModel(c.active,since); setModelBadge(state.settings.model); refreshModelMenu(); stFillModels(); drawFirstModel();
   }catch(e){}
 }
@@ -4821,7 +4820,7 @@ function renderModelMenu(){
   modelMenuMark(query||current<0?0:current,true);
   const cloud=catalog.groups.some(g=>g.id==='openai'||g.id==='anthropic');
   $('#mmProviders').textContent=cloud?'Cloud models':'Use ChatGPT or Claude';
-  stSetRadio($('#mmEffort'),catalog.effort||state.settings.effort||'');
+  stSetRadio($('#mmEffort'),state.settings.effort||'');
 }
 function modelMenuMark(i,scroll){
   if(!mm.rows.length){ mm.at=-1; $('#mmSearch').removeAttribute('aria-activedescendant'); return; }
@@ -4891,13 +4890,19 @@ async function switchModel(m){
   if(r&&r.error) toast(r.error.message||'The model could not be switched.',true);
   else if(r&&then) then();
 }
+// As with a model, the last of several quick choices is the one that stands, and a list that was asked
+// for before it doesn't put the old one back (the menu asks for one each time it opens).
 async function setMenuEffort(level){
-  const group=$('#mmEffort'), before=(mm.catalog&&mm.catalog.effort)||state.settings.effort||'';
-  stSetRadio(group,level);
-  try{
-    const r=await api('/api/effort',{effort:level});
-    state.settings.effort=r.effort; if(mm.catalog) mm.catalog.effort=r.effort;
-  }catch(e){ stSetRadio(group,before); toast(e.message||'Effort could not be changed.',true); }
+  const first=!mm.effort; let is=state.settings.effort||'', sent, error;
+  const show=now=>{ mm.changes++; state.settings.effort=now; stSetRadio($('#mmEffort'),now); };
+  mm.effort=level; show(level);
+  if(!first) return;
+  do{
+    sent=mm.effort; error=null;
+    try{ is=(await api('/api/effort',{effort:sent})).effort; }catch(e){ error=e; }
+  }while(mm.effort!==sent);
+  mm.effort=''; show(is); loadModelCatalog();  // the list on its way was from before this, also about the model
+  if(error) toast(error.message||'Effort could not be changed.',true);
 }
 function toggleModelMenu(open){
   if(!state.bootReady) return;

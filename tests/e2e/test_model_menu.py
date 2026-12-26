@@ -877,3 +877,53 @@ def test_a_page_from_before_a_restart_offers_to_load_itself_again(gw, pg) -> Non
     expect(pg.locator("#gatewayStatusText")).to_have_text("")
     assert pg.input_value("#input") == "half a question"
     assert old != gw.token
+
+
+# -- two answers that cross --------------------------------------------------------------------
+
+
+def test_the_last_effort_pressed_is_the_one_that_stands(gw, pg) -> None:
+    # High, then Low a moment later: the answer to the first came last, and the page said High from
+    # then on while Low was what the next message got.
+    slowly(pg, "**/api/effort", 0.5)
+    pg.click("#modelSwitch")
+    pg.click("#mmEffort [data-effort=high]")
+    pg.click("#mmEffort [data-effort=low]")
+    pg.wait_for_timeout(1000)
+
+    chosen = pg.locator("#mmEffort [aria-checked=true]")
+    assert gw.agent.state.effort == "low"
+    assert pg.evaluate("state.settings.effort") == "low"
+    expect(chosen).to_have_text("Low")
+    pg.keyboard.press("Escape")
+    slowly(pg, "**/api/models/catalog", 0.5)
+    pg.click("#modelSwitch")
+    expect(chosen).to_have_text("Low", timeout=200)  # drawn before the new list is there
+
+
+def test_a_list_asked_for_before_a_choice_does_not_undo_it(gw, pg) -> None:
+    # The menu asks for its list when it opens. Pressed before that came, High went back to Medium
+    # on the screen, for as long as the menu stayed open.
+    slowly(pg, "**/api/models/catalog", 0.7)
+    pg.click("#modelSwitch")
+    pg.click("#mmEffort [data-effort=high]")
+    pg.wait_for_timeout(1200)
+
+    assert gw.agent.state.effort == "high"
+    expect(pg.locator("#mmEffort [aria-checked=true]")).to_have_text("High", timeout=100)
+
+    # The same for the settings, asked for when Settings opens or a download ends.
+    slowly(pg, "**/api/settings", 0.7)
+    pg.evaluate("mbRefreshSettings()")
+    pg.click("#mmEffort [data-effort=low]")
+    pg.wait_for_timeout(1200)
+    assert pg.evaluate("state.settings.effort") == "low"
+
+
+def test_an_effort_that_was_refused_goes_back(gw, pg) -> None:
+    pg.route("**/api/effort", lambda route: route.fulfill(status=500, json={"error": "Not now."}))
+    pg.click("#modelSwitch")
+    pg.click("#mmEffort [data-effort=high]")
+
+    expect(pg.locator("#appToast.show")).to_contain_text("Not now.")
+    expect(pg.locator("#mmEffort [aria-checked=true]")).to_have_text("Medium")
