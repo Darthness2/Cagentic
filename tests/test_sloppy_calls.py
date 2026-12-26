@@ -231,7 +231,7 @@ def test_a_path_from_the_top_means_the_folder(ctx, monkeypatch):
     assert "outside" in dispatch("read_file", {"path": "/etc/hostname"}, ctx)
     # What `pwd` answers in Git Bash.
     monkeypatch.setattr(tools, "_WINDOWS", True)
-    assert tools._resolve("/c/Users/me/a.py", Path("/x")).as_posix().endswith("c:/Users/me/a.py")
+    assert tools._resolve("/c/Users/me/a.py", Path("/x")).as_posix().endswith("C:/Users/me/a.py")
 
 
 def test_numbers_that_belong_to_the_text_stay(ctx):

@@ -316,7 +316,7 @@ class TestOllamaLoadFailure(unittest.TestCase):
         # Saved with the reply and drawn when the chat is, notes and ending both: a failed reply is
         # no longer drawn again with the reason beside it.
         self.assertIn("addEnding(m.ending);", js)
-        self.assertIn("(m.notes||[]).forEach(n=>addNote(n.text,{once:true}));", js)
+        self.assertIn("(m.notes||[]).forEach(addTurnNote);", js)
 
 
 GLIMMER_BODY = (

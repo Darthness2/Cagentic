@@ -265,7 +265,7 @@ class TestHistoryParity(unittest.TestCase):
             "showAnswer(",
             "addToolRow(",
             "finishToolRow(",
-            "addNote(",
+            "addTurnNote",
             "addEnding(",
             "renderWidget(",
             "showQuestion(",
