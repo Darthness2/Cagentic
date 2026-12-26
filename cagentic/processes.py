@@ -257,6 +257,89 @@ def _born_on_windows(pid: int) -> str:
     return f"{times[0].dwHighDateTime}.{times[0].dwLowDateTime}"
 
 
+class _Family:
+    """Every program that came out of a command on Windows, also those without a parent.
+
+    `taskkill /T` goes from parent to child. In Git Bash a program takes the place of the shell that
+    started it, and that shell is gone: nothing leads from the command to its dev server. A job
+    object holds them all, whoever started them, and lets them run on when it is closed.
+    """
+
+    def __init__(self, proc: subprocess.Popen) -> None:
+        self._lock = threading.Lock()
+        self._job: Any = None
+        self._kernel32: Any = None
+        if sys.platform != "win32":
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        self._kernel32 = kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+        ]  # fmt: skip
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        ]  # fmt: skip
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._job = kernel32.CreateJobObjectW(None, None)
+        if not kernel32.AssignProcessToJobObject(self._job, int(getattr(proc, "_handle"))):
+            _log.info("no job for a command (Windows error %s)", ctypes.get_last_error())
+            self.close()
+
+    def running(self) -> list[int]:
+        """The command-line programs among them that haven't ended. The others have a window, like
+        the person's browser, which a server opened for its sign-in."""
+        import ctypes
+        from ctypes import wintypes
+
+        class Ids(ctypes.Structure):
+            _fields_ = [
+                ("assigned", wintypes.DWORD),
+                ("listed", wintypes.DWORD),
+                ("ids", ctypes.c_size_t * 1024),
+            ]
+
+        found = Ids()
+        with self._lock:
+            if self._job is None:
+                return []
+            # Fails when there are more than fit, with those that do.
+            self._kernel32.QueryInformationJobObject(
+                self._job, 3, ctypes.byref(found), ctypes.sizeof(found), None
+            )
+            return [pid for pid in found.ids[: found.listed] if self._has_no_window(pid)]
+
+    def _has_no_window(self, pid: int) -> bool:
+        import ctypes
+        from ctypes import wintypes
+
+        process = self._kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+        if not process:
+            return False
+        path, length = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
+        try:
+            self._kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(length))
+        finally:
+            self._kernel32.CloseHandle(process)
+        try:
+            with open(path.value, "rb") as program:
+                program.seek(0x3C)  # where an .exe says which kind it is
+                program.seek(int.from_bytes(program.read(4), "little") + 0x5C)
+                return program.read(2) == b"\x03\x00"
+        except (OSError, ValueError):
+            return False
+
+    def close(self) -> None:
+        with self._lock:
+            job, self._job = self._job, None
+            if job:
+                self._kernel32.CloseHandle(job)
+
+
 def end_left_behind(pid: int, started: str) -> None:
     """End a command, and everything it started, that ran on when Cagentic was killed. *started* is
     what `born` said of it."""
@@ -329,6 +412,7 @@ class Command:
             stderr=subprocess.PIPE,
             **own_group(),
         )
+        self._family = _Family(self.proc)
         self._out, self._err = Capture(), Capture()
         self._readers = [
             self._thread(self._read, self.proc.stdout, self._out),
@@ -367,6 +451,8 @@ class Command:
 
     def kill(self) -> None:
         kill_tree(self.proc)
+        for pid in self._family.running():
+            _end_tree(pid, lambda: None)
 
     def wait(
         self, timeout: float, stop: "Callable[[], bool] | None" = None
@@ -387,11 +473,13 @@ class Command:
                         self.proc.wait(min(left, 0.1))
                     except subprocess.TimeoutExpired:
                         pass
+            if ended:
+                self.kill()
         except BaseException:  # Ctrl-C at the terminal
             self.kill()
             raise
-        if ended:
-            self.kill()
+        finally:
+            self._family.close()
         settled = time.monotonic() + _GRACE
         for reader in self._readers:
             # Still open means something it started is keeping it open; let that be.

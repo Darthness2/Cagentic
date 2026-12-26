@@ -7,6 +7,7 @@ running, and a server started in the background outlived the app.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
@@ -326,6 +327,43 @@ def test_the_shell_tools_say_what_they_are_on_windows(monkeypatch) -> None:
     elsewhere = tools._cached_tool_schemas.__wrapped__(groups, False)[0]["function"]
     assert "persist" in elsewhere["description"]
     assert "session" in elsewhere["parameters"]["properties"], "changed for everybody"
+
+
+def _python_in(shell_command: str) -> str:
+    return shell_command.replace("PYTHON", f'"{sys.executable}"'.replace("\\", "/"))
+
+
+@WINDOWS
+def test_stop_ends_what_git_bash_has_started(tmp_path: Path) -> None:
+    """A program there takes the place of the shell that started it, so nothing led from the command
+    to its dev server, and the next one found the port taken."""
+    if not tools.windows_posix_shell():
+        pytest.skip("no Git Bash here")
+    (tmp_path / "server.py").write_text(
+        "import os, time\nopen('pid', 'w').write(str(os.getpid()))\ntime.sleep(90)"
+    )
+    args, _shell, variables = tools._shell_run_invocation(
+        _python_in("PYTHON server.py | cat; echo done")
+    )
+    env = {**processes.child_environment(), **variables}
+    running = processes.Command(args, cwd=tmp_path, env=env)
+    pid = 0
+    for _ in range(300):
+        with contextlib.suppress(OSError, ValueError):
+            pid = int((tmp_path / "pid").read_text())
+            break
+        time.sleep(0.1)
+    try:
+        assert processes.born(pid) and pid in running._family.running()
+    finally:
+        threading.Timer(0.5, running.kill).start()
+        running.wait(60)
+    for _ in range(100):
+        if not processes.born(pid):
+            break
+        time.sleep(0.1)
+    assert not processes.born(pid), "it still runs"
+    assert running._family.running() == []
 
 
 # ---------------------------------------------------------- in the background --
