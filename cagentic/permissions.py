@@ -38,6 +38,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -78,6 +79,8 @@ READ_ONLY: set[str] = {
     "note_get",
     "note_list",
     "note_search",
+    # Hands out the steps of a skill, a file read_file may read as well.
+    "skill",
     "reminder_list",
     "goal_list",
     "calendar_event_list",
@@ -176,8 +179,8 @@ def _self_managed_ok(name: str, args: dict, state: AppState) -> bool:
 # part of an address the conversation showed it before it was read.
 FETCH_TOOLS: frozenset[str] = frozenset({"web_fetch"})
 NOVEL_FETCH_NOTE = (
-    "The model wrote this address itself after reading something. "
-    "Check it doesn't carry anything private."
+    "This address is neither from you nor from a page in this chat: the model put it together "
+    "itself. Check that there is nothing private in it."
 )
 
 
@@ -198,8 +201,27 @@ def _message_text(message: object) -> str:
     return ""
 
 
-def _normalize_url(url: str) -> str:
-    return url.strip().rstrip("/")
+def _shown_as(url: str) -> re.Pattern[str]:
+    """Finds `url` in a text, in any of the ways to write the one address.
+
+    Somebody types "example.com/post" and the model opens "https://www.example.com/post#more".
+    That adds nothing that could carry anything, and still it asked.
+    """
+    address = re.sub(r"https?://", "", _readable(url).partition("#")[0], flags=re.IGNORECASE)
+    address = re.sub(r"www\.", "", address.rstrip("/"), count=1, flags=re.IGNORECASE)
+    host, slash, rest = re.match(r"([^/?]*)([/?]?)(.*)", address, re.DOTALL).groups()  # type: ignore[union-attr]
+    # Not a part of another name: neither "notexample.com" nor "example.com.evil.test".
+    ends = re.escape(slash + rest) if slash else r"(?![\w-]|\.\w)"
+    return re.compile(rf"(?<![\w.-])(?:www\.)?(?i:{re.escape(host)}){ends}")
+
+
+def _readable(text: str) -> str:
+    """`text` with "&amp;" and "%20" read, which is how a page and a person write one address."""
+    from html import unescape
+    from urllib.parse import unquote
+
+    text = unescape(text) if "&" in text else text
+    return unquote(text) if "%" in text else text
 
 
 def fetch_is_novel(args: dict, messages: list | None) -> bool:
@@ -207,27 +229,48 @@ def fetch_is_novel(args: dict, messages: list | None) -> bool:
 
     `messages` is the engine's conversation. Only user and tool messages count
     as sources: an assistant message is the model's own writing, and that is
-    exactly where a composed exfiltration URL would first appear.
+    exactly where a composed exfiltration URL would first appear. Nor does a tool that only
+    says after the model what it was given: a to-do list with the address in it.
     """
+    from . import web
+    from .services.compact import is_result
+
     if not messages:
         return False
-    url = _normalize_url(str(args.get("url") or ""))
-    if not url:
-        return False
-    read_something = False
+    try:
+        shown = _shown_as(web.address(str(args.get("url") or "")))
+    except web.WebError:
+        return False  # not an address, and the tool says so without opening anything
+    read_something = wrote = False
     for message in messages:
         if not isinstance(message, dict):
             continue
-        role = message.get("role")
-        if role == "tool":
+        role, text = message.get("role"), _readable(_message_text(message))
+        if role == "assistant":
+            calls = _readable(json.dumps(message.get("tool_calls") or [], ensure_ascii=False))
+            wrote = wrote or bool(shown.search(text) or shown.search(calls))
+        elif is_result(message):
             read_something = True
-        if role not in ("user", "tool"):
-            continue
-        if url in _message_text(message):
-            return False
+            if shown.search(text) and (not wrote or _opened(message, text)):
+                return False
+        elif role == "user":
+            if shown.search(text):
+                return False
+            # A file or a page that came with it is something read as well.
+            read_something = read_something or "_display_content" in message
     # Nothing has been read yet, so nothing in the context came from anyone but
     # the user and the system prompt: there is nothing for a URL to smuggle.
     return read_something
+
+
+def _opened(message: dict, text: str) -> bool:
+    """Whether this is a page that was opened, so that its address has been through all this."""
+    header, _, rest = text.partition("\n")
+    if message.get("role") == "user":  # the result as a model without tool calls gets it
+        name, text = header.removeprefix("Tool result for ").rstrip(":"), rest
+    else:
+        name = str(message.get("name") or "")
+    return name in FETCH_TOOLS and not text.startswith("ERROR")
 
 
 # Resolver: (tool_name, args, state) -> 'yes' | 'always' | 'rule' | 'no' | 'never' | 'unanswered'
@@ -692,6 +735,10 @@ def asks_every_time(name: str, args: dict, state: AppState) -> bool:
         return True
     if name == "config_set":
         return str(args.get("key") or "").strip() == "yolo"
+    if name in ("routine_create", "routine_update") and (args.get("web") or args.get("prompt")):
+        # What it does later, on the web, with nobody there. "Always allow" was given for another
+        # one, and an address written into the task would count as shown by the user.
+        return name == "routine_update" or bool(args.get("web"))
     path = args.get("path")
     if name in READ_ONLY or not isinstance(path, str) or not path:
         return False
@@ -969,7 +1016,14 @@ DIFFABLE: frozenset[str] = frozenset({"write_file", "edit_file", "replace_lines"
 PREVIEW_MAX_LINES = 24
 
 
-def describe_change(name: str, args: dict, state: AppState, *, colorize: bool = True) -> str:
+def describe_change(
+    name: str,
+    args: dict,
+    state: AppState,
+    *,
+    colorize: bool = True,
+    max_lines: int = PREVIEW_MAX_LINES,
+) -> str:
     """Rendered diff for a pending file change, or "" when there isn't one.
 
     Deliberately returns "" rather than raising or guessing: the approval
@@ -988,9 +1042,11 @@ def describe_change(name: str, args: dict, state: AppState, *, colorize: bool = 
         path, before, after = planned
         if before == after:
             return "  (no change — the file already matches)"
-        body = _diff.render(before, after, path, max_lines=PREVIEW_MAX_LINES, colorize=colorize)
+        body = _diff.render(before, after, path, max_lines=max_lines, colorize=colorize)
         if not body:
             return ""
+        if colorize:
+            return _diff.title(path, before, after) + "\n" + body
         adds, dels = _diff.stats(before, after)
         header = f"  {path}  +{adds} -{dels}"
         return header + "\n" + body
@@ -999,13 +1055,46 @@ def describe_change(name: str, args: dict, state: AppState, *, colorize: bool = 
         return ""
 
 
+def change_target(name: str, args: dict, workspace: Path) -> dict[str, str]:
+    """The file a call would change: its name, its folder in short, and its whole path.
+
+    "notes.md" is relative to a folder nobody has in mind while chatting, so the card asked for a
+    yes to a file without saying where it would be.
+    """
+    path = args.get("path")
+    if name not in EDIT_TOOLS or not isinstance(path, str) or not path:
+        return {}
+    from .tools import _resolve
+
+    try:
+        full = Path(os.path.normpath(_resolve(path, workspace)))
+    except (OSError, ValueError, RuntimeError):
+        return {}
+    parts = full.parent.parts
+    folder = Path(*parts[-2:]) if len(parts) > 2 else full.parent
+    return {"file": full.name, "folder": str(folder), "path": str(full)}
+
+
 # Longest request shown whole at a prompt. The middle is what goes, never the end:
 # that is where a long command would hide its last step.
 REQUEST_MAX_CHARS = 4000
 
+# Alone, one of these needs no name in front: "Open this page?", then the address.
+_SAYS_IT_ALL = frozenset("url path text title message name query content question".split())
 _SECRET_ARG = re.compile(r"password|passwd|secret|token|api_?key", re.IGNORECASE)
 # Direction marks and zero-width characters can make a command read as another one.
 _INVISIBLE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+
+
+def _in_words(name: str, args: dict) -> dict:
+    """The arguments the way a person can check them: "id: rc3e8f7b5" deletes which reminder?"""
+    from .tools import times_and_names
+
+    try:
+        return times_and_names(name, args)
+    except Exception:  # a store that can't be read must not keep the prompt from being asked
+        _log.debug("could not look up what %s is about", name, exc_info=True)
+        return args
 
 
 def describe_request(name: str, args: dict) -> str:
@@ -1021,15 +1110,18 @@ def describe_request(name: str, args: dict) -> str:
         text = str(args.get("plan") or "")
     else:
         lines = []
-        for key, value in args.items():
+        for key, value in _in_words(name, args).items():
             if value in (None, "", [], {}):
                 continue
             if _SECRET_ARG.search(str(key)):
                 value = "••••"
             elif not isinstance(value, str):
                 value = json.dumps(value, ensure_ascii=False, default=str)
-            lines.append(f"{key}: {value}")
-        text = "\n".join(lines)
+            lines.append((str(key), value))
+        if len(lines) == 1 and lines[0][0] in _SAYS_IT_ALL:
+            text = lines[0][1]
+        else:
+            text = "\n".join(f"{key.replace('_', ' ')}: {value}" for key, value in lines)
     text = _INVISIBLE.sub(lambda m: f"\\u{ord(m.group()):04x}", text).strip()
     if len(text) > REQUEST_MAX_CHARS:
         keep = REQUEST_MAX_CHARS // 2
@@ -1167,121 +1259,105 @@ def rule_title(rule: str) -> str:
 
 
 def terminal_resolver(name: str, args: dict, state: AppState) -> str:
-    """Interactive REPL resolver.
+    """Ask at the terminal, with the words and the choices of the app's card.
 
-    Choices (case-insensitive):
-        y, yes          → allow this one call
-        n, no, <Enter>  → deny this one call
-        rule            → allow, and always allow what suggest_rule() names
-        a, always       → always allow THIS tool
-        yolo, all       → flip yolo mode ON: allow EVERYTHING this session
-        never           → never allow THIS tool again
+    Ctrl-C stops the whole reply, like the Stop button next to that card. It used to count as a
+    no, and the model went on without the call.
     """
     from . import ui
-    from .tool_labels import permission_label
+    from .tool_labels import always_label, permission_label
 
     ui.prepare_for_input()
-
-    action = permission_label(name)
-    detail: object = ""
-    if name in SHELL_TOOLS:
-        action = "Run shell command"
-        if args.get("network"):
-            # The sandbox denies network by default, so a call asking for it is
-            # materially different from a normal command and must say so.
-            action = "Run shell command WITH NETWORK ACCESS"
-    elif name in EDIT_TOOLS:
-        detail = args.get("path", "")
-    elif name == "mcp_call":
-        action = "Call connected service"
-    elif name.startswith("browser_"):
-        action = "Control browser"
-    elif name.startswith("gh_") or name == "github_api":
-        action = "Change GitHub data"
-        detail = args.get("repo") or name
-    elif name == "git_commit":
-        action = "Commit to git"
-    elif name == "exit_plan_mode":
-        action = "Approve this plan and start making changes"
-    elif name in FETCH_TOOLS:
-        action = "Fetch a web address that isn't in this chat"
-
-    print()
-    ui.heading("Approval required")
-    print()
-    ui.list_item(action, detail=f"tool: {name}", marker="!")
-    # Show the actual patch, not just "replace 1 occurrence(s)" — approving a
-    # change you can't see was the biggest trust gap in the REPL.
-    patch = describe_change(name, args, state)
-    if patch:
-        print()
-        print(patch)
-    elif name == "exit_plan_mode":
-        # The plan is the thing being approved, so it goes on screen the same
-        # way a patch does — approving a plan you cannot see is the same trust
-        # gap that put the diff here.
-        plan_text = str(args.get("plan") or "").strip()
-        if plan_text:
-            print()
-            print(ui.render_markdown(plan_text))
-    else:
-        request = describe_request(name, args)
-        if request:
-            print()
-            ui.code_block(request)
-    if detail:
-        ui.field("target", detail)
-    ui.field("workspace", ui._short_path(str(state.workspace)))
     every_time = asks_every_time(name, args, state)
+    planned = name == "exit_plan_mode"
+    # The narrow standing approval comes before the blanket one: "always allow every command" is
+    # a much bigger grant than a person usually means when they approve `git status`.
+    rule = "" if every_time else suggest_rule(name, args, state.workspace)
+    covers = "any command" if name in SHELL_TOOLS else always_label(name)
+
+    print()
+    ui.heading(f"Approval needed · {permission_label(name)}")
+    # The actual patch, not just "replace 1 occurrence(s)": approving a change you can't see was
+    # the biggest trust gap in the REPL. As much of it as leaves the question on the screen.
+    rows = shutil.get_terminal_size((80, 24)).lines
+    patch = describe_change(name, args, state, max_lines=min(PREVIEW_MAX_LINES, max(8, rows - 10)))
+    request = "" if patch else describe_request(name, args)
+    if patch:
+        print(patch)
+    elif planned and request:
+        print()
+        print(ui.render_markdown(request))
+        print()
+    elif request:
+        ui.code_block(request)
+    if name in SHELL_TOOLS and args.get("network"):
+        # The sandbox denies the network by default, so a call that asks for it is another thing.
+        ui.warn("It asks for the network.")
     if name in FETCH_TOOLS:
         ui.meta(NOVEL_FETCH_NOTE)
-    elif every_time and name != "exit_plan_mode":
+    elif every_time and not planned:
         ui.meta(EVERY_TIME_NOTE)
-    print()
-    rule = "" if every_time else suggest_rule(name, args, state.workspace)
-    if every_time:
-        ui.meta("Enter or n deny · y allow")
-    else:
-        ui.meta(f"Enter or n deny · y allow once · a always allow {name}")
-        if rule:
-            # Offer the narrow standing approval before the blanket one — "always
-            # allow every shell command" is a much bigger grant than the user
-            # usually means when they approve `git status`.
-            ui.meta(f"rule: always allow {rule_title(rule)}")
-        ui.meta("advanced: never deny this tool going forward · yolo auto-approves all changes")
-    prompt_hint = "y/N" if every_time else "y/N/a/rule" if rule else "y/N/a"
-    choices = ("", "n", "no", "y", "yes", "a", "always", "r", "rule", "never", "yolo", "all")
-    ans = ""
-    for attempt in range(3):
+
+    choices = {"y": "approve", "n": "keep planning" if planned else "deny"}
+    if rule:
+        choices["r"] = f"always allow {rule_title(rule)}"
+    if not every_time:
+        choices["a"] = f"always allow {covers}"
+    line = ""
+    for part in [*(f"{key} {does}" for key, does in choices.items()), "? explains"]:
+        if line and ui._vlen(f"{line} · {part}") > ui.width() - 4:
+            ui.meta(line)
+            line = ""
+        line = f"{line} · {part}" if line else part
+    ui.meta(line)
+    hint = "/".join([*(key for key in choices if key != "n"), "N"])
+    known = {"": "n", "no": "n", "yes": "y", "rule": "r", "always": "a", "all": "yolo"}
+    for _attempt in range(3):
         try:
-            ans = ui.input_prompt("Decision", prompt_hint).strip().lower()
-        except (EOFError, KeyboardInterrupt):
+            answer = ui.input_prompt("Approve?", hint).strip().lower()
+        except EOFError:
             print()
-            ui.meta("approval cancelled · denied")
-            return "no"
-        if ans in choices:
+            if ui.keyboard_attached():
+                return "no"
+            ui.meta("nobody can answer here; --allowed-tools or --yolo approve beforehand")
+            return "unanswered"
+        except KeyboardInterrupt:
+            print()
+            raise
+        answer = known.get(answer, answer)
+        if answer in choices or answer in ("never", "yolo"):
             break
-        # A slip of the finger used to count as "no", and the model was told that
-        # the user had refused.
-        if attempt < 2:
-            ui.warn(f"{ans!r} is not one of the choices")
+        if answer != "?":
+            # A slip of the finger used to count as "no", and the model was told that the user had
+            # refused.
+            ui.warn(f"{ui.truncate(ui.single_line(answer), 30)!r} is not one of the choices")
+            continue
+        explained = {
+            "y": "approve this once",
+            "n": "deny this once, like Enter; the model goes on without it",
+            "r": f"approve, and don't ask again for {rule_title(rule)} until you quit"
+            if rule
+            else "",
+            "a": f"approve, and don't ask again for {covers} until you quit",
+            "never": f"deny {covers} until you quit",
+            "yolo": "approve everything until you quit",
+            "Ctrl-C": "stop the reply",
+        }
+        for key, does in explained.items():
+            if key in choices or len(key) > 1:
+                ui.field(key, does, label_width=8)
     else:
-        ui.warn(f"unknown approval choice {ans!r} · denied")
+        ui.warn("that was none of the choices, so it was denied")
         return "no"
 
-    if ans in ("r", "rule") and rule:
-        ui.info(
-            f"always allowed until you quit: {rule_title(rule)} · keep it with /rules allow {rule}"
-        )
-        return "rule"
-    if ans in ("yolo", "all"):
+    if answer == "r":
+        ui.info(f"won't ask again for {rule_title(rule)} until you quit")
+        ui.meta(f"/rules allow {rule} keeps it for good")
+    elif answer == "a":
+        ui.info(f"won't ask again for {covers} until you quit · /rules takes it back")
+    elif answer == "never":
+        ui.info(f"{covers} is denied until you quit · /rules takes it back")
+    elif answer == "yolo":
         state.update(yolo=True)
-        ui.warn("yolo mode enabled for this session · disable with /yolo off")
-        return "yes"
-    if ans in ("a", "always"):
-        return "always"
-    if ans == "never":
-        return "never"
-    if ans in ("y", "yes"):
-        return "yes"
-    return "no"
+        ui.warn("everything is approved until you quit · /yolo off ends it")
+    return {"y": "yes", "yolo": "yes", "r": "rule", "a": "always", "n": "no"}.get(answer, answer)

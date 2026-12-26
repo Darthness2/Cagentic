@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 from typing import Any
 
@@ -56,6 +57,26 @@ def validate_config_key(key: str) -> str | None:
     if not key or any(not part or any(ch.isspace() for ch in part) for part in parts):
         return "config key must use non-empty dot-separated names without spaces"
     return None
+
+
+def _known_keys(settings: dict, within: str = "") -> set[str]:
+    keys = set()
+    for name, value in settings.items():
+        keys.add(within + name)
+        if isinstance(value, dict):
+            keys |= _known_keys(value, f"{within}{name}.")
+    return keys
+
+
+def meant_key(key: str) -> str:
+    """The setting that *key* is a slip for, or "". `num_ctx` was saved beside `ollama.num_ctx`,
+    where nothing ever read it, and the answer was that it had been set."""
+    known = _known_keys(config.defaults()) | {*tuning.BY_KEY, *_BOOLEAN_SETTINGS, *_PORT_SETTINGS}
+    if key in known:
+        return ""
+    whole = [k for k in known if "." not in key and k.endswith(f".{key}")]
+    near = whole if len(whole) == 1 else difflib.get_close_matches(key, sorted(known), 1, 0.9)
+    return near[0] if near else ""
 
 
 def validate_config_value(key: str, value: Any, cfg: dict | None = None) -> str | None:
@@ -113,9 +134,8 @@ def validate_config_value(key: str, value: Any, cfg: dict | None = None) -> str 
         )
     ):
         return "tool_groups must be null or a JSON list of group names"
-    if key in {"host", "model", "providers.openai.base_url", "user_name"} and not (
-        value is None or isinstance(value, str)
-    ):
+    texts = {"gateway.workspace", "host", "model", "providers.openai.base_url", "user_name"}
+    if key in texts and not (value is None or isinstance(value, str)):
         return f"{key} must be text or null"
     return None
 

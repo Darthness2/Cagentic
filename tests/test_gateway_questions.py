@@ -247,6 +247,23 @@ def test_the_card_shows_all_of_the_command_and_what_it_can_reach(tmp_path, monke
     thread.join(timeout=5)
 
 
+def test_the_card_asks_about_a_file_by_its_name_and_folder(tmp_path, monkeypatch):
+    """ "Edit a file", then "notes.md +3 -0": a yes to a file without saying where it would be."""
+    gw = make_gateway(tmp_path, monkeypatch)
+    where = gw.engine.state.workspace
+    page = _Page()
+    args = {"path": "trips/notes.md", "content": "Pack\n"}
+    thread, _out = _ask(
+        gw, page, gw.engine, lambda: gw._resolve("write_file", args, gw.engine.state)
+    )
+    asked = page.events[0][1]
+    assert asked["title"] == "Save this file?" and asked["file"] == "notes.md"
+    assert Path(asked["path"]) == where / "trips" / "notes.md"
+    assert Path(asked["folder"]).parts == (where.name, "trips")
+    gw.deliver_permission("no", asked["id"])
+    thread.join(timeout=5)
+
+
 def test_a_call_that_grants_permission_offers_no_always(tmp_path, monkeypatch):
     gw = make_gateway(tmp_path, monkeypatch)
     page = _Page()

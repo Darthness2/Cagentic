@@ -6,6 +6,9 @@ fed back to the model as the tool's output.
 
 from __future__ import annotations
 
+import base64
+import functools
+import itertools
 import json
 import logging
 import os
@@ -13,12 +16,14 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from dataclasses import dataclass, field
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable
+from urllib.parse import unquote, urlsplit
 
 from . import diff as _diff
 from . import documents as _documents
@@ -30,11 +35,16 @@ from . import proactive as _proactive
 from . import reminders as _reminders
 from . import routines as _routines
 from . import search as _search
-from . import text_files, ui
+from . import text_files, ui, web_text, when
+from . import web as _web
+from .config import config_dir
+from .fmt import fmt_bytes
 
 logger = logging.getLogger(__name__)
 
 MAX_OUTPUT_CHARS = 16000
+# The steps of a skill. Half of them are worse than none, and Cagentic itself writes up to 16 KB.
+MAX_SKILL_CHARS = 32000
 
 # For subprocess calls: the desktop app has no console, so without this Windows flashes a black
 # window on the screen every time the model looks at git or searches a folder.
@@ -183,6 +193,8 @@ class ToolContext:
     # base64 PNG data here; the engine attaches it to the tool result
     # message so vision-capable models actually see the picture.
     pending_images: list = field(default_factory=list)
+    # What the call did to a memory or a skill (memory.change), for the Undo beside it in the chat.
+    undo: dict | None = None
 
     def confirm(self, action: str, detail: str) -> bool:
         """Approval hook for inside a tool.
@@ -1388,17 +1400,25 @@ def t_set_workspace(args: dict, ctx: ToolContext) -> str:
 
 
 def t_note_write(args: dict, ctx: ToolContext) -> str:
-    name = args.get("name")
+    name = str(args.get("name") or "").strip()
     body = args.get("body") or args.get("content")
     append = bool(args.get("append", False))
     if not name or body is None:
         return "ERROR: note_write requires 'name' and 'body'"
+    there = _notes.get(name)
+    if there and there.body.strip() and not append and not args.get("overwrite"):
+        # "Add milk to my shopping list" came as the word milk, and that was the list then.
+        return (
+            f"ERROR: there is a note '{there.name}' already ({len(there.body):,} characters). Give "
+            "append=true to add to it, or overwrite=true to put this in its place."
+        )
     if not ctx.confirm(
         "save note", f"{name} ({len(body)} chars, {'append' if append else 'overwrite'})"
     ):
         return "ERROR: user denied"
-    note = _notes.write(name, body, append=append)
-    return f"OK: saved note '{note.name}' ({len(note.body)} chars) at {note.path}"
+    note = _notes.write(name, str(body), append=append)
+    did = "saved" if there is None else "added to" if append else "replaced"
+    return f"OK: {did} note '{note.name}' ({len(note.body)} chars) at {note.path}"
 
 
 def t_note_get(args: dict, ctx: ToolContext) -> str:
@@ -1415,7 +1435,8 @@ def t_note_list(args: dict, ctx: ToolContext) -> str:
     items = _notes.list_all()
     if not items:
         return "(no notes saved yet)"
-    return "\n".join(n.short() for n in items[:80])
+    more = [f"({len(items) - 80} more; note_search finds them)"] if len(items) > 80 else []
+    return "\n".join([n.short() for n in items[:80]] + more)
 
 
 def t_note_search(args: dict, ctx: ToolContext) -> str:
@@ -1439,7 +1460,10 @@ def t_note_delete(args: dict, ctx: ToolContext) -> str:
         return "ERROR: note_delete requires 'name'"
     if not ctx.confirm("delete note", name):
         return "ERROR: user denied"
-    return "OK: deleted" if _notes.delete(name) else f"ERROR: no note named '{name}'"
+    note = _notes.get(name)
+    if note is None or not _notes.delete(name):
+        return f"ERROR: no note named '{name}'"
+    return f"OK: deleted note '{note.name}'"
 
 
 def t_chat_search(args: dict, ctx: ToolContext) -> str:
@@ -1455,7 +1479,9 @@ def t_chat_search(args: dict, ctx: ToolContext) -> str:
             f"--- chat '{chat['title']}' "
             f"({_sessions.fmt_time(chat['updated_at'])}, id {chat['id']}) ---"
         )
-        around = _sessions.snippets(chat["messages"], query, before=80, after=160, most=3)
+        around = _sessions.snippets(
+            chat["messages"], query, before=80, after=160, most=3, title=chat["title"]
+        )
         out.extend(f"  [{role}] {text}" for role, text in around)
         if len(out) >= 40:
             break
@@ -1484,18 +1510,129 @@ def t_chat_get(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def _no_reminder(rid: str) -> str:
-    """Message for an id that matched nothing — or matched too much.
+def _which(kind: str, args: dict) -> tuple[str, str]:
+    """The id of the one thing a call is about, or "" and what to tell the model instead.
 
-    A short prefix can be ambiguous (every id starts with "r"), and reminders
-    refuses to act on an ambiguous one, so say that rather than claiming the
-    reminder doesn't exist.
+    A small model passes on what the person said, "the dentist one", where an id belongs, and "no
+    such reminder" was all it got to work with. What is open comes before what is done or over.
     """
-    matches = [r for r in _reminders.list_all(include_done=True) if r.id.startswith(rid)]
-    if len(matches) > 1:
-        ids = ", ".join(r.id for r in matches[:5])
-        return f"ERROR: '{rid}' matches {len(matches)} reminders ({ids}) — use the full id"
-    return f"ERROR: no reminder {rid}"
+    asked = str(args.get("id") or args.get("text") or args.get("title") or args.get("name") or "")
+    asked = asked.strip().casefold()
+    if not asked:
+        return "", f"ERROR: give the 'id' of the {kind}"
+    items = _KINDS[kind]()
+    if any(i == asked for i, *_ in items):
+        return asked, ""
+    # A prefix, or words, can mean several, and acting on the first of them changed the wrong one.
+    hits = [i for i, *_ in items if i.startswith(asked)]
+    hits = hits or [i for i, name, _, current in items if current and name.casefold() == asked]
+    hits = hits or [i for i, name, _, current in items if current and asked in name.casefold()]
+    hits = hits or [i for i, name, *_ in items if asked in name.casefold()]
+    if len(hits) == 1:
+        return hits[0], ""
+    lines = [f"{i}  {line}" for i, _, line, current in items if (i in hits if hits else current)]
+    listed = "\n".join(lines[:15]) or "(there is none)"
+    if hits:
+        return "", f"ERROR: '{asked}' matches {len(hits)}, use the full id:\n{listed}"
+    return "", f"ERROR: no {kind} '{asked}'. There is:\n{listed}"
+
+
+# (id, name, the line that shows it, whether it can still be meant by its name)
+_Items = list[tuple[str, str, str, bool]]
+
+
+def _reminder_items() -> _Items:
+    return [
+        (
+            r.id,
+            r.text,
+            f"{r.text}{f'  ({r.due()})' if r.due() else ''}",
+            r.status in _reminders.OPEN,
+        )
+        for r in _reminders.list_all(include_done=True)
+    ]
+
+
+def _goal_items() -> _Items:
+    goals = _personal_os.list_goals()
+    return [(g["id"], g["title"], _goal_line(g), g.get("status") == "active") for g in goals]
+
+
+def _event_items() -> _Items:
+    since = time.time() - 7 * 86400
+    return [
+        (e["id"], e["title"], _event_line(e), float(e.get("end_at") or 0) > since)
+        for e in _personal_os.list_events(include_cancelled=True)
+    ]
+
+
+def _routine_items() -> _Items:
+    return [(r["id"], r["name"], _routine_line(r), True) for r in _routines.list_routines()]
+
+
+_KINDS: dict[str, Callable[[], _Items]] = {
+    "reminder": _reminder_items,
+    "goal": _goal_items,
+    "event": _event_items,
+    "routine": _routine_items,
+}
+
+
+def times_and_names(tool: str, args: dict) -> dict:
+    """The arguments of a call about a reminder, goal, event or routine, as a person can check them.
+
+    The card before "Delete a reminder" said "id: rc3e8f7b5", and the one before adding an event
+    "start: friday", without the day that was going to be.
+    """
+    kind = tool.removeprefix("calendar_").split("_")[0]
+    if kind not in _KINDS or tool.startswith("calendar_connection") or tool.endswith("_list"):
+        return args
+    shown, found = dict(args), ""
+    if not tool.endswith(("_add", "_create")):
+        found, _ = _which(kind, args)
+        line = next((line for i, _, line, _ in _KINDS[kind]() if i == found), "")
+        if line:
+            if not shown.pop("id", None):
+                shown = {k: v for k, v in shown.items() if k not in ("text", "title", "name")}
+            shown = {kind: line, **shown}
+    try:
+        if kind == "reminder" and tool.endswith(("_add", "_update")):
+            text, said = _reminders.apart(
+                str(shown.get("text") or ""), str(shown.get("when") or "")
+            )
+            shown.pop("when", None)
+            if text:
+                shown["text"] = text
+            moment, rhythm = when.parse(said), when.parse_repeat(said)
+            if rhythm:
+                said = when.say_repeat(rhythm.days, rhythm.clock)
+            elif moment and moment.kind != "offset":  # "in 20 minutes" counts from the yes
+                said = when.say(moment.at)
+            if said:
+                shown["when"] = said
+        if kind == "event" and (times := _event_times(shown)):
+            event = _personal_os.get_event(found)
+            span = (
+                _personal_os.moved_span(event, times) if event else _personal_os.event_span(**times)
+            )
+            for key in ("start", "end", "all_day", "duration", "duration_minutes"):
+                shown.pop(key, None)
+            shown["when"] = _personal_os.say_span(
+                dict(zip(("start_at", "end_at", "all_day"), span))
+            )
+        if kind == "routine":
+            if times := _routine_times(shown, _routines.get_routine(found)):
+                shown["when"] = when.say_repeat(times["days"], times["schedule_time"])
+            if shown.pop("web", None):
+                shown["web"] = (
+                    "it searches the web by itself, and doesn't see your calendar or notes"
+                )
+        if shown.get("target"):
+            target = _personal_os.parse_timestamp(shown["target"], "target")
+            shown["target"] = when.say(target or 0, timed=False)
+    except ValueError:
+        pass  # shown as it came; the tool says what is wrong with it
+    return shown
 
 
 def _as_tag_list(raw) -> list[str]:
@@ -1514,68 +1651,109 @@ def _as_tag_list(raw) -> list[str]:
     return [str(raw)]
 
 
+def _unclear(problem: Exception | str) -> str:
+    """An error about a time. The model isn't told the hour, so it can't count from it."""
+    return f"ERROR: nothing was saved: {problem}. It is now {when.say_now()}."
+
+
 def t_reminder_add(args: dict, ctx: ToolContext) -> str:
-    text = args.get("text")
+    text = str(args.get("text") or "").strip()
     if not text:
-        return "ERROR: reminder_add requires 'text'"
-    when_raw = args.get("when")
-    due_at = _reminders.parse_when(when_raw) if when_raw else None
-    if when_raw and due_at is None:
-        # Not fatal — keep the reminder, just without a due time, and note it.
-        note = f"  (couldn't parse 'when' = {when_raw!r}; saved without due time)"
-    else:
-        note = ""
-    tags = _as_tag_list(args.get("tags"))
-    if not ctx.confirm("add reminder", text[:80] + (f" @ {when_raw}" if when_raw else "")):
-        return "ERROR: user denied"
-    r = _reminders.add(text, due_at=due_at, tags=tags)
-    return f"OK: {r.short().strip()}{note}"
+        return "ERROR: reminder_add requires 'text': what to remind the user of"
+    try:
+        r = _reminders.add_said(
+            text, str(args.get("when") or "").strip(), tags=_as_tag_list(args.get("tags"))
+        )
+    except ValueError as e:
+        return _unclear(e)
+    if not r.due_at:
+        return f"OK: {r.id}  {r.text}  (without a time, so it will not ring)"
+    return f"OK: {r.id}  {r.text}  ({r.due()}){_kept_silent(ctx)}"
+
+
+def _kept_silent(ctx: ToolContext) -> str:
+    """What keeps a reminder from being heard, so that nobody counts on one that stays silent."""
+    from .config import get_value
+
+    cfg = getattr(getattr(ctx, "engine", None), "config", None) or {}
+    if get_value(cfg, "proactive.enabled", True) is False:
+        return (
+            '\nIt will NOT ring: "Reminders, deadlines and routines" is off in Settings > '
+            "Notifications. Tell the user."
+        )
+    if get_value(cfg, "proactive.desktop_notifications", True) is False:
+        return (
+            "\nIt only shows inside Cagentic: desktop notifications are off in Settings > "
+            "Notifications. Tell the user."
+        )
+    return ""
+
+
+def _reminder_status(raw: Any) -> str | None:
+    return _reminders.STATUSES.get(str(raw or "").strip().lower())
 
 
 def t_reminder_list(args: dict, ctx: ToolContext) -> str:
-    include_done = bool(args.get("include_done", False))
-    status = args.get("status")
-    rems = _reminders.list_all(status=status, include_done=include_done)
+    status = _reminder_status(args.get("status"))
+    every = bool(args.get("include_done")) or args.get("status") == "all"
+    rems = _reminders.list_all(status=status, include_done=every)
     if not rems:
         return "(no reminders)"
-    return "\n".join(r.short() for r in rems[:80])
+    more = f"\n  … {len(rems) - 80} more" if len(rems) > 80 else ""
+    return "\n".join(r.short() for r in rems[:80]) + more
 
 
 def t_reminder_done(args: dict, ctx: ToolContext) -> str:
-    rid = args.get("id")
-    if not rid:
-        return "ERROR: reminder_done requires 'id'"
-    r = _reminders.update(rid, status="done")
-    return f"OK: marked done — {r.short().strip()}" if r else _no_reminder(rid)
+    rid, problem = _which("reminder", args)
+    r = _reminders.done(rid)
+    if r is None:
+        return problem or f"ERROR: no reminder {rid}"
+    if r.status == "done":
+        return f"OK: done: {r.text}"
+    return f"OK: done for this time: {r.text}  ({r.due()})\n[reminder_delete ends it for good]"
 
 
 def t_reminder_delete(args: dict, ctx: ToolContext) -> str:
-    rid = args.get("id")
-    if not rid:
-        return "ERROR: reminder_delete requires 'id'"
-    if not ctx.confirm("delete reminder", rid):
-        return "ERROR: user denied"
-    return "OK: deleted" if _reminders.delete(rid) else _no_reminder(rid)
+    rid, problem = _which("reminder", args)
+    r = _reminders.get(rid)
+    if r is None or not _reminders.delete(rid):
+        return problem or f"ERROR: no reminder {rid}"
+    return f"OK: deleted: {r.text}"
 
 
 def t_reminder_update(args: dict, ctx: ToolContext) -> str:
-    rid = args.get("id")
-    if not rid:
-        return "ERROR: reminder_update requires 'id'"
+    rid, problem = _which("reminder", args)
+    if problem:
+        return problem
     changes: dict = {}
-    if "text" in args:
-        changes["text"] = args["text"]
-    if "status" in args:
-        changes["status"] = args["status"]
+    if args.get("id") and str(args.get("text") or "").strip():
+        changes["text"] = str(args["text"]).strip()
     if "when" in args:
-        due = _reminders.parse_when(args["when"]) if args["when"] else None
-        changes["due_at"] = due
+        said = str(args["when"] or "").strip()
+        if said.lower() in ("", "none", "null", "never", "no time"):
+            changes.update(due_at=None, repeat=None)
+        else:
+            try:
+                changes["due_at"], repeat = _reminders.time_of(said)
+            except ValueError as e:
+                # It went on without its time, and never rang again.
+                return _unclear(e)
+            if repeat:
+                changes["repeat"] = repeat
+            changes["status"] = "pending"  # a new time is asked for so that it rings
+    if args.get("status"):
+        status = _reminder_status(args["status"])
+        if status is None:
+            return f"ERROR: status is one of {', '.join(sorted(set(_reminders.STATUSES.values())))}"
+        if status == "snoozed" and not changes.get("due_at"):
+            return "ERROR: to snooze it, give the new time in 'when', like 'in 1 hour'"
+        changes["status"] = status
     if "tags" in args:
         changes["tags"] = _as_tag_list(args["tags"])
     if not changes:
-        return "ERROR: nothing to update"
+        return "ERROR: nothing to update: give 'text', 'when', 'status' or 'tags'"
     r = _reminders.update(rid, **changes)
-    return f"OK: {r.short().strip()}" if r else _no_reminder(rid)
+    return f"OK: {r.short().strip()}" if r else f"ERROR: no reminder {rid}"
 
 
 # ============================================================================
@@ -1583,127 +1761,163 @@ def t_reminder_update(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
+def _goal_line(goal: dict) -> str:
+    done, target = goal.get("progress"), goal.get("target_at")
+    status = goal.get("status", "active")
+    said = [
+        f"{done}%" if done else "",
+        f"by {when.say(target, timed=False).removeprefix('on ')}" if target else "",
+        status if status != "active" else "",
+    ]
+    return goal["title"] + (f"  ({', '.join(filter(None, said))})" if any(said) else "")
+
+
 def t_goal_create(args: dict, ctx: ToolContext) -> str:
     if not args.get("title"):
         return "ERROR: goal_create requires 'title'"
-    goal = _personal_os.create_goal(
-        args["title"],
-        description=args.get("description", ""),
-        target_at=args.get("target"),
-        category=args.get("category", "personal"),
-        progress=args.get("progress", 0),
-    )
-    return f"OK: {goal['id']} — {goal['title']} ({goal['progress']}%)"
+    try:
+        target = _personal_os.parse_timestamp(args.get("target"), "target")
+        if target and target < time.time() - 86400:
+            raise ValueError(f"the target '{args['target']}' is over")
+        goal = _personal_os.create_goal(
+            args["title"],
+            description=args.get("description", ""),
+            target_at=target,
+            category=args.get("category", "personal"),
+            progress=args.get("progress", 0),
+        )
+    except ValueError as e:
+        return _unclear(e)
+    return f"OK: {goal['id']}  {_goal_line(goal)}"
 
 
 def t_goal_list(args: dict, ctx: ToolContext) -> str:
     goals = _personal_os.list_goals(include_completed=bool(args.get("include_completed", True)))
     if not goals:
         return "(no goals)"
-    return "\n".join(
-        f"{g['id']}  [{g.get('status', 'active')}]  {g['title']}  {g.get('progress', 0)}%"
-        for g in goals[:80]
-    )
+    return "\n".join(f"{g['id']}  {_goal_line(g)}" for g in goals[:80])
 
 
 def t_goal_update(args: dict, ctx: ToolContext) -> str:
-    goal_id = str(args.get("id", ""))
-    if not goal_id:
-        return "ERROR: goal_update requires 'id'"
+    goal_id, problem = _which("goal", args)
+    if problem:
+        return problem
     changes = {
-        key: args[key]
-        for key in ("title", "description", "category", "progress", "status")
-        if key in args
+        key: args[key] for key in ("description", "category", "progress", "status") if key in args
     }
+    if args.get("id") and args.get("title"):  # without an id, the title says which one
+        changes["title"] = args["title"]
     if "target" in args:
         changes["target_at"] = args["target"]
-    goal = _personal_os.update_goal(goal_id, **changes)
-    return (
-        f"OK: {goal['id']} — {goal['title']} ({goal.get('progress', 0)}%)"
-        if goal
-        else f"ERROR: no goal {goal_id}"
-    )
+    try:
+        goal = _personal_os.update_goal(goal_id, **changes)
+    except ValueError as e:
+        return _unclear(e)
+    return f"OK: {goal_id}  {_goal_line(goal)}" if goal else f"ERROR: no goal {goal_id}"
 
 
 def t_goal_delete(args: dict, ctx: ToolContext) -> str:
-    goal_id = str(args.get("id", ""))
-    if not goal_id:
-        return "ERROR: goal_delete requires 'id'"
-    return "OK: deleted" if _personal_os.delete_goal(goal_id) else f"ERROR: no goal {goal_id}"
+    goal_id, problem = _which("goal", args)
+    goal = _personal_os.get_goal(goal_id)
+    if goal is None or not _personal_os.delete_goal(goal_id):
+        return problem or f"ERROR: no goal {goal_id}"
+    return f"OK: deleted: {goal['title']}"
+
+
+def _event_line(event: dict) -> str:
+    status = str(event.get("status") or "confirmed")
+    more = [event.get("location"), status if status != "confirmed" else ""]
+    said = ", ".join(str(part) for part in (_personal_os.say_span(event), *more) if part)
+    return f"{event['title']}  ({said})"
+
+
+def _saved_event(event: dict) -> str:
+    # A model writes the year it was trained in. Yesterday is a slip as well, more often than not.
+    over = float(event.get("end_at") or 0) < time.time()
+    return f"OK: {event['id']}  {_event_line(event)}" + (
+        f"\n[That is in the past, it is now {when.say_now()}. Unless the user meant that, "
+        "correct it with calendar_event_update]"
+        if over
+        else ""
+    )
+
+
+def _event_times(args: dict) -> dict:
+    names = {
+        "start": "start_at",
+        "end": "end_at",
+        "duration": "length",
+        "duration_minutes": "length",
+        "all_day": "all_day",
+    }
+    return {name: args[key] for key, name in names.items() if args.get(key) not in (None, "")}
 
 
 def t_calendar_event_add(args: dict, ctx: ToolContext) -> str:
     if not args.get("title") or not args.get("start"):
         return "ERROR: calendar_event_add requires 'title' and 'start'"
-    event = _personal_os.create_event(
-        args["title"],
-        start_at=args["start"],
-        end_at=args.get("end"),
-        description=args.get("description", ""),
-        location=args.get("location", ""),
-        all_day=bool(args.get("all_day", False)),
-        source=args.get("source", "cagentic"),
-        external_id=args.get("external_id", ""),
-    )
-    return f"OK: {event['id']} — {event['title']}"
+    try:
+        event = _personal_os.create_event(
+            args["title"],
+            description=args.get("description", ""),
+            location=args.get("location", ""),
+            **_event_times(args),
+        )
+    except ValueError as e:
+        return _unclear(e)
+    return _saved_event(event)
 
 
 def t_calendar_event_list(args: dict, ctx: ToolContext) -> str:
-    start = args.get("start", time.time() - 86400)
-    end = args.get("end", time.time() + 30 * 86400)
-    events = _personal_os.list_events(start_at=start, end_at=end)
+    try:
+        # Whole days: "today" to "today" was no time at all, and never had anything in it.
+        start, end, _ = _personal_os.event_span(
+            args.get("start") or "today",
+            args.get("end") or (None if args.get("start") else "in 30 days"),
+            all_day=True,
+            ahead=False,  # last January can be asked for
+        )
+    except ValueError:  # "this week": showing more than was asked beats an error
+        start, end, _ = _personal_os.event_span("today", "in 30 days", all_day=True)
+    events = _personal_os.list_events(start_at=start + 1, end_at=end - 1)
     if not events:
-        return "(no calendar events)"
-    return "\n".join(
-        f"{e['id']}  {time.strftime('%Y-%m-%d %H:%M', time.localtime(e['start_at']))}  "
-        f"{e['title']}" + (f" @ {e['location']}" if e.get("location") else "")
-        for e in events[:100]
-    )
+        span = {"start_at": start, "end_at": end, "all_day": True}
+        return f"(no calendar events {_personal_os.say_span(span).removesuffix(', all day')})"
+    more = f"\n… {len(events) - 100} more" if len(events) > 100 else ""
+    return "\n".join(f"{e['id']}  {_event_line(e)}" for e in events[:100]) + more
 
 
 def t_calendar_event_update(args: dict, ctx: ToolContext) -> str:
-    event_id = str(args.get("id", ""))
-    if not event_id:
-        return "ERROR: calendar_event_update requires 'id'"
-    changes = {
-        key: args[key]
-        for key in ("title", "description", "location", "all_day", "status")
-        if key in args
-    }
-    if "start" in args:
-        changes["start_at"] = args["start"]
-    if "end" in args:
-        changes["end_at"] = args["end"]
-    event = _personal_os.update_event(event_id, **changes)
-    return f"OK: {event['id']} — {event['title']}" if event else f"ERROR: no event {event_id}"
+    event_id, problem = _which("event", args)
+    if problem:
+        return problem
+    changes = {key: args[key] for key in ("description", "location", "status") if key in args}
+    if args.get("id") and args.get("title"):
+        changes["title"] = args["title"]
+    changes |= _event_times(args)
+    try:
+        event = _personal_os.update_event(event_id, **changes)
+    except ValueError as e:
+        return _unclear(e)
+    return _saved_event(event) if event else f"ERROR: no event {event_id}"
 
 
 def t_calendar_event_delete(args: dict, ctx: ToolContext) -> str:
-    event_id = str(args.get("id", ""))
-    if not event_id:
-        return "ERROR: calendar_event_delete requires 'id'"
-    return (
-        "OK: deleted"
-        if _personal_os.delete_event(event_id)
-        else f"ERROR: no calendar event {event_id}"
-    )
+    event_id, problem = _which("event", args)
+    event = _personal_os.get_event(event_id)
+    if event is None or not _personal_os.delete_event(event_id):
+        return problem or f"ERROR: no calendar event {event_id}"
+    return f"OK: deleted: {event['title']}"
 
 
 def t_personal_briefing(args: dict, ctx: ToolContext) -> str:
-    data = _personal_os.briefing()
-    lines = [
-        f"{data['greeting']} — {data['date_label']}",
-        f"Today: {data['stats']['events_today']} events, "
-        f"{data['stats']['open_deadlines']} open deadlines, "
-        f"{data['stats']['active_goals']} active goals",
-    ]
-    lines.extend(f"- {item['title']}: {item['body']}" for item in data["insights"])
-    if data["agenda"]:
-        lines.append("Upcoming:")
-        lines.extend(
-            f"- {time.strftime('%a %H:%M', time.localtime(item['start_at']))} {item['title']}"
-            for item in data["agenda"][:12]
-        )
+    from . import plans  # it lists the routines, which build on more than tools do
+
+    found = [i for i in _personal_os.briefing()["insights"] if i["id"] != "overdue"]
+    lines = [f"It is {when.say_now()}.", *(f"{i['title']}: {i['body']}" for i in found)]
+    lines.append(plans.overview() or "Nothing is planned and there are no active goals.")
+    if new := _inbox.unread_count():
+        lines.append(f"New in the inbox: {new} (inbox_list shows them)")
     return "\n".join(lines)
 
 
@@ -1878,53 +2092,105 @@ def t_email_connection_delete(args: dict, ctx: ToolContext) -> str:
     return "OK: deleted" if deleted else f"ERROR: no email connection {connection_id}"
 
 
-def t_routine_create(args: dict, ctx: ToolContext) -> str:
-    if not args.get("name"):
-        return "ERROR: routine_create requires 'name'"
-    routine = _routines.create_routine(
-        args["name"],
-        kind=args.get("kind", "daily_plan"),
-        schedule_time=args.get("schedule_time", "08:00"),
-        days=args.get("days"),
-        prompt=args.get("prompt", ""),
-        enabled=bool(args.get("enabled", True)),
+def _routine_line(routine: dict) -> str:
+    off = "" if routine.get("enabled", True) else ", off"
+    return f"{routine['name']}  ({_routines.say_times(routine)}{off})"
+
+
+def _routine_times(args: dict, known: dict | None = None) -> dict:
+    """The days and the time a call names, for a new routine or for the *known* one it changes."""
+    said = str(args.get("when") or "").strip()
+    if not said:
+        return {}
+    days, clock = _routines.times_of(said, known)
+    return {"days": days, "schedule_time": clock}
+
+
+def _saved_routine(routine: dict, ctx: ToolContext) -> str:
+    """What is set now, and what the user has to know about it: how it runs, and what it can't."""
+    from .config import get_value
+
+    cfg = getattr(getattr(ctx, "engine", None), "config", None) or {}
+    said = f"OK: {routine['id']}  {_routine_line(routine)}"
+    if not routine.get("enabled", True):
+        return said + "\nIt doesn't run while it is off."
+    if get_value(cfg, "proactive.enabled", True) is False:
+        return (
+            f'{said}\nIt will NOT run: "Reminders, deadlines and routines" is off in Settings > '
+            "Notifications. Tell the user."
+        )
+    said += (
+        f"\nIt runs next {when.say(routine['next_run_at'])}, while the Cagentic app is open or in the "
+        "tray. The result comes as a notification and is kept in a chat of that name."
     )
-    return f"OK: {routine['id']} — {routine['name']} at {routine['schedule_time']}"
+    if routine.get("web"):
+        return said + " It can use the web, and doesn't see the calendar, notes or chats."
+    return (
+        said + "\n[It can't use the web. If the task needs that, call routine_update with web=true]"
+    )
+
+
+def t_routine_create(args: dict, ctx: ToolContext) -> str:
+    kind = str(args.get("kind") or "").strip().lower()
+    prompt = str(args.get("prompt") or "").strip()
+    if not prompt and kind not in ("daily_plan", "inbox_digest", "weekly_review"):
+        return "ERROR: routine_create requires 'prompt': what to do each time"
+    try:
+        times = _routine_times(args)
+        if not times:
+            return "ERROR: routine_create requires 'when', like 'every weekday at 8:00'"
+        routine = _routines.create_routine(
+            args.get("name") or textwrap.shorten(prompt or kind.replace("_", " "), 48),
+            kind=kind if kind in _routines.KINDS else "custom",
+            prompt=prompt,
+            web=bool(args.get("web")),
+            **times,
+        )
+    except ValueError as e:
+        return _unclear(e)
+    return _saved_routine(routine, ctx)
 
 
 def t_routine_list(args: dict, ctx: ToolContext) -> str:
     items = _routines.list_routines(include_disabled=bool(args.get("include_disabled", True)))
     if not items:
-        return "(no proactive routines)"
-    return "\n".join(
-        f"{item['id']}  [{'on' if item.get('enabled') else 'off'}]  "
-        f"{item['schedule_time']}  {item['name']} ({item['kind']})"
-        for item in items
-    )
+        return "(no routines)"
+    lines = []
+    for item in items:
+        parts = [f"{item['id']}  {_routine_line(item)}"]
+        if item["next_run_at"]:
+            parts.append(f"next {when.say(item['next_run_at'])}")
+        if item.get("last_error"):
+            parts.append(f"last time it didn't run: {item['last_error']}")
+        elif item.get("last_run_at"):
+            parts.append(f"last run {when.say(item['last_run_at'])}")
+        lines.append("; ".join(parts))
+    return "\n".join(lines)
 
 
 def t_routine_update(args: dict, ctx: ToolContext) -> str:
-    routine_id = str(args.get("id", ""))
-    if not routine_id:
-        return "ERROR: routine_update requires 'id'"
-    changes = {
-        key: args[key]
-        for key in ("name", "kind", "schedule_time", "days", "prompt", "enabled")
-        if key in args
-    }
-    routine = _routines.update_routine(routine_id, **changes)
-    return (
-        f"OK: {routine['id']} — {routine['name']}" if routine else f"ERROR: no routine {routine_id}"
-    )
+    routine_id, problem = _which("routine", args)
+    if problem:
+        return problem
+    changes = {key: args[key] for key in ("prompt", "enabled", "web") if args.get(key) is not None}
+    if args.get("id") and args.get("name"):  # without an id, the name says which one
+        changes["name"] = args["name"]
+    try:
+        changes |= _routine_times(args, _routines.get_routine(routine_id))
+        if not changes:
+            return "ERROR: nothing to change: give 'when', 'prompt', 'name', 'web' or 'enabled'"
+        routine = _routines.update_routine(routine_id, **changes)
+    except ValueError as e:
+        return _unclear(e)
+    return _saved_routine(routine, ctx) if routine else f"ERROR: no routine {routine_id}"
 
 
 def t_routine_delete(args: dict, ctx: ToolContext) -> str:
-    routine_id = str(args.get("id", ""))
-    if not routine_id:
-        return "ERROR: routine_delete requires 'id'"
-    return (
-        "OK: deleted" if _routines.delete_routine(routine_id) else f"ERROR: no routine {routine_id}"
-    )
+    routine_id, problem = _which("routine", args)
+    routine = _routines.get_routine(routine_id)
+    if routine is None or not _routines.delete_routine(routine_id):
+        return problem or f"ERROR: no routine {routine_id}"
+    return f"OK: deleted: {routine['name']}"
 
 
 # ============================================================================
@@ -2123,158 +2389,175 @@ def t_mcp_restart(args: dict, ctx: ToolContext) -> str:
 
 
 def _browser(ctx: ToolContext):
-    """Get (lazily creating + starting) the BrowserBridge on the state."""
+    """The connection to Chrome, started if there is none yet. None where there is no state."""
+    from .browser import bridge_of
+
     state = getattr(ctx, "state", None)
-    if state is None:
-        return None
-    if getattr(state, "browser", None) is None:
-        from .browser import BrowserBridge
-
-        engine = getattr(ctx, "engine", None)
-        cfg = (engine.config if engine is not None else {}) or {}
-        browser_cfg = cfg.get("browser")
-        if not isinstance(browser_cfg, dict):
-            browser_cfg = {}
-        raw_port = browser_cfg.get("port", 8765)
-        try:
-            port = 0 if isinstance(raw_port, bool) else int(raw_port)
-        except (TypeError, ValueError):
-            port = 8765
-        if not 1 <= port <= 65535:
-            port = 8765
-        bridge = BrowserBridge(port=port, site_rules=browser_cfg.get("sites"))
-        if bridge.start():
-            state.update(browser=bridge)
-        return bridge
-    return state.browser
+    return None if state is None else bridge_of(state, getattr(ctx.engine, "config", None))
 
 
-def _browser_setup_hint(bridge) -> str:
+def _browser_ready(ctx: ToolContext) -> bool:
+    """Whether the model has the browser tools and a browser is there for them."""
+    bridge = getattr(ctx.state, "browser", None)
+    groups = getattr(ctx.state, "tool_groups", None)
+    return "browser" in active_groups(groups) and bridge is not None and bridge.at_hand()
+
+
+def _browser_help(bridge) -> str:
+    """What the model tells somebody whose browser isn't connected."""
+    from .browser import OLD_KEY, OUTDATED
+
+    if bridge.outdated():
+        said = OUTDATED
+    elif bridge.auth_failing():
+        said = OLD_KEY
+    else:
+        said = "Chrome isn't connected to Cagentic, so the browser tools can't do anything yet."
     return (
-        f"the Cagentic Chrome extension isn't connected (bridge listening on "
-        f"port {bridge.port}). To connect it: open chrome://extensions, turn on "
-        f"Developer mode, click 'Load unpacked', and select the 'extension/' "
-        f"folder in the Cagentic repo. Run /browser for the exact path."
+        f"{said} The steps are in the app under Settings > Tools > Browser, and in the terminal "
+        "with /browser. Tell the user, and don't try again before they have done it."
     )
 
 
+def _browser_tool(tool: Callable[[dict, ToolContext], str]) -> Callable[[dict, ToolContext], str]:
+    @functools.wraps(tool)
+    def answered(args: dict, ctx: ToolContext) -> str:
+        try:
+            return tool(args, ctx)
+        except (ToolError, _web.WebError) as exc:
+            return f"ERROR: {exc}"
+
+    return answered
+
+
+def _in_browser(ctx: ToolContext, action: str, timeout: float = 30.0, **params: Any) -> dict:
+    """Have the browser do something and return what came of it."""
+    from .browser import NOT_CONNECTED, OUTDATED
+
+    bridge = _browser(ctx)
+    if bridge is None:
+        raise ToolError("the browser can't be used here")
+    # One reply stays in the tab it works in. "The active tab" is another one as soon as the
+    # person looks at something else meanwhile, and the next click landed there.
+    reply = (id(ctx.engine), getattr(ctx.state, "turn_index", 0))
+    if bridge.last_tab[0] == reply:
+        params["last_tab"] = bridge.last_tab[1]
+    answer = bridge.send(action, params, timeout=timeout)
+    if not answer["ok"]:
+        problem = answer["error"]
+        raise ToolError(_browser_help(bridge) if problem in (NOT_CONNECTED, OUTDATED) else problem)
+    result = answer["result"]
+    if not isinstance(result, dict):
+        return {"result": result}
+    if "tab" in result:
+        bridge.last_tab = (reply, result["tab"])
+    return result
+
+
+def _page_now(result: dict) -> str:
+    """Where the browser is after a click or a step to another page."""
+    if not result.get("url"):
+        return "The tab has closed."  # it was the button that does that
+    title = _web._one_line(str(result.get("title") or "")) or "a page without a title"
+    where = f'"{title}", {result["url"]}'
+    if result.get("new_tab"):
+        return f"It opened a new tab, {result.get('tab')}: {where}"
+    return f"The page is now {where}"
+
+
+@_browser_tool
 def t_browser_status(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    if b.error:
-        return f"ERROR: browser bridge could not start — {b.error}"
-    if b.is_connected():
-        return f"OK: the Chrome extension is connected (bridge on port {b.port})."
-    return _browser_setup_hint(b)
+    bridge = _browser(ctx)
+    if bridge is None:
+        return "ERROR: the browser can't be used here"
+    if bridge.error:
+        return f"ERROR: {bridge.error}"
+    if not bridge.connect() or bridge.outdated():
+        return _browser_help(bridge)
+    return "OK: Chrome is connected."
 
 
+@_browser_tool
 def t_browser_tabs(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    r = b.send("tabs", {})
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    tabs = r.get("result") or []
+    tabs = _in_browser(ctx, "tabs")["result"] or []
     if not tabs:
-        return "(no open browser tabs)"
-    lines = []
-    for t in tabs:
-        mark = "*" if t.get("active") else " "
-        title = (t.get("title") or "")[:60]
-        lines.append(f"  [{mark}] tab {t.get('id')}  {title}  — {t.get('url', '')}")
-    return _truncate("\n".join(lines))
+        return "(no tabs are open)"
+    lines = ["Open tabs, by their tab_id. * is the one the user is looking at."]
+    for tab in tabs[:60]:
+        title = _web._one_line(str(tab.get("title") or ""), 70)
+        url = _web._one_line(str(tab.get("url") or ""), 120)
+        lines.append(f"{'*' if tab.get('active') else ' '} {tab.get('id')}  {title}  {url}")
+    if len(tabs) > 60:
+        lines.append(f"… and {len(tabs) - 60} more")
+    return "\n".join(lines)
 
 
+@_browser_tool
 def t_browser_read(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    r = b.send("read", {"tab_id": args.get("tab_id")})
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    return _truncate(f"{res.get('title', '')}\n{res.get('url', '')}\n\n{res.get('text', '')}")
+    page = _in_browser(ctx, "read", tab_id=args.get("tab_id"))
+    if "pdf" in str(page.get("kind")):
+        raise ToolError(
+            f"this tab shows a PDF, which web_fetch can read: {page.get('url')}. If the site wants "
+            "a sign-in, browser_download gets it, and read_file reads it then."
+        )
+    return _web.in_the_browser(
+        page,
+        view=str(args.get("view") or "article").strip().lower(),
+        part=_whole(args.get("part"), 1),
+        room=_page_room(ctx),
+    )
 
 
+@_browser_tool
 def t_browser_open(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    url = args.get("url")
-    if not url:
-        return "ERROR: browser_open requires 'url'"
+    url = _web.address(args["url"])
     if not ctx.confirm("open a browser tab", url):
         return "ERROR: user denied"
-    r = b.send("open", {"url": url, "active": args.get("active", True)})
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    return f"OK: opened tab {res.get('id')} → {res.get('url', url)}"
+    page = _in_browser(ctx, "open", url=url, active=args.get("active", True))
+    title = _web._one_line(str(page.get("title") or "")) or "a page without a title"
+    return f'OK: opened "{title}" in tab {page.get("tab")}\n{page.get("url") or url}'
 
 
+@_browser_tool
 def t_browser_navigate(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    url = args.get("url")
-    if not url:
-        return "ERROR: browser_navigate requires 'url'"
+    url = _web.address(args["url"])
     if not ctx.confirm("navigate the browser", url):
         return "ERROR: user denied"
-    r = b.send("navigate", {"url": url, "tab_id": args.get("tab_id")})
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    return f"OK: navigated to {url}"
+    page = _in_browser(ctx, "navigate", url=url, tab_id=args.get("tab_id"))
+    return f"OK. {_page_now(page)}"
 
 
+@_browser_tool
 def t_browser_click(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    selector = args.get("selector")
-    text = args.get("text")
+    selector, text = args.get("selector"), args.get("text")
     if not selector and not text:
-        return "ERROR: browser_click requires 'selector' or 'text'"
-    target = selector or f"text:{text}"
-    if not ctx.confirm("click in the browser", target):
+        raise ToolError('browser_click needs what to click: text="Next", or a CSS selector')
+    if not ctx.confirm("click in the browser", str(selector or text)):
         return "ERROR: user denied"
-    r = b.send("click", {"selector": selector, "text": text, "tab_id": args.get("tab_id")})
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    if not res.get("ok"):
-        return f"ERROR: {res.get('error', 'click failed')}"
-    return f"OK: clicked {res.get('clicked', target)}"
+    done = _in_browser(ctx, "click", selector=selector, text=text, tab_id=args.get("tab_id"))
+    same = done.get("same") or 1
+    others = f" ({same} here are called that, this was the first)" if same > 1 else ""
+    return f"OK: clicked {done.get('clicked')}{others}. {_page_now(done)}"
 
 
+@_browser_tool
 def t_browser_fill(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    selector = args.get("selector")
-    value = args.get("value")
+    selector, value = args.get("selector"), args.get("value")
     if not selector or value is None:
-        return "ERROR: browser_fill requires 'selector' and 'value'"
+        raise ToolError("browser_fill needs 'selector', the field, and 'value', what goes in it")
     if not ctx.confirm("fill a browser field", f"{selector} = {str(value)[:60]}"):
         return "ERROR: user denied"
-    r = b.send("fill", {"selector": selector, "value": value, "tab_id": args.get("tab_id")})
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    if not res.get("ok"):
-        return f"ERROR: {res.get('error', 'fill failed')}"
-    return f"OK: filled {selector}"
+    submit = bool(args.get("submit"))
+    done = _in_browser(
+        ctx, "fill", selector=selector, value=value, submit=submit, tab_id=args.get("tab_id")
+    )
+    filled = f"OK: filled {done.get('filled')}"
+    return f"{filled} and pressed Enter. {_page_now(done)}" if submit else filled
 
 
+@_browser_tool
 def t_browser_eval(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    code = args.get("code")
-    if not code:
-        return "ERROR: browser_eval requires 'code'"
+    code = args["code"]
     # Show the full script in the approval detail so a dangerous tail isn't
     # hidden behind a truncation; flag very long scripts explicitly.
     if len(code) > 2000:
@@ -2283,243 +2566,196 @@ def t_browser_eval(args: dict, ctx: ToolContext) -> str:
         detail = code
     if not ctx.confirm("run JavaScript in the browser", detail):
         return "ERROR: user denied"
-    r = b.send("eval", {"code": code, "tab_id": args.get("tab_id")})
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    if not res.get("ok"):
-        return f"ERROR: {res.get('error', 'eval failed')}"
-    return _truncate(f"OK: {res.get('value', '')}")
+    done = _in_browser(ctx, "eval", code=code, tab_id=args.get("tab_id"))
+    return _truncate(f"OK: {done.get('value', '')}")
 
 
+@_browser_tool
 def t_browser_close(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
     tab_id = args.get("tab_id")
     if tab_id is None:
-        return "ERROR: browser_close requires 'tab_id' (use browser_tabs to find it)"
+        raise ToolError("browser_close needs 'tab_id'. browser_tabs lists them")
     if not ctx.confirm("close a browser tab", f"tab {tab_id}"):
         return "ERROR: user denied"
-    r = b.send("close", {"tab_id": tab_id})
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    return f"OK: closed tab {tab_id}"
+    done = _in_browser(ctx, "close", tab_id=tab_id)
+    return f'OK: closed "{_web._one_line(str(done.get("title") or f"tab {tab_id}"))}"'
 
 
+@_browser_tool
 def t_browser_scroll(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    to = args.get("to")
-    y = args.get("y")
-    selector = args.get("selector")
-    target = selector or (f"y={y}" if y is not None else (to or "bottom"))
-    if not ctx.confirm("scroll the page", target):
+    to, y, selector = args.get("to"), args.get("y"), args.get("selector")
+    if not ctx.confirm("scroll the page", str(selector or y or to or "bottom")):
         return "ERROR: user denied"
-    r = b.send(
-        "scroll",
-        {
-            "to": to,
-            "y": y,
-            "selector": selector,
-            "tab_id": args.get("tab_id"),
-        },
-    )
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    if not res.get("ok"):
-        return f"ERROR: {res.get('error', 'scroll failed')}"
-    return f"OK: scrolled {res.get('scrolled', target)}"
+    done = _in_browser(ctx, "scroll", to=to, y=y, selector=selector, tab_id=args.get("tab_id"))
+    return f"OK: scrolled {done.get('scrolled')}"
 
 
+@_browser_tool
 def t_browser_screenshot(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    r = b.send("screenshot", {"tab_id": args.get("tab_id")}, timeout=15)
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    img_b64 = res.get("data")
-    if not img_b64:
-        return "ERROR: screenshot returned no image data"
-    w = res.get("width") or 0
-    h = res.get("height") or 0
+    sees = getattr(ctx.engine, "sees_pictures", None)
+    if sees is not None and sees() is False:
+        # It was told that a picture is attached, and described one it had never seen.
+        raise ToolError(
+            "this model can't see pictures. browser_read gives the text of the page, and "
+            "browser_links what there is to click and to fill in."
+        )
+    shot = _in_browser(ctx, "screenshot", tab_id=args.get("tab_id"))
+    picture = shot.get("data")
+    if not picture:
+        raise ToolError("the browser took no picture")
     # Hand the raw base64 to the engine so it can attach the image to the
     # tool result message — vision-capable Ollama models will see it.
-    try:
-        ctx.pending_images.append(img_b64)
-    except Exception:
-        logger.warning("browser_screenshot: could not queue image for vision", exc_info=True)
-    # Also save a copy to disk so the user can open it directly.
+    ctx.pending_images.append(picture)
     saved = ""
     try:
-        import base64 as _b64
-        import time as _t
-        from pathlib import Path
-
-        sdir = Path.home() / ".config" / "cagentic" / "screenshots"
-        sdir.mkdir(parents=True, exist_ok=True)
-        path = sdir / f"shot-{int(_t.time())}.png"
-        path.write_bytes(_b64.b64decode(img_b64))
-        saved = f"  ·  saved to {path}"
-    except Exception:
+        folder = config_dir() / "screenshots"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"shot-{time.strftime('%Y%m%d-%H%M%S')}.png"
+        path.write_bytes(base64.b64decode(picture))
+        saved = f" It is saved as {path}."
+    except (OSError, ValueError):
         logger.warning("browser_screenshot: failed saving screenshot to disk", exc_info=True)
     return (
-        f"OK: captured the viewport ({w}×{h}). The image is attached for "
-        f"vision models — use browser_click_at with x,y in this coordinate "
-        f"space (origin top-left).{saved}"
+        f"OK: this is what the tab shows, {shot.get('width')} × {shot.get('height')} pixels "
+        f"(image attached). browser_click_at takes places on it, from the top left.{saved}"
     )
 
 
+@_browser_tool
 def t_browser_links(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    r = b.send("links", {"tab_id": args.get("tab_id")}, timeout=15)
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    links = res.get("links") or []
-    if not links:
-        return "(no links found on this page)"
-    contains = (args.get("contains") or "").lower().strip()
-    if contains:
-        links = [
-            ln
-            for ln in links
-            if contains in (ln.get("text", "").lower())
-            or contains in (ln.get("aria", "").lower())
-            or contains in (ln.get("href", "").lower())
-        ]
-    out = []
-    for ln in links[:120]:
-        label = (ln.get("text") or ln.get("aria") or "").strip()
-        label = label.replace("\n", " ")
-        out.append(f"  {label[:80]}  →  {ln.get('href', '')}")
-    head = f"{len(links)} link(s){' matching ' + contains if contains else ''}:"
-    return _truncate(head + "\n" + "\n".join(out))
+    contains = str(args.get("contains") or "").strip()
+    found = _in_browser(ctx, "links", contains=contains, tab_id=args.get("tab_id"))
+    things = found.get("links") or []
+    if not things:
+        about = f' that say "{contains}"' if contains else ""
+        return f"(there are no links, buttons or fields{about} on this page)"
+    links, buttons, fields = (
+        [thing for thing in things if thing.get("kind") == kind]
+        for kind in ("link", "button", "field")
+    )
+    lines = []
+    if fields:
+        lines.append("Fields: " + " · ".join(f'"{f["text"]}"' for f in fields[:60]))
+    if buttons:
+        lines.append("Buttons: " + " · ".join(b["text"] for b in buttons[:100]))
+    if links:
+        lines.append("Links:")
+        lines += [f"  {link['text'] or '(picture)'}  →  {link['href']}" for link in links[:120]]
+    left = (found.get("more") or 0) + max(0, len(links) - 120) + max(0, len(buttons) - 100)
+    if left:
+        lines.append(f"[{left} more are not listed. 'contains' narrows it down.]")
+    return _truncate("\n".join(lines))
 
 
+# What a server calls a file it gave no name with an ending.
+_ENDINGS = {
+    "pdf": ".pdf",
+    "wordprocessingml": ".docx",
+    "msword": ".doc",
+    "spreadsheetml": ".xlsx",
+    "ms-excel": ".xls",
+    "presentationml": ".pptx",
+    "ms-powerpoint": ".ppt",
+    "csv": ".csv",
+    "json": ".json",
+    "html": ".html",
+    "xml": ".xml",
+    "zip": ".zip",
+    "png": ".png",
+    "jpeg": ".jpg",
+    "gif": ".gif",
+    "webp": ".webp",
+    "text/plain": ".txt",
+}
+
+
+def _file_name(found: dict) -> str:
+    """What to call a downloaded file: as the site calls it, or else its address does."""
+    said = str(found.get("disposition") or "")
+    if match := re.search(r"filename\*\s*=\s*[\w-]*'[^']*'([^;]+)", said, re.IGNORECASE):
+        name = unquote(match.group(1).strip())
+    elif match := re.search(r'filename\s*=\s*(?:"([^"]+)"|([^;]+))', said, re.IGNORECASE):
+        name = match.group(1) or match.group(2)
+    else:
+        name = unquote(urlsplit(str(found.get("url") or "")).path).rstrip("/")
+    name = name.replace("\\", "/").rsplit("/", 1)[-1]
+    name = re.sub(r'[<>:"|?*\x00-\x1f]+', "_", name).strip(" .")[-120:]
+    if not re.search(r"\.\w{1,8}$", name):
+        kind = str(found.get("contentType") or "").lower()
+        name = (name or "download") + next((e for k, e in _ENDINGS.items() if k in kind), "")
+    # Windows keeps these names for devices, whatever comes after the dot.
+    if re.match(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\.|$)", name):
+        name = "_" + name
+    return name
+
+
+@_browser_tool
 def t_browser_download(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    url = args.get("url")
-    if not url:
-        return "ERROR: browser_download requires 'url'"
+    url = _web.address(args["url"])
     if not ctx.confirm("download via browser", url[:80]):
         return "ERROR: user denied"
-    r = b.send("download", {"url": url}, timeout=120)
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    if not res.get("ok"):
-        return f"ERROR: {res.get('error', 'download failed')}"
-    data_b64 = res.get("data") or ""
-    if not data_b64:
-        return "ERROR: download returned no bytes"
-
-    # Hard ceiling on the decoded blob. Base64 inflates by ~4/3, so a too-large
-    # payload would otherwise be held fully in memory. Reject early using the
-    # encoded length, then re-check the decoded length defensively.
-    MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
-    approx_decoded = (len(data_b64) * 3) // 4
-    if approx_decoded > MAX_DOWNLOAD_BYTES:
-        return (
-            f"ERROR: download too large (~{approx_decoded:,} bytes, cap "
-            f"{MAX_DOWNLOAD_BYTES:,}). Fetch a smaller resource."
+    # Signed in as the person is, which is the point of going through their browser. Left out, a
+    # file behind a sign-in came as the sign-in page, saved under the name of the file.
+    found = _in_browser(ctx, "download", timeout=120, url=url, credentials=True)
+    raw = base64.b64decode(found.get("data") or "")
+    if not raw:
+        raise ToolError("the file is empty")
+    name = _file_name(found)
+    kind = str(found.get("contentType") or "").lower()
+    if "html" in kind and _wanted_a_file(url, found):
+        title = _web._one_line(web_text.parse(web_text.decode(raw, kind)).title)
+        raise ToolError(
+            f'the site answered with a web page, "{title or found.get("url")}", and not with a '
+            "file. The user may have to sign in there first: browser_open shows them the page."
         )
-
-    import base64 as _b64
-
-    try:
-        raw = _b64.b64decode(data_b64)
-    except Exception as e:
-        logger.warning("browser_download: base64 decode failed", exc_info=True)
-        return f"ERROR: bad base64 from extension: {e}"
-    if len(raw) > MAX_DOWNLOAD_BYTES:
-        return (
-            f"ERROR: download too large ({len(raw):,} bytes, cap "
-            f"{MAX_DOWNLOAD_BYTES:,}). Fetch a smaller resource."
-        )
-
-    # Decide on the destination path.
-    out_path = args.get("path")
-    if out_path:
+    if args.get("path"):
         try:
-            p = _resolve_contained(out_path, ctx.root)
+            path = _resolve_contained(str(args["path"]), ctx.root)
         except PathEscapeError as exc:
-            return f"ERROR: {exc}"
-        p.parent.mkdir(parents=True, exist_ok=True)
+            raise ToolError(str(exc)) from None
+        if path.is_dir() or not path.suffix:  # "downloads", rather than a file without an ending
+            path = path / name
     else:
-        import re as _re
-        import time as _t
-
-        ddir = Path.home() / ".config" / "cagentic" / "downloads"
-        ddir.mkdir(parents=True, exist_ok=True)
-        ext = ""
-        ct = (res.get("contentType") or "").lower()
-        if "pdf" in ct:
-            ext = ".pdf"
-        elif "html" in ct:
-            ext = ".html"
-        elif "json" in ct:
-            ext = ".json"
-        elif "text/plain" in ct:
-            ext = ".txt"
-        elif "csv" in ct:
-            ext = ".csv"
-        elif "presentation" in ct or "powerpoint" in ct:
-            ext = ".pptx"
-        elif "wordprocessing" in ct or "msword" in ct:
-            ext = ".docx"
-        elif "png" in ct:
-            ext = ".png"
-        elif "jpeg" in ct or "jpg" in ct:
-            ext = ".jpg"
-        elif "zip" in ct:
-            ext = ".zip"
-        # Try to lift a name out of the URL.
-        slug = _re.search(r"[?&]title=([^&]+)", url)
-        name = slug.group(1) if slug else f"download-{int(_t.time())}"
-        name = _re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:80]
-        p = ddir / (name + ext)
-
-    p.write_bytes(raw)
-    sz = len(raw)
-    return f"OK: saved {sz:,} bytes to {p}  (content-type: {res.get('contentType', 'unknown')})"
+        # In the workspace, where read_file can open it. It used to go into the settings folder,
+        # and the next step, reading it, was refused every time.
+        path = ctx.root / "downloads" / name
+        number = 2
+        while path.exists():
+            path = path.with_name(f"{Path(name).stem} ({number}){Path(name).suffix}")
+            number += 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(raw)
+    try:
+        shown = path.resolve().relative_to(ctx.root.resolve()).as_posix()
+    except ValueError:
+        shown = str(path)
+    return f"OK: saved as {shown} ({fmt_bytes(len(raw))}). read_file can read it."
 
 
+def _wanted_a_file(url: str, found: dict) -> bool:
+    """Whether a web page is not what this address promised."""
+    asked = urlsplit(url)
+    ending = PurePosixPath(asked.path).suffix.lower()
+    if ending and ending not in (".html", ".htm", ".php", ".asp", ".aspx", ".jsp"):
+        return True
+    return bool(
+        re.search(r"export|download", f"{asked.path}?{asked.query}", re.IGNORECASE)
+        or re.search(r"log-?in|sign-?in|accounts?\.|auth", str(found.get("url")), re.IGNORECASE)
+    )
+
+
+@_browser_tool
 def t_browser_click_at(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
-        return "ERROR: browser bridge unavailable"
-    x = args.get("x")
-    y = args.get("y")
-    if x is None or y is None:
-        return (
-            "ERROR: browser_click_at needs 'x' and 'y' — call "
-            "browser_screenshot first to see where things are"
-        )
+    try:
+        x, y = round(float(args["x"])), round(float(args["y"]))
+    except (KeyError, TypeError, ValueError):
+        raise ToolError(
+            "browser_click_at needs 'x' and 'y'. browser_screenshot shows where things are"
+        ) from None
     if not ctx.confirm("click at coordinates", f"({x}, {y})"):
         return "ERROR: user denied"
-    r = b.send(
-        "click_at",
-        {
-            "x": int(x),
-            "y": int(y),
-            "tab_id": args.get("tab_id"),
-        },
-    )
-    if not r.get("ok"):
-        return f"ERROR: {r.get('error')}"
-    res = r.get("result") or {}
-    if not res.get("ok"):
-        return f"ERROR: {res.get('error', 'click failed')}"
-    return f"OK: clicked {res.get('clicked', '')} at ({x}, {y})"
+    done = _in_browser(ctx, "click_at", x=x, y=y, tab_id=args.get("tab_id"))
+    return f"OK: clicked {done.get('clicked')} at ({x}, {y}). {_page_now(done)}"
 
 
 # ============================================================================
@@ -2527,403 +2763,35 @@ def t_browser_click_at(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def _ip_is_blocked(ip: str) -> bool:
-    """True if `ip` is loopback/link-local/private/reserved/multicast.
-
-    Reusable SSRF guard: refuses 127/8, 10/8, 172.16/12, 192.168/16,
-    169.254/16, ::1, fc00::/7, etc. so a URL (or a redirect hop) can't be
-    used to reach internal services.
-    """
-    import ipaddress
-
-    try:
-        addr = ipaddress.ip_address(ip)
-    except ValueError:
-        # Not a literal IP — treat as unsafe; we only ever pass resolved IPs.
-        return True
-    # ipaddress flags cover loopback, link-local, private, reserved,
-    # multicast and the unspecified address (0.0.0.0 / ::).
-    return (
-        addr.is_loopback
-        or addr.is_link_local
-        or addr.is_private
-        or addr.is_reserved
-        or addr.is_multicast
-        or addr.is_unspecified
+def t_web_fetch(args: dict, ctx: ToolContext) -> str:
+    return _web.fetch(
+        args["url"],
+        view=str(args.get("view") or "article").strip().lower(),
+        part=_whole(args.get("part"), 1),
+        room=_page_room(ctx),
+        verify=not ctx.insecure_ssl,
+        browser=_browser_ready(ctx),
     )
 
 
-def _host_is_blocked(host: str) -> tuple[bool, str]:
-    """Resolve `host` and report whether any resolved IP is in a blocked range.
-
-    Returns (blocked, detail). Blocks when resolution fails or any address
-    falls in a private/loopback/link-local/reserved range. We block if *any*
-    resolved address is unsafe (DNS rebinding / multi-record defence).
-    """
-    import socket
-
-    if not host:
-        return True, "missing host"
+def _whole(value: Any, default: int) -> int:
     try:
-        infos = socket.getaddrinfo(host, None)
-    except OSError as exc:
-        logger.warning("web_fetch: DNS resolution failed for %r", host, exc_info=True)
-        return True, f"could not resolve host {host!r}: {exc}"
-    for info in infos:
-        ip = str(info[4][0])
-        if _ip_is_blocked(ip):
-            return True, f"host {host!r} resolves to blocked address {ip}"
-    return False, ""
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
-def describe_request_error(exc: Exception, url: str) -> str:
-    """One actionable line for a failed HTTP request.
-
-    The raw `requests` exception string is a nested wall of urllib3 detail —
-    useless to the user and, worse, useless to the *model*, which then retries
-    the same doomed call. Name the actual cause and the actual fix.
-    """
-    import requests
-
-    text = str(exc)
-    host = ""
-    try:
-        from urllib.parse import urlparse
-
-        host = urlparse(url).hostname or ""
-    except ValueError:
-        host = ""
-
-    if isinstance(exc, requests.exceptions.SSLError):
-        # Overwhelmingly a corporate/school TLS-inspecting proxy, not a real
-        # attack — and there is a supported switch for it, so say so.
-        return (
-            f"ERROR: TLS certificate verification failed for {host or url}. "
-            "This usually means a network appliance (corporate/school proxy, or "
-            "some antivirus) is intercepting HTTPS with its own certificate. "
-            "Do NOT retry this URL as-is — either install that proxy's root "
-            "certificate, or the user can run `/set insecure_ssl true` to skip "
-            "verification for this session (which weakens transport security)."
-        )
-    if isinstance(exc, requests.exceptions.ConnectTimeout):
-        return f"ERROR: timed out connecting to {host or url}. The host may be down or blocked."
-    if isinstance(exc, requests.exceptions.ReadTimeout):
-        return f"ERROR: {host or url} accepted the connection but sent no response in time."
-    if isinstance(exc, requests.exceptions.TooManyRedirects):
-        return f"ERROR: too many redirects from {host or url}."
-    if isinstance(exc, requests.exceptions.ProxyError):
-        return f"ERROR: the configured HTTP proxy refused the request to {host or url}."
-    if isinstance(exc, requests.exceptions.ConnectionError):
-        lowered = text.lower()
-        if "name or service not known" in lowered or "nodename nor servname" in lowered:
-            return f"ERROR: could not resolve {host or url} — check the address or your DNS."
-        if "connection refused" in lowered:
-            return f"ERROR: {host or url} refused the connection."
-        return f"ERROR: could not reach {host or url} — no network route, or the host is offline."
-    # Anything else: one line of the underlying message, never the traceback.
-    first = text.splitlines()[0] if text else exc.__class__.__name__
-    return f"ERROR: fetch failed for {host or url}: {_truncate_line(first)}"
-
-
-def _truncate_line(text: str, limit: int = 200) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-def t_web_fetch(args: dict, ctx: ToolContext) -> str:
-    from urllib.parse import urljoin, urlparse
-
-    import requests
-
-    url = args["url"]
-    if not url.startswith(("http://", "https://")):
-        return "ERROR: url must be http:// or https://"
-    timeout = int(args.get("timeout", 20))
-    max_bytes = int(args.get("max_bytes", 200_000))
-    headers = {"User-Agent": "cagentic/0.1"}
-    max_redirects = 5
-
-    # Disable automatic redirect following so we can re-validate every hop
-    # against the SSRF guard (a public URL can 30x to a private one).
-    current = url
-    r = None
-    for _ in range(max_redirects + 1):
-        parsed = urlparse(current)
-        if parsed.scheme not in ("http", "https"):
-            return f"ERROR: refusing non-http(s) redirect target: {current}"
-        blocked, detail = _host_is_blocked(parsed.hostname or "")
-        if blocked:
-            return f"ERROR: refusing to fetch internal/blocked address ({detail})"
-        try:
-            r = requests.get(
-                current,
-                timeout=timeout,
-                headers=headers,
-                verify=not ctx.insecure_ssl,
-                stream=True,
-                allow_redirects=False,
-            )
-        except requests.RequestException as e:
-            # The traceback goes to the log file (see cagentic/logs.py); the
-            # model and the user get one sentence they can act on.
-            logger.warning("web_fetch: request to %r failed", current, exc_info=True)
-            return describe_request_error(e, current)
-        if r.is_redirect or r.status_code in (301, 302, 303, 307, 308):
-            location = r.headers.get("Location")
-            try:
-                r.close()
-            except Exception:
-                logger.warning("web_fetch: failed closing redirect response", exc_info=True)
-            if not location:
-                return f"ERROR: redirect with no Location header from {current}"
-            current = urljoin(current, location)
-            continue
-        break
-    else:
-        return f"ERROR: too many redirects (>{max_redirects})"
-
-    if r is None:
-        return "ERROR: fetch failed: no response"
-
-    chunks: list[bytes] = []
-    seen = 0
-    try:
-        for chunk in r.iter_content(8192):
-            if not chunk:
-                continue
-            # Hard total ceiling: never keep more than max_bytes overall.
-            remaining = max_bytes - seen
-            if remaining <= 0:
-                break
-            if len(chunk) > remaining:
-                chunk = chunk[:remaining]
-            chunks.append(chunk)
-            seen += len(chunk)
-            if seen >= max_bytes:
-                break
-    finally:
-        # Close in finally so a connection drop mid-stream (iter_content
-        # raising) still releases the socket instead of leaking it.
-        try:
-            r.close()
-        except Exception:
-            logger.warning("web_fetch: failed closing response", exc_info=True)
-    raw = b"".join(chunks)
-    try:
-        body = raw.decode(r.encoding or "utf-8", errors="replace")
-    except Exception:
-        logger.warning("web_fetch: decode with declared encoding failed", exc_info=True)
-        body = raw.decode("utf-8", errors="replace")
-    # Optional: strip HTML tags for readability.
-    if args.get("text_only") and ("<html" in body.lower() or "<body" in body.lower()):
-        body = _strip_html(body)
-    return _truncate(f"HTTP {r.status_code}  {current}\n{body}")
-
-
-_HTML_TAG_RX = re.compile(r"<[^>]+>")
-_HTML_SCRIPT_RX = re.compile(r"<(script|style)[^>]*>.*?</\1>", re.DOTALL | re.IGNORECASE)
-_HTML_WS_RX = re.compile(r"\n[ \t]*\n[ \t]*\n+")
-
-# Cap the input handed to backtracking regexes. Adversarial/huge HTML can make
-# the DOTALL script/style pattern backtrack pathologically; only scan a bounded
-# prefix so a hostile page can't hang the process.
-_HTML_SCAN_CAP = 512 * 1024  # 512 KB
-
-
-def _strip_html(html: str) -> str:
-    if len(html) > _HTML_SCAN_CAP:
-        html = html[:_HTML_SCAN_CAP]
-    text = _HTML_SCRIPT_RX.sub("", html)
-    text = _HTML_TAG_RX.sub("", text)
-    text = re.sub(r"&nbsp;", " ", text)
-    text = re.sub(r"&amp;", "&", text)
-    text = re.sub(r"&lt;", "<", text)
-    text = re.sub(r"&gt;", ">", text)
-    text = re.sub(r"&quot;", '"', text)
-    text = _HTML_WS_RX.sub("\n\n", text)
-    return text.strip()
-
-
-# DuckDuckGo answers a *GET* on duckduckgo.com/html/ with HTTP 202 and an
-# anti-bot "anomaly" interstitial carrying zero results, so every search failed
-# with a bare `ERROR: HTTP 202`. The form on that page POSTs to
-# html.duckduckgo.com, and that endpoint answers 200 with real results.
-_DDG_ENDPOINT = "https://html.duckduckgo.com/html/"
-_BING_RSS_ENDPOINT = "https://www.bing.com/search"
-
-_DDG_RESULT_RX = re.compile(
-    r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', re.DOTALL
-)
-# DDG has shipped the snippet as both an <a> and a <div> over the years, and it
-# is only a bonus on top of title+url — so close on whichever tag arrives rather
-# than losing every snippet the next time they switch.
-_DDG_SNIPPET_RX = re.compile(
-    r'class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>', re.DOTALL
-)
-# The interstitial names itself, which is what lets us say "blocked" instead of
-# reporting an empty-but-successful search.
-_DDG_CHALLENGE_RX = re.compile(r"anomaly|challenge-form|captcha", re.IGNORECASE)
-
-# Search pages increasingly challenge non-browser clients. Keep the primary
-# DDG parser because its results are good, but fail over to Bing's XML/RSS
-# representation when DDG serves an interstitial or is unavailable. XML is a
-# much more stable fallback contract than scraping a second engine's HTML.
-_SEARCH_CHALLENGE_RX = re.compile(
-    r"captcha|challenge-form|verify (?:that )?you are human|unusual traffic|"
-    r"automated queries|bot check|bots use",
-    re.IGNORECASE,
-)
-
-
-def _ddg_clean(fragment: str) -> str:
-    """Tags out, entities decoded, whitespace collapsed. Raw `&#x27;` in titles
-    reached the model, which then quoted them back verbatim; and the markup's
-    own newlines would break the one-line-per-field result layout."""
-    import html as html_mod
-
-    return " ".join(html_mod.unescape(_HTML_TAG_RX.sub("", fragment)).split())
-
-
-def _ddg_unwrap(href: str) -> str:
-    """DDG sometimes wraps hits as `//duckduckgo.com/l/?uddg=<encoded>`. The
-    model is handed these to fetch, so give it the destination, not the
-    redirector."""
-    if "duckduckgo.com/l/" not in href:
-        return href
-    from urllib.parse import parse_qs, urlsplit
-
-    try:
-        target = parse_qs(urlsplit(href).query).get("uddg", [""])[0]
-    except ValueError:
-        return href
-    return target or href
-
-
-def _format_search_results(results: list[tuple[str, str, str]], limit: int) -> str:
-    out: list[str] = []
-    for title, url, snippet in results[:limit]:
-        line = f"- {title}\n  {url}"
-        if snippet:
-            line += "\n  " + (snippet if len(snippet) <= 240 else snippet[:239] + "…")
-        out.append(line)
-    return _truncate("\n".join(out)) if out else "(no results)"
-
-
-def _search_ddg(query: str, limit: int, ctx: ToolContext) -> tuple[str | None, str | None]:
-    """Return ``(results, failure)`` for the DuckDuckGo HTML frontend."""
-    import requests
-
-    try:
-        r = requests.post(
-            _DDG_ENDPOINT,
-            data={"q": query},
-            headers={
-                "User-Agent": "Mozilla/5.0 cagentic/0.1",
-                # This endpoint is the search form's own target; a matching
-                # Referer makes it markedly less likely to serve the interstitial.
-                "Referer": "https://duckduckgo.com/",
-            },
-            timeout=15,
-            verify=not ctx.insecure_ssl,
-        )
-    except requests.RequestException as e:
-        logger.warning("web_search: DuckDuckGo request failed", exc_info=True)
-        return None, describe_request_error(e, _DDG_ENDPOINT).removeprefix("ERROR: ")
-
-    # Bound the HTML we run the (DOTALL, backtracking) result regexes over so a
-    # huge/adversarial response can't trigger pathological backtracking.
-    body = r.text
-    if len(body) > _HTML_SCAN_CAP:
-        body = body[:_HTML_SCAN_CAP]
-
-    hits = list(_DDG_RESULT_RX.finditer(body))
-    if not hits:
-        if _DDG_CHALLENGE_RX.search(body) or _SEARCH_CHALLENGE_RX.search(body):
-            return None, f"DuckDuckGo returned a bot check (HTTP {r.status_code})"
-        if r.status_code != 200:
-            return None, f"DuckDuckGo returned HTTP {r.status_code}"
-        return "(no results)", None
-
-    snippets = list(_DDG_SNIPPET_RX.finditer(body))
-    results: list[tuple[str, str, str]] = []
-    for i, m in enumerate(hits[:limit]):
-        # Pair by position: a snippet belongs to the last title above it, so
-        # only accept one that falls before the next result begins.
-        stop = hits[i + 1].start() if i + 1 < len(hits) else len(body)
-        nxt = next((s for s in snippets if m.end() < s.start() < stop), None)
-        snippet = _ddg_clean(nxt.group(1)) if nxt is not None else ""
-        results.append((_ddg_clean(m.group(2)), _ddg_unwrap(m.group(1)), snippet))
-    return _format_search_results(results, limit), None
-
-
-def _search_bing_rss(query: str, limit: int, ctx: ToolContext) -> tuple[str | None, str | None]:
-    """Structured fallback that avoids scraping another challenge-prone page."""
-    import xml.etree.ElementTree as ET
-
-    import requests
-
-    try:
-        r = requests.get(
-            _BING_RSS_ENDPOINT,
-            params={"q": query, "format": "rss"},
-            headers={
-                "User-Agent": "Mozilla/5.0 cagentic/0.1",
-                "Accept": "application/rss+xml, application/xml, text/xml",
-            },
-            timeout=15,
-            verify=not ctx.insecure_ssl,
-        )
-    except requests.RequestException as e:
-        logger.warning("web_search: Bing RSS request failed", exc_info=True)
-        return None, describe_request_error(e, _BING_RSS_ENDPOINT).removeprefix("ERROR: ")
-
-    body = r.content[:_HTML_SCAN_CAP]
-    preview = body[:16_384].decode(r.encoding or "utf-8", errors="replace")
-    if _SEARCH_CHALLENGE_RX.search(preview):
-        return None, f"Bing returned a bot check (HTTP {r.status_code})"
-    if r.status_code != 200:
-        return None, f"Bing returned HTTP {r.status_code}"
-    try:
-        root = ET.fromstring(body)
-    except (ET.ParseError, ValueError):
-        logger.warning("web_search: Bing returned malformed RSS")
-        return None, "Bing returned an unreadable RSS response"
-
-    results: list[tuple[str, str, str]] = []
-    for item in root.findall(".//item"):
-        title = _ddg_clean(item.findtext("title") or "")
-        url = (item.findtext("link") or "").strip()
-        snippet = _ddg_clean(item.findtext("description") or "")
-        if title and url.startswith(("http://", "https://")):
-            results.append((title, url, snippet))
-        if len(results) >= limit:
-            break
-    if not results:
-        return "(no results)", None
-    return _format_search_results(results, limit), None
+def _page_room(ctx: ToolContext) -> int:
+    """How many characters of a page go into one answer: a quarter of what the model can read at
+    once, so that the question and the next step still fit. More was cut out of the middle later."""
+    window_of = getattr(ctx.engine, "context_window", None)
+    window = int(window_of(ask=False)) if window_of else MAX_OUTPUT_CHARS
+    return max(3000, min(window, MAX_OUTPUT_CHARS - 1000))
 
 
 def t_web_search(args: dict, ctx: ToolContext) -> str:
-    """Search the web with automatic fallback when a provider blocks bots."""
-    query = str(args["query"]).strip()
-    if not query:
-        return "ERROR: query must not be empty"
-    limit = max(1, min(int(args.get("limit", 10)), 20))
-
-    result, ddg_failure = _search_ddg(query, limit, ctx)
-    if result is not None:
-        return result
-
-    result, bing_failure = _search_bing_rss(query, limit, ctx)
-    if result is not None:
-        return result
-
-    details = "; ".join(part for part in (ddg_failure, bing_failure) if part)
-    return (
-        "ERROR: all search providers failed"
-        + (f": {details}" if details else "")
-        + ". Do not immediately retry the same search; fetch a known URL or try a narrower query."
-    )
+    limit = _whole(args.get("limit"), 10)
+    return _web.search(str(args["query"]), limit, verify=not ctx.insecure_ssl)
 
 
 # ============================================================================
@@ -3186,10 +3054,20 @@ TIMED_OUT_NOTE = (
 )
 
 
-def _confinement_note(note: str) -> list[str]:
+def _confinement_note(ctx: ToolContext) -> list[str]:
     # Never let a missing sandbox be silent: the user's safety expectation
-    # depends on knowing whether one is actually in place.
-    return [f"NOTE: {note}"] if note.startswith("NOT sandboxed") else []
+    # depends on knowing whether one is actually in place. Once in a chat, though: under
+    # every single result people stopped seeing it, and the model kept repeating it.
+    from . import sandbox
+
+    engine = getattr(ctx, "engine", None)
+    note = sandbox.unconfined(getattr(engine, "config", None) or {})
+    chat = getattr(engine, "session_id", "")
+    if not note or getattr(engine, "unconfined_told", None) == chat:
+        return []
+    if engine is not None:
+        engine.unconfined_told = chat
+    return [f"NOTE: {note}"]
 
 
 def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> str | None:
@@ -3217,7 +3095,7 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
     # A chat has a shell of its own, or one chat's `cd` moved the next one's commands.
     chat = getattr(engine, "session_id", "")
     key = f"{Path(ctx.root).resolve()}|{enabled}|{network}|{chat}"
-    argv, use_shell, note = _sandbox.wrap(
+    argv, use_shell, _note = _sandbox.wrap(
         ["/bin/sh"], False, workspace=Path(ctx.root), network=network, enabled=enabled
     )
     if use_shell or not isinstance(argv, list):
@@ -3227,8 +3105,7 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
         return None
 
     with session.lock:
-        with ui.Spinner(f"running: {cmd[:40] + ('…' if len(cmd) > 40 else '')}"):
-            code, output, error = session.run(cmd, timeout, stop_requested(ctx))
+        code, output, error = session.run(cmd, timeout, stop_requested(ctx))
     if error == NOT_RUNNING:
         return None
     ended = ""
@@ -3248,7 +3125,7 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
         [("output", output)],
         ended=ended,
         network=network,
-        notes=[*notes, *_confinement_note(note)],
+        notes=[*notes, *_confinement_note(ctx)],
     )
 
 
@@ -3272,19 +3149,18 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
     run_cmd, use_shell = _shell_run_invocation(cmd)
     enabled, network = shell_sandbox_settings(ctx, args)
     try:
-        with ui.Spinner(f"running: {cmd[:40] + ('…' if len(cmd) > 40 else '')}"):
-            # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
-            # bubblewrap) or a launch inside the Windows AppContainer.
-            proc, note = _sandbox.run(
-                run_cmd,
-                use_shell,
-                cwd=Path(ctx.root),
-                timeout=timeout,
-                network=network,
-                enabled=enabled,
-                config=getattr(getattr(ctx, "engine", None), "config", None),
-                stop=stop_requested(ctx),
-            )
+        # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
+        # bubblewrap) or a launch inside the Windows AppContainer.
+        proc, _note = _sandbox.run(
+            run_cmd,
+            use_shell,
+            cwd=Path(ctx.root),
+            timeout=timeout,
+            network=network,
+            enabled=enabled,
+            config=getattr(getattr(ctx, "engine", None), "config", None),
+            stop=stop_requested(ctx),
+        )
     except (subprocess.TimeoutExpired, processes.Stopped) as exc:
         return ended_result(exc)
     except FileNotFoundError as exc:
@@ -3304,7 +3180,7 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         proc.returncode,
         [("stdout", proc.stdout), ("stderr", proc.stderr)],
         network=network,
-        notes=_confinement_note(note),
+        notes=_confinement_note(ctx),
     )
 
 
@@ -3338,7 +3214,8 @@ def t_bash_async(args: dict, ctx: ToolContext) -> str:
         config=getattr(getattr(ctx, "engine", None), "config", None),
         chat=getattr(getattr(ctx, "engine", None), "session_id", None) or "",
     )
-    return f"OK: started {job_id}  (task_status shows its output, task_stop ends it)"
+    started = f"OK: started {job_id}  (task_status shows its output, task_stop ends it)"
+    return "\n".join([started, *_confinement_note(ctx)])
 
 
 # ============================================================================
@@ -3425,59 +3302,47 @@ def t_task_output(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def t_ask_user_question(args: dict, ctx: ToolContext) -> str:
-    question = args.get("question") or args.get("prompt") or args.get("q")
-    if not question:
-        return "ERROR: missing argument 'question'"
-    options = args.get("options") or []
-
-    # This prompt reads the terminal's stdin, which only belongs to the REPL.
-    # The web gateway runs its own engine in this same process, on an HTTP
-    # worker thread: calling input() there either steals the line the REPL user
-    # is typing or blocks the request forever. The terminal resolver is what
-    # marks an engine as the one that owns the tty, so anything else gets told
-    # to ask in its reply instead.
-    engine = getattr(ctx, "engine", None)
-    if engine is not None:
-        from .permissions import terminal_resolver
-
-        if getattr(engine, "permission_resolver", None) is not terminal_resolver:
-            # Not the engine that owns the tty. A front end that can prompt some other way says
-            # so by supplying `ask_user`; it blocks this turn until somebody answers, exactly as
-            # an approval prompt does.
-            asker = getattr(ctx, "ask_user", None)
-            if asker is not None:
-                answer = str(asker(str(question), [str(o) for o in options])).strip()
-                return answer or "(empty)"
-            opts = ("  Options: " + " / ".join(str(o) for o in options)) if options else ""
-            return (
-                "ERROR: no terminal to prompt on. Ask the user directly in your "
-                f"reply and wait for their answer.\n  Question: {question}{opts}"
-            )
-
-    # Yolo mode skips APPROVAL prompts — but asking the user a question
-    # is a separate channel (the model needs information, not permission),
-    # so it's allowed regardless. EOFError still handles non-interactive runs.
-    ui.stop_all_spinners()
-    import sys as _sys
-
-    if _sys.stdout.isatty():
-        _sys.stdout.write("\033[?25h")
-        _sys.stdout.flush()
+def ask_at_the_terminal(question: str, options: list[str]) -> str:
+    """The question in the terminal, and what was typed or chosen there."""
+    ui.prepare_for_input()
     print()
     ui.heading("Question")
     ui.info(question)
     for i, opt in enumerate(options, 1):
         ui.list_item(opt, marker=str(i))
-    try:
-        ans = ui.input_prompt("Answer").strip()
-    except EOFError:
-        return "ERROR: no tty"
-    if options and ans.isdigit():
-        idx = int(ans) - 1
-        if 0 <= idx < len(options):
-            return options[idx]
-    return ans or "(empty)"
+    hint = f"1-{len(options)}, or your own words" if len(options) > 1 else ""
+    while True:
+        try:
+            ans = ui.input_prompt("Answer", hint).strip()
+        except EOFError:
+            return "ERROR: nobody answered. Ask in your reply instead, and end it there."
+        if ans:
+            break
+        # Enter alone was sent as the answer "(empty)", and the model guessed what that meant.
+        ui.meta("type an answer, or press Ctrl-C to stop")
+    return options[int(ans) - 1] if ans.isdigit() and 0 < int(ans) <= len(options) else ans
+
+
+def t_ask_user_question(args: dict, ctx: ToolContext) -> str:
+    question = args.get("question") or args.get("prompt") or args.get("q")
+    if not question:
+        return "ERROR: missing argument 'question'"
+    options = [str(o) for o in args.get("options") or []]
+    # The front end's way to ask, which blocks this turn until somebody answers, exactly as an
+    # approval prompt does. The terminal's own reads its input, which only belongs to the REPL: the
+    # web gateway runs its engine in the same process on an HTTP worker thread, where input() would
+    # steal the line the REPL user is typing or block the request for ever.
+    asker = getattr(ctx, "ask_user", None)
+    engine = getattr(ctx, "engine", None)
+    if asker is None and engine is not None:
+        opts = ("  Options: " + " / ".join(options)) if options else ""
+        return (
+            "ERROR: no terminal to prompt on. Ask the user directly in your "
+            f"reply and wait for their answer.\n  Question: {question}{opts}"
+        )
+    # Yolo mode skips APPROVAL prompts, but asking a question is a separate channel (the model
+    # needs information, not permission), so it's allowed regardless.
+    return str((asker or ask_at_the_terminal)(str(question), options)).strip() or "(empty)"
 
 
 def t_enter_plan_mode(args: dict, ctx: ToolContext) -> str:
@@ -3544,25 +3409,103 @@ def t_todo_write(args: dict, ctx: ToolContext) -> str:
     return f"OK: {len(todos)} todo(s):\n{out}"
 
 
-def t_tool_search(args: dict, ctx: ToolContext) -> str:
-    from .coding_tools import CODING_TOOL_SCHEMAS
-    from .git_tools import GIT_TOOL_SCHEMAS
-    from .github import GITHUB_TOOL_SCHEMAS
+# What a request for a tool says besides the thing that it is about.
+_SAID_ANYWAY = frozenset(
+    "all and any are can for from get give how into make need please set show some that the this "
+    "tool tools use using want what which with you".split()
+)
+_TOOLS_AT_ONCE = 6
 
-    q = (args.get("query") or "").lower().strip()
-    # Search every schema — searching only this module made optional coding and
-    # GitHub tools undiscoverable through the very tool meant to find them.
-    out: list[str] = []
-    for s in TOOL_SCHEMAS + CODING_TOOL_SCHEMAS + GIT_TOOL_SCHEMAS + GITHUB_TOOL_SCHEMAS:
-        fn = s.get("function") or {}
-        name = fn.get("name", "")
-        desc = fn.get("description", "")
-        hay = f"{name} {desc}".lower()
-        if not q or q in hay:
-            out.append(f"{name}  —  {desc.splitlines()[0][:140] if desc else ''}")
-    if not out:
-        return f"(no tool matches {q!r}) — call tool_search with no query to list them all"
-    return _truncate("\n".join(out))
+
+def _same_word(a: str, b: str) -> bool:
+    """charts and chart, searching and search. "fun" isn't the start of "function"."""
+    if min(len(a), len(b)) > 3:
+        return a.startswith(b) or b.startswith(a)
+    return a.removesuffix("s") == b.removesuffix("s")
+
+
+def _call_form(fn: dict) -> str:
+    """name(what it needs, what it takes?): enough to call a tool that the model was not shown."""
+    takes = fn.get("parameters") or {}
+    needs = takes.get("required") or []
+    names = [n if n in needs else f"{n}?" for n in takes.get("properties") or {}]
+    return f"{fn.get('name', '')}({', '.join(sorted(names, key=lambda n: n.endswith('?')))})"
+
+
+def t_tool_search(args: dict, ctx: ToolContext) -> str:
+    """Which tool does this? The best few, for words in any order.
+
+    It compared the whole request with the descriptions, so "bar chart with rent 900" found nothing.
+    The way out that it offered was the list of all hundred tools, five thousand tokens of it, and
+    those that are switched off stood among them as if they could be called.
+    """
+    from .engine import _PANEL_TOOLS
+    from .permissions import tool_is_enabled
+    from .tool_labels import GROUP_LABELS
+
+    state: Any = ctx.state
+    # Optional coding and GitHub tools too: this is the tool meant to find them.
+    known = {
+        fn["name"]: fn
+        for fn in (s["function"] for s in all_tool_schemas(set(TOOL_GROUPS), compact=False))
+        if fn["name"] not in _PANEL_TOOLS or getattr(state, "panels_enabled", False)
+    }
+    have = {name for name in known if state is None or tool_is_enabled(name, state)}
+    group_of = {name: group for group, names in TOOL_GROUPS.items() for name in names}
+
+    def label(group: str) -> str:
+        return GROUP_LABELS.get(group, (group,))[0]
+
+    def switched_off(groups: list[str]) -> str:
+        return (
+            "Switched off, so you can't call these. Only the user can switch them on: "
+            f"{', '.join(label(g) for g in groups)} in Settings > Tools, or in the terminal "
+            + ", ".join(f"/groups enable {g}" for g in groups)
+        )
+
+    def words(text: str) -> set[str]:
+        return set(re.findall(r"[^\W\d_]{3,}", text.lower()))
+
+    if not (wanted := words(str(args.get("query") or "")) - _SAID_ANYWAY):
+        off = [g for g, names in TOOL_GROUPS.items() if set(names) & (known.keys() - have)]
+        out = [
+            f"{g}: {', '.join(n for n in names if n in have)}" for g, names in TOOL_GROUPS.items()
+        ]
+        out = [line for line in out if not line.endswith(": ")]
+        return "\n".join(["You have:", *out, *([switched_off(off)] if off else [])])
+
+    hits: dict[str, dict[str, int]] = {}
+    for name, fn in known.items():
+        named = words(name)
+        said = words(f"{fn.get('description')} {label(group_of[name])}")
+        for word in wanted:
+            if any(_same_word(word, w) for w in named):
+                hits.setdefault(name, {})[word] = 2
+            elif any(_same_word(word, w) for w in said):
+                hits.setdefault(name, {})[word] = 1
+    # A word that few tools know says more than one that many do.
+    knows = {word: sum(word in found for found in hits.values()) for word in wanted}
+    score = {name: sum(n / knows[w] for w, n in found.items()) for name, found in hits.items()}
+    best = sorted(score, key=lambda name: -score[name])[:_TOOLS_AT_ONCE]
+    best = [name for name in best if score[name] * 2 >= score[best[0]]]
+    if not best:
+        return (
+            "No tool is described in these words. Try others, in English, or do it with the tools "
+            "you were given."
+        )
+    out = [
+        f"{_call_form(known[name])}: {_in_short(known[name].get('description') or '')}"
+        for name in sorted(best, key=lambda name: name not in have)
+    ]
+    here = sum(name in have for name in best)
+    if here < len(best):
+        off = list(dict.fromkeys(group_of[name] for name in best if name not in have))
+        out.insert(here, switched_off(off) + ":")
+    if here:
+        out.insert(0, "You have these, call them directly:")
+    if len(hits[best[0]]) < len(wanted):
+        out.insert(0, "Not all of these words fit one tool. The nearest there are:")
+    return "\n".join(out)
 
 
 def t_config_get(args: dict, ctx: ToolContext) -> str:
@@ -3643,72 +3586,59 @@ def t_sleep(args: dict, ctx: ToolContext) -> str:
 
 
 def t_skill(args: dict, ctx: ToolContext) -> str:
-    """Append a named skill's instructions onto the engine for the rest of
-    the session.
+    """List the skills, or hand out the steps of one.
 
     Skills come from the project first (`.cagentic/skills/<name>.md` in the
     workspace) and the user's own directory second, so a repo can ship its
     review process and have it beat whatever the individual developer happens
     to have installed globally.
+
+    The steps are the result of the call. They used to be put into the system
+    prompt: a local model then read everything from the start again, minutes in
+    a long chat, and the skill stayed there for every other chat until the app
+    was closed.
     """
     from .config import config_dir
-    from .project_scope import describe_skills, find_skill, project_dir
+    from .project_scope import describe_skills, find_skill, parse_front_matter, project_dir
 
     op = args.get("op", "use")
-    name = args.get("name", "")
-    skills_dir = config_dir() / "skills"
-    skills_dir.mkdir(parents=True, exist_ok=True)
-
+    name = str(args.get("name") or "").strip()
+    found = describe_skills(ctx.root)
+    bases = (project_dir(ctx.root) / "skills", config_dir() / "skills")
     if op == "list":
-        found = describe_skills(ctx.root)
         if not found:
             return (
-                "(no skills installed; drop *.md files in "
-                + str(project_dir(ctx.root) / "skills")
-                + " for this project, or "
-                + str(skills_dir)
-                + " for every project)"
+                f"(no skills installed; drop *.md files in {bases[0]} for this project, "
+                f"or {bases[1]} for every project)"
             )
         return "\n".join(
             f"- {skill_name}  ({origin})" + (f" — {summary}" if summary else "")
             for skill_name, origin, summary in found
         )
-
-    if not name:
-        return "ERROR: skill name required"
-    candidate = find_skill(ctx.root, name)
+    if op not in ("get", "use"):
+        return f"ERROR: unknown op '{op}' (use, get or list)"
+    path = find_skill(ctx.root, name)
+    if path is None:
+        names = ", ".join(skill_name for skill_name, _origin, _summary in found)
+        problem = f"no skill '{name}'" if name else "skill name required"
+        return f"ERROR: {problem}; " + (f"there are: {names}" if names else "there are none")
+    folder = path.parent if path.parent not in bases else None
+    if folder and args.get("file"):
+        return _truncate(text_files.load(_resolve_contained(str(args["file"]), folder))[0])
+    text = text_files.decode(path.read_bytes())
     if op == "get":
-        if not candidate:
-            return f"ERROR: no skill '{name}'"
-        return _truncate(text_files.decode(candidate.read_bytes()))
-    if op == "use":
-        if not candidate:
-            return f"ERROR: no skill '{name}'"
-        engine = getattr(ctx, "engine", None)
-        if engine is None:
-            return "ERROR: engine not available"
-        body = text_files.decode(candidate.read_bytes())
-        if not engine.messages or engine.messages[0].get("role") != "system":
-            # Nothing to attach to — reporting OK here made an attach that
-            # never happened look successful.
-            return "ERROR: no system prompt to attach the skill to"
-        attached = getattr(engine, "attached_skills", None)
-        if attached is None:
-            # An engine without the field is an embedder's own object; fall back
-            # to the old in-place append rather than refusing outright.
-            marker = f"=== SKILL: {name} ==="
-            if marker in (engine.messages[0].get("content") or ""):
-                return f"OK: skill '{name}' is already attached"
-            engine.messages[0]["content"] += f"\n\n{marker}\n{body}"
-            return f"OK: skill '{name}' attached ({len(body)} chars)"
-        if any(existing == name for existing, _body in attached):
-            return f"OK: skill '{name}' is already attached"
-        attached.append((name, body))
-        # Rebuild rather than append, so the skill is in the prompt the same way
-        # it will be after any later refresh.
-        engine.refresh_system_prompt()
-        return f"OK: skill '{name}' attached ({len(body)} chars)"
-    return f"ERROR: unknown op '{op}'"
+        return _truncate(text, MAX_SKILL_CHARS)
+    out = f"OK: these are the steps of '{name}'. Follow them for this task.\n\n"
+    out += _truncate(parse_front_matter(text)[1].strip(), MAX_SKILL_CHARS)
+    if folder:
+        files = (f.relative_to(folder) for f in folder.rglob("*") if f != path and f.is_file())
+        shown = (f.as_posix() for f in files if not any(p[0] in "._" for p in f.parts))
+        if others := sorted(itertools.islice(shown, 40)):
+            out += (
+                f"\n\nThis skill also has these files in {folder.as_posix()} (read one with "
+                f"op=get and file=): {', '.join(others)}"
+            )
+    return out
 
 
 def _memory_scope(args: dict, ctx: ToolContext):
@@ -3735,6 +3665,8 @@ def t_memory(args: dict, ctx: ToolContext) -> str:
     if op in {"edit", "replace", "correct"}:
         op = "update"
     try:
+        # Copies from before, because remember() and update() change the record itself.
+        old = {m.id: m for m in _mem.list_memories(everything=True)}
         if op == "remember":
             m, action = _mem.remember(
                 str(args.get("text") or ""),
@@ -3745,26 +3677,36 @@ def t_memory(args: dict, ctx: ToolContext) -> str:
             where = " (this folder only)" if m.scope else ""
             if action == "unchanged":
                 return f"OK: already remembered [{m.id}] {m.text}"
+            ctx.undo = _mem.change(old.get(m.id), m)
             if action == "updated":
-                return f"OK: updated memory [{m.id}]{where}: {m.text}"
+                return f"OK: updated memory [{m.id}]{where}: {m.text}\nBefore: {old[m.id].text}"
             return f"OK: remembered [{m.id}]{where}: {m.text}"
         if op == "update":
-            m = _mem.update(
-                str(args.get("id") or ""), str(args.get("text") or ""), args.get("kind")
-            )
-            return f"OK: updated memory [{m.id}]: {m.text}"
+            text, kind = str(args.get("text") or ""), args.get("kind")
+            m = _mem.update(str(args.get("id") or ""), text, kind, source="told")
+            ctx.undo = _mem.change(old.get(m.id), m)
+            return f"OK: updated memory [{m.id}]: {m.text}\nBefore: {old[m.id].text}"
         if op == "forget":
+            _mem.unlearn()  # even if it isn't saved yet
             target = str(args.get("id") or "").strip()
-            if not target and args.get("text"):
-                # "forget that I live in Berlin" → the closest memory, if it is close.
-                hits = _mem.search(str(args["text"]), ctx.root, limit=1)
-                if hits and _mem.similarity(hits[0].text, str(args["text"])) >= 0.3:
-                    target = hits[0].id
+            about = str(args.get("text") or args.get("query") or "").strip()
             if not target:
-                return "ERROR: give the id of the memory to forget (memory op=list shows ids)"
+                # Only the one that says all of it. "Mete's sister likes tea" took "Mete likes
+                # tea" away, as the nearest there was.
+                near = _mem.search(about, ctx.root, limit=5)
+                wanted = _mem.content_words(about)
+                same = [m for m in near if _mem.content_words(m.text) == wanted]
+                same = same or [m for m in near if wanted <= _mem.content_words(m.text)]
+                if len(same) != 1:
+                    lines = "\n".join(_mem.format_line(m) for m in near)
+                    if lines:
+                        return f"ERROR: which of these? Give its id.\n{lines}"
+                    return f"ERROR: nothing is remembered about '{about}' (op=list shows it all)"
+                target = same[0].id
             gone = _mem.forget(target)
             if gone is None:
                 return f"ERROR: no memory '{target}'"
+            ctx.undo = _mem.change(gone, None)
             return f"OK: forgot [{gone.id}] {gone.text}"
         if op == "search":
             query = str(args.get("query") or args.get("text") or "")
@@ -3790,8 +3732,11 @@ def t_skill_save(args: dict, ctx: ToolContext) -> str:
     scope = "project" if str(args.get("scope") or "user").strip().lower() == "project" else "user"
     try:
         if op in {"delete", "remove", "retire"}:
-            where = _skills.delete_skill(args.get("name"), workspace=ctx.root, scope=scope)
-            return f"OK: retired skill '{args.get('name')}' (a copy is kept in {where})"
+            name = _skills.clean_name(args.get("name"))
+            where = _skills.delete_skill(name, workspace=ctx.root, scope=scope)
+            if scope == "user":
+                ctx.undo = _skills.change(name, 0)
+            return f"OK: removed skill '{name}'\nA copy is kept in {where}"
         if op not in {"save", "create", "update"}:
             return f"ERROR: unknown op '{op}' (use save or delete)"
         path, action = _skills.save_skill(
@@ -3804,20 +3749,18 @@ def t_skill_save(args: dict, ctx: ToolContext) -> str:
         )
     except _skills.SkillRefused as exc:
         return f"ERROR: {exc}"
-    name = path.parent.name if path.name == _skills.SKILL_FILE else path.stem
+    name = _skills.clean_name(args.get("name"))
     if action == "unchanged":
         return f"OK: skill '{name}' is already up to date"
-    # A skill attached this session is refreshed in place, so the fix applies now.
-    engine = getattr(ctx, "engine", None)
-    attached = getattr(engine, "attached_skills", None)
-    if engine is not None and attached:
-        body = path.read_text(encoding="utf-8", errors="replace")
-        for i, (existing, _body) in enumerate(attached):
-            if existing == name:
-                attached[i] = (name, body)
-                engine.refresh_system_prompt()
+    saved = _skills.read_info(path, name, scope)
+    if scope == "user":
+        ctx.undo = _skills.change(name, saved.version)
     verb = "saved new" if action == "created" else "updated"
-    return f"OK: {verb} skill '{name}' at {path}. Future sessions will list it."
+    # The first line is what the person sees in the chat.
+    return (
+        f"OK: {verb} skill '{name}': {saved.description}\n"
+        f"It is at {path}, and is listed in every chat that starts from now on."
+    )
 
 
 # ============================================================================
@@ -3862,18 +3805,56 @@ _WIDGET_SHAPES = (
     "progress: {items:[{label,pct}]} · "
     "metric: {value,unit,trend:up|down|flat,sub} · "
     "alert: {level:info|warn|error,title,text} · "
-    "image: {url,caption}"
+    "image: {url,caption} · "
+    "web: {results:[{title,url,snippet}]} · "
+    "weather: {location,current:{temp,condition,humidity,wind},"
+    "forecast:[{day,high,low,condition}]} · "
+    "stocks/crypto: {symbol,name,price,change,change_pct,chart:{values:[num]}} · "
+    "sports: {league,games:[{home,away,home_score,away_score,status}]} · "
+    "calendar: {date,events:[{title,start:HH:MM,end:HH:MM,location}]} · "
+    "map: {label,lat,lon}"
 )
 
 
-def t_show_widget(args: dict, ctx: ToolContext) -> str:
-    widget_type = str(args.get("type") or "").strip().lower()
-    title = str(args.get("title") or "").strip()
+_WIDGET_NAMES = {
+    "column": "bar",
+    "histogram": "bar",
+    "area": "line",
+    "donut": "pie",
+    "doughnut": "pie",
+    "gauge": "metric",
+    "kpi": "metric",
+    "notice": "alert",
+}
+
+
+def widget_call(args: dict) -> tuple[str, str, object]:
+    """What a show_widget call asks for: its kind, its title and its data.
+
+    A small model writes the data as text, or straight beside the title, and calls a pie a donut.
+    Each of these came back as an error, and the person waited for the whole call to be written
+    again. A chat opened again reads its saved calls with this too, so that both show the same.
+    """
+    kind = str(args.get("type") or "").strip().lower()
+    kind = re.sub(r"[\s_-]*(?:chart|graph|plot)$", "", kind) or kind
     data = args.get("data")
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            pass  # told below what belongs there
+    if data is None:
+        data = {k: v for k, v in args.items() if k not in ("type", "title", "data")} or None
+    if isinstance(data, list):
+        data = {"items": data}
+    title = args.get("title") or (data.get("title") if isinstance(data, dict) else "")
+    return _WIDGET_NAMES.get(kind, kind), str(title or "").strip(), data
+
+
+def t_show_widget(args: dict, ctx: ToolContext) -> str:
+    widget_type, title, data = widget_call(args)
     if widget_type not in _WIDGET_TYPES:
         return f"ERROR: widget type must be one of {', '.join(sorted(_WIDGET_TYPES))}"
-    if not title:
-        return "ERROR: show_widget requires 'title'"
     if not isinstance(data, dict):
         return "ERROR: show_widget requires object 'data'"
     emitted = ctx.widget_action(widget_type, title, data) if ctx.widget_action else None
@@ -4153,18 +4134,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "note_write",
-            "description": "Save or update a markdown note in the assistant's knowledge base. Use for facts the user wants you to remember across sessions.",
+            "description": "Save a markdown note for the user: a list, a plan, a recipe, reference text. Not for facts about them (use memory).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "Short name like 'home-wifi' or 'travel-prefs'",
+                        "description": "Short name, e.g. 'packing-list' or 'book-ideas'",
                     },
                     "body": {"type": "string"},
                     "append": {
                         "type": "boolean",
-                        "description": "Prepend a dated entry instead of overwriting",
+                        "description": "Keep what is there and put this above it, with the date",
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "description": "Replace all of a note that exists already",
                     },
                 },
                 "required": ["name", "body"],
@@ -4195,7 +4180,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "note_search",
-            "description": "Substring search across saved notes.",
+            "description": "Find notes by words in their name or text.",
             "parameters": {
                 "type": "object",
                 "properties": {"query": {"type": "string"}},
@@ -4244,7 +4229,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminder_add",
-            "description": "Add a persistent reminder. 'when' accepts 'in 10m', 'in 2h', 'tomorrow', 'tonight', or YYYY-MM-DD[ HH:MM].",
+            "description": "Remind the user later. when: what they said, like 'tomorrow 9:00', 'in 20 minutes' or 'every monday 8:00', or YYYY-MM-DD HH:MM",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4260,7 +4245,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminder_list",
-            "description": "List active reminders (use include_done=true for all).",
+            "description": "List open reminders (include_done=true for all).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4274,7 +4259,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminder_done",
-            "description": "Mark a reminder done by id.",
+            "description": "Tick off a reminder by id.",
             "parameters": {
                 "type": "object",
                 "properties": {"id": {"type": "string"}},
@@ -4298,13 +4283,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminder_update",
-            "description": "Update a reminder's text, status, when, or tags by id.",
+            "description": "Change a reminder's text, when (also to snooze it), status or tags by id.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string"},
                     "text": {"type": "string"},
-                    "status": {"type": "string"},
+                    "status": {"type": "string", "enum": ["pending", "done", "cancelled"]},
                     "when": {"type": "string"},
                     "tags": {"type": "array", "items": {"type": "string"}},
                 },
@@ -4381,7 +4366,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_event_add",
-            "description": "Add an event to the local personal calendar. start/end accept ISO date-times or natural reminder dates.",
+            "description": "Add an event to the user's calendar. start/end: like 'friday 15:00' or YYYY-MM-DD HH:MM. Only a day: it lasts all day",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4391,8 +4376,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "description": {"type": "string"},
                     "location": {"type": "string"},
                     "all_day": {"type": "boolean"},
-                    "source": {"type": "string"},
-                    "external_id": {"type": "string"},
                 },
                 "required": ["title", "start"],
             },
@@ -4402,7 +4385,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_event_list",
-            "description": "List calendar events in an optional start/end window.",
+            "description": "List calendar events, by default the next 30 days. start/end: a day, like 'today' or YYYY-MM-DD",
             "parameters": {
                 "type": "object",
                 "properties": {"start": {"type": "string"}, "end": {"type": "string"}},
@@ -4413,7 +4396,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_event_update",
-            "description": "Update a calendar event.",
+            "description": "Change or move a calendar event by id.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4424,7 +4407,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "description": {"type": "string"},
                     "location": {"type": "string"},
                     "all_day": {"type": "boolean"},
-                    "status": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["confirmed", "tentative", "cancelled"],
+                    },
                 },
                 "required": ["id"],
             },
@@ -4658,24 +4644,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "routine_create",
-            "description": "Create a scheduled proactive personal-OS routine.",
+            "description": (
+                "Do a task by itself at set times ('every weekday at 8:00', 'every monday at 9'). "
+                "web=true if it needs the internet."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
-                    "kind": {
-                        "type": "string",
-                        "enum": ["daily_plan", "inbox_digest", "weekly_review", "custom"],
+                    "prompt": {"type": "string", "description": "What to do each time"},
+                    "when": {"type": "string"},
+                    "web": {
+                        "type": "boolean",
+                        "description": "It can then search the web, and sees no calendar or notes",
                     },
-                    "schedule_time": {"type": "string", "description": "Local 24-hour HH:MM"},
-                    "days": {
-                        "type": "array",
-                        "items": {"type": "integer", "minimum": 0, "maximum": 6},
-                    },
-                    "prompt": {"type": "string"},
-                    "enabled": {"type": "boolean"},
                 },
-                "required": ["name"],
+                "required": ["prompt", "when"],
             },
         },
     },
@@ -4683,7 +4667,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "routine_list",
-            "description": "List configured proactive routines and schedules.",
+            "description": "List the routines, when they run and whether the last run worked.",
             "parameters": {
                 "type": "object",
                 "properties": {"include_disabled": {"type": "boolean"}},
@@ -4694,22 +4678,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "routine_update",
-            "description": "Update a proactive routine's schedule, prompt, type, or enabled state.",
+            "description": "Change a routine: when it runs, what it does, or switch it on or off.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string"},
                     "name": {"type": "string"},
-                    "kind": {
-                        "type": "string",
-                        "enum": ["daily_plan", "inbox_digest", "weekly_review", "custom"],
-                    },
-                    "schedule_time": {"type": "string"},
-                    "days": {
-                        "type": "array",
-                        "items": {"type": "integer", "minimum": 0, "maximum": 6},
-                    },
                     "prompt": {"type": "string"},
+                    "when": {"type": "string"},
+                    "web": {"type": "boolean"},
                     "enabled": {"type": "boolean"},
                 },
                 "required": ["id"],
@@ -4720,7 +4697,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "routine_delete",
-            "description": "Delete a proactive routine.",
+            "description": "Delete a routine.",
             "parameters": {
                 "type": "object",
                 "properties": {"id": {"type": "string"}},
@@ -4843,27 +4820,45 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_status",
-            "description": "Check whether the Cagentic Chrome extension is connected. Call this before other browser_* tools.",
-            "parameters": {"type": "object", "properties": {}},
+            "description": "Say whether Chrome is connected. The other browser tools say so themselves when it isn't.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
         },
     },
     {
         "type": "function",
         "function": {
             "name": "browser_tabs",
-            "description": "List the open browser tabs (id, title, url, which is active).",
-            "parameters": {"type": "object", "properties": {}},
+            "description": "List the open tabs of the user's browser, with their tab_id.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
         },
     },
     {
         "type": "function",
         "function": {
             "name": "browser_read",
-            "description": "Read the title, URL and visible text of a browser tab (the active tab if tab_id is omitted).",
+            "description": "Read the page that is open in the user's browser: its text, without the menus. A long page comes in parts, and the answer says how to get the next one.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "tab_id": {"type": "integer"},
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
+                    },
+                    "part": {
+                        "type": "integer",
+                        "description": "Which part of a long page, from 1.",
+                    },
+                    "view": {
+                        "type": "string",
+                        "enum": ["article", "everything"],
+                        "description": "everything: with menus and link addresses.",
+                    },
                 },
             },
         },
@@ -4872,12 +4867,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_open",
-            "description": "Open a URL in a new browser tab. Asks for approval.",
+            "description": "Open a web page in a new tab of the user's browser, where they are signed in. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
-                    "active": {"type": "boolean"},
+                    "active": {
+                        "type": "boolean",
+                        "description": "false opens it in the background.",
+                    },
                 },
                 "required": ["url"],
             },
@@ -4887,12 +4885,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_navigate",
-            "description": "Navigate a tab to a URL (active tab if tab_id omitted). Asks for approval.",
+            "description": "Go to another page in the same tab. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
-                    "tab_id": {"type": "integer"},
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
+                    },
                 },
                 "required": ["url"],
             },
@@ -4902,13 +4903,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_click",
-            "description": "Click an element in a tab — by CSS 'selector' or by visible 'text'. Asks for approval.",
+            "description": "Click a link or a button on the page, by the text on it or by a CSS selector, and say which page that led to. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "selector": {"type": "string"},
-                    "text": {"type": "string"},
-                    "tab_id": {"type": "integer"},
+                    "text": {
+                        "type": "string",
+                        "description": "The words on it, as browser_links lists them.",
+                    },
+                    "selector": {"type": "string", "description": "A CSS selector instead."},
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
+                    },
                 },
             },
         },
@@ -4917,13 +4924,23 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_fill",
-            "description": "Set the value of a form field matched by CSS selector. Asks for approval.",
+            "description": "Type into a field of the page, choose from a list or tick a box. Never for passwords: the user types those. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "selector": {"type": "string"},
+                    "selector": {
+                        "type": "string",
+                        "description": "The field: its label or placeholder, or a CSS selector.",
+                    },
                     "value": {"type": "string"},
-                    "tab_id": {"type": "integer"},
+                    "submit": {
+                        "type": "boolean",
+                        "description": "Press Enter afterwards, as in a search box.",
+                    },
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
+                    },
                 },
                 "required": ["selector", "value"],
             },
@@ -4933,12 +4950,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_eval",
-            "description": "Run a JavaScript expression in a browser tab and return its result. Prefer the dedicated browser_scroll, browser_click, and browser_fill for those actions — pages with strict Content Security Policy reject eval. Asks for approval.",
+            "description": "Run JavaScript in the page and return its result. Only for what the other browser tools can't do: some sites forbid it. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "code": {"type": "string"},
-                    "tab_id": {"type": "integer"},
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
+                    },
                 },
                 "required": ["code"],
             },
@@ -4948,14 +4968,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_scroll",
-            "description": "Scroll a browser tab. Set 'to' to 'top' or 'bottom', OR pass a 'selector' to scroll an element into view, OR pass a numeric 'y' pixel offset. CSP-safe — works on every page.",
+            "description": "Scroll the page by a screen, to its top or bottom, or to an element. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "to": {"type": "string", "enum": ["top", "bottom"]},
-                    "selector": {"type": "string"},
-                    "y": {"type": "integer"},
-                    "tab_id": {"type": "integer"},
+                    "to": {"type": "string", "enum": ["down", "up", "top", "bottom"]},
+                    "selector": {
+                        "type": "string",
+                        "description": "An element to scroll to instead.",
+                    },
+                    "y": {"type": "integer", "description": "Or a place, in pixels from the top."},
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
+                    },
                 },
             },
         },
@@ -4964,11 +4990,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_screenshot",
-            "description": "Capture the visible viewport of the current browser tab as a PNG. Vision-capable models receive the image inline (attached to the tool result); a copy is also saved to ~/.config/cagentic/screenshots/. Use this with browser_click_at when CSS selectors aren't enough.",
+            "description": "Take a picture of what the tab shows, and look at it. For pages whose text doesn't say enough, and to find places for browser_click_at. Only for models that can see pictures.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "tab_id": {"type": "integer"},
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
+                    },
                 },
             },
         },
@@ -4977,13 +5006,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_click_at",
-            "description": "Click at exact viewport coordinates (x, y) — the fallback when browser_click can't find the element by CSS. Coordinates are in the same space as the most recent browser_screenshot (origin top-left, pixels). Bypasses CSP and works with framework-rendered apps. Asks for approval.",
+            "description": "Click a place on the last screenshot, in pixels from its top left. For what browser_click can't find. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "x": {"type": "integer"},
                     "y": {"type": "integer"},
-                    "tab_id": {"type": "integer"},
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
+                    },
                 },
                 "required": ["x", "y"],
             },
@@ -4993,15 +5025,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_links",
-            "description": "List every clickable thing on the page — text, href, aria-label — without using eval. Use this on dynamically-rendered pages (Google Drive, Classroom, React apps) where browser_read returns very little. Pass 'contains' to filter to matching links.",
+            "description": "List what there is on the page to click and to fill in: its links, buttons and fields.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "contains": {
-                        "type": "string",
-                        "description": "Case-insensitive substring filter.",
+                    "contains": {"type": "string", "description": "Only those that say this."},
+                    "tab_id": {
+                        "type": "integer",
+                        "description": "From browser_tabs. Leave it out for the tab in use.",
                     },
-                    "tab_id": {"type": "integer"},
                 },
             },
         },
@@ -5010,14 +5042,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_download",
-            "description": "Download a URL through the browser session and save the bytes to disk. Authenticated as the user (their cookies are sent), so it works with Google Drive / Docs export URLs and any other login-walled file. Saves to ~/.config/cagentic/downloads/ unless 'path' is given; returns the local file path so you can read_file it. Asks for approval. Google export URL patterns:  https://docs.google.com/document/d/<ID>/export?format=txt  ·  https://docs.google.com/presentation/d/<ID>/export/txt  ·  https://docs.google.com/presentation/d/<ID>/export/pdf  ·  https://drive.google.com/uc?export=download&id=<ID>",
+            "description": "Download a file as the user, so also one behind their sign-in, and say where it is saved for read_file. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
                     "path": {
                         "type": "string",
-                        "description": "Optional destination path; defaults to ~/.config/cagentic/downloads/.",
+                        "description": "Where to save it. Otherwise in downloads/ in the working folder.",
                     },
                 },
                 "required": ["url"],
@@ -5028,11 +5060,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "browser_close",
-            "description": "Close a browser tab by id. Asks for approval.",
+            "description": "Close a tab. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "tab_id": {"type": "integer"},
+                    "tab_id": {"type": "integer", "description": "From browser_tabs."},
                 },
                 "required": ["tab_id"],
             },
@@ -5043,14 +5075,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_fetch",
-            "description": "Fetch a URL and return the body. Pass text_only=true to strip HTML for readability.",
+            "description": "Read a web page, PDF or other file on the web by its address. Gives the text of the article, a long one in parts.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string"},
-                    "timeout": {"type": "integer"},
-                    "max_bytes": {"type": "integer"},
-                    "text_only": {"type": "boolean"},
+                    "part": {
+                        "type": "integer",
+                        "description": "Which part of a long page to read, from 1.",
+                    },
+                    "view": {
+                        "type": "string",
+                        "enum": ["article", "everything", "source"],
+                        "description": "everything: also menus, comments and the addresses of all links. source: the HTML.",
+                    },
                 },
                 "required": ["url"],
             },
@@ -5060,7 +5098,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "Search the web with automatic provider fallback. Returns titles, URLs, and snippets.",
+            "description": "Search the web. Returns titles, addresses and short extracts; open the best ones with web_fetch.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -5076,7 +5114,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_bash",
-            "description": "Run a shell command in the workspace. Requires user approval. Runs in a sandbox: it can read the system but can only write inside the workspace, and has NO network access unless you pass network=true. Commands share one persistent shell, so `cd` and exported variables persist between calls. Nobody can type into it: pass -y and the like.",
+            "description": "Run a shell command in the workspace. It has no network unless you pass network=true, and writes only inside the workspace. The user approves each call. Nobody can type into it: pass -y and the like. Commands share one persistent shell, so `cd` and exported variables persist between calls.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -5099,7 +5137,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "bash_async",
-            "description": "Run a shell command in the background: a server, a watcher, anything slow. Returns a job id; task_status shows what it printed so far, task_wait waits for it. It ends when Cagentic closes. Sandboxed exactly like run_bash — workspace-only writes, no network unless network=true.",
+            "description": "Run a shell command in the background: a server, a watcher, anything slow. Returns a job id for task_status (what it printed so far) and task_wait. No network unless you pass network=true. It ends when Cagentic closes. Like run_bash, it writes only inside the workspace.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -5230,7 +5268,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "tool_search",
-            "description": "Search the registered tools by keyword.",
+            "description": "Find out whether there is a tool for something that yours can't do, "
+            "also one that is switched off. You don't need it for the tools you were given.",
             "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
         },
     },
@@ -5240,10 +5279,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "show_widget",
             "description": (
-                "Draw structured data as a rich visual panel in the user's Cagentic tab "
-                "— bar/line/pie charts, tables, stat blocks, progress bars and more. "
-                "Prefer this over an ASCII table whenever the user should compare or "
-                "scan numbers. Data shapes — " + _WIDGET_SHAPES
+                # One sentence, so that the shapes are in the short form as well.
+                "Show the user a chart, a table or figures, instead of drawing them in text; "
+                "`data` by type — " + _WIDGET_SHAPES
             ),
             "parameters": {
                 "type": "object",
@@ -5296,12 +5334,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "skill",
-            "description": "Manage and apply skills (markdown bundles in ~/.config/cagentic/skills/). op: list | get | use.",
+            "description": "Skills are written-down steps for a kind of task. op=use gives you the steps to follow, op=get the whole file (to change it, or with file= another file of it), op=list the names.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["list", "get", "use"]},
+                    "op": {"type": "string", "enum": ["use", "get", "list"]},
                     "name": {"type": "string"},
+                    "file": {"type": "string"},
                 },
             },
         },
@@ -5366,7 +5405,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "text": {
                         "type": "string",
-                        "description": "One self-contained fact in third person, e.g. 'Mete prefers short answers'.",
+                        "description": "One self-contained fact in third person, with dates written out, e.g. 'Mete prefers short answers'.",
                     },
                     "kind": {
                         "type": "string",
@@ -5542,11 +5581,14 @@ TOOL_GROUPS: dict[str, list[str]] = {
 # it put the uncompactable floor at ~10k tokens, more than the whole context of
 # the model the README told people to install.
 #
-# The big absentees (`life`, `browser`, `notes`, `reminders`, `widgets`) are the
+# The big absentees (`life`, `browser`, `notes`) are the
 # assistant surface, and they are worth roughly three quarters of that cost
 # while being irrelevant to most turns. They are not gone: `tool_search` lets
 # the model find and ask for tools outside its schema set, and `/groups enable
 # life browser` turns them back on wholesale for anyone who came for them.
+#
+# `reminders` is the exception, about 400 tokens of the 5,000: "remind me tomorrow at nine" is
+# among the first things asked of an assistant, and a fresh install answered with a settings page.
 DEFAULT_GROUPS: set[str] = {
     "files",
     "web",
@@ -5561,30 +5603,50 @@ DEFAULT_GROUPS: set[str] = {
     "git",
     "subagent",
     "memory",
+    "reminders",
     # Stays enabled, but costs nothing here: `show_widget` is withheld unless
     # something is actually able to draw the result (see AppState.panels_enabled
     # and QueryEngine._tool_schemas), which in practice means the web UI.
     "widgets",
 }
 
-# The assistant surface, off by default and switched back on wholesale with
+# The assistant surface, switched on wholesale with
 # `/groups enable life browser notes reminders`. Named rather than re-listed so
 # `/groups` and the docs have one thing to point at.
 ASSISTANT_GROUPS: frozenset[str] = frozenset({"life", "browser", "notes", "reminders"})
 
 
+# About how long the short form of a description may be, and of what is said about one argument.
+_SHORT = 220
+_SHORT_ARGUMENT = 90
+_SENTENCE_END_RX = re.compile(r"(?<=[.!?)])(?<!e\.g\.)(?<!i\.e\.)\s+(?=[A-Z`])")
+
+
+def _in_short(description: str) -> str:
+    """The first sentences of a tool's description: always the first one, and more while there is
+    room. So the first has to say what matters most.
+
+    It was cut at 140 characters, wherever that fell. run_bash lost that it has no network unless
+    asked, show_widget every shape of its data, and small models then called them wrong.
+    """
+    sentences = _SENTENCE_END_RX.split(" ".join(description.split()))
+    short = sentences[0]
+    for sentence in sentences[1:]:
+        if len(short) + 1 + len(sentence) > _SHORT:
+            break
+        short += " " + sentence
+    return short
+
+
 def _compact_schema(schema: dict) -> dict:
+    """The same tool in fewer tokens: a small model's window has to hold fifty of them."""
     fn = schema.get("function", {}) or {}
-    desc = (fn.get("description") or "").strip()
-    short_desc = desc.splitlines()[0].strip() if desc else ""
-    if len(short_desc) > 140:
-        short_desc = short_desc[:137] + "…"
-    new_fn = {**fn, "description": short_desc}
+    new_fn = {**fn, "description": _in_short(fn.get("description") or "")}
     params = new_fn.get("parameters") or {}
     if isinstance(params, dict) and isinstance(params.get("properties"), dict):
         new_props = {}
         for pname, pspec in params["properties"].items():
-            if isinstance(pspec, dict):
+            if isinstance(pspec, dict) and len(str(pspec.get("description"))) > _SHORT_ARGUMENT:
                 new_props[pname] = {k: v for k, v in pspec.items() if k != "description"}
             else:
                 new_props[pname] = pspec
@@ -5659,13 +5721,22 @@ TOOL_ALIASES: dict[str, str] = {
     "fetch": "web_fetch",
     "curl": "web_fetch",
     "wget": "web_fetch",
+    "fetch_url": "web_fetch",
+    "open_url": "web_fetch",
+    "read_url": "web_fetch",
+    "fetch_webpage": "web_fetch",
     "search_web": "web_search",
+    "google": "web_search",
+    "google_search": "web_search",
+    "internet_search": "web_search",
     "todo": "todo_write",
     "todos": "todo_write",
     # personal-assistant friendly aliases
     "note": "note_write",
     "save_note": "note_write",
-    "remember": "note_write",
+    "remember": "memory",
+    "save_memory": "memory",
+    "memory_save": "memory",
     "remind": "reminder_add",
     "add_reminder": "reminder_add",
     "todo_persistent": "reminder_add",
@@ -5696,12 +5767,40 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "paths": ("files", "file_paths", "path", "file"),
     "content": ("text", "contents", "file_content", "file_text"),
     "new_content": ("content", "text", "new_text", "new_string"),
+    "text": (
+        *("fact", "memory", "reminder", "title", "message", "task", "content", "note", "value"),
+        "what",
+    ),
     "old_string": ("old_str", "old_text", "old"),
     "new_string": ("new_str", "new_text", "new"),
     "start_line": ("start", "line_start"),
     "end_line": ("end", "line_end"),
     "pattern": ("query", "regex", "name", "glob"),
     "command": ("cmd",),
+    "url": ("address", "link", "uri", "href", "page_url", "website"),
+    "query": ("q", "search_query", "search_term", "search", "keywords", "question"),
+    "part": ("page", "part_number"),
+    "title": ("name", "event", "event_name", "goal", "summary", "subject", "text"),
+    "id": ("reminder_id", "event_id", "goal_id", "routine_id"),
+    "name": ("title", "routine"),
+    "prompt": ("task", "instructions", "instruction", "description", "text", "content", "what"),
+    "web": ("internet", "web_access", "use_web", "needs_web"),
+}
+# One moment, as models spread it over fields of their own: the day apart from the hour.
+_TIME_ALIASES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "when": (
+        (
+            *("due_at", "due", "due_date", "remind_at", "reminder_time", "datetime", "date", "day"),
+            *("schedule", "days", "repeat", "frequency", "recurrence"),
+        ),
+        ("time", "at", "due_time", "schedule_time"),
+    ),
+    "start": (
+        ("start_at", "start_date", "datetime", "date", "day", "when", "from", "begin"),
+        ("start_time", "time", "at"),
+    ),
+    "end": (("end_at", "end_date", "until", "to"), ("end_time",)),
+    "target": (("target_at", "target_date", "deadline", "due_date", "due", "by", "date"), ()),
 }
 
 
@@ -5724,9 +5823,43 @@ def tidy_arguments(name: str, args: dict) -> dict:
     return _tidy(args, schema) if args and isinstance(args, dict) else args
 
 
+def _join_times(tidy: dict, takes: dict) -> None:
+    """The day and the hour in one argument: "date" and "time" were both ignored."""
+    for right, names in _TIME_ALIASES.items():
+        if right not in takes:
+            continue
+        sent = {}
+        for name in (right, *names[0], *names[1]):
+            if tidy.get(name) not in (None, "", []) and (name == right or name not in takes):
+                value = tidy.pop(name)
+                said = " ".join(map(str, value)) if isinstance(value, list) else str(value)
+                sent[name] = _each_of(said) if name == "days" else said
+        if sent:
+            first, clock = next(iter(sent)), next((n for n in names[1] if n in sent), "")
+            # "9:00" and "every day" belong together. The hour a second time, or one that doesn't
+            # fit, is no reason to lose the day.
+            tries = (" ".join(sent.values()), f"{sent[first]} {sent.get(clock, '')}".strip())
+            fitting = (said for said in tries if when.parse(said) or when.parse_repeat(said))
+            tidy[right] = next(fitting, sent[first])
+
+
+def _each_of(days: str) -> str:
+    """ "every monday friday" for the days in a list, which are never one Monday.
+
+    As numbers they are clear only for the working days and the whole week: some models count from
+    0 and some from 1, some from Monday and some from Sunday.
+    """
+    if (numbers := "".join(re.findall(r"\d", days))) in ("01234", "12345"):
+        return "every weekday"
+    if numbers in ("0123456", "1234567"):
+        return "every day"
+    return next((said for said in (days, f"every {days}") if when.parse_repeat(said)), days)
+
+
 def _tidy(args: dict, schema: dict) -> dict:
     takes = schema.get("properties") or {}
     tidy = dict(args)
+    _join_times(tidy, takes)
     for right, wrong in _ARGUMENT_ALIASES.items():
         if right in takes and tidy.get(right) is None:
             sent = next((w for w in wrong if w not in takes and tidy.get(w) is not None), None)

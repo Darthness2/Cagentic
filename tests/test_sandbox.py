@@ -8,12 +8,15 @@ with sandbox-exec — that the confinement is real rather than nominal.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from cagentic import sandbox
 from cagentic.tools import ToolContext, shell_sandbox_settings, t_run_bash
@@ -285,6 +288,50 @@ if __name__ == "__main__":
 # -- the Windows AppContainer (checklist audit, gap 2) ---------------------------
 
 APPCONTAINER_ON = {"shell": {"windows_sandbox": "appcontainer"}}
+
+
+class TestAMissingSandboxIsSaidOnce(unittest.TestCase):
+    """ "NOTE: NOT sandboxed (none — …)" came under every command, and didn't say what it means."""
+
+    def setUp(self) -> None:
+        for name, value in (("backend", lambda config=None: self.kind), ("os", self.windows())):
+            patched = mock.patch.object(sandbox, name, value)
+            patched.start()
+            self.addCleanup(patched.stop)
+        self.kind = "none"
+
+    @staticmethod
+    def windows() -> SimpleNamespace:
+        return SimpleNamespace(name="nt", environ=os.environ)
+
+    def test_it_says_what_it_means_and_what_to_do(self) -> None:
+        note = sandbox.unconfined({})
+        self.assertIn("can change any file you can", note)
+        self.assertIn("Confine commands", note)
+        self.assertNotIn("sandbox", note.lower())
+        self.kind = "appcontainer"
+        self.assertEqual(sandbox.unconfined({}), "")
+        self.assertIn("any file", sandbox.unconfined({"shell": {"sandbox": "off"}}))
+
+    def test_a_result_carries_it_once_a_chat(self) -> None:
+        from cagentic.tools import _confinement_note
+
+        engine = SimpleNamespace(session_id="one", config={})
+        ctx = SimpleNamespace(engine=engine)
+        self.assertEqual(len(_confinement_note(ctx)), 1)
+        self.assertEqual(_confinement_note(ctx), [])
+        engine.session_id = "two"
+        self.assertEqual(len(_confinement_note(ctx)), 1)
+
+    def test_the_terminal_says_it_before_the_first_command_only(self) -> None:
+        from cagentic import agent, ui
+
+        said: list[str] = []
+        me = SimpleNamespace(_unconfined_said=False, engine=SimpleNamespace(config={}))
+        with mock.patch.object(ui, "meta", said.append):
+            for tool in ("read_file", "run_bash", "run_bash", "bash_async"):
+                agent.Agent._say_unconfined(me, tool, agent._RenderState())
+        self.assertEqual(said, [sandbox.unconfined({})])
 
 
 class TestWindowsBackendSelection(unittest.TestCase):

@@ -9,24 +9,28 @@ so this builds on `OpenAIClient`'s message rules and changes what differs for a 
   `OllamaClient` does;
 - the first message can spend minutes loading a 40 GB model, so the read timeout is long;
 - errors are the engine's own sentence, not "400 Client Error" and a URL;
-- when nothing answers, `ensure` gets one chance to start the engine before the chat fails.
-
-Images in a conversation are not sent yet: `OpenAIClient._normalize` has no form for them.
+- when nothing answers, `ensure` gets one chance to start the engine before the chat fails;
+- a picture goes along for a model that has eyes, which Magnitude says of each.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import re
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from typing import Any
 
 import requests
 
+from .fmt import fmt_bytes
 from .ollama_client import OllamaError, OllamaUnreachableError
 from .openai_client import OpenAIClient, OpenAIError, _make_call_id, read_usage
+
+_log = logging.getLogger(__name__)
 
 PREFIX = "magnitude:"
 # Magnitude never serves a model with less than this, except when a person forces it.
@@ -35,9 +39,21 @@ NOT_RUNNING = (
     "Magnitude, which runs this model, didn't start. Try again in a minute, or pick another model."
 )
 
-# What Magnitude said it serves each model with. `providers.context_window_for` has no client to
-# ask and is called on every step of a turn, so the last answer is remembered here.
+_NO_WORDS = "Magnitude answered with an error ({}). Try again, or pick another model."
+
+# How long a chat Magnitude serves each model with, by what it said last (`note_model`). It moves
+# while the model is in use: with a limit on Magnitude's memory 128,000 became 32,768 (0.3.51), and
+# a chat that went by the first number wasn't shortened until it was refused.
 _contexts: dict[str, int] = {}
+# The models that think before every answer. One of them refuses a request that wants its thoughts
+# left out, instead of answering it with them: with thinking off in Settings that was every message,
+# and always the one for the chat's name (LFM2.5, Dec 2026).
+_always_think: set[str] = set()
+# Whether each model can look at a picture.
+_sees: dict[str, bool] = {}
+_CANT_STOP_THINKING = re.compile(r"reasoning cannot be disabled", re.IGNORECASE)
+# How many tokens such a model may think before a short answer, whose own limit is for a few words.
+_THOUGHTS = 512
 
 # Cagentic's dial names (Ollama's) and Magnitude's. The rest of the dials have no equivalent.
 _OPTIONS = {
@@ -52,17 +68,141 @@ _OPTIONS = {
 }
 
 
+# What went wrong: the code that tells the page what to offer (`ollama_client.ERROR_CODES`), the
+# codes Magnitude puts in its errors for it, and what to say. Its own words are for programs
+# ("worker lost: the worker ended", with a page of its log behind it) or about its own app.
+_PASSES = (
+    "overloaded prices_pending model_busy model_not_ready memory_observation_unavailable "
+    "gateway_unavailable"
+)
+_TROUBLE = (
+    (
+        "no_memory",
+        "insufficient_memory memory_shortage",
+        "This model ran out of memory{short}. Close other programs, or use a smaller model.",
+    ),
+    (
+        "no_memory",
+        "context_exceeds_memory",
+        "This chat needs more memory than Magnitude can give this model. Start a new chat, or use "
+        "a smaller model.",
+    ),
+    (
+        "not_installed",
+        "model_not_found",
+        '"{model}" isn\'t installed. Download it under Models, or pick another one.',
+    ),
+    (
+        "cant_run",
+        "model_does_not_fit",
+        "This model needs more memory than this computer has. Pick another model.",
+    ),
+    (
+        "cant_run",
+        "unsupported_model invalid_model_configuration",
+        "Magnitude can't run this kind of model yet. Pick another model.",
+    ),
+    (
+        "cant_run",
+        "integrity_failed invalid_model_package",
+        "This model's file is damaged. Delete the model and download it again.",
+    ),
+    (
+        "crashed",
+        "worker_exited worker_unresponsive backend_error device_lost device_unavailable",
+        "The model crashed in Magnitude. Try again, or pick another model.",
+    ),
+    (
+        "other",
+        "worker_spawn_failed model_load_failed",
+        "Magnitude couldn't load this model. Try again, or pick another model.",
+    ),
+    (
+        "other",
+        "model_unloaded model_instance_stopped",
+        "The model was unloaded before it was done. Try again.",
+    ),
+    (
+        "other",
+        "weight_read_failed",
+        "Magnitude couldn't read this model's files. Check the drive they are on, then try again.",
+    ),
+    (
+        "other",
+        _PASSES,
+        "Magnitude is still getting ready. Try again in a moment.",
+    ),
+)
+
+
+def explain(error: Any, model: str = "") -> tuple[str, str]:
+    """One of Magnitude's `error` or `failure` objects, about *model*: what to tell the person, and
+    its code in `ERROR_CODES`. ("", "other") for one this file has no words for."""
+    error = error if isinstance(error, dict) else {}
+    given = str(error.get("code") or "")
+    for code, theirs, words in _TROUBLE:
+        if given in theirs.split():
+            room = error.get("shortage") if isinstance(error.get("shortage"), dict) else {}
+            need, free = (int(room.get(k) or 0) for k in ("requiredBytes", "availableBytes"))
+            short = f": it needs {fmt_bytes(need)} and {fmt_bytes(free)} is free" if need else ""
+            return words.format(short=short, model=PREFIX + model if model else "This model"), code
+    return "", "other"
+
+
 def known_context(model: str) -> int:
+    """The longest chat *model* takes, in tokens. Magnitude itself says nothing about that while it
+    isn't running, nor in its first minutes, so then it is what it was the last time."""
+    if model not in _contexts:
+        from . import magnitude  # not at the top, because it imports this file
+
+        for m in magnitude.engine.known_models():
+            note_model(m["id"], _contexts.get(m["id"]) or m.get("context"))
     return _contexts.get(model, MIN_CONTEXT)
 
 
-def forget_context(model: str) -> None:
-    """Its window was changed, so the next message asks again."""
-    _contexts.pop(model, None)
+def note_model(model: str, context: Any, always_thinks: bool = False) -> None:
+    """Remember what Magnitude just said about *model*."""
+    if isinstance(context, int) and context > 0:
+        _contexts[model] = context
+    if always_thinks:
+        _always_think.add(model)
 
 
-def _explain(error: Any) -> str:
-    """The engine's own sentence out of its `error` object."""
+def _picture(encoded: str) -> dict:
+    kinds = {"/9j/": "jpeg", "R0lG": "gif", "UklG": "webp"}
+    address = f"data:image/{kinds.get(encoded[:4], 'png')};base64,{encoded}"
+    return {"type": "image_url", "image_url": {"url": address}}
+
+
+def _why_not() -> str:
+    from . import magnitude  # not at the top, because it imports this file
+
+    return magnitude.engine.trouble
+
+
+def _lost(text: str) -> OpenAIError:
+    """The exception for a request that broke off. Until the models are looked at again they are
+    said to be as they were, and a message then waited for a crashed one without a word."""
+    from . import magnitude  # not at the top, because it imports this file
+
+    magnitude.engine.changed()
+    # Asked again by itself, a model that crashed or was unloaded would be loaded once more, for
+    # minutes and without a word.
+    return OpenAIError(text, retry=False)
+
+
+def _failed(error: Any, model: str = "", status: int = 0) -> OpenAIError:
+    """The exception for the `error` object that a request to *model* was answered with."""
+    text, code = explain(error, model)
+    _log.warning("Magnitude answered %s to a request for %s: %s", status, model, str(error)[:1000])
+    failure = _lost(text or _refused(error, model) or _NO_WORDS.format(status or "?"))
+    failure.code = code
+    failure.retry = isinstance(error, dict) and error.get("code") in _PASSES.split()
+    return failure
+
+
+def _refused(error: Any, model: str) -> str:
+    """The engine's own sentence, for what isn't in the table."""
     if not isinstance(error, dict):
         return str(error or "")
     message = str(error.get("message") or "")
@@ -71,6 +211,7 @@ def _explain(error: Any) -> str:
         # refusal, which it does by Ollama's wording (`engine._context_overflow`).
         counts = re.findall(r"\d+", message)
         if len(counts) == 2:
+            note_model(model, int(counts[1]))
             return (
                 f"request ({counts[0]} tokens) exceeds the available context size "
                 f"({counts[1]} tokens)"
@@ -78,12 +219,12 @@ def _explain(error: Any) -> str:
     return message
 
 
-def _reason(response: requests.Response) -> str:
+def _reason(response: requests.Response, model: str = "") -> OpenAIError:
     try:
-        message = _explain(response.json().get("error"))
+        error = response.json().get("error")
     except (ValueError, AttributeError):
-        message = ""
-    return message or f"Magnitude answered with an error ({response.status_code})."
+        error = None
+    return _failed(error, model, response.status_code)
 
 
 class MagnitudeClient(OpenAIClient):
@@ -112,20 +253,75 @@ class MagnitudeClient(OpenAIClient):
         try:
             r = self._session.get(f"{self.base_url}/models", timeout=(2.0, 10.0))
             if not r.ok:
-                raise OpenAIError(_reason(r))
+                raise _reason(r)
             data = r.json().get("data") or []
         except (requests.RequestException, ValueError, AttributeError) as exc:
             raise OllamaUnreachableError(NOT_RUNNING) from exc
         rows = [m for m in data if isinstance(m, dict) and m.get("id")]
         for m in rows:
-            if isinstance(m.get("context_length"), int) and m["context_length"] > 0:
-                _contexts[m["id"]] = m["context_length"]
+            thoughts = m.get("reasoning")
+            mandatory = isinstance(thoughts, dict) and thoughts.get("mandatory") is True
+            note_model(m["id"], m.get("context_length"), mandatory)
+            takes = (m.get("architecture") or {}).get("input_modalities")
+            if isinstance(takes, list):
+                _sees[m["id"]] = "image" in takes
         return rows
+
+    def _learn(self) -> None:
+        """Hear what Magnitude says about its models now. That takes it 5 ms."""
+        with contextlib.suppress(OllamaError):
+            self.models()
 
     def list_models(self) -> list[str]:
         return sorted(PREFIX + m["id"] for m in self.models())
 
+    def model_limits(self, model: str) -> dict[str, Any]:
+        """As `OllamaClient`'s: `vision`, absent while nobody has said (`QueryEngine.sees_pictures`)."""
+        if model not in _sees:
+            self._learn()
+        if model not in _sees:  # not running yet, so what its list said the last time
+            from . import magnitude  # not at the top, because it imports this file
+
+            for m in magnitude.engine.known_models():
+                if isinstance(m.get("vision"), bool):
+                    _sees.setdefault(m["id"], m["vision"])
+        return {"vision": _sees[model]} if model in _sees else {}
+
     # -- chat -----------------------------------------------------------------
+
+    def _normalize(self, messages: list[dict]) -> list[dict]:
+        """`OpenAIClient`'s, with the pictures, which it leaves out without a word."""
+        if not any(m.get("images") for m in messages):
+            return super()._normalize(messages)
+        # It joins and drops messages, so every picture leaves a mark in its text and is put
+        # back there. The mark is a new one each time: no text that a tool read can contain it.
+        mark = uuid.uuid4().hex
+        pictures: list[str] = []
+        marked = []
+        for m in messages:
+            text = m.get("content") or ""
+            for picture in m.get("images") or ():
+                text = f"{text}<{mark}{len(pictures)}>"
+                pictures.append(picture)
+            marked.append({**m, "content": text})
+        out: list[dict] = []
+        shown: list[dict] = []  # by tools, whose answers can only be text
+        for m in super()._normalize(marked):
+            text, *rest = re.split(rf"<{mark}(\d+)>", str(m["content"]))
+            parts = [_picture(pictures[int(n)]) for n in rest[::2]]
+            text += "".join(rest[1::2])
+            if m["role"] == "tool":
+                shown += parts
+            elif m["role"] != "user" and shown:
+                out.append({"role": "user", "content": shown})
+                shown = []
+            elif shown or parts:
+                words = [{"type": "text", "text": text}] if text.strip() else []
+                out.append({**m, "content": [*words, *shown, *parts]})
+                shown = []
+                continue
+            out.append({**m, "content": text})
+        return [*out, {"role": "user", "content": shown}] if shown else out
 
     def _body(
         self, model: str, messages: list[dict], tools: list[dict] | None, options: dict | None
@@ -139,7 +335,7 @@ class MagnitudeClient(OpenAIClient):
         limit = (options or {}).get("num_predict", self.num_predict)
         if isinstance(limit, int) and limit > 0:
             body["max_tokens"] = limit
-        if self.think is not None:
+        if self.think is not None and (self.think or model not in _always_think):
             body["enable_thinking"] = self.think
         return body
 
@@ -154,28 +350,38 @@ class MagnitudeClient(OpenAIClient):
                 # A refused connection means nothing was generated, so sending it again is safe.
                 if attempt == 1 and self._ensure is not None and self._ensure():
                     continue
-                raise OllamaUnreachableError(NOT_RUNNING) from exc
+                raise OllamaUnreachableError(_why_not()) from exc
             except requests.RequestException as exc:
                 raise OpenAIError(f"Magnitude didn't answer: {exc}") from exc
             if r.ok:
-                if body["model"] not in _contexts:
-                    # The engine may have started just now, so nothing has listed it yet.
-                    with contextlib.suppress(OllamaError):
-                        self.models()
+                self._learn()  # each time, as its window can be another one than a message ago
                 return r
             with r:
-                raise OpenAIError(_reason(r))
+                why = _reason(r, body["model"])
+            # Its engine has crashed and is being started again.
+            if attempt == 1 and r.status_code in (502, 503) and self._ensure is not None:
+                if self._ensure():
+                    continue
+            if body.get("enable_thinking") is False and _CANT_STOP_THINKING.search(str(why)):
+                _always_think.add(body["model"])
+                body = {k: v for k, v in body.items() if k != "enable_thinking"}
+                return self._post(body, stream=stream)
+            raise why
         raise OllamaUnreachableError(NOT_RUNNING)
 
     def short_answer(self, model: str, prompt: str, limit: int = 32) -> str:
         """A few words for the app itself, such as a chat's name. Like `OllamaClient`'s."""
+        if model not in _contexts:
+            self._learn()
+        thinks = model in _always_think
         body = self._body(
             model,
             [{"role": "user", "content": prompt}],
             None,
-            {"temperature": 0.2, "num_predict": limit},
+            {"temperature": 0.2, "num_predict": limit + _THOUGHTS * thinks},
         )
-        body["enable_thinking"] = False  # or it reasons about a name first, limit and all
+        if not thinks:
+            body["enable_thinking"] = False  # or it reasons about a name first, limit and all
         try:
             message = self._post(body, stream=False).json()["choices"][0]["message"]
         except (ValueError, KeyError, IndexError, TypeError):
@@ -256,7 +462,7 @@ class MagnitudeClient(OpenAIClient):
                         continue
                     # Once a reply has begun, the status is spent: a failure is an event.
                     if chunk.get("error"):
-                        raise OpenAIError(_explain(chunk["error"]) or "Magnitude failed.")
+                        raise _failed(chunk["error"], model)
                     usage = chunk.get("usage") or usage
                     choice = (chunk.get("choices") or [{}])[0]
                     delta = choice.get("delta") or {}
@@ -277,7 +483,7 @@ class MagnitudeClient(OpenAIClient):
                         acc["function"]["arguments"] += fn.get("arguments") or ""
                     finished = finished or bool(choice.get("finish_reason"))
             except requests.RequestException as exc:
-                raise OpenAIError("Magnitude stopped in the middle of the reply.") from exc
+                raise _lost("Magnitude stopped in the middle of the reply. Try again.") from exc
         yield (
             "done",
             {

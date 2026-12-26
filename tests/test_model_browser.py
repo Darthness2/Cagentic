@@ -7,15 +7,21 @@ under test.
 
 from __future__ import annotations
 
+import contextlib
+import http.server
 import json
+import re
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
+import requests
 
-from cagentic import model_hub, pull_progress, pull_repair
+from cagentic import hardware, model_hub, pull_progress, pull_repair
+from cagentic.hardware import Hardware
 from cagentic.ollama_client import OllamaClient, OllamaError
 
 
@@ -83,10 +89,68 @@ def test_files_are_grouped_by_quant_with_an_ollama_tag_each(monkeypatch):
     assert labels == ["Q2_K", "Q4_K_M", "Q8_0", "F16"]  # small → large
     assert info["recommended"] == "hf.co/someone/Model-GGUF:Q4_K_M"
     f16 = info["quants"][-1]
-    assert f16["split"] is True and f16["size"] == 16_000
-    # The vision projector is noted, not offered as a model to download.
+    # The vision projector is not offered as a model to download, but it comes along with each:
+    # Muse Glimmer 1.5 was listed with 15.7 GB and downloaded 19.5.
     assert info["vision"] is True
     assert all("mmproj" not in f for q in info["quants"] for f in q["files"])
+    assert f16["split"] is True and f16["size"] == 16_000 + 900
+    assert info["quants"][0]["size"] == 2_000 + 900
+
+
+@pytest.mark.parametrize(
+    "headers, wait",
+    [
+        ({"RateLimit": '"api";r=0;t=174'}, "3 minutes"),  # as Hugging Face sends it, Dec 2026
+        ({"RateLimit": '"api";r=0;t=55'}, "a minute"),
+        ({"Retry-After": "90"}, "2 minutes"),
+        ({}, "5 minutes"),
+        ({"RateLimit": "soon", "Retry-After": "Fri, 25 Dec 2026 23:59:59 GMT"}, "5 minutes"),
+    ],
+)
+def test_hugging_faces_limit_says_how_long_it_lasts(monkeypatch, headers, wait):
+    # "Hugging Face is rate limiting requests. Try again in a minute." That was mostly too soon.
+    refusal = requests.Response()
+    refusal.status_code = 429
+    refusal.headers.update(headers)
+    monkeypatch.setattr(model_hub.requests, "get", lambda *a, **k: refusal)
+    model_hub.clear_cache()
+    with pytest.raises(model_hub.HubError) as told:
+        model_hub.find("qwen")
+    assert str(told.value) == (
+        "Hugging Face has had too many requests from your internet connection. "
+        f"Try again in {wait}."
+    )
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_a_name_that_does_not_exist_is_no_question_of_a_licence(monkeypatch, status):
+    # "unsloth/Qwen3-0.6-GGUF", a slip for Qwen3-0.6B: Hugging Face says 401 to somebody without an
+    # account, and the app said that the repository was gated.
+    refusal = requests.Response()
+    refusal.status_code = status
+    monkeypatch.setattr(model_hub.requests, "get", lambda *a, **k: refusal)
+    model_hub.clear_cache()
+    with pytest.raises(model_hub.NoSuchRepo, match="no such repository .*, or it is private"):
+        model_hub.repository("unsloth/Qwen3-0.6-GGUF")
+
+
+def test_a_file_is_as_large_as_what_its_download_fetches(monkeypatch):
+    # Muse Glimmer 1.5, Dec 2026: "15.7 GB" in the list, 19.5 GB in the download bar. The part
+    # that reads images comes along, one of them, and it takes its place on the graphics card.
+    tree = _tree(
+        ("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", 15_686_273_120),
+        ("BF16/Muse-Glimmer-1.5-30B-BF16-00001-of-00002.gguf", 49_000_000_000),
+        ("BF16/Muse-Glimmer-1.5-30B-BF16-00002-of-00002.gguf", 6_000_000_000),
+        ("mmproj-F16.gguf", 3_852_786_720),
+        ("mmproj-F32.gguf", 7_700_000_000),
+    )
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: tree)
+
+    small, large = model_hub.hf_files("a/Muse-Glimmer-1.5-30B-GGUF")["quants"]
+
+    assert small["size"] == 19_539_059_840
+    fetched = model_hub.split_files(large["model"])["parts"]
+    assert large["size"] == sum(part["size"] for part in fetched) == 58_852_786_720
 
 
 def test_draft_heads_are_not_quants_and_split_ones_are_recommended(monkeypatch):
@@ -575,6 +639,15 @@ def test_only_the_first_page_of_a_search_is_read(monkeypatch):
     assert len(asked) == 1
 
 
+def test_the_layers_of_a_model_are_not_offered_one_by_one(monkeypatch):
+    layers = [(f"layers/layer-{n:03}.gguf", 1_400_000_000) for n in range(48)]
+    rows, recommended = _rows(monkeypatch, "a/GLM-layers", ("shared/metadata.gguf", 9), *layers)
+    assert (rows, recommended) == ({}, "")
+    # Somebody's whole model beside them is one.
+    rows, _ = _rows(monkeypatch, "a/GLM-b", ("GLM-Q4_K_M.gguf", 60_000_000_000), *layers)
+    assert list(rows) == ["Q4_K_M"]
+
+
 def test_only_a_set_with_a_missing_part_cannot_be_downloaded(monkeypatch):
     rows, recommended = _rows(
         monkeypatch,
@@ -658,35 +731,68 @@ def test_search_maps_hub_fields_and_falls_back_without_expand(monkeypatch):
     assert len(calls) == 2  # expanded request refused, plain one served
     assert ("search", "qwen") in calls[1] and ("filter", "gguf") in calls[1]
     assert ("sort", "downloads") in calls[1]
-    assert results == [
-        {
-            "id": "bartowski/Qwen-GGUF",
-            "base": "",
-            "author": "bartowski",
-            "name": "Qwen-GGUF",
-            "downloads": 12,
-            "likes": 3,
-            "updated": "",
-            "pipeline": "image-text-to-text",
-            "gated": False,
-            "params": 7_600_000_000,
-            "architecture": "",
-            "context_length": 32768,
-            "vision": True,
-            "cannot_chat": "",
-        }
-    ]
+    assert len(results) == 1 and results[0].pop("weight")() == (0, 0)
+    assert results[0] == {
+        "id": "bartowski/Qwen-GGUF",
+        "base": "",
+        "changed": False,
+        "author": "bartowski",
+        "name": "Qwen-GGUF",
+        "downloads": 12,
+        "likes": 3,
+        "created": "",
+        "updated": "",
+        "pipeline": "image-text-to-text",
+        "gated": False,
+        "architecture": "",
+        "context_length": 32768,
+        "completes": False,
+        "vision": True,
+        "cannot_chat": "",
+    }
 
 
-def _found(repo, *files, purpose="", tags=(), context=0, **gguf):
+def _found(repo, *files, purpose="", tags=(), context=0, downloads=0, **gguf):
     """A search result as Hugging Face sends it."""
     return {
         "id": repo,
+        "downloads": downloads,
         "pipeline_tag": purpose or None,
         "tags": ["gguf", *tags],
         "gguf": {**gguf, "context_length": context},
         "siblings": [{"rfilename": name} for name in ("README.md", *files)],
     }
+
+
+def _hugging_face(monkeypatch, *repos, asked=None):
+    """Hugging Face with these repositories, which answers as it did in December 2026.
+
+    Every word that is asked for has to be somewhere in the name, whatever stands between them; a
+    colon finds nothing. *asked* collects the questions.
+    """
+
+    def answer(path, params=None):
+        ask = dict(params or [])
+        if asked is not None:
+            asked.append(ask.get("search", path))
+        if path != "/models":
+            for repo in repos:
+                if path.lower() == f"/models/{repo['id']}".lower():
+                    return repo
+            raise model_hub.HubError("This repository is private or gated on Hugging Face.")
+        needs = [value for key, value in params if key == "filter"]
+        words = re.split(r"[ _/-]+", ask.get("search", "").lower())
+        found = [
+            repo
+            for repo in repos
+            if all(need in repo["tags"] or need == repo["pipeline_tag"] for need in needs)
+            and all(word in repo["id"].lower() for word in words)
+        ]
+        by = ask["sort"] if ask["sort"] != "trendingScore" else "trend"
+        return sorted(found, key=lambda repo: repo.get(by) or 0, reverse=True)
+
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", answer)
 
 
 CHATS = [
@@ -701,6 +807,7 @@ CHATS = [
     _found("a/L3-8B-Stheno-GGUF", "L3-8B-Stheno-Q4_K_M.gguf"),
     _found("a/Voice-Actor-12B-GGUF", "v-Q4_K_M.gguf", tags=["conversational"], context=9),
     _found("a/genesis", "g-00001-of-00002.gguf", purpose="text-generation", architecture="qwen35"),
+    _found("a/Layer-8B-GGUF", "layer-8b-Q4_K_M.gguf", "layer-8b-Q8_0.gguf", context=9),
 ]
 CANNOT_CHAT = [
     (_found("a/neutts-mini-1", "n-Q4_0.gguf", purpose="text-to-speech"), "speech"),
@@ -709,6 +816,9 @@ CANNOT_CHAT = [
     (_found("a/Qwen3-TTS-GGUF", "t-Q8_0.gguf", architecture="qwen3tts", context=9), "speech"),
     (_found("a/Z3", "z.gguf", purpose="any-to-any", tags=["text-to-speech"], context=9), "speech"),
     (_found("a/YuE2-GGUF", "y-Q8_0.gguf", architecture="mert2", tags=["music"]), "sound"),
+    # These two are written down like language models.
+    (_found("a/MiniMax-Music3-GGUF", "m-Q8_0.gguf", architecture="qwen3", context=9), "sound"),
+    (_found("a/ACE-Step", "step-Q8_0.gguf", architecture="acestep-lm", context=9), "sound"),
     (_found("a/Qwen-Image-GGUF", "i-Q4_K_M.gguf", purpose="text-to-image"), "pictures"),
     (_found("a/MiniMax-H3-GGUF", "h-Q4_K_M.gguf", purpose="image-text-to-video"), "pictures"),
     (_found("a/FLUX.1-schnell-gguf", "flux1-q4_0.gguf", tags=["stable-diffusion.cpp"]), "pictures"),
@@ -728,6 +838,45 @@ CANNOT_CHAT = [
         "part",
     ),
     (_found("a/X-loom", purpose="text-generation"), "no GGUF"),
+    # Kimi K3 in 93 pieces, for programs that spread it over several computers. "Runs well" stood
+    # at its layer 10 of 16 GB, with a button to download it (Dec 2026).
+    (
+        _found(
+            "meshllm/Kimi-K3-UD-Q4_K_XL-layers",
+            *("shared/common.gguf", "shared/metadata.gguf", "projectors/projector-00000.gguf"),
+            *(f"layers/layer-{n:05}.gguf" for n in range(93)),
+            purpose="text-generation",
+            context=9,
+        ),
+        "layer by layer",
+    ),
+    (_found("a/G.LAYR", "o.gguf", *(f"blk-{n:05}.gguf" for n in range(48))), "layer by layer"),
+    (
+        _found("a/G-VQ", "body.gguf", *(f"layer-{n:02}-experts.gguf" for n in range(3, 78))),
+        "layer by layer",
+    ),
+    # What guesses the next words for a larger model has that one's name, and its template.
+    (
+        _found(
+            "a/gemma-4-12B-it-qat-MTP-GGUF",
+            *("gemma-4-12B-it-qat-MTP-Q4_0.gguf", "gemma-4-12B-it-qat-MTP-Q8_0.gguf"),
+            tags=["conversational"],
+            architecture="gemma4-assistant",
+            context=9,
+        ),
+        "part",
+    ),
+    # An adapter that somebody uploaded as the model.
+    (
+        _found(
+            "a/llama-3-8b-bot",
+            "llama-3-8b-bot-F16.gguf",
+            architecture="llama",
+            total=4e7,
+            bos_token="<s>",
+        ),
+        "too small",
+    ),
 ]
 
 
@@ -736,17 +885,357 @@ def test_only_models_to_chat_with_are_found(monkeypatch):
     # them apart. They download fine, and then can't answer.
     everything = [*CHATS, *(repo for repo, _ in CANNOT_CHAT)]
     monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: everything)
-    found = model_hub.search_hf("")
-    assert [r["id"] for r in found] == [repo["id"] for repo in CHATS]
-    assert not any(r["cannot_chat"] for r in found)
+    found = model_hub.find("")
+    assert [r["id"] for r in found["results"]] == [repo["id"] for repo in CHATS]
+    assert not any(r["cannot_chat"] for r in found["results"])
+    assert found["left_out"] == len(CANNOT_CHAT)
 
 
 @pytest.mark.parametrize(("repo", "why"), CANNOT_CHAT)
 def test_a_model_that_cannot_chat_is_found_by_its_full_name_and_says_so(monkeypatch, repo, why):
-    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: [repo])
-    (found,) = model_hub.search_hf(repo["id"].upper())
+    _hugging_face(monkeypatch, repo)
+    (found,) = model_hub.find(repo["id"].upper())["results"]
     assert why in found["cannot_chat"]
-    assert model_hub.search_hf(repo["id"].partition("/")[2]) == []
+    by_name = model_hub.find(repo["id"].partition("/")[2])
+    assert by_name == {"results": [], "left_out": 1}
+
+
+def _build(repo, thousands, of="", born="2026-06", talks=True, **more):
+    """A repository with a build of *of*, downloaded so many thousand times in a month."""
+    tags = [f"base_model:quantized:{of}"] if of else []
+    return {
+        **_found(
+            repo,
+            f"{repo.partition('/')[2].removesuffix('-GGUF')}-Q4_K_M.gguf",
+            tags=[*tags, *(["conversational"] if talks else [])],
+            architecture="llama",
+            context=9,
+            downloads=thousands * 1000,
+            **more,
+        ),
+        "createdAt": f"{born}-01T00:00:00.000Z",
+    }
+
+
+NEMOCHONK = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+# Some of what Hugging Face had in December 2026, with the downloads of that month.
+SHELF = [
+    _build("unsloth/Qwen4-35B-A3B-GGUF", 44440, "Qwen/Qwen4-35B-A3B", "2026-12"),
+    _build("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", 18919, "Qwen/Qwen4-35B-A3B", "2026-12"),
+    _build("ji-farthing/Qwen4-35B-A3B-ik-llama-GGUF", 47, "Qwen/Qwen4-35B-A3B", "2026-12"),
+    _build("unsloth/Qwen3.5-9B-GGUF", 3923, "Qwen/Qwen3.5-9B", "2026-03"),
+    _build("unsloth/Qwen3.5-4B-GGUF", 2458, "Qwen/Qwen3.5-4B", "2026-03"),
+    _build("turintech/Qwen3.5-9B-Artemis-GGUF", 1904, "Qwen/Qwen3.5-9B", "2026-11"),
+    _build("unsloth/Qwen3-4B-Instruct-2507-GGUF", 2354, "Qwen/Qwen3-4B-Instruct-2507", "2025-08"),
+    _build("Qwen/Qwen3-4B-GGUF", 1551, "Qwen/Qwen3-4B", "2025-05"),
+    _build("Qwen/Qwen3-8B-GGUF", 1258, "Qwen/Qwen3-8B", "2025-05"),
+    _build("mradermacher/Qwen3-8B-Base-i1-GGUF", 8000, "Qwen/Qwen3-8B-Base", "2025-05", False),
+    _build("bartowski/mlabonne_Qwen3-8B-abliterated-GGUF", 90, "mlabonne/Qwen3-8B-abliterated"),
+    _build("unsloth/Qwen3-Coder-30B-A3B-GGUF", 1500, "Qwen/Qwen3-Coder-30B-A3B", "2025-08"),
+    _build(
+        "unsloth/DeepSeek-R1-Qwen3-8B-GGUF", 1900, "deepseek-ai/DeepSeek-R1-Qwen3-8B", "2025-06"
+    ),
+    _build("TheBloke/Mistral-7B-v0.2-GGUF", 174, "mistralai/Mistral-7B-v0.2", "2023-12"),
+    _build("unsloth/Mistral-Small-3.2-24B-GGUF", 166, "mistralai/Mistral-Small-3.2-24B", "2025-06"),
+    _build("bartowski/mistralai_Devstral-2-24B-GGUF", 185, "mistralai/Devstral-2-24B", "2025-12"),
+    _build("unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", 3249, NEMOCHONK, "2026-12"),
+    _build("grokked-it/Mistral-5-Nano-95B-A7B-GGUF", 46, NEMOCHONK, "2026-12"),
+    _build("detectivevoke/Mistral-5-Nano-Concise-GGUF", 48, NEMOCHONK, "2026-12"),
+    _build("ambrosfitz/mistal_nemo_ap", 0),
+    _build(
+        "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+        339,
+        "meta-llama/Llama-3.1-8B-Instruct",
+        "2024-07",
+    ),
+    _build("unsloth/Llama-4-Scout-17B-16E-GGUF", 82, "meta-llama/Llama-4-Scout-17B-16E", "2025-04"),
+    _build(
+        "NousResearch/Hermes-3-Llama-3.1-8B-GGUF",
+        380,
+        "NousResearch/Hermes-3-Llama-3.1-8B",
+        "2024-08",
+    ),
+    _build("ggml-org/gpt-oss-20b-GGUF", 821, "openai/gpt-oss-20b", "2025-08"),
+    _build("diablomike20/ChatGPT-Astra-6", 14, "Qwen/Qwen3.8-27B", "2026-10"),
+    _build("meta-models/Muse-Glimmer-30B-GGUF", 196, "meta-models/Muse-Glimmer-30B", "2026-09"),
+    _build(
+        "meta-models/Muse-Glimmer-1.5-30B-GGUF", 1744, "meta-models/Muse-Glimmer-1.5-30B", "2026-11"
+    ),
+    _build("prism-ml/Bonsai-27B-GGUF", 130, "Qwen/Qwen3.6-27B", "2026-05"),
+    _build("prism-ml/Ternary-Bonsai-2.5-27B-GGUF", 1933, "Qwen/Qwen3.8-27B", "2026-12"),
+    _build(
+        "unsloth/gemma-4-E4B-it-GGUF", 2900, "google/gemma-4-E4B-it", purpose="image-text-to-text"
+    ),
+    _build(
+        "unsloth/gemma-3-4b-it-GGUF",
+        700,
+        "google/gemma-3-4b-it",
+        "2025-03",
+        purpose="image-text-to-text",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("typed", "first"),
+    [
+        # The newest that people use before what programs from years ago still fetch every night.
+        ("qwen", "Qwen4-35B-A3B Qwen3.5-9B Qwen3.5-4B"),
+        ("mistral", "Mistral-Small-3.2-24B Mistral-7B-v0.2 mistralai_Devstral-2-24B"),
+        # Not a 4B of another generation, and not a Qwen 4 with "llama" in its name.
+        ("qwen 4", "Qwen4-35B-A3B Qwen4-35B-A3B-ik-llama Qwen4-35B-A3B-Uncensored"),
+        ("llama 4", "Llama-4-Scout-17B-16E"),
+        # The model itself, then relatives, then what only goes on with a text, then changed ones.
+        (
+            "qwen3 8b",
+            "Qwen3-8B DeepSeek-R1-Qwen3-8B Qwen3-8B-Base-i1 mlabonne_Qwen3-8B-abliterated",
+        ),
+        ("Qwen 3 8B Q4_K_M", "Qwen3-8B DeepSeek-R1-Qwen3-8B"),
+        ("qwen3:8b", "Qwen3-8B DeepSeek-R1-Qwen3-8B"),
+        ("qwen3.5 9b", "Qwen3.5-9B Qwen3.5-9B-Artemis"),
+        ("qwen3 8b abliterated", "mlabonne_Qwen3-8B-abliterated"),
+        # The name as it stands there.
+        ("Qwen3-4B-GGUF", "Qwen3-4B Qwen3-4B-Instruct-2507"),
+        ("qwen3 4b", "Qwen3-4B-Instruct-2507 Qwen3-4B"),
+        # What is called after Llama comes before what was made from it under another name.
+        ("llama", "Meta-Llama-3.1-8B-Instruct Llama-4-Scout-17B-16E Hermes-3-Llama-3.1-8B"),
+        ("muse glimmer", "Muse-Glimmer-1.5-30B Muse-Glimmer-30B"),
+        ("bonsai", "Ternary-Bonsai-2.5-27B Bonsai-27B"),
+        ("gemma 4 4b", "gemma-4-E4B-it"),
+        # What everybody calls it, what it is called there, and a slip of the finger.
+        ("mistral 5 nano", "NemoChonk-Nano-95B-A7B-Preview Mistral-5-Nano-95B-A7B"),
+        ("chatgpt", "gpt-oss-20b ChatGPT-Astra-6"),
+        ("mistal", "Mistral-Small-3.2-24B Mistral-7B-v0.2"),
+        ("mistral smal", "Mistral-Small-3.2-24B"),
+        # What it can do.
+        ("coding", "Qwen3-Coder-30B-A3B"),
+        ("best model for coding", "Qwen3-Coder-30B-A3B"),
+        ("vision", "gemma-4-E4B-it gemma-3-4b-it"),
+        ("gemma 3 images", "gemma-3-4b-it"),
+        ("qwen3 8b for coding", "Qwen3-8B"),
+    ],
+)
+def test_a_search_begins_with_what_was_meant(monkeypatch, typed, first):
+    _hugging_face(monkeypatch, *SHELF)
+    names = [row["name"].removesuffix("-GGUF") for row in model_hub.find(typed)["results"]]
+    assert names[: len(first.split())] == first.split()
+    if typed in ("llama 4", "qwen 4"):  # and there is nothing else to be found
+        assert len(names) == len(first.split())
+
+
+def test_an_order_that_was_asked_for_is_kept(monkeypatch):
+    _hugging_face(monkeypatch, *SHELF)
+    loads = [row["downloads"] for row in model_hub.find("qwen3 8b", "downloads")["results"]]
+    assert loads == sorted(loads, reverse=True) and len(loads) > 3
+
+
+def test_a_search_goes_on_when_the_look_for_the_real_name_fails(monkeypatch):
+    # "Mistral 5 Nano" takes a second question, and that one can meet the limit of Hugging Face.
+    _hugging_face(monkeypatch, *SHELF)
+    answer = model_hub._hf_get
+
+    def limited(path, params=None):
+        if any(NEMOCHONK in str(value) for _, value in params or []):
+            raise model_hub.HubError("Hugging Face is rate limiting requests.")
+        return answer(path, params)
+
+    monkeypatch.setattr(model_hub, "_hf_get", limited)
+    names = [row["name"] for row in model_hub.find("mistral 5 nano")["results"]]
+    assert names == ["Mistral-5-Nano-95B-A7B-GGUF", "Mistral-5-Nano-Concise-GGUF"]
+
+
+@pytest.mark.parametrize("typed", ["qwen3 8b", "Qwen/Qwen3-8B", "hf.co/Qwen/Qwen3-8B-GGUF:Q4_K_M"])
+def test_a_search_without_internet_says_so(monkeypatch, typed):
+    # A full name had "No models found", as if it didn't exist.
+    def unreachable(path, params=None):
+        raise model_hub.HubError("Hugging Face could not be reached.")
+
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", unreachable)
+    with pytest.raises(model_hub.HubError, match="could not be reached"):
+        model_hub.find(typed)
+
+
+def test_a_model_that_is_no_gguf_brings_its_builds(monkeypatch):
+    original = _found("Qwen/Qwen3-8B", purpose="text-generation")
+    _hugging_face(monkeypatch, original, *SHELF)
+    found = model_hub.find("https://huggingface.co/Qwen/Qwen3-8B")["results"]
+    assert found[0]["id"] == "Qwen/Qwen3-8B-GGUF"
+    assert "Qwen/Qwen3-8B" not in [row["id"] for row in found]
+
+
+def _split(name, count):
+    return [f"{name}-{part:05}-of-{count:05}.gguf" for part in range(1, count + 1)]
+
+
+FLASH = "UD-{0}/DeepSeek-V4.1-Flash-1214-UD-{0}"
+# Real repositories of December 2026 with some of their files: what a search says of the one that
+# Hugging Face read (its numbers, size and architecture), what the smallest one really takes in GB,
+# and what that allows to say.
+WEIGHTS = [
+    # Split, without a size in its name, and "1 bit" is 2.5 of them all in all.
+    (
+        *("DeepSeek-V4.1-Flash-1214-GGUF", 748.5, 698.8, "deepseek41"),
+        [*_split(FLASH.format("IQ1_S"), 5), *_split(FLASH.format("Q4_K_XL"), 9), "MTP/x-Q8_0.gguf"],
+        *(233.0, 140.3),
+    ),
+    # Its table of n-grams is no part of the "35B".
+    (
+        *("Qwen4-35B-A3B-GGUF", 56.4, 112.8, "qwen4exp"),
+        ["Qwen4-35B-A3B-UD-IQ1_S.gguf", "Qwen4-35B-A3B-BF16.gguf", "mmproj-F16.gguf"],
+        *(21.3, 10.5),
+    ),
+    # Made in four bits, so no file of it has more.
+    (
+        *("gpt-oss-20b-GGUF", 20.9, 13.8, "gpt-oss"),
+        ["gpt-oss-20b-Q8_0.gguf", "gpt-oss-20b-F16.gguf"],
+        *(12.1, 9.9),
+    ),
+    # Hugging Face read the file that guesses ahead, or a small one beside a split model.
+    (
+        *("Qwen4-35B-A3B-GGUF", 0.4, 0.8, "dflash"),
+        ["DFlash/d.gguf", *_split("NVFP4/Qwen4-35B-A3B-NVFP4", 2)],
+        *(43.9, 16.6),
+    ),
+    (
+        *("Qwen4-35B-A3B-abliterated-UD-GGUF", 0.03, 0.07, "qwen4exp"),
+        _split("UD-IQ2_XS/Qwen4-35B-A3B-abliterated-UD-IQ2_XS", 2),
+        *(24.5, 8.3),
+    ),
+    # 17B is what works at a time.
+    (
+        *("Llama-4-Scout-17B-16E-GGUF", 107.8, 215.6, "llama4"),
+        ["Llama-4-Scout-17B-16E-IQ1_S.gguf", "Llama-4-Scout-17B-16E-F16.gguf"],
+        *(33.8, 20.2),
+    ),
+    # The only file, so it is known.
+    ("loyal-6gb", 26.9, 6.2, "qwen35", ["loyal-6gb.gguf", "mmproj-loyal.gguf"], 6.2, 6.2),
+    # Nothing tells: files of several models, and no architecture (it read a table of n-grams).
+    ("assets-01", 56.4, 29.2, "qwen4exp", ["a/proj.gguf", "b/Dong-35B-Q3_K_M.gguf"], 0.9, 0),
+    (
+        *("DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", 196.6, 110.6, ""),
+        _split("DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S", 5),
+        *(103.8, 0),
+    ),
+    # A small model that is named after the one it learned from.
+    ("Qwen3-235B-Distill-GGUF", 8.2, 16.4, "qwen3", ["q-Q4_K_M.gguf", "q-BF16.gguf"], 5.0, 3.9),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "numbers", "size", "kind", "files", "smallest", "least"),
+    WEIGHTS,
+    ids=[f"{case[0]} {case[3]}" for case in WEIGHTS],
+)
+def test_a_search_knows_what_the_smallest_file_takes_at_least(
+    name, numbers, size, kind, files, smallest, least
+):
+    read = {"total": numbers * 1e9, "totalFileSize": size * 1e9, "architecture": kind}
+    got, decent = model_hub._weight(name, read, files)
+    assert got / 1e9 == pytest.approx(least, abs=0.1)
+    assert got <= smallest * 1e9  # a "Too big" that is wrong is worse than none
+    assert decent >= got
+
+
+LAPTOP = model_hub.Here(Hardware(ram=16 * hardware.GB, gpu="Intel(R) UHD Graphics"))
+BIG_PC = model_hub.Here(Hardware(ram=64 * hardware.GB, gpu="RTX 5080", vram=16 * hardware.GB))
+
+
+def _deepseek(monkeypatch):
+    def build(author, model, thousands, billions, bits, *files):
+        read = {"total": billions * 1e9, "totalFileSize": billions * 1e9 * bits / 8}
+        found = _build(f"{author}/{model}-GGUF", thousands, f"deepseek-ai/{model}", **read)
+        return {**found, "siblings": [{"rfilename": name} for name in files]}
+
+    _hugging_face(
+        monkeypatch,
+        build("unsloth", "DeepSeek-R1", 900, 671, 16, "R1-IQ1_S.gguf", "R1-BF16.gguf"),
+        # Its smallest file could load on the big one, but none that is still worth having.
+        build("unsloth", "DeepSeek-V4", 500, 284, 16, "V4-IQ1_S.gguf", "V4-BF16.gguf"),
+        build("unsloth", "DeepSeek-Q-14B", 90, 14.8, 5, "Q-Q2_K.gguf", "Q-Q8_0.gguf"),
+        build("deepseek-ai", "DeepSeek-7B", 9, 7.6, 16, "7B.gguf"),
+        build("bartowski", "DeepSeek-7B", 8, 7.6, 5, "7B-Q4_0.gguf"),
+    )
+
+
+def test_a_search_says_what_is_too_big_before_it_is_opened(monkeypatch):
+    _deepseek(monkeypatch)
+    rows = {row["name"]: row for row in model_hub.find("", here=lambda: BIG_PC)["results"]}
+    giant = rows["DeepSeek-R1-GGUF"]
+    assert giant["fit"] == "no" and giant["unsupported"] == ""
+    assert giant["fit_note"] == (
+        "Needs at least 132 GB; this computer has 64 GB of memory and 16 GB on the graphics card"
+    )
+    # What fits takes a look at the files, so nothing is said of it yet.
+    assert {row["fit"] for name, row in rows.items() if row is not giant} == {"unknown"}
+    assert all(row["fit_note"] == "" for row in rows.values() if row is not giant)
+    # With the models on another computer nothing is known.
+    away = model_hub.Here(Hardware(elsewhere=True))
+    assert {row["fit"] for row in model_hub.find("", here=lambda: away)["results"]} == {"unknown"}
+
+
+def test_what_runs_here_comes_before_what_is_more_popular(monkeypatch):
+    _deepseek(monkeypatch)
+
+    def order(typed, sort="trending", here=BIG_PC):
+        found = model_hub.find(typed, sort, lambda: here)["results"]
+        return [row["name"].split("-")[1] for row in found]
+
+    assert order("deepseek") == ["Q", "7B", "R1", "V4"]
+    assert order("deepseek", here=LAPTOP) == ["Q", "7B", "R1", "V4"]
+    # Whoever writes the whole name wants that one, and whoever chooses an order gets it.
+    assert order("DeepSeek-R1-GGUF")[0] == "R1"
+    assert order("deepseek", "downloads") == ["R1", "V4", "Q", "7B"]
+
+
+def test_a_build_that_fits_stands_for_one_that_does_not(monkeypatch):
+    _deepseek(monkeypatch)
+
+    def leader(here):
+        rows = model_hub.find("deepseek 7b", here=lambda: here)["results"]
+        return rows[0]["author"], rows[0]["fit"], [row["fit"] for row in rows[0]["variants"]]
+
+    # The maker's has 16 bits: 15 GB.
+    assert leader(BIG_PC) == ("deepseek-ai", "unknown", ["unknown"])
+    assert leader(LAPTOP) == ("bartowski", "unknown", ["no"])
+
+
+def test_a_part_of_a_model_says_nothing_about_the_model(monkeypatch):
+    # antirez/deepseek-v4.1-flash-gguf, Dec 2026. Hugging Face read the part that sees, a kind that
+    # Ollama doesn't know, and so none of the models beside it could run: they all can.
+    eyes = {"architecture": "deepseek4-vision", "total": 485_268_480}
+    files = ("DeepSeek-V4.1-Flash-Vision.gguf", "DeepSeek-V4.1-Flash-Q2.gguf")
+    repo = {**_found("antirez/deepseek-v4.1-flash-gguf", *files), "gguf": eyes}
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: [repo])
+    here = BIG_PC._replace(cannot_run=lambda kind, _repo: f"no {kind}")
+    row = model_hub.find("deepseek", here=lambda: here)["results"][0]
+    assert (row["unsupported"], row["fit_note"]) == ("", "")
+    # What has the length of a conversation is a model, and one of these no Ollama knows yet.
+    repo["gguf"] = {"architecture": "deepseek9", "context_length": 1048576}
+    model_hub.clear_cache()
+    row = model_hub.find("deepseek", here=lambda: here)["results"][0]
+    assert row["unsupported"] == "no deepseek9"
+
+
+def test_what_cannot_run_is_marked_and_comes_last(monkeypatch):
+    _deepseek(monkeypatch)
+
+    def cannot_run(architecture, repo):
+        assert architecture == "llama"
+        return "Ollama can't run this model yet: why" if "Q-14B" in repo else ""
+
+    found = model_hub.find("deepseek", here=lambda: BIG_PC._replace(cannot_run=cannot_run))
+    names = {row["name"]: row for row in found["results"]}
+    assert list(names)[0] == "DeepSeek-7B-GGUF"
+    marked = names["DeepSeek-Q-14B-GGUF"]
+    assert marked["unsupported"] == marked["fit_note"] == "Ollama can't run this model yet: why"
+    assert marked["fit"] == "unknown"
+
+    # What is too big stays that, whatever an update of Ollama brings.
+    nothing_runs = BIG_PC._replace(cannot_run=lambda *_: "why")
+    found = model_hub.find("", here=lambda: nothing_runs)["results"]
+    giant = next(row for row in found if row["name"] == "DeepSeek-R1-GGUF")
+    assert (giant["fit"], giant["unsupported"]) == ("no", "why") and "132 GB" in giant["fit_note"]
 
 
 def test_search_results_are_cached_briefly(monkeypatch):
@@ -775,6 +1264,8 @@ PASTED: dict[str, dict] = {
     "[Tiny, 4 bits](https://huggingface.co/acme/Tiny-GGUF)": {"hub": TINY, "file": ""},
     "huggingface.co/acme/Tiny-GGUF:Q4_K_M": {"hub": TINY, "file": "Q4_K_M"},
     "hf://acme/Tiny-GGUF/Tiny-Q8_0.gguf": {"hub": TINY, "file": "Tiny-Q8_0.gguf"},
+    # Magnitude's name for a file there.
+    "hf:acme/Tiny-GGUF/Tiny-Q8_0.gguf": {"hub": TINY, "file": "Tiny-Q8_0.gguf"},
     "https://huggingface.co/acme/Tiny-GGUF/resolve/main/Tiny-Q8_0.gguf?download=true": {
         "hub": TINY,
         "file": "Tiny-Q8_0.gguf",
@@ -1283,6 +1774,25 @@ def test_the_time_left_does_not_jump_with_every_gust():
     assert before < after < before * 1.1
 
 
+def test_an_hour_stays_an_hour_when_the_line_is_slow_for_half_a_minute():
+    """A line that others use too: "about 50 min left" was "about 1 h 20 min" a moment later, and
+    back again."""
+    line = _Line(total=36_000 * MB)
+    line.run(400, 11 * MB)
+    before = line.look()["eta"]
+    after = line.run(30, 2.5 * MB)["eta"]
+    assert before < after < before * 1.15
+    assert line.look()["rate"] == pytest.approx(2.5 * MB, rel=0.05)  # that is what comes in now
+    # One that lasts is believed within minutes, and near the end the last minute counts alone.
+    slow = line.run(300, 2.5 * MB)["eta"]
+    assert slow == pytest.approx((line.total - line.completed) / (2.5 * MB), rel=0.05)
+    line.completed = line.total - 1_000 * MB
+    line.meter.count(line.completed)
+    line.run(61, 5 * MB)
+    left = (line.total - line.completed) / (5 * MB)
+    assert line.look()["eta"] == pytest.approx(left, rel=0.05)
+
+
 def test_a_download_that_gets_nothing_grows_older_by_itself():
     line = _Line()
     line.run(20, 2 * MB)
@@ -1304,6 +1814,9 @@ def test_after_a_break_the_speed_starts_over():
     assert line.look()["rate"] is None and line.look()["stalled"] == 30
     line.meter.count(0)
     line.completed = 0
+    # It has begun, so what went before is no standstill: twenty seconds without Ollama, and the
+    # first moments of the download said "waiting for the connection".
+    assert line.look()["stalled"] == 0
     assert line.run(4, 1 * MB)["rate"] == pytest.approx(1 * MB, rel=0.1)
 
 
@@ -1464,6 +1977,21 @@ def test_a_waiting_download_says_what_for_and_goes_on_at_once_when_asked():
     _wait(manager, "phi4", "done")
 
 
+def test_a_countdown_starts_at_its_first_second(monkeypatch):
+    # Between two looks Windows' clock often stands still, and 60 seconds put on it and taken off
+    # again can come out as 60.00000000001: "Trying again in 61s…" for a wait of 60.
+    frozen = SimpleNamespace(monotonic=lambda: 131023.999, time=time.time, sleep=time.sleep)
+    monkeypatch.setattr(model_hub, "time", frozen)
+    script = _Script([{"error": "dial tcp: lookup registry.ollama.ai: no such host"}])
+    manager = model_hub.PullManager(script, retry_delays=(60.0,))
+    manager.start("phi4")
+    _until(lambda: manager.list()[0]["waiting"])
+    assert manager.list()[0]["status"].endswith("Trying again in 60s…")
+    worker = manager._runs["phi4"].thread
+    manager.cancel("phi4")
+    worker.join(5)
+
+
 def test_cancel_ends_a_wait_at_once():
     script = _Script([{"error": "dial tcp: lookup registry.ollama.ai: no such host"}])
     manager = model_hub.PullManager(script, retry_delays=(600.0,))
@@ -1497,6 +2025,30 @@ def test_a_download_without_data_says_so(monkeypatch):
     assert "Check your internet connection" in manager.list()[0]["status"]
     gate.set()
     assert _wait(manager, "phi4", "done")["stalled"] == 0
+
+
+def test_what_came_before_the_download_is_no_silence_of_its_server(monkeypatch):
+    # "The download server isn't answering. Still trying…" and "Try now", right after Cagentic had
+    # waited half a minute for a busy Ollama. Nobody had asked that server anything yet.
+    gate, clock = threading.Event(), SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(
+        model_hub.pull_progress, "Meter", lambda real=pull_progress.Meter: real(lambda: clock.now)
+    )
+
+    def check(_name):
+        clock.now += 25
+        return ""
+
+    client = _FakeClient([{"status": "pulling manifest"}, _some(40), {"status": "success"}], gate)
+    manager = model_hub.PullManager(lambda: client, check=check)
+    manager.start("phi4")
+    _until(lambda: "Checking" not in manager.list()[0]["status"] and clock.now > 1000)
+    row = manager.list()[0]
+    assert (row["status"], row["waiting"]) == ("Looking up its files…", False)
+    clock.now += 20
+    assert "isn't answering" in manager.list()[0]["status"]  # now it is its own
+    gate.set()
+    _wait(manager, "phi4", "done")
 
 
 def test_the_last_byte_is_a_hundred_percent_and_what_follows_has_a_name():
@@ -1546,10 +2098,95 @@ def test_an_ollama_that_stopped_is_started_again():
 
     started = []
     script = _Script(OllamaUnreachableError("nothing is listening at http://127.0.0.1:11434"))
-    manager = _manager(script, ensure_ollama=lambda: started.append(1) or True)
+    manager = _manager(script, ensure_ollama=lambda: started.append(1) or "")
     manager.start("llama3.2")
     _wait(manager, "llama3.2", "done")
     assert started == [1]
+
+
+def _no_ollama(monkeypatch, **hooks):
+    """A manager on a computer where nothing answers until `there` is set."""
+    from cagentic.ollama_client import OllamaUnreachableError
+
+    monkeypatch.setattr(model_hub.PullManager, "SOON", 0.02)
+    there = threading.Event()
+
+    def client():
+        if not there.is_set():
+            raise OllamaUnreachableError("nothing is listening at http://127.0.0.1:11434")
+        return _FakeClient([{"status": "success"}])
+
+    return model_hub.PullManager(client, retry_delays=(60.0,) * 4, **hooks), there
+
+
+def test_a_computer_without_ollama_is_told_what_is_missing(monkeypatch):
+    # "Ollama isn't running. If it doesn't start by itself, open it.", and that for ever, to somebody
+    # who has no Ollama to open.
+    monkeypatch.setattr(model_hub.PullManager, "SETS_UP", 0.3)
+    started, missing = [], ["Ollama isn't installed on this computer."]
+    seen_missing = [0.0]
+
+    def look():
+        if missing[0]:
+            seen_missing[0] = time.monotonic()
+        return missing[0]
+
+    manager, there = _no_ollama(
+        monkeypatch,
+        ensure_ollama=lambda: started.append(time.monotonic()) or "Ollama was started, but it …",
+        cannot_start=look,
+    )
+    row = manager.start("llama3.2")
+    assert row["ollama"] == ""  # nobody has looked yet
+    _until(lambda: manager.list()[0]["ollama"] == "stopped")
+    row = manager.list()[0]
+    assert row["waiting"] and row["problem"] == missing[0]
+    said = "Ollama isn't installed on this computer. The download starts by itself once it is."
+    assert row["status"] == said  # and no counting down to a try that can't help
+
+    # Installed now. Its own setup starts it when it is done, and started into the middle of that it
+    # would come up without half of its files.
+    missing[0] = ""
+    _until(lambda: manager.list()[0]["problem"] == "")
+    assert manager.list()[0]["status"].startswith("Ollama isn't running. If it doesn't start by")
+    _until(lambda: started)
+    assert started[0] - seen_missing[0] >= 0.3
+    there.set()
+    assert _wait(manager, "llama3.2", "done")["ollama"] == ""
+    assert len(started) == 1
+
+
+def test_why_ollama_did_not_start_is_in_the_row_of_the_download(monkeypatch):
+    why = "Ollama was started but stopped again. Open it yourself to see what it says."
+    manager, _ = _no_ollama(monkeypatch, ensure_ollama=lambda: why, cannot_start=lambda: "")
+    manager.start("llama3.2")
+    _until(lambda: why in manager.list()[0]["status"])
+    assert manager.list()[0]["status"] == f"{why} The download starts as soon as it can."
+    manager.cancel("llama3.2")
+    # On another computer it can't be started from here, and it is no use telling people to "try
+    # again" when the download does that by itself.
+    away = "Ollama can't be reached at http://nas:11434. Check that it is running there, then try again."
+    manager, _ = _no_ollama(monkeypatch, ensure_ollama=lambda: why, cannot_start=lambda: away)
+    manager.start("llama3.2")
+    _until(lambda: manager.list()[0]["problem"] == away)
+    assert manager.list()[0]["status"] == (
+        "Ollama can't be reached at http://nas:11434. Check that it is running there. "
+        "The download starts as soon as it can."
+    )
+    manager.cancel("llama3.2")
+
+
+def test_the_downloader_of_the_app_knows_whether_ollama_is_installed(monkeypatch):
+    from cagentic import desktop
+
+    client = SimpleNamespace(host="http://127.0.0.1:11434")
+    monkeypatch.setattr(desktop, "_is_a_service", lambda host: False)
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    monkeypatch.setattr("cagentic.ollama_client._FACTS", {})
+    downloads = model_hub.ollama_downloads(lambda: client)
+    assert downloads._cannot_start() == "Ollama isn't installed on this computer."
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: ["ollama", "serve"])
+    assert downloads._cannot_start() == ""
 
 
 def test_an_ollama_that_goes_away_mid_download_gets_the_time_to_come_back_by_itself(monkeypatch):
@@ -1567,7 +2204,7 @@ def test_an_ollama_that_goes_away_mid_download_gets_the_time_to_come_back_by_its
     manager = model_hub.PullManager(
         script,
         retry_delays=(60.0,),
-        ensure_ollama=lambda: started.append(time.monotonic()) and False,
+        ensure_ollama=lambda: started.append(time.monotonic()) or "Ollama couldn't be started.",
     )
     manager.start("llama3.2")
     _until(lambda: started)
@@ -2182,11 +2819,12 @@ def installed(monkeypatch):
 
     class Store:
         names = ["llama3.2:3b", "qwen3:8b"]
+        sizes: dict[str, int] = {}
         loaded: list[str] = []
         order: list[tuple[str, str]] = []
 
     store = Store()
-    store.names, store.loaded, store.order = list(Store.names), [], []
+    store.names, store.loaded, store.order, store.sizes = list(Store.names), [], [], {}
 
     def delete(_self, name):
         assert name not in store.loaded, "Windows keeps a file a running model has open"
@@ -2200,7 +2838,12 @@ def installed(monkeypatch):
 
     def detailed(_self):
         return [
-            {"name": n, "size": 1, "remote_host": "x" * n.endswith("cloud")} for n in store.names
+            {
+                "name": n,
+                "size": store.sizes.get(n, 1),
+                "remote_host": "x" * n.endswith("cloud"),
+            }
+            for n in store.names
         ]
 
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
@@ -2229,6 +2872,40 @@ def test_a_model_removed_in_a_terminal_leaves_every_list(gateway, installed):
     settings = gateway.get_settings()
     assert settings["models"] == gateway.presence()["models"] == ["llama3.2:3b", "brand-new:1b"]
     assert settings["providers"]["ollama"]["models"] == 2
+
+
+def test_the_model_command_knows_the_models_of_the_menu(gateway, installed, monkeypatch):
+    from cagentic import gateway as gateway_module
+
+    # It had a list of its own, with models that can't chat. In it "llama" fitted every model,
+    # because "ollama" contains it, and "qwen3" was a question though Ollama means qwen3:latest.
+    installed.names = ["llama3.2:3b", "qwen3:latest", "qwen3:8b", "nomic-embed-text:latest"]
+    monkeypatch.setattr(gateway_module, "can_chat", lambda m: "embed" not in m["name"])
+    assert gateway.handle_cmd("models")["models"] == list(_offered(gateway)) != installed.names
+
+    def chosen(typed: str) -> str:
+        return gateway.handle_cmd("model", *typed.split(" ", 1)).get("model", "")
+
+    assert chosen("llama") == "llama3.2:3b"
+    assert chosen("qwen3") == "qwen3:latest"
+    assert chosen("qwen 8b") == "qwen3:8b"
+    assert chosen("1") == "llama3.2:3b" == gateway._model_spec
+
+    several = gateway.handle_cmd("model", "qwen")
+    assert not several["ok"] and several["models"] == ["qwen3:latest", "qwen3:8b"]
+    assert "Type more of the name" in several["text"] and "3. qwen3:8b" in several["text"]
+    assert "isn't on this computer" in gateway.handle_cmd("model", "mistral")["text"]
+    assert "no model 9" in gateway.handle_cmd("model", "9")["text"]
+    assert gateway._model_spec == "llama3.2:3b"
+
+    # Nobody can say with Ollama off, and a slip of the finger became the model of every new chat.
+    def down(_self):
+        raise OllamaError("Ollama isn't running")
+
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", down)
+    assert "No model here is called qwne3" in gateway.handle_cmd("model", "qwne3")["text"]
+    assert gateway._model_spec == "llama3.2:3b"
+    assert chosen("qwen3") == "qwen3:latest"
 
 
 def test_what_ollama_last_said_stands_in_while_it_is_off(gateway, installed, monkeypatch):
@@ -2264,7 +2941,7 @@ def test_an_idle_selected_model_can_be_deleted(gateway, installed):
 def test_a_model_writing_a_reply_is_not_deleted(gateway, installed):
     with gateway._turn_lock:
         result, status = gateway.delete_local_model("ollama:llama3.2:3b")
-        assert status == 409 and "writing a reply" in result["error"]
+        assert status == 409 and "message is being answered" in result["error"]
         # Another model has nothing to do with that reply.
         result, status = gateway.delete_local_model("qwen3:8b")
     assert status == 200 and "switched" not in result
@@ -2280,6 +2957,104 @@ def test_a_failed_delete_changes_nothing(gateway, installed, monkeypatch):
     assert gateway._model_spec == "llama3.2:3b" and not gateway._turn_lock.locked()
 
 
+def test_a_delete_starts_an_ollama_that_is_off(gateway, monkeypatch):
+    """It said "nothing is listening at http://localhost:11434 — start Ollama with `ollama serve`",
+    where a load, a message and a download start it by themselves."""
+    import socket
+
+    from cagentic import desktop
+
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        port = free.getsockname()[1]
+    gateway.config["host"] = f"http://127.0.0.1:{port}"
+    why, asked = "Ollama isn't installed on this computer.", []
+    monkeypatch.setattr(desktop, "wake_ollama", lambda _client: why)
+    said, status = gateway.delete_local_model("qwen3:8b")
+    assert (said, status) == ({"error": f"Nothing was deleted. {why}"}, 502)
+
+    class Up(http.server.BaseHTTPRequestHandler):
+        def do_DELETE(self):
+            asked.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(200)
+            self.end_headers()
+
+        def do_GET(self):
+            body = b'{"models": []}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    started = []
+
+    def comes_up(_client):
+        started.append(http.server.ThreadingHTTPServer(("127.0.0.1", port), Up))
+        threading.Thread(target=started[0].serve_forever, daemon=True).start()
+        return ""
+
+    monkeypatch.setattr(desktop, "wake_ollama", comes_up)
+    try:
+        said, status = gateway.delete_local_model("qwen3:8b")
+    finally:
+        for server in started:
+            server.shutdown()
+            server.server_close()
+    assert status == 200, said
+    assert asked == [{"model": "qwen3:8b"}] and len(started) == 1
+
+
+def test_a_delete_asks_no_cloud_provider_anything(gateway, installed, monkeypatch):
+    # Every provider was asked for its models after each delete, also after one that was refused,
+    # and the click waited for the slowest of them.
+    from cagentic import providers
+
+    monkeypatch.setattr(providers, "check_cloud", lambda *_a, **_k: pytest.fail("asked a cloud"))
+    gateway.config["providers"] = {"openai": {"api_key": "sk-x"}}
+    listed, status = gateway.delete_local_model("qwen3:8b")
+    assert status == 200 and [m["name"] for m in listed["models"]] == ["llama3.2:3b"]
+    assert listed["settings"]["models"] == ["llama3.2:3b"]
+
+
+def test_a_frozen_ollama_is_not_left_with_a_delete(gateway, monkeypatch):
+    # The page heard "failed" after 40 seconds, and the model was gone when Ollama came to.
+    import socket
+
+    monkeypatch.setattr(OllamaClient, "ANSWERS_WITHIN", 0.2)
+    with socket.create_server(("127.0.0.1", 0)) as frozen:
+        gateway.config["host"] = f"http://127.0.0.1:{frozen.getsockname()[1]}"
+        began = time.monotonic()
+        said, status = gateway.delete_local_model("qwen3:8b")
+        assert time.monotonic() - began < 2
+        assert status == 502
+        assert said["error"] == (
+            "Ollama isn't answering, so nothing was deleted. Try again in a moment."
+        )
+        frozen.settimeout(0.5)
+        asked = []
+        with contextlib.suppress(TimeoutError):
+            while True:
+                asked.append(frozen.accept()[0].recv(4096).split(b" HTTP")[0])
+        assert not [a for a in asked if a.startswith((b"DELETE", b"POST"))]
+
+
+def test_the_installed_list_does_not_wait_long_for_a_frozen_ollama(gateway, installed, monkeypatch):
+    before = gateway.installed_models()["models"]
+    comes_to = threading.Event()
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: comes_to.wait(20) or [])
+    monkeypatch.setattr(type(gateway), "LIST_PATIENCE", 0.2)
+    began = time.monotonic()
+    try:
+        said = gateway.installed_models()
+        assert time.monotonic() - began < 1  # 16 seconds, one wait after the other
+    finally:
+        comes_to.set()
+    assert said["available"] and said["models"] == before
+    assert said["reason"] == "Ollama is taking long to answer."
+
+
 def test_deleting_the_only_model_selects_none_and_never_a_cloud_one(gateway, installed):
     installed.names = ["llama3.2:3b", "glm-5:cloud", "nomic-embed-text:latest"]
     result, status = gateway.delete_local_model("llama3.2:3b")
@@ -2291,7 +3066,132 @@ def test_deleting_the_only_model_selects_none_and_never_a_cloud_one(gateway, ins
     assert gateway.model_catalog()["active"] == ""
     assert gateway.tuning_status()["local"] is False
     assert "error" not in gateway.new_chat()
+    installed.names.append("qwen3:8b")
     assert "error" not in gateway.set_model("qwen3:8b")
+
+
+GB = hardware.GB
+
+
+def _said_with(model: str, updated: float) -> None:
+    """A saved chat in which *model* answered at *updated*."""
+    from cagentic import sessions, storage
+
+    chat = {**sessions.make(model), "messages": [{"role": "user", "content": "hi"}]}
+    storage.put("sessions", chat["id"], {**chat, "updated_at": updated}, updated)
+
+
+def test_after_a_delete_the_most_useful_model_answers(gateway, installed, monkeypatch):
+    # It was the newest of the list: with Qwen3 0.6B deleted, a 70B one, at a word per second.
+    pc = hardware.Hardware(ram=63 * GB, vram=16 * GB, gpu="RTX 5080")
+    monkeypatch.setattr(hardware, "detect", lambda refresh=False: pc)
+    sizes = {
+        "llama3.3:70b": 43 * GB,
+        "qwen3:8b": 5 * GB,
+        "gemma4:12b": 8 * GB,
+        "mistral-small:24b": 25 * GB,
+        "glm-5:cloud": 0,
+        "nomic-embed-text:latest": GB // 4,
+    }
+
+    def after(*names: str) -> str:
+        installed.names = ["llama3.2:3b", *names]
+        return gateway.installed_models()["after_delete"]
+
+    everything = list(sizes)
+    installed.sizes = {**sizes, "llama3.2:3b": 2 * GB}
+    # Nothing known but the sizes: the best that runs well, then the least slow, then none.
+    assert after(*everything) == "gemma4:12b"
+    assert after("llama3.3:70b", "mistral-small:24b") == "mistral-small:24b"
+    assert after("glm-5:cloud", "nomic-embed-text:latest") == ""
+    # One that has answered before is one they like, also when it is a slow one.
+    _said_with("qwen3:8b", 100.0)
+    _said_with("mistral-small:24b", 200.0)
+    _said_with("openai:gpt-5", 300.0)  # a delete never sends the next message off this computer
+    _said_with("llama3.2:3b", 400.0)  # and this is the one that goes
+    assert after(*everything) == "mistral-small:24b"
+    assert after("llama3.3:70b", "qwen3:8b", "gemma4:12b") == "qwen3:8b"
+    # One that is in memory answers at once.
+    installed.loaded = ["llama3.2:3b", "gemma4:12b"]
+    gateway.model_memory._ollama.look(1.0)
+    assert after(*everything) == "gemma4:12b"
+
+    result, status = gateway.delete_local_model("llama3.2:3b")
+    assert status == 200 and result["model"] == gateway.default_model == "gemma4:12b"
+
+
+def test_a_look_at_the_installed_models_does_not_read_every_chat(gateway, installed, monkeypatch):
+    # They were all read for the model of the last one, every 20 seconds and with the tab waiting:
+    # with fifty long chats a second and a half each time.
+    from cagentic import storage
+
+    read: list[str] = []
+    one, every = storage.text, storage.texts
+
+    def text(namespace, key):
+        read.extend([key] if namespace == "sessions" else [])
+        return one(namespace, key)
+
+    def texts(namespace):
+        read.extend(key for key, _ in every(namespace) if namespace == "sessions")
+        return every(namespace)
+
+    monkeypatch.setattr(storage, "text", text)
+    monkeypatch.setattr(storage, "texts", texts)
+    installed.names = ["llama3.2:3b", "qwen3:8b", "gemma4:12b"]
+    for date, model in ((300.0, "openai:gpt-5"), (200.0, "gemma4:12b"), (100.0, "qwen3:8b")):
+        _said_with(model, date)
+    assert gateway.installed_models()["after_delete"] == "gemma4:12b"
+    assert len(read) == 2, "the last chat first, and none beyond the one that will do"
+    assert gateway.installed_models()["after_delete"] == "gemma4:12b"
+    assert len(read) == 2, "and none of them twice"
+    _said_with("qwen3:8b", 400.0)
+    assert gateway.installed_models()["after_delete"] == "qwen3:8b"
+
+
+def test_a_delete_keeps_to_the_model_the_question_named(gateway, installed):
+    installed.names = ["llama3.2:3b", "qwen3:8b", "gemma4:12b"]
+    named = gateway.installed_models()["after_delete"]
+    other = {"qwen3:8b": "gemma4:12b", "gemma4:12b": "qwen3:8b"}[named]
+    # What is in memory, and with it the best one to go on with, changed while the question stood.
+    installed.loaded = [other]
+    gateway.model_memory._ollama.look(1.0)
+    assert gateway.installed_models()["after_delete"] == other
+    result, _ = gateway.delete_local_model("llama3.2:3b", then=named)
+    assert result["model"] == named
+    # Unless that one is gone as well by now.
+    result, _ = gateway.delete_local_model(named, then="deleted-too:1b")
+    assert result["model"] == other
+
+
+def test_a_model_that_this_ollama_cannot_run_never_takes_over(gateway, installed, monkeypatch):
+    from cagentic import ollama_support
+
+    installed.names = ["llama3.2:3b", "qwen99:8b"]
+    monkeypatch.setattr(
+        ollama_support,
+        "installed_problem",
+        lambda _client, name, *_a, **_k: "needs a newer Ollama" if "qwen99" in name else "",
+    )
+    listed = gateway.installed_models()
+    assert [bool(m["unsupported"]) for m in listed["models"]] == [False, True]
+    assert listed["after_delete"] == ""
+    result, status = gateway.delete_local_model("llama3.2:3b")
+    assert status == 200 and result["model"] == ""
+
+
+def test_a_deleted_model_is_not_what_new_chats_begin_with(gateway, installed):
+    # An old chat was open, with a model of its own. Settings went on showing the deleted one as
+    # the default, and the next chat took the open chat's model, also one of a cloud provider.
+    gateway._refresh_model_list()
+    assert "error" not in gateway.set_model("qwen3:8b")
+    gateway._activate_model("llama3.2:3b")  # as opening a chat does
+    installed.names.append("gemma4:12b")
+    result, status = gateway.delete_local_model("qwen3:8b")
+    assert status == 200 and "switched" not in result and gateway.model == "llama3.2:3b"
+    assert gateway.default_model == result["settings"]["default_model"] != "qwen3:8b"
+    assert gateway.default_model in installed.names
+    assert gateway.new_chat()["model"] == gateway.default_model
 
 
 @pytest.fixture
@@ -2341,7 +3241,7 @@ def test_the_question_before_quitting_names_what_would_be_lost(gateway, monkeypa
     assert warning() == ""
     deleted = "If you quit now, what has arrived is deleted."
     assert warning(("Qwen3 8B", 15500, 36000)) == (
-        f"Qwen3 8B is still downloading: 43%, 15.5 GB of 36.0 GB. {deleted}"
+        f"Qwen3 8B is still downloading: 43%, 15.5 GB of 36 GB. {deleted}"
     )
     again = "If you quit now, it has to be started again."
     assert warning(("Qwen3 8B", 0, 0)) == f"Qwen3 8B is still downloading. {again}"
@@ -2386,15 +3286,89 @@ def test_what_cannot_chat_here_is_never_chosen_by_itself(gateway, pulls, name):
     assert gateway._model_spec == gateway.config["model"] == ""
 
 
-def test_a_chat_whose_model_was_deleted_opens_with_the_selected_one(gateway, installed):
+def _saved_chat(model: str) -> str:
     from cagentic import sessions
 
-    for name in ("gone:1b", "qwen3:8b"):
-        chat = sessions.make(name)
-        chat["messages"] = [{"role": "user", "content": "hi"}]
-        sessions.save(chat)
-        opened = gateway.load_chat(chat["id"])
-        assert opened["model"] == ("llama3.2:3b" if name == "gone:1b" else name)
+    chat = sessions.make(model)
+    chat["messages"] = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+    ]
+    sessions.save(chat)
+    return chat["id"]
+
+
+def test_a_chat_whose_model_was_deleted_opens_with_the_selected_one(gateway, installed):
+    gone, here = _saved_chat("gone:1b"), _saved_chat("qwen3:8b")
+    opened = gateway.load_chat(gone)
+    # Another model answered from then on, and nothing said so.
+    assert opened["model"] == "llama3.2:3b"
+    assert opened["stands_in_for"] == {"model": "gone:1b", "why": "gone"}
+    opened = gateway.load_chat(here)
+    assert opened["model"] == "qwen3:8b" and "stands_in_for" not in opened
+    # It is still that chat's own, for when it is back.
+    installed.names.append("gone:1b")
+    opened = gateway.load_chat(gone)
+    assert opened["model"] == "gone:1b" and "stands_in_for" not in opened
+    # Also when it goes while its chat is open.
+    result, _status = gateway.delete_local_model("gone:1b")
+    assert result["model"] == gateway.model == gateway.current_chat()["model"] != "gone:1b"
+    assert gateway.current_chat()["stands_in_for"]["model"] == "gone:1b"
+    # Until somebody chooses another one for it.
+    gateway.set_model("qwen3:8b")
+    assert "stands_in_for" not in gateway.current_chat()
+
+
+def test_a_local_chat_is_not_handed_to_a_cloud_model_because_its_own_is_gone(
+    gateway, installed, monkeypatch
+):
+    from cagentic import providers
+
+    gone = _saved_chat("gone:1b")
+    monkeypatch.setitem(gateway.config, "providers", {"openai": {"api_key": "sk-0123456789"}})
+    monkeypatch.setattr(providers, "look_again", lambda _cfg: None)
+    assert "error" not in gateway.set_model("openai:gpt-5.6")
+    # What was said to a model on this computer went to OpenAI with the next message.
+    opened = gateway.load_chat(gone)
+    assert opened["model"] in installed.names
+    assert gateway.default_model == "openai:gpt-5.6"  # which is what new chats go on with
+    # With nothing else to answer it is said, before anything is sent.
+    installed.names.clear()
+    opened = gateway.load_chat(_saved_chat("gone:2b"))
+    assert opened["model"] == "openai:gpt-5.6" and opened["stands_in_for"]["why"] == "gone"
+
+
+def test_a_chat_goes_back_to_its_cloud_model_when_the_key_is_back(gateway, installed, monkeypatch):
+    from cagentic import providers
+
+    monkeypatch.setattr(providers, "_CLOUDS", {})
+    works = providers.Cloud("works", models=("openai:gpt-5.6",))
+    monkeypatch.setattr(providers, "_ask_cloud", lambda *_a: works)
+    chat = _saved_chat("openai:gpt-5.6")
+    gateway.update_settings({"openai_api_key": "sk-0123456789"})
+    assert gateway.load_chat(chat)["model"] == "openai:gpt-5.6"
+    gateway.update_settings({"openai_api_key": ""})
+    now = gateway.current_chat()
+    assert now["model"] in installed.names
+    assert now["stands_in_for"] == {"model": "openai:gpt-5.6", "why": "no_key"}
+    assert gateway.load_chat(chat)["stands_in_for"]["why"] == "no_key"
+    gateway.update_settings({"openai_api_key": "sk-9876543210"})
+    now = gateway.current_chat()
+    assert now["model"] == "openai:gpt-5.6" and "stands_in_for" not in now
+    assert gateway.engine.client.api_key == "sk-9876543210"
+
+
+def test_opening_a_chat_does_not_wait_for_a_frozen_ollama(gateway, installed, monkeypatch):
+    gateway._refresh_model_list()
+    chat = _saved_chat("gone:1b")
+    frozen = threading.Event()
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: frozen.wait(20) and [])
+    monkeypatch.setattr(OllamaClient, "list_models", lambda _self: frozen.wait(20) and [])
+    began = time.monotonic()
+    # Nobody knows whether its model is there, so it stays.
+    assert gateway.load_chat(chat)["model"] == "gone:1b"
+    assert time.monotonic() - began < 3
+    frozen.set()
 
 
 class _Downloaded:
@@ -2472,6 +3446,32 @@ def test_the_check_after_a_download_makes_way_for_whoever_needs_a_model(gateway,
     assert stopped == [True]
 
 
+@pytest.mark.parametrize("chosen", ["", "ollama:x"])
+def test_a_first_model_is_tried_out_for_a_moment_only(gateway, monkeypatch, chosen):
+    # With no other model the first message waits for this one. A big one was read from the disk to
+    # its end to try it out, then thrown out of memory, and then loaded again for the message.
+    from cagentic import gateway as gateway_module
+
+    name, clock, stopped = "hf.co/a/b:Q4_K_M", SimpleNamespace(now=1000.0), []
+    client = _Downloaded(name)
+    monkeypatch.setattr(model_hub._UntilNeeded, "LOOK_EVERY", 0.0)
+    monkeypatch.setattr(model_hub._UntilNeeded, "_clock", lambda _self: clock.now)
+    monkeypatch.setattr(gateway_module, "_build_client", lambda *_a: client)
+    monkeypatch.setattr(gateway_module.ollama_support, "why_not", lambda *_a: "")
+    monkeypatch.setattr(gateway, "memory_status", lambda: {"models": []})
+    monkeypatch.setattr(gateway, "_model_spec", chosen)
+
+    def load_check(_model, cancel):
+        for seconds in (5, 60):
+            clock.now += seconds
+            stopped.append(cancel.is_set())
+        return None
+
+    client.load_check = load_check
+    assert gateway.pulls._load_check(name, threading.Event()) is None
+    assert stopped == [False, not chosen]
+
+
 def test_a_download_ollama_could_not_run_before_is_asked_about_first(gateway, monkeypatch):
     # Hours of downloading, "Ollama can't run it", Delete, and a week later the same again.
     from cagentic import gateway as gateway_module
@@ -2480,7 +3480,7 @@ def test_a_download_ollama_could_not_run_before_is_asked_about_first(gateway, mo
     name = "hf.co/a/b:Q4_K_M"
     client = _Downloaded(name)
     monkeypatch.setattr(gateway_module, "_build_client", lambda *_a: client)
-    monkeypatch.setattr(gateway_module.ollama_support, "can_run", lambda *_a: True)
+    monkeypatch.setattr(gateway_module.ollama_support, "can_run", lambda *_a, **_k: True)
     monkeypatch.setattr(model_hub, "architecture", lambda _name: "llama")
     monkeypatch.setattr(gateway, "memory_status", lambda: {"models": []})
     client.load_check = lambda *_a: f"{CANT_RUN}: it can't read this file."
@@ -2550,9 +3550,21 @@ def test_model_routes_need_the_token_and_validate_input(gateway, monkeypatch):
         for path in ("/api/models/installed", "/api/models/pulls", "/api/models/hf/search"):
             assert call(path, token=False)[0] == 403
         assert call("/api/models/pull", {"model": "x"}, token=False)[0] == 403
-        assert call("/api/models/hf/search?q=qwen&sort=likes") == (200, {"results": []})
+        assert call("/api/models/hf/search?q=qwen&sort=likes") == (
+            200,
+            {"results": [], "left_out": 0, "asking": False},
+        )
         assert call("/api/models/pull", {"model": "../../etc"})[0] == 400
         status, payload = call("/api/models/library?q=gemma")
         assert status == 200 and {"gemma3", "gemma4"} <= {m["name"] for m in payload["results"]}
     finally:
         gateway.stop()
+
+
+def test_the_page_has_words_for_every_fit_and_for_no_other():
+    # Two answers that nothing had given for a while still stood there with their explanations.
+    code = Path(hardware.__file__)
+    page = (code.parent / "gateway_assets" / "app.js").read_text(encoding="utf-8")
+    table = page.split("const FIT={")[1].split("};")[0]
+    given = re.findall(r'"fit": "(\w+)"', code.read_text(encoding="utf-8"))
+    assert set(re.findall(r"(\w+):\[", table)) == set(given) - {"unknown"}  # which draws nothing

@@ -148,3 +148,26 @@ def test_the_context_breakdown_adds_up_to_what_the_meter_says(tmp_path, monkeypa
 
     state.update(active_model_spec="anthropic:claude-opus-4-8")
     assert not engine.context_usage()["adjustable"]
+
+
+def test_a_context_that_cant_be_longer_isnt_offered_to_be(tmp_path, monkeypatch) -> None:
+    # A model made for 4,096 tokens was told "a longer context length brings them back", with the
+    # button for it, and Ollama gives such a model 4,096 whatever is set.
+    from cagentic.engine import QueryEngine
+    from cagentic.state import AppState
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    class Client:
+        def model_limits(self, _name):
+            return {"context": 4096}
+
+    def usage(num_ctx) -> tuple[int, bool]:
+        state = AppState(workspace=tmp_path, home=tmp_path)
+        engine = QueryEngine(Client(), state, "old", config={"ollama": {"num_ctx": num_ctx}})
+        now = engine.context_usage()
+        return now["limit"], now["adjustable"]
+
+    assert usage(None) == (4096, False)
+    assert usage(32768) == (4096, False)
+    assert usage(2048) == (2048, True)  # here it is the setting

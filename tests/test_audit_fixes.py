@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from cagentic import projects, reminders, sessions
+from cagentic import projects, reminders, sessions, storage
 from cagentic.background import BackgroundExecutor
 from cagentic.browser import BrowserBridge
 from cagentic.coding_tools import t_push_workspace
@@ -59,7 +59,7 @@ def test_reminder_prefix_must_be_unique(tmp_path, monkeypatch):
     second = reminders.add("second")
     first.id = "rabc1111"
     second.id = "rabc2222"
-    reminders._save_all([first, second])
+    storage.put("reminders", "all", [first.to_dict(), second.to_dict()])
     assert reminders.update("rabc", status="done") is None
     assert reminders.delete("rabc") is False
     assert len(reminders.list_all(include_done=True)) == 2

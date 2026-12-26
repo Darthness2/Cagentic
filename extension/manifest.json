@@ -1,9 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Cagentic Browser Companion",
-  "version": "0.2.0",
+  "version": "0.4.0",
+  "_comment_key": "Gives the extension the same id wherever it is loaded from, so that Cagentic can let it, and nobody else, show its page in the side panel (browser.extension_origin).",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA21mhuUdzuIV/+LTqDr4yJ5X2nRFs9Ydg4Ts0oLn5PV3JULuDEVL+w+e5XKmBiw3DlaqtJtffy8++/SLuLBhY9uqh56GW739nws7wjo5MmE0RfgIVK4rWrEt7srNDh43ZWDLZDBJdiohVVYp5N0F27btUTjPSuPz9ic1DXoGdLwcejNY3kIJIoqMQ+2M7EKTMX31+Obb4vtjz3UJTtMAFk2cP01dPOYpEUzWEMZ7ZUXil/APG2GoQTg0qu407fU4QOTpArXCJsuvodl91KCXJO4ijIPGiqq+/x2T9yfU3LPi4mvn+UDWkmrVYkV1PRY7jzoUTh53sRaMBAYPGeyld2wIDAQAB",
   "description": "Lets your local Cagentic assistant see and act in this browser, and chat with it in a side panel.",
-  "_comment_permissions": "All listed permissions are used: tabs (query/create/update/remove/group), tabGroups (the Cagentic group), scripting (executeScript for read/click/fill/eval/etc. and the side panel's page-context grab), alarms (keep the MV3 service worker's poll loop alive), storage (port + bridge token + site rules), sidePanel (the chat panel).",
+  "_comment_permissions": "All listed permissions are used: tabs (query/create/update/remove/group), tabGroups (the Cagentic group), scripting (executeScript for read/click/fill/eval/etc. and for \"Add page\" in the side panel), alarms (keep the MV3 service worker's poll loop alive), storage (this browser's name, and a key that was pasted), sidePanel (the chat panel).",
   "permissions": ["tabs", "tabGroups", "scripting", "alarms", "storage", "sidePanel"],
   "_comment_host_permissions": "<all_urls> is KEPT intentionally: the assistant must read/script arbitrary sites the user has open, so narrowing the host list would break core function. The command channel is NOT secured by host scope — it is locked by the shared bridge token (X-Cagentic-Token, enforced by browser.py on /next, /result, /status, /sites), and the user's per-site allow/deny list (browser.sites) is enforced in BOTH browser.py (for actions naming a URL) and background.js (for actions on the current tab). The download action additionally blocks private/loopback/link-local/reserved hosts and omits cookies by default to prevent credentialed SSRF over this broad scope.",
   "host_permissions": ["<all_urls>"],

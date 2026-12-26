@@ -12,6 +12,10 @@ Two bugs, both reported live:
 
 from __future__ import annotations
 
+import io
+import os
+import sys
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -111,6 +115,133 @@ class TestPartialSurvivesTheTurn(unittest.TestCase):
         for ch in "abc\x7f\x7f":
             self.ta._handle_char(ch)
         self.assertEqual(self.ta.partial_buffer(), "a")
+
+
+class TestWhatIsTypedArrives(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ta = _Ta()
+        self.ta._active = True
+
+    def _queued(self) -> list[str]:
+        return [message for message in iter(self.ta.take_pending, None)]
+
+    def test_a_second_message_does_not_replace_the_first(self) -> None:
+        self.ta._keys("one\r")
+        self.ta._keys("two\r")
+        self.assertEqual(self.ta.waiting(), 2)
+        self.assertEqual(self._queued(), ["one", "two"])
+
+    def test_the_up_key_takes_the_last_one_back(self) -> None:
+        for keys in ("one\r", "two\r", "\x1b[A", " more"):
+            self.ta._keys(keys)
+        self.assertEqual(self.ta.partial_buffer(), "two more")
+        self.ta._keys("\x1bOA")  # not into the middle of something else
+        self.assertEqual(self.ta.partial_buffer(), "two more")
+        self.assertEqual(self._queued(), ["one"])
+
+    def test_other_keys_leave_nothing_behind(self) -> None:
+        """Every arrow key put "[A" or "[D" into the message."""
+        for keys in ("ab\x1b[D\x1b[1;5C\x1b[3~", "\x1b", "[H", "\x1bOP", "c\x01\t"):
+            self.ta._keys(keys)
+        self.assertEqual(self.ta.partial_buffer(), "abc")
+
+    def test_the_escape_key_alone_does_not_eat_the_next_letter(self) -> None:
+        self.ta._keys("\x1b")
+        self.ta._cut_at -= 1
+        self.ta._keys("x")
+        self.assertEqual(self.ta.partial_buffer(), "x")
+
+    def test_a_pasted_text_is_one_message(self) -> None:
+        """Each of its lines was a message, and each took the place of the one before."""
+        marked = "\x1b[200~first\r\nsecond\rthird\r\x1b[201~"
+        for pieces in ([marked], ["first\rsecond\r", "third\r"], list(marked)):
+            for piece in pieces:
+                self.ta._keys(piece)
+            self.assertEqual(self.ta.waiting(), 0, pieces)
+            self.ta._last_paste -= 1
+            self.ta._keys("\r")
+            self.assertEqual(self._queued(), ["first\nsecond\nthird"], pieces)
+
+    def test_enter_at_the_end_of_what_came_together_is_enter(self) -> None:
+        self.ta._keys("typed while the program was busy\r")
+        self.assertEqual(self._queued(), ["typed while the program was busy"])
+
+    def test_ctrl_c_sends_what_is_typed_and_keeps_the_queue(self) -> None:
+        for keys in ("queued\r", "now", "\x03"):
+            self.ta._keys(keys)
+        self.assertEqual(self.ta.consume_interrupt(), "now")
+        self.assertEqual(self._queued(), ["queued"])
+
+    def test_windows_keys(self) -> None:
+        """0xE0 begins an arrow key there, and it is also the letter of the "à" key, which was
+        lost together with the letter after it. An emoji comes in two halves."""
+        keys: list[str] = []
+        fake = SimpleNamespace(kbhit=lambda: bool(keys), getwch=lambda: keys.pop(0))
+        stop = self.ta._stop
+
+        def typed(*together: str) -> None:
+            keys.extend(together)
+            stop.clear()
+            with patch.object(stop, "wait", lambda _timeout: True):
+                self.ta._run_msvcrt()
+
+        with patch.dict(sys.modules, {"msvcrt": fake}):
+            typed("\xe0")
+            typed("\xe0", "K")  # the left arrow
+            typed("\x00", ";")  # F1
+            typed(*"\xe0 b")
+            typed("\ud83d", "\ude00")
+            self.assertEqual(self.ta.partial_buffer(), "àà b\U0001f600")
+            self.ta._keys("\r")
+            typed("\xe0", "H")  # up
+            self.assertEqual(self.ta.partial_buffer(), "àà b\U0001f600")
+
+    @unittest.skipIf(os.name == "nt", "reads a pseudo terminal")
+    def test_a_letter_may_arrive_in_two_parts(self) -> None:
+        import pty
+
+        window, terminal = pty.openpty()
+        self.addCleanup(os.close, window)
+        with os.fdopen(terminal) as stdin, patch.object(sys, "stdin", stdin):
+            with patch.object(ui, "sync_write"):
+                self.ta._start_reader()
+                time.sleep(0.2)
+                for part in ("ç".encode()[:1], "ç".encode()[1:] + b"ay"):
+                    os.write(window, part)
+                    time.sleep(0.15)
+                self.ta.stop()
+        self.assertEqual(self.ta.partial_buffer(), "çay")
+
+
+class TestAfterAFailedReply(unittest.TestCase):
+    def test_a_queued_message_goes_back_to_the_line(self) -> None:
+        """It was sent into the same error: a model that crashed got the next message at once."""
+        import tempfile
+        from pathlib import Path
+
+        from cagentic.agent import Agent
+
+        class _Broken:
+            supports_streaming = False
+            host = "http://unused"
+            num_ctx = 8192
+
+            def list_models(self) -> list[str]:
+                return ["test-model"]
+
+            def chat(self, *_args, **_kwargs) -> dict:
+                raise OSError("no model there")
+
+        ta = _Ta()
+        ta._queue = ["and then this", "and that"]
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            agent = Agent(_Broken(), "test-model", Path(folder), stream=False)  # type: ignore[arg-type]
+            with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+                agent.turn("hello", typeahead=ta)
+        self.assertTrue(agent.last_turn_failed)
+        self.assertIsNone(agent.pending_input)
+        self.assertEqual(agent.pending_partial, "and then this")
+        self.assertEqual(ta.waiting(), 1)
 
 
 class TestAgentExposesThePartial(unittest.TestCase):

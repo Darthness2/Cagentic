@@ -11,37 +11,153 @@ from __future__ import annotations
 import secrets
 import time
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
-from . import reminders, storage
+from . import reminders, storage, when
 
 GOAL_STATUSES = {"active", "paused", "completed", "cancelled"}
 EVENT_STATUSES = {"confirmed", "tentative", "cancelled"}
+_STATUS_WORDS = {
+    "done": "completed",
+    "complete": "completed",
+    "finished": "completed",
+    "achieved": "completed",
+    "canceled": "cancelled",
+    "open": "active",
+    "in progress": "active",
+    "in_progress": "active",
+    "on hold": "paused",
+}
+
+
+def _status(value: Any, known: set[str], usual: str) -> str:
+    said = str(value or usual).strip().lower()
+    status = _STATUS_WORDS.get(said, said)
+    if status not in known:
+        raise ValueError(f"the status '{said}' is not one of {', '.join(sorted(known))}")
+    return status
 
 
 def _new_id(prefix: str) -> str:
     return prefix + secrets.token_hex(4)
 
 
-def parse_timestamp(value: Any) -> float | None:
-    """Accept unix seconds or the ISO strings emitted by datetime-local inputs."""
+def read_time(
+    value: Any, name: str, now: float | None = None, *, ahead: bool = False
+) -> when.Moment | None:
+    """A number as it is, words as the time they mean, None for nothing at all.
+
+    ValueError for words that can't be read: a goal lost its date without a word, and an event was
+    refused with "start time is required" although it had one.
+    """
     if value in (None, ""):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
-    raw = str(value).strip()
-    if not raw:
-        return None
-    try:
-        return float(raw)
-    except ValueError:
-        pass
-    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
-    try:
-        return datetime.fromisoformat(normalized).timestamp()
-    except ValueError:
-        return reminders.parse_when(raw)
+        return when.Moment(float(value))
+    moment = when.parse(str(value), now)
+    if moment is None:
+        raise ValueError(
+            f"no time could be read from the {name} '{value}'. Write it as YYYY-MM-DD HH:MM"
+        )
+    return when.coming(moment, now) if ahead else moment
+
+
+def parse_timestamp(value: Any, name: str = "time") -> float | None:
+    """Unix seconds from a number, a date, or words such as "friday at 15:00"."""
+    moment = read_time(value, name, ahead=True)
+    return moment.at if moment else None
+
+
+def _midnight(at: float, days: int = 0) -> float:
+    """The start of the day *at* is in, or of one *days* later, whatever the clocks do between."""
+    day = datetime.fromtimestamp(at).date() + timedelta(days=days)
+    return datetime(day.year, day.month, day.day).timestamp()
+
+
+def event_span(
+    start_at: Any, end_at: Any = None, *, length: Any = None, all_day: bool = False, ahead=True
+) -> tuple[float, float, bool]:
+    """From when until when an event is, and whether it takes whole days."""
+    first = read_time(start_at, "start", ahead=ahead)
+    if first is None:
+        raise ValueError("event start time is required")
+    return _until(first, end_at, length, all_day)
+
+
+def _until(
+    first: when.Moment, end_at: Any, length: Any, all_day: bool
+) -> tuple[float, float, bool]:
+    last = read_time(end_at, "end")
+    if last and last.kind != "day":
+        last = read_time(end_at, "end", first.at)  # "16:00" and "in an hour" count from the start
+    elif last and last.at < first.at:
+        last = when.coming(last, first.at)  # from December 30 to January 2
+    if last and last.kind == "clock":
+        if last.at - first.at > 23 * 3600 and when.clock(last.at) == when.clock(first.at):
+            last = None  # a small model repeats the start: 15:00 to 15:00 is not a whole day
+        elif last.at - first.at > 18 * 3600:
+            raise ValueError("event end time must be after its start time")
+    if last is None and length not in (None, ""):
+        count = str(length).strip()
+        if count.replace(".", "", 1).isdigit():
+            # Nobody has a meeting of two minutes, or one of 45 hours.
+            count += " hours" if float(count) < 10 else " minutes"
+        last = read_time(f"in {count}", "duration", first.at)
+    if last and last.at < _midnight(first.at):
+        raise ValueError("event end time must be after its start time")
+    if all_day or (not first.timed and not (last and last.timed)):
+        # "The 26th" has no hour. It became an event at nine, or at midnight.
+        if last and last.timed and last.at > first.at and last.at == _midnight(last.at):
+            return _midnight(first.at), last.at, True  # a calendar file ends it a day later
+        return _midnight(first.at), _midnight(last.at if last else first.at, 1), True
+    end = last.at if last else first.at + 3600
+    if end < first.at:
+        raise ValueError("event end time must be after its start time")
+    if end == first.at and isinstance(end_at, str):
+        end += 3600  # a small model repeats the start
+    return first.at, end, False
+
+
+def moved_span(event: dict, changes: dict) -> tuple[float, float, bool]:
+    """The new times of an event. What isn't named stays as it was, its length too."""
+    begin, close = float(event["start_at"]), float(event.get("end_at") or 0)
+    old = datetime.fromtimestamp(begin)
+    whole = bool(event.get("all_day"))
+    all_day = bool(changes.get("all_day", whole))
+    first = read_time(changes.get("start_at"), "start", ahead=True)
+    if first and first.kind == "clock":
+        # "Move it to 17:00" is about the day it is on, not about today.
+        first = read_time(f"{old:%Y-%m-%d} {changes['start_at']}", "start")
+    if first and not first.timed and not all_day:
+        day = datetime.fromtimestamp(first.at)
+        first = when.Moment(day.replace(hour=old.hour, minute=old.minute).timestamp())
+    if first and first.timed and whole and "all_day" not in changes:
+        all_day = False
+    if whole and not all_day and not (first and first.timed):
+        raise ValueError("give the start time too")
+    first = first or when.Moment(begin)
+    end = changes.get("end_at")
+    if end in (None, "") and changes.get("length") in (None, "") and all_day == whole and close:
+        if all_day:
+            end = _midnight(first.at, max(1, round((close - begin) / 86400)))
+        else:
+            end = first.at + close - begin
+    return _until(first, end, changes.get("length"), all_day)
+
+
+def say_span(event: dict, now: float | None = None, *, fixed: bool = False) -> str:
+    """ "tomorrow at 15:00 to 16:00", "on Friday 1 January, all day"."""
+    start, end = float(event.get("start_at") or 0), float(event.get("end_at") or 0)
+    all_day = bool(event.get("all_day"))
+    last = end - 1 if all_day else end
+    said = when.say(start, now, timed=not all_day, fixed=fixed)
+    if datetime.fromtimestamp(max(start, last)).date() != datetime.fromtimestamp(start).date():
+        to = when.say(last, now, timed=not all_day, fixed=fixed)
+        said += f" to {to.removeprefix('on ')}"
+    elif not all_day and end > start:
+        said += f" to {datetime.fromtimestamp(end):%H:%M}"
+    return said + (", all day" if all_day else "")
 
 
 def _match(namespace: str, item_id: str) -> dict | None:
@@ -94,6 +210,12 @@ class CalendarEvent:
         return asdict(self)
 
 
+def _percent(value: Any) -> int:
+    """40, "40%" and 0.4 are all forty percent."""
+    number = float(str(value or 0).strip().rstrip("%") or 0)
+    return max(0, min(100, round(number * 100 if 0 < number < 1 else number)))
+
+
 def create_goal(
     title: str,
     *,
@@ -109,9 +231,9 @@ def create_goal(
         id=_new_id("g"),
         title=clean_title[:240],
         description=str(description or "").strip()[:4000],
-        target_at=parse_timestamp(target_at),
+        target_at=parse_timestamp(target_at, "target"),
         category=str(category or "personal").strip()[:48] or "personal",
-        progress=max(0, min(100, int(progress or 0))),
+        progress=_percent(progress),
     )
     if goal.progress >= 100:
         goal.status = "completed"
@@ -134,6 +256,10 @@ def list_goals(*, include_completed: bool = True) -> list[dict]:
     return goals
 
 
+def get_goal(goal_id: str) -> dict | None:
+    return _match("os_goals", goal_id)
+
+
 def update_goal(goal_id: str, **changes: Any) -> dict | None:
     current = _match("os_goals", goal_id)
     if current is None:
@@ -148,17 +274,15 @@ def update_goal(goal_id: str, **changes: Any) -> dict | None:
     if "category" in changes:
         current["category"] = str(changes["category"] or "personal").strip()[:48]
     if "target_at" in changes:
-        current["target_at"] = parse_timestamp(changes["target_at"])
+        current["target_at"] = parse_timestamp(changes["target_at"], "target")
     if "progress" in changes:
-        current["progress"] = max(0, min(100, int(changes["progress"] or 0)))
+        current["progress"] = _percent(changes["progress"])
         if current["progress"] >= 100:
             current["status"] = "completed"
         elif current.get("status") == "completed":
             current["status"] = "active"
     if "status" in changes:
-        status = str(changes["status"] or "active").lower()
-        if status not in GOAL_STATUSES:
-            raise ValueError(f"invalid goal status: {status}")
+        status = _status(changes["status"], GOAL_STATUSES, "active")
         current["status"] = status
         if status == "completed":
             current["progress"] = 100
@@ -183,18 +307,12 @@ def create_event(
     source: str = "cagentic",
     external_id: str = "",
     color: str = "#858585",
+    length: Any = None,
 ) -> dict:
     clean_title = str(title or "").strip()
-    start = parse_timestamp(start_at)
-    end = parse_timestamp(end_at)
     if not clean_title:
         raise ValueError("event title is required")
-    if start is None:
-        raise ValueError("event start time is required")
-    if end is None:
-        end = start + (86400 if all_day else 3600)
-    if end < start:
-        raise ValueError("event end time must be after its start time")
+    start, end, all_day = event_span(start_at, end_at, length=length, all_day=bool(all_day))
     # Imported calendars can safely upsert the same external event.
     clean_source = str(source or "cagentic").strip()[:80] or "cagentic"
     clean_external = str(external_id or "").strip()[:240]
@@ -235,19 +353,27 @@ def create_event(
 
 
 def list_events(
-    *, start_at: Any = None, end_at: Any = None, include_cancelled: bool = False
+    *, start_at: float | None = None, end_at: float | None = None, include_cancelled: bool = False
 ) -> list[dict]:
-    start = parse_timestamp(start_at)
-    end = parse_timestamp(end_at)
     events = [item for item in storage.list_values("os_events") if isinstance(item, dict)]
     if not include_cancelled:
         events = [event for event in events if event.get("status") != "cancelled"]
-    if start is not None:
-        events = [event for event in events if float(event.get("end_at") or 0) >= start]
-    if end is not None:
-        events = [event for event in events if float(event.get("start_at") or 0) <= end]
+    if start_at is not None:
+        # One that ends as the day begins, like yesterday's birthday, is over.
+        events = [
+            event
+            for event in events
+            if float(event.get("end_at") or 0) > start_at
+            or float(event.get("start_at") or 0) >= start_at
+        ]
+    if end_at is not None:
+        events = [event for event in events if float(event.get("start_at") or 0) <= end_at]
     events.sort(key=lambda event: (float(event.get("start_at") or 0), event.get("title", "")))
     return events
+
+
+def get_event(event_id: str) -> dict | None:
+    return _match("os_events", event_id)
 
 
 def update_event(event_id: str, **changes: Any) -> dict | None:
@@ -267,24 +393,10 @@ def update_event(event_id: str, **changes: Any) -> dict | None:
             if field_name == "title" and not value:
                 raise ValueError("event title is required")
             current[field_name] = value
-    if "start_at" in changes:
-        start = parse_timestamp(changes["start_at"])
-        if start is None:
-            raise ValueError("event start time is required")
-        current["start_at"] = start
-    if "end_at" in changes:
-        current["end_at"] = parse_timestamp(changes["end_at"])
-    if "all_day" in changes:
-        current["all_day"] = bool(changes["all_day"])
+    if any(key in changes for key in ("start_at", "end_at", "length", "all_day")):
+        current["start_at"], current["end_at"], current["all_day"] = moved_span(current, changes)
     if "status" in changes:
-        status = str(changes["status"] or "confirmed").lower()
-        if status not in EVENT_STATUSES:
-            raise ValueError(f"invalid event status: {status}")
-        current["status"] = status
-    if current.get("end_at") is None:
-        current["end_at"] = float(current["start_at"]) + (86400 if current.get("all_day") else 3600)
-    if float(current["end_at"]) < float(current["start_at"]):
-        raise ValueError("event end time must be after its start time")
+        current["status"] = _status(changes["status"], EVENT_STATUSES, "confirmed")
     current["updated_at"] = time.time()
     storage.put("os_events", str(current["id"]), current, float(current["updated_at"]))
     return current
@@ -293,12 +405,6 @@ def update_event(event_id: str, **changes: Any) -> dict | None:
 def delete_event(event_id: str) -> bool:
     current = _match("os_events", event_id)
     return bool(current and storage.delete("os_events", str(current["id"])))
-
-
-def _fmt_time(timestamp: float | None) -> str:
-    if timestamp is None:
-        return ""
-    return time.strftime("%a %b %d, %I:%M %p", time.localtime(timestamp)).replace(" 0", " ")
 
 
 def integration_summary(config: dict, *, browser_connected: bool = False) -> list[dict]:
@@ -356,10 +462,7 @@ def briefing(
 ) -> dict:
     """Combine life data into a useful, zero-network proactive briefing."""
     now = float(now or time.time())
-    today = time.localtime(now)
-    day_start = time.mktime((today.tm_year, today.tm_mon, today.tm_mday, 0, 0, 0, 0, 0, -1))
-    day_end = day_start + 86400
-    week_end = day_end + 6 * 86400
+    day_start, day_end, week_end = _midnight(now), _midnight(now, 1), _midnight(now, 7)
     goals = list_goals(include_completed=True)
     active_goals = [g for g in goals if g.get("status") == "active"]
     events = list_events(start_at=day_start, end_at=week_end)
@@ -374,14 +477,17 @@ def briefing(
             {
                 "id": "overdue",
                 "severity": "urgent",
-                "title": f"{len(overdue)} overdue deadline{'s' if len(overdue) != 1 else ''}",
-                "body": overdue[0].text,
+                "title": f"{len(overdue)} overdue reminder{'s' if len(overdue) != 1 else ''}",
+                "body": ", ".join(
+                    f"{r.text} (due {when.say(r.due_at or now, now)})" for r in overdue[:5]
+                ),
                 "action": "Review deadlines",
                 "action_prompt": "Help me triage my overdue deadlines and make a realistic plan.",
             }
         )
 
-    upcoming = [e for e in events if now <= float(e.get("start_at") or 0) <= now + 3600]
+    timed = [e for e in events if not e.get("all_day")]
+    upcoming = [e for e in timed if now <= float(e.get("start_at") or 0) <= now + 3600]
     if upcoming:
         event = upcoming[0]
         mins = max(0, int((float(event["start_at"]) - now) / 60))
@@ -396,7 +502,8 @@ def briefing(
             }
         )
 
-    ordered_today = sorted(today_events, key=lambda e: float(e.get("start_at") or 0))
+    # A birthday lasts all day and is in nobody's way.
+    ordered_today = [e for e in timed if e in today_events]
     conflicts = []
     for previous, current in zip(ordered_today, ordered_today[1:]):
         if float(current.get("start_at") or 0) < float(previous.get("end_at") or 0):
@@ -499,28 +606,3 @@ def briefing(
         "goals": goals,
         "integrations": integrations,
     }
-
-
-def system_context(now: float | None = None) -> str:
-    """A compact life snapshot that lets the assistant reason proactively."""
-    data = briefing(now=now)
-    active_goals = [g for g in data["goals"] if g.get("status") == "active"][:6]
-    upcoming = data["agenda"][:8]
-    if not active_goals and not upcoming:
-        # It asked for goal and calendar tools to be used that are switched off at first.
-        return ""
-    lines = [
-        "=== PERSONAL OS CONTEXT ===",
-        "Proactively flag conflicts, approaching deadlines, and realistic next actions when "
-        "relevant.",
-    ]
-    if active_goals:
-        lines.append("Active goals:")
-        for goal in active_goals:
-            target = f", target {_fmt_time(goal.get('target_at'))}" if goal.get("target_at") else ""
-            lines.append(f"- {goal['title']} ({goal.get('progress', 0)}%{target})")
-    if upcoming:
-        lines.append("Upcoming schedule and deadlines:")
-        for item in upcoming:
-            lines.append(f"- {_fmt_time(item.get('start_at'))}: {item.get('title', '')}")
-    return "\n".join(lines)

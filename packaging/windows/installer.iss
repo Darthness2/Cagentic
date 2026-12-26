@@ -67,12 +67,12 @@ Type: filesandordirs; Name: "{app}\_internal"
 ; Same AppUserModelID the app sets on itself, so a pinned taskbar icon and the running window
 ; are one entry rather than two.
 Name: "{autoprograms}\Cagentic"; Filename: "{app}\Cagentic.exe"; AppUserModelID: "Cagentic.Desktop"
-Name: "{autodesktop}\Cagentic"; Filename: "{app}\Cagentic.exe"; AppUserModelID: "Cagentic.Desktop"; Tasks: desktopicon
+Name: "{autodesktop}\Cagentic"; Filename: "{app}\Cagentic.exe"; AppUserModelID: "Cagentic.Desktop"; Tasks: desktopicon; Check: WantsDesktopIcon
 
 [Registry]
 ; The same value the tray's "Start when I sign in" toggle writes (desktop_background.py), so
 ; the two stay one setting. --background starts the gateway with the window hidden in the tray.
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Cagentic"; ValueData: """{app}\Cagentic.exe"" --background"; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Cagentic"; ValueData: """{app}\Cagentic.exe"" --background"; Tasks: autostart; Check: WantsAutostart
 
 [Run]
 Filename: "{app}\Cagentic.exe"; Description: "{cm:LaunchProgram,Cagentic}"; Flags: nowait postinstall skipifsilent
@@ -81,14 +81,71 @@ Filename: "{app}\Cagentic.exe"; Description: "{cm:LaunchProgram,Cagentic}"; Flag
 Filename: "{app}\Cagentic.exe"; Flags: nowait runasoriginaluser; Check: ShouldRelaunch
 
 [Code]
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  // Task Manager and Windows' Settings leave that entry where it is and note here that it is off.
+  ApprovedKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F3A2C1E-9B7D-4E58-A2C4-CA6E471C0A11}_is1';
+
+var
+  Installed, TicksAreCurrent: Boolean;
+
 function ShouldRelaunch: Boolean;
 begin
   Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
 end;
 
+// Setup remembers what was ticked when Cagentic was first installed, and an in-app update uses
+// that without showing it. "Start when I sign in", turned off in the app since, came back on
+// with every update, and so did a desktop icon that had been deleted. So an update leaves both
+// as it finds them.
+function StartsAtSignIn: Boolean;
+var
+  Note: AnsiString;
+begin
+  Result := RegValueExists(HKEY_CURRENT_USER, RunKey, 'Cagentic');
+  if RegQueryBinaryValue(HKEY_CURRENT_USER, ApprovedKey, 'Cagentic', Note) then
+    if Length(Note) > 0 then
+      if Ord(Note[1]) mod 2 = 1 then
+        Result := False;
+end;
+
+function HasDesktopIcon: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{autodesktop}\Cagentic.lnk'));
+end;
+
+function WantsAutostart: Boolean;
+begin
+  Result := (not ShouldRelaunch) or StartsAtSignIn;
+end;
+
+function WantsDesktopIcon: Boolean;
+begin
+  Result := (not ShouldRelaunch) or HasDesktopIcon;
+end;
+
+// The same for a newer installer run by hand: its ticks show how things are now.
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID <> wpSelectTasks) or TicksAreCurrent or WizardSilent then
+    exit;
+  TicksAreCurrent := True;
+  if not RegKeyExists(HKEY_CURRENT_USER, UninstallKey) then
+    exit;
+  if StartsAtSignIn then
+    WizardSelectTasks('autostart')
+  else
+    WizardSelectTasks('!autostart');
+  if HasDesktopIcon then
+    WizardSelectTasks('desktopicon')
+  else
+    WizardSelectTasks('!desktopicon');
+end;
+
 // An in-app update starts this installer a moment before the app quits. Copying files while
 // the old exe still holds them fails with "Error opening file for writing" (AnyGear hit exactly
-// that), so wait up to 15 s for the mutex the app holds while it runs (desktop.py) to go away.
+// that), so wait up to 20 s for the mutex the app holds while it runs (desktop.py) to go away.
 // The app has already waited for terminal sessions to close (updater.py), but one could open
 // in the moment between, so give that up to a minute too: CloseApplications, the fallback,
 // would end the session mid-conversation.
@@ -98,7 +155,7 @@ var
 begin
   Waited := 0;
   while ShouldRelaunch and (Waited < 60000) and
-        ((CheckForMutexes('CagenticDesktopRunning') and (Waited < 15000)) or
+        ((CheckForMutexes('CagenticDesktopRunning') and (Waited < 20000)) or
          CheckForMutexes('CagenticCliRunning')) do
   begin
     Sleep(250);
@@ -154,11 +211,56 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
+    Installed := True;
     if WizardIsTaskSelected('addtopath') then
       AddAppToPath
     else
       RemoveAppFromPath;
+    // A tick that was taken out changed nothing: Inno Setup only doesn't add it again. Nor did one
+    // that was put in for what Windows' own switch had turned off.
+    if TicksAreCurrent then
+    begin
+      RegDeleteValue(HKEY_CURRENT_USER, ApprovedKey, 'Cagentic');
+      if not WizardIsTaskSelected('autostart') then
+        RegDeleteValue(HKEY_CURRENT_USER, RunKey, 'Cagentic');
+      if not WizardIsTaskSelected('desktopicon') then
+        DeleteFile(ExpandConstant('{autodesktop}\Cagentic.lnk'));
+    end;
   end;
+end;
+
+// Cagentic has quit for its update by now. One that failed ended without a word, and all there
+// was to see was that Cagentic had gone. Run by hand, the same installer says what is wrong.
+procedure DeinitializeSetup;
+var
+  Code: Integer;
+begin
+  if ShouldRelaunch and not Installed then
+    if MsgBox('The update of Cagentic didn''t finish.' + #13#10#13#10 +
+              'Do you want to open the installer and try again? Your chats and settings stay ' +
+              'as they are.', mbError, MB_YESNO) = IDYES then
+      ShellExec('', ExpandConstant('{srcexe}'), '', '', SW_SHOWNORMAL, ewNoWait, Code);
+end;
+
+// Closing the window leaves Cagentic running beside the clock, so it nearly always runs when it
+// is uninstalled. The files in use stayed behind then, and so did an app without the rest of
+// them. It is asked to quit (desktop.py, QUIT_FLAG); a terminal session only its owner can end.
+function InitializeUninstall: Boolean;
+var
+  Code: Integer;
+begin
+  if CheckForMutexes('CagenticDesktopRunning') then
+  begin
+    Exec(ExpandConstant('{app}\Cagentic.exe'), '--quit', '', SW_SHOWNORMAL,
+         ewWaitUntilTerminated, Code);
+    Sleep(500);
+  end;
+  Result := True;
+  while Result and CheckForMutexes('CagenticDesktopRunning,CagenticCliRunning') do
+    Result := SuppressibleMsgBox('Cagentic is still running.' + #13#10#13#10 +
+                                 'Quit it with a right click on its icon beside the clock, and ' +
+                                 'close it in your terminal. Then choose OK.',
+                                 mbError, MB_OKCANCEL, IDCANCEL) = IDOK;
 end;
 
 // The tray toggle can turn sign-in start on after install, where Inno never saw it, so the
@@ -167,7 +269,8 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
-    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Cagentic');
+    RegDeleteValue(HKEY_CURRENT_USER, RunKey, 'Cagentic');
+    RegDeleteValue(HKEY_CURRENT_USER, ApprovedKey, 'Cagentic');
     RemoveAppFromPath;
   end;
   // Chats, memories and settings live in %USERPROFILE%\.config\cagentic, outside {app},

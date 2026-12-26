@@ -54,7 +54,7 @@ _IMAGE_TOKEN_COST = 1000
 # the chat when it was reopened.
 _RESULT_RX = re.compile(r"Tool result for \S+:")
 _APP_WRITTEN_RX = re.compile(
-    r"Tool result for \S+:|\[background\] |STOP\. (?:You have called |Tool outputs are )"
+    r"Tool result for \S+:|\[(?:background|skill)\] |STOP\. (?:You have called |Tool outputs are )"
     r"|You called \S+ with the same arguments |\[older context, compacted\]"
 )
 

@@ -310,6 +310,45 @@ class TestUploads(_GatewayCase):
         self.assertNotIn("private historical content", str(rendered))
 
 
+class TestAddPage(_GatewayCase):
+    """ "Add page" in the extension's side panel, which was refused every time."""
+
+    PAGE = {
+        "title": "AC/DC in Lindau",
+        "url": "https://news.example/lindau",
+        "html": "<title>AC/DC in Lindau</title><nav><a href=/a>Cart</a> <a href=/b>Sign in</a></nav>"
+        "<article><h1>AC/DC in Lindau</h1>" + "<p>The band played by the harbour.</p>" * 30,
+    }
+
+    def _written(self, page: dict) -> tuple[str, str]:
+        payload, status = self.gw.add_page(page)
+        self.assertEqual(status, 200, payload)
+        return payload["name"], (self.root / payload["path"]).read_text("utf-8")
+
+    def test_it_becomes_a_file_of_the_message(self) -> None:
+        name, text = self._written(self.PAGE)
+        self.assertEqual(name, "AC-DC in Lindau.md")
+        self.assertIn("https://news.example/lindau", text)
+        self.assertIn("The band played by the harbour.", text)
+        self.assertNotIn("Sign in", text)
+
+    def test_what_is_selected_is_what_is_meant(self) -> None:
+        _, text = self._written({**self.PAGE, "selection": " by the harbour \n"})
+        self.assertTrue(text.endswith("[The part of the page that is selected]\nby the harbour\n"))
+        self.assertNotIn("The band played", text)
+
+    def test_a_page_without_text_says_so(self) -> None:
+        payload, status = self.gw.add_page({"url": "https://app.example/", "html": "<p></p>"})
+        self.assertEqual(status, 400)
+        self.assertIn("There is no text on this page", payload["error"])
+
+    def test_only_our_extension_may_show_the_page_in_a_frame(self) -> None:
+        from cagentic.gateway import _Handler
+
+        allowed = _Handler._CSP.rpartition("frame-ancestors ")[2]
+        self.assertRegex(allowed, r"^chrome-extension://[a-p]{32}$")
+
+
 class TestPageContext(_GatewayCase):
     def test_context_rides_along_with_the_next_message(self) -> None:
         self.gw.add_page_context("Context from the page:\n- URL: https://x.test")
@@ -590,7 +629,7 @@ class TestPersistedTranscriptRendering(_GatewayCase):
             {
                 "role": "tool",
                 "name": "read_file",
-                "content": "OK: notes.txt (2 lines)",
+                "content": "notes.txt  (2 lines)\n    1  a\n    2  b",
             },
         ]
 
@@ -611,7 +650,11 @@ class TestPersistedTranscriptRendering(_GatewayCase):
                     "doing": "Reading a file",
                     "summary": "notes.txt",
                     "ok": True,
-                    "first_line": "OK: notes.txt (2 lines)",
+                    "first_line": "notes.txt  (2 lines)",
+                    "went": "ok",
+                    "step": "Read",
+                    "outcome": "2 lines",
+                    "body": {"path": "notes.txt", "opens": True, "text": "1  a\n2  b"},
                 }
             ],
         )
