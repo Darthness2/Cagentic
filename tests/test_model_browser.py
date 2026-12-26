@@ -422,6 +422,10 @@ def test_several_models_in_one_repository_are_told_apart(monkeypatch):
         # (mradermacher/Voidspark-26B-A4B-i1-GGUF).
         ({"Voidspark-26B-A4B.imatrix.gguf": 0.02}, []),
         ({"imatrix.gguf": 0.02, "Holo-3.1-35B-A3B-Q4_K_M.gguf": 22}, ["Q4_K_M"]),
+        # The words that a model knows, without the model: "Recommended for this computer" was all
+        # there is in Kuberwastaken/Kimi-K3-GGUF.
+        ({"Kimi-K3-tokenizer.gguf": 0.9}, []),
+        ({"ggml-vocab.gguf": 0.01, "Tokenizer-Free-7B-Q4_K_M.gguf": 4}, ["Q4_K_M"]),
         # A kind of helper that no list knows yet is still named after its model and tiny beside
         # it (unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF). A distilled model isn't one.
         (

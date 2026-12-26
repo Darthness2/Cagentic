@@ -1396,6 +1396,7 @@ def _is_helper_file(path: str) -> bool:
         or _HELPER_WORDS.intersection(_words(_stem(name)))
         # What a quantizer worked from. "X-Q4_K_M-imatrix.gguf" is a model made with it.
         or re.search(r"(^|[._])imatrix$", _stem(name))
+        or re.search(r"(^|[-._])(tokenizer|vocab)$", _stem(name))  # the words, without the model
         or _is_table_file(path)
     )
 
