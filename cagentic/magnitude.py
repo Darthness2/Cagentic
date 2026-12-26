@@ -64,6 +64,7 @@ WEBSITE = "https://magnitude.dev"
 # A first start measures the graphics card before it answers. Past this it is the startup hang
 # reported on Windows for 0.3.19 and 0.3.20 (one core at 100%, no port), which never ends.
 START_TIMEOUT = 90.0
+IDLE_MINUTES = 60  # what it says of a model nobody uses, unless its config.json says otherwise
 INSTALL_TIMEOUT = 1800.0
 # Seconds for calling downloads off when the app quits. The program ends after ten, done or not.
 GOODBYE = 4.0
@@ -121,6 +122,21 @@ def suits(architecture: str, name: str) -> bool:
 
 def _home() -> Path:
     return Path.home() / ".magnitude"
+
+
+def idle_minutes() -> int | None:
+    """After how many minutes without use Magnitude frees a model; None when it never does."""
+    try:
+        told = json.loads((_home() / "config.json").read_text(encoding="utf-8"))
+        minutes = told.get("modelIdleTimeoutMinutes", IDLE_MINUTES)
+    except (OSError, ValueError, AttributeError):
+        minutes = IDLE_MINUTES
+    return minutes if isinstance(minutes, int) and minutes > 0 else None
+
+
+def missing() -> bool:
+    """Does Magnitude have to be installed before it can run, for the first time or again?"""
+    return executable() is None or (engine.broken and not alive(base_url()))
 
 
 def _hub() -> Path:
@@ -246,18 +262,20 @@ def _install_env() -> dict[str, str]:
 # ------------------------------------------------------------- its JSON, made flat ----
 
 
-def _speed(performance: Any) -> float | None:
-    """Estimated tokens a second at the longest conversation up to 50K, as Magnitude's app shows."""
-    if not isinstance(performance, dict) or performance.get("_tag") != "Estimated":
-        return None
-    samples = [s for s in performance.get("samples") or [] if isinstance(s, dict)]
-    if not samples:
-        return None
-    nearest = min(samples, key=lambda s: abs(int(s.get("contextTokens") or 0) - 50_000))
-    speed = nearest.get("estimatedTokensPerSecond")
-    return round(float(speed), 1) if isinstance(speed, (int, float)) else None
-
-
+# Why it doesn't start, where another try in a minute changes nothing. Half installed, as after a
+# full disk or a quit in the middle, the real one ends by itself within a second.
+_CLOSES = (
+    "Magnitude, which runs this model, closes right after it starts. Try once more. If that "
+    "doesn't help, install it again from magnitude.dev; your models stay."
+)
+_REFUSED = (
+    "Magnitude runs this model, and this computer didn't let it start: security software blocks "
+    "it, or a file of it is damaged. Install it again from magnitude.dev; your models stay."
+)
+_GONE = (
+    "Magnitude, which runs this model, isn't on this computer any more. Install it again from "
+    "magnitude.dev (your models stay), or pick another model."
+)
 _UNKNOWN = "Magnitude gave a reason that Cagentic doesn't know. It is in Cagentic's log."
 _NO_ANSWER = (
     "Hugging Face can't be reached. Check your internet connection, and any firewall or VPN."
@@ -437,7 +455,6 @@ def simplify(model: dict) -> dict:
         # Whose folder that is ("Ollama", "LMStudio"…); there `name` is that program's name for it.
         "found_in": str(source.get("_tag") or "") if tag == "External" else "",
         "fit": fit,
-        "speed": _speed(residency.get("performance")),
         "streamed": residency.get("_tag") == "Streamed",
         "gpu": int(placement.get("deviceBytes") or 0),
         "ram": int(placement.get("hostBytes") or 0),
@@ -481,6 +498,7 @@ class Engine:
         self._lock = threading.Lock()
         self._process: subprocess.Popen | None = None
         self.trouble = NOT_RUNNING  # why it didn't start the last time that was tried
+        self.broken = False  # and whether installing it again is what helps
         self._install_lock = threading.Lock()
         self._live: set[str] = set()  # what this process is downloading right now
         self._ours: set[str] = set()  # what is in memory because this process asked for it
@@ -499,6 +517,7 @@ class Engine:
             return True
         command = executable()
         if not command:
+            self.trouble = _GONE
             return False
         with self._start_lock:
             if alive(url) or self._answers(url, self.COMES_BACK):
@@ -513,16 +532,21 @@ class Engine:
                 )
             except OSError:
                 _log.warning("could not start Magnitude", exc_info=True)
+                self.trouble, self.broken = _REFUSED, True
                 return False
             self._process = process  # before the look at `_over`: `stop` does it in reverse
             if self._answers(url, START_TIMEOUT):
+                self.broken = False
                 self._discard_cut_off()
                 return True
+            code = process.poll()
             if not self._over:
-                _log.warning("Magnitude did not start (exit code %s)", process.poll())
+                _log.warning("Magnitude did not start (exit code %s)", code)
             self._end_process()
-            self.trouble = NOT_RUNNING
+            self.trouble = NOT_RUNNING if code is None else _CLOSES
+            self.broken = code is not None
             if _health(url) is not None and not alive(url):
+                self.broken = False
                 self.trouble = (
                     f"Another program is using the port of Magnitude, which runs this model "
                     f"({url.rpartition(':')[2]}). Close that program, or pick another model."
@@ -910,7 +934,7 @@ class Engine:
         except MagnitudeError:
             return saved
         rows = [simplify(pick.get("model") or {}) for pick in told.get("models") or []]
-        keep = ("id", "name", "quant", "size", "desc", "speed", "tools")
+        keep = ("id", "name", "quant", "size", "desc", "tools")
         picks = [{key: m[key] for key in keep} for m in rows if m["id"]]
         # Empty while it is still measuring the computer, which is no reason to forget.
         if not picks:
@@ -924,10 +948,10 @@ class Engine:
     def install(self) -> None:
         """Run Magnitude's installer and start it. Takes minutes; raises MagnitudeError."""
         with self._install_lock:
-            if executable() is None:
+            if missing():
                 self._install()
         if not self.ensure():
-            raise MagnitudeError("Magnitude is installed but didn't start. Try again in a minute.")
+            raise MagnitudeError(self.trouble)
 
     def _install(self) -> None:
         try:

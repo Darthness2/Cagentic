@@ -318,7 +318,7 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
         api_key = cloud_key(cfg, provider)
         if not connected(cfg, provider):
             raise MissingKeyError(
-                "OpenAI API key not set.\n"
+                f"{service_name(cfg, provider)} API key not set.\n"
                 "  Option 1: export OPENAI_API_KEY=sk-...\n"
                 "  Option 2: run cagentic --login openai"
             )
@@ -553,6 +553,11 @@ def cloud_key(cfg: dict, provider: str) -> str:
     return "" if meant and meant != _who(cfg) else key
 
 
+def service_name(cfg: dict, provider: str) -> str:
+    """Who answers under *provider*: the company, or the address of what stands in its place."""
+    return provider == "openai" and _at(own_service(cfg)) or CLOUD[provider][0]
+
+
 def _who(cfg: dict) -> str:
     return _at(own_service(cfg)) or "openai.com"
 
@@ -763,7 +768,7 @@ def _no_credit(service: str, models: tuple[str, ...] = ()) -> Cloud:
 
 
 def _is_unpaid(status: int, body: str) -> bool:
-    return status in (400, 402, 429) and bool(re.search(r"quota|credit|billing", body))
+    return status == 402 or status in (400, 429) and bool(re.search("quota|credit|billing", body))
 
 
 def _wrong_address(service: str) -> tuple[str, str]:

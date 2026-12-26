@@ -13,6 +13,7 @@ for a tool whose main job is editing files.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -242,6 +243,100 @@ def test_a_helper_keeps_its_role_when_the_prompt_is_written_again(tmp_path, monk
     parent = QueryEngine(Client(), state, "qwen3:8b", config={}, stream=False)
     fork_subagent(parent, "Look around", role="You are the tester.")
     assert "You are the tester." in seen[0]
+
+
+@pytest.fixture()
+def helped(tmp_path, monkeypatch):
+    """Send a helper off from a chat with this state, and return what its model was asked."""
+    from cagentic.engine import QueryEngine
+    from cagentic.subagent import fork_subagent
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    def send(prepare=None, answers=("Done.",), **state) -> tuple[str, list[dict]]:
+        asked: list[dict] = []
+        left = list(answers)
+
+        class Client:
+            def chat(self, model=None, messages=(), tools=None, **_kwargs):
+                asked.append({"messages": list(messages), "tools": tools or []})
+                said = left.pop(0) if len(left) > 1 else left[0]
+                said = {"content": said} if isinstance(said, str) else said
+                return {"role": "assistant", "content": "", **said}
+
+        state = AppState(workspace=tmp_path, home=tmp_path, user_name="Sam", **state)
+        chat = QueryEngine(Client(), state, "qwen3:8b", config={}, stream=False)
+        if prepare:
+            prepare(chat)
+        return fork_subagent(chat, "Find the invoice"), asked
+
+    return send
+
+
+def test_a_helper_is_told_its_job_and_not_how_to_be_an_assistant(helped):
+    """It read the whole prompt of the chat first, with 58 tools: the assistant's character, when
+    to save memories and skills, what is switched off in Settings. 7,500 tokens, which took a
+    model on the processor over a minute, for a job of one line."""
+    _said, [asked] = helped()
+    system, job = asked["messages"]
+    assert job == {"role": "user", "content": "Find the invoice"}
+    for chatty in (
+        "sense of humor",
+        "Settings >",
+        "memory",
+        "skill",
+        "chatting with you",
+        "<plan>",
+    ):
+        assert chatty not in system["content"]
+    assert "Your answer goes back into that chat" in system["content"]
+    assert "You can look at things here, and change nothing." in system["content"]
+    assert "Working dir:" in system["content"] and "Sam" in system["content"]
+    assert len(system["content"]) + len(json.dumps(asked["tools"])) < 7_000
+
+
+def test_a_helper_knows_the_folder_the_project_and_the_effort(helped, tmp_path):
+    (tmp_path / "AGENTS.md").write_text("Invoices are in Ablage.\n" + "x\n" * 50_000, "utf-8")
+
+    def project(chat):
+        chat.project_system_prompt = "Amounts in euros."
+        chat.project_context = "The company is called Lindenhof."
+
+    system = helped(project, effort="high")[1][0]["messages"][0]["content"]
+    for known in ("Ablage", "Amounts in euros.", "Lindenhof", "EFFORT LEVEL: HIGH"):
+        assert known in system
+    assert len(system) < 12_000, "a long file must not be most of what it reads"
+    assert "Working on code:" not in system
+    assert "Working on code:" in helped(yolo=True)[1][0]["messages"][0]["content"]
+
+
+def test_a_helper_without_tool_calls_hears_what_its_tools_take(helped):
+    """Such a model gets no definitions, and the prompt named only the groups."""
+    _said, [asked] = helped(tools_enabled=False)
+    assert asked["tools"] == []
+    system = asked["messages"][0]["content"]
+    assert "- read_file(path, start_line?, end_line?): Read a file" in system
+    assert '<tool>{"name":"TOOL_NAME","arguments":{...}}</tool>' in system
+
+
+def test_a_helper_that_is_lost_comes_to_an_end_with_what_it_has(helped, monkeypatch):
+    """It could go on for the thousand steps of a chat, with a local model busy for all of them."""
+    monkeypatch.setattr("cagentic.subagent.MOST_STEPS", 5)
+    looks = [
+        {"tool_calls": [{"function": {"name": "list_dir", "arguments": {"path": f"{n}"}}}]}
+        for n in range(20)
+    ]
+    said, asked = helped(answers=[*looks[:4], "Not found in 0 to 3."])
+    assert said == "Not found in 0 to 3."
+    assert [m["content"] for m in asked[3]["messages"] if "last step" in m["content"]] == []
+    assert "This was your last step" in asked[4]["messages"][-1]["content"]
+
+    said, asked = helped(answers=looks)
+    assert len(asked) == 5
+    assert said == (
+        "ERROR: the helper ended without an answer: It took 5 steps, which is the limit, and was "
+        "not done."
+    )
 
 
 def test_a_long_project_file_leaves_room_for_the_chat(tmp_path):

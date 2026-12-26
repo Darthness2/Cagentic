@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -38,6 +39,7 @@ from cagentic import (
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
+from cagentic.tool_labels import GROUP_LABELS
 
 DAY = 24 * 3600
 
@@ -712,3 +714,14 @@ def test_a_github_token_from_the_environment_is_named_as_that(make_gateway, monk
     monkeypatch.setitem(os.environ, "GH_TOKEN", "from-the-shell-0123")
     said = make_gateway().connections()["github"]
     assert said["token"] and said["from_env"] and said["hint"] == "0123"
+
+
+def test_a_tool_that_a_sentence_sends_you_to_is_there_under_that_name():
+    """ "Goals and calendar" had become "Calendar and goals" in the list it told you to look in."""
+    page = "".join(
+        gateway_module._asset_text(name).replace(r"\u201c", "“").replace(r"\u201d", "”")
+        for name in ("index.html", "app.js")
+    )
+    named = re.findall(r"“([^”]+)”(?: is off)? under Tools", page)
+    assert len(named) == page.count("under Tools") >= 3
+    assert set(named) <= {label for label, _hint in GROUP_LABELS.values()}

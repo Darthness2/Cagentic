@@ -22,16 +22,19 @@ from __future__ import annotations
 
 import contextlib
 import socket
+import ssl
 import threading
 import time
 import weakref
 from collections.abc import Callable, Iterator
+from functools import lru_cache
 from typing import Any
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.util.ssl_ import create_urllib3_context
 
 
 class Call:
@@ -61,7 +64,8 @@ class Call:
         if self.ended:
             raise requests.ConnectionError("hung up")
         if self.adapter is None:
-            self.adapter = _Adapter(self)
+            checked = kwargs.get("verify") is not False  # see `trusted`
+            self.adapter = Trusting(self) if checked else _Adapter(self)
         return self.adapter.send(request, *args, **kwargs)
 
     def hang_up(self) -> None:
@@ -241,7 +245,33 @@ class _Adapter(HTTPAdapter):
         return manager
 
 
-class _Switch(HTTPAdapter):
+@lru_cache(maxsize=1)
+def trusted() -> Any:
+    """The certificates this computer trusts, to which `requests` adds its own list.
+
+    An antivirus program, a school or an office that reads https on its way adds its certificate
+    to the computer, and only there. Every browser takes it; here each page, and each message to a
+    cloud model, failed. Not for a request with `verify=False`: this one object serves them all.
+    """
+    context = create_urllib3_context()
+    with contextlib.suppress(ssl.SSLError):  # one damaged certificate in the store of Windows
+        context.load_default_certs()
+    return context
+
+
+class _Trusts(HTTPAdapter):
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+        super().init_poolmanager(*args, ssl_context=trusted(), **kwargs)
+
+    def proxy_manager_for(self, proxy: str, **kwargs: Any) -> Any:
+        return super().proxy_manager_for(proxy, ssl_context=trusted(), **kwargs)
+
+
+class Trusting(_Trusts, _Adapter):
+    """A call's adapter for requests whose certificates are checked, which is nearly all."""
+
+
+class _Switch(_Trusts):
     """Each request goes over its thread's call, or the ordinary way when there is none."""
 
     def send(self, request: Any, *args: Any, **kwargs: Any) -> requests.Response:

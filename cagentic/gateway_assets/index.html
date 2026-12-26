@@ -72,17 +72,17 @@
       <span class="brand-mark" aria-hidden="true"><svg class="ico"><use href="#i-mark"/></svg></span>
       <span><strong>Cagentic</strong><small>Local AI workspace</small></span>
     </div>
-    <button id="closeSessionsBtn" class="icon-btn" type="button" title="Hide the sidebar (Ctrl+B)" aria-label="Hide the sidebar"><svg class="ico" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
+    <button id="closeSessionsBtn" class="icon-btn" type="button" title="Hide the sidebar" data-keys="Mod B" aria-label="Hide the sidebar"><svg class="ico" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
   </div>
   <button id="sidebarNewChatBtn" class="sidebar-new-chat" type="button">
     <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
     <span>New chat</span>
-    <kbd id="newChatKbd">Ctrl Shift O</kbd>
+    <kbd data-keys="Mod Shift O">Ctrl Shift O</kbd>
   </button>
   <button id="sidebarSearchBtn" class="sidebar-new-chat" type="button" aria-haspopup="dialog">
     <svg class="ico" aria-hidden="true"><use href="#i-search"/></svg>
-    <span>Search chats</span>
-    <kbd><span class="mod-key">Ctrl</span> K</kbd>
+    <span>Search</span>
+    <kbd data-keys="Mod K">Ctrl K</kbd>
   </button>
   <div id="sessionList" class="session-list"></div>
   <div class="sidebar-foot">
@@ -95,9 +95,9 @@
       <svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg>
       <span>Settings</span>
     </button>
-    <div class="gateway-status" title="This gateway runs locally" role="status" aria-live="polite">
+    <div class="gateway-status" title="Cagentic is starting" role="status" aria-live="polite">
       <span id="gatewayStatusDot" class="gateway-status-dot loading" aria-hidden="true"></span>
-      <span id="gatewayStatusText">Connecting&#8230;</span>
+      <span id="gatewayStatusText">Starting&#8230;</span>
       <span class="gateway-version">v<span id="versionSpan">--</span></span>
     </div>
   </div>
@@ -112,7 +112,7 @@
        [bracket] framing were all HUD decoration rather than information. -->
   <header class="hud-header" aria-label="Conversation controls">
     <div class="hdr-left">
-      <button class="icon-btn hdr-icon" id="logsBtn" type="button" title="Show or hide the sidebar (Ctrl+B)" aria-label="Show or hide the sidebar" aria-controls="sessionsPanel" aria-expanded="false">
+      <button class="icon-btn hdr-icon" id="logsBtn" type="button" title="Show or hide the sidebar" data-keys="Mod B" aria-label="Show or hide the sidebar" aria-controls="sessionsPanel" aria-expanded="false">
         <svg class="ico" aria-hidden="true"><use href="#i-sidebar"/></svg>
       </button>
       <span class="wordmark"><span class="brand-mark mini" aria-hidden="true"><svg class="ico"><use href="#i-mark"/></svg></span>Cagentic</span>
@@ -129,6 +129,7 @@
             <input id="mmSearch" type="text" placeholder="Find a model" aria-label="Find a model" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="true" aria-controls="mmList" aria-autocomplete="list">
           </label>
           <div class="mm-strip hidden" data-ollama-off role="status"><span>Ollama isn’t running, so the models on this computer can’t answer.</span><button type="button" class="mm-mem" data-ollama-start>Start Ollama</button></div>
+          <div class="mm-strip hidden" id="mmOnly"><span>Only models that can see pictures</span><button type="button" class="mm-mem" data-mm-all>Show all</button></div>
           <div class="mm-list" id="mmList" role="listbox" aria-label="Models"></div>
           <button type="button" class="mm-pulls hidden" id="mmPulls" title="Show downloads"></button>
           <div class="mm-memory mem-total hidden" data-mem-total><span></span><button type="button" class="mm-mem is-in" data-mem-all>Unload all</button></div>
@@ -164,7 +165,7 @@
       </div>
       <span id="noticeStatus" class="sr-only" role="status" aria-live="polite"></span>
       <button class="hdr-free hidden" id="freeBadge" type="button" title="Cagentic changes files and runs commands without asking you. Click to have it ask again."><span class="hdr-free-dot" aria-hidden="true"></span><span>Acts without asking</span></button>
-      <button class="icon-btn hdr-icon" id="newMissionBtn" type="button" title="New chat (Ctrl+Shift+O)" aria-label="New chat">
+      <button class="icon-btn hdr-icon" id="newMissionBtn" type="button" title="New chat" data-keys="Mod Shift O" aria-label="New chat">
         <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
       </button>
       <div class="header-actions">
@@ -188,6 +189,13 @@
   <main class="main-area" id="mainContent" tabindex="-1">
     <div class="chat-stage">
       <div class="center-stack" id="centerStack">
+        <div id="findBar" class="find-bar hidden" role="search" aria-label="Find in this chat">
+          <input id="findInput" type="text" placeholder="Find in this chat" aria-label="Find in this chat" autocomplete="off" spellcheck="false">
+          <span id="findCount" class="find-count" role="status"></span>
+          <button id="findPrev" class="icon-btn sm" type="button" title="Previous match" data-keys="Shift Enter" aria-label="Previous match" disabled><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
+          <button id="findNext" class="icon-btn sm" type="button" title="Next match" data-keys="Enter" aria-label="Next match" disabled><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
+          <button id="findClose" class="icon-btn sm" type="button" title="Close" data-keys="Esc" aria-label="Close"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>
+        </div>
         <div id="log" class="chat-log" role="region" aria-label="Conversation"></div>
         <span id="responseStatus" class="sr-only" role="status" aria-live="polite"></span>
         <button id="jumpBtn" class="jump-btn hidden" type="button" title="Jump to latest" aria-label="Jump to latest message">
@@ -199,11 +207,16 @@
   </main>
 
   <section class="cmd-area" aria-label="Message composer">
+    <div id="besideBox" class="queue hidden" role="group" aria-labelledby="besideHead">
+      <p id="besideHead" class="queue-head">In the background</p>
+      <ul id="besideList" class="queue-list"></ul>
+    </div>
     <div id="queueBox" class="queue hidden" role="group" aria-labelledby="queueHead">
       <p id="queueHead" class="queue-head"></p>
       <ul id="queueList" class="queue-list"></ul>
     </div>
     <div id="attachBar" class="attach-bar hidden"></div>
+    <p id="attachNote" class="attach-note hidden" role="status"><span></span> <button type="button" class="j-link">Choose one that can</button></p>
     <div class="cmd-box" id="cmdBox">
       <div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="Commands"></div>
       <button id="attachBtn" class="icon-action" type="button" title="Attach files (or drag & drop / paste)" aria-label="Attach files">
@@ -212,16 +225,17 @@
       <input id="fileInput" type="file" multiple hidden />
       <label class="sr-only" for="input">Message Cagentic</label>
       <textarea id="input" rows="1" placeholder="Ask Cagentic&#8230;" aria-controls="slashMenu" aria-autocomplete="list"></textarea>
-      <button id="micBtn" class="icon-action" type="button" title="Voice input (Ctrl+M)" aria-label="Voice input">
+      <button id="micBtn" class="icon-action" type="button" title="Voice input" data-keys="Mod M" aria-label="Voice input">
         <svg class="ico" aria-hidden="true"><use href="#i-mic"/></svg>
+      </button>
+      <!-- Before Send, which keeps its place when both are there: while you type during a reply. -->
+      <button id="stopBtn" class="exec-btn stop-btn hidden" type="button" title="Stop (Esc)" aria-label="Stop">
+        <svg class="ico" aria-hidden="true"><use href="#i-stop"/></svg>
+        <span class="exec-label">Stop</span>
       </button>
       <button id="send" class="exec-btn" type="button" title="Send (Enter)" aria-label="Send message">
         <svg class="ico" aria-hidden="true"><use href="#i-send"/></svg>
         <span class="exec-label">Send</span>
-      </button>
-      <button id="stopBtn" class="exec-btn stop-btn hidden" type="button" title="Stop generating (Esc)" aria-label="Stop generating">
-        <svg class="ico" aria-hidden="true"><use href="#i-stop"/></svg>
-        <span class="exec-label">Stop</span>
       </button>
     </div>
     <div id="starterPrompts" class="starter-prompts hidden" role="group" aria-labelledby="starterPromptsTitle">
@@ -323,7 +337,7 @@
               <div class="st-label"><span id="lblSendKey">Send messages with</span><small id="stSendHint"></small></div>
               <div class="seg" role="radiogroup" aria-labelledby="lblSendKey" data-pref="sendKey">
                 <button type="button" role="radio" data-value="enter">Enter</button>
-                <button type="button" role="radio" data-value="mod"><span class="mod-key">Ctrl</span>+Enter</button>
+                <button type="button" role="radio" data-value="mod"><span data-keys="Mod Enter">Ctrl Enter</span></button>
               </div>
             </div>
             <div class="st-row">
@@ -424,10 +438,9 @@
           <div class="st-block">
             <label class="st-block-label" for="setSysPrompt">Custom instructions</label>
             <p class="st-block-hint">Anything Cagentic should know or do in every chat: what you work on, how you like answers, what to avoid.</p>
-            <textarea id="setSysPrompt" class="st-textarea" rows="8" maxlength="8000" placeholder="For example: I'm a student learning Python. Explain things step by step and show short examples." data-setting="system_prompt"></textarea>
-            <div class="st-block-foot"><span id="sysPromptCount" class="st-count"></span></div>
+            <textarea id="setSysPrompt" class="st-textarea" rows="4" maxlength="8000" placeholder="For example: I'm a student learning Python. Explain things step by step and show short examples." data-setting="system_prompt"></textarea>
+            <div class="st-block-foot"><span class="st-note">A project can add its own on top of these, from its menu in the sidebar.</span><span id="sysPromptCount" class="st-count"></span></div>
           </div>
-          <p class="st-note">A project can add its own instructions on top of these from its menu in the sidebar.</p>
 
           <div class="st-section-head"><h4>Memory</h4></div>
           <div class="st-group">
@@ -457,7 +470,7 @@
         <section class="st-pane" id="stPane-models" role="tabpanel" aria-labelledby="stTab-models" data-pane="models" hidden>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><label for="setModel">Default model</label><small>Used for new chats. Switch any chat from the model menu.</small></div>
+              <div class="st-label"><label for="setModel">Default model</label><small>New chats start with it. Picking another one in the model menu changes this too.</small></div>
               <select id="setModel" class="st-select" data-setting="default_model"></select>
             </div>
             <div class="st-row">
@@ -610,7 +623,7 @@
                 </div>
                 <div class="st-row">
                   <div class="st-label"><label for="tn-num_batch">Batch size</label><small>How much of your message is read at once. Higher reads long chats faster and uses more memory.</small></div>
-                  <input id="tn-num_batch" class="st-input narrow" type="number" inputmode="numeric" min="1" max="16384" step="1" placeholder="Auto" autocomplete="off" data-tune="num_batch" />
+                  <input id="tn-num_batch" class="st-input narrow" type="number" inputmode="numeric" min="2" max="16384" step="1" placeholder="Auto" autocomplete="off" data-tune="num_batch" />
                 </div>
                 <div class="st-row">
                   <div class="st-label"><label for="tn-use_mmap">Memory-map the model file</label><small>On starts faster. Off can help when memory is tight or the disk is slow.</small></div>
@@ -816,7 +829,6 @@
               <svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg>
             </a>
           </div>
-          <p class="st-note">Set in Geist and Geist Mono, used under the SIL Open Font License.</p>
         </section>
 
       </div>
@@ -873,8 +885,8 @@
   <div class="modal-card pal-card">
     <div class="pal-search">
       <svg class="ico" aria-hidden="true"><use href="#i-search"/></svg>
-      <label class="sr-only" for="paletteInput">Search chats, models and actions</label>
-      <input id="paletteInput" type="text" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" placeholder="Search chats, models and actions" autocomplete="off" spellcheck="false" />
+      <label class="sr-only" for="paletteInput">Search chats, projects and settings</label>
+      <input id="paletteInput" type="text" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" placeholder="Search chats, projects and settings" autocomplete="off" spellcheck="false" />
       <kbd>Esc</kbd>
     </div>
     <div id="paletteList" class="pal-list" role="listbox" aria-label="Results"></div>
@@ -899,22 +911,10 @@
   </div>
 </div>
 
-<!-- Rename modal -->
-<div id="renameModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="renameTitle">
-  <div class="modal-card md">
-    <div class="modal-head">
-      <span class="modal-title" id="renameTitle">Rename</span>
-      <button id="renameClose" class="icon-btn" type="button" aria-label="Close rename dialog"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
-    </div>
-    <div class="modal-body">
-      <label class="sr-only" for="renameInput">New name</label>
-      <input id="renameInput" type="text" class="modal-input" autocomplete="off" />
-    </div>
-    <div class="modal-foot">
-      <button id="renameCancel" class="btn-ghost" type="button">Cancel</button>
-      <button id="renameOk" class="btn-primary" type="button">Rename</button>
-    </div>
-  </div>
+<!-- A photo, large -->
+<div id="pictureModal" class="modal picture-modal hidden" role="dialog" aria-modal="true" aria-label="Picture">
+  <img alt="" />
+  <button class="icon-btn" type="button" title="Close (Esc)" aria-label="Close"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
 </div>
 
 <!-- New project modal -->
@@ -926,8 +926,9 @@
     </div>
     <div class="modal-body">
       <label class="sr-only" for="newProjectInput">Project name</label>
-      <input id="newProjectInput" type="text" placeholder="Project name" class="modal-input" autocomplete="off" aria-describedby="newProjectWhat" />
+      <input id="newProjectInput" type="text" placeholder="Project name" class="modal-input" autocomplete="off" aria-describedby="newProjectWhat newProjectWrong" />
       <p id="newProjectWhat" class="field-hint">Keeps chats on one subject together. In its settings you can give all of them the same instructions and background.</p>
+      <p id="newProjectWrong" class="field-hint bad" role="alert" hidden></p>
     </div>
     <div class="modal-foot">
       <button id="newProjectCancel" class="btn-ghost" type="button">Cancel</button>

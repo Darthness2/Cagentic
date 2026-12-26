@@ -385,8 +385,8 @@ def learn(
     return changed
 
 
-def noticed_since(moment: float) -> list[str]:
-    """What was kept of the chats since then without being asked to, the newest first."""
+def noticed() -> list[tuple[float, str]]:
+    """What was kept of the chats without being asked to, the newest first: when, and what."""
     from . import memory as _memory
     from . import skills as _skills
 
@@ -396,7 +396,7 @@ def noticed_since(moment: float) -> list[str]:
         if skill.source == "noticed":
             with contextlib.suppress(OSError):
                 kept.append((skill.path.stat().st_mtime, f"how to do '{skill.name}'"))
-    return [text for at, text in sorted(kept, reverse=True) if at > moment]
+    return sorted(kept, reverse=True)
 
 
 def kept_by(done: dict) -> Any:

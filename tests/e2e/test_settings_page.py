@@ -155,7 +155,7 @@ def test_a_tab_from_before_a_restart_says_to_reload(gw, pg):
 def test_a_page_that_can_not_open_says_why_and_how_to_go_on(gw, pg, monkeypatch):
     # "Could not open the workspace. Check that the local gateway is running" was all of it, and
     # after a restart of the app "Try again" went on failing for as long as it was pressed.
-    def full():
+    def full(*_shown):
         raise gateway_module._Refused(500, "Your disk is full.")
 
     with monkeypatch.context() as patch:
@@ -214,7 +214,9 @@ def test_what_a_switch_says_is_what_happens(gw, pg):
     until(lambda: pg.is_disabled("#setDesktopNotifications"))
     # No voices on the device: the sample said nothing and gave no reason.
     pg.click("#stTab-voice")
-    pg.evaluate("voices=[]; loadVoices=()=>{}")
+    # The browser tells of its voices when it has got round to them, in the middle of this on a slow
+    # computer, and the page then takes its list (an empty one here) for the one below.
+    pg.evaluate("voices=[]; speechSynthesis.onvoiceschanged=null; loadVoices=()=>{}")
     pg.click("#stVoiceTest")
     pg.wait_for_selector("#settingsStatus.error:has-text('no voices')", timeout=5000)
     # Every voice can be picked, not only the English ones.
@@ -255,7 +257,7 @@ def test_tuning_shows_four_settings_and_keeps_the_rest_folded(gw, pg):
 
 def test_a_notice_stays_for_the_pointer_and_goes_with_a_click(pg):
     notice = pg.locator("#appToast")
-    pg.evaluate("toast('The chat couldn\u2019t be copied.',true)")
+    pg.evaluate("toast('Couldn\u2019t copy the chat.',true)")
     sync_api.expect(notice).to_have_class("mb-toast app-toast err show")
     notice.click()
     sync_api.expect(notice).to_have_class("mb-toast app-toast err")
@@ -299,7 +301,9 @@ def test_the_title_and_the_model_share_the_header_at_every_width(pg):
 def test_the_memory_list_talks_to_the_person_it_is_about(gw, pg):
     memory.remember("Sam drinks tea")
     pg.evaluate("openSettings('personalization')")
-    pg.wait_for_selector("#stMemList:has-text('About you')", timeout=5000)
+    pg.wait_for_selector("#stMemList:has-text('Sam drinks tea')", timeout=5000)
+    # Under it, only what is out of the ordinary is said. "user, told" is how it is filed.
+    assert pg.inner_text("#stMemList .st-mem-text").strip() == "Sam drinks tea"
     # Finding is for a long list. The box was marked hidden and drawn anyway.
     assert not pg.is_visible("#stMemFilter")
     for n in range(7):
@@ -551,7 +555,7 @@ def test_every_change_says_saved(pg):
         assert saved(), click
     pg.click("#stTab-general")
     assert pg.inner_text("#stSendHint") == "Enter starts a new line."
-    assert pg.evaluate("sendBtn.title") in ("Send (Ctrl+Enter)", "Send (\u2318Enter)")
+    assert pg.evaluate("sendBtn.title") in ("Send (Ctrl Enter)", "Send (\u2318 Enter)")
 
 
 class Local:
@@ -678,6 +682,18 @@ def test_tuning_says_how_the_model_is_loaded_now(gw, pg):
     )
     local.loaded(cpu_percent=100)
     assert "runs on the processor alone" in local.says()
+    # Who asked for that in Tuning read that the graphics card is too small, and that a shorter
+    # context would help.
+    pg.evaluate("state.settings.tuning.num_gpu=10")
+    local.loaded(cpu_percent=60)
+    assert (
+        "60% of it runs on the processor, because \u201cLayers on the graphics card\u201d is 10"
+        in (local.says())
+    )
+    assert "too small" not in local.says() and "shorter context" not in local.says()
+    pg.evaluate("state.settings.tuning.num_gpu=null")
+    local.loaded(cpu_percent=60)
+    assert "too small for all of it" in local.says() and "shorter context" in local.says()
     local.loaded(state="loading", waits_for="")
     assert local.says() == "Loading into memory\u2026"
     local.rows, local.ollama = [], "stopped"
@@ -791,8 +807,195 @@ def test_a_provider_row_says_what_is_known_about_its_key(gw, pg, monkeypatch):
     known["http://localhost:1234/v1"] = providers.Cloud("works", models=lm_studio)
     pg.fill("#setOpenaiBase", "localhost:1234/v1")
     row.locator("[data-act=save-base]").click()
-    until(lambda: says.inner_text() == "Connected \u00b7 2 models")
+    until(lambda: says.inner_text() == "Connected to localhost:1234 \u00b7 2 models")
     assert asked == [("", "http://localhost:1234/v1")] and problem.inner_text() == ""
     assert not row.locator("[data-act=remove-key]").is_visible()
     # Switched off while it is checked, the button dropped the keyboard on the way.
     assert pg.evaluate("document.activeElement.dataset.act") == "save-base"
+
+
+def test_a_service_of_ones_own_is_called_by_its_name_everywhere(gw, pg, monkeypatch):
+    # LM Studio's address stood under "OpenAI", so the header, the menu and Tuning all said that
+    # what is written to it goes to OpenAI.
+    from cagentic import providers
+
+    known = {
+        "http://localhost:1234/v1": providers.Cloud("works", models=("openai:qwen/qwen3-8b",)),
+        providers.OPENAI_URL: providers.Cloud("works", models=("openai:gpt-5.6",)),
+    }
+    monkeypatch.setattr(providers, "_CLOUDS", {})
+    monkeypatch.setattr(providers, "_ask_cloud", lambda _client, _provider, base: known[base])
+    header, expect = pg.locator("#modelSwitch"), sync_api.expect
+    for change, spec, name, place, cloud, tuning in (
+        (
+            {"openai_base_url": "localhost:1234/v1"},
+            "openai:qwen/qwen3-8b",
+            "Qwen3 8B",
+            "localhost:1234",
+            "Use ChatGPT or Claude",
+            "This one runs at localhost:1234, which has settings of its own.",
+        ),
+        (
+            {"openai_base_url": "", "openai_api_key": "sk-mine-0123456789"},
+            "openai:gpt-5.6",
+            "GPT-5.6",
+            "OpenAI",
+            "Cloud models",
+            "This is a cloud model.",
+        ),
+    ):
+        gw.update_settings(change)
+        assert "error" not in gw.set_model(spec)
+        pg.reload()
+        until(lambda: pg.evaluate("state.bootReady"))
+        expect(header).to_contain_text(name)
+        assert place in header.get_attribute("title")
+        header.click()
+        expect(pg.locator(".mm-group", has_text=place)).to_have_count(1)
+        expect(pg.locator("#mmProviders")).to_have_text(cloud)
+        pg.keyboard.press("Escape")
+        pg.evaluate("openSettings('tuning')")
+        until(lambda: pg.inner_text("#tnLoaded").startswith(tuning))
+        # And which of two models with one name is the default, when one of them is a service's.
+        pg.evaluate("openSettings('models')")
+        groups = "[...document.querySelectorAll('#setModel optgroup')].map(g=>g.label)"
+        until(lambda: place in pg.evaluate(groups) or pg.evaluate(groups) == [])
+        pg.evaluate("closeSettings()")
+
+
+def test_a_number_in_tuning_changes_only_by_what_is_typed(gw, pg):
+    # Whoever clicked into a box and then scrolled on with the mouse over it changed it on the way:
+    # an empty "Longest reply" became 1, so that every reply ended after one word, and an empty
+    # context length became 1,024. Both said "Saved".
+    Local(pg)
+    pg.set_viewport_size({"width": 1100, "height": 600})
+    pg.evaluate("openSettings('tuning')")
+    pg.click("#tnMore > summary")
+    body = pg.locator("#stBody")
+
+    def saved(name):
+        return gw.get_settings()["tuning"][name]
+
+    for name in ("num_ctx", "num_predict", "min_p"):
+        box = pg.locator(f"#tn-{name}")
+        box.click()
+        box.hover()
+        before = body.evaluate("e=>e.scrollTop")
+        pg.mouse.wheel(0, 60)
+        until(lambda b=before: body.evaluate("e=>e.scrollTop") > b)  # the page moves instead
+        assert box.input_value() == "" and saved(name) in (None, -1)
+        assert pg.evaluate("document.activeElement.id") == f"tn-{name}"
+        pg.keyboard.press("ArrowUp")  # by the browser's rule: the lowest number, and Min P 1
+        assert box.input_value() == ""
+        pg.keyboard.type("1")  # and one can still type
+        assert box.input_value() == "1"
+        pg.keyboard.press("Backspace")
+    port = pg.locator("#setGwPort")
+    pg.evaluate("openSettings('general'); $('#setGwPort').closest('details').open=true")
+    port.click()
+    was = port.input_value()
+    pg.mouse.wheel(0, 60)
+    pg.wait_for_timeout(100)
+    assert port.input_value() == was
+
+
+def test_a_comma_is_a_decimal_point_in_tuning(gw, pg):
+    # The box dropped it without a word: "0,1" was saved as 1, and "0,05" was refused as 5.
+    Local(pg)
+    pg.evaluate("openSettings('tuning')")
+    pg.click("#tnMore > summary")
+    for name, typed, value in (
+        ("min_p", "0,05", 0.05),
+        ("repeat_penalty", "1,1", 1.1),
+        ("presence_penalty", "-0,5", -0.5),
+        ("num_ctx", "16,384", 16384),  # there it can only stand between thousands
+    ):
+        pg.click(f"#tn-{name}")
+        pg.keyboard.type(typed)
+        pg.keyboard.press("Tab")
+        until(lambda n=name, v=value: gw.get_settings()["tuning"][n] == v)
+    # Pasted as well, in place of what is there.
+    pg.evaluate("openSettings('general')")
+    pg.fill("#setName", " 0,9")
+    pg.keyboard.press("ControlOrMeta+A")
+    pg.keyboard.press("ControlOrMeta+C")
+    pg.evaluate("openSettings('tuning')")
+    pg.fill("#tn-top_p", "0.5")
+    pg.keyboard.press("ControlOrMeta+A")
+    pg.keyboard.press("ControlOrMeta+V")
+    pg.keyboard.press("Tab")
+    until(lambda: gw.get_settings()["tuning"]["top_p"] == 0.9)
+
+
+def test_a_number_that_is_too_large_is_told_the_limit(gw, pg):
+    # "Enter a whole number, 1,024 or more" was the answer to 99,999,999,999.
+    Local(pg)
+    pg.evaluate("openSettings('tuning')")
+    pg.fill("#tn-num_ctx", "99999999999")
+    pg.press("#tn-num_ctx", "Tab")
+    until(lambda: "from 1,024 to 10,485,760" in pg.inner_text(".st-field-error"))
+    pg.fill("#tn-num_ctx", "12")
+    pg.press("#tn-num_ctx", "Tab")
+    until(lambda: "1,024 or more" in pg.inner_text(".st-field-error"))
+
+
+def test_the_context_meter_comes_back_with_a_model(gw, pg):
+    # The last model was deleted and another one chosen: the meter of the open chat stayed away
+    # until the next reply, because it asked while there was none yet.
+    send(pg, "hello")
+    meter = pg.locator("#tokenStats")
+    until(lambda: not pg.evaluate("state.busy") and meter.is_visible())
+    pg.evaluate("adoptModel('')")
+    until(lambda: not meter.is_visible())  # nothing reads this chat now, so there is no share of it
+    pg.evaluate("adoptModel('test-model')")
+    until(meter.is_visible)
+
+
+def test_a_double_click_on_save_saves_a_key_once(gw, pg, monkeypatch):
+    # Whoever replaced a key with a double click read "Paste the key first." in red: it had been
+    # saved and its box emptied before the second click came. (The first key puts "Remove" under the
+    # pointer, and `_firstPress` keeps that click from it.)
+    from cagentic import providers
+
+    works = providers.Cloud("works", models=("anthropic:claude-opus-5-6",))
+    monkeypatch.setattr(providers, "_CLOUDS", {})
+    monkeypatch.setattr(providers, "_ask_cloud", lambda *_a: works)
+    pg.evaluate("openSettings('models')")
+    status = pg.locator("#settingsStatus")
+    for key in ("sk-ant-0123456789abcdef", "sk-ant-9876543210fedcba"):
+        pg.fill("#setAnthropicKey", key)
+        button = pg.locator("[data-provider=anthropic] [data-act=save-key]")
+        button.scroll_into_view_if_needed()
+        box = button.bounding_box()
+        pg.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        pg.mouse.down()
+        pg.mouse.up()
+        until(lambda k=key: gw.get_settings()["providers"]["anthropic"]["key_hint"] == k[-4:])
+        until(lambda: status.inner_text() == "Key saved")
+        pg.mouse.down(click_count=2)
+        pg.mouse.up(click_count=2)
+        pg.wait_for_timeout(400)
+        assert status.inner_text() == "Key saved"
+        assert gw.get_settings()["providers"]["anthropic"]["key_hint"] == key[-4:]
+        pg.evaluate("stStatus('')")
+
+
+def test_a_service_chosen_in_another_window_is_named_in_this_one(gw, pg, monkeypatch):
+    # The menu had it right, and the header went on saying that messages are sent to OpenAI: the
+    # settings of a page were only asked for again when somebody opened them.
+    from cagentic import providers
+
+    model = "openai:qwen/qwen3-8b"
+    monkeypatch.setattr(providers, "_CLOUDS", {})
+    monkeypatch.setattr(
+        providers, "_ask_cloud", lambda *_a: providers.Cloud("works", models=(model,))
+    )
+    gw.update_settings({"openai_api_key": "sk-mine-0123456789"})
+    assert "error" not in gw.set_model(model)
+    pg.reload()
+    until(lambda: pg.evaluate("state.bootReady&&!!mm.catalog"))
+    header = pg.locator("#modelSwitch")
+    assert "OpenAI\u2019s servers" in header.get_attribute("title")
+    gw.update_settings({"openai_base_url": "localhost:1234/v1"})  # what the other window did
+    pg.evaluate("loadModelCatalog()")  # as when this one gets the focus
+    until(lambda: "runs at localhost:1234" in header.get_attribute("title"))

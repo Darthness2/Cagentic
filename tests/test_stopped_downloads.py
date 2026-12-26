@@ -6,10 +6,12 @@ stopped the half model doesnt stay on the pc".
 
 import json
 import os
+import shutil
 import socket
 import sqlite3
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -204,6 +206,30 @@ def test_a_registry_that_stays_silent_is_asked_again(blobs, monkeypatch):
     mute.server.close()
 
 
+def test_try_now_opens_a_new_line_when_the_old_one_is_dead(blobs, monkeypatch):
+    # "No data is coming in. Still trying…" has a "Try now", which ended the wait between two tries.
+    # On a silent line there is no such wait, so the button did nothing until Ollama gave up on it.
+    mute = _Mute()
+    ollama = _Silent(blobs)
+    ollama.pull_stream = OllamaClient(mute.host).pull_stream
+    monkeypatch.setattr(model_hub.PullManager, "QUIET", 1)
+    monkeypatch.setattr(model_hub.pull_progress, "_BREATH", 0.5)
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+    monkeypatch.delenv("http_proxy", raising=False)
+    manager = _manager(ollama)
+    manager._delays = (60.0,)
+    manager.start(MODEL)
+    conn = mute.asked()
+    manager.start(MODEL)  # the same press while all is well: a second click on Download
+    assert not manager._runs[model_hub.pull_key(MODEL)].call.ended
+    _until(lambda: manager.list()[0]["waiting"])
+    manager.start(MODEL)
+    assert mute.hung_up(conn)
+    mute.asked().close()  # at once, not a minute later
+    manager.cancel(MODEL)
+    mute.server.close()
+
+
 def test_cancelling_removes_the_half_model_and_says_so(blobs):
     ollama = _Ollama(blobs)
     manager = _manager(ollama)
@@ -262,6 +288,25 @@ def test_cancelling_an_update_too_late_keeps_the_model_and_says_it_is_there(blob
     row = manager.list()[0]
     assert "already finished" in row["status"] and not row["can_retry"]
     assert "xbig:latest" in ollama.installed and "a" in _names(blobs)
+
+
+@pytest.mark.parametrize("last_byte_is_in", [False, True])
+def test_cancelling_deletes_nothing_from_an_ollama_it_was_not_for(blobs, last_byte_is_in):
+    # The address was changed in the settings while it ran, to another computer that has the model.
+    # Cancel looked there whether the model had been installed after all, and deleted that one.
+    here = (_Finishing if last_byte_is_in else _Silent)(blobs)
+    there = _Finishing(blobs, installed=["xbig:latest"])
+    there.host = "http://192.168.1.9:11434"
+    manager = _manager(here, plan=None if last_byte_is_in else lambda _name: PLAN)
+    manager.start("xbig")
+    assert here.started.wait(5)
+    manager._client_factory = lambda: there
+    manager.cancel("xbig")
+    if last_byte_is_in:
+        here.go_on.set()
+    _until(lambda: "Nothing was kept" in manager.list()[0]["status"])
+    assert there.installed == ["xbig:latest"] and _names(blobs) == ["b"]
+    assert not last_byte_is_in or here.installed == []
 
 
 def test_cancelling_before_ollama_has_named_a_file_still_removes_everything(blobs):
@@ -780,6 +825,92 @@ def test_an_ollama_on_another_computer_is_left_alone(blobs):
     time.sleep(0.2)
     assert manager.list()[0]["status"] == "Cancelled"  # no claim about its files
     assert len(_names(blobs)) == 3
+
+
+@pytest.mark.parametrize("where", ["in a container", "of a service"])
+def test_what_stays_in_a_folder_out_of_reach_is_not_called_gone(
+    blobs, monkeypatch, tmp_path, where
+):
+    # In Docker or WSL, Ollama answers at localhost all the same. The folder in the person's own
+    # home was looked through instead, another Ollama's, and "Nothing was kept" said about that.
+    # A Linux service's can be read and not changed: "removes them later", and it never could.
+    folder = tmp_path / "far away" / "blobs"
+    folder.mkdir(parents=True)
+    ollama = _Ollama(folder)
+    monkeypatch.setattr(pull_cleanup.pull_repair, "_model_dirs", lambda: [blobs.parent])
+    if where == "of a service":
+        allowed = os.access
+        monkeypatch.setattr(os, "access", lambda p, *a: Path(p) != folder and allowed(p, *a))
+    else:
+        monkeypatch.setattr(ollama, "models_folder", lambda: tmp_path / "root" / "models")
+    _half(folder, NEW)
+
+    def pull_stream(_model):
+        while True:
+            yield {"status": "pulling", "digest": f"sha256:{NEW}", "total": 9, "completed": 4}
+            time.sleep(0.005)
+
+    monkeypatch.setattr(ollama, "pull_stream", pull_stream)
+    manager = _manager(ollama)
+    manager.start(MODEL)
+    _until(lambda: manager.list()[0]["completed"] == 4)
+    manager.cancel(MODEL)
+    _until(lambda: manager.over(MODEL))
+    assert manager.list()[0]["status"] == (
+        "Cancelled. Ollama keeps what had arrived, in a folder that Cagentic can't change."
+    )
+    assert _names(blobs) == ["b"] and storage.list_values("unfinished_downloads") == []
+
+
+def test_a_model_that_is_whole_in_the_folder_from_before_can_be_cancelled(
+    blobs, monkeypatch, tmp_path
+):
+    # The models were moved to another drive and the old folder is still there. The model in it
+    # passed for one that Ollama has, so its half files on the new drive belonged to nobody.
+    old = tmp_path / "before" / "blobs"
+    old.mkdir(parents=True)
+    (old / f"sha256-{NEW}").write_bytes(b"whole")
+    monkeypatch.setattr(pull_cleanup.pull_repair, "_model_dirs", lambda: [old.parent])
+    ollama = _Ollama(blobs)
+    manager = _manager(ollama)
+    manager.start(MODEL)
+    assert ollama.started.wait(5)
+    manager.cancel(MODEL)
+    _until(lambda: manager.over(MODEL))
+    assert manager.list()[0]["status"] == "Cancelled. Nothing was kept."
+    assert _names(blobs) == ["b"] and (old / f"sha256-{NEW}").exists()
+
+
+def test_a_refused_model_s_file_is_left_to_a_download_that_still_writes_it(blobs):
+    # Ollama refused the model, which clears its file (`split_models._drop_refused`). Another
+    # download, of a terminal say, may be fetching the very same one.
+    _half(blobs, NEW)
+    pull_cleanup.drop(blobs, NEW)
+    assert _names(blobs) == ["a-partial", "a-partial-0", "b"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a link needs a right of its own there")
+@pytest.mark.parametrize("linked", ["manifests", "library"])
+def test_an_installed_model_s_file_stays_when_a_folder_is_a_link(blobs, tmp_path, linked):
+    # Half of the store moved to another drive and linked back. Its lists weren't read then, and a
+    # file that no list named was deleted, with a model that runs from it.
+    real = tmp_path / "other drive"
+    lists = real if linked == "manifests" else real / "library"
+    lists.mkdir(parents=True)
+    model = (lists / "library" if linked == "manifests" else lists) / "qwen3"
+    model.mkdir(parents=True)
+    (model / "8b").write_text(json.dumps({"layers": [{"digest": f"sha256:{NEW}"}]}))
+    (real / "round").symlink_to(blobs.parent, target_is_directory=True)  # and one in a circle
+    manifests = blobs.parent / "manifests"
+    if linked == "manifests":
+        shutil.rmtree(manifests, ignore_errors=True)
+        manifests.symlink_to(real, target_is_directory=True)
+    else:
+        manifests.mkdir(exist_ok=True)
+        (manifests / "library").symlink_to(lists, target_is_directory=True)
+    (blobs / f"sha256-{NEW}").write_bytes(b"whole")
+    pull_cleanup.drop(blobs, NEW)
+    assert (blobs / f"sha256-{NEW}").exists()
 
 
 def test_the_models_folder_is_known_before_the_first_model_is_installed(monkeypatch):

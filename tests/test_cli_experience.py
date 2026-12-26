@@ -6,13 +6,14 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import click
 import pytest
 
-from cagentic import cli, command_utils, notes
+from cagentic import cli, command_utils, github, notes
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.browser import BrowserBridge
@@ -215,6 +216,9 @@ def test_the_terminal_says_what_was_noticed_and_takes_back_what_was_kept(
 
     lines = ("/cost", "/memory undo", "/memory undo", "/memory undo", "/memory undo", "/quit")
     monkeypatch.setattr(cli, "Prompt", lambda: _Away(*lines))
+    # The clock of Windows ticks every 16 ms, so all of it can happen at one time.
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
     assert cli.repl(agent, {}) == 0
     out = capsys.readouterr().out
     assert out.count("noticed in your chats: Sam studies physics") == 1
@@ -1225,8 +1229,8 @@ def test_gateway_model_switch_restores_per_model_tool_capability(tmp_path, monke
     monkeypatch.setattr(gateway_module, "_build_client", lambda *_args: _NullClient())
 
     assert gateway._activate_model("openai:gpt.5") is None
-    assert gateway.agent.state.active_model_spec == "openai:gpt.5"
-    assert gateway.agent.state.tools_enabled is False
+    assert gateway.engine.state.active_model_spec == "openai:gpt.5"
+    assert gateway.engine.state.tools_enabled is False
 
 
 def test_show_widget_emits_a_widget_event_to_the_web_ui(tmp_path, monkeypatch):
@@ -1739,6 +1743,8 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
     (tmp_path / "AGENTS.md").write_text("# already here\n", encoding="utf-8")
 
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    # /whoami sends the token of whoever runs the tests to GitHub.
+    monkeypatch.setattr(github, "_request", lambda *_a, **_k: (200, {"login": "somebody"}))
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
     monkeypatch.setattr(cli.config, "save", lambda _cfg: None)
     monkeypatch.setattr(cli.sessions, "save", lambda _session, **_: None)

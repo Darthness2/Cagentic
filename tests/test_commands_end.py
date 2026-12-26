@@ -266,7 +266,7 @@ def test_nothing_started_in_the_background_outlives_the_app(tmp_path: Path) -> N
     _until(ctx, _job(ctx, "echo $$ > pid; echo ready on $((3000 + 1)); sleep 60"), "on 3001")
     ctx.background.close()
     assert _gone(int((tmp_path / "pid").read_text()))
-    assert [job.status for job in ctx.background.list()] == ["cancelled"], "still in the list"
+    assert [job.status for job in ctx.background.list()] == ["closed"], "still in the list"
 
 
 @POSIX

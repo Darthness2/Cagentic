@@ -22,6 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 from cagentic import hang_up, web, web_text
 from cagentic.tools import ToolContext, t_web_fetch
@@ -569,19 +570,24 @@ def test_a_certificate_that_the_computer_trusts_is_trusted(tmp_path: Path, monke
     bundle = tmp_path / "computer.pem"
     bundle.write_text(_ANTIVIRUS, encoding="ascii")
     monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
-    web._trusted.cache_clear()
+    hang_up.trusted.cache_clear()
     try:
-        names = [dict(part[0] for part in c["subject"]) for c in web._trusted().get_ca_certs()]
+        names = [dict(part[0] for part in c["subject"]) for c in hang_up.trusted().get_ca_certs()]
         assert {"commonName": "secure.test"} in names
         with web._within(5, verify=True) as (_, call):
             assert call.adapter is not None
             used = call.adapter.poolmanager.connection_pool_kw["ssl_context"]
             through = call.adapter.proxy_manager_for("http://proxy.test:8080")
-        assert used is web._trusted()
-        assert through.connection_pool_kw["ssl_context"] is web._trusted()
+        assert used is hang_up.trusted()
+        assert through.connection_pool_kw["ssl_context"] is hang_up.trusted()
         assert used.check_hostname and used.verify_mode.name == "CERT_REQUIRED"
-        # Switched off by the person, it must not come back through this door.
-        with web._within(5, verify=False) as (_, call):
+        # Switched off by the person, it must not come back through this door. Nor may it be
+        # switched off for the others: they all use this one object.
+        with web._within(5, verify=False) as (session, call):
             assert call.adapter is None
+            with pytest.raises(requests.ConnectionError):
+                session.get("https://127.0.0.1:9", verify=False)
+            assert "ssl_context" not in call.adapter.poolmanager.connection_pool_kw
+        assert hang_up.trusted().verify_mode.name == "CERT_REQUIRED"
     finally:
-        web._trusted.cache_clear()
+        hang_up.trusted.cache_clear()

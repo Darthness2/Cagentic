@@ -146,13 +146,23 @@ front end is a renderer of that stream:
 Adding an event kind means touching `EventKind`, `agent.render_event`, and the
 gateway's SSE mapping together.
 
+A reply belongs to the gateway, not to the page that asked for it. The turn runs on a thread of its
+own and writes to a `replies.Reply`; pages read that from any event on (`/api/chat/events`), so a
+reload, a second window or another chat never ends it. Every chat in memory is a `gateway._Chat`
+(session, engine, model, lock, reply), and `Gateway.session` and `Gateway.engine` are only the shown
+one: code that is about one chat takes its entry. A page can come in late and then reads everything
+from the start, so an event has to be right when it is read twice, and what a page draws at the end
+of a turn must be in an event or in the saved chat (`versions` for the arrows, for example).
+
 Thinking and answer are two channels from the client to the screen (`thinking` and `delta`, saved
 as `thinking` beside `content`). `reasoning.py` is the only place that reads `<think>` tags, for
 models that write them into their answer and for old chats; nothing else may cut them out again.
 A reply that was stopped, failed or cut off keeps what was written and says so in `ending`
 (`{how, text, code?}`, the codes are `ollama_client.ERROR_CODES`) on its last message, so it looks
 the same live and when the chat is opened again. Every user message has an `_id`: edits,
-regenerations and a queue name the message by it, never by a position.
+regenerations and a queue name the message by it, never by a position. What an edit or a regenerate
+takes out of the chat stays with the message that took its place (`versions.py`, the "2/3" with two
+arrows), so nothing that rewrites a chat may drop `_versions`.
 
 ### State and permissions
 
@@ -395,7 +405,17 @@ after) and caches the answer per Ollama version. Anything but a clear no must le
 `model_memory.py` is the other half: loading a model into memory and freeing it
 (`/api/models/load`, `/unload`, `/loaded`). What is loaded is always Ollama's `/api/ps`
 answer; only the in-between states are kept there. A load must send the same `load`
-dials as a chat, or the next message reloads the model.
+dials as a chat, or the next message reloads the model. Two loads that somebody waits for go in the
+order of `model_memory.turns`, never by the clock. `ollama_client._Use` tells from the time Ollama
+will free a model whether another program has used it since; quitting leaves such a model alone.
+
+Which model answers has one rule per question. `Gateway._why_not(spec)`: can this one be chosen, and
+if not, why, as a sentence. `Gateway.default_model`: what new chats begin with, the person's own last
+pick in the app, a terminal or Settings, and all that `config["model"]` ever holds; the open chat's
+model is another thing. `Gateway._model_after`: who comes next when that one is deleted, never a cloud
+model. On the page `modelNamed()` is what the header names and `choiceTaken()` what a message waits for.
+What is known about a cloud key is `providers.check_cloud`'s to say. The terminal has the same list and
+names through `model_choice.py`, and downloads and loads through `terminal_models.Engines`.
 
 A message brings its model into memory as a step of its own, before the first request of the turn
 (`Gateway._bring_in_model`, called by the engine through `get_ready`), so the page can say so and
@@ -439,7 +459,7 @@ because the HTTP API has no public route for them. Rules that matter:
 - Its context window is what it reports per model, never `ollama.num_ctx`. A model left on its
   automatic size (the largest that fits anywhere, very slow) is limited to `MAX_CONTEXT` before its
   first use, in `Engine.limit_context`; a size chosen in Magnitude stays.
-- Its speed estimates run high (161 tokens/s promised, 58 measured), so the page says "up to".
+- Its speed estimates run high (161 tokens/s promised, 58 measured), so nothing we show uses them.
 
 ### Sub-agents and teams
 
@@ -546,6 +566,10 @@ before when only one of them did.
 - `tests/e2e/` drives the web UI in a real browser (Playwright) against a
   scripted fake model. It skips when Playwright isn't installed; CI's `e2e` job
   installs it. Set `CAGENTIC_E2E_CHROMIUM` to reuse a local Chromium binary.
+- `tests/real/drive.py` uses the app with a real Ollama and a real Magnitude: installs, downloads,
+  cancels, loads, chats, deletes, quits. The workflow "Real engines" runs it on GitHub's Windows and
+  Mac machines, by hand or when the drive itself was changed. It downloads a few GB. Run it after a
+  change to how an engine is found, started or cleaned up after; the stand-ins can't show that.
 - `tests/test_polish.py` and the gateway command-matrix tests exist to catch
   half-finished features (a command in one catalog but not the other). If one of
   them fails, the fix is almost never to edit the test.

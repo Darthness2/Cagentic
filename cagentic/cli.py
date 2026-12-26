@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 from . import (
     __version__,
+    background,
     command_utils,
     config,
     mcp_config,
@@ -903,6 +904,7 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
     from .agent import _RenderState, render_event
     from .engine import Message, _extract_plan, _summarize_args, _tidy_calls
     from .services.compact import is_turn_start
+    from .steps import reported, told
     from .tool_labels import label_pair, permission_label
 
     convo = [m for m in messages if m.get("role") != "system"]
@@ -923,6 +925,9 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
         if role == "user" and is_turn_start(m):
             shown, calls = _RenderState(), []
             _show_question(_typed(m))
+        elif role == "user" and m.get("_job"):
+            for kind in ("tool_call", "tool_result"):
+                render_event(Message(kind, reported(m)), shown)
         elif role == "assistant":
             steps, content = _extract_plan(content)
             if steps:
@@ -956,6 +961,7 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
                 "result": content,
                 "first_line": content.split("\n", 1)[0],
                 "ok": not content.startswith("ERROR"),
+                **told(answered["name"], answered["args"], content, answered["summary"]),
             }
             render_event(Message("tool_result", result), shown)
     last = convo[-1]
@@ -1251,7 +1257,9 @@ def repl(
     # When the last unconfirmed Ctrl-C arrived at the prompt, so a second press
     # within the window exits and a stray one does not.
     interrupted_at: float = 0.0
-    told_until = time.time()
+    # Not a time to compare with: a clock that ticks every 16 ms, as on Windows, lost what was
+    # kept right after a look.
+    told = set(_learn.noticed())
     while True:
         if queued is not None:
             # Submitted mid-turn via type-ahead — run it straight away rather
@@ -1269,10 +1277,10 @@ def repl(
             if waiting := typeahead.waiting():
                 rest = "message waits" if waiting == 1 else "messages wait"
                 ui.meta(f"{waiting} more {rest}, and will be sent after your next one")
-            if news := _learn.noticed_since(told_until):
+            if news := [kept for kept in _learn.noticed() if kept not in told]:
                 # Kept while nobody was here, so nobody saw it happen. The app says it too.
-                told_until = time.time()
-                what = f"{len(news)} things" if len(news) > 1 else news[0]
+                told.update(news)
+                what = f"{len(news)} things" if len(news) > 1 else news[0][1]
                 ui.meta(f"noticed in your chats: {what}  (/memory, /skills)")
             print()
             try:
@@ -3129,7 +3137,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         # choice stays as it is saved: with the key the model is there again.
         from .gateway import client_problem
 
-        problems.append(client_problem(provider, exc))
+        problems.append(client_problem(provider, exc, cfg))
         ui.warn(f"starting without {model_raw}: {problems[-1]}")
         model_raw, provider = None, "ollama"
         client = _build_client(cfg, provider)
@@ -3172,13 +3180,13 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         name = terminal_models.display_name(active_model_spec)
         ui.meta(f"{name} can't use tools by itself, so Cagentic describes them to it in words")
 
-    def _remember_no_tools(_a):
-        # Persist under the agent's CURRENT model, not the startup `model` this
+    def _remember_no_tools(spec):
+        # Persist under the CURRENT model, not the startup `model` this
         # closure captured — otherwise switching to a tool-less model B records
         # the flag against model A and penalizes the wrong one next launch.
         if args.dry_run:
             return
-        _remember_tools_unsupported(cfg, _a.state.active_model_spec or _a.model)
+        _remember_tools_unsupported(cfg, spec)
         try:
             _save_settings(cfg, "models")
         except (OSError, TypeError, ValueError) as exc:
@@ -3208,6 +3216,8 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         permission_rules=copy.deepcopy(config.get_value(cfg, "permissions", {}) or {}),
     )
     _apply_automation_options(agent, args)
+    if not args.dry_run:
+        background.catch_up()
     resumed_session = _resume_session(agent, args)
     if args.resume_id and resumed_session is None:
         return 1  # it used to answer in an empty chat instead
@@ -3295,6 +3305,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         steps: dict[str, Callable[[], Any] | None] = {
             "models": None if args.dry_run else _free_used_models,
             "replies": getattr(gateway, "end_replies", None),
+            "work in the background": None if gateway else background.close_all,
             "gateway": getattr(gateway, "stop", None),  # it ends our Magnitude, too
             "downloads": terminal_models.close,
             "Magnitude": None if gateway else magnitude.engine.stop,

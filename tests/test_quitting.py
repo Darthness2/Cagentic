@@ -8,11 +8,14 @@ Ollama that didn't answer kept the downloads' clean-up waiting, and the window's
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 import time
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import formatdate
+from http.server import BaseHTTPRequestHandler
 
 import pytest
 import requests
@@ -20,6 +23,7 @@ from test_app_always_opens import free_port, the_app
 from test_before_the_first_word import FakeOllama
 
 from cagentic import cli, config, gateway, ollama_client, sessions, terminal_models
+from cagentic.model_memory import seconds_left
 from cagentic.ollama_client import (
     OllamaClient,
     ToolsUnsupportedError,
@@ -175,6 +179,88 @@ def test_a_look_that_was_slow_does_not_take_our_model_for_another_programs(ollam
     assert used_elsewhere(client.host, "big")
 
 
+def in_minutes(minutes: float) -> datetime:
+    return datetime.now(timezone.utc) + timedelta(minutes=minutes)
+
+
+def stopped(client: OllamaClient, model: str, keep_alive: str, meanwhile=lambda: None) -> None:
+    """A request for *model* that is hung up on before its answer."""
+    with contextlib.suppress(requests.ConnectionError):
+        with client._noted({"model": model, "keep_alive": keep_alive}):
+            meanwhile()
+            raise requests.ConnectionError("hung up")
+
+
+def test_a_reply_stopped_after_another_request_was_answered_leaves_the_model_ours(ollamas):
+    # The chat's name was answered while the reply waited, and a minute later came Stop. That is
+    # when Ollama begins to count, but we went by the name's time, saw another one and left "the
+    # other program's" model in memory on quitting, for the next half hour of quits as well.
+    here, _ = ollamas
+    here.loaded = {"big": 32768}
+    client = OllamaClient(here.url, keep_alive="29m")  # as good as: answered a minute ago
+    stopped(client, "big", "30m", lambda: client.short_answer("big", "Name this"))
+    here.frees_at = {"big": in_minutes(30)}
+    client.let_go("big", 4)
+    assert here.loaded == {}
+
+
+def test_a_look_before_ollama_has_noticed_the_stop_does_not_make_the_model_somebody_elses(ollamas):
+    here, _ = ollamas
+    here.loaded = {"big": 32768}
+    client = OllamaClient(here.url, keep_alive="20m")
+    client.short_answer("big", "Name this")
+    stopped(client, "big", "30m")
+    client.loaded_models()  # still the time from before
+    here.frees_at = {"big": in_minutes(30)}
+    client.let_go("big", 4)
+    assert here.loaded == {}
+
+
+@pytest.mark.parametrize("looked", (True, False))
+def test_a_model_another_program_loads_after_we_called_our_load_off_is_not_ours(ollamas, looked):
+    here, _ = ollamas
+    client = OllamaClient(here.url, keep_alive="30m")
+    client._apply_keep_alive({"model": "big"})
+    stopped(client, "big", "30m")
+    if looked:
+        client.loaded_models()
+    here.loaded, here.frees_at = {"big": 32768}, {"big": in_minutes(5)}
+    assert (here.url, "big") in models_asked_for()
+    client.let_go("big", 4)
+    assert here.loaded == {"big": 32768}
+
+
+def test_unload_during_a_request_of_ours_does_not_lose_count_of_it(ollamas):
+    here, _ = ollamas
+    here.loaded = {"big": 32768}
+    client = OllamaClient(here.url)
+    with client._noted({"model": "big", "keep_alive": "30m"}) as answered:
+        client.unload("big")
+        here.loaded, here.frees_at = {"big": 32768}, {"big": in_minutes(-1)}
+        client.loaded_models()
+        answered()
+    here.frees_at = {"big": in_minutes(30)}
+    client.let_go("big", 4)
+    assert here.loaded == {}
+
+
+@pytest.mark.parametrize("minutes_ahead", (-10, 10))
+def test_an_ollama_with_another_clock(ollamas, monkeypatch, minutes_ahead):
+    # On another computer, or in a Linux inside Windows that has slept. Whatever we had used there
+    # counted as another program's, and the menu said "frees in 40 min" for 30.
+    here, _ = ollamas
+    there = lambda *_: formatdate(time.time() + minutes_ahead * 60, usegmt=True)  # noqa: E731
+    monkeypatch.setattr(BaseHTTPRequestHandler, "date_time_string", there)
+    here.loaded, here.frees_at = {"big": 32768}, {"big": in_minutes(30 + minutes_ahead)}
+    client = OllamaClient(here.url)
+    with client._noted({"model": "big", "keep_alive": "30m"}) as answered:
+        answered()
+    (row,) = client.loaded_models()
+    assert abs(seconds_left(row["expires_at"]) - 30 * 60) < 5
+    client.let_go("big", 4)
+    assert here.loaded == {}
+
+
 def test_what_one_ollama_has_in_memory_is_not_noted_for_the_next(ollamas, monkeypatch):
     # The address was changed while the old one answered, and its models counted as somebody
     # else's at the new one, where they then stayed in memory after a quit.
@@ -235,14 +321,22 @@ def test_a_part_that_hangs_holds_up_neither_the_quit_nor_the_other_parts(
     here, _ = ollamas
     settings(host=here.url, model="big")
     for_ever = threading.Event()
+    left, stop = [], gateway.Gateway.stop
+
+    def hangs(self):
+        left.append(self)
+        for_ever.wait(60)
+
     monkeypatch.setattr(cli, "SHUTDOWN_PATIENCE", 1.0)
-    monkeypatch.setattr(gateway.Gateway, "stop", lambda self: for_ever.wait(60))
+    monkeypatch.setattr(gateway.Gateway, "stop", hangs)
     with the_app(tmp_path, "big") as app:
         load(app, "big", here)
         begun = time.monotonic()
     assert time.monotonic() - begun < 8
     assert here.loaded == {}, "freed, although the gateway never came to its end"
     for_ever.set()
+    for one in left:  # its threads went on, and looked at the reminders of later tests
+        stop(one)
 
 
 def test_an_ollama_that_does_not_answer_costs_a_quit_a_few_seconds_at_most(

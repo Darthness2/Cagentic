@@ -363,7 +363,7 @@ def test_the_prompt_names_the_servers_that_there_are(tmp_path):
     with_one = "".join(map(str, fetch_system_prompt_parts(state, {"mcpServers": servers})))
     assert "Set up: notes." in with_one and "old" not in with_one.split("Set up:")[1][:40]
     without = "".join(map(str, fetch_system_prompt_parts(state, {})))
-    assert "None is set up." in without and "Settings > Tools > MCP servers" in without
+    assert "None is set up." in without and "/mcp in the terminal" in without
 
 
 def test_the_executor_is_the_same_for_both(notes):

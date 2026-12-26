@@ -392,6 +392,38 @@ def test_a_chat_that_never_fits_ends_in_one_plain_sentence(chat):
     assert len(model.requests) == 3
 
 
+def test_a_refusal_that_does_not_say_by_how_much_still_shortens_the_chat(chat):
+    # LM Studio and OpenAI's newer API only say that it is too long. That was the end: every
+    # further message in the chat got the same error.
+    from cagentic.openai_client import OpenAIError, refusal
+
+    said = {"code": "context_length_exceeded"}
+    said["message"] = "Your input exceeds the context window of this model."
+    refused = [refusal(OpenAIError, "OpenAI", 400, json.dumps({"error": said}), "m")] * 2
+    model = Model(*refused, "Here you are.")
+    engine = chat(model, num_ctx=32768)
+    engine.messages += [
+        m for i in range(12) for m in _turn(f"question {i}", f"answer {i} " + "word " * 900)
+    ]
+    events = ask(engine, "go on")
+    assert [e.kind for e in events][-1] == "done"
+    assert not [e for e in events if e.kind in ("error", "warn")]
+    first, second, third = map(approx_tokens, model.requests)
+    assert first > second > third
+    assert model.requests[-1][-1]["content"].endswith("go on")
+
+
+def test_a_cloud_model_is_not_given_a_longer_context_length(chat):
+    # There is no such setting for one.
+    refusal = "request (300000 tokens) exceeds the available context size (200000 tokens)"
+    engine = chat(Model(*[OllamaError(refusal)] * 9))
+    engine.state.update(active_model_spec="anthropic:claude-haiku-4-5")
+    errors = [e.data for e in ask(engine, "hello") if e.kind == "error"]
+    assert [e["code"] for e in errors] == ["too_long"]
+    assert "context length" not in errors[0]["text"]
+    assert "new chat" in errors[0]["text"]
+
+
 # -- the summary a model writes ----------------------------------------------
 
 

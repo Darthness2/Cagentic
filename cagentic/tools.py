@@ -195,6 +195,8 @@ class ToolContext:
     pending_images: list = field(default_factory=list)
     # What the call did to a memory or a skill (memory.change), for the Undo beside it in the chat.
     undo: dict | None = None
+    # Says what a long call is at, to whoever waits for it.
+    progress: Callable[[str], None] | None = None
 
     def confirm(self, action: str, detail: str) -> bool:
         """Approval hook for inside a tool.
@@ -1479,7 +1481,9 @@ def t_chat_search(args: dict, ctx: ToolContext) -> str:
             f"--- chat '{chat['title']}' "
             f"({_sessions.fmt_time(chat['updated_at'])}, id {chat['id']}) ---"
         )
-        around = _sessions.snippets(chat["messages"], query, before=80, after=160, most=3)
+        around = _sessions.snippets(
+            chat["messages"], query, before=80, after=160, most=3, title=chat["title"]
+        )
         out.extend(f"  [{role}] {text}" for role, text in around)
         if len(out) >= 40:
             break
@@ -3417,6 +3421,7 @@ def t_task_wait(args: dict, ctx: ToolContext) -> str:
         return f"ERROR: no background job {args['task_id']}"
     if job.status == "running":
         return f"still running after {timeout:g}s\n{_job_text(job)}"
+    bg.heard(job.id)
     return _truncate_ends(f"{job.id} finished {job.status}\n\n{job.result}")
 
 
@@ -3427,6 +3432,8 @@ def t_task_output(args: dict, ctx: ToolContext) -> str:
     if bg is not None:
         job = bg.status(tid)
         if job:
+            if job.status != "running":
+                bg.heard(job.id)
             return _truncate_ends(f"[bg {job.id} status={job.status}]\n{_job_text(job)}")
     if tasks is not None:
         t = tasks.get(tid)
