@@ -238,12 +238,12 @@ def in_one_line(problem: object, step: str) -> str:
 
 def _ollamas(client: Any, rows: list[dict], here: _Here) -> list[Model]:
     models = []
-    for row in rows:
+    for row, problem in zip(rows, ollama_support.known_problems(client, rows, ask=True)):
         raw = row.get("details")
         details: dict = raw if isinstance(raw, dict) else {}
         name, size = str(row["name"]), int(row.get("size") or 0)
         family, away = str(details.get("family") or ""), bool(row.get("remote_host"))
-        cant = ollama_support.listed_problem(client, row) if can_chat(row) else EMBEDS
+        cant = problem if can_chat(row) else EMBEDS
         models.append(
             _model(
                 name,

@@ -3322,9 +3322,8 @@ class Gateway:
     def _ask_what_runs(self) -> None:
         """Ask Ollama whether it can run what is here, as far as nobody has asked it before. From
         then on `on_this_computer` knows, and with it every list."""
-        client = _build_client(self.config, "ollama")
-        for m in _on_this_computer(self.config, hurry=True).ollama:
-            ollama_support.listed_problem(client, m)
+        here = _on_this_computer(self.config, hurry=True).ollama
+        ollama_support.known_problems(_build_client(self.config, "ollama"), here, ask=True)
 
     def _listed_models(self, found: OnThisComputer) -> list[dict]:
         """The models of both engines, each with what any list says about it."""
