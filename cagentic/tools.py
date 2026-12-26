@@ -6498,6 +6498,9 @@ def _plain_path(path: str) -> str:
         from urllib.request import url2pathname
 
         path = url2pathname(urlsplit(path).path)
+    if _WINDOWS:
+        # C:\notes, whose backslash a model didn't write twice, came as "C:", a line break and "otes".
+        path = re.sub(r"[\b\t\n\f\r]", lambda m: json.dumps(m[0])[1:-1], path)
     return path
 
 

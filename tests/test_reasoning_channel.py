@@ -31,6 +31,16 @@ CASES = {
     "one block": ("<think>\nLet me see.\n</think>\n\nIt is 4.", "Let me see.", "It is 4."),
     "the other spelling": ("<thinking>x</thinking>\ny", "x", "y"),
     "mistral's spelling": ("[THINK]x[/THINK]Hello", "x", "Hello"),
+    "gemma's": ("<|channel>thought\nx\n<channel|>Hello", "x", "Hello"),
+    "gemma's, with nothing in it": ("<|channel>thought\n<channel|>Hello", "", "Hello"),
+    "seed's": ("<seed:think>x</seed:think>Hello", "x", "Hello"),
+    "kimi's": ("\u25c1think\u25b7x\u25c1/think\u25b7Hello", "x", "Hello"),
+    "others": ("<thought>x</thought>\n<reasoning>y</reasoning>Hello", "x\n\ny", "Hello"),
+    "a file that a call is to write": (
+        "<tool_call>\n<function=write_file>\n<parameter=content>\n<think>\n</parameter>",
+        "",
+        "<tool_call>\n<function=write_file>\n<parameter=content>\n<think>\n</parameter>",
+    ),
     "the reported bug": (f"<think>{QUOTED}</think>Hi Mete!", QUOTED, "Hi Mete!"),
     "opened by the template": (
         "The user wants X.\n</think>\n\nDone.",

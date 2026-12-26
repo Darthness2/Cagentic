@@ -144,14 +144,25 @@ CONCURRENT_SAFE: set[str] = set(READ_ONLY)
 SELF_MANAGED: set[str] = {"memory", "skill_save"}
 
 
+# A helper can do what its chat may do without asking, and nothing more (`subagent._rules`): every
+# file it reads and every page it opens is judged here like the chat's own. So a yes to "Start a
+# helper for this?" allowed nothing, and a job for two helpers asked twice before it began.
+HELPERS: frozenset[str] = frozenset({"agent_call", "agent_call_async"})
+
+
 # The model's own bookkeeping: its checklist, its list of tasks, waiting for a job it
 # was allowed to start, switching to the stricter mode. None of it touches anything of
 # the person's, and "Use todo write: approve or deny?" came up in the middle of every
 # longer piece of work. Not READ_ONLY either: "ask for everything" asks and a deny rule
 # wins, and they must not run side by side.
-OWN_BOOKKEEPING: frozenset[str] = frozenset(
-    {"checklist", "brief", "task_create", "task_update", "task_wait", "enter_plan_mode"}
-)
+OWN_BOOKKEEPING: frozenset[str] = HELPERS | {
+    "checklist",
+    "brief",
+    "task_create",
+    "task_update",
+    "task_wait",
+    "enter_plan_mode",
+}
 
 
 def _self_managed_ok(name: str, args: dict, state: AppState) -> bool:
@@ -930,7 +941,9 @@ def can_use_tool(
     novel_fetch = name in FETCH_TOOLS and fetch_is_novel(args, messages)
     if name in READ_ONLY and not ask_all and not novel_fetch:
         return True, "read-only tool"
-    if name in OWN_BOOKKEEPING and not ask_all:
+    # With "ask for everything" a helper says itself that it can't be sent (`why_no_helper`). A
+    # question came first, and a yes to it changed nothing.
+    if name in OWN_BOOKKEEPING and (not ask_all or name in HELPERS):
         return True, "the model's own bookkeeping"
 
     if (

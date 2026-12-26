@@ -110,6 +110,8 @@ class ChatAndHelper:
     def chat(self, model, messages, **_k):
         first = next(m for m in messages if m["role"] == "user")
         if first["content"].startswith("JOB"):
+            # Never before the chat's second request, which would already have the answer in it.
+            _until(lambda: len(self.asked) > 1)
             if isinstance(self.helper, Exception):
                 raise self.helper
             return {"content": self.helper}
@@ -204,9 +206,8 @@ def test_the_terminal_says_what_was_started_in_words_for_a_person(tmp_path, caps
     for event in events:
         render_event(event, screen)
     [started] = [row for row in capsys.readouterr().out.splitlines() if "Started a helper" in row]
-    assert (
-        started.split() == "✓ Started a helper Check the notes It goes on in the background".split()
-    )
+    # True then and for as long as the line is there: "It goes on" was not.
+    assert started.split() == "✓ Started a helper Check the notes In the background".split()
 
 
 def test_what_the_model_has_read_itself_is_not_told_again(tmp_path) -> None:
@@ -480,7 +481,7 @@ def test_what_a_helper_found_goes_to_the_version_that_sent_it(gw, ollama, monkey
 
 
 def test_a_version_that_was_replaced_says_what_came_of_its_helpers(gw, ollama) -> None:
-    # "It goes on in the background" was the last that was heard of them there.
+    # That they had been started was the last that was heard of them there.
     ollama.can_work.clear()
     names = ("First", "Second")
     ollama.tool_calls = [

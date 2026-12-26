@@ -295,20 +295,28 @@ const _TEX={alpha:'α',beta:'β',gamma:'γ',delta:'δ',epsilon:'ε',varepsilon:'
   partial:'∂',nabla:'∇',sum:'∑',prod:'∏',int:'∫',oint:'∮',sqrt:'√',to:'→',rightarrow:'→',leftarrow:'←',leftrightarrow:'↔',Rightarrow:'⇒',Leftarrow:'⇐',Leftrightarrow:'⇔',implies:'⇒',iff:'⇔',mapsto:'↦',
   in:'∈',notin:'∉',subset:'⊂',subseteq:'⊆',supset:'⊃',supseteq:'⊇',cup:'∪',cap:'∩',setminus:'∖',emptyset:'∅',varnothing:'∅',forall:'∀',exists:'∃',neg:'¬',land:'∧',wedge:'∧',lor:'∨',vee:'∨',oplus:'⊕',otimes:'⊗',perp:'⊥',parallel:'∥',mid:'|',angle:'∠',
   ldots:'…',dots:'…',cdots:'⋯',vdots:'⋮',prime:'′',hbar:'ℏ',ell:'ℓ',langle:'⟨',rangle:'⟩',lfloor:'⌊',rfloor:'⌋',lceil:'⌈',rceil:'⌉',therefore:'∴',because:'∵',quad:'  ',qquad:'    ',
+  lt:'&lt;',gt:'&gt;',vert:'|',lvert:'|',rvert:'|',Vert:'‖',lVert:'‖',rVert:'‖',nmid:'∤',triangle:'△',degree:'°',checkmark:'✓',star:'⋆',uparrow:'↑',downarrow:'↓',longrightarrow:'→',Longrightarrow:'⇒',hline:'',
   left:'',right:'',big:'',Big:'',bigg:'',Bigg:'',bigl:'',bigr:'',displaystyle:'',textstyle:'',limits:'',nolimits:''};
 const _TEX_SETS={R:'ℝ',N:'ℕ',Z:'ℤ',Q:'ℚ',C:'ℂ',P:'ℙ',E:'𝔼'};
+// Over a letter they mean something: x̄ is the mean of x. The app's font has no place for them on a
+// Greek one, and no arrow at all.
+const _TEX_OVER={hat:'\u0302',widehat:'\u0302',bar:'\u0304',overline:'\u0304',tilde:'\u0303',widetilde:'\u0303',dot:'\u0307',ddot:'\u0308',vec:''};
 function _tex(s){
-  const arg='\\{((?:[^{}]|\\{(?:[^{}]|\\{[^{}]*\\})*\\})*)\\}', part=x=>/^[\w.α-ωΑ-Ω√]*$/.test(x)?x:'('+x+')';
+  // Braces around what is put in, or \cdot\mathbf{x} becomes \cdotx, which is nothing.
+  const arg='\\{((?:[^{}]|\\{(?:[^{}]|\\{[^{}]*\\})*\\})*)\\}', part=x=>/^(?:[\w.α-ωΑ-Ω√]*(?:<su[bp]>[^<]*<\/su[bp]>)*!?|[A-Za-zα-ωΑ-Ω]?\([^()]*\))$/.test(x)?x:'('+x+')';
   const swap=(rx,fn)=>{ for(let i=0,was='';i<8&&was!==s;i++){ was=s; s=s.replace(rx,fn); } };
-  s=s.replace(/\\(?:begin|end)\{[^}]*\}(?:\{[lcr|\s]*\})?/g,'').replace(/\\([{}])/g,(m,c)=>c==='{'?'\x02':'\x03');
-  swap(new RegExp('\\\\(?:text|textbf|textit|mathrm|mathbf|mathit|mathsf|mathcal|operatorname|boxed|overline|vec|hat|bar)\\*?'+arg,'g'),'$1');
+  s=s.replace(/\\(?:begin|end)\{[^}]*\}(?:\{[lcr|\s]*\})?/g,'').replace(/\\([{}])/g,(m,c)=>c==='{'?'\x02':'\x03').replace(/\\+(&amp;|\|)/g,(m,c)=>m[1]==='\\'?m:c==='|'?'‖':'\x04');
+  swap(new RegExp('\\\\('+Object.keys(_TEX_OVER).join('|')+')(?![A-Za-z])\\s*(?:'+arg+'|([A-Za-z])(?![A-Za-z0-9]))','g'),(m,k,a,b)=>{ const x=_tex(a||b||''); return '{'+x+(/^[A-Za-z]$/.test(x)?_TEX_OVER[k]:'')+'}'; });
+  swap(new RegExp('\\\\(?:text|textbf|textit|mathrm|mathbf|mathit|mathsf|mathcal|operatorname|boxed|mathscr|mathfrak|textrm|texttt|boldsymbol|bm|ce|cancel|underline|underbrace|overbrace|overrightarrow)\\*?'+arg,'g'),'{$1}');
   s=s.replace(/\\mathbb\{(\w)\}/g,(m,c)=>_TEX_SETS[c]||c);
-  swap(new RegExp('\\\\[dt]?frac\\s*'+arg+'\\s*'+arg,'g'),(m,a,b)=>part(_tex(a))+'/'+part(_tex(b)));
-  swap(new RegExp('\\\\sqrt\\s*(?:\\[([^\\]]*)\\])?\\s*'+arg,'g'),(m,n,x)=>(n?'<sup>'+n+'</sup>':'')+'√'+part(_tex(x)));
+  s=s.replace(new RegExp('\\\\[dt]?binom\\s*'+arg+'\\s*'+arg,'g'),'C($1, $2)').replace(new RegExp('\\s*\\\\pmod\\s*'+arg,'g'),' (mod $1)').replace(new RegExp('\\s*\\\\tag\\*?\\s*'+arg,'g'),'   ($1)');
+  s=s.replace(/\\([dt]?frac)\s*(\d)\s*(\d)/g,'\\$1{$2}{$3}').replace(new RegExp('([\\^_])\\s*(\\\\[dt]?frac\\s*'+arg+'\\s*'+arg+')','g'),'$1{$2}');
+  swap(new RegExp('\\\\[dt]?frac\\s*'+arg+'\\s*'+arg,'g'),(m,a,b,at,all)=>'{'+part(_tex(a))+'/'+part(_tex(b))+(/^[\w\\(]/.test(all.slice(at+m.length))?' ':'')+'}');
+  swap(new RegExp('\\\\sqrt\\s*(?:\\[([^\\]]*)\\])?\\s*'+arg,'g'),(m,n,x)=>{ const of=_tex(x); return (n?'<sup>'+n+'</sup>':'')+'√'+(/</.test(of)?'('+of+')':part(of)); });
   s=s.replace(/\\\\(?:\[[^\]]*\])?/g,'<br>').replace(/\\[,;:! ]/g,' ').replace(/&amp;/g,' ').replace(/~/g,' ');
   s=s.replace(/\\([A-Za-z]+)/g,(m,name)=>_TEX[name]!==undefined?_TEX[name]:name).replace(/\\([%$#_])/g,'$1');
   swap(new RegExp('([\\^_])(?:'+arg+'|(&\\w+;|[^\\s{}<]))','g'),(m,k,a,b)=>{ const t=k==='^'?'sup':'sub'; return '<'+t+'>'+(a!==undefined?a:b)+'</'+t+'>'; });
-  return s.replace(/[{}]/g,'').replace(/\x02/g,'{').replace(/\x03/g,'}').replace(/^(?:\s|<br>)+|(?:\s|<br>)+$/g,'');
+  return s.replace(/[{}]/g,'').replace(/\x02/g,'{').replace(/\x03/g,'}').replace(/\x04/g,'&amp;').replace(/^(?:\s|<br>)+|(?:\s|<br>)+$/g,'');
 }
 // The full stop, quote or bracket after an address is the sentence's, not the address's: [address, rest].
 function _urlEnd(u){
@@ -549,12 +557,23 @@ function gapBelow(){ return chatEnd()-log.scrollTop-log.clientHeight; }
 // beginning: four tenths of the window are for the answer.
 function fitRoom(){
   const thread=log.querySelector('.j-thread'); if(!thread) return;
-  const asked=_asked&&_asked.isConnected, was=_askedTop, there=asked&&_stick&&Math.abs(log.scrollTop-was)<2;
+  const asked=_asked&&_asked.isConnected, was=_askedTop, there=asked&&_stick&&Math.abs(_lastTop-was)<2, look=getComputedStyle(log);
   _askedTop=asked?Math.max(0,topOf(_asked)-TOP_GAP,topOf(_asked)+_asked.offsetHeight-Math.round(log.clientHeight*.6)):0;
-  const room=asked?Math.max(0,_askedTop+log.clientHeight-END_GAP)+'px':'';
+  const room=asked?Math.max(0,_askedTop+log.clientHeight-parseFloat(look.paddingTop)-parseFloat(look.paddingBottom))+'px':'';
   if(thread.style.minHeight!==room) thread.style.minHeight=room;
-  // Something above it changed its height: a wider window, or old messages that were taken off.
-  if(there&&_askedTop!==was&&_glide.to===null){ log.scrollTop=_askedTop; _lastTop=log.scrollTop; }
+  // Something above it changed its height: a wider window, or old messages that were taken off. Or
+  // the message box gave a line back, and there was too little room for a moment.
+  if(there&&_glide.to===null&&Math.abs(log.scrollTop-_askedTop)>=.5){ log.scrollTop=_askedTop; _lastTop=log.scrollTop; }
+}
+// The browser takes the view up by itself when the chat gets shorter (a card closes) or its window
+// taller (the message box is empty again). It says so a frame later, when there may be more below
+// already, and that counted as the person moving up: after a question of three lines the reply was
+// written out of sight.
+function moved(){ if(log.scrollTop<_lastTop) _lastTop=log.scrollTop; }
+// A box is measured by making it small first, and the view gets back what it lost by that.
+function keepView(measure){
+  const top=log.scrollTop; measure(); fitRoom();
+  if(log.scrollTop<top) log.scrollTop=top;
 }
 // While the mouse button is down in the chat, or something in it is selected, it keeps still: the
 // sentence somebody was marking ran away under the pointer.
@@ -626,7 +645,7 @@ let _drawing=false;      // a saved chat is being put together: measured once, a
 function scrollDown(force){
   if(force===true){ _stick=true; dropSelection(); }
   if(_drawing) return;
-  fitRoom();
+  fitRoom(); moved();
   if(_stick){ if(holding()) _held=true; else moveTo(chatEnd()-log.clientHeight,force!==true); }
   syncJump();
 }
@@ -635,7 +654,7 @@ function scrollDown(force){
 function showAsked(row,waited){
   _asked=row; if(_drawing) return;
   if(!waited){ _stick=true; dropSelection(); }
-  fitRoom(); if(_stick) moveTo(_askedTop,true);
+  fitRoom(); moved(); if(_stick) moveTo(_askedTop,true);
   syncJump();
 }
 function dropSelection(){
@@ -2001,6 +2020,10 @@ function drawVersions(row){
     acts.insertBefore(box,acts.querySelector('.done-stats'));
   }
 }
+function placeVersions(d){
+  const row=[...getThread().querySelectorAll('.msg-row.user')].find(el=>el._id===d.id);
+  if(row){ row._versions=d.versions; drawVersions(row); }
+}
 async function showVersion(row,part,arrow){
   if(waitForReply()) return;
   const thread=getThread(), users='.msg-row.user', trimmed=(thread.querySelector('.thread-trimmed')||{})._rows||[];
@@ -2082,6 +2105,7 @@ async function streamEdit(idx,text,edit){
 }
 
 async function editMsg(idx,row,origText){
+  const from=document.activeElement===input?input:null;   // with the arrow up, and Esc goes back there
   // On the question being answered the pencil means one thing: stop, I want to ask it differently.
   if(state.busy&&row===[...getThread().querySelectorAll('.msg-row.user')].at(-1)) await abortGeneration();
   if(waitForReply()||!row.isConnected||row.classList.contains('editing')) return;
@@ -2098,7 +2122,7 @@ async function editMsg(idx,row,origText){
   const showFiles=()=>chips.replaceChildren(...files.map(a=>attachChip(a,()=>{ files=files.filter(f=>f!==a); showFiles(); ta.focus(); })));
   showFiles(); bubble.replaceChildren(ta,chips);
   ta.style.height=Math.min(ta.scrollHeight,200)+'px';
-  ta.addEventListener('input',()=>{ ta.style.height='auto'; ta.style.height=Math.min(ta.scrollHeight,200)+'px'; });
+  ta.addEventListener('input',()=>keepView(()=>{ ta.style.height='auto'; ta.style.height=Math.min(ta.scrollHeight,200)+'px'; }));
   ta.focus(); ta.setSelectionRange(ta.value.length,ta.value.length);
   // The label says what the button does (it sends), and the pair is the app's
   // usual solid + ghost, not a green and a red outline.
@@ -2128,7 +2152,7 @@ async function editMsg(idx,row,origText){
     row._rawMessage=originalRaw; row._displayMessage=origText; row._attachments=originalAttachments; row._versions=originalVersions;
     actions.innerHTML=MSG_ACTIONS_HTML;
     wireMsgActions(row,idx,originalRaw,origText);
-    actions.querySelector('[data-act="edit"]').focus();
+    (from||actions.querySelector('[data-act="edit"]')).focus();
   };
   // The second half of a double click on the pencil lands on whatever is there by now. It sent
   // the message again before there was a chance to change it, or took the cursor out of the text.
@@ -2196,7 +2220,8 @@ function toolActivityText(rows){
   const parts=short?shown.map((g,i)=>i?lower(g.text):g.text):[rows.length+' steps'];
   if(more&&short) parts.push(more+' more step'+(more===1?'':'s'));
   if(failed.length) parts.push(failed.length+(parts.length?'':' step'+(failed.length===1?'':'s'))+' failed');
-  if(unrun.length) parts.push(unrun.length+(parts.length?'':' step'+(unrun.length===1?'':'s'))+' not run');
+  const cut=unrun.filter(row=>row.querySelector('.tres').textContent==='Stopped').length;
+  for(const [n,what] of [[unrun.length-cut,' not run'],[cut,' stopped']]) if(n) parts.push(n+(parts.length?'':' step'+(n===1?'':'s'))+what);
   return parts.join(', ');
 }
 function syncToolActivity(activity){
@@ -2311,8 +2336,9 @@ function finishToolRow(row,t){
   row.classList.remove('pending','ok','bad','unrun');
   closeCard(row,t);
   if(chip){ showMemoryLine(row,chip,t.undo); return; }
-  // The card itself stands below and says what was done.
-  if(t.ok===true&&row.dataset.name==='show_widget'&&/^OK: displayed /.test(t.first_line||'')){
+  // The card itself stands below and says what was done. So does a question with its answer: "Asked
+  // you a question", with the question once more, came in above it the moment it was answered.
+  if(row._asked||t.ok===true&&row.dataset.name==='show_widget'&&/^OK: displayed /.test(t.first_line||'')){
     const box=row.closest('.tool-activity'); row.remove();
     if(box.querySelector('.tool-row')) syncToolActivity(box); else box.remove();
     return;
@@ -2517,6 +2543,12 @@ function noteLines(p,text){
     });
   });
 }
+// What a turn has to say about itself, live and in a chat that is opened again.
+function addTurnNote(d){
+  const see=[{label:'Choose one that can',keep:true,run:()=>toggleModelMenuSoon(0,()=>askAgain(note),true)}];
+  const note=addNote(d.text,{once:true,actions:d.topic==='unseen'?see:[]});
+  return note;
+}
 // A line about the chat itself. `how` is true for a problem, or {bad, actions:[{label, run}]}:
 // a problem with a known way out carries the button for it, so nobody has to go looking.
 function addNote(text, how){
@@ -2561,10 +2593,14 @@ function openCard(){ return log.querySelector('.perm-box:not(.decided)'); }
 const FIELDS='input,textarea,select,[contenteditable]', CONTROLS=FIELDS+',button,a,summary,[role="menu"]';
 function inUse(el,what=CONTROLS){ return !!(el&&el.closest&&el.closest(what)); }
 function menuOpen(){ return modelMenuOpen()||!$('#headerMenu').classList.contains('hidden')||!$('#ctxMenu').classList.contains('hidden'); }
-function placeCard(box,tool,settle){
+// The step that waits for a card. A model may write `bash` where the card says `run_bash`: then it
+// is the call that waits.
+function stepOfCard(tool){
   const waiting=[...live.toolRows.values()].filter(r=>r.classList.contains('pending'));
-  // A model may write `bash` where the card says `run_bash`: then it is the call that waits.
-  const row=waiting.filter(r=>r.dataset.name===tool).pop()||waiting.pop();
+  return waiting.filter(r=>r.dataset.name===tool).pop()||waiting.pop();
+}
+function placeCard(box,tool,settle){
+  const row=stepOfCard(tool);
   if(row){ row._closeCard=settle; box._row=row; }
   asking(box,true);
   addPart(box); holdCard(box); scrollDown(); syncHint();
@@ -2842,6 +2878,7 @@ function showQuestion(d,saved){
     box.innerHTML=question+'<div class="ask-said">'+esc(text===SKIPPED?'Skipped':text)+'</div>';
     if(focused&&!_visibleDialog()) input.focus({preventScroll:true});
   };
+  const step=stepOfCard('ask_user_question'); if(step) step._asked=true;
   if(saved){ addPart(box); settle(d.answer||'Not answered'); return; }
   box._prompt=d.id; box._answered=a=>{ settle(a||'Not answered'); asking(box,false); };
   box.innerHTML=question;
@@ -2941,6 +2978,18 @@ function takeEvent(ev){
   try{ handle(ev); }catch(e){ console.error('Part of the reply could not be drawn:',e); }
   _drawing=false; _eventAt=0;
   if(old&&ev.n===live.old) scrollDown();
+  if(!old||ev.n===live.old) watchSilence();
+}
+// A model that writes a long call, a file of 200 lines say, sends nothing until it is whole. For a
+// minute the last sentence stood there with its dot, and the reply looked stuck.
+const SILENT_MS=3000;
+function watchSilence(){
+  const mine=live; clearTimeout(mine.silence);
+  mine.silence=setTimeout(()=>{
+    if(live!==mine||!state.busy||!mine.body||mine.thinking) return;
+    mine.body.classList.remove('cursor');
+    showStatus('tool'); wait.since-=SILENT_MS; paintWait();
+  },SILENT_MS);
 }
 // Draws the reply until it is over, and tells how it went. Without a *response* it asks for one.
 async function followReply(response, ctrl){
@@ -2996,7 +3045,7 @@ async function notSent(shown,text,presentation,why){
   if(shown.chat===state.currentId) await reconcileCurrent();
   giveBack(shown,text,presentation);
   const c=state.chats.find(c=>c.id===shown.chat);
-  toast('Couldn’t send your message'+(c&&shown.chat!==state.currentId?' in \u201c'+plainTitle(c.title)+'\u201d':'')+'. '+(why?why+' ':'')+'It is back in its box.',true);
+  toast('Couldn’t send your message'+(c&&shown.chat!==state.currentId?' in \u201c'+plainTitle(c.title)+'\u201d':'')+'. '+(why?why+' ':'')+'What you wrote is back in the box'+(c&&shown.chat!==state.currentId?' there':'')+'.',true);
 }
 
 // ---- LIVE TURN --------------------------------------------------------------
@@ -3194,7 +3243,7 @@ function waitLabel(){
   if(wait.phase==='tool') return toolNow()?._tool.doing||'Working';
   // The other chat's name as the list has it: it can get one meanwhile.
   if(wait.phase==='line') return 'Waiting for the reply in \u201c'+plainTitle((state.chats.find(c=>c.id===wait.chat.id)||wait.chat).title)+'\u201d';
-  if(wait.phase==='pause') return 'Trying again';
+  if(/^(?:pause|again)$/.test(wait.phase)) return 'Trying again';
   if(wait.phase==='card') return wait.what;
   return 'Thinking';
 }
@@ -3202,7 +3251,7 @@ function toolNow(){ return [...live.toolRows.values()].find(row=>row.classList.c
 function waitHint(seconds){
   if(wait.phase==='loading'&&wait.waitsFor==='silent') return 'It is open but doesn’t react. If it stays like this, quit Ollama and start it again.';
   if(wait.phase==='line'&&seconds>=4) return 'Models on this computer answer one chat after the other.';
-  if(wait.phase==='pause') return wait.why;
+  if(/^(?:pause|again)$/.test(wait.phase)) return wait.why;
   if(wait.phase==='loading'&&wait.waitsFor==='load') return seconds>=4?'Models are loaded one after the other.':'';
   if(wait.phase==='loading'&&wait.waitsFor==='program') return 'This model is loaded as soon as that is done.';
   if(wait.phase==='loading'&&seconds>=4) return loadStep(wait.spec,wait.waitsFor)||(firstLoad(wait.spec)?'The first time can take a few minutes: Magnitude tries out what runs fastest here.'
@@ -3241,7 +3290,7 @@ function setWaitPhase(phase,since){
 }
 // What the last look at the engines says about the model being waited for.
 function syncWait(){
-  if(!wait.phase||/^(?:thinking|tool|card)$/.test(wait.phase)||wait.told) return;
+  if(!wait.phase||/^(?:thinking|tool|card|again)$/.test(wait.phase)||wait.told) return;
   const row=memRow(wait.spec);
   if(row&&row.state==='loaded') setWaitPhase('reading');
   else if(memCan(wait.spec)&&mem.known) setWaitPhase('loading',memSince(wait.spec));
@@ -3260,8 +3309,8 @@ function waitForModel(d){
 // A service that takes no more for the moment is asked again by itself, and this line counts down
 // to it. As notes in the chat, a long job would collect one for every pause.
 function waitForService(d){
-  wait.why=(d.text||'').replace(/ Trying again in [^.]*\.$/,''); wait.until=clock()+d.wait*1000;
-  setWaitPhase('pause'); paintWait();
+  wait.why=(d.text||'').replace(/ Trying again(?: in [^.]*)?\.$/,''); wait.until=clock()+d.wait*1000;
+  setWaitPhase(d.wait?'pause':'again'); paintWait();
 }
 function stopWaiting(){
   if(wait.timer){ clearInterval(wait.timer); wait.timer=0; }
@@ -3351,9 +3400,7 @@ function handle(ev){
   if(live.retrying&&!['info','warn','error','compact','chat_titled'].includes(k)) dropStep();
   if(k==='user'){
     if(d.id&&live.userRow) live.userRow._id=d.id;
-  } else if(k==='versions'){
-    const row=[...getThread().querySelectorAll('.msg-row.user')].find(el=>el._id===d.id);
-    if(row){ row._versions=d.versions; drawVersions(row); }
+  } else if(k==='versions'){ placeVersions(d);
   } else if(k==='delta'){
     if(!live.body) ensureLiveBody();
     live.raw+=d.text||'';
@@ -3398,14 +3445,14 @@ function handle(ev){
     // arrives; when that fails too, half an answer is better than none.
     if(d.restart){ live.retrying=true; finishThinking(); if(!live.thinking) showThinking(!!live.row); }
     else { live.retrying=false; settleLiveBody(); }
-    if(d.wait){ waitForService(d); return scrollDown(); }
-    const see=[{label:'Choose one that can',keep:true,run:()=>toggleModelMenuSoon(0,()=>askAgain(note),true)}];
-    const note=addNote(d.text,{once:true,actions:d.topic==='unseen'?see:[]});
+    if('wait' in d){ waitForService(d); return scrollDown(); }
+    const note=addTurnNote(d);
     if(note&&d.restart&&live.body) live.body.before(note);
     keepThinkingLast();
   } else if(k==='error'){
     live.retrying=false; settleLiveBody();
-    addEnding({how:'failed',text:d.text||'Something went wrong. Try again.',code:d.code});
+    // A refused message isn't in the chat: `send` and `streamEdit` say why, where it went back to.
+    if(!d.refused) addEnding({how:'failed',text:d.text||'Something went wrong. Try again.',code:d.code});
   } else if(k==='widget'){
     renderWidget(d);
   } else if(k==='chat_titled'){
@@ -3958,7 +4005,13 @@ function projectsInOrder(){
   const at=p=>Math.max(p.created_at||0,last[p.id]||0);
   return [...state.projects].sort((a,b)=>at(b)-at(a));
 }
-function plainTitle(t){ return String(t||'').replace(/[*_`#]+/g,'').replace(/\s+/g,' ').trim(); }
+// Without the marks of Markdown, and only those: "fix my_file_name.py" stood there as "myfilename.py".
+function plainTitle(t){
+  return String(t||'').replace(/^\s*(?:#{1,6}|[-*+>])\s+|`+/g,'')
+    .replace(/(^|[^\p{L}\p{N}*_\/\\])(\*{1,3}|_)(?=[\p{L}\p{N}"'\u201c(])([^*]*?[^\s*])\2(?![\p{L}\p{N}*_\/])/gu,'$1$3')
+    .replace(/([\p{L}\p{N}.,:;!?)"'\u201d])\*{2,3}(?![\p{L}\p{N}*\/])/gu,'$1')   // the end of one that began before
+    .replace(/\s+/g,' ').trim();
+}
 function currentTitle(){ const c=state.chats.find(c=>c.id===state.currentId); return c?c.title:'New Chat'; }
 function setConversationTitle(value){
   let title=plainTitle(value)||'New chat';
@@ -4345,7 +4398,7 @@ function drawSaved(messages){
       });
       if(m.apart){ if(m.content) showAnswer(m.content); live.row.classList.add('apart'); endReply(); }
     }
-    (m.notes||[]).forEach(n=>addNote(n.text,{once:true}));
+    (m.notes||[]).forEach(addTurnNote);
     addEnding(m.ending);
     const stats=m.stats&&statsRow(m.stats); if(stats) placeStats(live.row,stats);
   }catch(e){
@@ -4473,8 +4526,10 @@ function apiStop(kind){ _asking.get(kind)?.abort(); }
 function noteFailure(what,e){
   setConnectionState(e&&e.isNetworkError?'offline':'online');
   const why=String((e&&e.message)||'Try again.').trim();
-  addNote(what+' '+why.charAt(0).toUpperCase()+why.slice(1)+(/[.!?]$/.test(why)?'':'.'),true);
+  addNote(what+' '+why.charAt(0).toUpperCase()+why.slice(1)+fullStop(why),true);
 }
+// The one that is missing there. What a hook says, for one, comes without.
+function fullStop(text){ return /[.!?\u2026]$/.test(text)?'':'.'; }
 function requireCurrent(result){
   const current=result&&result.current;
   if(!current||current.error){
@@ -4746,9 +4801,13 @@ async function refreshChats(){
 
 // Coming back to the window. It stays open for days in the tray, and the terminal and the side panel
 // in Chrome write chats too: "Today" was yesterday, and their chats showed up only after a message.
-let _caughtUpAt=0;
+let _caughtUpAt=0, _catchLater=0;
 async function catchUp(){
-  if(!state.bootReady||state.busy||state.creatingChat||Date.now()-_caughtUpAt<3000) return;
+  // Back again within moments: once they are over. Going to and fro between two windows, the last
+  // look was the one that counted for nothing, and the old chat stood there.
+  clearTimeout(_catchLater); const soon=_caughtUpAt+3000-Date.now();
+  if(soon>0){ _catchLater=setTimeout(()=>{ if(!document.hidden) catchUp(); },soon); return; }
+  if(!state.bootReady||state.busy||state.creatingChat) return;
   _caughtUpAt=Date.now();
   let b;
   try{ b=await api(forChat('/api/bootstrap')); requireCurrent(b); }catch(e){ return; }
@@ -5664,7 +5723,7 @@ function paintBeside(jobs){
   // Only what changes is written again: the Stop button under the pointer would be a new one each time.
   if(now!==beside.jobs){
     beside.jobs=now;
-    list.innerHTML=jobs.map(j=>'<li class="queue-row" data-job="'+esc(j.id)+'"><span class="tool-spin" aria-hidden="true"></span><span class="queue-text" title="'+esc(j.title)+'">'+esc(j.title)+'<span class="queue-now"></span></span><span class="queue-files"></span>'+
+    list.innerHTML=jobs.map(j=>'<li class="queue-row" data-job="'+esc(j.id)+'"><span class="tool-spin" aria-hidden="true"></span><span class="queue-text'+(j.command?' code':'')+'" title="'+esc(j.title)+'">'+esc(j.title)+'<span class="queue-now"></span></span><span class="queue-files"></span>'+
       '<button class="icon-btn sm" type="button" title="Stop" aria-label="Stop: '+esc(j.title)+'"><svg class="ico" aria-hidden="true"><use href="#i-stop"/></svg></button></li>').join('');
   }
   jobs.forEach((j,i)=>{
@@ -5800,22 +5859,45 @@ function finishTurn(announce=true, refresh=true){
   if(refresh) refreshChats();
 }
 let _abortCtrl=null;
+const LAST_WORDS_MS=500;   // a reply that takes longer than this to end is not waited for
 async function abortGeneration(){
   if(!state.busy||live.stopping) return;
   const mine=live, which={chat:state.currentId,reply:mine.id}; mine.stopping=true;
   // Let go of the stream before telling the gateway. The other way round, a reply that ended by
   // itself in between sent the waiting message, and this Stop then cut off its answer.
-  hangUp();
+  hangUp(); clearThinking();
+  try{ await fetch('/api/abort',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(which)}); }catch(e){}
+  memPoll(); // the load that the message began ends with it, and the header went on counting its seconds
+  const end=await Promise.race([hearTheEnd(which,mine),new Promise(go=>setTimeout(go,LAST_WORDS_MS))]);
+  if(live!==mine) return;   // another chat was opened while the gateway answered
   // The half-written reply stays on screen, so it has to stop looking live:
   // without this its block cursor kept blinking until the page was reloaded.
   clearThinking(); settleLiveBody(); settleStaleTurnUI();
-  try{ await fetch('/api/abort',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(which)}); }catch(e){}
-  memPoll(); // the load that the message began ends with it, and the header went on counting its seconds
-  if(live!==mine) return;   // another chat was opened while the gateway answered
-  const undone=undoEmptyEdit();
-  if(!undone) addEnding({how:'stopped',text:'This reply was stopped.'});
+  const undone=(!end||end.undone)&&undoEmptyEdit();
+  if(!undone&&!end) addEnding({how:'stopped',text:'This reply was stopped.'});
   finishTurn(false,!undone);
   if(undone){ undone.reopen(); if(undone.answer) toast('Stopped. The old reply is still here.'); }
+  else if(end&&end.undone) await reconcileCurrent();
+}
+// What was on its way when Stop was pressed: the last words, how a step ended, and the arrows that
+// lead to the reply before this one. The page has let go of the stream by then. It went without: a
+// reply asked for again and then stopped seemed to have replaced the old one for good, a file that
+// was written in that moment stood there as "Stopped". Tells how the reply ended.
+async function hearTheEnd({chat,reply},mine){
+  let end=null;
+  try{
+    await readSSE(await fetch('/api/chat/events?chat='+encodeURIComponent(chat)+'&reply='+encodeURIComponent(reply)+'&after='+mine.seen),ev=>{
+      if(ev.kind==='end') end=ev.data;
+      if(live===mine){ takeEvent(ev); return; }
+      // It took its time, and the page has gone on: only what belongs to something drawn already.
+      const row=ev.kind==='tool_result'&&mine.toolRows.get(ev.data.id);
+      if(ev.kind==='versions') placeVersions(ev.data);
+      if(!row||!row.isConnected) return;
+      const box=row.closest('.msg-row'); finishToolRow(row,ev.data);
+      box.querySelector('.made-files')?.remove(); closeReply(box);
+    });
+  }catch(e){}   // another message has been sent since, say
+  return end;
 }
 function restoreComposerDraft(text,presentation={}){
   const display=presentation.displayText!==undefined?presentation.displayText:_splitUserPayload(text).text;
@@ -5924,7 +6006,7 @@ async function send(text,presentation={}){
     if(no.code==='busy'&&await reconcileCurrent()&&state.busy){ _queue.unshift({id:mine.id,message:text,presentation}); saveDraft(); renderQueue(); syncHint(); return; }
     if(no.code==='sent'&&await reconcileCurrent()) return;   // by another window, where it waited too
     restoreComposerDraft(text,presentation);
-    if(chosen&&(!res||res.status!==403)) addNote('Couldn’t send your message. '+why+' It is back in the box.',true);
+    if(chosen&&(!res||res.status!==403)) addNote('Couldn’t send your message. '+why+' What you wrote is back in the box.',true);
     if(state.busy) finishTurn(false);
     return;
   }
@@ -5935,7 +6017,7 @@ async function send(text,presentation={}){
     clearThinking();
     if(outcome.refused){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
     if(state.busy) finishTurn(outcome.ok,!outcome.refused);
-    if(outcome.refused) await reconcileCurrent('Couldn’t send your message. '+outcome.errorText+' It is back in the box.');
+    if(outcome.refused) await reconcileCurrent('Couldn’t send your message. '+outcome.errorText+fullStop(outcome.errorText)+' What you wrote is back in the box.');
   }catch(e){ await replyLost(ctrl,mine); }
 }
 
@@ -5951,10 +6033,15 @@ let _attachments=[];
 const OTHER_PICTURE=/\.(heic|heif|avif|tiff?|bmp|jfif)$/i, BIG_PICTURE=4*1024*1024, SEEN_PIXELS=3.75e6;
 const isPicture=file=>/\.(jpe?g|png|webp|gif)$/i.test(file.name)||OTHER_PICTURE.test(file.name);
 async function fitPicture(file){
-  if(!isPicture(file)||(file.size<=BIG_PICTURE&&!OTHER_PICTURE.test(file.name))) return file;
-  const img=new Image(), url=URL.createObjectURL(file);
+  if(!isPicture(file)) return file;
+  const other=OTHER_PICTURE.test(file.name), img=new Image(), url=URL.createObjectURL(file);
   try{
-    img.src=url; await img.decode();
+    img.src=url; await img.decode().catch(e=>{
+      // One of a kind that every window can read. It went along unseen, or was "larger than 8 MB".
+      if(!img.naturalWidth&&!other) throw Object.assign(new Error('This picture can\u2019t be opened. The file is damaged, or it isn\u2019t a picture.'),{status:415});
+      throw e;
+    });
+    if(file.size<=BIG_PICTURE&&!other) return file;
     const {naturalWidth:w,naturalHeight:h}=img, scale=Math.min(1,Math.sqrt(SEEN_PIXELS/(w*h)));
     const c=document.createElement('canvas'), g=c.getContext('2d');
     c.width=Math.ceil(w*scale); c.height=Math.ceil(h*scale);
@@ -5962,7 +6049,7 @@ async function fitPicture(file){
     g.drawImage(img,0,0,c.width,c.height);   // the way up that the photo says, which a JPEG from here can't
     const blob=await new Promise(done=>c.toBlob(done,'image/jpeg',.9));
     return blob?new File([blob],file.name.replace(/\.\w+$/,'.jpg'),{type:'image/jpeg'}):file;
-  }catch(e){ return file; }   // the gateway says what is wrong with it, and what to do
+  }catch(e){ if(e.status) throw e; return file; }   // the gateway says what is wrong with it, and what to do
   finally{ URL.revokeObjectURL(url); }
 }
 function fmtBytes(n){
@@ -6186,9 +6273,11 @@ if(THEME_MEDIA.addEventListener){
 // line again, and it would jump to and fro.
 function autoGrow(){
   const box=$('#cmdBox'), look=getComputedStyle(input);
-  box.classList.remove('tall'); input.style.height='auto';
-  box.classList.toggle('tall',!!input.value&&input.scrollHeight>parseFloat(look.lineHeight)*1.6+parseFloat(look.paddingTop)+parseFloat(look.paddingBottom));
-  input.style.height=Math.min(input.scrollHeight,Math.max(130,Math.round(window.innerHeight*.4)))+'px';
+  keepView(()=>{
+    box.classList.remove('tall'); input.style.height='auto';
+    box.classList.toggle('tall',!!input.value&&input.scrollHeight>parseFloat(look.lineHeight)*1.6+parseFloat(look.paddingTop)+parseFloat(look.paddingBottom));
+    input.style.height=Math.min(input.scrollHeight,Math.max(130,Math.round(window.innerHeight*.4)))+'px';
+  });
   scrollDown();
 }
 // ---- QUEUED MESSAGES --------------------------------------------------------

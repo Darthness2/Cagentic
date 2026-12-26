@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -22,6 +23,7 @@ sync_api = pytest.importorskip("playwright.sync_api")
 from cagentic import gateway as gateway_module  # noqa: E402
 from cagentic import sessions  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
+from cagentic.engine import QueryEngine  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 from cagentic.ollama_client import OllamaError  # noqa: E402
 
@@ -360,7 +362,8 @@ def test_stop_never_sends_the_waiting_message(page):
     assert until(lambda: not busy(page))
     time.sleep(0.5)
     assert page.input_value("#input") == "waiting"
-    assert rows(page) == ["hello", "re: hello", "quiet"]
+    # The answer was done before the Stop got there: it is in the chat, and so it is shown.
+    assert rows(page) == ["hello", "re: hello", "quiet", "re: quiet"]
 
 
 def test_a_waiting_message_that_comes_back_brings_the_keyboard_along(page):
@@ -423,12 +426,23 @@ def test_enter_sends_after_a_file_was_added(page):
     assert rows(page)[0].startswith("look at this")
 
 
+def test_a_damaged_picture_is_called_damaged(page):
+    # A small one was sent, for the model to trip over. One above 8 MB was "larger than 8 MB".
+    for size in (2_000, 9 * 1024 * 1024):
+        noise = {"name": f"{size}.jpg", "mimeType": "image/jpeg", "buffer": b"\xff\xd8" * size}
+        page.set_input_files("#fileInput", files=[noise])
+        assert until(lambda: "The file is damaged" in attached(page))
+        page.click("#attachBar .ac-x")
+        assert until(lambda: attached(page) == "")
+
+
 PIXEL = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 )
 
 
-def test_a_sent_picture_is_shown_now_and_after_a_reload(page):
+def test_a_sent_picture_is_shown_now_and_after_a_reload(page, monkeypatch):
+    monkeypatch.setattr(QueryEngine, "sees_pictures", lambda *_: False)
     page.set_input_files(
         "#fileInput",
         files=[{"name": "tatil fotoğrafı.png", "mimeType": "image/png", "buffer": PIXEL}],
@@ -437,9 +451,17 @@ def test_a_sent_picture_is_shown_now_and_after_a_reload(page):
     say(page, "look")
     shown = ".user-picture img[alt='tatil fotoğrafı.png']"
     assert until(lambda: page.query_selector(shown))
+    # That the model didn't see it, and the way out, were gone when the chat was opened again.
+    why = "() => [...document.querySelectorAll('.note-row')].map(n => n.innerText.split('\\n'))"
+    page.wait_for_selector(".note-row")
+    told = page.evaluate(why)
+    assert "can't see pictures" in told[0][0] and told[0][-1] == "Choose one that can"
+    page.wait_for_selector("#stopBtn", state="hidden")
     page.reload()
     page.wait_for_selector("#input:enabled")
-    assert until(lambda: page.query_selector(shown))
+    assert until(lambda: page.query_selector(shown)) and page.evaluate(why) == told
+    page.click(".note-act")
+    page.wait_for_selector("#modelMenu:not(.hidden)")
 
 
 def add_pictures(pg, **files: bytes) -> list[dict]:
@@ -589,6 +611,21 @@ def test_a_double_click_on_the_pencil_opens_the_editor_and_sends_nothing(page, a
     page.keyboard.type(" again")
     assert page.input_value(".edit-area") == "hello again"
     assert len(gw.engine.client.requests) == 1
+
+
+def test_esc_goes_back_to_where_the_editor_was_opened_from(page):
+    # After the arrow up it left the cursor on the pencil, and what was typed next went nowhere.
+    say(page, "hello")
+    page.press("#input", "ArrowUp")
+    page.wait_for_selector(".edit-area:focus")
+    page.keyboard.press("Escape")
+    page.keyboard.type("next")
+    assert page.input_value("#input") == "next"
+    page.hover(".msg-row.user")
+    page.click('[data-act="edit"]')
+    page.wait_for_selector(".edit-area:focus")
+    page.keyboard.press("Escape")
+    assert page.evaluate("document.activeElement.dataset.act") == "edit"
 
 
 def test_a_double_click_on_send_does_not_stop_the_reply(page):
@@ -892,6 +929,25 @@ def test_a_refused_message_is_not_lost_with_the_page(page, app):
     page.click(".note-row.err button:has-text('Reload')")
     page.wait_for_selector("#input:enabled")
     assert until(lambda: page.input_value("#input") == "Is it still raining?")
+
+
+def test_a_message_that_a_hook_stopped_is_back_in_the_box(page, app):
+    # It stood in the chat as if it had been sent, with "Try another model" under it, and was gone
+    # after a reload.
+    gw, _workspace = app
+    say(page, "one")
+    guard = (
+        f'"{sys.executable}" -c "import sys; sys.stderr.write(\'No names, please\'); sys.exit(2)"'
+    )
+    gw.config["hooks"] = {"UserPromptSubmit": [{"command": guard}]}
+    page.fill("#input", "Write to Ada")
+    page.press("#input", "Enter")
+    assert until(lambda: page.is_visible(".note-row.err"))
+    said = "Couldn\u2019t send your message. Your hook stopped this message: No names, please. "
+    assert page.inner_text(".note-row.err") == said + "What you wrote is back in the box."
+    assert until(lambda: page.input_value("#input") == "Write to Ada")
+    assert rows(page) == ["one", "re: one"]
+    assert saved(gw) == ["one", "re: one"]
 
 
 def test_a_link_from_another_program_lands_in_the_message(page) -> None:

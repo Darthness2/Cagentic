@@ -1066,7 +1066,7 @@ def test_no_failure_sends_anybody_looking_for_a_setting() -> None:
 # -- what a reply did on the way ---------------------------------------------
 
 _ROW = """
-const row=(name,how,on='')=>({_tool:{...TOOLS[name],summary:on},
+const row=(name,how,on='',said='')=>({_tool:{...TOOLS[name],summary:on},querySelector:()=>({textContent:said}),
   classList:{contains:c=>c===how||c==='bad'&&how==='unrun'}});
 """
 
@@ -1130,6 +1130,10 @@ def test_steps_that_failed_or_never_ran_are_not_told_as_done() -> None:
     assert _activity(read, lost) == "Read a file, 1 failed"
     assert _activity(read, refused) == "Read a file, 1 not run"
     assert _activity(refused, refused) == "2 steps not run"
+    # A command had been at work for a while when Stop came: "not run" was not true.
+    cut = ("run_bash", "unrun", "npm test", "Stopped")
+    assert _activity(read, cut) == "Read a file, 1 stopped"
+    assert _activity(refused, cut) == "1 step not run, 1 stopped"
     # Naming two of many beside "6 failed" left open which six of how many.
     assert _activity(read, read, lost, lost, refused) == "5 steps, 2 failed, 1 not run"
 

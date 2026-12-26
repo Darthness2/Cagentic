@@ -657,12 +657,21 @@ def _first_words(message: str) -> str:
     return sessions.derive_title([{"role": "user", "content": message}])
 
 
+_EMPHASIS = re.compile(
+    r"(^|[^\w*/\\])(\*{1,3}|_)(?=[^\W_]|[\"'“(])([^*]*?[^\s*])\2(?![\w*/])",
+)
+
+
 def _as_title(text: str) -> str:
     """The chat title in a model's reply; "" when what it wrote isn't one."""
     line = next((ln for ln in text.splitlines() if ln.strip()), "")
     # A model often answers in Markdown even when asked for plain words, and
-    # "**Binary search**" then sat in the sidebar with its asterisks.
-    line = re.sub(r"[*_`#]+", "", line).strip().strip("\"'“”").rstrip(".,;:").strip()
+    # "**Binary search**" then sat in the sidebar with its asterisks. Only marks go, though:
+    # "Fix my_file_name.py" was called "Fix myfilename.py" (the page's `plainTitle` is the same).
+    line = re.sub(r"^\s*(?:#{1,6}|[-*+>])\s+|`+", "", line).strip()
+    line = _EMPHASIS.sub(r"\1\3", line).rstrip(".,;:").strip()
+    if not re.search('["“”]', line[1:-1]):  # around all of it, not around its first word
+        line = line.strip("\"'“”").rstrip(".,;:").strip()
     # Asked for 3-6 words. A template that ignores "don't think" answers with the start of its
     # reasoning, unmarked: "Okay, the user is asking for the capital of France. I need t".
     return line if len(line.split()) <= 10 and len(line) <= 80 else ""
@@ -697,14 +706,15 @@ class _ReplyRecord:
     def note(self, kind: str, data: dict) -> None:
         """Take one event of the turn, before the page gets it."""
         if kind in ("info", "warn"):
-            if data["text"] == SENT_IN_PART or data.get("topic") or data.get("wait"):
+            if data["text"] == SENT_IN_PART or data.get("topic") == "attached" or "wait" in data:
                 # The message itself shows it: read in part, or the files it came with. Or it is
                 # about the moment: a pause that is over by the time anybody reads this.
                 return
+            note = {key: data[key] for key in ("text", "topic") if data.get(key)}
             if self._arriving and not data.get("restart"):
-                self._held.append({"text": data["text"]})  # it belongs below what is arriving
+                self._held.append(note)  # it belongs below what is arriving
             else:
-                self._keep({"text": data["text"]})
+                self._keep(note)
         elif kind in ("user", "delta") or (kind == "thinking" and data.get("delta")):
             self._arriving = True
         else:
@@ -1563,11 +1573,13 @@ class Gateway:
         question that has already gone away must not silently answer the next one.
         """
         with self._ask_cv:
-            if prompt_id not in self._ask_pending:
+            engine = self._ask_pending.pop(prompt_id, None)
+            if engine is None:
                 return False
             self._ask_answers[prompt_id] = str(answer)
             self._ask_cv.notify_all()
-            return True
+        self._tell_answered(engine, prompt_id, str(answer))
+        return True
 
     def deliver_permission(self, answer: str, prompt_id: str, rule: str | None = None) -> bool:
         """Hand an answer to the turn waiting on that prompt. False when none is.
@@ -1579,7 +1591,8 @@ class Gateway:
         /rules call so a single click can't silently edit config on disk.
         """
         with self._perm_cv:
-            if prompt_id not in self._perm_pending:
+            engine = self._perm_pending.pop(prompt_id, None)
+            if engine is None:
                 _log.warning("ignoring permission answer for stale/unknown prompt id")
                 return False
             if answer == "rule" and rule != self._perm_rules.get(prompt_id):
@@ -1591,7 +1604,16 @@ class Gateway:
                 answer = "no"
             self._perm_answers[prompt_id] = answer
             self._perm_cv.notify_all()
-            return True
+        self._tell_answered(engine, prompt_id, answer)
+        return True
+
+    def _tell_answered(self, engine: object, prompt_id: str, answer: str) -> None:
+        """Have it known before the page that answered hears that it has. The turn said so once it
+        was awake: until then a second window could answer as well, and one that was just opened
+        asked again."""
+        emit = next((chat.emit for chat in self._all_chats() if chat.engine is engine), None)
+        if isinstance(emit, Reply):
+            emit.answered(prompt_id, answer)
 
     @property
     def panels_enabled(self) -> bool:
@@ -2583,6 +2605,7 @@ class Gateway:
                 {
                     "id": job.id,
                     "title": job.label,
+                    "command": job.kind == "bash",
                     "now": job.now,
                     "seconds": int(now - job.started_at),
                 }

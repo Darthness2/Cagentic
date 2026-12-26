@@ -287,6 +287,42 @@ def test_an_answer_that_was_asked_for_again_is_the_second_one_after_a_reload(app
     until(lambda: versions(here), ["3/3"])
 
 
+def test_a_second_answer_that_was_stopped_leads_back_to_the_first(model, window):
+    # The arrows come with the end of the reply, and after Stop the page didn't hear that any more:
+    # the first answer seemed to be gone for good.
+    page = window()
+    send(page, "a tale")
+    model.go("a tale")
+    until(lambda: answering(page), False)
+    model.gate("a tale").clear()
+    page.hover(".msg-row.assistant")
+    page.click('.msg-row.assistant [data-act="regen"]')
+    until(lambda: reply(page), "First of a tale.")
+    page.click("#stopBtn")
+    until(lambda: versions(page), ["2/2"])
+    assert not answering(page)
+    page.click('.versions [aria-label="Earlier reply"]')
+    until(lambda: reply(page), "First of a tale. And the rest.")
+
+
+def test_what_was_written_until_the_stop_got_there_is_shown(model, window):
+    # The page let go of the reply first. What the model wrote in that moment was in the chat, and on
+    # the page only after a reload, and a reply that was done by then stood there as stopped.
+    page = window()
+    page.evaluate(
+        """() => { const ask = window.fetch; window.fetch = async (url, how) => {
+          if (url === '/api/abort') await new Promise(go => setTimeout(go, 500));
+          return ask(url, how); }; }"""
+    )
+    send(page, "a tale")
+    until(lambda: reply(page), "First of a tale.")
+    page.click("#stopBtn")
+    model.go("a tale")
+    until(lambda: answering(page), False)
+    assert reply(page) == "First of a tale. And the rest."
+    assert page.locator(".note-row").count() == 0
+
+
 def to_front(page):
     """The person comes to this window, some seconds after they were last in it."""
     page.evaluate("_caughtUpAt = 0; window.dispatchEvent(new Event('focus'))")
