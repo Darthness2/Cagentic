@@ -3335,8 +3335,10 @@ class Gateway:
             )
 
         models = [
-            {**m, "can_chat": can_chat(m), **fits(m["size"], m["title"])} for m in found.magnitude
+            {**m, "also": [], "can_chat": can_chat(m), **fits(m["size"], m["title"])}
+            for m in found.magnitude
         ]
+        host = self._ollama_client().host
         for m in found.ollama:
             raw_details = m.get("details")
             details: dict = raw_details if isinstance(raw_details, dict) else {}
@@ -3347,6 +3349,8 @@ class Gateway:
             models.append(
                 {
                     "name": name,
+                    # Its file's other names here: it takes up its room once, for all of them.
+                    "also": [other for other in names_of(host, name) if other != name],
                     "size": size,
                     "modified": m.get("modified_at") or "",
                     "family": family,
@@ -3913,9 +3917,10 @@ class Gateway:
         if self._model_id(named) in able:
             return able[self._model_id(named)]["name"]
         inside = [
-            self._model_id(row["name"])
+            self._model_id(name)
             for row in (self.memory_status()["models"] if len(able) > 1 else [])
             if row["state"] == "loaded"
+            for name in (row["name"], *row["also"])
         ]
         able = {key: able[key] for key in inside if key in able} or able
         if len(able) > 1:

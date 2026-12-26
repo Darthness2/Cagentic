@@ -1319,6 +1319,16 @@ def test_deleting_one_of_two_names_leaves_the_model_in_memory(twins, ollama, gon
     _until(lambda: not ollama.loaded and _states(twins) == {})
 
 
+def test_the_list_knows_the_other_names_and_goes_on_with_one(twins) -> None:
+    # What a delete frees goes by it. And "goes on with Small", which has to be loaded first, was
+    # the answer to deleting one name of a model that is in memory and stays.
+    also = {m["name"]: m["also"] for m in twins.installed_models()["models"]}
+    assert also == {"big": ["twin"], "twin": ["big"], "small": [], "eyes": [], "index": []}
+    assert twins.installed_models()["after_delete"] == "twin"  # "big" is selected
+    changed, status = twins.delete_local_model("big")
+    assert status == 200 and changed["settings"]["model"] == "twin"
+
+
 @pytest.mark.parametrize("own, same", [("", True), ("num_gpu    3", False)])
 def test_a_model_made_from_another_is_that_one_in_memory(gw, ollama, monkeypatch, own, same):
     # "qwen3-pirate", made of qwen3 with `ollama create`, is the same file with other instructions.
