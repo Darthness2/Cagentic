@@ -3233,7 +3233,7 @@ function paintWait(){
 }
 function setWaitPhase(phase,since){
   if(wait.phase===phase) return;
-  if(wait.phase==='loading') noteLoadTime(wait.spec,(Date.now()-wait.since)/1000);
+  if(wait.phase==='loading'&&phase) noteLoadTime(wait.spec,(Date.now()-wait.since)/1000); // '': stopped, or it failed
   wait.phase=phase; wait.since=since||Date.now();
   paintWait(); paintModelState();
 }
@@ -3248,6 +3248,7 @@ function syncWait(){
 // what the last look at the engines says: it knows of a load that waits for something else.
 function waitForModel(d){
   if(!live.thinking) return;
+  if(wait.spec!==d.model) wait.since=Date.now(); // another one was chosen, and its load begins now
   wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||0;
   if(d.state==='ready') memHeard();
   setWaitPhase(d.state!=='ready'?'loading':wait.again?'thinking':'reading'); paintWait(); paintModelState();

@@ -263,6 +263,29 @@ def test_a_model_that_is_loading_is_not_called_thinking() -> None:
     assert at("thinking", 2)[0] == "Thinking"
 
 
+@needs_node
+def test_the_usual_time_is_that_of_loads_that_ended() -> None:
+    """ "Loading 2s of about 3s" stood over two minutes of loading, because somebody had once pressed
+    Stop after 3; and a model chosen in the middle of a wait began with the seconds of the first."""
+    setup = r"""
+    const kept={}, wait={phase:'loading',spec:'gemma3:12b',since:Date.now()-5000,again:false};
+    const LOAD_TIMES_KEY='k', localStorage={getItem:()=>kept.k||'{}',setItem:(k,v)=>{ kept.k=v; }};
+    const live={thinking:{}}, mbKey=n=>n, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{};
+    """
+    names = ("loadTimes", "noteLoadTime", "setWaitPhase", "waitForModel")
+
+    def learned(*steps: str) -> dict:
+        said = f"({', '.join(steps)}, [loadTimes(), Math.round((Date.now()-wait.since)/1000)])"
+        return page(said, *names, before=setup)
+
+    ready = "waitForModel({model:'gemma3:12b',state:'ready'})"
+    other = "waitForModel({model:'llama3.2:3b',state:'loading'})"
+    assert learned("setWaitPhase('')")[0] == {}
+    assert learned(ready)[0] == {"gemma3:12b": 5}
+    assert learned(other) == [{}, 0]
+    assert learned(other, other.replace("loading", "ready"))[0] == {}
+
+
 _STATE = r"""
 const state={settings:{model:'gemma3:12b',models:[]},connection:'online'};
 const mm={catalog:{groups:[{models:MODELS}]}}, wait={phase:'',spec:'',since:0};
