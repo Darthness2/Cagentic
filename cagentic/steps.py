@@ -94,6 +94,7 @@ _NOT_RUN: tuple[tuple[str, str], ...] = (
 
 # What the model reads of a call that Stop came before.
 STOPPED = "not finished, because the reply was stopped."
+_CUT_SHORT = "stopped by the user"  # and of a command that Stop ended (see `processes.Stopped`)
 
 # Added to the result of a step whose change to a file was taken back. The model would go on from a
 # file that isn't there any more, and the chat has to say so when it is opened again.
@@ -193,6 +194,10 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
     if refused:
         body = {"command": str(args.get("command") or "")} if tool in SHELL_TOOLS else None
         return _step(tool, "unrun", "unrun", about, refused, body)
+    if error.startswith(_CUT_SHORT):
+        # It was at work until then: "Couldn't run" was wrong.
+        name = "ok" if tool in SHELL_TOOLS else "unrun"
+        return _step(tool, "unrun", name, about, "Stopped", _body(tool, args, result, "Stopped"))
     if tool == "agent_call" and (not failed or error.startswith("the helper ")):
         return _helped(about, failed, error, result)
     if tool == "agent_call_async" and not failed:

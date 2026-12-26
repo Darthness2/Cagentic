@@ -120,6 +120,11 @@ def test_a_command_opens_to_what_it_printed_and_nothing_else() -> None:
     step = told("run_bash", {"command": "x"}, late, "x")
     assert (step["step"], step["outcome"]) == ("Ran", "Stopped, because it took too long")
     assert step["body"]["text"] == "up"
+    # By Stop, and it was running until then: "Couldn't run … Stopped by the user" in red was wrong.
+    halted = command_result(-1, [("stdout", "tick")], ended="stopped by the user")
+    step = told("run_bash", {"command": "x"}, halted, "x")
+    assert (step["went"], step["step"], step["outcome"]) == ("unrun", "Ran", "Stopped")
+    assert step["body"] == {"command": "x", "text": "tick"}
     quiet = command_result(0, [("output", "")]) + "\n[note: 'bash' is an alias for 'run_bash']"
     assert told("run_bash", {"command": "true"}, quiet, "true")["body"] == {"command": "true"}
 

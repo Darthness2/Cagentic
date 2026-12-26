@@ -2006,6 +2006,7 @@ class QueryEngine:
         # What this turn's requests go over, so that a stop ends the one that is open.
         self._call = hang_up.Call()
         self._partial = _PartialReply()
+        self._begun = 0  # how many calls of the last step a front end has seen begin
         self._turn_open = self._declined = False
         self._plan_shown_this_turn = False
         self._nudge = ""
@@ -2693,13 +2694,26 @@ class QueryEngine:
         )
         message = self.messages[at]
         role = "tool" if message.get("tool_calls") else "user"
-        answered = sum(
-            1
-            for m in self.messages[at + 1 :]
-            if m.get("role") == "tool" or str(m.get("content") or "").startswith("Tool result for ")
-        )
-        for call in _calls_of(message)[answered:]:
-            self._record_unrun_call(call["function"]["name"], role, STOPPED_STEP)
+        still_open = [call["function"]["name"] for call in _calls_of(message)]
+        for m in self.messages[at + 1 :]:
+            said = str(m.get("content") or "")
+            name = str(m.get("name") or "")
+            if said.startswith("Tool result for "):
+                name = said.partition("\n")[0].removeprefix("Tool result for ").rstrip(":")
+            elif m.get("role") != "tool":
+                continue
+            # By name: the calls that the loop guard left out are answered before the others.
+            if name in still_open:
+                still_open.remove(name)
+            self._begun -= not m.get("_unrun")
+        for n, name in enumerate(still_open):
+            # One that hadn't begun was never on screen. A chat opened again had it as "Stopped".
+            self._record_unrun_call(
+                name,
+                role,
+                STOPPED_STEP if n < self._begun else "not run, because the reply was stopped.",
+            )
+        self._begun = 0
 
     def sees_pictures(self, model: str = "") -> bool | None:
         """Whether the model can look at a picture. None when its server doesn't say."""
@@ -2965,6 +2979,7 @@ class QueryEngine:
             calls = [(name, tidy_arguments(name, args), role) for name, args, role in calls]
             self.messages.append(msg)
             self._partial.forget()
+            self._begun = 0
 
             self._record_transcript(
                 "assistant",
@@ -3569,6 +3584,7 @@ class QueryEngine:
         answered = 0
         for ev in self.executor.execute(cleaned_calls):
             if ev.kind == "tool_call":
+                self._begun += 1
                 _poke_browser(self.state, activity=running_label(ev.data.get("name", "")))
             if ev.kind != "tool_result":
                 yield ev

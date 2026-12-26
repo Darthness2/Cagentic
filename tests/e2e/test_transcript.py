@@ -179,6 +179,7 @@ CASES: dict[str, list[tuple]] = {
         ),
         ("", "Saved.", []),
     ],
+    "halted": [("", "", [READ, call("run_bash", command="echo tick; sleep 30"), READ])],
     "fails": [("", "", [READ]), ("Now the answer.", "Half an ans", OllamaError("it stopped"))],
     "long": [
         (
@@ -200,6 +201,8 @@ CASES: dict[str, list[tuple]] = {
         )
     ],
 }
+
+ENDING = [case for case in CASES if case != "halted"]
 
 
 class CaseClient:
@@ -311,7 +314,7 @@ def reloaded(pg) -> str:
     return pg.evaluate(DUMP)
 
 
-@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize("case", ENDING)
 def test_a_chat_opened_again_looks_as_it_did(page, case) -> None:
     say(page, case)
     finish(page)
@@ -322,7 +325,7 @@ def test_a_chat_opened_again_looks_as_it_did(page, case) -> None:
     assert reloaded(page) == live
 
 
-@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize("case", ENDING)
 def test_a_reply_looks_the_same_to_a_window_that_came_halfway(app, page, case) -> None:
     app[1].pace = 0.03
     say(page, case)
@@ -456,6 +459,25 @@ def test_stop_closes_an_open_approval(app, page, case) -> None:
     page.evaluate("document.querySelector('.tool-activity').open = true")
     page.wait_for_timeout(100)
     assert page.locator(".tool-view").count() == 0
+
+
+def test_a_command_that_was_stopped_says_what_it_had_printed(app, page) -> None:
+    # The row was a dead end until the page was loaded again, when it said "Couldn't run", and a
+    # step stood below it that had never begun.
+    say(page, "halted")
+    page.click(".perm-box:not(.fresh) .yes")
+    page.wait_for_selector(".thinking-label:has-text('Running a command')")
+    time.sleep(0.7)
+    page.click("#stopBtn")
+    page.wait_for_selector(".tool-row:last-child button.tool-line", state="attached")
+    live = page.evaluate(DUMP)
+    assert page.text_content(".tool-activity > summary") == "Read a file, 1 stopped"
+    page.click(".tool-activity > summary")
+    page.click(".tool-row:last-child button.tool-line")
+    assert page.inner_text(".tool-view pre") == "$ echo tick; sleep 30\ntick"
+    assert page.locator(".tool-row").count() == 2
+    until(lambda: not app[0].is_busy())
+    assert reloaded(page) == live
 
 
 def workspace_has(gw, name: str) -> bool:

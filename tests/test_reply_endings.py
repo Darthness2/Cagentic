@@ -15,6 +15,7 @@ import pytest
 
 from cagentic import engine as engine_module
 from cagentic.engine import QueryEngine, _Markup, _text_calls, normalize_messages_for_api
+from cagentic.gateway import _tool_details
 from cagentic.ollama_client import (
     ModelMemoryError,
     OllamaError,
@@ -129,7 +130,13 @@ def test_a_stop_between_two_tool_calls_does_not_run_the_second(make) -> None:
             engine._abort_turn = True  # what Stop does
     assert not (engine.state.workspace / "a").exists()
     results = [m["content"] for m in engine.messages if m["role"] == "tool"]
-    assert len(results) == 2 and results[1].startswith("ERROR: not finished")
+    # Neither is it a step of the reply: the page never had it, and a chat opened again said that
+    # it had been "Stopped".
+    assert len(results) == 2
+    assert results[1] == "ERROR: not run, because the reply was stopped."
+    at = next(i for i, m in enumerate(engine.messages) if m.get("tool_calls"))
+    [step] = _tool_details(engine.messages[at]["tool_calls"], engine.messages, at + 1)
+    assert (step["name"], step["went"]) == ("list_dir", "ok")
     assert engine.messages[-1]["ending"]["how"] == "stopped"
 
 

@@ -2183,7 +2183,8 @@ function toolActivityText(rows){
   const parts=short?shown.map((g,i)=>i?lower(g.text):g.text):[rows.length+' steps'];
   if(more&&short) parts.push(more+' more step'+(more===1?'':'s'));
   if(failed.length) parts.push(failed.length+(parts.length?'':' step'+(failed.length===1?'':'s'))+' failed');
-  if(unrun.length) parts.push(unrun.length+(parts.length?'':' step'+(unrun.length===1?'':'s'))+' not run');
+  const cut=unrun.filter(row=>row.querySelector('.tres').textContent==='Stopped').length;
+  for(const [n,what] of [[unrun.length-cut,' not run'],[cut,' stopped']]) if(n) parts.push(n+(parts.length?'':' step'+(n===1?'':'s'))+what);
   return parts.join(', ');
 }
 function syncToolActivity(activity){
@@ -5724,13 +5725,28 @@ async function abortGeneration(){
   hangUp();
   // The half-written reply stays on screen, so it has to stop looking live:
   // without this its block cursor kept blinking until the page was reloaded.
-  clearThinking(); settleLiveBody(); settleStaleTurnUI();
+  clearThinking(); settleLiveBody();
+  const cut=[...mine.toolRows.values()].filter(row=>row.classList.contains('pending'));
+  settleStaleTurnUI();
   try{ await fetch('/api/abort',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(which)}); }catch(e){}
+  if(cut.length) hearTheEnd(which,mine,cut);
   if(live!==mine) return;   // another chat was opened while the gateway answered
   const undone=undoEmptyEdit();
   if(!undone) addEnding({how:'stopped',text:'This reply was stopped.'});
   finishTurn(false,!undone);
   if(undone){ undone.reopen(); if(undone.answer) toast('Stopped. The old reply is still here.'); }
+}
+// How the steps ended that Stop came into. The page has let go of the reply by then: a file that was
+// written in that moment stood there as "Stopped", and so did a command that had printed something.
+async function hearTheEnd({chat,reply},mine,rows){
+  try{
+    await readSSE(await fetch('/api/chat/events?chat='+encodeURIComponent(chat)+'&reply='+encodeURIComponent(reply)+'&after='+mine.seen),ev=>{
+      const row=ev.kind==='tool_result'&&mine.toolRows.get(ev.data.id);
+      if(!rows.includes(row)||!row.isConnected) return;
+      const box=row.closest('.msg-row'); finishToolRow(row,ev.data);
+      box.querySelector('.made-files')?.remove(); closeReply(box);
+    });
+  }catch(e){}   // another message has been sent since, say
 }
 function restoreComposerDraft(text,presentation={}){
   const display=presentation.displayText!==undefined?presentation.displayText:_splitUserPayload(text).text;
