@@ -353,6 +353,7 @@ def test_the_page_hears_that_ollama_is_being_started(monkeypatch) -> None:
 )
 def test_starting_ollama_is_only_offered_where_it_can_help(monkeypatch, host, command, problem):
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: command)
+    monkeypatch.setattr("cagentic.ollama_client._FACTS", {})
     fake = FakeOllama()
     fake.host = host
     memory = ModelMemory(lambda: fake)

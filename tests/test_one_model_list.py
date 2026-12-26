@@ -637,13 +637,18 @@ def test_a_cancelled_download_is_thrown_away_in_magnitude_too(gateway, engine):
 
 def test_a_cancel_during_the_setup_downloads_nothing(gateway, engine, monkeypatch):
     held, inside = threading.Event(), threading.Event()
+    others = threading.enumerate()  # what a test before this one may have left
     monkeypatch.setattr(magnitude, "executable", lambda: None)
     monkeypatch.setattr(engine, "install", lambda: (inside.set(), held.wait(5)))
     gateway.start_pull(BIG, setup=True)
     assert inside.wait(5)
     gateway.cancel_pull(BIG)
     held.set()
-    until(lambda: not [t for t in threading.enumerate() if t.name == "cagentic-pull"])
+    until(
+        lambda: (
+            not [t for t in threading.enumerate() if t.name == "cagentic-pull" and t not in others]
+        )
+    )
     assert engine.asked == []
 
 

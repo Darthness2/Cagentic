@@ -2035,10 +2035,17 @@ def test_a_computer_without_ollama_is_told_what_is_missing(monkeypatch):
     # who has no Ollama to open.
     monkeypatch.setattr(model_hub.PullManager, "SETS_UP", 0.3)
     started, missing = [], ["Ollama isn't installed on this computer."]
+    seen_missing = [0.0]
+
+    def look():
+        if missing[0]:
+            seen_missing[0] = time.monotonic()
+        return missing[0]
+
     manager, there = _no_ollama(
         monkeypatch,
         ensure_ollama=lambda: started.append(time.monotonic()) or "Ollama was started, but it …",
-        cannot_start=lambda: missing[0],
+        cannot_start=look,
     )
     row = manager.start("llama3.2")
     assert row["ollama"] == ""  # nobody has looked yet
@@ -2050,11 +2057,11 @@ def test_a_computer_without_ollama_is_told_what_is_missing(monkeypatch):
 
     # Installed now. Its own setup starts it when it is done, and started into the middle of that it
     # would come up without half of its files.
-    missing[0], installed = "", time.monotonic()
+    missing[0] = ""
     _until(lambda: manager.list()[0]["problem"] == "")
     assert manager.list()[0]["status"].startswith("Ollama isn't running. If it doesn't start by")
     _until(lambda: started)
-    assert started[0] - installed >= 0.3
+    assert started[0] - seen_missing[0] >= 0.3
     there.set()
     assert _wait(manager, "llama3.2", "done")["ollama"] == ""
     assert len(started) == 1
@@ -2086,6 +2093,7 @@ def test_the_downloader_of_the_app_knows_whether_ollama_is_installed(monkeypatch
     client = SimpleNamespace(host="http://127.0.0.1:11434")
     monkeypatch.setattr(desktop, "_is_a_service", lambda host: False)
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    monkeypatch.setattr("cagentic.ollama_client._FACTS", {})
     downloads = model_hub.ollama_downloads(lambda: client)
     assert downloads._cannot_start() == "Ollama isn't installed on this computer."
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: ["ollama", "serve"])

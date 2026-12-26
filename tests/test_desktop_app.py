@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cagentic import cli, config, desktop, hardware
+from cagentic import cli, config, desktop, hardware, model_memory, ollama_client
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -259,6 +259,7 @@ class Ollama:
         self.host = "http://127.0.0.1:11434"
         self._comes_up = comes_up
         monkeypatch.setattr(desktop, "_starts", {})
+        monkeypatch.setattr(ollama_client, "_FACTS", {})
         monkeypatch.setattr(desktop, "OLLAMA_LOOK", 0.01)
         monkeypatch.setattr(
             desktop, "ollama_launch_command", lambda: ["ollama", "serve"] if installed else None
@@ -525,6 +526,42 @@ def test_ollama_is_started_where_cagentic_looks_for_it(monkeypatch):
     monkeypatch.setenv("OLLAMA_HOST", "0.0.0.0:11500")
     desktop.start_ollama(["ollama", "serve"], "http://127.0.0.1:11500")
     assert seen[2]["OLLAMA_HOST"] == "0.0.0.0:11500", "the person's own setting stands"
+
+
+def test_ollama_installed_while_cagentic_is_open_comes_up_with_its_server(monkeypatch, tmp_path):
+    """Its app finds `ollama.exe` on the PATH only. A Cagentic that was open before Ollama was
+    installed has the old one, and on a real Windows machine the app came up without a server."""
+    seen: list[dict] = []
+    monkeypatch.setattr(
+        desktop.subprocess, "Popen", lambda command, **kw: seen.append(kw["env"]) or object()
+    )
+    monkeypatch.setattr(desktop.sys, "platform", "win32")
+    monkeypatch.setenv("PATH", "from before")
+    app = tmp_path / "Ollama" / "ollama app.exe"
+    desktop.start_ollama([str(app), "hidden"])
+    assert seen[0]["PATH"].split(desktop.os.pathsep) == [str(app.parent), "from before"]
+
+
+def test_an_ollama_that_answered_a_minute_ago_is_not_called_missing(monkeypatch):
+    """One from Docker or the zip isn't where an installer puts it, so when it stopped while a
+    message loaded its model it "wasn't installed on this computer"."""
+    stopped = Ollama(monkeypatch, installed=False)
+    monkeypatch.setattr(ollama_client.requests, "get", lambda *a, **k: Listed())
+    ollama_client.OllamaClient(stopped.host).list_models_detailed()
+    said = "Ollama isn't running. Start it, then try again."
+    assert desktop.wake_ollama(stopped) == said
+    assert model_memory._cannot_start(stopped.host) == said
+    assert desktop.ollama_is_missing("http://127.0.0.1:11500"), "nobody has seen one there"
+
+
+class Listed:
+    """Ollama's list of models with one in it."""
+
+    status_code = 200
+    text = ""
+
+    def json(self) -> dict:
+        return {"models": [{"name": "llama3.2:latest"}]}
 
 
 def test_trying_again_leaves_one_watcher_and_the_old_ones_keep_quiet(tmp_path, monkeypatch):

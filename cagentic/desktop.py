@@ -177,6 +177,18 @@ def ollama_launch_command() -> list[str] | None:
     return [binary, "serve"] if binary else None
 
 
+def ollama_is_missing(host: str) -> bool:
+    """Whether this computer has no Ollama for *host*, as far as Cagentic can tell.
+
+    One from Docker or the zip is not where an installer puts it, so what it listed in this run
+    counts too: the moment it stopped, it "wasn't installed" for people it had just answered.
+    """
+    from .ollama_client import has_answered
+
+    here = _is_local_host(host) and not _is_a_service(host)
+    return here and ollama_launch_command() is None and not has_answered(host)
+
+
 def start_ollama(command: list[str], host: str = "") -> Any:
     """Start Ollama detached from this process, so closing Cagentic leaves it running.
 
@@ -187,6 +199,12 @@ def start_ollama(command: list[str], host: str = "") -> Any:
     at = urlparse(host)
     if at.port not in (None, 11434) and not env.get("OLLAMA_HOST"):
         env["OLLAMA_HOST"] = at.netloc
+    if sys.platform == "win32":
+        # Its app looks for `ollama.exe` on the PATH and says nothing when it isn't there. A
+        # Cagentic that was open when Ollama was installed hands on the PATH from before, so the
+        # app came up in the tray without a server. Ollama's installer starts it like this, too.
+        folder = str(Path(command[0]).parent)
+        env["PATH"] = os.pathsep.join(filter(None, (folder, env.get("PATH"))))
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -263,9 +281,9 @@ def _bring_up(client: Any) -> str:
     state = ollama_state(client)
     if state == "running":
         return ""
-    command, service = ollama_launch_command(), _is_a_service(client.host)
-    if state == "stopped" and _is_local_host(client.host) and command is None and not service:
+    if state == "stopped" and ollama_is_missing(client.host):
         return "Ollama isn't installed on this computer."
+    command, service = ollama_launch_command(), _is_a_service(client.host)
     process, patience = None, OLLAMA_PATIENCE
     if state == "stopped" and service:
         patience = OLLAMA_SERVICE_PATIENCE
