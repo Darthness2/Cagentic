@@ -5272,6 +5272,7 @@ function warmModel(){
   const spec=state.settings.model, text=input.value.trim();
   // Not while another one is being chosen: whoever typed right after the click loaded the model they had
   // just left, and the one they wanted had to wait until that was in memory.
+  if(!text) _readFor='';
   if(mm.switching||!spec||!text||text.startsWith('/')||state.busy) return;
   const kind=modelState(spec).kind;
   if(kind==='loaded'){ if(_readFor!==state.currentId+' '+spec) readAhead(); return; }
@@ -5280,8 +5281,9 @@ function warmModel(){
 }
 // Before its first word a model reads all that it is sent: its instructions, the tools and the chat so far.
 // On a slow computer that took longer than the answer did, and it only began with Send. It keeps what it has
-// read, so it begins as soon as the model is in memory, and with the first words typed in a chat it may not
-// have read yet. Whether the model is free for that is for the gateway to know.
+// read, so it begins as soon as the model is in memory, and with the first words of every message: another
+// chat, or a tool switched on in Settings, and it has other things to read. Whether the model is free for
+// that is for the gateway to know.
 let _readFor='';
 function readAhead(){
   const spec=state.settings.model;
@@ -6477,7 +6479,7 @@ async function saveSetting(patch,refused){
       if(_stSaving){ state.settings.providers=saved.providers; return true; }
       saved=await api('/api/settings');
     }
-    adoptSettings(saved,since);
+    adoptSettings(saved,since); _readFor='';
     stAfterSave(); stStatus('Saved'); setConnectionState('online');
     return true;
   }catch(e){
