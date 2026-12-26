@@ -7321,6 +7321,16 @@ function tnCtxHint(value){
   else warn=false;
   el.textContent=text; el.classList.toggle('pending',warn);
 }
+// The slider and the words under the label go with the number in the box while it is being typed. They
+// kept describing the old one until the keyboard left it.
+function tnPaintCtx(){
+  const box=$('#tn-num_ctx'), typed=box===document.activeElement&&box.validity.valid, stops=tnStops(), range=$('#tnCtxRange');
+  const length=typed?+box.value:state.settings.tuning.num_ctx, tokens=length||tnAuto(), at=stops.findIndex(n=>n>=tokens);
+  range.max=stops.length-1;
+  if(range!==document.activeElement&&!_tnMoving) range.value=at<0?stops.length-1:at;
+  range.setAttribute('aria-valuetext',(length?'':'Automatic, ')+tnK(tokens)+' tokens');
+  if(!_tnMoving) tnCtxHint(length);
+}
 function tnFill(){
   const t=(state.settings&&state.settings.tuning)||null; if(!t) return;
   const active=document.activeElement, st=_tuneStatus, limits=(st&&st.limits)||{}, params=limits.parameters||{};
@@ -7340,11 +7350,8 @@ function tnFill(){
     el.value=v===null||v===undefined?'':v;
   });
   $('#tnCompactVal').textContent=t.compact_at+'%';
-  const stops=tnStops(), range=$('#tnCtxRange'), tokens=t.num_ctx||tnAuto(); range.max=stops.length-1;
-  if(range!==active&&!_tnMoving){ let at=stops.findIndex(n=>n>=tokens); range.value=at<0?stops.length-1:at; }
-  range.setAttribute('aria-valuetext',(t.num_ctx?'':'Automatic, ')+tnK(tokens)+' tokens');
   $('#tn-num_ctx').placeholder='Auto ('+tnK(tnAuto())+')';
-  if(!_tnMoving) tnCtxHint(t.num_ctx);
+  tnPaintCtx();
   $('#tnLayersHint').textContent='0 runs the model on the processor only. Automatic fits as many as it can.'+(limits.layers?' This model has '+limits.layers+'.':'');
   tnPaintStatus();
 }
@@ -7416,6 +7423,8 @@ document.querySelectorAll('#settingsModal input[type=number]').forEach(el=>{
   });
 });
 $('#tn-compact_at').addEventListener('input',e=>{ $('#tnCompactVal').textContent=e.target.value+'%'; });
+// After a pause: on the way to 32768 there is 3276, which would warn that it is short.
+$('#tn-num_ctx').addEventListener('input',()=>{ clearTimeout(tnPaintCtx.soon); tnPaintCtx.soon=setTimeout(tnPaintCtx,350); });
 // While the slider is held, an answer to something else doesn't put the saved number back beside it.
 for(const type of ['pointerup','change','blur']) $('#tnCtxRange').addEventListener(type,()=>{ _tnMoving=false; });
 $('#tnCtxRange').addEventListener('input',e=>{ const n=tnStops()[+e.target.value]; _tnMoving=true; $('#tn-num_ctx').value=n; tnCtxHint(n); });
