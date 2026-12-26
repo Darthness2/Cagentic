@@ -3959,11 +3959,12 @@ function projectsInOrder(){
   const at=p=>Math.max(p.created_at||0,last[p.id]||0);
   return [...state.projects].sort((a,b)=>at(b)-at(a));
 }
-// "**Rome**" and "# Rome" lose their marks. Every * _ ` and # did, so a chat called "C# basics" read
-// "C basics", parse_args lost its line, and the box to rename them held them that way.
+// Without the marks of Markdown, and only those: "fix my_file_name.py" stood there as "myfilename.py".
 function plainTitle(t){
-  return String(t||'').replace(/^\s*#+\s+/,'').replace(/(`+)(.+?)\1/g,'$2')
-    .replace(/(^|[^\p{L}\p{N}*])(\*{1,3})([^\s*](?:.*?[^\s*])?)\2(?![\p{L}\p{N}*])/gu,'$1$3').replace(/\s+/g,' ').trim();
+  return String(t||'').replace(/^\s*(?:#{1,6}|[-*+>])\s+|`+/g,'')
+    .replace(/(^|[^\p{L}\p{N}*_\/\\])(\*{1,3}|_)(?=[\p{L}\p{N}"'\u201c(])([^*]*?[^\s*])\2(?![\p{L}\p{N}*_\/])/gu,'$1$3')
+    .replace(/([\p{L}\p{N}.,:;!?)"'\u201d])\*{2,3}(?![\p{L}\p{N}*\/])/gu,'$1')   // the end of one that began before
+    .replace(/\s+/g,' ').trim();
 }
 // A piece of a message can begin or end in the middle of such a pair.
 function plainWords(t){ return String(t||'').replace(/\*\*|`/g,'').replace(/(^|\s)#{1,6}\s/g,'$1').replace(/\s+/g,' ').trim(); }
