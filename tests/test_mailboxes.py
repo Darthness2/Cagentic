@@ -487,7 +487,36 @@ def test_a_mistake_is_told_and_nothing_is_connected(server):
     assert said.endswith("on their website. Nothing was connected.")
     row = steps.told("email_connection_create", {"username": ME}, said)
     assert row["outcome"].startswith("The user name or the password was not accepted by 127")
-    assert _call("email_connection_list") == "(no mailboxes are connected)"
+    assert "an app password" in row["body"]["text"], "what to do about it opens under the step"
+    assert _call("email_connection_list").startswith("(no mailboxes are connected)\n[")
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("email_connection_create", {}),
+        ("email_connection_create", {"username": "me@gmail.com"}),
+        ("calendar_connection_create", {"name": "Work"}),
+        ("email_connection_list", {}),
+        ("calendar_connection_list", {}),
+        ("inbox_list", {}),
+        ("calendar_event_list", {}),
+    ],
+)
+def test_the_model_sends_people_to_the_settings_with_a_password(name, args):
+    """Asked to connect a mailbox, it asked for the password in the chat, where it stays, and where
+    a model in the cloud reads it."""
+    ctx = tools.ToolContext(Path.cwd())
+    said = tools.call_problem(name, args, ctx) or _call(name, **args)
+    assert "Settings > Tools, 'Add a" in said and "don't ask for a password" in said
+    row = steps.told(name, args, said)
+    assert "Tell them so" not in str(row), "that is said to the model, not to the person"
+
+
+def test_a_mailbox_that_can_not_be_connected_is_not_sent_to_the_settings():
+    ctx = tools.ToolContext(Path.cwd())
+    said = tools.call_problem("email_connection_create", {"username": "me@hotmail.com"}, ctx)
+    assert "Hotmail" in said and "Settings" not in said
 
 
 def test_disconnecting_takes_its_mail_along(server):

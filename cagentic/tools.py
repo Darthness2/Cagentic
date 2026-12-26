@@ -1921,7 +1921,10 @@ def t_calendar_event_list(args: dict, ctx: ToolContext) -> str:
         span = {"start_at": start, "end_at": end, "all_day": True}
         said = _personal_os.say_span(span).removesuffix(", all day")
         if not _integrations.names():  # "nothing tomorrow" was said with a full day on the phone
-            behind = "\n[None of the user's own calendars is connected: this knows only what was added here.]"
+            behind = (
+                "\n[None of the user's own calendars is connected: this knows only what was added "
+                f"here. {_join_there('calendar')}]"
+            )
         return f"(no calendar events {said}){behind}"
     calendars = _integrations.names()
     more = f"\n… {len(events) - 100} more" if len(events) > 100 else ""
@@ -1989,9 +1992,18 @@ def t_personal_briefing(args: dict, ctx: ToolContext) -> str:
     return "\n".join(lines)
 
 
+def _join_there(what: str) -> str:
+    """A password or a private address that is typed into a chat stays in it, and a model in the
+    cloud reads it. So the way that needs neither is named, instead of asking for them."""
+    return (
+        f"The user connects a {what} in the Cagentic app: Settings > Tools, 'Add a {what}' under "
+        f"'Calendar and goals'. Tell them so, and don't ask for a password or an address here."
+    )
+
+
 def t_calendar_connection_create(args: dict, ctx: ToolContext) -> str:
     if not args.get("url"):
-        return "ERROR: missing argument 'url': the address of the calendar"
+        return f"ERROR: the address of the calendar is needed\n[{_join_there('calendar')}]"
     try:
         result = _integrations.connect(
             str(args.get("name") or ""),
@@ -2031,7 +2043,7 @@ def t_calendar_connection_create(args: dict, ctx: ToolContext) -> str:
 def t_calendar_connection_list(args: dict, ctx: ToolContext) -> str:
     connections = _integrations.list_connections()
     if not connections:
-        return "(no calendars are connected)"
+        return f"(no calendars are connected)\n[{_join_there('calendar')}]"
     return "\n".join(
         f"{item['id']}  {item['name']}  ({_calendar_words(item)}: {item['detail']})"
         + (f" {item['note']}" if item["note"] else "")
@@ -2124,7 +2136,10 @@ def t_inbox_list(args: dict, ctx: ToolContext) -> str:
         include_archived=bool(args.get("include_archived", False)),
         limit=args.get("limit", 100),
     )
-    about = "".join(f"\n[{line}]" for line in _inbox.about_mail())
+    known = _inbox.about_mail()
+    if not _inbox.list_email_connections():
+        known.append(_join_there("mailbox"))
+    about = "".join(f"\n[{line}]" for line in known)
     if not items:
         return "(inbox is empty)" + about
     return "\n".join(_inbox_line(item) for item in items) + about
@@ -2191,7 +2206,7 @@ def t_email_connection_create(args: dict, ctx: ToolContext) -> str:
 def t_email_connection_list(args: dict, ctx: ToolContext) -> str:
     connections = _inbox.list_email_connections()
     if not connections:
-        return "(no mailboxes are connected)"
+        return f"(no mailboxes are connected)\n[{_join_there('mailbox')}]"
     return "\n".join(
         f"{item['id']}  {item['name']}  ({item['endpoint']}: {item['detail']})"
         for item in connections
@@ -2440,8 +2455,14 @@ def call_problem(name: str, args: dict, ctx: ToolContext) -> str:
     if name in ("calendar_event_update", "calendar_event_delete"):
         return _event_to_change(args)[1]
     if name == "email_connection_create":
-        problem = _inbox.not_possible(*(str(args.get(key) or "") for key in _MAILBOX))
-        return f"ERROR: {problem}" if problem else ""
+        address, password, host = (str(args.get(key) or "") for key in _MAILBOX)
+        if not (problem := _inbox.not_possible(address, password, host)):
+            return ""
+        # Outlook.com can't be connected there either.
+        could = not _inbox.not_possible(address or "a@example.com", "x", host)
+        return f"ERROR: {problem}" + (f"\n[{_join_there('mailbox')}]" if could else "")
+    if name == "calendar_connection_create" and not args.get("url"):
+        return t_calendar_connection_create(args, ctx)
     if name != "mcp_call":
         return change_problem(name, args, ctx)
 
@@ -4583,7 +4604,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_connection_create",
-            "description": "Connect the user's calendar. kind ical: the secret iCal address of a Google or Outlook calendar, only read. kind caldav: an account with a password, like iCloud (caldav.icloud.com), Fastmail or Nextcloud, both ways; most want an app password. The user can also do it in Settings > Tools, where you don't see the password.",
+            "description": "Connect the user's calendar. kind ical: the secret iCal address of a Google or Outlook calendar, only read. kind caldav: an account with a password, like iCloud (caldav.icloud.com), Fastmail or Nextcloud, both ways; most want an app password. Only for an address the user has typed here by themselves: otherwise they connect it in the app, in Settings > Tools.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4737,8 +4758,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "Connect the user's mailbox (IMAP), so that inbox_list shows their unread mail: who "
                 "wrote, when and about what, not the text. Needs their e-mail address and a "
                 "password. Gmail, iCloud and Yahoo want an app password, made on their website. "
-                "Outlook.com and Hotmail can't be connected. The user can also do it in Settings > "
-                "Tools, where you don't see the password."
+                "Outlook.com and Hotmail can't be connected. Only for a password the user has typed "
+                "here by themselves: otherwise they connect it in the app, in Settings > Tools."
             ),
             "parameters": {
                 "type": "object",

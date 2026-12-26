@@ -466,6 +466,8 @@ When an answer is easier to read as a picture, the assistant calls
 `show_widget` and the result opens in a responsive workspace beside the chat —
 bar, line and pie charts, tables, stat blocks, progress bars, metrics, and alerts.
 
+Your own calendars and mailboxes are connected in **Settings > Tools**, under "Calendar and goals": **Add a calendar** and **Add a mailbox** say what each provider wants, read once to see whether it works, and show afterwards when each was read last. A password or a private address typed there doesn't end up in a chat.
+
 Calendars can synchronize directly:
 
 - **iCalendar feeds** (`https://…/*.ics` or `webcal://…`) import events from Google Calendar, Outlook, Apple Calendar, and other products that expose a subscription URL.
@@ -475,7 +477,7 @@ Calendar connections can refresh automatically in the background. Connector cred
 
 The unified inbox combines manual capture with standards-based IMAP ingestion. Email sync imports unread message headers—sender, subject, date, message ID, and size metadata—without downloading message bodies or attachments. Read, done, archived, priority, and snooze state remain local and survive provider refreshes.
 
-Routines do something by themselves at set times. Ask for one in a chat: "every weekday at 8, plan my day", "every Monday at 9, give me the news about space". The result comes as a notification and is kept in a chat of the routine's own, so you can answer it. Making them is part of "Goals and calendar" in **Settings > Tools**, which is off until you turn it on. **Settings > Notifications** lists them, with when each runs next, how the last run went, and buttons to run it now, stop it, switch it off or delete it.
+Routines do something by themselves at set times. Ask for one in a chat: "every weekday at 8, plan my day", "every Monday at 9, give me the news about space". The result comes as a notification and is kept in a chat of the routine's own, so you can answer it. Making them is part of "Calendar and goals" in **Settings > Tools**, which is off until you turn it on. **Settings > Notifications** lists them, with when each runs next, how the last run went, and buttons to run it now, stop it, switch it off or delete it.
 
 - A routine runs unattended, so it has a fixed set of tools: it reads your goals, calendar, inbox, reminders, notes and chats, and may only *add* (save or append a note, add a reminder, block calendar time, capture an inbox item). No deletes or overwrites, no shell, files, browser, MCP or routine edits, and your yolo and approval settings are not inherited. What it changed is listed in the result. To give routines more, list extra tool names under `proactive.routine_tools` in `config.json`; those run without asking.
 - One that needs the internet gets web search and web pages *instead of* all that. It is shown nothing of yours, because a page it reads could tell it to send that somewhere. Creating one always asks you first.

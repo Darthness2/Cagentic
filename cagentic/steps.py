@@ -330,10 +330,14 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
             shown["note"] = "Nothing limited what this command could reach."
     elif first.startswith("ERROR"):
         text = _RAISED.sub("", first[6:].strip()) + ("\n" + rest if rest else "")
-        if _sentence(text, 10_000) == outcome:
-            return None
         if _HAS_IDS.match(tool):
-            text = _ID.sub("", text)
+            text = _FOR_THE_MODEL.sub("", _ID.sub("", text)).rstrip("\n")
+        # What a mailbox or a connected tool says after its first sentence is meant for the person.
+        all_said = _sentence(text, 10_000)
+        if tool.startswith(_SPEAKS) and len(" ".join(text.split()).rstrip(".")) > len(all_said):
+            all_said = text
+        if all_said == outcome:
+            return None
         shown["error"] = shown["prose"] = True
     elif tool in EDIT_TOOLS:
         shown["wrote"], shown["diff"] = True, _change(tool, args)
@@ -344,12 +348,12 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
             _HTTP.match(first) or tool not in _ROWS and _SIZE.match(first)
         )
         text = rest if said_already else result
-        if first.startswith("(no ") and "\n" not in text or text.strip() == "(empty)":
-            text = ""
         if _HAS_IDS.match(tool):
             text = _FOR_THE_MODEL.sub("", _ID.sub("", text))
         elif tool == "note_get":
             text = re.sub(r"^--- .+ ---\n", "", text)  # the file it is kept in
+        if first.startswith("(no ") and "\n" not in text.strip() or text.strip() == "(empty)":
+            text = ""
         text = textwrap.dedent(text)
         if tool == "todo_write":
             text = "\n".join(f"{mark} {item}" for mark, item in _checklist(args))

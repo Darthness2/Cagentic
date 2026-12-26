@@ -511,6 +511,61 @@ def test_a_server_is_set_up_and_looked_after_in_settings(gw, pg, tmp_path):
         gw.agent.state.mcp.shutdown()
 
 
+def test_a_mailbox_is_connected_and_looked_after_in_settings(gw, pg):
+    # The password had to be typed into a chat, where it stays.
+    from imap_stand_in import MailServer, mail
+
+    gw.update_settings({"tool_groups": {"life": True}})
+    pg.reload()
+    until(lambda: pg.evaluate("state.bootReady"))
+    pg.evaluate("openSettings('tools')")
+    needs, focus = pg.locator("#needs-life"), "document.activeElement.id"
+    sync_api.expect(needs).to_contain_text("aren\u2019t connected yet")
+    with MailServer() as server:
+        server.folders["INBOX"] = [mail(1, "Invoice")]
+        pg.click("[data-name='mailbox']")
+        assert pg.evaluate(focus) == "join-address"
+        pg.fill("#join-address", "me@example.test")
+        pg.fill("#join-host", f"127.0.0.1:{server.port}")
+        pg.fill("#join-password", "typo")
+        pg.press("#join-password", "Enter")
+        sync_api.expect(needs).to_contain_text("was not accepted", timeout=8000)
+        assert pg.input_value("#join-address") == "me@example.test", "nothing is typed twice"
+        assert pg.evaluate(focus) == "join-password"
+        pg.fill("#join-password", "app-password")
+        pg.press("#join-password", "Enter")
+        row = needs.locator(".st-mem-row")
+        sync_api.expect(row).to_contain_text("1 unread, checked today at ", timeout=8000)
+        assert "app-password" not in pg.content()
+        pg.click("[data-name='mailbox']")
+        assert pg.input_value("#join-password") == "", "and it isn't there for the next one"
+        pg.click("[data-do='account-cancel']")
+
+        server.people["me@example.test"] = "new-one"
+        pg.click("[data-do='account-read']")
+        sync_api.expect(row).to_contain_text("type the new one here", timeout=8000)
+        pg.fill(".st-mem-row input", "new-one")
+        pg.press(".st-mem-row input", "Enter")
+        sync_api.expect(row).to_contain_text("1 unread", timeout=8000)
+        assert pg.locator(".st-mem-row input").count() == 0
+
+        server.silent = True  # and Cancel doesn't wait for a server that says nothing
+        pg.click("[data-name='mailbox']")
+        pg.fill("#join-address", "you@example.test")
+        pg.fill("#join-host", f"127.0.0.1:{server.port}")
+        pg.fill("#join-password", "x")
+        pg.click("[data-do='account-add']")
+        sync_api.expect(needs).to_contain_text("Connecting", timeout=5000)
+        pg.click("[data-do='account-cancel']")
+        sync_api.expect(needs.locator(".st-join")).to_have_count(0, timeout=2000)
+        until(lambda: not gw._connecting)
+
+    pg.click("[data-do='account-remove']")
+    pg.click("#confirmOk")
+    sync_api.expect(row).to_have_count(0, timeout=5000)
+    sync_api.expect(needs).to_contain_text("aren\u2019t connected yet")
+
+
 def test_the_folder_is_chosen_in_settings(gw, pg, tmp_path):
     # It said "To use another one, ask for it in a chat" and let you copy the path.
     pg.evaluate("openSettings('general')")
