@@ -1574,10 +1574,14 @@ def test_a_double_click_is_one_click(dialog: Dialog) -> None:
     cancel = page.locator("#firstModel [data-cancel]")
     cancel.click()
     dialog.until(lambda: pressed() == ["cancel"], "the download that was cancelled")
-    # A menu doesn't open and close.
+    # A menu doesn't open and close, and a window that opened over the button keeps the keyboard.
     page.locator("#modelSwitch").dblclick()
     page.wait_for_timeout(100)
     assert page.locator("#modelMenu").is_visible()
+    page.locator("#sidebarModelsBtn").dblclick()
+    page.wait_for_timeout(100)
+    assert page.locator("#modelsModal").is_visible()
+    assert page.evaluate("document.activeElement.closest('#modelsModal') !== null")
 
 
 def test_a_first_download_that_failed_says_why_and_can_be_tried_again(dialog: Dialog) -> None:

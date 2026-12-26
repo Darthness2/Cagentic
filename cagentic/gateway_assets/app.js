@@ -4718,14 +4718,14 @@ function closeModelMenu(){
 for(const type of ['mousedown','mouseup','click','dblclick']) document.addEventListener(type,e=>{
   if(e.detail>1&&performance.now()-mm.chosenAt<600){ e.preventDefault(); e.stopPropagation(); }
 },true);
-// Many people double-click everything. Where the first click had put another button under the pointer,
+// Many people double-click everything. Where the first click had put something else under the pointer,
 // the second one pressed that: Download became Cancel, and the download was gone before it began.
 // The same for a button that says the opposite now, and for a menu that would open and close.
 let _pressed='';
 for(const type of ['mousedown','click']) document.addEventListener(type,e=>{
   const b=e.target.closest('button,a,[role="button"]');
   const says=b?[b.textContent.trim()||b.title,...['expanded','pressed','checked'].map(is=>b.getAttribute('aria-'+is))].join():'';
-  if(e.detail===2&&b&&says!==_pressed){ e.preventDefault(); e.stopPropagation(); } // nor does it take the focus
+  if(e.detail===2&&says!==_pressed){ e.preventDefault(); e.stopPropagation(); } // nor does it take the focus
   if(type==='click'&&e.detail<2) _pressed=says;
 },true);
 // And Enter held a moment too long is one press.
