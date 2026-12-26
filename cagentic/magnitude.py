@@ -1011,12 +1011,17 @@ class Engine:
         for m in rows:
             if m["state"] not in HAVE:
                 continue
-            # It says how long a chat a model takes, and whether it can see, only once it has tried
-            # it out here, and starts over with that whenever something changed.
+            # It says how long a chat a model takes, whether it can see and whether it fits only once
+            # it has tried it out here, and starts over with that whenever something changed.
             last = before.get(m["id"]) or {}
             sees = last.get("vision") if m["vision"] is None else m["vision"]
-            context = m["context"] or last.get("context") or 0
-            known.append({**{key: m[key] for key in keep}, "context": context, "vision": sees})
+            fit = last.get("fit") or "checking" if m["fit"] == "checking" else m["fit"]
+            facts = {
+                "context": m["context"] or last.get("context") or 0,
+                "vision": sees,
+                "fit": fit,
+            }
+            known.append({**{key: m[key] for key in keep}, **facts})
         if known != self.known_models():
             self._known = known
             storage.put(_NAMESPACE, "models", known)
