@@ -653,7 +653,8 @@ def test_the_menu_says_whether_a_model_suits_this_computer(home, monkeypatch) ->
 
 _BOX = r"""
 let _queue=[], _queueAt=null, _attachments=[];
-const state={busy:true}, input={value:''};
+const state={busy:true}, input={value:'',focus(){ keyboard=true; }}; let keyboard=false, inUse=()=>false;
+const FIELDS='', document={}, _visibleDialog=()=>null, menuOpen=()=>false;
 const $=id=>id==='#queueHead'?{textContent:''}:null, renderQueue=()=>{}, syncHint=()=>{}, saveDraft=()=>{}, autoGrow=()=>{};
 const syncComposerState=()=>{}, dropDictation=()=>{};
 const consumeAttachments=text=>({message:text,attachments:[]});
@@ -705,6 +706,9 @@ def test_a_waiting_message_is_never_lost() -> None:
         "half",
         ["one"],
     ]
+    # The keyboard comes along with it, unless something is being typed elsewhere.
+    assert _box("type('one'); unqueue(true); return keyboard") is True
+    assert _box("type('one'); inUse=()=>true; unqueue(true); return keyboard") is False
 
 
 def test_the_message_box_grows_and_long_messages_fold() -> None:
