@@ -4669,8 +4669,9 @@ async function loadChat(id,job){
   try{
     // Already here, and drawing it anew would only interrupt the reply that is being written.
     if(id!==state.currentId||!state.busy){
-      const r=await api('/api/chats/load',{id,job}), current=requireCurrent(r);
+      const since=mm.changes, r=await api('/api/chats/load',{id,job}), current=requireCurrent(r);
       if(turn!==_opening) return;   // another one was clicked since
+      if(mm.taken.chat===id&&mm.taken.at>since) current.model=mm.taken.model; // chosen after this was written
       state.chats=r.chats; hush(); setCurrent(current); renderSessions();
     }
     closeSessions(false,false); setConnectionState('online'); requestAnimationFrame(focusChat);
@@ -4731,7 +4732,7 @@ window.addEventListener('focus',()=>{
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,chat:'',whose:{},settled:null,wish:'',effort:'',why:'',sees:false};
+const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,chat:'',whose:{},taken:{},settled:null,wish:'',effort:'',why:'',sees:false};
 const MM_GROUPS=['local','openai','anthropic'];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -5260,6 +5261,7 @@ async function chooseModel(spec){
   }while(mm.wish!==sent||mm.chat!==here.chat);
   if(error) try{ const s=await api('/api/settings'); if(s.chat===here.chat) model=s.model; }catch(e){}
   mm.switching=false; mm.changes++;
+  if(!error) mm.taken={chat:here.chat,model,at:mm.changes};
   adoptModel(model===undefined?state.settings.model:model,mm.changes,here.chat);
   // The gateway takes the chat of a choice for the one on screen, and new windows open with that.
   if(here.chat!==state.currentId) api('/api/chats/shown',shownChat()).catch(()=>{});

@@ -567,6 +567,37 @@ def test_the_second_of_two_quick_choices_stays_with_its_chat_too(gw, pg) -> None
     assert (gw.shown_chat(one).spec, gw.shown_chat(two).spec) == (QWEN, GEMMA)
 
 
+def test_a_click_on_the_open_chat_right_after_a_choice_doesnt_bring_the_old_name_back(
+    gw, pg
+) -> None:
+    # The chat was read before the gateway had taken the choice, and its answer came after that. The
+    # header went back to the old name while the new model answered, and choosing the old one again
+    # did nothing: it looked chosen.
+    _one, two = two_chats(pg)
+    read: list[bool] = []
+
+    def choose(route):
+        while not read:
+            pg.wait_for_timeout(20)
+        route.fulfill(response=route.fetch())
+
+    def load(route):
+        answer = route.fetch()
+        read.append(True)
+        until(pg, "!mm.switching")
+        route.fulfill(response=answer)
+
+    pg.route("**/api/model", choose)
+    pg.route("**/api/chats/load", load)
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    pg.click(f'.chat-item-j[data-id="{two}"] .ci-title')
+
+    until(pg, "!mm.switching&&!_openingId")
+    assert gw.shown_chat(two).spec == LLAMA
+    assert pg.inner_text("#msName") == "Llama 3.2 3B"
+
+
 @pytest.mark.parametrize("opened", ["another chat", "a new chat"])
 def test_a_chat_that_arrives_late_leaves_the_open_menu_alone(gw, pg, opened) -> None:
     # The composer took the keyboard when the chat was there. That closed the menu under the pointer,
