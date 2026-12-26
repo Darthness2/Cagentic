@@ -316,6 +316,76 @@ def test_a_tab_whose_answer_is_late_shows_nothing_of_the_tab_before(dialog: Dial
     dialog.until(lambda: dialog.rows() == ["Gemma 3"], "the library's own rows")
 
 
+# -- how much is asked at once --------------------------------------------------------
+
+
+def _on_their_way(page: Any) -> set[Any]:
+    """The page's requests that have no answer yet."""
+    flying: set[Any] = set()
+    page.on("request", flying.add)
+    for over in ("requestfinished", "requestfailed"):
+        page.on(over, flying.discard)
+    return flying
+
+
+def test_a_search_typed_letter_by_letter_waits_for_one_answer(dialog: Dialog) -> None:
+    """The browser has six connections to the app. With Hugging Face taking ten seconds, each pause
+    in typing took another one, also after the window was closed, and the next click or message
+    waited until one was free."""
+    page, flying = dialog.page, _on_their_way(dialog.page)
+    dialog.hold(SEARCH)
+    dialog.open("Hf")
+    for n, letter in enumerate("qwen3", start=2):
+        page.locator("#mbSearch").press_sequentially(letter)
+        dialog.wait_held(SEARCH, n)
+    searches = [r.url for r in flying if SEARCH in r.url]
+    assert len(searches) == 1 and "q=qwen3&" in searches[0]
+
+    page.keyboard.press("Escape")
+    dialog.until(lambda: not any(SEARCH in r.url for r in flying), "the end of the last one")
+    dialog.let_go(SEARCH)
+    dialog.page.click("#sidebarModelsBtn")  # and it looks again for what is still in the box
+    dialog.until(lambda: "Tiny" in dialog.rows(), "what was found")
+
+
+def test_a_download_is_followed_after_an_answer_that_never_came(dialog: Dialog) -> None:
+    """A connection can die without a word, as when the computer slept. The question about downloads
+    waited for it for ever, and the bar stood still until the window was opened again."""
+    page = dialog.page
+    page.evaluate("mem.patience = 400")
+    dialog.says[PULLS] = {"pulls": [pull("qwen3:8b", completed=1 * GB, total=4 * GB)]}
+    page.evaluate("mbPoll()")
+    dialog.until(lambda: "25%" in page.inner_text("#sidebarPullBadge"), "its progress")
+    dialog.hold(PULLS)
+    dialog.wait_held(PULLS)
+    del dialog.held[PULLS]  # that one is never answered
+    dialog.says[PULLS] = {"pulls": [pull("qwen3:8b", completed=2 * GB, total=4 * GB)]}
+    dialog.until(lambda: "50%" in page.inner_text("#sidebarPullBadge"), "the next look")
+
+
+def test_a_window_nobody_sees_asks_next_to_nothing(dialog: Dialog) -> None:
+    """Closed to the tray with the Models window open, the page went on asking every four seconds
+    for days. Coming back asks at once, and asks once."""
+    page = dialog.page
+    page.evaluate(
+        """() => { window.away = false; Object.defineProperty(document, 'hidden', { get: () => window.away });
+          window.go = away => { window.away = away; document.dispatchEvent(new Event('visibilitychange'));
+            if (!away) window.dispatchEvent(new Event('focus')); }; }"""
+    )
+    dialog.open("Installed")
+    page.wait_for_selector("#mbList .mb-installed")
+    page.evaluate("go(true)")
+    page.wait_for_timeout(4300)  # the last look planned while it was in sight
+    del dialog.asked[:]
+    page.wait_for_timeout(4500)
+    assert dialog.asked == []
+
+    page.evaluate("go(false)")
+    page.wait_for_timeout(500)
+    asked = [path for path, _ in dialog.asked]
+    assert [asked.count(path) for path in (LOADED, PULLS, INSTALLED, CATALOG)] == [1, 1, 1, 1]
+
+
 # -- an answer that never came ------------------------------------------------------
 
 
