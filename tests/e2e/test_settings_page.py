@@ -542,6 +542,18 @@ def test_tuning_says_how_the_model_is_loaded_now(gw, pg):
     )
     local.loaded(cpu_percent=100)
     assert "runs on the processor alone" in local.says()
+    # Who asked for that in Tuning read that the graphics card is too small, and that a shorter
+    # context would help.
+    pg.evaluate("state.settings.tuning.num_gpu=10")
+    local.loaded(cpu_percent=60)
+    assert (
+        "60% of it runs on the processor, because \u201cLayers on the graphics card\u201d is 10"
+        in (local.says())
+    )
+    assert "too small" not in local.says() and "shorter context" not in local.says()
+    pg.evaluate("state.settings.tuning.num_gpu=null")
+    local.loaded(cpu_percent=60)
+    assert "too small for all of it" in local.says() and "shorter context" in local.says()
     local.loaded(state="loading", waits_for="")
     assert local.says() == "Loading into memory\u2026"
     local.rows, local.ollama = [], "stopped"
