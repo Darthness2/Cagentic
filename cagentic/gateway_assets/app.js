@@ -4985,7 +4985,13 @@ $('#mmSearch').addEventListener('keydown',e=>{
   }
 });
 $('#modelMenu').addEventListener('keydown',e=>{
-  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); mm.from.focus(); }
+  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); mm.from.focus(); return; }
+  // A click on Unload leaves the keyboard on it: a word went nowhere, and the space after it pressed
+  // the button again. It looks for a model, and the arrows go through the list.
+  if(inUse(e.target,FIELDS)) return;
+  const by={ArrowDown:1,ArrowUp:-1}[e.key];
+  if(by||typesText(e)) $('#mmSearch').focus();
+  if(by){ e.preventDefault(); modelMenuMark(mm.at+by,true); }
 });
 $('#mmEffort').addEventListener('click',e=>{
   const b=e.target.closest('[data-effort]'); if(b&&b.getAttribute('aria-checked')!=='true') setMenuEffort(b.dataset.effort);
@@ -7723,6 +7729,10 @@ $('#mbSearch').addEventListener('input',e=>{
 });
 $('#mbSearch').addEventListener('keydown',e=>{
   if(e.key==='Escape') e.preventDefault(); // the browser would empty the box on the way out
+// As in the menu: wherever one clicked last, what is typed looks for a model.
+$('#modelsModal').addEventListener('keydown',e=>{
+  if(mb.tab!=='recommended'&&!inUse(e.target,FIELDS)&&typesText(e)) $('#mbSearch').focus();
+});
   if(e.key==='Enter'&&!e.isComposing&&(mb.tab==='hf'||mb.tab==='library')){ e.preventDefault(); mbSearchNow('enter'); return; }
   if(e.key==='ArrowDown'){ const first=$('#mbList .mb-row, #mbList button'); if(first){ e.preventDefault(); first.focus(); } }
 });

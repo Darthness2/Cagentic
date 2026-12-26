@@ -1662,6 +1662,23 @@ def test_a_press_counts_when_the_list_is_drawn_again_under_it(dialog: Dialog) ->
     assert not page.locator("#ctxMenu").is_visible()
 
 
+def test_what_is_typed_in_the_window_looks_for_a_model(dialog: Dialog) -> None:
+    """It went nowhere after a click on anything but the search box, and a space in it pressed the
+    button that had the keyboard: the three dots, and then the first thing in their menu."""
+    page = dialog.page
+    dialog.open("Installed")
+    page.click("#mbList [data-dots]")
+    page.keyboard.press("Escape")
+    page.keyboard.type("llama 3")
+    assert page.input_value("#mbSearch") == "llama 3"
+    assert not page.locator("#ctxMenu").is_visible()
+    # A model that was opened covers no letters either: they are the next search.
+    page.click("#mbTabLib")
+    page.click("#mbList .mb-row")
+    page.keyboard.type("gem")
+    dialog.until(lambda: dialog.rows() == ["Gemma 3"], "the search for what was typed")
+
+
 def test_a_switch_pressed_twice_is_switched_once(dialog: Dialog) -> None:
     """On and off again within a double click: it looked as if the switch didn't work."""
     page = dialog.page
