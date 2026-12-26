@@ -161,9 +161,18 @@ def marked(pg) -> str:
     return pg.evaluate("document.querySelector('#mmList .mm-item.is-marked').dataset.m")
 
 
+def where(pg, selector: str) -> dict:
+    """Its place on the screen. A list that is being drawn again has none for a moment."""
+    for _ in range(100):
+        if box := pg.locator(selector).bounding_box():
+            return box
+        pg.wait_for_timeout(20)
+    raise AssertionError(f"nowhere on the screen: {selector}")
+
+
 def double_click(pg, selector: str) -> None:
     """With the mouse, where the thing is. A locator would scroll the page to it first."""
-    box = pg.locator(selector).bounding_box()
+    box = where(pg, selector)
     pg.mouse.dblclick(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, delay=20)
 
 
@@ -558,7 +567,7 @@ def test_a_double_click_does_only_what_one_click_does(gw, pg, ollama) -> None:
 
     # On a model the menu was gone after the first click, and the second one pressed what lay
     # under it: "Try asking: Review this workspace" wrote itself into the message box.
-    box = pg.locator(f'#mmList [data-m="{LLAMA}"]').bounding_box()
+    box = where(pg, f'#mmList [data-m="{LLAMA}"]')
     pg.evaluate(
         """box => { const b = document.createElement('button'); b.id = 'under'; b.textContent = 'x';
         b.style.cssText = `position:fixed;left:${box.x}px;top:${box.y}px;width:${box.width}px;height:${box.height}px`;

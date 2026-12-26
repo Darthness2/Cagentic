@@ -666,7 +666,7 @@ def the_second_engine(app: App) -> None:
     )
     app.ask("/api/models/pull", {"model": BIG, "setup": True})
     began = time.monotonic()
-    row = app.follow(BIG)
+    row = app.follow(BIG, timeout=900)  # it measures a new computer first
     look(
         row.get("state") == "done",
         f"installed and downloaded in {time.monotonic() - began:.0f} s: {row}",

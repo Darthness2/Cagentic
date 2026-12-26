@@ -1830,6 +1830,15 @@ def test_a_double_click_is_one_click(dialog: Dialog) -> None:
     assert page.evaluate("document.activeElement.closest('#modelsModal') !== null")
 
 
+def _where(spot: Any) -> dict:
+    """Its place on the screen. A list that is being drawn again has none for a moment."""
+    for _ in range(100):
+        if box := spot.bounding_box():
+            return box
+        spot.page.wait_for_timeout(20)
+    raise AssertionError(f"nowhere on the screen: {spot}")
+
+
 def _press(page: Any, spot: dict, times: int = 1) -> None:
     """A real mouse on *spot*, pressing the same place *times* times, whatever is there by then."""
     x, y = spot["x"] + spot["width"] / 2, spot["y"] + spot["height"] / 2
@@ -1847,17 +1856,17 @@ def test_a_double_click_on_delete_does_not_answer_the_question_too(dialog: Dialo
     dialog.open("Installed")
     page.click("#mbList [data-dots]")
     page.click("#ctxMenu [data-do=delete]")
-    yes = page.locator("#confirmOk").bounding_box()
+    yes = _where(page.locator("#confirmOk"))
     page.click("#confirmCancel")
     page.click("#mbList [data-dots]")
     item = page.locator("#ctxMenu [data-do=delete]")
-    at = item.bounding_box()
+    at = _where(item)
     page.evaluate(
         """([x, y]) => { const m = document.querySelector('#ctxMenu');
           m.style.left = m.offsetLeft + x + 'px'; m.style.top = m.offsetTop + y + 'px'; }""",
         [yes["x"] - at["x"], yes["y"] - at["y"]],
     )
-    _press(page, {**item.bounding_box(), "width": yes["width"]}, 2)
+    _press(page, {**_where(item), "width": yes["width"]}, 2)
     assert page.locator("#confirmModal").is_visible()
     assert not [path for path, _ in dialog.asked if path.endswith("/delete")]
 
@@ -1876,7 +1885,7 @@ def test_a_double_click_puts_one_download_away_and_not_the_next(dialog: Dialog) 
     dialog.says[PULL + "/dismiss"] = dismiss
     dialog.open()
     cross = dialog.page.locator("#mbDownloads [data-dismiss]").nth(1)
-    _press(dialog.page, cross.bounding_box(), 2)
+    _press(dialog.page, _where(cross), 2)
     dialog.page.wait_for_timeout(200)
     assert [r["model"] for r in dialog.says[PULLS]["pulls"]] == ["qwen3:4b", "a:1b"]
 
@@ -1888,7 +1897,7 @@ def test_a_press_counts_when_the_list_is_drawn_again_under_it(dialog: Dialog) ->
     dialog.says["/api/model"] = {"model": "llama3.2:3b"}
     dialog.says[LOAD] = {"models": []}
     dialog.open("Installed")
-    use = page.locator("#mbList [data-use]").bounding_box()
+    use = _where(page.locator("#mbList [data-use]"))
     page.mouse.move(use["x"] + use["width"] / 2, use["y"] + use["height"] / 2)
     page.mouse.down()
     page.evaluate("mbRenderInstalled()")
@@ -1897,8 +1906,10 @@ def test_a_press_counts_when_the_list_is_drawn_again_under_it(dialog: Dialog) ->
     # A press that slides off its button is still none, and neither is one whose row is gone.
     dialog.says["/api/model"] = 500
     dialog.open("Installed")
+    page.evaluate("mbRefreshInstalled()")
+    dialog.hold(INSTALLED)  # a list that came now would bring the row back
     del dialog.asked[:]
-    dots = page.locator("#mbList [data-dots]").bounding_box()
+    dots = _where(page.locator("#mbList [data-dots]"))
     page.mouse.move(dots["x"] + 5, dots["y"] + 5)
     page.mouse.down()
     page.evaluate("mb.installed=[]; mbRenderInstalled()")
@@ -1930,11 +1941,11 @@ def test_a_switch_pressed_twice_is_switched_once(dialog: Dialog) -> None:
     page.evaluate("openSettings('general')")
     switch = page.locator("#prefStarters")
     was = switch.is_checked()
-    _press(page, page.locator("label:has(#prefStarters)").bounding_box(), 2)
+    _press(page, _where(page.locator("label:has(#prefStarters)")), 2)
     assert switch.is_checked() is not was
     # What is folded away opens, and doesn't close again.
     page.evaluate("openSettings('tuning')")
-    _press(page, page.locator("#tnMore > summary").bounding_box(), 2)
+    _press(page, _where(page.locator("#tnMore > summary")), 2)
     assert page.evaluate("document.querySelector('#tnMore').open")
 
 
