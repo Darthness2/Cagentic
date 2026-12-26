@@ -2921,6 +2921,18 @@ function takeEvent(ev){
   try{ handle(ev); }catch(e){ console.error('Part of the reply could not be drawn:',e); }
   _drawing=false; _eventAt=0;
   if(old&&ev.n===live.old) scrollDown();
+  if(!old||ev.n===live.old) watchSilence();
+}
+// A model that writes a long call, a file of 200 lines say, sends nothing until it is whole. For a
+// minute the last sentence stood there with its dot, and the reply looked stuck.
+const SILENT_MS=3000;
+function watchSilence(){
+  const mine=live; clearTimeout(mine.silence);
+  mine.silence=setTimeout(()=>{
+    if(live!==mine||!state.busy||!mine.body||mine.thinking) return;
+    mine.body.classList.remove('cursor');
+    showStatus('tool'); wait.since-=SILENT_MS; paintWait();
+  },SILENT_MS);
 }
 // Draws the reply until it is over, and tells how it went. Without a *response* it asks for one.
 async function followReply(response, ctrl){

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 
 import pytest
@@ -108,6 +109,10 @@ CASES: dict[str, list[tuple]] = {
     ],
     "written-call": [
         ("", 'Listing.\n<tool>{"name": "list_dir", "arguments": {"path": "."}}</tool>', []),
+        ("", "There are notes.", []),
+    ],
+    "own-way": [
+        ("", "Listing.\n<function=list_dir>\n<parameter=path>\n.\n</parameter>\n</function>", []),
         ("", "There are notes.", []),
     ],
     "json-call": [
@@ -210,6 +215,8 @@ class CaseClient:
 
     def __init__(self) -> None:
         self.pace = 0.0
+        self.whole = threading.Event()  # a call comes when it is whole, and that can take a while
+        self.whole.set()
 
     def list_models(self):
         return [{"name": "test-model"}]
@@ -238,6 +245,7 @@ class CaseClient:
             for i in range(0, len(whole), 5):
                 time.sleep(self.pace)
                 yield (kind, whole[i : i + 5])
+        self.whole.wait(30)
         if isinstance(calls, Exception):
             raise OllamaError("connection lost") from calls
         message = {"role": "assistant", "content": text, "thinking": thinking}
@@ -320,7 +328,7 @@ def test_a_chat_opened_again_looks_as_it_did(page, case) -> None:
     finish(page)
     live = page.evaluate(DUMP)
     assert live.count("div.assistant.msg-row") == 1  # one reply, whatever it took
-    assert "<plan>" not in live and "<tool>" not in live and '"name"' not in live
+    assert not any(mark in live for mark in ("<plan>", "<tool>", "<function", '"name"'))
     assert "  img" not in live  # what a model writes is text, in a plan's steps too
     assert reloaded(page) == live
 
@@ -459,6 +467,21 @@ def test_stop_closes_an_open_approval(app, page, case) -> None:
     page.evaluate("document.querySelector('.tool-activity').open = true")
     page.wait_for_timeout(100)
     assert page.locator(".tool-view").count() == 0
+
+
+def test_a_reply_that_says_nothing_for_a_while_says_that_it_goes_on(app, page) -> None:
+    """A model that writes a file into a call sends nothing until it is whole. The last sentence
+    stood there with its dot for a minute, and the reply looked stuck."""
+    app[1].whole.clear()
+    say(page, "long")
+    page.wait_for_selector(".thinking-row.in-reply .thinking-label:has-text('Working')")
+    assert page.locator(".cursor").count() == 0  # the line says it, so no dot does
+    assert page.text_content(".thinking-timer") >= "3"
+    app[1].whole.set()
+    page.wait_for_selector(".perm-box:not(.fresh)")
+    assert page.locator(".thinking-row").count() == 0
+    page.click(".perm-box .no")
+    finish(page)
 
 
 def test_a_command_that_was_stopped_says_what_it_had_printed(app, page) -> None:
