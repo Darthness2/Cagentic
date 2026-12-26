@@ -570,6 +570,23 @@ def test_an_automatic_context_length_says_what_it_is(gw, pg):
     assert pg.get_attribute("#tnCtxRange", "aria-valuetext") == "Automatic, 8K tokens"
 
 
+def test_a_context_length_the_chosen_model_ignores_is_no_warning(gw, pg):
+    # "This leaves little room for the chat", in orange, right under "the context length doesn't
+    # apply to it": with a model of Magnitude, of LM Studio or in the cloud.
+    pg.evaluate("openSettings('tuning')")
+    hint = pg.locator("#tnCtxHint")
+    until(lambda: pg.evaluate("_tuneStatus") is not None)
+    show = "([s,n])=>{ ++_tuneAsk; _tuneStatus=s; state.settings.tuning.num_ctx=n; tnFill(); }"
+    pg.evaluate(show, [{"local": True, "model": "small:1b", "limits": {}}, 8192])
+    assert "little room" in hint.inner_text()
+    pg.evaluate(show, [{"local": False, "model": "hf:a/big.gguf"}, 8192])
+    assert hint.inner_text() == (
+        "How much of the chat a model that runs with Ollama can see at once, in tokens. The one "
+        "you have chosen doesn\u2019t go by it."
+    )
+    assert "pending" not in (hint.get_attribute("class") or "")
+
+
 def test_a_context_length_that_is_too_much_says_so_before_it_is_loaded(gw, pg):
     # 256K on a model that hardly fits said only "Saved", and minutes later the load failed.
     local = Local(pg)
