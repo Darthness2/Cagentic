@@ -41,6 +41,7 @@ import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 _log = logging.getLogger(__name__)
 
@@ -62,6 +63,24 @@ def _token_path() -> str:
     """Path to the persisted shared-secret token file."""
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
     return os.path.join(base, "cagentic", "browser_token")
+
+
+def extension_folder() -> Path | None:
+    """The companion extension, as Chrome loads it: beside the package, in the source tree and in
+    the packaged app (its .spec puts it there). None in an install that came without it."""
+    folder = Path(__file__).resolve().parent.parent / "extension"
+    return folder if (folder / "manifest.json").is_file() else None
+
+
+def bridge_from(config: object) -> BrowserBridge:
+    """A bridge with the port and the site rules of the settings, not started yet."""
+    section = config.get("browser") if isinstance(config, dict) else None
+    section = section if isinstance(section, dict) else {}
+    try:
+        port = 0 if isinstance(section.get("port"), bool) else int(section.get("port", 8765))
+    except (TypeError, ValueError):
+        port = 8765
+    return BrowserBridge(port=port if 1 <= port <= 65535 else 8765, site_rules=section.get("sites"))
 
 
 def _version() -> str:

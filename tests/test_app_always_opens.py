@@ -173,6 +173,30 @@ def test_the_page_does_not_wait_for_a_list_of_models(tmp_path, monkeypatch):
         assert app.ask("/api/bootstrap")[1]["model"] == "qwen3:8b"
 
 
+def test_the_app_works_in_the_chosen_folder_or_says_why_not(tmp_path, monkeypatch):
+    monkeypatch.delenv("CAGENTIC_WORKSPACE_ROOTS")
+    drive = tmp_path / "drive" / "Work"
+    write_config(gateway={"port": free_port(), "workspace": str(drive)})
+    with the_app(tmp_path, "") as app:
+        assert app.ask("/api/settings")[1]["workspace"] == str(tmp_path / "work")
+        assert str(drive) in app.gateway.start_problem
+    drive.mkdir(parents=True)
+    with the_app(tmp_path, "") as app:
+        assert app.ask("/api/settings")[1]["workspace"] == str(drive)
+        assert app.gateway.start_problem == ""
+
+
+def test_the_app_asks_again_after_a_restart(tmp_path):
+    # "Act without asking" that an older version saved, or the terminal, which keeps it.
+    write_config(yolo=True)
+    with the_app(tmp_path, "") as app:
+        assert app.ask("/api/settings")[1]["yolo"] is False
+        assert app.ask("/api/settings", {"yolo": True})[1]["yolo"] is True
+    with the_app(tmp_path, "") as app:
+        assert app.ask("/api/settings")[1]["yolo"] is False
+        assert config.load()["yolo"] is True, "what the terminal does is the terminal's"
+
+
 def test_what_runs_at_a_start_does_not_hold_the_page_back(tmp_path, monkeypatch):
     done = threading.Event()
     started = threading.Event()

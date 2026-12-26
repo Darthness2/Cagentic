@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import stat
 import threading
+import time
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -197,8 +200,12 @@ def migrate_json_files(namespace: str, paths: Iterable[Path]) -> int:
 # rolling set of daily copies beside it, give the whole store back as one
 # document, and erase it on request.
 
-BACKUP_KEEP = 7
 BACKUP_EVERY_SECONDS = 24 * 3600
+# Days, not a number of copies: the page promises that a deleted chat is out of the backups after
+# a week. Seven copies were kept, and for somebody who opens the app once a week the oldest of
+# those was 42 days old (Dec 2026).
+BACKUP_KEEP_SECONDS = 7 * 24 * 3600
+_BACKUP_NAME = re.compile(r"state-(\d{8}-\d{6})\.sqlite3")
 
 
 def backups_dir() -> Path:
@@ -206,23 +213,39 @@ def backups_dir() -> Path:
 
 
 def list_backups() -> list[Path]:
+    """The copies made here, oldest first. One that somebody made by hand under another name
+    is theirs: it isn't counted, and never deleted."""
     d = backups_dir()
     if not d.is_dir():
         return []
-    return sorted(d.glob("state-*.sqlite3"))
+    return sorted(copy for copy in d.glob("state-*.sqlite3") if _BACKUP_NAME.fullmatch(copy.name))
+
+
+def _made_at(copy: Path) -> float:
+    """When a copy was made, by its name: a sync program or a restored folder sets the file's
+    own date anew, and then an old copy would count as today's."""
+    made = _BACKUP_NAME.fullmatch(copy.name)
+    try:
+        return time.mktime(time.strptime(made.group(1), "%Y%m%d-%H%M%S")) if made else 0.0
+    except (ValueError, OverflowError):
+        return 0.0
+
+
+def _usable(copy: Path, now: float) -> bool:
+    """At most a week old. One from the future was made while the clock was wrong, and would
+    otherwise count as the newest until that day comes."""
+    return -BACKUP_EVERY_SECONDS <= now - _made_at(copy) <= BACKUP_KEEP_SECONDS
 
 
 def backup_now(now: float | None = None) -> Path | None:
-    """Copy the database with SQLite's online backup API; keep the newest few.
+    """Copy the database with SQLite's online backup API.
 
     The backup API copies a consistent snapshot even while another thread is
     writing, which a plain file copy of a WAL database does not.
     """
-    import time as _time
-
     if not database_path().exists():
         return None
-    stamp = _time.strftime("%Y%m%d-%H%M%S", _time.localtime(now or _time.time()))
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now or time.time()))
     d = backups_dir()
     d.mkdir(parents=True, exist_ok=True)
     target = d / f"state-{stamp}.sqlite3"
@@ -234,6 +257,11 @@ def backup_now(now: float | None = None) -> Path | None:
                 src.backup(dst)
             finally:
                 dst.close()
+        except Exception:
+            # Half a copy, from a full disk, would count as today's, and push out the good ones.
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)
+            raise
         finally:
             src.close()
     if hasattr(os, "chmod"):
@@ -241,30 +269,46 @@ def backup_now(now: float | None = None) -> Path | None:
             os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
         except OSError:
             pass
-    for old in list_backups()[:-BACKUP_KEEP]:
-        try:
-            old.unlink()
-        except OSError:
-            # Windows may still hold it for a moment; the next run retries.
-            pass
     return target
 
 
-def maybe_backup(now: float | None = None) -> Path | None:
-    """Back up when the newest copy is older than a day. Never raises."""
-    import time as _time
+def delete_old_backups(now: float | None = None) -> None:
+    """Delete every copy older than a week, but never the only one that is left."""
+    current = now or time.time()
+    copies = list_backups()
+    keep = [copy for copy in copies if _usable(copy, current)] or copies[-1:]
+    for copy in copies:
+        if copy in keep:
+            continue
+        for part in (copy, Path(f"{copy}-wal"), Path(f"{copy}-shm")):
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                # Windows may still hold it for a moment; the next round tries again.
+                pass
 
+
+def maybe_backup(now: float | None = None) -> Path | None:
+    """Back up when the newest copy is older than a day, then delete the ones past a week.
+
+    Never raises.
+    """
+    current = now or time.time()
     try:
-        current = now or _time.time()
-        newest = list_backups()[-1:] if list_backups() else []
-        if newest and current - newest[0].stat().st_mtime < BACKUP_EVERY_SECONDS:
+        newest = max((_made_at(c) for c in list_backups() if _usable(c, current)), default=0.0)
+        if current - newest < BACKUP_EVERY_SECONDS:
             return None
         return backup_now(current)
     except Exception:
-        import logging
-
         logging.getLogger(__name__).warning("database backup failed", exc_info=True)
         return None
+    finally:
+        # Also on the rounds that make no copy, and after one that failed: a full disk is
+        # when the old ones are most in the way.
+        try:
+            delete_old_backups(current)
+        except Exception:
+            logging.getLogger(__name__).warning("old backups were not deleted", exc_info=True)
 
 
 def namespaces() -> list[str]:

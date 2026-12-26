@@ -195,3 +195,38 @@ def test_an_event_ends_after_it_starts(ctx):
         "calendar_event_add", {"title": "Dentist", "start": "tomorrow", "end": "later on"}, ctx
     )
     assert "can't read the end time 'later on'" in answer
+
+
+def test_a_long_reminder_is_readable_to_its_end():
+    words = "Ask the landlord about the heating, the window in the kitchen and the second key"
+    reminders.add(words, due_at=NOW)
+
+    # A title gets one line, and is cut off wherever that ends.
+    ((title, body),) = alerts(NOW)
+    assert title == words and body.startswith(words + "\n")
+
+
+def test_an_event_is_announced_once_and_not_every_minute():
+    # "Dentist starts in 40 min", "in 39 min", "in 38 min": sixty notices for one event.
+    personal_os.create_event("Dentist", start_at=NOW + 40 * 60, end_at=NOW + 70 * 60)
+
+    told = [alert for minute in range(41) for alert in alerts(NOW + minute * 60)]
+
+    assert told == [("Dentist starts in 40 min", "At 14:50.")]
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_a_reminder_in_any_language_reaches_the_screen(monkeypatch, platform):
+    ran: list[list[str]] = []
+    monkeypatch.setattr(proactive.sys, "platform", platform)
+    monkeypatch.setattr(proactive.os, "name", "posix")
+    monkeypatch.setattr(proactive.subprocess, "run", lambda cmd, **_kw: ran.append(cmd))
+
+    proactive._desktop_notify({"title": '-- "M\u00fcll" rausbringen', "body": "a\nb"})
+
+    if platform == "darwin":  # a string AppleScript can read: it knows \" and \n, not \u00fc
+        assert ran[0][-1] == (
+            'display notification "a\\nb" with title "-- \\"M\u00fcll\\" rausbringen"'
+        )
+    else:
+        assert ran[0] == ["notify-send", "--", '-- "M\u00fcll" rausbringen', "a\nb"]

@@ -31,6 +31,7 @@ from . import (
     sessions,
     terminal_models,
     ui,
+    workspaces,
 )
 from . import diff as _diff
 from . import logs as _logs
@@ -1476,7 +1477,7 @@ def repl(
                             ui.meta(f"{len(tools) - 40} more tools")
                 continue
             if cmd == "browser":
-                from .browser import BrowserBridge
+                from .browser import BrowserBridge, extension_folder
 
                 if agent.state.browser is None:
                     port = _configured_port(cfg, "browser", 8765)
@@ -1487,7 +1488,6 @@ def repl(
                         ui.error(f"browser bridge couldn't start: {b.error}")
                         continue
                 b = cast(BrowserBridge, agent.state.browser)
-                ext_dir = Path(__file__).resolve().parent.parent / "extension"
                 if b.error:
                     ui.error(f"browser bridge couldn't start: {b.error}")
                 elif b.is_connected():
@@ -1523,11 +1523,18 @@ def repl(
                     print()
                     ui.list_item("Open chrome://extensions", marker="1")
                     ui.list_item("Turn on Developer mode", marker="2")
-                    ui.list_item("Choose Load unpacked", detail=ext_dir, marker="3")
                     ui.list_item(
-                        "Wait for the extension to connect, then run /browser again",
+                        "Choose Load unpacked",
+                        detail=extension_folder() or "the extension folder of Cagentic's source",
+                        marker="3",
+                    )
+                    ui.list_item(
+                        "Click the Cagentic icon in Chrome's toolbar, paste this token into "
+                        "'Bridge token', then Save",
                         marker="4",
                     )
+                    print()
+                    ui.code_block(b.token or "(token unavailable)")
                 continue
             if cmd == "token":
                 from .gateway import Gateway
@@ -2767,6 +2774,9 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         problems += _settings_put_right(cfg, damaged=bool(damage))
 
     raw_workspace = args.cwd or Path(".")
+    if desktop_mode:
+        raw_workspace, gone = workspaces.at_start(cfg, raw_workspace)
+        problems += [gone] if gone else []
     root = raw_workspace.expanduser().resolve()
     if not root.is_dir():
         ui.error(f"workspace not a directory: {root}")
@@ -2841,7 +2851,9 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         ui.warn(f"ignoring invalid yolo={configured_yolo!r}; using false")
         configured_yolo = False
     yolo = configured_yolo if args.yolo is None else args.yolo
-    if args.dry_run:
+    # In the app acting without asking ends when it quits (`Gateway._act_without_asking`), so a
+    # saved one, from an older version or the terminal, doesn't count there.
+    if args.dry_run or desktop_mode:
         yolo = False
     configured_name = cfg.get("user_name")
     user_name = configured_name if isinstance(configured_name, str) else None

@@ -408,9 +408,11 @@ def briefing(
         insights.append(
             {
                 "id": "starting-soon",
+                "about": f"{event.get('id')}|{event['start_at']}",
                 "severity": "attention",
                 "title": f"{event['title']} starts in {mins} min",
-                "body": event.get("location") or "Your next event is approaching.",
+                "body": event.get("location")
+                or time.strftime("At %H:%M.", time.localtime(float(event["start_at"]))),
                 "action": "Prepare with Cagentic",
                 "action_prompt": f"Help me prepare for {event['title']}.",
             }
@@ -427,8 +429,8 @@ def briefing(
             {
                 "id": "conflict",
                 "severity": "urgent",
-                "title": "Schedule conflict detected",
-                "body": f"{first['title']} overlaps {second['title']}.",
+                "title": "Two events overlap today",
+                "body": f"{first['title']} and {second['title']}.",
                 "action": "Resolve conflict",
                 "action_prompt": "Help me resolve today's calendar conflict.",
             }
@@ -446,9 +448,10 @@ def briefing(
         insights.append(
             {
                 "id": f"goal:{goal['id']}",
+                "about": str(goal["id"]),
                 "severity": "attention",
-                "title": "Goal needs attention",
-                "body": f"{goal['title']} is {goal.get('progress', 0)}% complete and due soon.",
+                "title": f"{goal['title']} is due soon",
+                "body": f"It is {goal.get('progress', 0)}% done.",
                 "action": "Make a recovery plan",
                 "action_prompt": f"Make a practical recovery plan for my goal: {goal['title']}.",
             }

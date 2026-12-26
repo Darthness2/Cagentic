@@ -741,6 +741,14 @@ class DesktopApi:
 
         open_folder(config.config_dir())
 
+    def open_workspace(self) -> None:
+        """Settings > General: the folder Cagentic works in."""
+        open_folder(self._app.gateway.workspace_folder())
+
+    def choose_workspace(self) -> dict:
+        """Settings > General > Change…: pick another one. Answers when the window is closed."""
+        return self._app.choose_workspace()
+
     def theme_changed(self, theme: str) -> None:
         """The app reports its resolved theme so the title bar (and next launch) can follow."""
         if theme in ("dark", "light"):
@@ -849,6 +857,22 @@ class DesktopApp:
         self.prefs["theme"] = theme
         save_prefs(self.prefs)
         self._apply_chrome()
+
+    def choose_workspace(self) -> dict:
+        """Ask for a folder in the system's own window and have Cagentic work in it.
+
+        Gives back nothing when that window was closed without a choice.
+        """
+        import webview
+
+        # pywebview 6 has a name of its own for this. The one before it is on its way out.
+        kinds = getattr(webview, "FileDialog", None)
+        picked = self.window.create_file_dialog(
+            webview.FOLDER_DIALOG if kinds is None else kinds.FOLDER,
+            directory=str(self.gateway.workspace_folder()),
+        )
+        folder = picked if isinstance(picked, str) else next(iter(picked or ()), "")
+        return self.gateway.choose_workspace(str(folder)) if folder else {}
 
     # -- window chrome -----------------------------------------------------
 
@@ -1396,6 +1420,10 @@ def self_test() -> int:
             pass
         else:
             failures.append("Pillow's ImageMath is in the build")
+        from .browser import extension_folder
+
+        if extension_folder() is None:
+            failures.append("the Chrome extension is not in the build")
 
     if sys.platform == "darwin":
         # The Cocoa side a packager can lose: pywebview's backend, pystray's macOS backend

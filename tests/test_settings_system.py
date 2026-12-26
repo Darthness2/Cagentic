@@ -584,7 +584,7 @@ def test_the_environment_wins_over_a_saved_ollama_address(gw, monkeypatch) -> No
 def test_tool_groups_switch_on_and_off(gw) -> None:
     listed = {group["name"]: group for group in gw.get_settings()["tool_groups"]}
     assert listed["files"]["enabled"] and not listed["notes"]["enabled"]
-    assert listed["files"]["label"] == "Files" and listed["files"]["tools"] > 0
+    assert listed["files"]["label"] == "Files" and listed["files"]["hint"]
 
     result = gw.update_settings({"tool_groups": {"notes": True, "web": False}})
 

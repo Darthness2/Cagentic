@@ -134,9 +134,8 @@ def validate_config_value(key: str, value: Any, cfg: dict | None = None) -> str 
         )
     ):
         return "tool_groups must be null or a JSON list of group names"
-    if key in {"host", "model", "providers.openai.base_url", "user_name"} and not (
-        value is None or isinstance(value, str)
-    ):
+    texts = {"gateway.workspace", "host", "model", "providers.openai.base_url", "user_name"}
+    if key in texts and not (value is None or isinstance(value, str)):
         return f"{key} must be text or null"
     return None
 

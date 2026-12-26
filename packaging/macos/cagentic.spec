@@ -25,6 +25,8 @@ ICON = ROOT / "cagentic" / "desktop_assets" / "cagentic.png"
 datas = [
     (str(ROOT / "cagentic" / "gateway_assets"), "cagentic/gateway_assets"),
     (str(ROOT / "cagentic" / "desktop_assets"), "cagentic/desktop_assets"),
+    # The Chrome extension, for Settings > Tools > Browser: Chrome loads it from this folder.
+    (str(ROOT / "extension"), "extension"),
 ]
 if (ROOT / "cagentic" / "update_key.pub").is_file():
     datas.append((str(ROOT / "cagentic" / "update_key.pub"), "cagentic"))

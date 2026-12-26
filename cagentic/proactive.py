@@ -142,20 +142,23 @@ def dismiss(notification_id: str) -> bool:
 def _fingerprint(insight: dict, now: float) -> str:
     # A daily bucket allows persistent conditions to resurface tomorrow while
     # preventing a one-minute monitor loop from spamming the same alert.
+    #
+    # What an insight is about, rather than what it says, where the words count down: "Dentist
+    # starts in 40 min" was a new one every minute, sixty notices for one event (Dec 2026).
     day = time.strftime("%Y-%m-%d", time.localtime(now))
-    payload = "|".join(
-        (
-            day,
-            str(insight.get("id") or ""),
-            str(insight.get("title") or ""),
-            str(insight.get("body") or ""),
-        )
-    )
+    about = insight.get("about")
+    said = (about,) if about else (insight.get("title"), insight.get("body"))
+    payload = "|".join(str(part or "") for part in (day, insight.get("id"), *said))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
 _RINGS = "reminder_rings"
 _AGAIN_FROM = 9  # o'clock
+
+
+def _ring(text: str, when: str) -> tuple[str, str]:
+    # A title gets one line, and is cut off wherever that ends.
+    return text, f"{text}\n{when}" if len(text) > 60 else when
 
 
 def _due_reminders(now: float) -> list[tuple[str, str]]:
@@ -175,12 +178,14 @@ def _due_reminders(now: float) -> list[tuple[str, str]]:
         and rang[r.id].get("day") != today
         and time.localtime(now).tm_hour >= _AGAIN_FROM
     ]
-    said = [(r.text, f"Your Cagentic reminder for {say_when(r.due_at or 0, now)}") for r in fresh]
+    said = [
+        _ring(r.text, f"Your Cagentic reminder for {say_when(r.due_at or 0, now)}") for r in fresh
+    ]
     if len(fresh) > 3:  # The computer was off for a while.
         said = [(f"{len(fresh)} reminders are due", reminders.names(fresh))]
     if len(again) == 1:
         since = say_when(again[0].due_at or 0, now)
-        said.append((again[0].text, f"This Cagentic reminder is still open, since {since}"))
+        said.append(_ring(again[0].text, f"This Cagentic reminder is still open, since {since}"))
     elif again:
         said.append((f"{len(again)} reminders are still open", reminders.names(again)))
     for r in fresh + again:
@@ -194,7 +199,7 @@ def scan(
     now: float | None = None,
     browser_connected: bool = False,
 ) -> list[dict]:
-    """Turn actionable briefing insights into durable, deduplicated alerts."""
+    """Turn what is due and actionable into durable, deduplicated alerts."""
     now = float(now or time.time())
     briefing = personal_os.briefing(config or {}, now=now, browser_connected=browser_connected)
     known = {
@@ -284,7 +289,10 @@ def _desktop_notify(item: dict) -> None:
     body = str(item.get("body") or "")[:500]
     try:
         if sys.platform == "darwin":
-            script = f"display notification {json.dumps(body)} with title {json.dumps(title)}"
+            # AppleScript doesn't know JSON's \u escapes: "Müll rausbringen" was a syntax error,
+            # and that notice never came.
+            said, about = (json.dumps(text, ensure_ascii=False) for text in (body, title))
+            script = f"display notification {said} with title {about}"
             subprocess.run(
                 ["osascript", "-e", script],
                 check=False,
@@ -311,7 +319,7 @@ def _desktop_notify(item: dict) -> None:
             )
         elif sys.platform.startswith("linux"):
             subprocess.run(
-                ["notify-send", title, body],
+                ["notify-send", "--", title, body],  # words somebody wrote, not options
                 check=False,
                 timeout=5,
                 stdout=subprocess.DEVNULL,
