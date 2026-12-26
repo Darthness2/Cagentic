@@ -5755,6 +5755,9 @@ class Gateway:
 
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # An answer goes out in two pieces, head and body. The system kept the second back until the
+    # browser had confirmed the first, which it does after 40 ms: that was the time of every answer.
+    disable_nagle_algorithm = True
 
     def log_message(self, *args) -> None:
         pass
