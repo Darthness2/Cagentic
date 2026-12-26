@@ -164,6 +164,23 @@ CASES: dict[str, list[tuple]] = {
         ),
         ("", "It goes down.", []),
     ],
+    "card-among": [
+        (
+            "",
+            "",
+            [
+                call(
+                    "show_widget",
+                    type="stats",
+                    title="Sold",
+                    data={"items": [{"label": "a", "value": 1}]},
+                ),
+                call("list_dir", path="."),
+                READ,
+            ],
+        ),
+        ("", "There it is.", []),
+    ],
     "remember": [
         ("", "", [READ, call("memory", op="remember", text="Sam prefers tabs", kind="work")]),
         ("", "Noted.", []),

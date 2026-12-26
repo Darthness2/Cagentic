@@ -1598,6 +1598,10 @@ def _call_is_concurrent_safe(
     unrestricted one inherits the parent's write access and must stay serial.
     """
     name, args = canonical_name(call[0]), call[1]
+    if name == "show_widget":
+        # Its card stands where its step is. With its neighbours announced first, it came below
+        # their steps, and stood above them when the chat was opened again.
+        return False
     if (
         asks_everything
         or name == "ask_user_question"
