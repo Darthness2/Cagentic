@@ -18,7 +18,6 @@ from cagentic import (
     local_models,
     magnitude,
     model_hub,
-    model_memory,
     ollama_support,
     providers,
     pull_progress,
@@ -1082,7 +1081,6 @@ def test_a_model_that_is_here_again_is_no_longer_said_to_be_missing(gateway, eng
     # Deleted elsewhere, loaded, and downloaded again as the row advised: "This model isn't
     # installed" stood over it in the menu for another half an hour, with either engine.
     monkeypatch.setattr(local_models.Memory, "SETTLE", 0.3)
-    monkeypatch.setattr(model_memory.ModelMemory, "SETTLE", 0.3)
     here = [{"name": "qwen3:8b", "size": 5 * GB}]
     monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: list(here))
 
@@ -1106,6 +1104,33 @@ def test_a_model_that_is_here_again_is_no_longer_said_to_be_missing(gateway, eng
     until(lambda: missing() == {BIG})
     engine.shown = [row()]
     until(lambda: missing() == set())
+
+
+def test_a_list_from_before_says_nothing_about_a_model_that_is_gone(gateway, monkeypatch):
+    # On a busy computer Ollama takes its time over the list. One asked for while the model was
+    # there came in seconds after its load had failed, and took "isn't installed" away again.
+    asked, answered = threading.Event(), threading.Event()
+
+    def slowly(_self):
+        asked.set()
+        answered.wait(5)
+        return [{"name": "qwen3:8b", "size": 5 * GB}]
+
+    def gone(*_a, **_k):
+        raise ModelMissingError("It isn't installed.")
+
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", slowly)
+    monkeypatch.setattr(OllamaClient, "load", gone)
+    look = threading.Thread(target=gateway.model_catalog, daemon=True)
+    look.start()
+    assert asked.wait(5)
+    gateway.load_model("qwen3:8b")
+    until(lambda: [m["state"] for m in gateway.memory_status()["models"]] == ["error"])
+    answered.set()
+    look.join(5)
+    assert [m["state"] for m in gateway.memory_status()["models"]] == ["error"]
+    gateway.model_catalog()  # this one was asked for since
+    assert gateway.memory_status()["models"] == []
 
 
 @pytest.mark.parametrize("code", ["no_service_running", "service_unavailable"])

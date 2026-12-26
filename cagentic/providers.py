@@ -409,6 +409,7 @@ class OnThisComputer(NamedTuple):
     magnitude: list[dict]
     problem: str  # why `ollama` is only what it said earlier, if anything; "" when it said so now
     running: bool  # whether Ollama is there, however slow
+    asked: float  # when `ollama` was asked for (`time.monotonic`), which can be a while ago
 
 
 def on_this_computer(cfg: dict, *, hurry: bool = False, patience: float = 12.0) -> OnThisComputer:
@@ -451,6 +452,7 @@ def on_this_computer(cfg: dict, *, hurry: bool = False, patience: float = 12.0) 
         magnitude=big,
         problem=_list_problem(client.host, answer.error, answer.late),
         running=slow and answer.value is not None,
+        asked=answer.asked,
     )
 
 
