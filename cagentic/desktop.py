@@ -52,7 +52,9 @@ _log = logging.getLogger("cagentic.desktop")
 
 APP_ID = "Cagentic.Desktop"
 OLLAMA_DOWNLOAD_URL = "https://ollama.com/download"
-WEBVIEW2_DOWNLOAD_URL = "https://developer.microsoft.com/microsoft-edge/webview2/"
+WEBVIEW2_DOWNLOAD_URL = (
+    "https://developer.microsoft.com/microsoft-edge/webview2#download-the-webview2-runtime"
+)
 
 PROMPT_LOOK = 1.0  # seconds between looks for a question that nobody has seen
 
@@ -64,6 +66,7 @@ BACKGROUND = {"dark": "#000000", "light": "#ffffff"}
 # What the start screen says about an error nobody foresaw. Its own words go to the log: "Port out
 # of range 0-65535" helps nobody who only opened an app.
 UNEXPECTED = "Something went wrong that Cagentic didn't expect. The log has the details."
+OPEN_AGAIN = "Quit Cagentic with a right click on its icon next to the clock, then open it again."
 
 
 # --------------------------------------------------------------------------- the first model --
@@ -828,6 +831,9 @@ class DesktopApp:
         self._answered = threading.Event()
         self._agreed = False
         self._window_hidden = False
+        self.no_webview2 = False
+        self._blank = ""  # why the window shows nothing, once it does
+        self._saying = threading.Lock()  # held while that is on the screen
         self.updates = updater.UpdateManager(
             on_change=self._push_update_state,
             on_restart=self._restart_for_update,
@@ -939,13 +945,44 @@ class DesktopApp:
         if sys.platform == "win32" and native is not None:
             desktop_windows.set_up_page(native, self._zoom(), self._page_lost)
 
-    def _page_lost(self) -> None:
-        if not self._stop.is_set():
-            message = (
-                "Cagentic's window has stopped working. Quit Cagentic with a right click on its "
-                "icon next to the clock, then open it again."
-            )
-            threading.Thread(target=_show_fatal, args=(message,), daemon=True).start()
+    def on_engine(self, renderer: str) -> bool:
+        """Whether to open the window with what pywebview found to show it with.
+
+        Without WebView2 it takes the engine of Internet Explorer, whatever it was asked for, and
+        that shows nothing of the app: a white window, and not a word about why.
+        """
+        self.no_webview2 = sys.platform == "win32" and renderer != "edgechromium"
+        return not self.no_webview2
+
+    def on_before_show(self) -> None:
+        if sys.platform == "win32":
+            desktop_windows.watch_browser(self.window.native, self._no_browser)
+
+    def _no_browser(self, reason: str) -> None:
+        self._page_lost(f"Cagentic's window couldn't start. {OPEN_AGAIN}\n\n({reason})")
+
+    def _page_lost(self, said: str = "") -> None:
+        """Nothing shows in the window any more, and only another start changes that.
+
+        It is said when somebody looks at the window. A box out of nowhere would be the first
+        thing they see of a Cagentic that sits in the tray.
+        """
+        if self._stop.is_set():
+            return
+        self._blank = said or f"Cagentic's window has stopped working. {OPEN_AGAIN}"
+        _log.error("%s", self._blank)
+        if not self._window_hidden:
+            self._say_blank()
+
+    def _say_blank(self) -> None:
+        def say() -> None:
+            if self._saying.acquire(blocking=False):
+                try:
+                    _show_fatal(self._blank)
+                finally:
+                    self._saying.release()
+
+        threading.Thread(target=say, name="cagentic-blank", daemon=True).start()
 
     def _zoom(self) -> float:
         zoom = self.prefs.get("zoom")
@@ -1240,6 +1277,9 @@ class DesktopApp:
         if window is None:
             return
         self._window_hidden = False
+        if self._blank:
+            self._say_blank()
+            return
         if sys.platform == "darwin":
             from . import desktop_macos
 
@@ -1439,8 +1479,9 @@ class DesktopApp:
             gateway.desktop_shell_eval = True
         self.gateway = gateway
         _log.info("gateway ready on port %s", gateway.port)
-        self._set_up_page()
-        self.window.load_url(url)
+        if not self._blank:
+            self._set_up_page()
+            self.window.load_url(url)
         self.updates.start()
         threading.Thread(
             target=self._catch_up, args=(gateway,), name="cagentic-catch-up", daemon=True
@@ -1525,18 +1566,34 @@ class DesktopApp:
             self._run_js(f"typeof {ask} === 'function' && void {ask}()", wait=1.0)
 
 
-def _show_fatal(message: str) -> None:
-    """A last-resort message when there is no window to show it in."""
+def _show_fatal(message: str, question: bool = False) -> bool:
+    """A last-resort message when there is no window to show it in; True for a "yes"."""
     _log.error(message)
     if sys.platform == "win32":
         try:
             import ctypes
 
-            ctypes.windll.user32.MessageBoxW(None, message, "Cagentic", 0x10)  # type: ignore[attr-defined]
-            return
+            # An error with OK, or a warning with Yes and No; in front of the other windows.
+            look = (0x34 if question else 0x10) | 0x10000
+            box = ctypes.windll.user32.MessageBoxW  # type: ignore[attr-defined]
+            return box(None, message, "Cagentic", look) == 6
         except Exception:
             pass
     print(message, file=sys.__stderr__ or sys.stderr)
+    return False
+
+
+def _get_webview2() -> None:
+    """Windows 11 comes with it. Some tools that slim Windows down remove it together with Edge."""
+    if _show_fatal(
+        "Cagentic needs WebView2 to show its window, and this PC doesn't have it. It is free and "
+        'comes from Microsoft.\n\nOpen the download page? Get the "Evergreen Bootstrapper" '
+        "there, run it, then open Cagentic again.",
+        question=True,
+    ):
+        import webbrowser
+
+        webbrowser.open(WEBVIEW2_DOWNLOAD_URL)
 
 
 def self_test() -> int:
@@ -1602,6 +1659,12 @@ def self_test() -> int:
             Icon(str(_asset_path(window_icon_name()))).Dispose()
         except Exception as exc:
             failures.append(f"window icon unusable by System.Drawing: {exc}")
+        try:
+            from webview.platforms import edgechromium, winforms  # noqa: F401
+        except Exception as exc:
+            failures.append(f"pywebview's Windows backend unavailable: {exc}")
+        if getattr(sys, "frozen", False) and not Path(f"{sys.executable}.config").is_file():
+            failures.append("Cagentic.exe.config is missing, which the portable zip needs")
 
     tmp = Path(tempfile.mkdtemp(prefix="cagentic-selftest-"))
     os.environ["XDG_CONFIG_HOME"] = str(tmp / "config")
@@ -1727,6 +1790,8 @@ def main(argv: list[str] | None = None) -> int:
         _show_fatal("Cagentic couldn't create its window.")
         return 1
     app.window = window
+    window.events.initialized += app.on_engine
+    window.events.before_show += app.on_before_show
     window.events.shown += app.on_shown
     window.events.loaded += app.on_loaded
     window.events.resized += app.on_resized
@@ -1760,9 +1825,8 @@ def main(argv: list[str] | None = None) -> int:
             desktop_macos.set_dock_visible(False)
 
     storage = _desktop_dir() / "webview"
-    # Named outright on Windows so a machine without WebView2 fails loudly below rather than
-    # quietly rendering the app in a legacy engine it was never built for.
     gui: Any = "edgechromium" if sys.platform == "win32" else None
+    problem = ""
     try:
         webview.start(
             app.boot,
@@ -1778,19 +1842,18 @@ def main(argv: list[str] | None = None) -> int:
         )
     except Exception as exc:
         _log.exception("the window could not open")
-        if sys.platform == "win32":
-            _show_fatal(
-                "Cagentic couldn't open its window. It needs the Microsoft Edge WebView2 "
-                "Runtime, which comes with Windows 11 and most Windows 10 updates.\n\n"
-                f"Install it from {WEBVIEW2_DOWNLOAD_URL} and try again.\n\n({exc})"
-            )
-        else:
-            _show_fatal(f"Cagentic couldn't open its window: {exc}")
-        return 1
+        problem = str(exc) or type(exc).__name__
     finally:
         app.on_closed()
+        if app.no_webview2 and not background:
+            _get_webview2()
+        elif problem:
+            _show_fatal(
+                "Cagentic couldn't open its window. Restart the computer and try again. If that "
+                f"doesn't help, install Cagentic again.\n\n({problem})\n\nMore is in {log_path}"
+            )
         _leave(app)
-    return 0
+    return 1 if problem or app.no_webview2 else 0
 
 
 if __name__ == "__main__":

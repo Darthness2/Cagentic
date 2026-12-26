@@ -168,6 +168,20 @@ def _in_window(form: Any, do: Callable[[], None]) -> None:
     form.Invoke(Func[Type](do))
 
 
+def watch_browser(form: Any, on_failed: Callable[[str], None]) -> None:
+    """WebView2 comes up by itself once the window is made; *on_failed* hears why it didn't.
+    pywebview only writes that down, and the window stays empty."""
+
+    def on_completed(sender: Any, args: Any) -> None:
+        if not args.IsSuccess:
+            on_failed(str(args.InitializationException.Message).strip())
+
+    try:
+        form.browser.webview.CoreWebView2InitializationCompleted += on_completed
+    except Exception:
+        _log.warning("could not watch the window's browser", exc_info=True)
+
+
 def set_up_page(form: Any, zoom: float, on_lost: Callable[[], None]) -> None:
     """What pywebview leaves out of the browser in its window. WebView2 looks at it when a page is
     opened, so this comes before the app's. *on_lost* is called when nothing will show any more."""

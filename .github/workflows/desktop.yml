@@ -101,6 +101,19 @@ jobs:
           $log = Join-Path $env:USERPROFILE '.config\cagentic\logs\desktop.log'
           if (Test-Path $log) { Get-Content $log -Tail 40 }
           if ($p.ExitCode -ne 0) { throw "self-test exited $($p.ExitCode)" }
+      # The portable zip as Explorer unpacks it: every library in it is marked as downloaded, and
+      # .NET loads none of them without Cagentic.exe.config.
+      - name: Self-test a copy that came from the internet
+        shell: pwsh
+        run: |
+          Copy-Item dist\Cagentic marked -Recurse
+          Get-ChildItem marked -Recurse -Filter *.dll | ForEach-Object {
+            Set-Content -LiteralPath $_.FullName -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3"
+          }
+          $p = Start-Process -FilePath marked\Cagentic.exe -ArgumentList '--self-test' -Wait -PassThru
+          $log = Join-Path $env:USERPROFILE '.config\cagentic\logs\desktop.log'
+          if ($p.ExitCode -ne 0) { Get-Content $log -Tail 40; throw "self-test exited $($p.ExitCode)" }
+          Remove-Item marked -Recurse -Force
       # The terminal CLI ships in the same folder and must report the same version, or one update
       # wouldn't move both. --doctor --json exercises the CLI's imports without a model.
       - name: Self-test the bundled CLI

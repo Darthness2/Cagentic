@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import queue
 import socket
 import subprocess
 import sys
@@ -1132,6 +1133,108 @@ def test_the_title_bar_keeps_the_apps_theme(tmp_path, monkeypatch, webview2):
     app.on_shown()
     webview2.update_title_bar_theme()
     assert painted == [False, False]
+
+
+def test_a_browser_that_never_came_up_is_said_when_somebody_looks(tmp_path, monkeypatch, webview2):
+    """pywebview writes it to the log only, and the window stays empty for good."""
+    app, window = make_app(tmp_path)
+    window.native = webview2
+    webview2.browser.webview.CoreWebView2InitializationCompleted = ready = Event()
+    window.show = lambda: pytest.fail("an empty window")
+    monkeypatch.setattr(sys, "platform", "win32")
+    said: queue.Queue[str] = queue.Queue()
+    monkeypatch.setattr(desktop, "_show_fatal", said.put)
+    app.on_before_show()
+    ready(None, SimpleNamespace(IsSuccess=True))
+    assert not app._blank
+    app._window_hidden = True  # a start at sign-in
+    why = SimpleNamespace(Message="The profile is in use. ")
+    ready(None, SimpleNamespace(IsSuccess=False, InitializationException=why))
+    assert said.empty(), "a box out of nowhere"
+    app.bring_forward()
+    message = said.get(timeout=5)
+    assert "couldn't start" in message and message.endswith("(The profile is in use.)")
+    # The gateway goes on without a page: reminders, routines and the extension don't need one.
+    app.gateway = None
+    app._loaded.set()
+    app._on_gateway(SimpleNamespace(port=1, start_problem="", model="openai:x"))
+    assert window.loaded_url is None and app.gateway is not None
+    app._stop.set()
+
+
+class PyWebview:
+    """What `desktop.main` needs of pywebview, up to the moment a window would open."""
+
+    def __init__(self, engine: str = "edgechromium", error: str = "") -> None:
+        self.settings: dict = {}
+        self.engine, self.error = engine, error
+        self.opened = False
+        names = "initialized before_show shown loaded resized moved closed closing"
+        self.window = SimpleNamespace(
+            events=SimpleNamespace(**{name: Event() for name in names.split()})
+        )
+
+    def create_window(self, title, **options):
+        return self.window
+
+    def start(self, boot, **options):
+        if self.error:
+            raise RuntimeError(self.error)
+        wanted = [handler(self.engine) for handler in self.window.events.initialized.handlers]
+        self.opened = False not in wanted
+
+
+@pytest.fixture
+def launch(tmp_path, monkeypatch):
+    """`desktop.main` on Windows, with no window, no tray and nothing left behind."""
+
+    def run(pywebview: PyWebview, *args: str, yes: bool = True) -> tuple[int, list[str], list[str]]:
+        said: list[str] = []
+        browsed: list[str] = []
+
+        def show(message: str, question: bool = False) -> bool:
+            said.append(message)
+            return question and yes
+
+        monkeypatch.setitem(sys.modules, "webview", pywebview)
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(desktop, "_show_fatal", show)
+        monkeypatch.setattr("webbrowser.open", browsed.append)
+        monkeypatch.setattr(desktop, "setup_logging", lambda: tmp_path / "desktop.log")
+        monkeypatch.setattr(desktop, "resolve_theme", lambda prefs: "dark")
+        monkeypatch.setattr(desktop, "_hold_running_mutex", lambda: None)
+        monkeypatch.setattr(desktop, "window_box", lambda prefs: {})
+        monkeypatch.setattr(desktop, "_leave", lambda app: None)
+        monkeypatch.setattr(desktop.processes, "hide_consoles", lambda: None)
+        monkeypatch.setattr(desktop.desktop_windows, "be_dpi_aware", lambda: None)
+        monkeypatch.setattr(desktop.desktop_background, "repair_autostart", lambda: None)
+        monkeypatch.setattr(desktop.desktop_background, "tray_supported", lambda: False)
+        monkeypatch.setattr(desktop.DesktopApp, "on_closed", desktop.DesktopApp._end)
+        alone = SimpleNamespace(stays=lambda quietly=False: True)
+        monkeypatch.setattr(desktop, "SingleInstance", lambda *callbacks: alone)
+        return desktop.main(list(args)), said, browsed
+
+    return run
+
+
+def test_a_pc_without_webview2_is_told_where_to_get_it(launch):
+    """pywebview shows the app with Internet Explorer's engine there: a white window."""
+    code, said, browsed = launch(PyWebview(engine="mshtml"))
+    assert code == 1 and len(said) == 1
+    assert "needs WebView2" in said[0] and "Evergreen Bootstrapper" in said[0]
+    assert browsed == [desktop.WEBVIEW2_DOWNLOAD_URL]
+    assert launch(PyWebview(engine="mshtml"), yes=False)[2] == [], "only after a yes"
+    # At sign-in nobody asked for a window; the next click on the icon says it.
+    assert launch(PyWebview(engine="mshtml"), "--background")[1:] == ([], [])
+
+
+def test_only_a_missing_webview2_is_blamed_on_webview2(launch):
+    pywebview = PyWebview()
+    assert launch(pywebview) == (0, [], []) and pywebview.opened
+    code, said, browsed = launch(PyWebview(error="Failed to resolve Python.Runtime.Loader"))
+    assert code == 1 and browsed == []
+    assert "couldn't open its window" in said[0] and "WebView2" not in said[0]
+    assert "Python.Runtime.Loader" in said[0] and "desktop.log" in said[0]
 
 
 # ---------------------------------------------------------------- the cli hook -------------
