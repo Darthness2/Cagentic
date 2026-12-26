@@ -3136,7 +3136,7 @@ function showAnswer(text){
 // model only once it is in memory, so "not listed yet" is loading and "listed, but silent" is
 // reading. Each label is something that is really going on (see `showThinking`'s old verbs:
 // "hello" was answered with "Reviewing…").
-const wait={phase:'',spec:'',since:0,timer:0,again:false,told:false,waitsFor:'',size:0,chat:null,why:'',until:0,what:''};
+const wait={phase:'',spec:'',since:0,timer:0,again:false,told:false,waitsFor:'',size:0,chat:null,why:'',until:0,what:'',left:0,leftIn:''};
 const LOAD_TIMES_KEY='cagentic_load_times';
 function loadTimes(){ try{ return JSON.parse(localStorage.getItem(LOAD_TIMES_KEY))||{}; }catch(e){ return {}; } }
 // When a load was last held up by something else. A model that takes four seconds was said to take
@@ -3253,6 +3253,7 @@ function waitForService(d){
 function stopWaiting(){
   if(wait.timer){ clearInterval(wait.timer); wait.timer=0; }
   if(!wait.phase) return;
+  if(wait.phase==='loading'){ wait.left=Date.now(); wait.leftIn=state.currentId; }
   setWaitPhase(''); wait.again=false;
 }
 /* The one line at the end of a reply that says what is going on, whenever nothing is being written
@@ -4923,7 +4924,10 @@ function memApply(r){
     }
     else if(was.state==='loading'&&now&&now.state==='error'){
       // Some reasons begin with the model's name: "Qwen3 8B couldn't be loaded. Qwen3 8B isn't installed."
-      const fix=loadFix(now), name=modelTitle(was.name), why=now.error||'Try again.'; toast(why.startsWith(name+' ')?why:name+' couldn’t be loaded. '+why,true,fix?{label:fix[0],run:fix[1]}:null); $('#appToast')._about=key;
+      const fix=loadFix(now), name=modelTitle(was.name), why=now.error||'Try again.';
+      // The message that waited for it has just said so, with the same button, and the notice lay over it.
+      if(memKey(wait.spec)===key&&wait.leftIn===state.currentId&&Date.now()-wait.left<5000) continue;
+      toast(why.startsWith(name+' ')?why:name+' couldn’t be loaded. '+why,true,fix?{label:fix[0],run:fix[1]}:null); $('#appToast')._about=key;
     }
     else if(was.state==='unloading'&&now&&now.state==='loaded'&&now.error) toast(modelTitle(was.name)+' is still in memory. '+now.error,true);
     else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is unloaded');
