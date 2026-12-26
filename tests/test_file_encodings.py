@@ -271,3 +271,25 @@ def test_a_long_document_says_how_to_read_on_from_where_it_stops(ctx):
     assert start == last + 1 and 1 < page < 90
     rest = t_read_file({"path": "book.pdf", "start_line": start}, ctx).split("\n")
     assert rest[1] == f"{start:>5}  [page {page + 1} of 90]"
+
+
+def test_a_file_that_the_system_keeps_back_is_not_called_unknown_errors(ctx, tmp_path, monkeypatch):
+    """A workbook open in Excel was "[Errno 13] Permission denied: 'C:\\\\Users\\\\..."."""
+    import zipfile
+
+    book = tmp_path / "costs.xlsx"
+    book.write_bytes(b"PK")
+    refused: list[OSError] = [PermissionError(13, "Permission denied", str(book))]
+
+    def opened(*args, **kwargs):
+        raise refused[0]
+
+    monkeypatch.setattr(zipfile, "ZipFile", opened)
+    said = t_read_file({"path": "costs.xlsx"}, ctx)
+    assert said.startswith("ERROR: ") and "open in another program" in said
+    assert "Errno" not in said and str(tmp_path) not in said
+    # What Python makes of Windows' "The cloud file provider is not running".
+    refused[0] = OSError(22, "Invalid argument", str(book))
+    monkeypatch.setattr(text_files, "elsewhere", lambda info: True)
+    said = t_read_file({"path": "costs.xlsx"}, ctx)
+    assert "costs.xlsx is only online" in said and "internet" in said and "argument" not in said

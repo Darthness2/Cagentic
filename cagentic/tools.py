@@ -7,6 +7,7 @@ fed back to the model as the tool's output.
 from __future__ import annotations
 
 import base64
+import contextlib
 import functools
 import itertools
 import json
@@ -314,6 +315,12 @@ def _find_file(path: Any, root: Path) -> Path:
 
 def _blocked(path: str, exc: OSError) -> str:
     """Why the system refused, in words that say what to do about it."""
+    with contextlib.suppress(OSError, TypeError, ValueError):
+        if text_files.elsewhere(os.stat(exc.filename)):
+            return (
+                f"{path} is only online (OneDrive or iCloud) and could not be downloaded now. Ask "
+                "the person to check the internet connection, and that OneDrive or iCloud is on."
+            )
     if isinstance(exc, PermissionError):
         # What Windows answers for a file that Word or Excel has open, as well as for one that
         # is read-only or somebody else's.
@@ -396,6 +403,10 @@ def t_read_file(args: dict, ctx: ToolContext) -> str:
         else:
             lines = text_files.split_lines(text_files.load(p)[0])
     except _documents.DocumentError as exc:
+        # Open in Word or Excel, for instance: only the system's own refusal names the file.
+        why = exc.__cause__
+        if isinstance(why, OSError) and why.filename:
+            return f"ERROR: {_blocked(path, why)}"
         return f"ERROR: {exc}"
     except text_files.NotTextError:
         size = _size(p.stat().st_size)
@@ -1364,6 +1375,13 @@ def t_grep(args: dict, ctx: ToolContext) -> str:
         )
     if skipped.big:
         notes.append(f"[Not searched, too big: {', '.join(skipped.big[:5])}]")
+    if skipped.elsewhere:
+        names = ", ".join(skipped.elsewhere[:5])
+        more = len(skipped.elsewhere) - 5
+        notes.append(
+            f"[Not searched, because they are only online (OneDrive, iCloud): {names}"
+            f"{f' and {more:,} more' if more > 0 else ''}. read_file on one downloads it.]"
+        )
     return "\n".join([*(rows or ["(no matches)"]), *notes])
 
 

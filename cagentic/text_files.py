@@ -95,6 +95,16 @@ def decode(data: bytes) -> str:
     return printable(data[len(encoding.bom) :].decode(encoding.codec, encoding.errors))
 
 
+def elsewhere(info: os.stat_result) -> bool:
+    """Whether only the file's name is on this computer, so that reading it downloads it.
+
+    OneDrive leaves files like that ("available when online"), and so does iCloud on a Mac.
+    """
+    # FILE_ATTRIBUTE_OFFLINE, _RECALL_ON_OPEN and _RECALL_ON_DATA_ACCESS; SF_DATALESS.
+    on_windows = getattr(info, "st_file_attributes", 0) & 0x00441000
+    return bool(on_windows or getattr(info, "st_flags", 0) & 0x40000000)
+
+
 def printable(text: str) -> str:
     """`text` without the half characters that no JSON, terminal or database accepts."""
     return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
