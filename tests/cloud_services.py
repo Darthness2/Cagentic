@@ -767,6 +767,16 @@ class CloudServices:
         return anthropic_client.AnthropicClient(KEY, timeout=10, **options)
 
     def openai(self) -> Any:
+        """OpenAI itself, as far as the client can tell."""
+        from cagentic.openai_client import OpenAIClient
+
+        class OpenAI(OpenAIClient):
+            _service = "OpenAI"  # type: ignore[assignment]
+
+        return OpenAI(KEY, base_url=f"{self.url}/v1", timeout=10)
+
+    def compatible(self) -> Any:
+        """A service of another name that speaks the same way."""
         from cagentic.openai_client import OpenAIClient
 
         return OpenAIClient(KEY, base_url=f"{self.url}/v1", timeout=10)

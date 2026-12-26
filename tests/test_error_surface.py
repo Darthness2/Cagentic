@@ -707,7 +707,7 @@ class TestWhatAFailedChatSays(unittest.TestCase):
                 list(client.chat_stream_assembled("m", [{"role": "user", "content": "hi"}]))
         return caught.exception
 
-    def _cloud(self, reply, base_url="https://api.openai.com/v1") -> Exception:
+    def _cloud(self, reply, base_url="https://openrouter.ai/api/v1") -> Exception:
         from cagentic.openai_client import OpenAIClient, OpenAIError
 
         client = OpenAIClient("key", base_url=base_url)
@@ -791,7 +791,7 @@ class TestWhatAFailedChatSays(unittest.TestCase):
     def test_a_cloud_reply_reports_its_tokens_and_why_it_ended(self) -> None:
         from cagentic.openai_client import OpenAIClient
 
-        client = OpenAIClient("key")
+        client = OpenAIClient("key", base_url="https://openrouter.ai/api/v1")
         lines = [
             b'data: {"choices":[{"delta":{"content":"Half an"}}]}',
             b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
@@ -811,7 +811,7 @@ class TestWhatAFailedChatSays(unittest.TestCase):
             piece = {"tool_calls": [{"index": 0, "id": cid, "function": fn}]}
             return b"data: " + json.dumps({"choices": [{"delta": piece}]}).encode()
 
-        client = OpenAIClient("key")
+        client = OpenAIClient("key", base_url="https://openrouter.ai/api/v1")
         lines = [call("1", "a.txt"), call("2", "b.txt"), b"data: [DONE]"]
         with mock.patch.object(client._session, "post", return_value=_Reply(lines)):
             _kind, done = list(client.chat_stream_assembled("m", []))[-1]

@@ -1,8 +1,8 @@
 """OpenAI-compatible API client.
 
-Works with OpenAI (api.openai.com), OpenRouter, Azure OpenAI, local OpenAI-
-compatible servers (llama.cpp, vLLM, Ollama's /v1 endpoint), and any other
-service that speaks the /chat/completions protocol.
+Works with OpenAI (api.openai.com, by its /responses protocol), OpenRouter, Azure
+OpenAI, local OpenAI-compatible servers (llama.cpp, vLLM, Ollama's /v1 endpoint),
+and any other service that speaks the /chat/completions protocol.
 
 Exposes the same interface as OllamaClient so the engine can use either
 without modification.
@@ -11,14 +11,16 @@ without modification.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import math
 import re
+import threading
 import time
 import uuid
 from datetime import date
 from email.utils import parsedate_to_datetime
-from typing import Any, Iterator, NamedTuple
+from typing import Any, Generator, Iterable, Iterator, NamedTuple
 from urllib.parse import urlparse
 
 import requests
@@ -300,15 +302,36 @@ def refused_midway(
 
 
 def read_usage(raw: Any) -> dict[str, int]:
-    """Token counts out of an OpenAI-style `usage` object."""
+    """Token counts out of a `usage` object: /chat/completions names them after the prompt and the
+    completion, /responses after input and output."""
     raw = raw if isinstance(raw, dict) else {}
-    cached = int((raw.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+    details = raw.get("prompt_tokens_details") or raw.get("input_tokens_details") or {}
+    cached = int(details.get("cached_tokens") or 0)
+    written = int(details.get("cache_write_tokens") or 0)
+    asked = int(raw.get("prompt_tokens") or raw.get("input_tokens") or 0)
     return {
-        "eval_count": int(raw.get("completion_tokens") or 0),
+        "eval_count": int(raw.get("completion_tokens") or raw.get("output_tokens") or 0),
         # Cagentic counts the uncached rest as input; see providers.estimate_cost.
-        "prompt_eval_count": max(0, int(raw.get("prompt_tokens") or 0) - cached),
+        "prompt_eval_count": max(0, asked - cached - written),
         "cache_read_count": cached,
+        "cache_write_count": written,
     }
+
+
+def read_events(response: requests.Response) -> Iterator[dict]:
+    """The JSON of every event in a stream. The "[DONE]" that ends some comes as an empty one."""
+    for raw in response.iter_lines():
+        line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+        if not line.startswith("data:"):
+            continue  # the event's name, which its data repeats, or a sign of life
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            yield {}
+            return
+        with contextlib.suppress(json.JSONDecodeError):
+            event = json.loads(payload)
+            if isinstance(event, dict):
+                yield event
 
 
 _BUILTIN_MODELS = [
@@ -333,8 +356,81 @@ def _make_call_id() -> str:
     return f"call_{uuid.uuid4().hex[:12]}"
 
 
+# OpenAI's own models that don't reason, the only ones that take a `temperature`. The newer ones
+# refuse the whole request over it, so a name that isn't known here gets none.
+_NOT_REASONING = ("gpt-3", "gpt-4", "chatgpt-4")
+
+# What a request can do without, and how a refusal names it when it doesn't say `param`.
+_SPARE = {
+    "stream_options": r"stream_options",
+    "temperature": r"temperature",
+    "reasoning.summary": r"reasoning[. ]summar",
+    "reasoning.effort": r"reasoning\.effort",
+    "reasoning": r"['\"`]reasoning['\"`]",
+    "stream": r"verified to stream",
+}
+# The parts of a reply that go back to the service in the next request, and nothing else of it:
+# it refuses some of what it sends itself, such as a `status` of null.
+_ITEM_KEYS = {
+    "reasoning": ("type", "id", "summary", "encrypted_content"),
+    "message": ("type", "id", "role", "status", "content", "phase"),
+    "function_call": ("type", "id", "call_id", "name", "arguments", "status"),
+}
+_REPLIES_KEPT = 300
+
+
+def _spare(body: dict, said: _Said) -> str:
+    """What of *body* this refusal is about, if the request makes sense without it."""
+    for name, words in _SPARE.items():
+        top, _, inner = name.partition(".")
+        if not body.get(top) or (inner and inner not in body[top]):
+            continue
+        if said.param == name or re.search(words, said.text):
+            return name
+    return ""
+
+
+def _without(body: dict, names: Iterable[str]) -> dict:
+    body = dict(body)
+    for name in names:
+        top, _, inner = name.partition(".")
+        if inner and isinstance(body.get(top), dict):
+            body[top] = {k: v for k, v in body[top].items() if k != inner}
+        if not inner or not body.get(top):
+            body.pop(top, None)
+    return body
+
+
+def _name_of(before: str, message: dict) -> str:
+    """A name for a chat up to and including *message*: the same words, the same name.
+
+    Of a reply only its words and the ids of its calls count. The engine tidies the rest.
+    """
+    calls = [tc.get("id") for tc in message.get("tool_calls") or []]
+    content = message.get("content") or ""
+    if message.get("role") == "assistant" and isinstance(content, str):
+        content = "".join(content.split())
+    what = [before, message.get("role"), message.get("tool_call_id"), content, calls]
+    text = json.dumps(what, ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+class _Asked(NamedTuple):
+    """A request that was answered."""
+
+    response: requests.Response
+    responses: bool  # whether it went to /responses
+    streamed: bool
+    name: str  # of the chat so far, see `_name_of`
+
+
 class OpenAIClient:
-    """HTTP wrapper around the OpenAI chat-completions API."""
+    """Talks to OpenAI, and to the many services that copied its API.
+
+    There are two ways to ask. OpenAI's models since GPT-5.6 take tools only at `/responses`, so
+    not one of them could be used here; everybody else copied `/chat/completions`. OpenAI is asked
+    at the first and others at the second, and whoever refuses that and names the other gets it.
+    """
 
     def __init__(
         self,
@@ -352,40 +448,86 @@ class OpenAIClient:
                 "Content-Type": "application/json",
             }
         )
-        # Whether this service takes `stream_options`; a few refuse a field they don't know.
-        self._usage_option = True
+        # What a model turned out not to take, and where it wants to be asked, once it said so.
+        self._refused: dict[str, set[str]] = {}
+        self._at_responses: dict[str, bool] = {}
+        # Replies word for word, by the name of the chat they end. A model picks up its reasoning
+        # from them in the next step; the chat itself keeps only what a person reads.
+        self._replies: dict[str, list[dict]] = {}
+        self._keeping = threading.Lock()
 
     @property
     def _service(self) -> str:
         """Who answers here, for a sentence a person reads."""
         where = urlparse(self.base_url)
         host = where.hostname or self.base_url
-        if host.endswith("openai.com"):
+        if host == "openai.com" or host.endswith(".openai.com"):
             return "OpenAI"
         return f"{host}:{where.port}" if where.port else host
 
-    def _send(self, body: dict, *, stream: bool = False) -> requests.Response:
-        """Post a chat request; the response is a good one, or an OpenAIError says why not."""
-        try:
-            r = self._session.post(
-                f"{self.base_url}/chat/completions",
-                json=body,
-                stream=stream,
-                timeout=self.timeout,
-            )
-            if r.ok:
-                return r
-            with r:
-                status, text, headers = r.status_code, r.text[:20_000], r.headers
-        except requests.RequestException as e:
-            words, retry = explain_no_answer(self._service, e)
-            raise OpenAIError(words, retry=retry) from e
-        if status in (400, 422) and "stream_options" in body and "stream_options" in text:
-            self._usage_option = False
-            return self._send({k: v for k, v in body.items() if k != "stream_options"}, stream=True)
-        raise refusal(
-            OpenAIError, self._service, status, text, str(body.get("model") or ""), headers
-        )
+    def _ask(
+        self,
+        model: str,
+        messages: list[dict],
+        tools: list[dict] | None,
+        options: dict | None,
+        *,
+        stream: bool,
+    ) -> _Asked:
+        """Send a chat request; the response is a good one, or an OpenAIError says why not.
+
+        A refusal over something the request can do without is answered by asking again without
+        it, and remembered. A `temperature` alone kept every GPT-5 and GPT-6 from answering.
+        """
+        moved = False
+        while True:
+            responses = self._at_responses.get(model, self._service == "OpenAI")
+            name = ""
+            if responses:
+                body, name = self._responses_body(model, messages, tools, options)
+            else:
+                body = self._chat_body(model, messages, tools, options)
+            if stream:
+                body["stream"] = True
+                if not responses:
+                    body["stream_options"] = {"include_usage": True}
+            body = _without(body, self._refused.get(model, ()))
+            path = "responses" if responses else "chat/completions"
+            streamed = bool(body.get("stream"))
+            try:
+                r = self._session.post(
+                    f"{self.base_url}/{path}", json=body, stream=stream, timeout=self.timeout
+                )
+                if r.ok:
+                    return _Asked(r, responses, streamed, name)
+                with r:
+                    status, text, headers = r.status_code, r.text[:20_000], r.headers
+            except requests.RequestException as e:
+                words, retry = explain_no_answer(self._service, e)
+                raise OpenAIError(words, retry=retry) from e
+            said = _read_error(text)
+            if not moved and self._belongs_elsewhere(responses, status, said, model):
+                self._at_responses[model] = not responses
+                moved = True
+                continue
+            if status in (400, 422) and (spare := _spare(body, said)):
+                self._refused.setdefault(model, set()).add(spare)
+                continue
+            if status in (400, 404) and re.search(r"encrypted|reasoning|'rs_", said.text):
+                if any(item.get("type") == "reasoning" for item in body.get("input") or ()):
+                    self._replies.clear()  # it can't read its own reasoning any more: go without
+                    continue
+            raise refusal(OpenAIError, self._service, status, text, model, headers)
+
+    @staticmethod
+    def _belongs_elsewhere(responses: bool, status: int, said: _Said, model: str) -> bool:
+        """Whether this refusal means that the other of the two addresses is the right one."""
+        if not responses:
+            return status in (400, 404) and "/responses" in said.text
+        if "chat/completions" in said.text or "responses api" in said.text.lower():
+            return status in (400, 404)
+        about_model = "model" in said.names or model in said.text
+        return status in (404, 405) and not about_model and "rs_" not in said.text
 
     # ------------------------------------------------------------------
     # Model listing
@@ -505,6 +647,68 @@ class OpenAIClient:
 
         return merged
 
+    def _chat_body(
+        self, model: str, messages: list[dict], tools: list[dict] | None, options: dict | None
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"model": model, "messages": self._normalize(messages)}
+        if tools:
+            body["tools"] = tools
+        if options and "temperature" in options:
+            body["temperature"] = options["temperature"]
+        return body
+
+    def _responses_body(
+        self, model: str, messages: list[dict], tools: list[dict] | None, options: dict | None
+    ) -> tuple[dict[str, Any], str]:
+        """The request for `/responses`, and the name of the chat so far."""
+        norm = self._normalize(messages)
+        # OpenAI keeps what is sent there for thirty days unless it is told not to.
+        body: dict[str, Any] = {"model": model, "store": False}
+        if len(norm) > 1 and norm[0]["role"] == "system":
+            body["instructions"] = norm.pop(0)["content"]
+        if tools:
+            functions = [t.get("function") or {} for t in tools]
+            body["tools"] = [{"type": "function", "strict": False, **fn} for fn in functions]
+        if not model.startswith(_NOT_REASONING):
+            body["reasoning"] = {"summary": "auto"}
+        elif options and "temperature" in options:
+            body["temperature"] = options["temperature"]
+        name = json.dumps([model, body.get("instructions"), body.get("tools")])
+        items: list[dict] = []
+        for m in norm:
+            name = _name_of(name, m)
+            items += (m["role"] == "assistant" and self._replies.get(name)) or self._items(m)
+        body["input"] = items
+        return body, name
+
+    @staticmethod
+    def _items(m: dict) -> list[dict]:
+        """One message of `/chat/completions` as `/responses` wants it."""
+        if m["role"] == "tool":
+            cid, text = m["tool_call_id"], m["content"]
+            return [{"type": "function_call_output", "call_id": cid, "output": text}]
+        items: list[dict] = []
+        if m["content"] or m["role"] != "assistant":
+            items.append({"role": m["role"], "content": m["content"]})
+        for tc in m.get("tool_calls") or []:
+            items.append({"type": "function_call", "call_id": tc["id"], **tc["function"]})
+        return items
+
+    def _keep(self, name: str, message: dict, items: list[dict]) -> None:
+        """Remember a reply as it came, for the request that will follow it."""
+        kept = []
+        for item in items:
+            keys = _ITEM_KEYS.get(str(item.get("type")))
+            if keys is None or (item["type"] == "reasoning" and not item.get("encrypted_content")):
+                return  # it would be refused, and half a reply isn't what the model said
+            kept.append({k: item[k] for k in keys if item.get(k) is not None})
+        if not any(item["type"] == "reasoning" for item in kept):
+            return  # nothing in it that the chat doesn't have
+        with self._keeping:
+            self._replies[_name_of(name, message)] = kept
+            while len(self._replies) > _REPLIES_KEPT:
+                del self._replies[next(iter(self._replies))]
+
     # ------------------------------------------------------------------
     # Non-streaming chat
     # ------------------------------------------------------------------
@@ -516,49 +720,77 @@ class OpenAIClient:
         tools: list[dict] | None = None,
         options: dict | None = None,
     ) -> dict:
-        norm = self._normalize(messages)
-        body: dict[str, Any] = {"model": model, "messages": norm}
-        if tools:
-            body["tools"] = tools
-        if options and "temperature" in options:
-            body["temperature"] = options["temperature"]
+        return self._whole(self._ask(model, messages, tools, options, stream=False), model)
 
+    def _whole(self, asked: _Asked, model: str) -> dict:
         try:
-            data = self._send(body).json()
+            data = asked.response.json()
         except ValueError:
             data = None
         if not isinstance(data, dict):
             raise OpenAIError(self._not_a_service(), retry=False)
-
-        choice = (data.get("choices") or [{}])[0]
-        msg = choice.get("message") or {}
-        tcs = []
-        for tc in msg.get("tool_calls") or []:
-            fn = tc.get("function") or {}
-            args_raw = fn.get("arguments", "{}")
-            try:
-                args = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
-            except json.JSONDecodeError:
-                args = args_raw  # not {}: the engine answers a call it can't read, unrun
-            tcs.append(
-                {
-                    "id": tc.get("id"),
-                    "function": {"name": fn.get("name", ""), "arguments": args},
-                }
-            )
+        if asked.responses:
+            if data.get("error"):
+                raise refused_midway(OpenAIError, self._service, data["error"], model, "")
+            message, end = self._reply_in(data, asked.name)
+        else:
+            choice = (data.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            message = {
+                "role": msg.get("role", "assistant"),
+                "content": msg.get("content") or "",
+                "thinking": _reasoning_in(msg),
+                "tool_calls": [
+                    self._call(tc.get("id"), tc.get("function") or {})
+                    for tc in msg.get("tool_calls") or []
+                ],
+            }
+            end = choice.get("finish_reason") or ""
         usage = read_usage(data.get("usage"))
-        return {
-            "role": msg.get("role", "assistant"),
-            "content": msg.get("content") or "",
-            "thinking": _reasoning_in(msg),
-            "tool_calls": tcs,
-            "usage": {
-                "input": usage["prompt_eval_count"],
-                "output": usage["eval_count"],
-                "cache_read": usage["cache_read_count"],
-            },
-            **({"stop_reason": "length"} if choice.get("finish_reason") == "length" else {}),
+        message["usage"] = {
+            "input": usage["prompt_eval_count"],
+            "output": usage["eval_count"],
+            "cache_read": usage["cache_read_count"],
+            "cache_write": usage["cache_write_count"],
         }
+        return {**message, **({"stop_reason": "length"} if end == "length" else {})}
+
+    @staticmethod
+    def _call(cid: str | None, fn: dict) -> dict:
+        args = fn.get("arguments") or "{}"
+        # Not {} for what can't be read: the engine answers such a call without running it.
+        with contextlib.suppress(json.JSONDecodeError):
+            args = json.loads(args) if isinstance(args, str) else args
+        name = fn.get("name") or ""
+        return {"id": cid or _make_call_id(), "function": {"name": name, "arguments": args}}
+
+    def _reply_in(self, data: dict, name: str, streamed: str = "") -> tuple[dict, str]:
+        """The message in a finished answer from `/responses`, and how it ended."""
+        items = [item for item in data.get("output") or [] if isinstance(item, dict)]
+        texts, thoughts = [], []
+        for item in items:
+            if item.get("type") == "message":
+                parts = [p for p in item.get("content") or [] if isinstance(p, dict)]
+                texts.append("".join(p.get("text") or p.get("refusal") or "" for p in parts))
+            elif item.get("type") == "reasoning":
+                parts = item.get("summary") or item.get("content") or []
+                thoughts += [str(p.get("text") or "") for p in parts if isinstance(p, dict)]
+        calls = [
+            self._call(item.get("call_id"), item)
+            for item in items
+            if item.get("type") == "function_call"
+        ]
+        message = {
+            "role": "assistant",
+            "content": streamed or "\n\n".join(t for t in texts if t),
+            "thinking": "\n\n".join(t for t in thoughts if t),
+            "tool_calls": calls,
+        }
+        if data.get("status") == "incomplete":
+            why = str((data.get("incomplete_details") or {}).get("reason") or "")
+            return message, "length" if why == "max_output_tokens" else why
+        self._keep(name, message, items)
+        return message, "tool_calls" if calls else "stop"
 
     def _not_a_service(self) -> str:
         return (
@@ -577,119 +809,149 @@ class OpenAIClient:
         tools: list[dict] | None = None,
         options: dict | None = None,
     ) -> Iterator[tuple[str, Any]]:
-        norm = self._normalize(messages)
-        body: dict[str, Any] = {
-            "model": model,
-            "messages": norm,
-            "stream": True,
-        }
-        if tools:
-            body["tools"] = tools
-        if options and "temperature" in options:
-            body["temperature"] = options["temperature"]
-
-        if self._usage_option:
-            body["stream_options"] = {"include_usage": True}
-
         started = time.monotonic()
+        asked = self._ask(model, messages, tools, options, stream=True)
+        # `with` guarantees the streaming response (and its socket) is closed
+        # even when the consumer stops iterating early or the stream errors,
+        # so connections return to the urllib3 pool rather than leaking.
+        with asked.response:
+            if not asked.streamed:
+                message = self._whole(asked, model)
+                used = message.pop("usage")
+                for kind, text in (("thinking", "thinking"), ("delta", "content")):
+                    if message[text]:
+                        yield (kind, message[text])
+                done = {
+                    "message": message,
+                    "eval_count": used["output"],
+                    "prompt_eval_count": used["input"],
+                    "cache_read_count": used["cache_read"],
+                    "cache_write_count": used["cache_write"],
+                    "stop_reason": message.pop("stop_reason", "stop"),
+                }
+            elif asked.responses:
+                done = yield from self._read_responses(asked, model)
+            else:
+                done = yield from self._read_chat(asked.response, model)
+        yield ("done", {**done, "total_duration_ns": int((time.monotonic() - started) * 1e9)})
+
+    def _read_responses(self, asked: _Asked, model: str) -> Generator[tuple[str, Any], None, dict]:
+        full = thinking = ""
+        items: dict[int, dict] = {}
+        whole: dict = {}
+        understood = False
+        try:
+            for event in read_events(asked.response):
+                understood = True
+                kind = event.get("type") or ""
+                if kind in ("error", "response.failed"):
+                    error = (event.get("response") or event).get("error") or event
+                    raise refused_midway(OpenAIError, self._service, error, model, full)
+                if kind in ("response.output_text.delta", "response.refusal.delta"):
+                    text = event.get("delta") or ""
+                    full += text
+                    yield ("delta", text)
+                elif kind in (
+                    "response.reasoning_summary_text.delta",
+                    "response.reasoning_text.delta",
+                ):
+                    thought = event.get("delta") or ""
+                    thinking += thought
+                    yield ("thinking", thought)
+                elif kind == "response.reasoning_summary_part.added" and thinking:
+                    thinking += "\n\n"
+                    yield ("thinking", "\n\n")
+                elif kind == "response.output_item.added" and full:
+                    # What it says before a tool call and its answer are messages of their own.
+                    if (event.get("item") or {}).get("type") == "message":
+                        full += "\n\n"
+                        yield ("delta", "\n\n")
+                elif kind == "response.output_item.done":
+                    items[event.get("output_index", len(items))] = event.get("item") or {}
+                elif kind in ("response.completed", "response.incomplete"):
+                    # The last one. Read to the end all the same: a connection that is closed
+                    # with something still in it can't be used for the next step.
+                    whole = event.get("response") or {}
+                    whole.setdefault("status", kind.partition(".")[2])
+        except requests.RequestException as e:
+            words, retry = explain_no_answer(self._service, e, began=True)
+            raise OpenAIError(words, retry=retry) from e
+        if not understood:
+            raise OpenAIError(self._not_a_service(), retry=False)
+        finished = bool(whole)
+        output = [items[n] for n in sorted(items)] or whole.get("output") or []
+        data = {**whole, "output": output, "status": whole.get("status") or "incomplete"}
+        message, end = self._reply_in(data, asked.name, streamed=full)
+        if not full and message["content"]:
+            yield ("delta", message["content"])
+        return {
+            "message": {**message, "thinking": thinking or message["thinking"]},
+            **read_usage(whole.get("usage")),
+            "stop_reason": end,
+            **({} if finished else {"truncated": True}),
+        }
+
+    def _read_chat(
+        self, r: requests.Response, model: str
+    ) -> Generator[tuple[str, Any], None, dict]:
         full = thinking = ""
         tc_acc: list[dict] = []  # the calls so far, each still arriving in pieces
         by_index: dict[Any, dict] = {}
         usage: Any = None
         finish = ""
         understood = done = False
+        try:
+            for chunk in read_events(r):
+                understood = True
+                if not chunk:
+                    done = True
+                    break
+                # The status is spent once a reply has begun, so a failure arrives as a line
+                # of the stream. It was skipped, and the reply just stopped.
+                if chunk.get("error"):
+                    raise refused_midway(OpenAIError, self._service, chunk["error"], model, full)
+                usage = chunk.get("usage") or usage
+                choice = (chunk.get("choices") or [{}])[0]
+                finish = choice.get("finish_reason") or finish
+                delta = choice.get("delta") or {}
+                thought = _reasoning_in(delta)
+                if thought:
+                    thinking += thought
+                    yield ("thinking", thought)
+                text = delta.get("content") or ""
+                if text:
+                    full += text
+                    yield ("delta", text)
 
-        # `with` guarantees the streaming response (and its socket) is closed
-        # even when the consumer stops iterating early or the stream errors,
-        # so connections return to the urllib3 pool rather than leaking.
-        with self._send(body, stream=True) as r:
-            try:
-                for raw_line in r.iter_lines():
-                    line = (
-                        raw_line.decode("utf-8", "replace")
-                        if isinstance(raw_line, bytes)
-                        else raw_line
-                    )
-                    if not line.startswith("data:"):
-                        continue
-                    payload = line[5:].strip()
-                    if payload == "[DONE]":
-                        done = True
-                        break
-                    try:
-                        chunk = json.loads(payload)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(chunk, dict):
-                        continue
-                    understood = True
-                    # The status is spent once a reply has begun, so a failure arrives as a line
-                    # of the stream. It was skipped, and the reply just stopped.
-                    if chunk.get("error"):
-                        raise refused_midway(
-                            OpenAIError, self._service, chunk["error"], model, full
-                        )
-                    usage = chunk.get("usage") or usage
-                    choice = (chunk.get("choices") or [{}])[0]
-                    finish = choice.get("finish_reason") or finish
-                    delta = choice.get("delta") or {}
-                    thought = _reasoning_in(delta)
-                    if thought:
-                        thinking += thought
-                        yield ("thinking", thought)
-                    text = delta.get("content") or ""
-                    if text:
-                        full += text
-                        yield ("delta", text)
-
-                    for tc_delta in delta.get("tool_calls") or []:
-                        idx, cid = tc_delta.get("index", 0), tc_delta.get("id") or ""
-                        call = by_index.get(idx)
-                        # Some services number every call 0. A new id is a new call: added to the
-                        # one before it, both had arguments that couldn't be read.
-                        if call is None or (cid and call["id"] and cid != call["id"]):
-                            call = {"id": "", "function": {"name": "", "arguments": ""}}
-                            by_index[idx] = call
-                            tc_acc.append(call)
-                        call["id"] = cid or call["id"]
-                        fn_d = tc_delta.get("function") or {}
-                        call["function"]["name"] += fn_d.get("name") or ""
-                        call["function"]["arguments"] += fn_d.get("arguments") or ""
-            except requests.RequestException as e:
-                words, retry = explain_no_answer(self._service, e, began=True)
-                raise OpenAIError(words, retry=retry) from e
-        if not understood and not done:
+                for tc_delta in delta.get("tool_calls") or []:
+                    idx, cid = tc_delta.get("index", 0), tc_delta.get("id") or ""
+                    call = by_index.get(idx)
+                    # Some services number every call 0. A new id is a new call: added to the
+                    # one before it, both had arguments that couldn't be read.
+                    if call is None or (cid and call["id"] and cid != call["id"]):
+                        call = {"id": "", "function": {"name": "", "arguments": ""}}
+                        by_index[idx] = call
+                        tc_acc.append(call)
+                    call["id"] = cid or call["id"]
+                    fn_d = tc_delta.get("function") or {}
+                    call["function"]["name"] += fn_d.get("name") or ""
+                    call["function"]["arguments"] += fn_d.get("arguments") or ""
+        except requests.RequestException as e:
+            words, retry = explain_no_answer(self._service, e, began=True)
+            raise OpenAIError(words, retry=retry) from e
+        if not understood:
             raise OpenAIError(self._not_a_service(), retry=False)
-
-        tcs = []
-        for tc in tc_acc:
-            args_str = tc["function"]["arguments"]
-            try:
-                args = json.loads(args_str) if args_str else {}
-            except json.JSONDecodeError:
-                args = args_str  # not {}: the engine answers a call it can't read, unrun
-            tcs.append(
-                {
-                    "id": tc.get("id") or _make_call_id(),
-                    "function": {"name": tc["function"]["name"], "arguments": args},
-                }
-            )
-
-        yield (
-            "done",
-            {
-                "message": {
-                    "role": "assistant",
-                    "content": full,
-                    "thinking": thinking,
-                    "tool_calls": tcs,
-                },
-                **read_usage(usage),
-                "total_duration_ns": int((time.monotonic() - started) * 1e9),
-                "stop_reason": finish,
-                **({} if finish or done else {"truncated": True}),
+        return {
+            "message": {
+                "role": "assistant",
+                "content": full,
+                "thinking": thinking,
+                "tool_calls": [self._call(tc["id"], tc["function"]) for tc in tc_acc],
             },
-        )
+            **read_usage(usage),
+            "stop_reason": finish,
+            **({} if finish or done else {"truncated": True}),
+        }
 
     def unload(self, model: str) -> None:
         """No-op — cloud providers manage their own resources."""
