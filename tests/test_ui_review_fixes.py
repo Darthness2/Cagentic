@@ -162,7 +162,7 @@ def test_a_stopped_reply_is_kept(gw) -> None:
 def test_the_chat_keeps_what_was_said_beside_a_reply_and_the_model_never_reads_it(gw) -> None:
     # A note was drawn from the stream and lived only in the open page, so a chat opened again
     # had lost it.
-    def fake_submit(message, display_prompt=None, page_context=""):
+    def fake_submit(message, display_prompt=None):
         gw.engine.messages.append({"role": "user", "content": message})
         yield Message("info", {"text": "attached 1 file to this turn", "topic": "attached"})
         yield Message("delta", {"text": "Whole"})

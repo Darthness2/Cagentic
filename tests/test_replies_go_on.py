@@ -682,14 +682,12 @@ def test_a_waiting_message_goes_out_in_the_chat_that_was_left(gw, model) -> None
     chat, page = gw.session["id"], send(gw, "tell me a story")
     page.ends()
     shown = new_chat(gw)
-    gw.add_page_context("What the person has open in Chrome, for the chat on the screen.")
     model.say("And then the end.", None)
     page = send(gw, "and then?", chat=chat, away=True)
     page.ends()
     until(lambda: not gw.is_busy())
     assert saved(chat)[-2:] == ["and then?", "And then the end."]
     assert gw.session["id"] == shown, "the chat on the screen stays open"
-    assert gw._pending_context and "Chrome" not in model.asked[-1]
 
 
 def test_a_waiting_message_does_not_follow_a_reply_that_was_stopped(gw, model) -> None:

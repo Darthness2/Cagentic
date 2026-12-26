@@ -2254,7 +2254,6 @@ class QueryEngine:
         prompt: str,
         *,
         display_prompt: str | None = None,
-        page_context: str = "",
     ) -> Iterator[Message]:
         """Run one user turn, firing the Stop hook however the turn ends.
 
@@ -2264,9 +2263,7 @@ class QueryEngine:
         next to each `done` yield would have missed two of them.
         """
         start = len(self.messages)
-        turn = self._submit_message(
-            prompt, display_prompt=display_prompt, page_context=page_context
-        )
+        turn = self._submit_message(prompt, display_prompt=display_prompt)
         ending: dict | None = STOPPED
         self._turn_open = False
         learn.passes.reply_begins()
@@ -2349,9 +2346,7 @@ class QueryEngine:
             self._sight[key] = sight
         return self._sight.get(key)
 
-    def user_message(
-        self, prompt: str, visible_prompt: str, page_context: str = ""
-    ) -> tuple[dict, list[Message]]:
+    def user_message(self, prompt: str, visible_prompt: str) -> tuple[dict, list[Message]]:
         """The message a turn adds to the chat, and what to say about the files with it."""
         prompt = self._command_filled_in(prompt)
         user_msg = process_user_input(prompt, workspace=self.state.workspace, home=self.state.home)
@@ -2369,11 +2364,6 @@ class QueryEngine:
             said = f"This model can't see pictures, so it only got {it}. "
             said += "Choose a model with vision and ask again."
             notes.append(Message("warn", {"text": said}))
-        if page_context:
-            # Added after the @mentions are read: a web page that says "@~/notes.txt" must not
-            # attach that file. Kept by itself too, so Edit and Regenerate can send it again.
-            user_msg["content"] = f"{page_context}\n\n{user_msg['content']}"
-            user_msg["_page_context"] = page_context
         if str(user_msg.get("content") or "") != visible_prompt:
             # Display-only metadata is deliberately stripped by
             # normalize_messages_for_api, so providers still receive the full
@@ -2414,16 +2404,14 @@ class QueryEngine:
         prompt: str,
         *,
         display_prompt: str | None = None,
-        page_context: str = "",
     ) -> Generator[Message, None, None]:
         """Run one user turn.
 
-        ``prompt`` is the model-facing text and may contain expanded file or
-        browser-page context. ``display_prompt`` is the text the user actually
-        submitted. Keeping the two separate prevents a saved web chat from
-        changing shape after reload and exposing a large inline attachment as
-        if the user had pasted it into the composer. ``page_context`` is the
-        text of the web pages added to the message.
+        ``prompt`` is the model-facing text and may contain expanded files.
+        ``display_prompt`` is the text the user actually submitted. Keeping the
+        two separate prevents a saved web chat from changing shape after reload
+        and exposing a large inline attachment as if the user had pasted it into
+        the composer.
         """
         # `_usage` accumulates for the whole session, so a per-turn figure has
         # to be a delta against this snapshot. Without it the "tokens ... in"
@@ -2469,7 +2457,7 @@ class QueryEngine:
             # Allowed, with something to say. It goes in as context the model
             # reads rather than as chat the user has to scroll past.
             prompt = f"{prompt}\n\n[hook] {prompt_note}"
-        user_msg, notes = self.user_message(prompt, visible_prompt, page_context)
+        user_msg, notes = self.user_message(prompt, visible_prompt)
         # In the chat before anyone is told: a front end that is gone by then (Stop pressed, window
         # closed) ends the turn at the next line, and the message was on the page but never saved.
         self.messages.append(user_msg)

@@ -577,8 +577,6 @@ _UPLOAD_FOLDERS = "upload_folders"  # in the store: every folder that has one of
 _WORKED_IN = "worked_in"  # in the store: the folders Cagentic worked in before this one
 _UNSEEN = "chats_unseen"  # in the store: the chats with a reply that no window has shown yet
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024
-# One page of browser context; a whole article would swamp the turn.
-MAX_PAGE_CONTEXT = 8000
 _PICTURE_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -1176,11 +1174,6 @@ class Gateway:
         self._ask_cv = threading.Condition()
         self._ask_pending: dict[str, object] = {}
         self._ask_answers: dict[str, str] = {}
-
-        # Page context queued by the extension side panel, folded into the
-        # next message the user sends.
-        self._context_lock = threading.Lock()
-        self._pending_context: list[str] = []
 
         # The user's custom system prompt (if any) is kept separate from the HUD
         # instructions so the settings UI can edit one without clobbering the
@@ -2479,33 +2472,6 @@ class Gateway:
         except web.WebError as exc:
             return {"error": f"{str(exc)[0].upper()}{str(exc)[1:]}"}, 400
         return self.save_upload(name, base64.b64encode(text.encode("utf-8")).decode("ascii"), chat)
-
-    def add_page_context(self, text: str) -> dict:
-        """Queue browser page context to ride along with the next message.
-
-        Used by the extension's side panel "Add page" button. Held rather than
-        sent immediately because context on its own isn't a turn — the user
-        still has to say what they want done with it.
-        """
-        text = (text or "").strip()
-        if not text:
-            return {"ok": False, "error": "empty context"}
-        if len(text) > MAX_PAGE_CONTEXT:
-            text = text[:MAX_PAGE_CONTEXT] + "\n…(truncated)"
-        with self._context_lock:
-            self._pending_context.append(text)
-            del self._pending_context[:-4]  # keep the last few, not a backlog
-            pending = len(self._pending_context)
-        return {"ok": True, "pending": pending}
-
-    def _consume_pending_context(self, message: str) -> str:
-        """Prepend and clear any queued page context. Called once per turn."""
-        with self._context_lock:
-            if not self._pending_context:
-                return message
-            blocks = list(self._pending_context)
-            self._pending_context.clear()
-        return "\n\n".join(blocks) + "\n\n" + message
 
     def search_chats(self, query: str, limit: int = 40) -> dict:
         """Title+content search over saved chats, for the sidebar's search box.
@@ -5114,8 +5080,6 @@ class Gateway:
             if chats is None:
                 return {"error": _NOT_STOPPED}
             _learn.passes.drop()  # nothing deleted here comes back as something "noticed"
-            with self._context_lock:
-                self._pending_context.clear()
             root = _config.config_dir()
             failed: list[str] = []
             if not self._remove_attachments():
@@ -5722,12 +5686,10 @@ class Gateway:
             chat.lock.release()
             emit("error", {"text": NOT_IN_CHAT, "refused": True})
             return
-        # The web page it was sent with belongs to the question, not to one answer.
-        page = str(engine.messages[target].get("_page_context") or "")
         # Truncate to before the target user message so submit_message adds it fresh
         before = engine.messages
         engine.messages = before[:target]
-        self._reply_in(chat, message, emit, page=page, replaces=(before, target))
+        self._reply_in(chat, message, emit, replaces=(before, target))
 
     @staticmethod
     def _settle_edit(engine, before: list[dict], target: int) -> bool:
@@ -5804,7 +5766,6 @@ class Gateway:
         emit,
         chat: _Chat | None = None,
         panels: bool | None = None,
-        add_pages: bool = True,
     ) -> None:
         """One message and its reply. A caller that names the *chat* holds its lock."""
         if chat is None:
@@ -5812,12 +5773,9 @@ class Gateway:
             if chat is None:
                 emit("error", {"text": STILL_WORKING, "refused": True})
                 return
-        page = ""
         with self._freed_if_it_fails(chat):
             self._catch_up(chat)
-            if add_pages:
-                page = self._consume_pending_context(message).removesuffix(message).strip()
-        self._reply_in(chat, message, emit, panels, page)
+        self._reply_in(chat, message, emit, panels)
 
     @staticmethod
     @contextlib.contextmanager
@@ -5836,7 +5794,6 @@ class Gateway:
         message: str,
         emit,
         panels: bool | None = None,
-        page: str = "",
         replaces: tuple[list[dict], int] | None = None,
     ) -> None:
         """A turn of a chat, for a caller that holds its lock; it is released here.
@@ -5847,7 +5804,7 @@ class Gateway:
             self._begin_reply(emit, chat)
             # An edit is stored when it is done: until then the chat as it was is the one to keep.
             save = (lambda: None) if replaces else (lambda: self._save_step(chat))
-            self._answer(chat, message, emit, save, panels, page)
+            self._answer(chat, message, emit, save, panels)
         finally:
             try:
                 self._end_reply(chat)
@@ -6076,13 +6033,12 @@ class Gateway:
         emit,
         save: Callable[[], None],
         panels: bool | None = None,
-        page: str = "",
     ) -> None:
         """One message and its reply, the same whichever way it was sent.
 
-        *page* is the text of the web pages added to the message. However this ends, the engine
-        leaves the message and what was written of the reply in the chat. *save* stores the chat
-        as it stands: when the message is in it, and before each step of the reply.
+        However this ends, the engine leaves the message and what was written of the reply in the
+        chat. *save* stores the chat as it stands: when the message is in it, and before each step
+        of the reply.
         """
         engine = chat.engine
         # Going on from this version is the choice between the two (see _settle_edit).
@@ -6112,9 +6068,7 @@ class Gateway:
                 # Refresh the user's live goals/calendar context before every turn.
                 self._rebuild_suffix(chat)
                 with self._chat_settings_applied(chat, panels=panels):
-                    for ev in engine.submit_message(
-                        message, display_prompt=message, page_context=page
-                    ):
+                    for ev in engine.submit_message(message, display_prompt=message):
                         record.note(ev.kind, ev.data)
                         # With "user" the message has joined the chat, unless a hook refused it.
                         asked = ev.kind == "user" and "id" in ev.data
@@ -6173,7 +6127,7 @@ class Gateway:
         if chat is None:
             emit("error", {"text": why, "refused": True})
             return
-        self.run_turn(message, emit, chat, panels, add_pages=False)
+        self.run_turn(message, emit, chat, panels)
 
     def _chat_for(self, session_id: str) -> tuple[_Chat | None, str]:
         """That chat with its lock taken for a new message, or why it can't have one."""
@@ -7133,7 +7087,7 @@ class _Handler(BaseHTTPRequestHandler):
             if chat is None:
                 self._stream_session(session_id, message, panels, name)
             else:
-                self._stream_chat(message, chat, panels, name, add_pages=not away)
+                self._stream_chat(message, chat, panels, name)
             return
         if path == "/api/chat/edit":
             b = self._body()
@@ -7500,7 +7454,6 @@ class _Handler(BaseHTTPRequestHandler):
         chat: _Chat,
         panels: bool | None = None,
         name: str = "",
-        add_pages: bool = True,
     ) -> None:
         """Answer a message in a chat whose lock is taken; it is given back in every case."""
         gw = self._gw()
@@ -7509,7 +7462,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._refuse_message("empty message")
             return
         reply = Reply(chat.id, message, name)
-        gw._write_reply(reply, lambda emit: gw.run_turn(message, emit, chat, panels, add_pages))
+        gw._write_reply(reply, lambda emit: gw.run_turn(message, emit, chat, panels))
         self._follow(reply)
 
     def _stream_session(
@@ -7520,7 +7473,7 @@ class _Handler(BaseHTTPRequestHandler):
         if chat is None:
             self._refuse_message(why)
             return
-        self._stream_chat(message, chat, panels, name, add_pages=False)
+        self._stream_chat(message, chat, panels, name)
 
     def _stream_chat_edit(
         self, index: int, message: str, chat: _Chat, message_id: str = "", name: str = ""
