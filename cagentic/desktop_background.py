@@ -354,6 +354,7 @@ class Tray:
                 from . import desktop_windows
 
                 desktop_windows.teach_tray_icon(icon, self._on_session_end, self._message_clicked)
+                icon._icon_handle = desktop_windows.small_icon(self._icon_path.with_suffix(".ico"))
                 gone = self._stopped = threading.Event()
 
                 def setup(icon: Any) -> None:

@@ -26,6 +26,7 @@ import logging
 import sys
 import threading
 from ctypes import wintypes
+from pathlib import Path
 from typing import Any, Callable
 
 _log = logging.getLogger("cagentic.desktop")
@@ -277,6 +278,18 @@ def teach_tray_icon(
             END_SESSION: on_end,
         }
     )
+
+
+def small_icon(path: Path) -> int | None:
+    """The picture in an .ico that was drawn for the size the taskbar shows.
+
+    pystray loads the one for a window and leaves shrinking it to the taskbar, which made a dull
+    ring of it.
+    """
+    user32 = _dll("user32")
+    user32.LoadImageW.restype = ctypes.c_void_p
+    width, height = user32.GetSystemMetrics(49), user32.GetSystemMetrics(50)  # SM_CXSMICON
+    return user32.LoadImageW(None, str(path), 1, width, height, 0x10)  # an icon, from a file
 
 
 def show_tray_icon(icon: Any, gone: threading.Event) -> bool:

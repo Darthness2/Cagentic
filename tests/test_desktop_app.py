@@ -1874,6 +1874,32 @@ def test_a_long_message_is_cut_to_what_windows_has_room_for():
         assert short.endswith("…") and len(short.encode("utf-16-le")) // 2 <= 255
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows picks the picture")
+def test_the_tray_icon_is_the_one_drawn_for_its_size():
+    """It was the one for a window, shrunk by the taskbar to a dull ring."""
+    import ctypes
+    from ctypes import wintypes
+
+    from cagentic import desktop_windows
+
+    class IconInfo(ctypes.Structure):
+        _fields_ = [
+            ("fIcon", wintypes.BOOL),
+            ("xHotspot", wintypes.DWORD),
+            ("yHotspot", wintypes.DWORD),
+            ("hbmMask", wintypes.HBITMAP),
+            ("hbmColor", wintypes.HBITMAP),
+        ]
+
+    icon = desktop_windows.small_icon(ROOT / "cagentic" / "desktop_assets" / "cagentic.ico")
+    user32, gdi32 = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
+    info, bitmap = IconInfo(), (ctypes.c_long * 8)()  # BITMAP begins with type, width, height
+    assert icon and user32.GetIconInfo(wintypes.HICON(icon), ctypes.byref(info))
+    assert gdi32.GetObjectW(wintypes.HBITMAP(info.hbmColor), ctypes.sizeof(bitmap), bitmap)
+    assert (bitmap[1], bitmap[2]) == (user32.GetSystemMetrics(49), user32.GetSystemMetrics(50))
+    assert desktop_windows.small_icon(ROOT / "no such.ico") is None, "pystray's own way, then"
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="a real icon in the real taskbar")
 def test_the_real_tray_icon_answers_windows():
     import ctypes
@@ -1894,6 +1920,7 @@ def test_the_real_tray_icon_answers_windows():
     )
     assert tray.start()
     icon = tray._icon
+    assert icon._icon_handle, "the taskbar's size"
     try:
         deadline = time.monotonic() + 10
         while not (icon._hwnd and icon.visible) and time.monotonic() < deadline:
