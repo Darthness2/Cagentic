@@ -198,9 +198,12 @@ def test_the_keyboard_keeps_its_place_in_the_sidebar(app, window):
     page.evaluate("renderSessions()")
     page.keyboard.press("Escape")
     until(lambda: page.evaluate(at), f"Open menu for {gone}")
-    for key in ("Enter", "End", "Enter", "Tab", "Enter"):
+    for key in ("Enter", "End", "Enter", "Tab"):
         page.keyboard.press(key)
         page.wait_for_timeout(60)
+    # The app can answer before the next picture is drawn, and only then the dialog let go.
+    page.evaluate("window.requestAnimationFrame=go=>setTimeout(go,300)")
+    page.keyboard.press("Enter")
     until(lambda: listed(page), left)
     until(lambda: page.evaluate(at), f"Open menu for {left[1]}")
 

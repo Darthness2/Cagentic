@@ -866,13 +866,16 @@ function closeDialog(target){
   // item that closed), which used to leave focus on <body>. The composer is the
   // place a keyboard user most likely wants next. A question that was asked on top of
   // another dialog hands focus back into that one; it used to drop it behind both.
-  requestAnimationFrame(()=>{
+  const giveBack=later=>{
     const under=_visibleDialog(), el=document.activeElement;
     if(el&&el!==document.body&&el.isConnected&&!el.closest('.modal.hidden')) return;
     if(opener&&opener.isConnected&&opener.getClientRects().length&&(!under||under.contains(opener))) opener.focus();
+    else if(!later) return;
     else if(under) (_focusableIn(under)[0]||under).focus();
     else if(input&&!input.disabled) input.focus();
-  });
+  };
+  // To the opener at once: a list that is drawn anew before the next frame has to know who was in it.
+  giveBack(); requestAnimationFrame(()=>giveBack(true));
 }
 document.addEventListener('keydown',e=>{
   if(e.key!=='Tab') return;
