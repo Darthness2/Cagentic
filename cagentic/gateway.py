@@ -6426,6 +6426,8 @@ class Gateway:
                 if waiting and state == "error":
                     raise _NoReply(row["error"], row["code"])
                 if waiting and known and not row:
+                    if call.ended:
+                        break  # by the person's own Stop, which is no failure to tell in red
                     if self._memory_of(spec).was_cancelled(_parse_model(spec)[1]):
                         name = self._called(spec)
                         raise _NoReply(f"Loading {name} was cancelled, so there is no answer.")

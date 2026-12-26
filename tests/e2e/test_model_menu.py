@@ -461,6 +461,20 @@ def test_the_header_and_the_chat_count_the_same_seconds(gw, pg, ollama) -> None:
     assert [pair for pair in seen if pair[0] != pair[1]] == []
 
 
+def test_the_header_stops_counting_when_the_load_is_stopped(gw, pg, ollama) -> None:
+    # "This reply was stopped." stood in the chat, and "Loading 2s" above it for up to a second more.
+    ollama.loading = 3
+    pg.evaluate("() => { warmModel = () => {}; }")  # the message begins the load, not the typing
+    pg.fill("#input", "hi")
+    pg.press("#input", "Enter")
+    until(pg, "/^Loading/.test(msState.textContent)")
+    pg.evaluate("() => { memEvery = () => 60000; clearTimeout(mem.timer); }")  # no look by itself
+    pg.click("#stopBtn")
+
+    until(pg, "!/^Loading/.test(msState.textContent)")
+    expect(pg.locator("#log")).to_contain_text("This reply was stopped.")
+
+
 def test_a_choice_that_fails_goes_back_and_says_why(gw, pg, monkeypatch) -> None:
     pg.evaluate("switchModel('openai:gpt-5')")  # no key
 

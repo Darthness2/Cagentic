@@ -533,6 +533,25 @@ def test_stop_cancels_the_load_its_message_began(gw, ollama) -> None:
     assert gw.memory_status()["models"] == []
 
 
+def test_a_stop_that_comes_as_the_load_is_called_off_is_no_failure(gw, ollama, monkeypatch) -> None:
+    # The person's own Stop stood in the chat as something that went wrong, in red: "Loading Big was
+    # cancelled, so there is no answer." The load was gone by the time the message looked.
+    look, done = gw._in_memory, []
+
+    def looks(spec: str):
+        if not done and "/api/generate" in [path for path, _ in ollama.asked]:
+            gw._stop(gw.engine)
+            done.append(gw.unload_model("big"))
+        return look(spec)
+
+    ollama.can_load.clear()
+    monkeypatch.setattr(gw, "_in_memory", looks)
+    turn = Turn(gw)
+    assert turn.ends_within(3) and done
+    assert "error" not in [kind for kind, _ in turn.events]
+    assert gw.engine.messages[-1]["ending"]["how"] == "stopped"
+
+
 def test_stop_leaves_a_load_alone_that_the_person_began(gw, ollama) -> None:
     ollama.can_load.clear()
     gw.load_model("big")

@@ -5770,6 +5770,7 @@ async function abortGeneration(){
   // without this its block cursor kept blinking until the page was reloaded.
   clearThinking(); settleLiveBody(); settleStaleTurnUI();
   try{ await fetch('/api/abort',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(which)}); }catch(e){}
+  memPoll(); // the load that the message began ends with it, and the header went on counting its seconds
   if(live!==mine) return;   // another chat was opened while the gateway answered
   const undone=undoEmptyEdit();
   if(!undone) addEnding({how:'stopped',text:'This reply was stopped.'});
