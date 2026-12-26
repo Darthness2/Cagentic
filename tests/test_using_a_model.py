@@ -63,6 +63,7 @@ def page(expr: str, *names: str, before: str = ""):
 
 
 _NAMING = (
+    "isBig",
     "_MODEL_WORDS",
     "_MODEL_SPACED",
     "_MODEL_BUILD",
@@ -138,6 +139,16 @@ def test_two_builds_of_one_model_can_be_told_apart() -> None:
     assert titles("qwen3:8b", "qwen3-8b:latest", installed=("qwen3:8b", "qwen3-8b:latest")) == [
         "Qwen3 8B (qwen3:8b)",
         "Qwen3 8B (qwen3-8b)",
+    ]
+    # One model in both engines was told apart by "(Qwen4-35B-A3B-UD-Q4_K_M.gguf)", or not at all.
+    big = "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf"
+    for ours in (q4, "qwen4:35b-a3b"):
+        both = ["Qwen4 35B A3B (Ollama)", "Qwen4 35B A3B (Magnitude)"]
+        assert titles(ours, big, installed=(ours, big)) == both
+    assert titles(q4, q6, big, installed=(q4, q6, big)) == [
+        "Qwen4 35B A3B (Q4_K_M, Ollama)",
+        "Qwen4 35B A3B (Q6_K)",
+        "Qwen4 35B A3B (Magnitude)",
     ]
 
 

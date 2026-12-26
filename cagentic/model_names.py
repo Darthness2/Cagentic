@@ -145,17 +145,25 @@ def title(spec: str, others: Iterable[str] = ()) -> str:
     the same.
     """
     spec = spec or ""
-    me, key = parts(spec), _key(spec)
+    me, key, big = parts(spec), _key(spec), spec.startswith("magnitude:")
     twins = [
-        parts(other)
+        (parts(other), other.startswith("magnitude:") == big)
         for other in others
         if parts(other)[::3] == me[::3] and _key(other) != key  # the same title and provider
     ]
-    if not twins:
+    if not twins or not spec:
         return me.title
-    same = [twin.owner for twin in twins if twin.build == me.build]
-    apart = ", ".join(filter(None, [me.build, me.owner if same else ""]))
-    if me.owner in same:
+    engine = "Magnitude" if big else "Ollama"
+    same = [(twin.owner, ours) for twin, ours in twins if twin.build == me.build]
+    alike = [ours for owner, ours in same if owner == me.owner]
+    if not any(ours for _, ours in twins):
+        # One that was downloaded for both engines, such as "LFM2.5-350M-GGUF:Q4_K_M" and
+        # "LFM2.5-350M-Q4_K_M.gguf", which is what they were called.
+        apart = engine
+    elif any(alike):
         # "qwen3:8b" and a copy of it called "qwen3-8b": then it is how they are spelled.
         apart = re.sub(r"^(ollama|openai|magnitude:local):|:latest\Z", "", spec.rpartition("/")[2])
+    else:
+        owner = me.owner if len(same) > len(alike) else ""
+        apart = ", ".join(filter(None, [me.build, owner, engine if alike else ""]))
     return f"{me.title} ({apart})" if apart else me.title

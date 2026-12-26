@@ -199,8 +199,8 @@ def test_a_model_of_both_engines_is_not_called_by_the_name_of_the_other(ollama, 
     monkeypatch.setattr(magnitude.engine, "ensure", lambda: True)
     monkeypatch.setattr(terminal_models.Engines, "_rows", lambda _self: [])
     chosen = model_choice.resolve(BIG, {}, exact=True)
-    assert chosen.name == terminal_models.display_name(BIG)
-    assert chosen.name != terminal_models.display_name("qwen4:35b-a3b") == "Qwen4 35B A3B"
+    assert chosen.name == terminal_models.display_name(BIG) == "Qwen4 35B A3B (Magnitude)"
+    assert terminal_models.display_name("qwen4:35b-a3b") == "Qwen4 35B A3B (Ollama)"
     # And one that is off, or slow, is no reason to wait or to fail.
     monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
     ollama.down = OllamaUnreachableError("connection refused")

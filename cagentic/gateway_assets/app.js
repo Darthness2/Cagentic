@@ -4589,10 +4589,13 @@ function modelTitle(spec){
   const me=modelParts(spec), bare=mbKey(spec);
   const twins=_sameTitle(me).filter(s=>mbKey(s)!==bare);
   if(!twins.length) return me.title;
-  const same=twins.filter(s=>modelParts(s).build===me.build);
+  const big=isBig(spec), engine=big?'Magnitude':'Ollama';
+  const same=twins.filter(s=>modelParts(s).build===me.build), alike=same.filter(s=>modelParts(s).owner===me.owner);
+  // One that was downloaded for both engines read "(LFM2.5-350M-GGUF:Q4_K_M)" and "(LFM2.5-350M-Q4_K_M.gguf)".
   // "qwen3:8b" and a copy of it called "qwen3-8b" are alike in all of that: then it is how they are spelled.
-  const apart=same.some(s=>modelParts(s).owner===me.owner)?spec.split('/').pop().replace(/^(ollama|openai|magnitude:local):|:latest$/g,'')
-    :[me.build,same.length?me.owner:''].filter(Boolean).join(', ');
+  const apart=twins.every(s=>isBig(s)!==big)?engine
+    :alike.some(s=>isBig(s)===big)?spec.split('/').pop().replace(/^(ollama|openai|magnitude:local):|:latest$/g,'')
+    :[me.build,same.length>alike.length?me.owner:'',alike.length?engine:''].filter(Boolean).join(', ');
   return apart?me.title+' ('+apart+')':me.title;
 }
 // Thousands, as Ollama, Hugging Face and LM Studio count, so a file has the size its download page says.
