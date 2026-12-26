@@ -293,6 +293,8 @@ body {
   text-rendering: optimizeLegibility;
 }
 ::selection { background: var(--accent-glow); color:var(--text-hi); }
+/* The browser's own grey is too faint to read on these backgrounds, in light as in dark. */
+::placeholder { color: var(--text-dim); opacity: 1; }
 .hidden { display: none !important; }
 
 .scanlines, .vignette { display: none; }
@@ -1913,6 +1915,7 @@ kbd {
 .mb-tab[aria-selected="true"] { background: var(--elev-4); color: var(--text); box-shadow: var(--e-1); }
 .mb-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .mb-count { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.mb-tab[aria-selected="true"] .mb-count { color: var(--text-2); }
 .mb-count:empty { display: none; }
 
 .mb-toolbar { flex: none; display: flex; gap: var(--s-2); padding: 0 var(--s-5) var(--s-3); }
@@ -2646,6 +2649,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .pal-item .ico { color: var(--text-dim); }
 .pal-item.active { background: var(--surface-2); color: var(--text); }
 .pal-item.active .ico { color: var(--text); }
+.pal-item.active .pal-hint { color: var(--text-2); }
 .pal-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .pal-label, .pal-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pal-sub { color: var(--text-dim); font-size: var(--fs-xs); }
