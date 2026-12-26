@@ -5959,7 +5959,7 @@ function stRenderProviders(){
     } else {
       saved=!!p.configured; on=saved&&p.status==='works';
       const good=on||p.status==='listed', checking=saved&&_stChecking.has(name);
-      label=!saved?'Not connected':checking?'Checking…':[ST_CLOUD[p.status]||ST_CLOUD.unchecked,p.key_hint?'key ending '+p.key_hint:'',good?count:''].filter(Boolean).join(' · ');
+      label=!saved?'Not connected':checking?'Checking…':[p.status==='refused'&&!p.has_key?'Needs a key':ST_CLOUD[p.status]||ST_CLOUD.unchecked,p.key_hint?'key ending '+p.key_hint:'',good?count:''].filter(Boolean).join(' · ');
       const key=card.querySelector('input[type="password"]'), base=name==='openai'?$('#setOpenaiBase'):null;
       const wrong=card.querySelector('.st-problem'), at=p.problem_field==='address'&&base?base:key;
       const says=checking?'':p.problem||'';

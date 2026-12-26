@@ -6,6 +6,7 @@ provider-switching logic isn't duplicated.
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import logging
 import math
@@ -527,12 +528,59 @@ class Cloud(NamedTuple):
 _CLOUDS: dict[tuple[str, str, str], Cloud] = {}
 
 
+# What every key of OpenAI's own has in it: "OpenAI", in base64.
+_FROM_OPENAI = "T3BlbkFJ"
+
+
+def env_key(cfg: dict, provider: str) -> str:
+    """The key in this computer's environment, as far as it is for the service in use."""
+    key = (os.environ.get(CLOUD[provider][1]) or "").strip()
+    return "" if provider == "openai" and own_service(cfg) and _FROM_OPENAI in key else key
+
+
 def cloud_key(cfg: dict, provider: str) -> str:
-    """The key in use for *provider*, "" without one."""
-    key = os.environ.get(CLOUD[provider][1]) or _config.get_value(
-        cfg, f"providers.{provider}.api_key"
-    )
-    return key.strip() if isinstance(key, str) else ""
+    """The key in use for *provider*, "" without one.
+
+    A key goes to the service it was given for and to nobody else. With OpenRouter's address saved
+    beside it, the one for OpenAI was sent there, and back with OpenAI's address, OpenRouter's was
+    sent to OpenAI (Dec 2026).
+    """
+    if key := env_key(cfg, provider):
+        return key
+    saved = _config.get_value(cfg, f"providers.{provider}.api_key")
+    key = saved.strip() if isinstance(saved, str) else ""
+    meant = _given_for(cfg, key) if provider == "openai" else ""
+    return "" if meant and meant != _who(cfg) else key
+
+
+def _who(cfg: dict) -> str:
+    return _at(own_service(cfg)) or "openai.com"
+
+
+def _given_for(cfg: dict, key: str) -> str:
+    """Whom the saved key was given for, "" when nobody noted it: the terminal saves keys, too."""
+    noted = _config.get_value(cfg, "providers.openai.key_for")
+    who, _, mark = noted.partition("#") if isinstance(noted, str) else ("", "", "")
+    return who if key and mark == _mark_of(key) else ""
+
+
+def _mark_of(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()[:8]
+
+
+def save_cloud(cfg: dict, new: dict[str, str | None]) -> None:
+    """Put keys and addresses in the settings: ``{"openai.base_url": …, "openai.api_key": …}``."""
+    before = _config.get_value(cfg, "providers.openai.api_key")
+    if isinstance(before, str) and before.strip() and not _given_for(cfg, before.strip()):
+        _note_owner(cfg, before.strip())
+    for place, value in new.items():
+        _config.set_value(cfg, f"providers.{place}", value)
+    if key := new.get("openai.api_key"):
+        _note_owner(cfg, key)
+
+
+def _note_owner(cfg: dict, key: str) -> None:
+    _config.set_value(cfg, "providers.openai.key_for", f"{_who(cfg)}#{_mark_of(key)}")
 
 
 def own_service(cfg: dict) -> str:
@@ -691,7 +739,7 @@ def _refused(service: str, provider: str, key: str) -> Cloud:
     if not key:
         return Cloud("refused", f"{service} needs a key, and none is saved.", "key")
     variable = CLOUD[provider][1]
-    if os.environ.get(variable):
+    if key == (os.environ.get(variable) or "").strip():
         return Cloud(
             "refused",
             f"{service} refused this key. It comes from {variable}, an environment variable of "

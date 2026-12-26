@@ -457,6 +457,40 @@ def test_a_service_of_its_own_gets_its_own_key_and_no_other(gw, cloud) -> None:
     assert cloud.asked == []
 
 
+def test_a_key_goes_to_nobody_but_the_service_it_was_given_for(gw, cloud, monkeypatch) -> None:
+    router = "https://router.example/v1"
+    openais = "sk-proj-abc" + "T3BlbkFJ" + "def"  # in one piece GitHub takes it for a real one
+    cloud[OPENAI] = {openais: _list("gpt-5.6")}
+    cloud[f"{router}/models"] = {"key-of-router": _list("some/model")}
+
+    def row(**changes: str) -> dict:
+        cloud.asked.clear()
+        return gw.update_settings(changes)["providers"]["openai"]
+
+    assert row(openai_api_key=openais)["status"] == "works"
+    # Only the address was changed, and the key for OpenAI went along to another company.
+    there = row(openai_base_url=router)
+    assert cloud.asked == [] and there["configured"] is False
+    assert "paste its key" in there["problem"]
+    assert row(openai_base_url="")["status"] == "works"  # it is still OpenAI's
+    assert row(openai_base_url=router, openai_api_key="key-of-router")["status"] == "works"
+    assert row(openai_base_url="")["configured"] is False  # nor the other way round
+    assert cloud.asked == []
+    # A key saved in a terminal is for the address there is.
+    gw.config["providers"]["openai"]["api_key"] = openais
+    assert gw.check_provider("openai")["providers"]["openai"]["status"] == "works"
+
+    # The variable of a developer's computer went to every service in OpenAI's place, instead of
+    # the key that was saved for it, and the box for that was locked.
+    monkeypatch.setenv("OPENAI_API_KEY", openais)
+    there = row(openai_base_url=router, openai_api_key="key-of-router")
+    assert (there["status"], there["from_env"]) == ("works", False)
+    assert openais not in {key for _, key in cloud.asked}
+    assert row(openai_base_url="")["from_env"] is True
+    monkeypatch.setenv("OPENAI_API_KEY", "key-of-router")  # one that isn't OpenAI's is meant for it
+    assert row(openai_base_url=router)["from_env"] is True
+
+
 def test_a_program_of_ones_own_needs_no_key(gw, cloud) -> None:
     # LM Studio, llama.cpp's server and vLLM take none. With only their address saved, the row
     # said "Not connected" and nobody had been asked anything.

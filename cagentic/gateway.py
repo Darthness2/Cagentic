@@ -79,8 +79,10 @@ from .providers import (
     cloud_key,
     cloud_status,
     connected,
+    env_key,
     is_public,
     look_again,
+    save_cloud,
     takes_tools,
 )
 from .providers import (
@@ -2841,13 +2843,13 @@ class Gateway:
                 "models": len(models.get("ollama") or []),
             }
         }
-        for provider, (_name, variable) in CLOUD.items():
+        for provider in CLOUD:
             key, known = cloud_key(cfg, provider), cloud_status(cfg, provider)
             out[provider] = {
                 "configured": connected(cfg, provider),
                 "has_key": bool(key),  # a program of one's own is there without one
                 "key_hint": self._key_hint(key),
-                "from_env": bool(os.environ.get(variable)),
+                "from_env": bool(env_key(cfg, provider)),
                 "models": len(known.models),
                 # Only what is known: see `providers.Cloud`. The page words the good ones itself.
                 "status": known.status,
@@ -3987,9 +3989,8 @@ class Gateway:
             cloud[f"{provider}.api_key"] = pasted or None
         if len(errors) > before:
             cloud.clear()  # one without the other would send a key to a company it isn't for
-        for place, new in cloud.items():
-            _config.set_value(cfg, f"providers.{place}", new)
         if cloud:
+            save_cloud(cfg, cloud)
             # Asked now, so that the answer says whether the key works and its models are in the
             # menu by then. Only these: a frozen Ollama held "Save" back for twelve seconds.
             for provider in sorted({place.partition(".")[0] for place in cloud}):
