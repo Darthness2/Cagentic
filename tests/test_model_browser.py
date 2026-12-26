@@ -1255,8 +1255,9 @@ def test_a_split_model_without_a_size_in_its_name_is_not_said_to_run_well(monkey
 def test_the_parts_of_a_model_that_cannot_run_are_not_said_to_run_well(monkeypatch):
     # Baekpica/MiniMax-M3.1-Flash-VQ-GGUF: two parts of a kind that no Ollama knows. Its page says
     # that, and once it had been open the row beside it said "Runs well".
-    eyes = {"architecture": "minimax_m3_vq", "total": 900_000_000}
-    repo = {**_found("a/MiniMax-M3.1-Flash-VQ-GGUF", "vision-bf16.gguf"), "gguf": eyes}
+    name, sees = "a/MiniMax-M3.1-Flash-VQ-GGUF", "image-text-to-text"
+    repo = _found(name, "vision-bf16.gguf", "embed-tokens-bf16.gguf", purpose=sees)
+    repo["gguf"] = {"architecture": "minimax_m3_vq", "total": 900_000_000}
     tree = _tree(("vision-bf16.gguf", 1.7), ("embed-tokens-bf16.gguf", 2.5), unit=GB)
     says = lambda path, params=None: tree if "/tree/" in path else [repo]  # noqa: E731
     monkeypatch.setattr(model_hub, "_hf_get", says)
