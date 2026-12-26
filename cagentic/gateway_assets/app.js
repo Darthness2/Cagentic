@@ -4853,9 +4853,7 @@ function modelMenuFilter(catalog,query){
 // stood beside the name and pushed it out of sight ("unsloth/Qwen4-35B-A3…"); they are in the tooltip.
 const FIT={good:['Runs well','Fits this computer with room to spare.'],
   slow:['Runs slowly','It loads, but part of it runs from ordinary memory, so replies are slow.'],
-  no:['Too big','It needs more memory than this computer has.'],
-  big:['Should run','Too big for the graphics card alone, so it runs across the card, memory and the SSD.'],
-  maybe:['Might run','Bigger than this computer’s memory. Cagentic checks whether it can run before downloading anything.']};
+  no:['Too big','It needs more memory than this computer has.']};
 function modelFacts(m){
   if(mb.deleting.has(mbKey(m.spec))) return 'Deleting…';
   if(m.missing) return 'Not installed';

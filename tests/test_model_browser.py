@@ -12,6 +12,7 @@ import json
 import re
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
 
@@ -3395,3 +3396,12 @@ def test_model_routes_need_the_token_and_validate_input(gateway, monkeypatch):
         assert status == 200 and {"gemma3", "gemma4"} <= {m["name"] for m in payload["results"]}
     finally:
         gateway.stop()
+
+
+def test_the_page_has_words_for_every_fit_and_for_no_other():
+    # Two answers that nothing had given for a while still stood there with their explanations.
+    code = Path(hardware.__file__)
+    page = (code.parent / "gateway_assets" / "app.js").read_text(encoding="utf-8")
+    table = page.split("const FIT={")[1].split("};")[0]
+    given = re.findall(r'"fit": "(\w+)"', code.read_text(encoding="utf-8"))
+    assert set(re.findall(r"(\w+):\[", table)) == set(given) - {"unknown"}  # which draws nothing
