@@ -541,12 +541,14 @@ def test_a_chat_is_in_memory_once_however_many_ask_for_it(gw) -> None:
         thread.join()
     assert len(found) == 8 and all(chat is found[0] for chat in found)
 
-    # One that was put away between finding it and answering in it is not a second copy either.
+    # One that was put away between finding it and using it is not a second copy either.
     gw._let_go(found[0])
     current = gw._find_chat(kept["id"])
-    claimed = gw._claim(found[0])
-    assert claimed is current is not found[0]
-    claimed.lock.release()
+    assert current is not found[0]
+    for take in (gw._claim, gw._interrupt_turn):
+        assert take(found[0]) is current
+        current.lock.release()
+    assert gw._show(found[0]) is current is gw._open
 
 
 def test_a_message_from_the_phone_is_answered_where_the_chat_works(gw, model, tmp_path) -> None:
@@ -633,6 +635,26 @@ def test_a_stop_from_a_client_that_names_nothing_is_for_the_open_chat(gw, model)
 
 
 # -- what goes wrong --------------------------------------------------------------------------
+
+
+def test_what_fails_before_a_reply_begins_does_not_lock_the_chat(gw, model, monkeypatch) -> None:
+    # Every later message was refused as "still working" until the app was started again.
+    model.say("Hi.", None)
+    send(gw, "hello").ends()
+    until(lambda: not gw.is_busy())
+    catch_up = gw._catch_up
+    monkeypatch.setattr(gw, "_catch_up", lambda chat: 1 / 0)
+    message_id = gw.engine.messages[1]["_id"]
+    for path, body in (
+        ("/api/chat", {"message": "and now?"}),
+        ("/api/chat/edit", {"id": message_id, "index": 0, "message": "hello?"}),
+    ):
+        page = Page(gw, "POST", path, body)
+        page.ends()
+        assert page.first("error")["code"] == "other"
+        assert not gw.is_busy()
+    monkeypatch.setattr(gw, "_catch_up", catch_up)
+    assert saved(gw.session["id"]) == ["hello", "Hi."]
 
 
 def test_a_failure_nobody_sees_is_in_the_chat_and_the_next_message_is_taken(gw, model) -> None:

@@ -1790,39 +1790,52 @@ class Gateway:
                 _log.warning("chat %s goes on with the selected model: %s", session["id"], exc)
         return now.spec, now.client, now.model
 
+    def _take(self, chat: _Chat, timeout: float) -> _Chat | None:
+        """Take a chat's lock; None when that isn't possible within *timeout* seconds.
+
+        Returns the chat to go on with. It is another one when this one had been put away and
+        asked for again: two at once for one chat would each know half of what is said in it.
+        """
+        deadline = time.monotonic() + timeout
+        while chat.lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            with self._chat_lock:
+                current = chat if chat.deleted else self._chats.setdefault(chat.id, chat)
+            if current is chat:
+                return chat
+            chat.lock.release()
+            chat = current
+        return None
+
     def _claim(self, chat: _Chat, timeout: float = 20.0) -> _Chat | None:
         """Take a chat's lock for a new message; None while a reply is being written in it.
 
         A reply that was stopped is waited for: a model still reading the prompt only notices
         at its first word, and the message sent right after Stop was refused until then. So is
-        whoever only looks for a moment whether the chat has changed.
-
-        Returns the chat to go on with. It is another one when this one had been let go and asked
-        for again: two at once for one chat would each know half of what is said in it.
+        whoever only looks for a moment whether the chat has changed. Returns what `_take` does.
         """
         began = time.monotonic()
         while not self._quitting:
-            if chat.lock.acquire(timeout=0.05):
-                if chat.deleted:
-                    chat.lock.release()
+            chat = self._known(chat.id) or chat
+            taken = self._take(chat, 0.05)
+            if taken is not None:
+                if taken.deleted:
+                    taken.lock.release()
                     raise _Refused(409, _CHAT_GONE)
-                with self._chat_lock:
-                    current = self._chats.setdefault(chat.id, chat)
-                if current is chat:
-                    return chat
-                chat.lock.release()
-                chat = current
+                return taken
             waited = time.monotonic() - began
             if waited > (timeout if chat.engine._abort_turn else 0 if chat.emit else 1):
                 break
         return None
 
     def _show(self, chat: _Chat) -> _Chat:
-        """Make this the open chat. The one that was goes on with what it is doing."""
+        """Make this the open chat. The one that was goes on with what it is doing. Returns the
+        copy that is in memory, like `_take`."""
         with self._model_lock:
             with self._chat_lock:
+                if chat.deleted:
+                    raise _Refused(409, _CHAT_GONE)
+                chat = self._chats.setdefault(chat.id, chat)
                 before, self._open = self._open, chat
-                self._chats[chat.id] = chat
             self.agent.client = self.agent.engine.client = chat.client
             self.agent.model = chat.model
         if before is not chat:
@@ -1953,27 +1966,27 @@ class Gateway:
                 chat.lock.release()
             self._let_go(chat)
 
-    def _interrupt_turn(self, chat: _Chat | None = None, timeout: float = 15.0) -> bool:
+    def _interrupt_turn(self, chat: _Chat | None = None, timeout: float = 15.0) -> _Chat | None:
         """End the reply in a chat, the open one when none is named, and wait until what there is
         of it is stored. For whatever changes the messages that the reply is being added to.
 
-        Returns True when the lock was acquired (caller must release)."""
+        Returns the chat with its lock taken, as `_take` does (the caller must release it)."""
         chat = chat or self._open
-        if chat.lock.acquire(blocking=False):
-            return True  # no turn running
+        got = self._take(chat, 0)
+        if got is not None:
+            return got  # no turn running
         deadline = time.monotonic() + timeout
-        got = False
-        while not got and time.monotonic() < deadline:
+        while got is None and time.monotonic() < deadline:
             # Again and again: a turn that is just beginning has no call to hang up yet, and it
             # clears the engine's flag, which took this Stop with it.
             self._stop(chat.engine)
-            got = chat.lock.acquire(timeout=0.25)
-        if got:
+            got = self._take(chat, 0.25)
+        if got is not None:
             # We own the lock now, so the turn is finished; clear the flag so
             # the next turn can run. If we DIDN'T get the lock the turn is
             # still live — leave the abort flag set so it stops ASAP and
             # don't pretend we interrupted it.
-            chat.engine._abort_turn = False
+            got.engine._abort_turn = False
         return got
 
     def end_replies(self, timeout: float = 3.0) -> None:
@@ -2574,8 +2587,10 @@ class Gateway:
         does whoever opens a window next, if it was the open one.
         """
         chat = self._known(chat_id)
-        if chat is not None and not self._interrupt_turn(chat):
-            return {"error": _NOT_STOPPED}
+        if chat is not None:
+            chat = self._interrupt_turn(chat)
+            if chat is None:
+                return {"error": _NOT_STOPPED}
         try:
             # Asked while the chat is still there to say where it kept them.
             folder = _safe_upload_name(chat_id)
@@ -4389,10 +4404,11 @@ class Gateway:
         held: list[_Chat] = []
         try:
             for chat in self._all_chats():
-                if not self._interrupt_turn(chat):
+                stopped = self._interrupt_turn(chat)
+                if stopped is None:
                     yield None
                     return
-                held.append(chat)
+                held.append(stopped)
             yield held
         finally:
             for chat in held:
@@ -4774,16 +4790,13 @@ class Gateway:
         chat = self._claim(self._open)
         if chat is None:
             raise WorkspaceError(STILL_WORKING, 409)
-        try:
+        with self._freed_if_it_fails(chat):
             if project is None and chat.session.get("project") is None:
                 raise WorkspaceError("a project is required for Collama requests")
             if project is not None:
                 self.pin_collama_project(project, chat)
             else:
                 self._activate_session_project(chat, needed=True)
-        except Exception:
-            chat.lock.release()
-            raise
         return chat
 
     def compact_context(
@@ -5044,13 +5057,14 @@ class Gateway:
         # in-flight turn first so it can't keep appending into the history we
         # are about to rewrite.
         if chat is None:
-            chat = self._open
-            if not self._interrupt_turn(chat):
+            chat = self._interrupt_turn()
+            if chat is None:
                 emit("error", {"text": STILL_WORKING, "refused": True})
                 return
         engine = chat.engine
-        self._catch_up(chat)
-        target = _find_user_message(engine.messages, index, message_id)
+        with self._freed_if_it_fails(chat):
+            self._catch_up(chat)
+            target = _find_user_message(engine.messages, index, message_id)
         if target is None:
             chat.lock.release()
             emit("error", {"text": NOT_IN_CHAT, "refused": True})
@@ -5089,8 +5103,8 @@ class Gateway:
 
     def swap_version(self, message_id: str, chat: _Chat | None = None) -> dict:
         """Show what the last Edit or Regenerate replaced, and keep what replaced it instead."""
-        chat = chat or self._open
-        if not self._interrupt_turn(chat):
+        chat = self._interrupt_turn(chat)
+        if chat is None:
             return {"error": STILL_WORKING}
         try:
             messages = chat.engine.messages
@@ -5112,8 +5126,8 @@ class Gateway:
 
     def delete_message(self, index: int, message_id: str = "", chat: _Chat | None = None) -> dict:
         """Delete a user message (see _find_user_message) and everything after it."""
-        chat = chat or self._open
-        if not self._interrupt_turn(chat):
+        chat = self._interrupt_turn(chat)
+        if chat is None:
             return {"error": STILL_WORKING}
         try:
             self._catch_up(chat)
@@ -5141,11 +5155,23 @@ class Gateway:
             if chat is None:
                 emit("error", {"text": STILL_WORKING, "refused": True})
                 return
-        self._catch_up(chat)
         page = ""
-        if add_pages:
-            page = self._consume_pending_context(message).removesuffix(message).strip()
+        with self._freed_if_it_fails(chat):
+            self._catch_up(chat)
+            if add_pages:
+                page = self._consume_pending_context(message).removesuffix(message).strip()
         self._reply_in(chat, message, emit, panels, page)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _freed_if_it_fails(chat: _Chat) -> Iterator[None]:
+        """What comes before a turn, with the chat's lock taken. Kept by a failure there, the lock
+        would have every later message refused as "still working" until the app is restarted."""
+        try:
+            yield
+        except BaseException:
+            chat.lock.release()
+            raise
 
     def _reply_in(
         self,
@@ -5401,9 +5427,9 @@ class Gateway:
             return None, STILL_WORKING
         if chat.missing_folder:  # the page had opened it all the same
             try:
-                self._activate_session_project(chat, needed=True)
+                with self._freed_if_it_fails(chat):
+                    self._activate_session_project(chat, needed=True)
             except WorkspaceError as exc:
-                chat.lock.release()
                 return None, f"This chat's folder can't be used: {exc}."
         return chat, ""
 
@@ -5458,12 +5484,13 @@ class Gateway:
             return {"ok": True, "text": "new chat started", "current": cur}
 
         if cmd == "clear":
-            chat = self._open
-            if not self._interrupt_turn(chat):
+            stopped = self._interrupt_turn()
+            if stopped is None:
                 return {
                     "ok": False,
                     "text": STILL_WORKING,
                 }
+            chat = stopped
             try:
                 chat.engine.reset()
                 self._save_current(chat, allow_empty=True)
@@ -6320,10 +6347,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/chat/edit":
             b = self._body()
-            chat = self._shown_chat(b)
             message_id, index = str(b.get("id") or ""), self._index(b)
             # The turn first: an edit that was stopped puts the old message back as it ends.
-            if not gw._interrupt_turn(chat):
+            chat = gw._interrupt_turn(self._shown_chat(b))
+            if chat is None:
                 raise _Refused(409, STILL_WORKING)
             if message_id and _find_user_message(chat.engine.messages, -1, message_id) is None:
                 # Answered before the stream begins, so the page can leave the chat as it is.
