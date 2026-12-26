@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import tempfile
+import textwrap
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -56,15 +57,16 @@ class Teammate:
     transcript: list[dict] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
-    busy: bool = False  # true while coordinator is processing this teammate
+    busy: bool = False  # from before Dec 26 2026; see coordinator._at_work
 
     def to_dict(self) -> dict:
         return asdict(self)
 
     def short(self) -> str:
-        bar = "  [busy]" if self.busy else ""
-        skills = f"  {{{', '.join(self.skills)}}}" if self.skills else ""
-        return f"{self.team}/{self.name}  ({self.id})  inbox={len(self.mailbox)}{bar}{skills}"
+        about = f": {textwrap.shorten(self.role, 100, placeholder='…')}" if self.role else ""
+        skills = f"  [{', '.join(self.skills)}]" if self.skills else ""
+        waiting = f"  ({len(self.mailbox)} unanswered)" if self.mailbox else ""
+        return f"{self.team}/{self.name}{about}{skills}{waiting}"
 
 
 class TeamRegistry:
@@ -129,7 +131,7 @@ class TeamRegistry:
                     data = json.loads(q.read_text())
                 except (json.JSONDecodeError, OSError):
                     continue
-                if data.get("name") == name_or_id or data.get("id") == name_or_id:
+                if name_or_id.casefold() in (str(data.get("name")).casefold(), data.get("id")):
                     p = q
                     break
             else:

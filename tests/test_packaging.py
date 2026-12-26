@@ -95,3 +95,16 @@ def test_publishing_is_gated_on_a_tag_and_a_green_matrix():
     # The vulnerability audit and the browser test gate it too (checklist audit, gaps 5, 11).
     for job in ("lint", "test", "audit", "e2e"):
         assert job in needs, f"a tag must not ship without {job} passing"
+
+
+def test_the_portable_windows_app_opens_without_unblocking_its_files(tmp_path):
+    """Explorer marks what it unpacks from a downloaded zip, and .NET loads nothing so marked."""
+    import runpy
+    import xml.etree.ElementTree as ET
+
+    build = ROOT / "packaging" / "windows" / "build.py"
+    runpy.run_path(str(build))["let_net_load"](tmp_path)
+    settings = ET.parse(tmp_path / "Cagentic.exe.config")
+    assert settings.find("runtime/loadFromRemoteSources").get("enabled") == "true"
+    text = build.read_text(encoding="utf-8")
+    assert text.index("    let_net_load(app_dir)") < text.index("shutil.make_archive(")

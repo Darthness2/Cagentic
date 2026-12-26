@@ -352,14 +352,20 @@ class _WindowStub:
         self.url = url
 
 
-@pytest.mark.parametrize(("platform", "allowed"), [("darwin", True), ("win32", False)])
-def test_only_the_mac_window_lets_pywebview_eval(tmp_path, monkeypatch, platform, allowed) -> None:
+@pytest.mark.parametrize(
+    ("platform", "allowed"), [("darwin", True), ("linux", True), ("win32", False)]
+)
+def test_pywebview_may_eval_where_the_window_needs_it(
+    tmp_path, monkeypatch, platform, allowed
+) -> None:
     # A 0.5.0 Mac app never offered 0.6.0: WKWebView held pywebview's eval() to the page's
-    # "script-src 'self'", so the update card and Settings > Updates were never added.
+    # "script-src 'self'", so the update card and Settings > Updates were never added. The Linux
+    # window had the same: no update card, no question before quitting, and dead buttons.
     app = desktop.DesktopApp(tmp_path / "desktop.log")
     monkeypatch.setattr(desktop.sys, "platform", platform)
     monkeypatch.setattr(desktop.time, "sleep", lambda _s: None)
     app.window = _WindowStub()
+    app._loaded.set()  # the splash is there; it is waited for
     monkeypatch.setattr(app.updates, "start", lambda *a, **k: None)
     gateway = _GatewayStub()
     app._on_gateway(gateway)

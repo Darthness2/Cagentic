@@ -54,7 +54,7 @@ _IMAGE_TOKEN_COST = 1000
 # the chat when it was reopened.
 _RESULT_RX = re.compile(r"Tool result for \S+:")
 _APP_WRITTEN_RX = re.compile(
-    r"Tool result for \S+:|\[background\] |STOP\. (?:You have called |Tool outputs are )"
+    r"Tool result for \S+:|\[(?:background|skill)\] |STOP\. (?:You have called |Tool outputs are )"
     r"|You called \S+ with the same arguments |\[older context, compacted\]"
 )
 
@@ -201,11 +201,40 @@ def _view_start(messages: list[dict]) -> int:
     return 1 if _has_prompt(messages) else 0
 
 
-def view(messages: list[dict]) -> list[dict]:
+def view(messages: list[dict], model: str = "") -> list[dict]:
     """The stored messages the model is still sent: the system prompt, the last summary and
-    everything after it."""
+    everything after it, without what the service of *model* won't take."""
     head = messages[:1] if _has_prompt(messages) else []
-    return head + [m for m in messages[_view_start(messages) :] if not _is_boundary(m)]
+    start = _view_start(messages)
+    out = _declined(messages, model) if model else set()
+    rest = enumerate(messages[start:], start)
+    return head + [m for i, m in rest if i not in out and not _is_boundary(m)]
+
+
+def _declined(messages: list[dict], model: str = "") -> set[int]:
+    """Where the messages are that the safety check of *model* stopped, or of any model.
+
+    Such a check reads the whole chat, so one message it stopped would stop every later one as
+    well. What goes is the last step of that turn: what the person asked, or the tool call whose
+    result it didn't like. All that stands before it had been let through.
+    """
+    out: set[int] = set()
+    for i in range(len(messages) - 1, -1, -1):
+        ending = messages[i].get("ending")
+        by = ending.get("declined") if isinstance(ending, dict) else None
+        # Another model's older one may be what this one has just stumbled over.
+        if not by or (model and by != model and not out):
+            continue
+        out.add(i)
+        for k in range(i - 1, -1, -1):
+            m = messages[k]
+            answer = m.get("role") == "assistant" and k == i - 1
+            if answer or is_summary(m) or (k == 0 and _has_prompt(messages)):
+                break
+            out.add(k)
+            if m.get("role") == "assistant" or is_turn_start(m):
+                break
+    return out
 
 
 def is_turn_start(m: dict) -> bool:
@@ -287,7 +316,7 @@ def is_result(m: dict) -> bool:
 
 _READ_NOTE = "you have read this already; call the tool again if you need it"
 _RESULT_NOTE = "the result is longer than you can read at once; ask for a smaller part of it"
-_TEXT_NOTE = "the text is longer than you can read at once"
+_TEXT_NOTE = "the text is longer than you can read at once; read_file shows any line of a file"
 
 
 # --------- the summary ---------------------------------------------------
@@ -473,10 +502,11 @@ def _summarise_before(
     first = 1 if _has_prompt(messages) else 0
     # From the messages themselves, not from the last summary of them: a summary of a summary
     # of a summary remembers nothing. One that opens the chat is all there is, so it stays.
+    out = _declined(messages)
     older = [
         m
-        for i, m in enumerate(messages[first:cut])
-        if not _is_boundary(m) and (i == 0 or not is_summary(m))
+        for i, m in enumerate(messages[first:cut], first)
+        if i not in out and not _is_boundary(m) and (i == first or not is_summary(m))
     ]
     request = None
     if cut >= len(messages) or not is_turn_start(messages[cut]):

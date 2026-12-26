@@ -134,7 +134,7 @@ def _streams(gw, *pieces: tuple[str, str]) -> None:
             while True:
                 yield ("delta", "")
 
-    gw.agent.client = gw.engine.client = StreamingClient()
+    gw._open.client = gw.engine.client = StreamingClient()
     gw.engine.stream = True
     gw.engine.learning = False
 
@@ -150,10 +150,9 @@ def test_a_stopped_reply_is_kept(gw) -> None:
         if kind == "delta":
             seen.append(data["text"])
             if len(seen) == 3:
-                raise gateway_module._ClientGone()
+                gw.abort_generation()
 
-    with pytest.raises(gateway_module._ClientGone):
-        gw.run_turn("write something long", emit)
+    gw.run_turn("write something long", emit)
 
     kept = {"role": "assistant", "content": "Half an answer that is never sent", "ending": STOPPED}
     assert gw.engine.messages[-1] == kept
@@ -163,7 +162,7 @@ def test_a_stopped_reply_is_kept(gw) -> None:
 def test_the_chat_keeps_what_was_said_beside_a_reply_and_the_model_never_reads_it(gw) -> None:
     # A note was drawn from the stream and lived only in the open page, so a chat opened again
     # had lost it.
-    def fake_submit(message, display_prompt=None, page_context=""):
+    def fake_submit(message, display_prompt=None):
         gw.engine.messages.append({"role": "user", "content": message})
         yield Message("info", {"text": "attached 1 file to this turn", "topic": "attached"})
         yield Message("delta", {"text": "Whole"})
@@ -199,7 +198,7 @@ def test_a_reply_stopped_after_a_tool_ran_keeps_its_last_words(gw) -> None:
             while True:
                 yield ("delta", "")
 
-    gw.agent.client = gw.engine.client = ReadsThenTalks()
+    gw._open.client = gw.engine.client = ReadsThenTalks()
     gw.engine.stream, gw.engine.learning = True, False
     gw.run_turn("read it", lambda kind, _d: kind == "delta" and gw.abort_generation())
 
@@ -213,7 +212,8 @@ def test_a_file_keeps_its_name_when_the_chat_is_opened_again(gw) -> None:
     # The name on disk is made safe: "Ödev taslağı.txt" came back as "_dev_tasla__.txt".
     saved, _status = gw.save_upload("Ödev taslağı.txt", "aGk=")
     gw.engine.messages.append({"role": "user", "content": f'look @"{saved["path"]}"'})
-    (shown,) = gw.render_messages(gw.engine.messages)
+    gw.new_chat()
+    (shown,) = gw.load_chat(gw.list_chats()[-1]["id"])["messages"]
     assert [(a["name"], a["size"]) for a in shown["attachments"]] == [("Ödev taslağı.txt", 2)]
 
 
@@ -231,7 +231,7 @@ def test_opening_another_chat_stops_a_streaming_reply_at_once(gw) -> None:
             finally:
                 closed.append(True)
 
-    gw.agent.client = gw.engine.client = StreamingClient()
+    gw._open.client = gw.engine.client = StreamingClient()
     gw.engine.stream = True
     gw.engine.learning = False
     seen: list[str] = []
@@ -319,9 +319,9 @@ def test_copying_code_keeps_the_buttons_icon() -> None:
 
 
 def test_copying_a_reply_copies_its_markdown() -> None:
-    assert "row._rawParts" in _function("replyText")
+    assert "body._raw" in _function("replyText")
     assert "replyText(row)" in _function("wireReplyActions")
-    assert "_rawParts" in _function("settleLiveBody")
+    assert "body._raw=live.raw" in _function("settleLiveBody")
 
 
 def test_the_sidebar_comes_before_the_conversation_in_tab_order() -> None:
@@ -334,8 +334,10 @@ def test_the_sidebar_comes_before_the_conversation_in_tab_order() -> None:
 
 def test_each_chat_keeps_its_own_draft() -> None:
     assert "switchDraft(cur);" in _function("setCurrent")
-    assert "localStorage.setItem(DRAFTS_KEY" in _function("saveDraft")
-    assert "window.addEventListener('pagehide',saveDraft)" in _JS
+    assert "_keepDrafts(all)" in _function("saveDraft")
+    assert "localStorage.setItem(DRAFTS_KEY" in _function("_keepDrafts")
+    leaving = _JS[_JS.index("window.addEventListener('pagehide'") :]
+    assert "saveDraft();" in leaving[: leaving.index("});")]
 
 
 def test_enter_during_a_reply_queues_the_message() -> None:
@@ -343,7 +345,7 @@ def test_enter_during_a_reply_queues_the_message() -> None:
     assert "if(state.busy){" in submit and "queueMessage()" in submit
     finish = _function("finishTurn")
     # Sent only after a reply that completed; handed back after a stop or a failure.
-    assert "unqueue(!announce)" in finish
+    assert "if(!announce) unqueue(true);" in finish and "setTimeout(sendWaiting,0)" in finish
     assert 'id="queueBox"' in _HTML and 'id="queueList"' in _HTML
 
 
@@ -393,9 +395,11 @@ def test_an_approval_prompt_says_what_it_is_asking_in_plain_words() -> None:
     for name in tool_labels._LABELS:
         assert tool_labels.permission_label(name).split()[0] not in done, name
     assert tool_labels.permission_label("") == "Use a tool"
-    prompt = _function("showPermission")
-    assert "d.label" in prompt and "focusCard(box);" in prompt
-    assert "if(e.key==='Escape')" in prompt
+    # The card asks a question that "Approve" is an answer to.
+    assert tool_labels.ask_title("run_bash") == "Run this command?"
+    assert tool_labels.ask_title("write_file") == "Save this file?"
+    assert tool_labels.ask_title("goal_delete") == "Delete a goal?"
+    assert "d.title" in _function("showPermission")
 
 
 def test_the_permission_event_carries_the_label_and_keeps_the_tool_id() -> None:
@@ -408,7 +412,8 @@ def test_the_permission_event_carries_the_label_and_keeps_the_tool_id() -> None:
 
 def test_reply_actions_wait_for_the_reply() -> None:
     assert "live.row.classList.add('live')" in _function("ensureLiveAssistant")
-    assert ".msg-row.assistant.live .msg-actions.reply { display: none; }" in _CSS
+    # Hidden, but with their room kept: the last lines went up by a row when the reply was done.
+    assert ".msg-row.assistant.live .msg-actions.reply { visibility: hidden; }" in _CSS
 
 
 def test_new_motion_is_css_so_reduced_motion_covers_it() -> None:
@@ -469,8 +474,43 @@ def test_forgetting_is_one_click_with_undo_and_removing_a_skill_asks() -> None:
 def test_a_saved_memory_shows_in_the_reply_with_a_way_to_the_list() -> None:
     chip = _function("memoryChipOf")
     assert "Memory updated" in chip and "Skill saved" in chip
+    assert "at:'#stMemTitle'" in chip and "at:'#stSkillTitle'" in chip
     assert "memoryChipOf" in _function("finishToolRow")
-    assert "openSettings('personalization',{focus:'#stMemTitle'})" in _function("finishToolRow")
+    assert "openSettings('personalization',{focus:chip.at})" in _function("showMemoryLine")
+
+
+def test_what_a_chat_remembered_is_undone_from_the_chat(gw) -> None:
+    from cagentic import memory
+    from cagentic.tools import ToolContext, dispatch
+
+    ctx = ToolContext(gw.agent.state.workspace, state=gw.agent.state)
+    args = {"op": "remember", "text": "Sam prefers tabs over spaces"}
+    result = dispatch("memory", args, ctx)
+    call = {"function": {"name": "memory", "arguments": args}}
+    answered = [{"role": "tool", "name": "memory", "content": result, "_undo": ctx.undo}]
+    [row] = gateway_module._tool_details([call], answered, 0)
+    assert row["undo"] == ctx.undo
+
+    assert gw.memory_undo(row["undo"])["memories"] == []
+    # The chat says so after a reload too, and a second click changes nothing.
+    [row] = gateway_module._tool_details([call], answered, 0)
+    assert row["undo"] is False
+    memory.remember("Sam prefers spaces")
+    assert "changed since" in gw.memory_undo(ctx.undo)["error"]
+    assert len(memory.list_memories()) == 1
+
+
+def test_a_skill_removed_in_settings_can_be_put_back(gw) -> None:
+    from cagentic import skills
+
+    steps = (
+        "1. List the folder.\n2. Make one subfolder per type.\n3. Move each file into its folder."
+    )
+    skills.save_skill("tidy-downloads", "Sort the Downloads folder by file type", steps)
+    assert gw.skill_delete({"name": "tidy-downloads"})["skills"] == []
+    [back] = gw.skill_restore({"name": "tidy-downloads"})["skills"]
+    assert back["steps"] == steps
+    assert "error" in gw.skill_restore({"name": "never there"})
 
 
 def test_memory_motion_follows_the_in_app_reduce_motion_setting() -> None:

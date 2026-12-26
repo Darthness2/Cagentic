@@ -389,15 +389,17 @@ class TestBrowserBridgeAuthLogging(unittest.TestCase):
         bridge = BrowserBridge(port=0)
         lines = self._rejections(bridge, 500)
         self.assertEqual(len(lines), 1, f"expected one warning, got {len(lines)}")
-        self.assertIn("invalid token", lines[0])
+        self.assertIn("old key", lines[0])
 
     def test_the_warning_says_how_to_fix_it_and_never_leaks_the_token(self) -> None:
-        from cagentic.browser import BrowserBridge, _token_path
+        from cagentic.browser import BrowserBridge
 
         bridge = BrowserBridge(port=0)
         bridge.token = "super-secret-value"
         lines = self._rejections(bridge, 1)
-        self.assertIn(_token_path(), lines[0])
+        # Where the steps are. It named the file with the key, to paste it from: the extension
+        # comes with its key since.
+        self.assertIn("/browser", lines[0])
         self.assertNotIn("super-secret-value", lines[0])
 
     def test_suppressed_rejections_are_counted_in_the_next_line(self) -> None:
@@ -559,6 +561,7 @@ class TestTagCoercion(unittest.TestCase):
 
     def test_list_tags(self) -> None:
         self.assertEqual(_as_tag_list(["work", " home "]), ["work", "home"])
+        self.assertEqual(_as_tag_list(["work, home"]), ["work", "home"])
 
     def test_empty(self) -> None:
         self.assertEqual(_as_tag_list(None), [])

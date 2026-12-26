@@ -18,7 +18,7 @@ from cagentic import projects, sessions  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 
-PORT = 18985
+PORT = 18980
 DAY = 86400
 expect = sync_api.expect
 
@@ -89,7 +89,7 @@ def test_the_sidebar_opens_the_one_search(page) -> None:
         "Tax deductions",
     ]
     hints = page.locator("#paletteList .pal-hint").all_inner_texts()
-    assert hints[2] == "Yesterday" and hints[3].startswith("Lisbon trip · ")
+    assert hints[1] == "Yesterday" and hints[2].startswith("Lisbon trip · ")
     page.keyboard.press("Control+k")
     expect(page.locator("#paletteModal")).to_be_hidden()
 

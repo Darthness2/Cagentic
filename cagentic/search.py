@@ -343,7 +343,9 @@ def hits(
 ) -> Iterator[Hit]:
     """The lines under `base` (a folder or one file) that match, file by file."""
     rg = shutil.which("rg")
-    if rg:
+    # Windows finds one in the folder we stand in first. At the terminal that is the project, and
+    # its own rg.exe is not one to run for a search nobody is asked about.
+    if rg and os.path.isabs(rg):
         ignore_case = bool(rx.flags & re.IGNORECASE)
         try:
             yield from ripgrep_hits(

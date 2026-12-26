@@ -4,8 +4,10 @@ gateway's Collama-compat surface."""
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -37,6 +39,7 @@ from cagentic.tools import (
     t_task_get,
     t_task_list,
     t_tool_search,
+    tidy_arguments,
 )
 
 
@@ -73,6 +76,40 @@ def test_every_grouped_tool_has_a_schema():
 
 def test_tool_search_includes_split_registries(ctx):
     assert "notebook_edit" in t_tool_search({"query": "notebook"}, ctx)
+    assert "gh_list_pulls" in t_tool_search({"query": "pull requests"}, ctx)
+
+
+def test_tool_search_understands_a_request_in_words(ctx):
+    """It looked for the whole sentence in each description. A small model asked for "bar chart with
+    rent=900", got nothing, asked for the list of all hundred tools, and gave up after minutes."""
+    ctx.state.update(panels_enabled=True)
+
+    def first(query):
+        lines = t_tool_search({"query": query}, ctx).splitlines()
+        return next(line.split("(")[0] for line in lines if re.match(r"\w+\(", line))
+
+    assert first("bar chart with rent=900, food=420, fun=130") == "show_widget"
+    assert first("search the web for me") == "web_search"
+    assert first("remind me tomorrow") == "reminder_add"
+    assert first("create a github issue") == "gh_create_issue"
+    # How to call it, for a tool that the model was not shown.
+    assert "web_fetch(url, " in t_tool_search({"query": "read a web page"}, ctx)
+    assert "No tool" in t_tool_search({"query": "zzz"}, ctx)
+
+
+def test_tool_search_says_which_tools_are_switched_off(ctx):
+    """They stood in the list like the others, and the call was refused."""
+    found = t_tool_search({"query": "pull requests"}, ctx)
+    assert found.index("GitHub in Settings > Tools") < found.index("gh_list_pulls(")
+    assert "/groups enable github" in found
+    ctx.state.update(tool_groups={"system", "github"})
+    assert "Settings" not in t_tool_search({"query": "pull requests"}, ctx)
+    everything = t_tool_search({}, ctx)
+    assert "gh_list_pulls" in everything.split("Switched off")[0]
+    assert "read_file" not in everything and "Files" in everything and len(everything) < 1500
+    # A chart is drawn by the app's page only.
+    ctx.state.update(tool_groups=None)
+    assert "show_widget" not in t_tool_search({"query": "chart"}, ctx)
 
 
 def test_config_get_model_reports_the_active_runtime_model(tmp_path):
@@ -87,7 +124,6 @@ def test_config_get_model_reports_the_active_runtime_model(tmp_path):
 
     tool_ctx = ToolContext(root=tmp_path, state=Engine.state, engine=Engine())
     assert t_config_get({"key": "model"}, tool_ctx) == "model = openai:active-session-model"
-    assert "gh_list_pulls" in t_tool_search({"query": "pull requests"}, ctx)
 
 
 def test_collama_coding_groups_are_default_enabled():
@@ -282,7 +318,7 @@ def test_task_graph_crud_via_tools(ctx):
     assert "port everything" in t_task_get({"id": tid}, ctx)
     assert "port everything" in t_task_list({}, ctx)
     assert t_task_update({"id": tid, "status": "done"}, ctx).startswith("OK")
-    assert t_task_delete({"id": tid}, ctx) == "OK: deleted"
+    assert t_task_delete({"id": tid}, ctx) == "OK: deleted: port everything"
 
 
 def test_brief_set_get_delete(ctx):
@@ -315,6 +351,91 @@ def test_teams_tools_via_dispatch(ctx, tmp_path):
         "send_message", {"team": "beta", "to": "dev", "content": "build it"}, ctx
     ).startswith("OK")
     assert "build it" in dispatch("inbox", {"team": "beta", "name": "dev"}, ctx)
+
+
+@pytest.fixture()
+def team(ctx, tmp_path, monkeypatch):
+    """A team of one, whose helper answers from a list. `call.asked` is what it was told."""
+    asked, answers = [], []
+
+    def helper(_engine, prompt, **_kwargs):
+        asked.append(prompt)
+        return answers.pop(0)
+
+    monkeypatch.setattr("cagentic.coordinator.fork_subagent", helper)
+    ctx.teams = TeamRegistry(root=tmp_path / "teams")
+    ctx.engine = SimpleNamespace(teams=ctx.teams, task_graph=ctx.tasks, stopping=lambda: False)
+
+    def call(name, /, **args):
+        return dispatch(name, tidy_arguments(name, args), ctx)
+
+    call("team_create", name="docs")
+    call("teammate_create", name="Ada", role="You read documents.")
+    call.asked, call.answers = asked, answers
+    return call
+
+
+@pytest.mark.parametrize("tool", ["coordinator_run", "coordinator_tick"])
+def test_the_whole_answer_of_a_teammate_comes_back(team, tool):
+    # One brought its first line, the other "round 1: processed 1 teammate(s)".
+    team.answers += ["Two things are wrong:\n1. the date\n2. the name"]
+    assert team("send_message", to="ada", content="Check notes.txt").startswith("OK")
+    said = team(tool)
+    assert said.startswith("OK: Ada answered\n") and said.endswith("1. the date\n2. the name")
+    assert "Check notes.txt" in team.asked[0]
+    assert team(tool).startswith("(no mail for anybody")
+
+
+def test_a_teammate_knows_what_was_said_to_it_before(team):
+    team.answers += ["Three lines.", "Four lines."]
+    team("send_message", teammate="Ada", message="Count the lines of a.txt")
+    team("coordinator_run")
+    team("send_message", to="Ada", content="And the other one?")
+    team("coordinator_run")
+    before, _, now = team.asked[1].partition("Incoming:")
+    assert "Count the lines of a.txt" in before and "You: Three lines." in before
+    assert "And the other one?" in now and "And the other one?" not in before
+
+
+def test_mail_that_was_not_answered_is_still_there(team):
+    team.answers += ["ERROR: the helper ended without an answer: Ollama isn't running."]
+    team("send_message", to="ada", content="Check notes.txt")
+    failed = team("coordinator_run")  # and it isn't tried five times in a row
+    assert failed.startswith("ERROR: the helper ended without an answer: Ollama isn't running.")
+    assert "Check notes.txt" in team("inbox", name="ada")
+    team.answers += ["It is fine."]
+    assert "It is fine." in team("coordinator_run")
+
+
+def test_a_teammate_that_was_at_work_when_the_app_was_closed_works_again(team, ctx):
+    team("send_message", to="ada", content="Check notes.txt")
+    left = ctx.teams.get_teammate("docs", "ada")
+    left.busy = True
+    ctx.teams.update_teammate(left)
+    team.answers += ["It is fine."]
+    assert "It is fine." in team("coordinator_run")
+
+
+def test_a_team_takes_the_open_tasks_only_when_asked_to(team, ctx):
+    # `coordinator_run` took any that was there, and "Renew my passport" was ticked off.
+    ctx.tasks.create("Renew my passport")
+    assert team("coordinator_run").startswith("(no mail for anybody")
+    team("teammate_create", name="ada", skills="docs, tests")  # nobody of that name twice
+    assert team("teammate_list").count("Ada") == 1
+    assert team("coordinator_run", auto_claim=True).startswith("(no mail for anybody")
+    task = ctx.tasks.create("Write the docs")
+    team.answers += ["Written."]
+    assert "Written." in team("coordinator_run", auto_claim=True)
+    assert [t.title for t in ctx.tasks.list(status="done")] == [task.title]
+
+
+def test_somebody_who_is_not_on_the_team(team):
+    assert team("send_message", to="Bob", content="Hi").endswith("There is: Ada")
+    assert team("teammate_delete", id="ada").startswith("OK: Ada is not on the team docs")
+    team("team_create", name="shop")
+    unclear = team("send_message", to="Ada", content="Hi")
+    assert "missing argument 'team'. There is: docs, shop" in unclear
+    assert team("team_delete", team="docs") == "OK: deleted"
 
 
 # ------------------------------------------------------------------- effort --

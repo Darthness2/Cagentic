@@ -36,6 +36,7 @@ class EchoClient:
         self.requests: list[list[dict]] = []
         self.down = False
         self.wait = 0.0
+        self.reply: str | None = None  # said instead, whatever was asked
 
     def list_models(self):
         return [{"name": "test-model"}]
@@ -47,7 +48,7 @@ class EchoClient:
         time.sleep(self.wait)
         if self.down or "fail" in asked:
             raise OllamaError("model runner has unexpectedly stopped")
-        return f"re: {asked}"
+        return self.reply or f"re: {asked}"
 
     def chat(self, model=None, messages=(), **_k):
         if "short title" in str(messages[-1]["content"]):
@@ -145,6 +146,7 @@ def saved(gw) -> list[str]:
 
 
 def act(pg, row: int, name: str) -> None:
+    assert until(lambda: pg.evaluate("_glide.to === null"))  # the question has reached the top
     pg.locator(".msg-row").nth(row).locator(f'[data-act="{name}"]').click(force=True)
 
 
@@ -165,7 +167,6 @@ def test_regenerate_in_a_long_chat_replaces_only_that_reply(page, app):
     say(page, "q200")
     assert len(rows(page)) < 400
     act(page, len(rows(page)) - 3, "regen")
-    page.click("#confirmOk")
     assert until(lambda: rows(page)[-1] == "re: q199" and not busy(page))
     assert until(lambda: len(saved(gw)) == 400)
     assert saved(gw)[-3:] == ["a198", "q199", "re: q199"]
@@ -179,14 +180,13 @@ def test_editing_after_a_failed_turn_changes_the_message_that_was_picked(page, a
     act(page, 1, "edit")
     page.fill(".edit-area", "bravo two")
     page.press(".edit-area", "Enter")
-    page.click("#confirmOk")
     assert until(lambda: rows(page) == ["alpha fail", "bravo two", "re: bravo two"])
     assert until(lambda: saved(gw) == ["alpha fail", "bravo two", "re: bravo two"])
 
 
-def test_a_condensed_message_keeps_its_text_and_so_does_the_edit(page, app):
-    # The page still shows messages that were condensed out of the saved chat. Editing one
-    # ended in "invalid message index 6" and emptied the page down to what was left.
+def test_an_edit_of_a_message_that_is_gone_shows_the_chat_as_it_is(page, app):
+    # Another window took it out, and this one still shows it. It ended in "invalid message index
+    # 6", and later in a note under a message that could never be sent, however often it was tried.
     gw, _workspace = app
     say(page, "one")
     say(page, "two")
@@ -194,11 +194,8 @@ def test_a_condensed_message_keeps_its_text_and_so_does_the_edit(page, app):
     act(page, 0, "edit")
     page.fill(".edit-area", "one again")
     page.press(".edit-area", "Enter")
-    page.click("#confirmOk")
-    assert until(
-        lambda: page.query_selector(".note-row.err:has-text('no longer in the saved chat')")
-    )
-    assert rows(page) == ["one", "re: one", "two", "re: two"]
+    assert until(lambda: page.query_selector(".note-row.err:has-text('changed in another window')"))
+    assert rows(page) == ["two", "re: two"]
     assert page.input_value("#input") == "one again"
 
 
@@ -221,6 +218,34 @@ def attached(pg) -> str:
     return " ".join(pg.locator(".attach-chip").all_inner_texts())
 
 
+def test_several_lines_have_the_width_of_the_box(page, app):
+    """They ran in a column between the paper clip and the microphone. And Stop stood where Send had
+    been, so a click on Send during a reply was a Stop."""
+
+    def sides(selector: str) -> list[float]:
+        return page.evaluate(
+            "s => { const r = document.querySelector(s).getBoundingClientRect(); return [r.left, r.right]; }",
+            selector,
+        )
+
+    page.fill("#input", "one line")
+    beside, send, box = sides("#input"), sides("#send"), sides("#cmdBox")
+    page.fill("#input", "a good deal more than one line " * 6)
+    wide = sides("#input")
+    assert wide[0] - box[0] < 20 and box[1] - wide[1] < 20
+    assert wide[0] < beside[0] and beside[1] < wide[1]
+    assert sides("#send") == send
+    page.fill("#input", "one line")
+    assert sides("#input") == beside
+
+    start(page, "slow")
+    page.fill("#input", "next")
+    assert sides("#send") == send and sides("#stopBtn")[1] <= send[0]
+    page.fill("#input", "")
+    page.click("#stopBtn")
+    assert until(lambda: not busy(page))
+
+
 def test_everything_written_during_a_reply_is_sent(page, app):
     # A second message replaced the first one, and a file attached meanwhile was left behind.
     gw, _workspace = app
@@ -237,8 +262,8 @@ def test_everything_written_during_a_reply_is_sent(page, app):
 
 
 def test_a_waiting_message_never_goes_to_another_chat(page, app):
-    # Opening another chat ended the reply, and the message waiting for it was sent there.
-    gw, _workspace = app
+    # Opening another chat ended the reply, and the message waiting for it was sent there. The
+    # reply goes on now, and the message waits for it in its own chat.
     say(page, "chat one")
     one = page.evaluate("state.currentId")
     page.evaluate("newChat()")
@@ -253,18 +278,26 @@ def test_a_waiting_message_never_goes_to_another_chat(page, app):
     assert rows(page) == ["chat one", "re: chat one"]
     assert page.input_value("#input") == ""
     page.evaluate(f"loadChat('{two}')")
-    assert until(lambda: page.input_value("#input") == "for chat two")
+    assert until(lambda: rows(page)[-2:] == ["for chat two", "re: for chat two"])
+    assert len(rows(page)) == 6 and page.input_value("#input") == ""
 
 
-def test_what_was_not_sent_is_still_there_after_a_reload(page):
+def test_what_was_not_sent_is_still_there_after_a_reload(page, app):
+    gw, _workspace = app
     say(page, "hello")
     start(page, "slow")
     attach(page, "one.txt", b"what the file says")
     say(page, "waiting", wait=False)
+    attach(page, "two.txt", b"for later")
+    page.type("#input", "half a sentence")
     page.reload()
     page.wait_for_selector("#input:enabled")
-    assert until(lambda: page.input_value("#input") == "waiting")
-    assert "one.txt" in attached(page)
+    # The reply goes on, and so does the wait for it.
+    assert until(lambda: busy(page) and page.locator(".queue-row").count() == 1)
+    assert page.input_value("#input") == "half a sentence" and "two.txt" in attached(page)
+    assert until(lambda: len(saved(gw)) == 6 and not busy(page))
+    assert saved(gw)[4].startswith("waiting") and "what the file says" in saved(gw)[4]
+    assert page.input_value("#input") == "half a sentence" and "two.txt" in attached(page)
 
 
 def test_an_attached_file_stays_with_its_chat(page):
@@ -354,21 +387,149 @@ def test_a_refused_file_says_why_and_does_not_hold_up_the_message(page, app):
     assert saved(gw)[:2] == ["hello", "re: hello"]
 
 
+PIXEL = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
+
+
 def test_a_sent_picture_is_shown_now_and_after_a_reload(page):
-    pixel = base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
-    )
     page.set_input_files(
         "#fileInput",
-        files=[{"name": "tatil fotoğrafı.png", "mimeType": "image/png", "buffer": pixel}],
+        files=[{"name": "tatil fotoğrafı.png", "mimeType": "image/png", "buffer": PIXEL}],
     )
     assert until(lambda: "tatil fotoğrafı.png" in attached(page) and "adding" not in attached(page))
     say(page, "look")
-    shown = "img.user-picture[alt='tatil fotoğrafı.png']"
+    shown = ".user-picture img[alt='tatil fotoğrafı.png']"
     assert until(lambda: page.query_selector(shown))
     page.reload()
     page.wait_for_selector("#input:enabled")
     assert until(lambda: page.query_selector(shown))
+
+
+def add_pictures(pg, **files: bytes) -> list[dict]:
+    """Add files by hand and wait for them; `name_ext` is the file name.ext."""
+    named = {name.replace("_", "."): data for name, data in files.items()}
+    pg.set_input_files(
+        "#fileInput",
+        files=[{"name": n, "mimeType": "image/any", "buffer": data} for n, data in named.items()],
+    )
+    assert until(lambda: pg.evaluate("_attachments.length&&_attachments.every(a=>!a.pending)"), 30)
+    return pg.evaluate("_attachments.map(({name,path,error})=>({name,path,error}))")
+
+
+def test_a_photo_from_a_phone_is_made_smaller_and_stays_upright(page, app):
+    """It was refused for its 8 MB. A phone keeps a photo lying on its side and says so in it."""
+    _gw, workspace = app
+    drawn = page.evaluate(
+        """()=>{ const c=document.createElement('canvas'); c.width=3000; c.height=2000;
+        const g=c.getContext('2d'), d=g.createImageData(3000,2000);
+        for(let i=0;i<d.data.length;i+=4){ const left=i/4%3000<1500, n=Math.random()*120;
+          d.data[i]=left?255:n; d.data[i+1]=n; d.data[i+2]=left?n:255; d.data[i+3]=255; }
+        g.putImageData(d,0,0); return c.toDataURL('image/jpeg',1).split(',')[1]; }"""
+    )
+    photo = base64.b64decode(drawn)
+    # "Turn me to the right": the red half, on the left as it is stored, belongs at the top.
+    turned = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0"
+    photo = photo[:2] + b"\xff\xe1" + (len(turned) + 2).to_bytes(2, "big") + turned + photo[2:]
+    assert len(photo) > 8 * 1024 * 1024
+    [sent] = add_pictures(page, beach_JPG=photo)
+    assert sent["name"] == "beach.jpg" and not sent["error"]
+    data = (workspace / sent["path"]).read_bytes()
+    assert len(data) < 4 * 1024 * 1024
+    seen = page.evaluate(
+        """async b=>{ const i=new Image(); i.src='data:image/jpeg;base64,'+b; await i.decode();
+        const c=document.createElement('canvas'), g=c.getContext('2d'); c.width=1; c.height=2;
+        g.drawImage(i,0,0,1,2); const [r,,b1,,r2,,b2]=g.getImageData(0,0,1,2).data;
+        return {w:i.naturalWidth,h:i.naturalHeight,redAbove:r>b1,blueBelow:b2>r2}; }""",
+        base64.b64encode(data).decode(),
+    )
+    assert seen == {"w": 1582, "h": 2372, "redAbove": True, "blueBelow": True}
+
+
+def test_other_pictures_stay_as_they_are_or_become_one_a_model_knows(page, app):
+    _gw, workspace = app
+    # One white pixel, the way Paint keeps it.
+    bmp = b"BM:\0\0\0\0\0\0\0" + b"6\0\0\0(\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\x18\0"
+    bmp += b"\0" * 24 + b"\xff\xff\xff\0"
+    small, paint, iphone = add_pictures(
+        page, lamp_png=PIXEL, paint_bmp=bmp, holiday_heic=b"\0\0\0\x18ftypheic" + b"\0" * 40
+    )
+    assert (workspace / small["path"]).read_bytes() == PIXEL
+    assert (workspace / paint["path"]).read_bytes()[:3] == b"\xff\xd8\xff"
+    assert paint["name"] == "paint.jpg"
+    # Chrome can't read what an iPhone writes. Where the window can (a Mac), it goes along.
+    assert "save it as a JPEG" in iphone["error"] and "holiday.heic" in attached(page)
+
+
+def test_what_was_sent_can_be_opened_again(page):
+    """A sent file was a grey label, and a sent picture stayed 320 pixels wide."""
+    page.set_input_files(
+        "#fileInput",
+        files=[
+            {"name": "prices.csv", "mimeType": "text/csv", "buffer": b"lamp,12"},
+            {"name": "lamp.png", "mimeType": "image/png", "buffer": PIXEL},
+        ],
+    )
+    assert until(lambda: page.evaluate("_attachments.length==2&&_attachments.every(a=>!a.pending)"))
+    say(page, "look")
+    # The picture first, and the file on a line of its own under it.
+    lines = page.locator(".msg-row.user .user-attachments > div")
+    assert until(lambda: lines.nth(0).locator("img[alt='lamp.png']").count() == 1)
+    assert lines.nth(1).inner_text() == "prices.csv"
+
+    asked: list[dict] = []
+    page.route(
+        "**/api/files/show",
+        lambda route: (asked.append(route.request.post_data_json), route.fulfill(json={"ok": 1})),
+    )
+    page.click(".user-attachment")
+    assert until(lambda: asked)
+    assert Path(asked[0]["path"]).name.endswith("prices.csv") and asked[0]["how"] == "open"
+
+    page.click(".user-picture")
+    page.wait_for_selector("#pictureModal:not(.hidden) img[src^='blob:']")
+    page.keyboard.press("Escape")
+    assert page.evaluate("$('#pictureModal').classList.contains('hidden')")
+    assert until(lambda: page.evaluate("document.activeElement.className") == "user-picture")
+
+
+def test_the_files_of_a_message_are_there_when_it_is_edited(page, app):
+    # They went along unseen, and there was no way to leave one out.
+    gw, _workspace = app
+    attach(page, "wrong.txt", b"the wrong one")
+    attach(page, "right.txt", b"the right one")
+    say(page, "read these")
+    assert "the wrong one" in str(gw.engine.client.requests[-1][-1]["content"])
+
+    page.hover(".msg-row.user")
+    page.click('[data-act="edit"]')
+    chips = page.locator(".msg-row.editing .attach-chip")
+    assert until(lambda: chips.count() == 2)
+    chips.filter(has_text="wrong.txt").get_by_role("button").click()
+    assert page.evaluate("document.activeElement.className") == "edit-area"
+    page.keyboard.type(" again")
+    page.keyboard.press("Enter")
+    assert until(lambda: len(gw.engine.client.requests) == 2 and not busy(page))
+
+    assert rows(page)[0] == "read these again"
+    said = str(gw.engine.client.requests[-1][-1]["content"])
+    assert "the right one" in said and "the wrong one" not in said
+    assert page.inner_text(".msg-row.user .user-attachments") == "right.txt"
+
+
+def test_the_pencil_on_the_question_being_answered_stops_the_answer(page, app):
+    # It said to wait for the reply to end. What it means is: stop, I want to ask it differently.
+    gw, _workspace = app
+    say(page, "slow", wait=False)
+    assert until(lambda: "word3" in page.inner_text("#log"))
+    page.hover(".msg-row.user")
+    page.click('[data-act="edit"]')
+    page.wait_for_selector(".edit-area:focus")
+    assert not busy(page)
+    page.keyboard.press("Control+a")
+    page.keyboard.type("hello")
+    page.keyboard.press("Enter")
+    assert until(lambda: rows(page) == ["hello", "re: hello"] and not busy(page))
 
 
 def test_a_message_too_long_for_the_model_is_asked_about_first(page, app):
@@ -401,27 +562,83 @@ def test_a_double_click_on_send_does_not_stop_the_reply(page):
     assert not page.query_selector(".note-row:has-text('Stopped')")
 
 
-# -- the version that was replaced ------------------------------------------------
+# -- every version of a question and its reply --------------------------------------
 
 
-def test_the_replaced_version_is_one_click_away(page, app):
+def versions(pg) -> list[str]:
+    """Which version each row shows, "" for a row that has only one."""
+    return pg.eval_on_selector_all(
+        ".msg-row", "els => els.map(e => e.querySelector('.versions')?.textContent || '')"
+    )
+
+
+def test_every_version_of_a_reply_is_one_click_away(page, app):
     # Regenerate threw the old reply away, and the new one is not always better.
     gw, _workspace = app
     say(page, "one")
-    act(page, 0, "edit")
-    page.fill(".edit-area", "one, better")
-    page.press(".edit-area", "Enter")
-    new, old = ["one, better", "re: one, better"], ["one", "re: one"]
-    assert until(lambda: rows(page) == new and not busy(page))
-    page.click('[data-act="swap"]')
-    assert until(lambda: rows(page) == old)
+    for n in (2, 3):
+        gw.engine.client.reply = f"answer {n}"
+        act(page, 1, "regen")
+        assert until(lambda: versions(page) == ["", f"{n}/{n}"] and not busy(page))
+    assert rows(page) == ["one", "answer 3"]
+    page.click('.versions [aria-label="Earlier reply"]')
+    assert until(lambda: rows(page) == ["one", "answer 2"])
+    # The focus is on the arrow, so the next one is one key away.
+    page.keyboard.press("Enter")
+    assert until(lambda: rows(page) == ["one", "re: one"] and versions(page) == ["", "1/3"])
+    assert page.is_disabled('.versions [aria-label="Earlier reply"]')
     page.reload()
     page.wait_for_selector("#input:enabled")
-    page.click('[data-act="swap"]')
-    assert until(lambda: rows(page) == new)
+    assert until(lambda: versions(page) == ["", "1/3"])
+    # The chat goes on from the one that is shown, and the others stay.
+    gw.engine.client.reply = None
     say(page, "two")
-    assert not page.query_selector('[data-act="swap"]')
-    assert until(lambda: saved(gw) == [*new, "two", "re: two"])
+    assert until(lambda: saved(gw) == ["one", "re: one", "two", "re: two"])
+    page.click('.versions [aria-label="Later reply"]')
+    assert until(lambda: rows(page) == ["one", "answer 2"])
+    page.click('.versions [aria-label="Earlier reply"]')
+    assert until(lambda: rows(page) == ["one", "re: one", "two", "re: two"])
+
+
+def test_editing_an_earlier_question_loses_nothing(page, app):
+    # A window asked whether to remove what came after it, and nothing brought that back.
+    gw, _workspace = app
+    for text in ("one", "two", "three"):
+        say(page, text)
+    before = rows(page)
+    act(page, 2, "edit")
+    page.fill(".edit-area", "two, better")
+    page.press(".edit-area", "Enter")
+    page.wait_for_selector("#appToast.show:has-text('The message after it stays with')")
+    after = ["one", "re: one", "two, better", "re: two, better"]
+    assert until(lambda: rows(page) == after and versions(page) == ["", "", "2/2", ""])
+    page.click('.versions [aria-label="Earlier version of this message"]')
+    assert until(lambda: rows(page) == before)
+    assert page.query_selector("#appToast.show") is None, "it is no news any more"
+    assert until(lambda: saved(gw) == before)
+    page.click('.versions [aria-label="Later version of this message"]')
+    assert until(lambda: rows(page) == after)
+
+
+def test_leafing_through_versions_leaves_the_question_where_it_is(page, app):
+    gw, _workspace = app
+    say(page, "before it")
+    long = "\n\n".join(f"line {n}" for n in range(60))
+    gw.engine.client.reply = long
+    say(page, "one")
+    gw.engine.client.reply = "a short one"
+    act(page, 3, "regen")
+    assert until(lambda: versions(page)[-1:] == ["2/2"] and not busy(page))
+    question = "() => document.querySelectorAll('.msg-row.user')[1].getBoundingClientRect().top"
+    top = page.evaluate(question)
+    page.click('.versions [aria-label="Earlier reply"]')
+    assert until(lambda: "line 59" in rows(page)[-1])
+    assert abs(page.evaluate(question) - top) < 2
+    # From the end of a long one, the other is shown from its beginning.
+    page.evaluate("() => { log.scrollTop = log.scrollHeight; }")
+    page.click('.versions [aria-label="Later reply"]')
+    assert until(lambda: rows(page)[-1] == "a short one")
+    assert abs(page.evaluate(question) - top) < 2
 
 
 def test_regenerate_without_a_new_reply_keeps_the_old_one(page, app):
@@ -484,6 +701,21 @@ def test_a_command_that_fails_can_be_corrected_and_one_that_works_shows_everywhe
     assert until(lambda: listed.count() == 1)
     # One command a line. They ran together into one paragraph.
     assert listed.bounding_box()["height"] > 200
+
+
+def test_a_folders_own_command_is_offered_and_sent_as_typed(page, app):
+    # Only the terminal knew them: here "/summary" was an unknown command.
+    own = app[1] / ".cagentic" / "commands"
+    own.mkdir(parents=True)
+    (own / "summary.md").write_text("Sum up $ARGUMENTS now", encoding="utf-8")
+    page.click("#input")
+    page.keyboard.type("/summ")
+    page.wait_for_selector(".slash-item:has-text('/summary')")
+    page.keyboard.press("Enter")
+    assert page.input_value("#input") == "/summary "
+    page.keyboard.type("notes.txt")
+    page.keyboard.press("Enter")
+    assert until(lambda: rows(page) == ["/summary notes.txt", "re: Sum up notes.txt now"])
 
 
 def test_clear_asks_before_it_empties_the_chat(page, app):
@@ -555,6 +787,10 @@ def test_dictation_follows_the_browser_language_and_ends_with_the_message(app):
         page.evaluate("heard.say('merhaba dünya')")
         assert until(lambda: rows(page) == ["merhaba", "re: merhaba"])
         assert page.input_value("#input") == ""
+        # "Microphone access was denied." didn't say what to do about it.
+        page.evaluate("heard.onerror({error: 'not-allowed'})")
+        said = page.locator("#appToast.show")
+        sync_api.expect(said).to_contain_text("You can allow it in your browser")
         browser.close()
 
 
@@ -611,3 +847,47 @@ def test_a_refused_message_is_not_lost_with_the_page(page, app):
     page.click(".note-row.err button:has-text('Reload')")
     page.wait_for_selector("#input:enabled")
     assert until(lambda: page.input_value("#input") == "Is it still raining?")
+
+
+def test_a_link_from_another_program_lands_in_the_message(page) -> None:
+    """Dropped beside the box, it opened in a new tab; a piece of text was gone."""
+    from_outside = page.context.new_cdp_session(page)
+
+    def drop(where: str, *kinds: str, text: str) -> None:
+        box = page.locator(where).bounding_box()
+        point = {"x": box["x"] + box["width"] / 2, "y": box["y"] + box["height"] / 3}
+        data = {"items": [{"mimeType": k, "data": text} for k in kinds], "dragOperationsMask": 1}
+        for step in ("dragEnter", "dragOver", "drop"):
+            from_outside.send("Input.dispatchDragEvent", {"type": step, **point, "data": data})
+
+    page.fill("#input", "What is on")
+    drop("#log", "text/uri-list", "text/plain", text="https://news.test/lion")
+    assert page.input_value("#input") == "What is on https://news.test/lion"
+    page.keyboard.press("Control+z")
+    assert page.input_value("#input") == "What is on"
+    drop("#log", "text/plain", text="this page?")
+    assert page.input_value("#input") == "What is on this page?"
+    assert len(page.context.pages) == 1
+
+
+PASTE = """([html, text, name]) => {
+  const what = new DataTransfer();
+  if (html) what.setData('text/html', html);
+  if (text) what.setData('text/plain', text);
+  what.items.add(new File([new Uint8Array([137, 80, 78, 71])], name, {type: 'image/png'}));
+  const event = new ClipboardEvent('paste', {clipboardData: what, bubbles: true, cancelable: true});
+  document.querySelector('#input').dispatchEvent(event);
+  return event.defaultPrevented; // or else the browser puts the words in
+}"""
+
+
+def test_a_table_from_excel_is_pasted_as_its_words(page) -> None:
+    """Excel and Word put a picture of what was copied beside its words. The picture was taken, which
+    most models on a computer of one's own can't see."""
+    cells = ["<table><tr><td>Rent</td><td>900</td></tr></table>", "Rent\t900", "image.png"]
+    assert page.evaluate(PASTE, cells) is False
+    assert page.query_selector(".attach-chip") is None
+    # A picture copied from a page brings its address and no words, and a file its name.
+    assert page.evaluate(PASTE, ['<img src="https://example.com/cat.png">', "", "image.png"])
+    assert page.evaluate(PASTE, ["", "cat.png", "cat.png"])
+    until(lambda: len(page.query_selector_all("#attachBar .attach-chip")) == 2)

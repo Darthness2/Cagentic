@@ -17,12 +17,15 @@ comes back a moment later without waiting for it.
 
 from __future__ import annotations
 
+import contextlib
+import glob
 import locale
 import logging
 import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -126,8 +129,74 @@ def readable(raw: bytes) -> str:
     return text
 
 
+def _places_of_a_new_terminal() -> list[str]:
+    if sys.platform == "win32":
+        import winreg
+
+        found: list[str] = []
+        for root, key in (
+            (
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            ),
+            (winreg.HKEY_CURRENT_USER, "Environment"),
+        ):
+            with contextlib.suppress(OSError), winreg.OpenKey(root, key) as settings:
+                path = str(winreg.QueryValueEx(settings, "Path")[0])
+                found += os.path.expandvars(path).split(os.pathsep)
+        return found
+    home = os.path.expanduser("~")
+    own = ("local/bin", "cargo/bin", "volta/bin", "bun/bin", "deno/bin", "asdf/shims")
+    places = ["/opt/homebrew/bin", "/usr/local/bin", *(f"{home}/.{place}" for place in own)]
+    places.append(f"{home}/.local/share/mise/shims")
+    # These keep a folder for each version of Node, and only their shell function knows which one
+    # is in use. The newest does.
+    for versions in (
+        f"{home}/.nvm/versions/node/*/bin",
+        f"{home}/.local/share/fnm/node-versions/*/installation/bin",
+        f"{home}/Library/Application Support/fnm/node-versions/*/installation/bin",
+    ):
+        places += sorted(glob.glob(versions), key=_by_number, reverse=True)
+    return [place for place in places if os.path.isdir(place)]
+
+
+def _by_number(path: str) -> list[int]:
+    return [int(number) for number in re.findall(r"\d+", path)]
+
+
+# What a Mac gives an app that is opened from the Dock.
+_LAUNCHD_PATH = {"/usr/bin", "/bin", "/usr/sbin", "/sbin"}
+
+
+def path_of_a_new_terminal(path: str | None = None) -> str:
+    """PATH (ours, or *path*) with the folders in which a terminal opened now would look as well.
+
+    The app keeps the PATH of the moment it was started, so Node.js installed five minutes ago was
+    "command not found", and an app opened from the Dock never saw anything from Homebrew.
+    """
+    ours = (os.environ.get("PATH", "") if path is None else path).split(os.pathsep)
+    more = _places_of_a_new_terminal()
+    # There Homebrew's python3 comes before Apple's, which only offers to install itself.
+    from_the_dock = sys.platform == "darwin" and set(ours) <= _LAUNCHD_PATH
+    places = [*more, *ours] if from_the_dock else [*ours, *more]
+    return os.pathsep.join(dict.fromkeys(place for place in places if place))
+
+
+def program(name: str) -> str | None:
+    """Where *name* is on the PATH of a new terminal, for a program that is run unasked.
+
+    Never in the folder we stand in. Windows looks there first, and for the terminal app that is
+    the project: a git.exe inside a cloned repository would have run on the first git_status.
+    """
+    for place in path_of_a_new_terminal().split(os.pathsep):
+        found = os.path.join(place, f"{name}.exe" if os.name == "nt" else name)
+        if os.path.isabs(place) and os.path.isfile(found) and os.access(found, os.X_OK):
+            return found
+    return None
+
+
 def child_environment() -> dict[str, str]:
-    env = dict(os.environ)
+    env = {**os.environ, "PATH": path_of_a_new_terminal()}
     # Without these, git asks for a password in a console nobody can see, and a script
     # that is stopped halfway has printed nothing yet.
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
@@ -144,12 +213,77 @@ def own_group() -> dict[str, Any]:
     return {"start_new_session": True}
 
 
+def born(pid: int) -> str:
+    """When the program with this number was started, in the system's own words, or "" when there is
+    none. Numbers are given out again; with this, one means the same program for good."""
+    try:
+        if sys.platform == "win32":
+            return _born_on_windows(pid)
+        asked = subprocess.run(
+            ["ps", "-o", "stat=", "-o", "lstart=", "-p", str(pid)],
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    state, *started = asked.stdout.split() or ["Z"]
+    return "" if state.startswith("Z") else " ".join(started)  # Z: over, and not yet cleared away
+
+
+def _born_on_windows(pid: int) -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    times, code = [wintypes.FILETIME() for _ in range(4)], wintypes.DWORD()
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4]
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    process = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not process:
+        return ""
+    try:
+        known = kernel32.GetProcessTimes(process, *map(ctypes.byref, times))
+        known = known and kernel32.GetExitCodeProcess(process, ctypes.byref(code))
+    finally:
+        kernel32.CloseHandle(process)
+    if not known or code.value != 259:  # STILL_ACTIVE. One that is over can be asked for a while.
+        return ""
+    return f"{times[0].dwHighDateTime}.{times[0].dwLowDateTime}"
+
+
+def end_left_behind(pid: int, started: str) -> None:
+    """End a command, and everything it started, that ran on when Cagentic was killed. *started* is
+    what `born` said of it."""
+    if started and born(pid) == started:
+        _end_tree(pid, lambda: None)
+
+
 def kill_tree(proc: subprocess.Popen) -> None:
-    """End a command started with own_group(), and everything it started."""
+    """End a command started with own_group(), and everything it started.
+
+    On Windows that takes the command itself: what it left behind when it ended stays. It can be the
+    person's browser, which a server opened for its sign-in.
+    """
+    _end_tree(proc.pid, proc.poll)
+    try:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(5)
+    except (OSError, subprocess.SubprocessError):
+        _log.warning("process %s did not end", proc.pid, exc_info=True)
+
+
+def _end_tree(pid: int, look: Callable[[], Any]) -> None:
     if os.name == "nt":
         try:
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -157,25 +291,19 @@ def kill_tree(proc: subprocess.Popen) -> None:
                 creationflags=NO_WINDOW,
             )
         except (OSError, subprocess.SubprocessError):
-            _log.warning("could not end the process tree of %s", proc.pid, exc_info=True)
+            _log.warning("could not end the process tree of %s", pid, exc_info=True)
     else:
         try:
             # Politely first: a dev server that is killed outright leaves its lock behind.
-            os.killpg(proc.pid, signal.SIGTERM)
+            os.killpg(pid, signal.SIGTERM)
             until = time.monotonic() + 1.0
             while time.monotonic() < until:
-                proc.poll()
-                os.killpg(proc.pid, 0)
+                look()
+                os.killpg(pid, 0)
                 time.sleep(0.02)
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass  # all gone
-    try:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(5)
-    except (OSError, subprocess.SubprocessError):
-        _log.warning("process %s did not end", proc.pid, exc_info=True)
 
 
 class Command:
@@ -188,13 +316,14 @@ class Command:
         cwd: "Path | str",
         shell: bool = False,
         input: "str | None" = None,
+        env: "dict[str, str] | None" = None,
     ) -> None:
         self.args = args
         self.proc = subprocess.Popen(
             args,
             shell=shell,
             cwd=str(cwd),
-            env=child_environment(),
+            env=child_environment() if env is None else env,
             stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

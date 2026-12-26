@@ -8,6 +8,7 @@ UTF-16 file, which is what `>` writes in Windows PowerShell, read as noise.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ import pytest
 from cagentic import text_files
 from cagentic.cli import _revert_edits
 from cagentic.coding_tools import t_multi_edit
+from cagentic.engine import process_user_input
 from cagentic.state import AppState
 from cagentic.tools import (
     ToolContext,
@@ -228,3 +230,18 @@ def test_a_long_pdf_can_be_read_to_its_last_page(ctx):
             break
         start = int(part.rpartition("start_line=")[2].strip(".]"))
     assert all(f"This is page {n}\n" in seen for n in range(1, 91))
+
+
+def test_a_long_document_says_how_to_read_on_from_where_it_stops(ctx):
+    """The header said "1105 lines total" about the first 24 of 120 pages."""
+    pytest.importorskip("pypdf")
+    (ctx.root / "book.pdf").write_bytes(_pdf(90))
+    (ctx.root / "notes.txt").write_text("one\ntwo\n", "utf-8")
+    sent = process_user_input("@book.pdf @notes.txt", workspace=ctx.root, home=ctx.root)["content"]
+    assert "(2 lines total)" in sent
+    said = re.search(r"the first (\d+) lines, read_file shows more from start_line=(\d+)", sent)
+    last, start = int(said[1]), int(said[2])
+    page = int(re.findall(r"This is page (\d+)\n", sent)[-1])
+    assert start == last + 1 and 1 < page < 90
+    rest = t_read_file({"path": "book.pdf", "start_line": start}, ctx).split("\n")
+    assert rest[1] == f"{start:>5}  [page {page + 1} of 90]"

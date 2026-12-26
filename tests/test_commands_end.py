@@ -89,6 +89,35 @@ def test_a_command_runs_once(tmp_path: Path, session: str, ending: str) -> None:
 
 @POSIX
 @both_ways
+def test_a_program_installed_after_the_app_was_opened_is_found(
+    tmp_path: Path, session: str, monkeypatch
+) -> None:
+    """The app keeps the PATH it was started with, and from the Dock of a Mac it gets one without
+    Homebrew: "node: command not found", for a program that every terminal had."""
+    tool = tmp_path / "new" / "my-node"
+    tool.parent.mkdir()
+    tool.write_text("#!/bin/sh\necho v24\n")
+    tool.chmod(0o755)
+    monkeypatch.setattr(processes, "_places_of_a_new_terminal", lambda: [str(tool.parent)])
+    result, _ = _run(_context(tmp_path, session), "my-node")
+    assert "v24" in result
+
+
+def test_homebrew_goes_before_apples_own_programs_as_in_a_terminal(monkeypatch) -> None:
+    def looked_in(path: list[str]) -> list[str]:
+        return processes.path_of_a_new_terminal(os.pathsep.join(path)).split(os.pathsep)
+
+    monkeypatch.setattr(processes, "_places_of_a_new_terminal", lambda: ["/opt/homebrew/bin"])
+    monkeypatch.setattr(processes.sys, "platform", "darwin")
+    from_the_dock = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    assert looked_in(from_the_dock) == ["/opt/homebrew/bin", *from_the_dock]
+    # Whoever opens it from a terminal has said themselves what comes first.
+    own = ["/my/python/bin", *from_the_dock]
+    assert looked_in(own) == [*own, "/opt/homebrew/bin"]
+
+
+@POSIX
+@both_ways
 def test_what_was_printed_before_the_time_out_is_kept(tmp_path: Path, session: str) -> None:
     result, _took = _run(
         _context(tmp_path, session), "echo listening on 3000; sleep 30 & echo $! > pid; wait",
@@ -266,7 +295,7 @@ def test_nothing_started_in_the_background_outlives_the_app(tmp_path: Path) -> N
     _until(ctx, _job(ctx, "echo $$ > pid; echo ready on $((3000 + 1)); sleep 60"), "on 3001")
     ctx.background.close()
     assert _gone(int((tmp_path / "pid").read_text()))
-    assert [job.status for job in ctx.background.list()] == ["cancelled"], "still in the list"
+    assert [job.status for job in ctx.background.list()] == ["closed"], "still in the list"
 
 
 @POSIX

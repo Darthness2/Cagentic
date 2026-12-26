@@ -12,34 +12,29 @@ _CSS = (_ASSETS / "app.css").read_text(encoding="utf-8")
 _JS = (_ASSETS / "app.js").read_text(encoding="utf-8")
 
 
-def test_rich_outputs_use_a_responsive_accessible_workspace() -> None:
-    assert '<aside id="workspacePane"' in _HTML
-    assert 'aria-labelledby="workspaceTitle"' in _HTML
-    assert "body.workspace-open #app" in _CSS
-    assert "@media (max-width: 767px)" in _CSS
-    assert "workspaceOverlay" in _JS
-    assert "app.inert=dialogOpen||drawerOpen||workspaceOverlay" in _JS
-    assert "ownedFocus=win.contains(document.activeElement)" in _JS
-    assert "visible.length>0&&!(mobileSheet&&state.busy)" in _JS
-    assert "pane.setAttribute('role',mobileSheet?'dialog':'region')" in _JS
+def test_nothing_opens_beside_the_chat() -> None:
+    """A chart took a third of the window for itself. Cards stand in the reply (test_transcript.py)."""
+    for part in (_HTML, _CSS, _JS):
+        for gone in ("workspacePane", "workspace-open", "restorePill", "windowLayer", "hud-win"):
+            assert gone not in part, gone
 
 
 def test_compact_header_menu_exposes_state_and_keyboard_navigation() -> None:
     assert 'id="headerMenu" role="menu"' in _HTML
     # The theme row left this menu in the Dec 2026 review (it cycled the theme blindly and
-    # belonged to Settings); the menu's one stateful row is now read-aloud.
+    # belonged to Settings); the menu's one stateful row is now read-aloud, with a tick.
     assert 'id="themeState"' not in _HTML
-    assert 'id="voiceOutState"' in _HTML
+    assert 'id="voiceOutBtn" type="button" role="menuitemcheckbox" aria-checked="false"' in _HTML
     assert "e.key==='ArrowDown'||e.key==='ArrowUp'" in _JS
     assert "closeHeaderMenu(true)" in _JS
 
 
 def test_connection_and_settings_failures_are_visible() -> None:
-    assert 'id="gatewayStatusText">Connecting' in _HTML
+    assert 'id="gatewayStatusText">Starting' in _HTML
     assert 'id="settingsStatus"' in _HTML
     assert "setConnectionState('offline'" in _JS
-    assert "showBootState('error')" in _JS
-    assert "Settings could not be saved" in _JS
+    assert "showBootState('error',e)" in _JS
+    assert "Couldn’t save your settings" in _JS
 
 
 def test_streaming_markdown_is_painted_on_a_timer_not_per_delta() -> None:
@@ -76,12 +71,14 @@ def test_user_facing_messages_hide_internal_upload_paths() -> None:
 
 
 def test_streams_require_a_terminal_event_and_keep_handler_failures_visible() -> None:
-    assert "if(!ended) throw new Error('Response stream ended before completion.')" in _JS
+    # Without its last event a reply isn't over: the page asks for the rest of it.
+    assert "if(chunk.done) throw new Error('The connection was cut.')" in _JS
+    assert "if(event.kind==='end'){" in _JS
     assert "onEvent(event);" in _JS
     assert "try{onEvent" not in _JS
     # Only a step that starts over drops what it had shown; other warnings leave the reply alone.
     assert "if(d.restart){ live.retrying=true;" in _JS
-    assert "return {hadError,errorText,refused}" in _JS
+    assert "out={ok:true,errorText:'',refused:false,undone:false}" in _JS
 
 
 def test_boot_gates_conversation_actions_and_restores_unsent_drafts() -> None:
@@ -91,22 +88,26 @@ def test_boot_gates_conversation_actions_and_restores_unsent_drafts() -> None:
     assert "if(state.busy||!state.bootReady) return;" in _JS
     assert "if(!state.bootReady) return;" in _JS
     assert "restoreComposerDraft(text,presentation)" in _JS
-    assert "Your draft was restored" in _JS
+    assert "Couldn’t send your message. " in _JS
 
 
-def test_new_chat_is_serialized_and_stops_an_active_turn_first() -> None:
+def test_new_chat_is_serialized_and_stops_nothing() -> None:
     assert "creatingChat: false" in _JS
     assert "if(!state.bootReady||state.creatingChat) return" in _JS
-    assert "await abortGeneration({announce:false,refresh:false})" in _JS
-    assert "e&&e.status===409" in _JS
+    # It ended the reply in the chat that was open, and waited for that.
+    for opens in ("newChat()", "loadChat(id", "deleteChat(id)", "setCurrent(cur)"):
+        body = _JS[_JS.index(f"function {opens}") :]
+        assert "abort" not in body[: body.index("\n}\n")]
 
 
 def test_rejected_busy_send_restores_the_draft_and_optimistic_bubble() -> None:
     send = _JS[_JS.index("async function send(") : _JS.index("// ---- ATTACHMENTS")]
-    assert "const conflict=!!res&&res.status===409" in send
+    assert "no=await res.json()" in send
     assert "removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation)" in send
-    assert "Your message was not sent and your draft was restored" in send
-    assert "if(outcome.hadError)" in send
+    assert "Couldn’t send your message. " in send
+    # Another window's reply is what it has to wait for: then it waits above the box.
+    assert "if(no.code==='busy'" in send
+    assert "if(outcome.refused)" in send
     assert "await reconcileCurrent" in send
 
 
@@ -141,8 +142,9 @@ def test_composer_accepts_the_next_draft_while_a_response_streams() -> None:
 def test_tool_activity_is_nested_inside_the_assistant_response() -> None:
     assistant = _JS[_JS.index("function addAssistant") : _JS.index("function wireReplyActions")]
     assert 'class="assistant-content"' in assistant
-    assert 'class="tool-activity hidden"' in assistant
-    assert "ensureLiveAssistant().querySelector('.tool-activity')" in _JS
+    # Its steps stand between the texts they happened between (tests/e2e/test_transcript.py).
+    here = _JS[_JS.index("function activityHere") : _JS.index("// A long path is cut")]
+    assert "box.className='tool-activity hidden'" in here and "return addPart(box)" in here
     assert "function syncToolActivity" in _JS
     sync = _JS[_JS.index("function syncToolActivity") : _JS.index("function addToolRow")]
     assert ".open=pending" not in sync
@@ -187,7 +189,7 @@ def test_touch_layouts_keep_controls_at_least_44_pixels() -> None:
         part.split("\n}\n", 1)[0] for part in _CSS.split("@media (pointer: coarse) {")[1:]
     )
     assert ".icon-btn" in coarse
-    assert ".hud-win-close" in coarse
+    assert ".pn-copy" in coarse
     assert "min-width: 44px; min-height: 44px" in coarse
     assert "--row-h: 44px" in coarse  # chats, projects and their headings
     # A narrow window is not a finger: the smallest one showed the fewest, tallest rows.
@@ -205,3 +207,11 @@ def test_explicit_themes_control_native_widgets_and_danger_contrast() -> None:
 def test_no_fractional_or_integer_font_size_is_below_twelve_pixels() -> None:
     sizes = [float(value) for value in re.findall(r"font(?:-size)?:\s*([\d.]+)px", _CSS)]
     assert all(size >= 12 for size in sizes), sizes
+
+
+def test_no_function_of_the_page_is_there_twice() -> None:
+    # The later one wins without a word: two branches each brought an `openCard`, and no chart was
+    # drawn any more.
+    names = re.findall(r"^(?:async )?function\*? ([\w$]+)", _JS, re.M)
+    assert len(names) > 500
+    assert {name for name in names if names.count(name) > 1} == set()

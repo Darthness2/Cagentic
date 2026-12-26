@@ -15,14 +15,17 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import textwrap
 import uuid
-from typing import Any
+from typing import Any, Callable
 
+from .tasks import OPEN, status_of
 from .tools import (
     _EDIT_NOT_FOUND,
     PathEscapeError,
     ToolContext,
     ToolError,
+    _as_tag_list,
     _blocked,
     _find_file,
     _loose_note,
@@ -33,10 +36,14 @@ from .tools import (
     _resolve_contained,
     _restore_eol,
     _stale_file_error,
+    _task_items,
     _truncate,
+    _which,
     _write_text_raw,
     apply_change,
     folder_to_open,
+    job_meant,
+    job_told,
 )
 
 # ============================================================================
@@ -667,45 +674,52 @@ def t_agent_call(args: dict, ctx: ToolContext) -> str:
     engine = getattr(ctx, "engine", None)
     if engine is None:
         return "ERROR: engine not available for sub-agent"
-    from .subagent import fork_subagent
-
-    prompt = args["prompt"]
-    model = args.get("model")
     try:
         groups = _requested_groups(args)
     except UnknownToolGroup as exc:
         return f"ERROR: {exc}"
+    from .subagent import why_no_helper
 
-    # What the child did, not just what it concluded. A sub-agent used to report
-    # a paragraph of prose with no way to tell whether it had read the right
-    # files, run anything, or simply made the answer up.
-    trace: list[str] = []
+    if why := why_no_helper(engine.state, groups):
+        return f"ERROR: {why}"
+    # It ran on to its own end after Stop, and the chat took no message until then.
+    stopping = getattr(engine, "stopping", None)
+    return _helper_result(engine, args, groups, ctx.progress or (lambda _: None), stopping)
 
-    def _watch(kind: str, data: dict) -> None:
-        if kind != "tool_call":
-            return
-        summary = str(data.get("summary") or "").strip()
-        label = str(data.get("label") or data.get("name") or "").strip()
-        trace.append(f"  {label}  {summary}".rstrip())
+
+def _helper_result(
+    engine, args: dict, groups: set[str] | None, say: Callable[[str], None], stop_asked=None
+) -> str:
+    """Have a helper do the job, and what its chat reads about it. *say* hears of every step.
+
+    What the child did, not just what it concluded. A sub-agent used to report
+    a paragraph of prose with no way to tell whether it had read the right
+    files, run anything, or simply made the answer up.
+    """
+    from .subagent import Trace, fork_subagent
+
+    trace = Trace()
+
+    def follow(kind: str, data: dict) -> None:
+        before = trace.now
+        trace.note(kind, data)
+        if trace.now != before:
+            say(textwrap.shorten(trace.now, 100, placeholder="\u2026"))
 
     answer = fork_subagent(
         engine,
-        prompt,
-        model=model,
+        args["prompt"],
+        model=args.get("model"),
         title=args.get("title", "subagent"),
         tool_groups=groups,
-        on_event=_watch,
-        # It ran on to its own end after Stop, and the chat took no message until then.
-        stop_asked=getattr(engine, "stopping", None),
+        on_event=follow,
+        stop_asked=stop_asked,
     )
-    parts = [f"[sub-agent answer]\n{answer}"]
-    if trace:
-        shown = trace[:20]
-        more = len(trace) - len(shown)
-        parts.append(
-            "\n[what it did]\n" + "\n".join(shown) + (f"\n  … {more} more" if more > 0 else "")
-        )
-    return _truncate("\n".join(parts))
+    if not answer.startswith("ERROR: "):
+        # A line of its own, because an answer can begin in any way, also with "ERROR".
+        answer = f"OK: the helper's answer:\n{answer}"
+    did = str(trace)
+    return _truncate(answer) + (f"\n\n{did}" if did else "")
 
 
 def t_agent_call_async(args: dict, ctx: ToolContext) -> str:
@@ -713,20 +727,26 @@ def t_agent_call_async(args: dict, ctx: ToolContext) -> str:
     bg = getattr(ctx, "background", None)
     if engine is None or bg is None:
         return "ERROR: engine/background not available"
-    from .subagent import fork_subagent
+    from .engine import _summarize_args
+    from .subagent import why_no_helper
 
-    prompt = args["prompt"]
-    model = args.get("model")
     try:
         groups = _requested_groups(args)
     except UnknownToolGroup as exc:
         return f"ERROR: {exc}"
+    if why := why_no_helper(engine.state, groups):
+        return f"ERROR: {why}"
 
-    def _run(p):
-        return fork_subagent(engine, p, model=model, tool_groups=groups)
-
-    job_id = bg.submit_dream(prompt, _run, chat=getattr(engine, "session_id", None) or "")
-    return f"OK: dream {job_id} dispatched (will surface on completion)"
+    job_id = bg.submit_dream(
+        args["prompt"],
+        lambda job: _helper_result(engine, args, groups, job.say),
+        chat=getattr(engine, "session_id", None) or "",
+        title=_summarize_args("agent_call_async", args),
+    )
+    return (
+        f"OK: a helper has started on it in the background ({job_id}). Its answer comes to this "
+        "chat by itself when it is done, and the user sees it here too. Don't wait for it."
+    )
 
 
 # ============================================================================
@@ -738,52 +758,111 @@ def _task_graph(ctx: ToolContext):
     return getattr(ctx, "tasks", None)
 
 
+def _task_details(args: dict, tg: Any) -> tuple[dict, str]:
+    """What a call says about a task besides its title, or what is wrong with it."""
+    details: dict[str, Any] = {
+        key: args[key].strip()
+        for key in ("description", "result", "worktree")
+        if isinstance(args.get(key), str)
+    }
+    if said := args.get("status"):
+        details["status"] = status_of(said)
+        if not details["status"]:
+            states = "pending, active, done, blocked, failed, cancelled"
+            return {}, f"ERROR: status is one of {states}, and not '{said}'"
+    after = []
+    for dep in args.get("deps") or []:
+        # By its title as well. One that isn't there was kept, and nothing ever came after it.
+        found, problem = _which("task", {"id": dep}, _task_items(tg)) if dep else ("", "")
+        if problem:
+            return {}, problem
+        after += [found] if found else []
+    if after or args.get("deps") == []:
+        details["deps"] = after
+    return details, ""
+
+
 def t_task_create(args: dict, ctx: ToolContext) -> str:
     tg = _task_graph(ctx)
     if tg is None:
         return "ERROR: task graph not available"
-    task = tg.create(
-        title=args["title"],
-        description=args.get("description", ""),
-        deps=args.get("deps") or [],
-        parent_id=args.get("parent_id"),
-        worktree=args.get("worktree"),
+    title = " ".join(str(args.get("title") or "").split())
+    if not title:
+        return "ERROR: missing argument 'title': what there is to do"
+    details, problem = _task_details(args, tg)
+    if problem:
+        return problem
+    parent = _which("task", {"id": args.get("parent_id")}, _task_items(tg))[0] or None
+    # Asked a second time, or after the first answer was lost: one task, not two.
+    again = next(
+        (
+            t
+            for t in tg.list()
+            if t.status in OPEN and t.parent_id == parent and t.title.casefold() == title.casefold()
+        ),
+        None,
     )
-    return f"OK: created {task.id}  {task.short()}"
+    if again:
+        tg.update(again.id, **details)
+        return f"OK: created {again.id}  {title}  (it was on the list already)"
+    task = tg.create(
+        title=title,
+        description=details.pop("description", ""),
+        deps=details.pop("deps", []),
+        parent_id=parent,
+        worktree=details.pop("worktree", "") or None,
+    )
+    if details:  # it has begun already, or is over
+        task = tg.update(task.id, **details)
+    return f"OK: created {task.short(about=False)}"
 
 
 def t_task_update(args: dict, ctx: ToolContext) -> str:
     tg = _task_graph(ctx)
     if tg is None:
         return "ERROR: task graph not available"
-    tid = args["id"]
-    changes = {k: v for k, v in args.items() if k != "id"}
-    task = tg.update(tid, **changes)
-    if not task:
-        return f"ERROR: no task with id {tid}"
-    return f"OK: updated {task.short()}"
+    tid, problem = _which("task", args, _task_items(tg))
+    changes, wrong = _task_details(args, tg)
+    if problem or wrong:
+        return problem or wrong
+    # Without an id, the title is what says which one it is.
+    if args.get("id") and str(args.get("title") or "").strip():
+        changes["title"] = " ".join(str(args["title"]).split())
+    if not changes:
+        return "ERROR: nothing to change: give a status, title, description, result or deps"
+    changed = tg.update(tid, **changes)
+    if not changed:
+        return f"ERROR: no task {tid}"
+    return f"OK: {changed.short(about=False)}"
 
 
 def t_task_delete(args: dict, ctx: ToolContext) -> str:
     tg = _task_graph(ctx)
     if tg is None:
         return "ERROR: task graph not available"
-    return "OK: deleted" if tg.delete(args["id"]) else f"ERROR: no task {args['id']}"
+    tid, problem = _which("task", args, _task_items(tg))
+    task = tg.get(tid)
+    if not task or not tg.delete(tid):
+        return problem or f"ERROR: no task {tid}"
+    return f"OK: deleted: {task.title}"
 
 
 def t_task_stop(args: dict, ctx: ToolContext) -> str:
     """End a background job, or mark a task cancelled."""
-    bg = getattr(ctx, "background", None)
-    tid = args["id"]
-    if bg is not None and (job := bg.stop(tid)) is not None:
+    job, problem = job_meant(args, ctx)
+    if job is not None:
+        bg: Any = ctx.background
+        was_running = job.status == "running"
+        job = bg.stop(job.id)
         if job.status == "running":
-            return f"ERROR: {tid} is still running: it did not end when asked to"
-        return f"OK: {tid} is not running any more (it {job.status})\n{job.result}".rstrip()
+            return f"ERROR: {job.id} is still running: it did not end when asked to"
+        return job_told(job, "stopped" if was_running else "")
     tg = _task_graph(ctx)
-    if tg is not None:
-        if tg.update(tid, status="cancelled"):
-            return f"OK: task {tid} marked cancelled"
-    return f"ERROR: no task/job with id {tid}"
+    tid, no_task = _which("task", args, _task_items(tg)) if tg else ("", "")
+    task = tg.update(tid, status="cancelled") if tid else None
+    if task:
+        return f"OK: {task.id}  {task.title}  (cancelled)"
+    return f"{problem}\n{no_task.removeprefix('ERROR: ')}".rstrip()
 
 
 def t_brief(args: dict, ctx: ToolContext) -> str:
@@ -818,13 +897,34 @@ def _teams(ctx: ToolContext):
     return getattr(ctx, "teams", None)
 
 
+def _team_named(args: dict, reg: Any) -> str:
+    """The team a call is about. With a single one there is nothing to choose."""
+    teams = reg.list_teams()
+    if not args.get("team") and len(teams) == 1:
+        return teams[0]
+    if not args.get("team"):
+        raise ToolError("missing argument 'team'. There is: " + (", ".join(teams) or "none yet"))
+    asked = str(args["team"]).strip()
+    return next((team for team in teams if team.casefold() == asked.casefold()), asked)
+
+
+def _teammate_meant(args: dict, reg: Any, key: str = "name") -> tuple[Any, str]:
+    """The teammate a call is about, or what to say."""
+    team = _team_named(args, reg)
+    if not args.get(key):
+        raise ToolError(f"missing argument '{key}': the name of the teammate")
+    tm = reg.get_teammate(team, str(args[key]))
+    there = ", ".join(m.name for m in reg.list_teammates(team)) or "nobody"
+    return tm, "" if tm else f"ERROR: no teammate {args[key]} on {team}. There is: {there}"
+
+
 def t_team_create(args: dict, ctx: ToolContext) -> str:
     reg = _teams(ctx)
     if reg is None:
         return "ERROR: team registry not available"
     name = args["name"]
     reg.create_team(name)
-    return f"OK: team '{name}' ready at {reg.root / name}"
+    return f"OK: {name} is there\n[teammate_create adds somebody to it]"
 
 
 def t_team_delete(args: dict, ctx: ToolContext) -> str:
@@ -857,24 +957,25 @@ def t_teammate_create(args: dict, ctx: ToolContext) -> str:
     reg = _teams(ctx)
     if reg is None:
         return "ERROR: team registry not available"
-    tm = reg.add_teammate(
-        team=args["team"],
-        name=args["name"],
-        role=args.get("role", ""),
-        skills=args.get("skills") or [],
-    )
-    return f"OK: created teammate {tm.short()}"
+    team, name = _team_named(args, reg), str(args["name"]).strip()
+    role, skills = str(args.get("role") or "").strip(), _as_tag_list(args.get("skills"))
+    if tm := reg.get_teammate(team, name):
+        # Added a second time there were two of that name, and mail went to either.
+        tm.role, tm.skills = role or tm.role, skills or tm.skills
+        reg.update_teammate(tm)
+        return f"OK: {tm.name}  (was on the team {tm.team} already)"
+    reg.add_teammate(team, name, role, skills)
+    return f"OK: {name} is on the team {team} now"
 
 
 def t_teammate_delete(args: dict, ctx: ToolContext) -> str:
     reg = _teams(ctx)
     if reg is None:
         return "ERROR: team registry not available"
-    return (
-        "OK: deleted"
-        if reg.delete_teammate(args["team"], args["name"])
-        else f"ERROR: no teammate {args['name']} on {args['team']}"
-    )
+    tm, problem = _teammate_meant(args, reg)
+    if tm is None or not reg.delete_teammate(tm.team, tm.id):
+        return problem or f"ERROR: {args['name']} could not be removed"
+    return f"OK: {tm.name} is not on the team {tm.team} any more"
 
 
 def t_teammate_list(args: dict, ctx: ToolContext) -> str:
@@ -892,74 +993,84 @@ def t_send_message(args: dict, ctx: ToolContext) -> str:
     reg = _teams(ctx)
     if reg is None:
         return "ERROR: team registry not available"
-    team = args["team"]
-    to = args["to"]
-    sender = args.get("from", "lead")
-    content = args["content"]
-    kind = args.get("kind", "msg")
-    tm = reg.deliver(team, to, sender, content, kind=kind)
+    content = str(args.get("content") or "").strip()
+    if not content:
+        return "ERROR: missing argument 'content': what to tell the teammate"
+    tm, problem = _teammate_meant(args, reg, "to")
     if tm is None:
-        return f"ERROR: no teammate {to} on team {team}"
-    return f"OK: delivered to {team}/{tm.name}  (inbox now {len(tm.mailbox)})"
+        return problem
+    kind = args.get("kind") or "msg"
+    reg.deliver(tm.team, tm.id, args.get("from") or "lead", content, kind=kind)
+    return (
+        f"OK: {tm.name} has it\n"
+        "[Nobody reads it by itself: coordinator_run has the team work, and brings the answer.]"
+    )
 
 
 def t_inbox(args: dict, ctx: ToolContext) -> str:
     reg = _teams(ctx)
     if reg is None:
         return "ERROR: team registry not available"
-    tm = reg.get_teammate(args["team"], args["name"])
-    if not tm:
-        return f"ERROR: no teammate {args['name']} on {args['team']}"
+    tm, problem = _teammate_meant(args, reg)
+    if tm is None:
+        return problem
     if not tm.mailbox:
         return f"{tm.team}/{tm.name}: inbox empty"
     out = [f"{tm.team}/{tm.name}: {len(tm.mailbox)} message(s)"]
     for i, m in enumerate(tm.mailbox, 1):
-        head = (m.get("content") or "").splitlines()[0][:160]
+        head = (str(m.get("content") or "").splitlines() or [""])[0][:160]
         out.append(f"  {i}. [{m.get('kind', 'msg')}] from {m.get('from', '?')}: {head}")
     return "\n".join(out)
 
 
-def t_coordinator_tick(args: dict, ctx: ToolContext) -> str:
-    engine = getattr(ctx, "engine", None)
-    if engine is None:
+def _team_works(args: dict, ctx: ToolContext, rounds: int, most: int) -> str:
+    """Have the teammates answer their mail, and pass on what they say.
+
+    Of an answer only the first line came back, and of several rounds none: the team had worked,
+    and the chat never heard what it had found.
+    """
+    engine, reg = getattr(ctx, "engine", None), _teams(ctx)
+    if engine is None or reg is None:
         return "ERROR: engine not available"
     from .coordinator import tick as _coordinator_tick
 
-    results = _coordinator_tick(
-        engine,
-        team=args.get("team"),
-        auto_claim=bool(args.get("auto_claim", False)),
-        max_per_teammate=int(args.get("max_per_teammate", 1)),
-    )
+    team = _team_named(args, reg) if args.get("team") else None
+    stopping = getattr(engine, "stopping", None)
+    results: list[Any] = []
+    for _ in range(max(1, rounds)):
+        found = _coordinator_tick(
+            engine,
+            team=team,
+            # Only when it was asked for. The default took any open task there was, "Renew my
+            # passport" from another chat too, and ticked it off once somebody had answered.
+            auto_claim=bool(args.get("auto_claim", False)),
+            max_per_teammate=most,
+            say=ctx.progress or (lambda _: None),
+            stop_asked=stopping,
+        )
+        results += found
+        if not found or any(r.failed for r in found) or (stopping is not None and stopping()):
+            break
     if not results:
-        return "(no teammates with pending mail or claimable tasks)"
-    out = [f"processed {len(results)} teammate(s):"]
-    for r in results:
-        first = r.answer.splitlines()[0][:140] if r.answer else ""
-        claimed = f"  claimed={r.claimed_task_id}" if r.claimed_task_id else ""
-        out.append(f"  - {r.teammate}  inbox={r.inbox_count}{claimed}")
-        if first:
-            out.append(f"      → {first}")
-    return "\n".join(out)
+        return "(no mail for anybody: send_message gives a teammate something to do)"
+    if all(r.failed for r in results):
+        return "\n\n".join(dict.fromkeys(f"{r.answer} ({r.teammate})" for r in results))
+    who = list(dict.fromkeys(r.teammate.partition("/")[2] for r in results if not r.failed))
+    parts = [
+        f"{r.teammate}{' could not answer' if r.failed else ''}:\n"
+        f"{r.answer.removeprefix('ERROR: ')}" + (f"\n\n{r.did}" if r.did else "")
+        for r in results
+    ]
+    return _truncate(f"OK: {', '.join(who)} answered\n" + "\n\n".join(parts))
+
+
+def t_coordinator_tick(args: dict, ctx: ToolContext) -> str:
+    return _team_works(args, ctx, 1, int(args.get("max_per_teammate") or 1))
 
 
 def t_coordinator_run(args: dict, ctx: ToolContext) -> str:
     """Tick repeatedly until everyone is idle (or `max_rounds` reached)."""
-    engine = getattr(ctx, "engine", None)
-    if engine is None:
-        return "ERROR: engine not available"
-    from .coordinator import tick as _coordinator_tick
-
-    max_rounds = int(args.get("max_rounds", 5))
-    auto_claim = bool(args.get("auto_claim", True))
-    team = args.get("team")
-    rounds: list[str] = []
-    for r in range(1, max_rounds + 1):
-        results = _coordinator_tick(engine, team=team, auto_claim=auto_claim)
-        if not results:
-            break
-        rounds.append(f"round {r}: processed {len(results)} teammate(s)")
-    return "\n".join(rounds) if rounds else "(idle — nothing to do)"
+    return _team_works(args, ctx, int(args.get("max_rounds") or 5), 1)
 
 
 # ============================================================================
@@ -1120,32 +1231,30 @@ CODING_TOOL_SCHEMAS = [
         "function": {
             "name": "agent_call",
             "description": (
-                "Fork a sub-agent on a FRESH conversation to handle a focused subtask "
-                "(e.g. 'find every file that imports requests and summarize'). Returns "
-                "its answer plus a short trace of what it actually did. Inherits "
-                "workspace, tokens and every restriction you are under, but its "
-                "messages are isolated so the main context stays clean. Pass `tools` "
-                "to narrow what it may use; several read-only sub-agents issued "
-                "together run in parallel."
+                "Hand a helper a job that means reading a lot, and get its answer. It sees "
+                "nothing of this chat, so `prompt` says everything. It can look things up, but "
+                "not ask the user or change what needs their approval. Several that only use the "
+                "web work side by side."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string"},
-                    "model": {
+                    "prompt": {
                         "type": "string",
-                        "description": "Only when the user names one. Default: same as parent.",
+                        "description": "The whole job, with the paths, names and addresses it needs.",
                     },
-                    "title": {"type": "string"},
+                    "title": {
+                        "type": "string",
+                        "description": "The job in a few words, for the user.",
+                    },
                     "tools": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": (
-                            "Tool groups the sub-agent may use, e.g. ['files','web']. "
-                            "Default: whatever you have. Narrowing to groups whose tools are "
-                            "all read-only (web, interaction, widgets) also lets several run "
-                            "at once, since none of them can change anything."
-                        ),
+                        "description": "Only these kinds of tools, e.g. ['files', 'web'].",
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Only when the user names one.",
                     },
                 },
                 "required": ["prompt"],
@@ -1156,13 +1265,21 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "agent_call_async",
-            "description": "Like agent_call but runs in the background; result is auto-injected on completion. Useful for long research while you keep working.",
+            "description": (
+                "The same as agent_call, in the background: this chat goes on, the user is told "
+                "when it is done, and you get its answer with their next message. For when they "
+                "ask for that."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string"},
-                    "model": {"type": "string"},
+                    "title": {
+                        "type": "string",
+                        "description": "The job in a few words, for the user.",
+                    },
                     "tools": {"type": "array", "items": {"type": "string"}},
+                    "model": {"type": "string"},
                 },
                 "required": ["prompt"],
             },
@@ -1172,7 +1289,7 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "task_create",
-            "description": "Create a persistent task with status tracking and optional dependencies. Returns the new task id (e.g. t9f3e2c1).",
+            "description": "Note down a step of a longer project of yours, for other chats too. deps: the tasks that come first. What the user has to do goes to reminder_add.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1253,7 +1370,7 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "team_create",
-            "description": "Create a persistent team (a directory of long-lived teammate personas).",
+            "description": "Create a team: helpers that stay, each with a role, and remember what you wrote to them.",
             "parameters": {
                 "type": "object",
                 "properties": {"name": {"type": "string"}},
@@ -1285,7 +1402,7 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "teammate_create",
-            "description": "Add a teammate to a team. `role` is appended to the system prompt for that teammate; `skills` are tags used by the coordinator's auto-claim.",
+            "description": "Add a teammate to a team. role: who it is and how it works. skills: the kinds of tasks it takes.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1325,7 +1442,7 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "send_message",
-            "description": "Send a message to a teammate's inbox (request-response protocol). Recipient processes mail next coordinator_tick / coordinator_run.",
+            "description": "Give a teammate something to do. It works on it when you call coordinator_run.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1358,7 +1475,7 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "coordinator_tick",
-            "description": "One coordinator tick: process every teammate's mailbox by spawning a sub-agent. With auto_claim=true, idle teammates also pick up matching pending tasks from the task graph.",
+            "description": "Like coordinator_run, but one message for each teammate.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1376,7 +1493,7 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "coordinator_run",
-            "description": "Tick the coordinator repeatedly until no teammate has work (or max_rounds is reached).",
+            "description": "Have the team work until nobody has mail left, and get their answers. auto_claim=true: also on open tasks from task_list.",
             "parameters": {
                 "type": "object",
                 "properties": {

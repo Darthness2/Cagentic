@@ -32,6 +32,7 @@ import subprocess
 import sys
 import threading
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -181,18 +182,21 @@ def _read_ram() -> int:
     return int(os.sysconf("SC_PHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
 
 
-def _run(command: list[str]) -> str:
-    """A short command's stdout, '' on any failure. Never shows a console window."""
+def _run(command: list[str], patience: float = 4) -> str | None:
+    """A short command's stdout, '' on any failure and None if it takes longer than *patience*.
+    Never shows a console window."""
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
     try:
         done = subprocess.run(
             command,
             capture_output=True,
             text=True,
-            timeout=4,
+            timeout=patience,
             creationflags=flags,
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        return None
     except (OSError, subprocess.SubprocessError, ValueError):
         return ""
     return done.stdout if done.returncode == 0 else ""
@@ -258,21 +262,25 @@ def _linux_cards() -> list[tuple[str, int]]:
     return found
 
 
-def _read_gpu() -> Hardware:
+def _read_gpu(patience: float = 4) -> tuple[Hardware, bool]:
+    """The graphics, and whether that is all: a card can take longer than *patience* to answer."""
     if sys.platform == "darwin":
         if platform.machine() == "arm64":
-            chip = _run(["sysctl", "-n", "machdep.cpu.brand_string"]).strip()
-            return Hardware(gpu=chip or "Apple silicon", unified=True)
-        return Hardware()
+            chip = (_run(["sysctl", "-n", "machdep.cpu.brand_string"]) or "").strip()
+            return Hardware(gpu=chip or "Apple silicon", unified=True), True
+        return Hardware(), True
     smi = shutil.which("nvidia-smi")
+    told: str | None = ""
     if smi:
         command = [smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]
-        cards = parse_nvidia_smi(_run(command))
+        told = _run(command, patience)
+        cards = parse_nvidia_smi(told or "")
         if cards:
-            return pool(cards)
-    if sys.platform == "win32":
-        return adapters(_windows_adapters())
-    return pool(_linux_cards())
+            return pool(cards), True
+    found = adapters(_windows_adapters()) if sys.platform == "win32" else pool(_linux_cards())
+    if told is None and not found.gpu:
+        found = Hardware(gpu="NVIDIA card", unread=True)
+    return found, told is not None
 
 
 _lock = threading.Lock()
@@ -290,11 +298,29 @@ def detect(refresh: bool = False) -> Hardware:
         except Exception:
             ram = 0
         try:
-            graphics = _read_gpu()
+            graphics, complete = _read_gpu()
         except Exception:
-            graphics = Hardware()
+            graphics, complete = Hardware(), True
         _cached = replace(graphics, ram=ram)
+        if not complete:
+            threading.Thread(target=_wait_for_the_card, daemon=True).start()
         return _cached
+
+
+def _wait_for_the_card() -> None:
+    """Ask again, with the time that no page can wait.
+
+    Without its persistence mode NVIDIA's driver on Linux starts each card anew for every question,
+    1 to 3 s apiece. Four seconds were waited, once, and until the app was restarted it said
+    "Without a graphics card, models up to about 4.5 GB run well here".
+    """
+    global _cached
+    try:
+        graphics, _ = _read_gpu(patience=60)
+    except Exception:
+        return
+    with _lock:
+        _cached = replace(graphics, ram=_cached.ram if _cached else 0)
 
 
 # -------------------------------------------------------------------- fit --
@@ -397,6 +423,20 @@ def in_graphics_memory(hw: Hardware, size: int, *, longest: int = 0, **model: An
     return size > 0 and need <= _rooms(hw)[0]
 
 
+def has_room_beside(
+    hw: Hardware, size: int, loaded: Iterable[tuple[int, int]], **model: Any
+) -> bool:
+    """Whether Ollama will hold a model beside the *loaded* ones: (bytes, those on the card) each.
+
+    It does when all of it fits where they are, and has one of them make room otherwise. No, when
+    the computer or the size couldn't be read.
+    """
+    card, together = _rooms(hw)
+    taken = sum(on_card if card else total for total, on_card in loaded)
+    room = 0.0 if hw.unread else (card or together) - taken
+    return 0 < size and needed(size, **model) <= room
+
+
 def verdict(
     hw: Hardware,
     size: int,
@@ -475,13 +515,23 @@ def _why_quick(hw: Hardware, partly: bool, whole: bool) -> str:
     return "Only a small part of it works at a time, so it runs well without a graphics card"
 
 
-def patience(hw: Hardware) -> str:
+# A file larger than this takes a minute or more to get from the SSD of most computers into memory.
+_LONG_TO_LOAD = 30e9
+
+
+def loading(size: int) -> str:
+    """What to say of a model of *size* that runs well and keeps one waiting before that; or ""."""
+    slow = size > _LONG_TO_LOAD
+    return "It takes a minute or more to load, and then answers at a good pace." if slow else ""
+
+
+def patience(hw: Hardware, size: int) -> str:
     """What to expect of a model that takes up most of this computer."""
-    loading = "Loading it can take a minute or more."
+    room = "It fills much of this computer's memory."
     if hw.vram >= _MIN_DEDICATED:
         cards = f"graphics card{'s' if hw.cards > 1 else ''}"
-        return f"Larger than your {cards}, so it uses this computer's memory as well. {loading}"
-    return f"It fills much of this computer's memory. {loading}"
+        room = f"Larger than your {cards}, so it uses this computer's memory as well."
+    return f"{room} {loading(size)}".strip()
 
 
 def fit(hw: Hardware, size: int, **model: Any) -> str:
@@ -509,6 +559,31 @@ def _largest(hw: Hardware, **model: Any) -> int:
     return low
 
 
+def longest_context(hw: Hardware, size: int, limit: int, **model: Any) -> dict[str, int | None]:
+    """How many tokens of context this computer can give a model, up to *limit*, by asking `verdict`:
+    the most with which it runs well (`good`), and with which it can be loaded at all (`slow`).
+
+    0 when that takes less than any context needs, None where it can't be told.
+    """
+
+    def most(*verdicts: str) -> int | None:
+        def at(thousands: int) -> str:
+            return fit(hw, size, context=thousands * 1024, **model)
+
+        low, high = 0, max(1, limit // 1024)
+        if at(high) in verdicts:
+            return limit
+        while high - low > 1:
+            middle = (low + high) // 2
+            if at(middle) in verdicts:
+                low = middle
+            else:
+                high = middle
+        return None if at(high) == "unknown" else low * 1024
+
+    return {"good": most("good"), "slow": most("good", "slow")}
+
+
 def _limits(hw: Hardware, any_kind: int, lean: int, mixture: int) -> str:
     """The sentence above the suggestions: what runs well here."""
     if hw.elsewhere:
@@ -521,12 +596,14 @@ def _limits(hw: Hardware, any_kind: int, lean: int, mixture: int) -> str:
     def gb(size: int) -> str:
         return f"{size / 1e9:.0f}" if size >= 9.5e9 else f"{size / 1e9:.1f}".removesuffix(".0")
 
-    upto = gb(lean) if gb(any_kind) in ("0", gb(lean)) else f"{gb(any_kind)} to {gb(lean)}"
+    # "Models up to about 9.4 to 13 GB run well here, and mixtures of experts up to about 55 GB": two
+    # numbers are enough, and what kind a model is stands at the model.
+    upto, most = gb(any_kind or lean), gb(max(lean, mixture))
     if hw.unread:
         why = "even without the graphics card, whose memory couldn't be read"
         return f"Models up to about {upto} GB run well here {why}"
     models = "Models" if _rooms(hw)[0] else "Without a graphics card, models"
-    more = f", and mixtures of experts up to about {gb(mixture)} GB" if mixture > lean * 1.2 else ""
+    more = f", some kinds up to {most} GB" if most != upto else ""
     return f"{models} up to about {upto} GB run well here{more}"
 
 

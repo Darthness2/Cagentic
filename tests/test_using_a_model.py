@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from cagentic import model_names
 from cagentic.engine import QueryEngine, normalize_messages_for_api
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient
@@ -48,7 +49,8 @@ Promise.resolve(run()).then(v => process.stdout.write(JSON.stringify(v)));
 
 def page(expr: str, *names: str, before: str = ""):
     """The value of *expr* with the named functions of app.js around it."""
-    before = "const mb={pulls:[]};" + before  # downloads: a name has to differ from theirs too
+    # Downloads: a name has to differ from theirs too. And what is being deleted.
+    before = "const mb={pulls:[],deleting:new Set()};" + before
     done = subprocess.run(
         ["node", "-e", _HARNESS],
         input=json.dumps([JS, list(names), before, expr]),
@@ -69,6 +71,8 @@ _NAMING = (
     "_modelParts",
     "modelParts",
     "_knownModels",
+    "_titled",
+    "_sameTitle",
     "modelTitle",
     "mbKey",
 )
@@ -101,12 +105,18 @@ def test_a_model_has_one_readable_name() -> None:
         "gpt-oss:20b": "GPT-OSS 20B",
         "deepseek-r1:8b": "DeepSeek R1 8B",
         "qwen3-vl:8b": "Qwen3 VL 8B",
+        "lfm2.5:8b": "LFM2.5 8B",
+        "smollm3:3b": "SmolLM3 3B",
+        "glm4:9b": "GLM 4 9B",
+        "glm-4.7-flash": "GLM 4.7 Flash",
+        "olmo3:7b": "OLMo 3 7B",
         "magnitude:local:My model:ab12": "My model",
         "anthropic:claude-haiku-4-5-20251001": "Claude Haiku 4.5",
         "anthropic:claude-3-5-sonnet-latest": "Claude 3.5 Sonnet",
         "anthropic:claude-opus-5-6": "Claude Opus 5.6",
         "openai:gpt-4o-mini": "GPT-4o mini",
         "openai:gpt-4.1-nano-2025-04-14": "GPT-4.1 nano",
+        "openai:gpt-6.2-sol": "GPT-6.2 Sol",
         "openai:o3": "o3",
         "": "",
     }
@@ -124,6 +134,78 @@ def test_two_builds_of_one_model_can_be_told_apart() -> None:
         "Qwen4 35B A3B (Q4_K_M, unsloth)",
         "Qwen4 35B A3B (Q4_K_M, bartowski)",
     ]
+    # Two rows of the menu read the same, letter for letter.
+    assert titles("qwen3:8b", "qwen3-8b:latest", installed=("qwen3:8b", "qwen3-8b:latest")) == [
+        "Qwen3 8B (qwen3:8b)",
+        "Qwen3 8B (qwen3-8b)",
+    ]
+
+
+# As the two engines, Hugging Face, OpenAI, Anthropic and the services in their place spell names.
+_SPELLINGS = [
+    *("qwen4:35b-a3b", "ollama:qwen4:35b-a3b", "llama3.2", "llama3.2:latest", "gemma4:e4b-it-qat"),
+    *("llama3.1:8b-instruct-q4_K_M", "llama3.2:3b-text-fp16", "mixtral:8x7b", "command-r7b"),
+    *("phi4-mini-reasoning:3.8b", "deepseek-coder-v2:16b", "gpt-oss:120b-cloud", "me/my-model:v2"),
+    *(
+        "registry.ollama.ai/library/qwen3:8b",
+        "localhost:5000/me/qwen3:8b",
+        "rnj-1:8b",
+        "constructor:7b",
+    ),
+    *("hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL", "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XXS"),
+    *("hf.co/x/Some_Model-1.5B-GGUF:IQ4_XS", "hf.co/x/model-BF16-GGUF:BF16", "hf.co/x/y:MXFP4_MOE"),
+    *("huggingface.co/ggml-org/SmolVLM-256M-Instruct-GGUF:Q8_0", "hf.co/odd", "hf.co/a/b/c:Q4_0"),
+    *("hf.co/bartowski/Qwen_Qwen3-0.6B-GGUF:Q4_K_M", "hf.co/mradermacher/Foo-7B-i1-GGUF:i1-Q4_K_M"),
+    *(
+        "hf.co/Triangle104/Foo-7B-Instruct-Q4_K_M-GGUF",
+        "hf.co/Triangle104/Foo-7B-Q5_K_M-GGUF:Q5_K_M",
+    ),
+    "hf.co/DavidAU/Llama-3.2-8X3B-MOE-Dark-Champion-Instruct-uncensored-abliterated-18.4B-GGUF:Q8_0",
+    "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf",
+    "magnitude:hf:unsloth/GLM-5-GGUF/UD-Q2_K_XL/GLM-5-UD-Q2_K_XL-00001-of-00007.gguf",
+    *("magnitude:hf:a/b", "magnitude:local:My model:ab12", "magnitude:local:qwen3-8b-q4_0:ab12"),
+    *("anthropic:claude-haiku-4-5-20251001", "anthropic:claude-3-5-sonnet-latest", "openai:o3"),
+    *("openai:gpt-4.1-nano-2025-04-14", "openai:chatgpt-4o-latest", "openai:gpt-5.5-codex-mini"),
+    *("openai:qwen/qwen3-8b", "openai:anthropic/claude-opus-4.6", "openai:qwen3-8b@q4_k_m"),
+    *("openai:/models/qwen3 8b.gguf", "openai:C:\\models\\qwen3-8b-q4_k_m.gguf", "openai:/a/"),
+    *(
+        "\u0646\u0645\u0648\u0630\u062c-\u0639\u0631\u0628\u064a:7b",
+        "\u6a21\u578b-7b",
+        "\u00fcber-\u00e4hnlich:7b",
+    ),
+    *("---", "a__b", "7b", "Q4_K_M", "it", "latest", "openai:", "magnitude:", "hf.co/", " ", ""),
+]
+
+
+@needs_node
+def test_the_page_and_the_gateway_call_a_model_the_same() -> None:
+    """ "Loading SmolLM2-135M-Instruct was cancelled, so there is no answer." stood under a header
+    that says "SmolLM2 135M Instruct": the page and Python each had a way to name a model."""
+    # Alone, with the others beside them, and with another build of the same one.
+    builds = [f"{s}-q8_0" for s in _SPELLINGS if s and not s.startswith("magnitude:")]
+    for known in ([], _SPELLINGS, builds):
+        ours = [model_names.title(spec, known) for spec in _SPELLINGS]
+        theirs = titles(*_SPELLINGS, installed=tuple(known))
+        assert dict(zip(_SPELLINGS, ours)) == dict(zip(_SPELLINGS, theirs))
+    who = page(
+        f"{json.dumps(_SPELLINGS)}.map(s=>[modelParts(s).owner, modelParts(s).build])", *_NAMING
+    )
+    assert [[p.owner, p.build] for p in map(model_names.parts, _SPELLINGS)] == who
+
+
+@needs_node
+def test_a_name_is_read_right_however_it_is_put_together() -> None:
+    """ "Foo 7B Instruct Q4 K M" for a repository made by Hugging Face's own converter, "Qwen3
+    8b@q4 K M" for one of LM Studio's, and "function Object() { [native code] } 7B"."""
+    names = {
+        "hf.co/Triangle104/Foo-7B-Instruct-Q4_K_M-GGUF:Q4_K_M": "Foo 7B Instruct",
+        "hf.co/x/Foo-7B-IQ4_XS-GGUF": "Foo 7B",
+        "openai:qwen3-8b@q4_k_m": "Qwen3 8B",
+        "constructor:7b": "Constructor 7B",
+        "lfm2.5:8b": "LFM2.5 8B",  # as Hugging Face's copy of it reads
+        "gemma4:12b-it-qat": "Gemma 4 12B QAT",
+    }
+    assert dict(zip(names, titles(*names))) == names
 
 
 @needs_node
@@ -140,6 +222,23 @@ def test_a_model_has_one_size() -> None:
         "226 GB",
     ]
     assert "function mbBytes" not in JS and "function mmSize" not in JS
+
+
+@needs_node
+def test_the_line_under_a_name_helps_to_choose() -> None:
+    """ "bartowski" stood under nearly every one. The name says it where two would read the same."""
+    models = [
+        {"spec": "a", "size": 7.3e9, "fit": "good", "owner": "bartowski", "sees": True},
+        {"spec": "b", "size": 226e9, "fit": "no", "owner": "unsloth"},
+        {"spec": "c", "remote": True, "sees": True},
+    ]
+    names = ("modelFacts", "fitWords", "fmtSize", "FIT", "mbKey")
+    known = "const mm={sees:false,why:''};"
+    assert page(f"{json.dumps(models)}.map(modelFacts)", *names, before=known) == [
+        "7.3 GB · Runs well · Sees pictures",
+        "226 GB · Too big for this computer",
+        "",
+    ]
 
 
 # ------------------------------------------------------------ how fast it was --
@@ -159,6 +258,9 @@ class _Chunks(OllamaClient):
             "load_duration": 22_000_000_000,
             "eval_duration": 2_900_000_000,
         }
+
+    def model_limits(self, _model):
+        return {}
 
 
 @pytest.fixture
@@ -232,13 +334,43 @@ def test_the_line_under_a_reply_says_who_wrote_it_and_how_fast() -> None:
 
 # ------------------------------------------------------- waiting for the model --
 
+
+@needs_node
+def test_two_hundred_models_are_named_without_reading_forty_thousand_names() -> None:
+    """Every title is compared with that of every other model, and the names were taken apart anew each
+    time: with 200 models each letter typed into the list of installed ones stood still for 0.2 s, and
+    for a second on a slow computer."""
+    specs = [f"hf.co/someone/Model-{n}B-GGUF:Q4_K_M" for n in range(200)]
+    before = f"const state={{settings:{{models:{json.dumps(specs)}}}}}, mm={{catalog:null}};"
+    count = """(() => { let read=0, asked=0; const lower=String.prototype.toLowerCase, get=Map.prototype.get;
+      String.prototype.toLowerCase=function(){ read++; return lower.call(this); };
+      Map.prototype.get=function(k){ asked++; return get.call(this,k); };
+      const names=state.settings.models.map(modelTitle);
+      String.prototype.toLowerCase=lower; Map.prototype.get=get; return [names[7], read, asked]; })()"""
+    name, read, asked = page(count, *_NAMING, before=before)
+    assert name == "Model 7B"
+    assert read < 20 * len(specs)
+    assert asked < 20 * len(specs)  # nor is each one held against all the others
+
+
+@needs_node
+def test_a_model_that_comes_later_is_told_apart_from_its_twin() -> None:
+    # What shares a title is worked out once per list, so a new list has to be noticed.
+    here, there = (f"hf.co/a/Foo-7B-GGUF:{build}" for build in ("Q4_K_M", "Q8_0"))
+    before = f"const state={{settings:{{models:[{json.dumps(here)}]}}}}, mm={{catalog:null}};"
+    ask = f"modelTitle({json.dumps(here)})"
+    more = f"[{ask},(mb.pulls=[{{model:{json.dumps(there)}}}],{ask}),(mb.pulls=[],{ask})]"
+    assert page(more, *_NAMING, before=before) == ["Foo 7B", "Foo 7B (Q4_K_M)", "Foo 7B"]
+
+
 _WAIT = r"""
 const state={settings:{models:[]}}, mm={catalog:null}, live={thinking:null};
 const wait={phase:'loading',spec:'gemma3:12b',since:0,again:false};
 const LOAD_TIMES_KEY='k', localStorage={getItem:()=>SAVED,setItem(){}};
 const getThread=()=>({querySelectorAll:()=>({length:1})});
 """
-_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "waitLabel", "waitHint")
+_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "waitLabel")
+_WAITING += ("isBig", "firstLoad", "waitHint")
 
 
 @needs_node
@@ -254,30 +386,90 @@ def test_a_model_that_is_loading_is_not_called_thinking() -> None:
         )
 
     assert at("loading", 1) == ["Loading Gemma 3 12B into memory", ""]
+    # One name for one model: the header told two builds apart, and this line didn't.
+    qwen = "hf.co/unsloth/Qwen3-8B-GGUF:"
+    twins = _WAIT.replace("SAVED", "'{}'").replace("gemma3:12b", qwen + "Q4_K_M")
+    twins = twins.replace("models:[]", f"models:['{qwen}Q4_K_M','{qwen}Q8_0']")
+    said = page("waitLabel()", *_WAITING, before=twins)
+    assert said == "Loading Qwen3 8B (Q4_K_M) into memory"
     assert at("loading", 5)[1] == "The next messages won’t wait for this."
     assert at("loading", 70)[1] == "Large models can take a few minutes."
     assert at("reading", 2) == ["Reading your message", ""]
-    assert at("reading", 2, again=True)[0] == "Reading the result"
+    # After a step it goes on thinking, also while it reads what came back: one word, one clock.
+    assert at("reading", 2, again=True)[0] == "Thinking"
     assert at("thinking", 2)[0] == "Thinking"
+
+
+@needs_node
+def test_the_first_load_of_a_big_model_says_that_it_takes_minutes() -> None:
+    """The menu said so at every load, also at the tenth, and the chat, where somebody was waiting,
+    never: a model of 229 MB stood there as "Loading" for four minutes."""
+    model = "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf"
+    names = (*_WAITING, "memStays", "memSlow", "memDetail")
+
+    def said(times: dict) -> list[str]:
+        setup = _WAIT.replace("SAVED", json.dumps(json.dumps(times)))
+        setup = setup.replace("gemma3:12b", model) + "const mem={unified:false};"
+        row = json.dumps({"name": model, "state": "loading", "waits_for": ""})
+        return page(f"[waitHint(5), waitHint(70), memDetail({row})]", *names, before=setup)
+
+    first = "The first time takes a few minutes."
+    assert said({}) == [first, first, f"Loading. {first}"]
+    later = "The next messages won’t wait for this."
+    assert said({model.lower(): 40}) == [later, later, "Loading into memory…"]
+
+
+@needs_node
+def test_the_usual_time_is_that_of_loads_that_ended() -> None:
+    """ "Loading 2s of about 3s" stood over two minutes of loading, because somebody had once pressed
+    Stop after 3; and a model chosen in the middle of a wait began with the seconds of the first."""
+    setup = r"""
+    const kept={}, wait={phase:'loading',spec:'gemma3:12b',since:Date.now()-5000,again:false};
+    const clock=()=>Date.now();
+    const LOAD_TIMES_KEY='k', localStorage={getItem:()=>kept.k||'{}',setItem:(k,v)=>{ kept.k=v; }};
+    const live={thinking:{}}, mbKey=n=>n, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{};
+    """
+    names = ("loadTimes", "noteLoadTime", "setWaitPhase", "waitForModel")
+
+    def learned(*steps: str) -> dict:
+        said = f"({', '.join(steps)}, [loadTimes(), Math.round((Date.now()-wait.since)/1000)])"
+        return page(said, *names, before=setup)
+
+    ready = "waitForModel({model:'gemma3:12b',state:'ready'})"
+    other = "waitForModel({model:'llama3.2:3b',state:'loading'})"
+    assert learned("setWaitPhase('')")[0] == {}
+    assert learned(ready)[0] == {"gemma3:12b": 5}
+    assert learned(other) == [{}, 0]
+    assert learned(other, other.replace("loading", "ready"))[0] == {}
 
 
 _STATE = r"""
 const state={settings:{model:'gemma3:12b',models:[]},connection:'online'};
 const mm={catalog:{groups:[{models:MODELS}]}}, wait={phase:'',spec:'',since:0};
-const mem={known:true,available:OLLAMA,big:false,rows:new Map(ROWS),since:new Map()};
+const mem={known:true,available:OLLAMA,big:false,rows:new Map(ROWS),also:new Map(),since:new Map()};
+mb.pulls=PULLS; mb.settling=new Set();
 """
 _STATES = (
     *_NAMING,
     "fmtSeconds",
+    "memKey",
     "memRow",
     "memSince",
+    "loadSince",
     "isBig",
     "memCan",
     "catalogRow",
     "isCloudModel",
+    "ollamaSilent",
     "modelState",
-    "PROVIDER_NAMES",
+    "providerOf",
+    "providerName",
+    "atHome",
     "loadWaits",
+    "isFirstPull",
+    "firstPull",
+    "comingModel",
+    "mbPercent",
     "describeModel",
 )
 
@@ -287,9 +479,11 @@ def test_the_dot_beside_the_model_is_about_the_model() -> None:
     """It was green for a model that wasn't loaded, one that was deleted, and with Ollama stopped:
     it only said that the page had reached Cagentic."""
 
-    def look(spec: str, rows=(), models=(), ollama: bool = True) -> tuple[str, str]:
+    def look(spec: str, rows=(), models=(), ollama: bool = True, pulls=()) -> tuple[str, str]:
         setup = (
             _STATE.replace("MODELS", json.dumps(list(models)))
+            .replace("PULLS", json.dumps(list(pulls)))
+            .replace("model:'gemma3:12b'", f"model:{json.dumps(spec)}")
             .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
             .replace("OLLAMA", json.dumps(ollama))
         )
@@ -304,6 +498,12 @@ def test_the_dot_beside_the_model_is_about_the_model() -> None:
     assert look(gemma, models=[{"spec": gemma, "missing": True}]) == ("bad", "Not installed")
     assert look("anthropic:claude-opus-5-6") == ("", "Cloud")
     assert look("") == ("", "")
+    # The first one, on its way: it is taken as soon as it is here.
+    first = {"model": gemma, "state": "running", "total": 0, "completed": 0}
+    assert look("", pulls=[first]) == ("busy", "Downloading…")
+    assert look("", pulls=[{**first, "total": 9, "completed": 3}]) == ("busy", "Downloading 33%")
+    assert look("", pulls=[{**first, "total": 9, "waiting": True}]) == ("busy", "Waiting")
+    assert look("", pulls=[{**first, "state": "error"}]) == ("", "")
 
 
 def test_the_corner_only_speaks_up_when_something_is_wrong() -> None:
@@ -316,25 +516,29 @@ def test_the_corner_only_speaks_up_when_something_is_wrong() -> None:
 
 _CHOOSE = r"""
 const asked=[], said=[], input={value:TYPED,focus(){}};
-const state={settings:{model:'gemma3:12b',models:[]},bootReady:true,busy:BUSY};
+const state={settings:{model:'gemma3:12b',models:[]},currentId:'a',bootReady:true,busy:BUSY};
 const mm={catalog:null,changes:0,switching:false,wish:'',chosenAt:0}, wait={phase:'',spec:'',since:0};
-const mem={known:true,available:true,big:false,rows:new Map(ROWS),since:new Map()};
-let _warmed='';
-const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model}; };
+const mem={known:true,available:true,big:false,rows:new Map(ROWS),also:new Map(),since:new Map()};
+let _warmed='', _openingId='';
+const shownChat=()=>({chat:state.currentId,empty:false});
+const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model,after_reply:LATER}; };
 const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
-const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, refreshModelMenu=()=>{},
-  refreshContextMeter=()=>{}, setConnectionState=()=>{};
+const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, refreshModelMenu=()=>{}, syncAttachNote=()=>{},
+  refreshContextMeter=()=>{}, setConnectionState=()=>{}, tnOpen=()=>false;
 """
 
 
-def _choosing(expr: str, *, typed: str = "", busy: bool = False, rows=()) -> dict:
+def _choosing(
+    expr: str, *, typed: str = "", busy: bool = False, waits: bool = False, rows=()
+) -> dict:
     setup = (
         _CHOOSE.replace("TYPED", json.dumps(typed))
+        .replace("LATER", json.dumps(busy and not waits))
         .replace("BUSY", json.dumps(busy))
         .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
     )
     wrapped = f"(async()=>{{ {expr}; return {{asked,said}}; }})()"
-    choosing = ("mbPull", "adoptModel", "chooseModel", "takeModel", "switchModel")
+    choosing = ("mbPull", "adoptModel", "choosing", "chooseModel", "takeModel", "switchModel")
     return page(wrapped, *_STATES, "loadModel", "warmModel", *choosing, before=setup)
 
 
@@ -368,6 +572,9 @@ def test_choosing_a_model_during_a_reply_waits_for_the_next_message() -> None:
     chosen = _choosing("await switchModel('llama3.2:latest')", busy=True)
     assert chosen["asked"] == ["model llama3.2:latest"]
     assert chosen["said"] == ["Llama 3.2 will answer your next message"]
+    # One that still waits for its model isn't a reply yet: this message is the one that gets it.
+    waiting = _choosing("await switchModel('llama3.2:latest')", busy=True, waits=True)
+    assert waiting["asked"] == ["model llama3.2:latest"] and waiting["said"] == []
 
 
 @needs_node
@@ -381,27 +588,53 @@ def test_the_model_loads_while_the_message_is_written() -> None:
 
 
 def test_the_menu_says_whether_a_model_suits_this_computer(home, monkeypatch) -> None:
-    from cagentic import hardware, providers
+    from cagentic import hardware, local_models, providers
     from cagentic.agent import Agent
-    from cagentic.ollama_client import OllamaClient
 
     GB = 1024**3
-    card = hardware.Hardware(32 * GB, "Card", 16 * GB, False)
+    card = hardware.Hardware(64 * GB, "Card", 16 * GB, False)
     monkeypatch.setattr(hardware, "detect", lambda *a, **k: card)
-    sizes = {"gemma3:12b": 8 * GB, "qwen4:35b": 21 * GB, "huge:200b": 120 * GB}
-    rows = [{"name": name, "size": size} for name, size in sizes.items()]
+    # 36 GB of which a small part is at work, by its name, by its family: "Runs slowly" in the
+    # menu and "Runs well" everywhere else (Dec 2026).
+    kinds = {
+        "gemma3:12b": (8, "gemma3"),
+        "qwen4:35b-a3b": (36, "qwen4moe"),
+        "big:latest": (36, "gptoss"),
+        "plain:70b": (36, "llama"),
+        "huge:200b": (120, "llama"),
+    }
+    rows = [
+        {"name": name, "size": size * GB, "details": {"family": family}}
+        for name, (size, family) in kinds.items()
+    ] + [{"name": "gpt-oss:120b-cloud", "size": 400, "remote_host": "https://ollama.com:443"}]
     monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: list(rows))
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
     monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
-    monkeypatch.setattr("cagentic.local_models.installed", lambda *_a, **_k: [])
+    row = {"id": "hf:qwen/Qwen4-35B-A3B-GGUF/m.gguf", "name": "m", "quant": "Q8_0", "params": ""}
+    big = local_models.facts({**row, "size": 36 * GB})
+    listed = {**big, "modified": "", "unsupported": ""}
+    monkeypatch.setattr(local_models, "installed", lambda *_a, **_k: [dict(listed)])
     agent = Agent(OllamaClient("http://127.0.0.1:1"), "gemma3:12b", home)
     gateway = Gateway(agent, {"gateway": {"port": 19531}}, port=19531)
-    local = gateway.model_catalog()["groups"][0]["models"]
-    assert {m["spec"]: m["fit"] for m in local} == {
+    menu = {m["spec"]: m for m in gateway.model_catalog()["groups"][0]["models"]}
+    assert {spec: m["fit"] for spec, m in menu.items()} == {
+        big["name"]: "good",
         "gemma3:12b": "good",
-        "qwen4:35b": "slow",
+        "qwen4:35b-a3b": "good",
+        "big:latest": "good",
+        "plain:70b": "slow",
         "huge:200b": "no",
+        "gpt-oss:120b-cloud": "",  # it runs on Ollama's servers
     }
+    assert "only a small part of it works at a time" in menu["qwen4:35b-a3b"]["fit_note"]
+    tab = {m["name"]: m for m in gateway.installed_models()["models"]}
+    for spec, m in menu.items():
+        same = ("fit", "fit_note", "size", "params", "quant", "source", "unsupported")
+        assert {key: tab[spec][key] for key in same} == {key: m[key] for key in same}
+    # Ollama on another computer: the memory of this one says nothing about it.
+    gateway.config["host"] = "http://192.168.1.20:11434"
+    elsewhere = gateway.model_catalog()["groups"][0]["models"]
+    assert {m["fit"] for m in elsewhere if m["spec"] in kinds} == {"unknown"}
 
 
 # ---------------------------------------------- writing while a reply is written --
@@ -423,6 +656,7 @@ def _box(expr: str):
         f"(()=>{{ {expr} }})()",
         "fromComposer",
         "queueMessage",
+        "newReplyId",
         "enqueue",
         "commandIn",
         "unqueue",
@@ -492,6 +726,9 @@ def test_a_download_says_how_far_how_fast_and_how_long() -> None:
     assert says() == "7.8 of 22.8 GB"
     assert says(rate=90_000_000, eta=167) == "7.8 of 22.8 GB · 90 MB/s · about 3 min left"
     assert says(rate=2_500_000, eta=6000) == "7.8 of 22.8 GB · 3 MB/s · about 1 h 40 min left"
+    # Not to the minute: "37 min" was "41 min" and "36 min" within the next few seconds.
+    assert says(rate=6_800_000, eta=2210) == "7.8 of 22.8 GB · 7 MB/s · about 35 min left"
+    assert says(rate=4_200_000, eta=3530) == "7.8 of 22.8 GB · 4 MB/s · about 1 h left"
     assert says(rate=90_000_000, eta=12) == "7.8 of 22.8 GB · 90 MB/s · less than a minute left"
     assert says(completed=560_000_000) == "560 MB of 22.8 GB"
     # No connection for a while: a speed and a time from before would be guesses.
@@ -502,15 +739,27 @@ def test_a_download_says_how_far_how_fast_and_how_long() -> None:
     assert says(status="Finishing up…") == "Finishing up…"
 
 
-def _ending(error: Exception | dict, *, model: str = "gemma3:12b", fixed: bool = False):
+def _ending(
+    error: Exception | dict,
+    *,
+    model: str = "gemma3:12b",
+    fixed: bool = False,
+    others: tuple[str, ...] = (),
+    longer: bool = True,
+    at_home: bool = False,
+):
     """What the page shows for a reply that ended like this: the sentence, then its buttons.
 
-    *fixed*: it has looked since, and what was missing is there."""
+    *fixed*: it has looked since, and what was missing is there. *others* are in memory too.
+    *longer*: this model can read more at once than it does now. *at_home*: LM Studio runs it."""
     if isinstance(error, Exception):
         error = {"how": "failed", "text": str(error), "code": getattr(error, "code", "other")}
     setup = (
-        f"const state={{settings:{{models:[],model:{json.dumps(model)}}}}}, mm={{catalog:null}},"
-        "mem={available:true}, _ctxUsage={adjustable:true}; function modelState(){ return {kind:'idle'}; }"
+        f"const state={{settings:{{models:[],model:{json.dumps(model)},"
+        f"providers:{{openai:{{at_home:{json.dumps(at_home)}}}}}}}}}, mm={{catalog:null}},"
+        f"mem={{available:true,rows:new Map(),also:new Map()}}, _ctxUsage={{adjustable:{json.dumps(longer)}}};"
+        f"{json.dumps(others)}.forEach(name=>mem.rows.set(name,{{name,state:'loaded'}}));"
+        "function modelState(){ return {kind:'idle'}; } function getOllama(){}"
         f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)}}};"
     )
     return page(
@@ -518,6 +767,14 @@ def _ending(error: Exception | dict, *, model: str = "gemma3:12b", fixed: bool =
         *_NAMING,
         "SAID_BY_BUTTON",
         "endingText",
+        "namedAsHere",
+        "isBig",
+        "memKey",
+        "memOthers",
+        "providerOf",
+        "providerName",
+        "atHome",
+        "BILLING",
         "waysOut",
         before=setup,
     )
@@ -541,6 +798,17 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
         "Lower the context length",
         "Try again",
     ]
+    # Magnitude sizes the context itself, so that setting would do nothing for its models.
+    full = ollama._http_error(500, too_big)
+    assert _ending(full, model="magnitude:hf:a/b/c.gguf")[1:] == ["Try another model", "Try again"]
+    # With other models in memory there is a better way than a smaller model.
+    assert _ending(ollama._http_error(500, too_big), others=("gemma3:12b", "qwen3:8b"))[1:] == [
+        "Unload the others",
+        "Try another model",
+        "Lower the context length",
+    ]
+    beside = _ending(full, model="magnitude:hf:a/b/c.gguf", others=("gemma3:12b",))
+    assert beside[1:] == ["Unload the others", "Try another model"]
     said, *ways = _ending(ollama._http_error(500, crash, 131072))
     assert said.endswith("A large context size is the usual cause, and yours is 128K tokens.")
     assert ways == ["Lower the context length", "Try another model", "Try again"]
@@ -555,6 +823,13 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
     assert said == "Ollama isn't running, so the model can't answer."
     assert ways == ["Start Ollama", "Try another model"]
     assert _ending(away, fixed=True)[1:] == ["Try again", "Try another model"]
+    # "Start Ollama" could only answer that there is none.
+    none = {
+        "how": "failed",
+        "code": "not_running",
+        "text": "Ollama isn't installed on this computer.",
+    }
+    assert _ending(none)[1:] == ["Get Ollama", "Try again", "Try another model"]
     remote = ollama._chat_connection_error(
         "http://10.0.0.2:11434", ollama.requests.ConnectionError()
     )
@@ -583,6 +858,30 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
     name, _again = openai_client.explain_refusal("OpenAI", 404, "", "gpt-9")
     assert _ending(RuntimeError(name)) == [
         'OpenAI doesn\'t offer "gpt-9" to this key.',
+        "Try another model",
+    ]
+    full_chat = {"how": "failed", "code": "too_long", "text": engine.TOO_LONG}
+    assert _ending(full_chat) == [
+        "This chat is too long for this model, even with the older messages summed up.",
+        "Ask in a new chat",
+        "Raise the context length",
+    ]
+    # One made for 2,048 tokens can't be given more, and in a new chat it may be too much as well.
+    assert _ending(full_chat, longer=False)[1:] == ["Ask in a new chat", "Try another model"]
+    at_most = {"how": "failed", "code": "too_long", "text": engine.TOO_LONG_AS_IT_IS}
+    assert _ending(at_most, longer=False) == [
+        "This chat is too long for this model, even with the older messages summed up.",
+        "Ask in a new chat",
+        "Try another model",
+    ]
+    # LM Studio loads it with a length that is set there, so there the advice helps.
+    said, *ways = _ending(full_chat, model="openai:qwen/qwen3-8b", longer=False, at_home=True)
+    assert said == engine.TOO_LONG and ways == ["Ask in a new chat", "Try another model"]
+    # "Add some on their website", and where that is was left to find out.
+    unpaid, _again = openai_client.explain_refusal("OpenAI", 429, "insufficient_quota", "gpt-9")
+    assert _ending(RuntimeError(unpaid), model="openai:gpt-9")[1:] == [
+        "Add credit",
+        "Try again",
         "Try another model",
     ]
     assert _ending(engine.STOPPED) == ["This reply was stopped.", "Try again"]
@@ -614,24 +913,16 @@ def test_no_failure_sends_anybody_looking_for_a_setting() -> None:
 # -- what a reply did on the way ---------------------------------------------
 
 _ROW = """
-const row=(name,how,on='',said='')=>({_tool:TOOLS[name]&&{...TOOLS[name],summary:on},_asking:how==='asking',
-  classList:{contains:c=>c===(how==='asking'?'pending':how)||c==='bad'&&how==='unrun'},
-  querySelector:()=>({textContent:said})});
+const row=(name,how,on='')=>({_tool:{...TOOLS[name],summary:on},
+  classList:{contains:c=>c===how||c==='bad'&&how==='unrun'}});
 """
 
 
 def _activity(*rows: tuple[str, ...]) -> str:
-    """The one line over the steps of a reply, for steps of (tool, state, target, result)."""
-    from cagentic.tool_labels import activity_pair, permission_label, running_label
+    """The one line over several steps of a reply, for steps of (tool, state, target)."""
+    from cagentic.tool_labels import words
 
-    tools = {
-        name: {
-            "did": activity_pair(name),
-            "doing": running_label(name),
-            "ask": permission_label(name),
-        }
-        for name in {row[0] for row in rows}
-    }
+    tools = {name: words(name) for name in {row[0] for row in rows}}
     before = f"const TOOLS={json.dumps(tools)};{_ROW}"
     return page(
         f"toolActivityText({json.dumps(rows)}.map(r=>row(...r)))",
@@ -662,41 +953,32 @@ def test_the_steps_of_a_reply_are_named_not_counted() -> None:
 
 
 @needs_node
-def test_the_line_says_what_is_going_on_and_who_it_waits_for() -> None:
-    done = ("read_file", "ok", "a.md")
-    assert _activity(done, ("run_bash", "pending", "pytest")) == "Running a command\u2026"
-    assert _activity(done, ("run_bash", "asking", "pytest")) == "Waiting for your answer"
+def test_the_line_at_the_end_says_which_step_is_going_on() -> None:
+    """Three lines used to say it, one of them above the text. A step that waits for an answer is
+    not going on: its card says what it waits for."""
+    row = """const row=(how,doing,asking)=>({classList:{contains:c=>c===how},_tool:{doing},_asking:asking});
+    const wait={phase:'tool'}, said=rows=>{ live.toolRows=new Map(rows.map((r,i)=>[i,row(...r)])); return waitLabel(); };
+    const live={};"""
+
+    def said(*rows: tuple) -> str:
+        return page(f"said({json.dumps(rows)})", "waitLabel", "toolNow", before=row)
+
+    read = ("ok", "Reading a file", False)
+    assert said(read, ("pending", "Running a command", False)) == "Running a command"
+    first, second = ("pending", "Reading a file", False), ("pending", "Searching the web", False)
+    assert said(first, second) == "Reading a file"
+    assert said(("pending", "Running a command", True), second) == "Searching the web"
 
 
 @needs_node
-def test_a_step_that_failed_or_never_ran_is_not_told_as_done() -> None:
-    assert (
-        _activity(("web_search", "bad", "laptops", "no network")) == "Couldn\u2019t search the web"
-    )
-    refused = ("run_bash", "unrun", "rm x", "You said no")
-    assert _activity(refused) == "Run a command: you said no"
-    planning = ("write_file", "unrun", "a.md", "Not run: plan mode is on")
-    assert _activity(planning) == "Write a file: plan mode is on"
-    read = ("read_file", "ok", "a.md")
-    assert _activity(read, ("read_file", "bad", "b.md")) == "Read a file, 1 failed"
+def test_steps_that_failed_or_never_ran_are_not_told_as_done() -> None:
+    read, lost = ("read_file", "ok", "a.md"), ("read_file", "bad", "b.md")
+    refused = ("run_bash", "unrun", "rm x")
+    assert _activity(read, lost) == "Read a file, 1 failed"
     assert _activity(read, refused) == "Read a file, 1 not run"
     assert _activity(refused, refused) == "2 steps not run"
-
-
-@needs_node
-def test_a_steps_row_says_its_result_once() -> None:
-    """The tools answer the model, so a row read "notes.md  notes.md (5 lines)" and
-    "packing-list.md  OK: wrote packing-list.md +3 -0"."""
-    said = {
-        "notes.md  (5 lines)": "5 lines",
-        "C:\\My files\\a.pdf  (lines 1-40 of 90)  text taken out of the PDF": "lines 1-40 of 90, text taken out of the PDF",
-        ".  (12 items)": "12 items",
-        "OK: wrote packing-list.md +3 -0": "+3 \u22120",
-        "OK: edited my notes.md +1 -2 (2 places)": "+1 \u22122",
-        "ERROR: file not found: b.md": "file not found: b.md",
-        "notes.md:3: - Milk": "notes.md:3: - Milk",
-    }
-    assert page(f"{json.dumps(list(said))}.map(stepResult)", "stepResult") == list(said.values())
+    # Naming two of many beside "6 failed" left open which six of how many.
+    assert _activity(read, read, lost, lost, refused) == "5 steps, 2 failed, 1 not run"
 
 
 @needs_node

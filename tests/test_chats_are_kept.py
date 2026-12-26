@@ -7,9 +7,12 @@ was gone as soon as the app refreshed its list, and a deleted chat came back.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import sqlite3
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -283,11 +286,11 @@ def test_leaving_a_new_chat_before_it_has_a_title_keeps_the_message(home):
     assert [m["content"] for m in gw.current_chat()["messages"]] == said(chat_id)
 
     gw.new_chat()
-    turn.join(5)
     client.go.set()
+    turn.join(5)
     question, reply = gw.load_chat(chat_id)["messages"]
     assert question["content"] == "What is a monad, in plain words?"
-    assert (reply["content"], reply["ending"]["how"]) == ("", "stopped")
+    assert reply["content"] == "re: What is a monad, in plain words?" and "ending" not in reply
 
     say(gw, "And in one word?")
     kept = "\n".join(said(chat_id))
@@ -315,7 +318,7 @@ def test_a_name_given_while_the_title_is_written_stays(home, where, which):
         gateway_module._build_client = lambda _cfg, _provider: client
     else:
         chat_id = gw.session["id"]
-    turn = threading.Thread(target=say, args=(gw, "first words", chat_id))
+    turn = threading.Thread(target=say, args=(gw, "the first words of a chat", chat_id))
     turn.start()
     assert client.asked_for_title.wait(5)
 
@@ -329,7 +332,39 @@ def test_a_name_given_while_the_title_is_written_stays(home, where, which):
     turn.join(5)
 
     assert {c["id"]: c["title"] for c in gw.list_chats()}[chat_id] == "My name for it"
-    assert said(chat_id) == ["first words", "re: first words"]
+    assert said(chat_id) == ["the first words of a chat", "re: the first words of a chat"]
+
+
+def test_a_reply_that_ends_while_its_chat_is_being_named_is_stored(home, monkeypatch):
+    # A name is saved by a thread of its own. What the reply added while that was writing to the
+    # disk counted as stored: after a restart the chat ended with the question.
+    client = ScriptedClient()
+    gw = make_gateway(home, client)
+    chat_id, asked, go = gw.session["id"], threading.Event(), threading.Event()
+    answer, store = client.chat_stream_assembled, sessions.save
+
+    def wait_first(*args, **kwargs):
+        asked.set()
+        assert go.wait(5)
+        yield from answer(*args, **kwargs)
+
+    def the_reply_ends_meanwhile(session, **kwargs):
+        store(session, **kwargs)
+        go.set()
+        deadline = time.monotonic() + 5
+        while gw.engine.messages[-1]["role"] != "assistant" and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    monkeypatch.setattr(client, "chat_stream_assembled", wait_first)
+    turn = threading.Thread(target=say, args=(gw, "what is a monad?"))
+    turn.start()
+    assert asked.wait(5)
+    monkeypatch.setattr(sessions, "save", the_reply_ends_meanwhile)
+    gw.rename_chat(chat_id, "My name for it")
+    turn.join(5)
+
+    assert said(chat_id) == ["what is a monad?", "re: what is a monad?"]
+    assert sessions.load(chat_id)["title"] == "My name for it"
 
 
 def test_a_long_turn_is_stored_step_by_step(home):
@@ -402,7 +437,7 @@ def post(gw: Gateway, path: str, body: dict) -> tuple[int, str]:
 
 
 def test_what_a_window_does_happens_in_the_chat_it_shows(home):
-    """The desktop app and the side panel in Chrome work on one open chat. A message typed in one
+    """The desktop app and the side panel in Chrome can show two chats. A message typed in one
     went into whatever chat the other had opened last, and Regenerate cut that one short."""
     gw = make_gateway(home)
     app, panel = seed("app", "1", "app again", "2"), seed("panel", "1")
@@ -433,9 +468,9 @@ def test_what_a_window_does_happens_in_the_chat_it_shows(home):
         status, answer = post(gw, "/api/chat", {"message": "hi", "chat": app})
         assert status == 409 and "deleted" in answer and said(panel) == ["panel", "1"]
 
-        with gw._turn_lock:  # the other window is being answered
-            status, answer = post(gw, "/api/chat", {"message": "hi", "chat": fresh["chat"]})
-        assert status == 409 and "another window" in answer
+        with gw._turn_lock:  # the other window is being answered, which is nothing to this one
+            assert post(gw, "/api/chat", {"message": "hi", "chat": fresh["chat"]})[0] == 200
+        assert said(fresh["chat"])[-2:] == ["hi", "re: hi"] and said(panel) == ["panel", "1"]
     finally:
         gw.stop()
 
@@ -528,6 +563,20 @@ def test_search_finds_what_was_said_and_nothing_else(home, library, query, found
     assert [r["id"] for r in results] == ([library[found]] if found else [])
     if found and found != "title":
         assert results[0]["snippet"]
+
+
+def test_a_chart_is_found_by_its_words_and_not_by_its_json(home):
+    """ "values" and "title" found every chat with a chart, and what was found stood between
+    brackets and quotes."""
+    chart = (
+        '{"panel":"pie","title":"Where it went","labels":["Rent","K\\u00fcche"],"values":[40,35.5]}'
+    )
+    chat_id = seed("where did it go", f"Look.\n\n```hud\n{chart}\n```\n\nMostly rent.")
+    for word in ("values", "labels", "panel", "hud"):
+        assert sessions.search(word) == [], word
+    [found] = make_gateway(home).search_chats("k\u00fcche")["results"]
+    assert found["id"] == chat_id
+    assert found["snippet"] == "Look. Where it went Rent K\u00fcche 40 35.5 Mostly rent."
 
 
 def test_search_notices_what_changed_since_the_last_one(home):
@@ -631,6 +680,20 @@ def test_a_projects_instructions_reach_the_model_while_the_chat_is_in_it(home, m
     assert "error" in gw.update_project_config(project, "x", "y")
 
 
+def test_a_new_chat_knows_the_project_it_was_started_in(home, monkeypatch):
+    client = ScriptedClient()
+    monkeypatch.setattr(gateway_module, "_build_client", lambda _cfg, _provider: client)
+    gw = make_gateway(home, client)
+    project = gw.create_project("House move")["project"]["id"]
+    assert gw.new_chat()["project_id"] == ""
+    gw.add_chat_to_project(project, gw.session["id"])
+    assert gw.current_chat()["project_id"] == project
+    assert not [c for c in gw.list_chats() if c["id"] == gw.session["id"]]  # nothing else says so
+    saved = gw.update_project_config(project, "Lists only", "", "The move")["project"]
+    assert (saved["name"], saved["system_prompt"]) == ("The move", "Lists only")
+    assert gw.update_project_config(project, "Lists", "", " ")["project"]["name"] == "The move"
+
+
 def test_one_damaged_project_does_not_keep_the_app_from_opening(home):
     storage.put("projects", "p1", {"id": "p1", "name": None, "chats": None, "updated_at": None})
     storage.put("projects", "p2", {"chats": []})
@@ -705,6 +768,55 @@ def test_a_record_in_another_shape_does_not_take_the_others_with_it(home):
 # -- another program has the file ----------------------------------------------------
 
 
+def test_the_list_reads_only_the_chats_that_changed(home, monkeypatch):
+    """It read every chat at each start and after each reply. Fifty with pictures in them are
+    250 MB, and the window stayed empty for seconds."""
+    for name in ("one", "two", "three"):
+        chat = sessions.make("m", title=name)
+        chat |= {"id": name, "messages": [{"role": "user", "content": f"about {name}"}]}
+        sessions.save(chat)
+    known = sessions.list_all()
+    assert [(c["title"], c["turns"]) for c in known] == [("three", 1), ("two", 1), ("one", 1)]
+
+    read, really = [], sessions._read
+    monkeypatch.setattr(
+        sessions, "_read", lambda key, stored: (read.append(key), really(key, stored))[1]
+    )
+    from_files: list[Path] = []
+    monkeypatch.setattr(storage, "_from_file", from_files.append)
+    storage._MIGRATED.clear()  # as at the next start
+    assert sessions.list_all() == known
+    assert read == [] and from_files == []
+
+    chat = sessions.load("one")
+    chat["messages"].append({"role": "user", "content": "more"})
+    sessions.save(chat)
+    read.clear()
+    assert [(c["title"], c["turns"]) for c in sessions.list_all()][0] == ("one", 2)
+    assert read == ["one"]
+    sessions.delete("two")
+    assert b"two" not in storage.database_path().read_bytes(), "nor what is kept for the list"
+    assert [c["title"] for c in sessions.list_all()] == ["one", "three"]
+
+
+def test_the_list_is_right_after_an_older_version_was_used(home):
+    """0.7.0 knows nothing of what is kept for the list. It writes the chats, and that is all."""
+    chats = [sessions.make("m", title=name) for name in ("one", "two")]
+    for chat in chats:
+        sessions.save(chat)
+    assert {c["title"] for c in sessions.list_all()} == {"one", "two"}
+    renamed = {**chats[0], "title": "renamed in 0.7.0"}
+    with contextlib.closing(sqlite3.connect(storage.database_path())) as db, db:
+        db.execute(
+            """INSERT INTO objects(namespace,key,payload,updated_at) VALUES('sessions',?,?,?)
+               ON CONFLICT(namespace,key) DO UPDATE SET
+                 payload=excluded.payload, updated_at=excluded.updated_at""",
+            (renamed["id"], json.dumps(renamed), renamed["updated_at"]),
+        )
+        db.execute("DELETE FROM objects WHERE key=?", (chats[1]["id"],))
+    assert [c["title"] for c in sessions.list_all()] == ["renamed in 0.7.0"]
+
+
 def test_a_reply_is_saved_even_when_its_file_is_locked(home, monkeypatch):
     gw = make_gateway(home)
 
@@ -729,5 +841,5 @@ def test_a_chat_whose_file_is_locked_is_not_half_deleted(home, monkeypatch):
     monkeypatch.setattr(sessions.Path, "unlink", locked)
     result = gw.delete_chat(chat_id)
 
-    assert "another program" in result["error"]
+    assert "Another program" in result["error"]
     assert said(chat_id) == ["one", "1"]

@@ -23,12 +23,13 @@ import time
 import unicodedata
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
-from . import reasoning, storage
+from . import projects, reasoning, storage
 from .config import config_dir
 from .fmt import fmt_ago
 from .services import transcript
+from .services.compact import is_turn_start
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +42,7 @@ _SAVE_LOCK = threading.Lock()
 _BASE = "_stored"
 
 _TITLE_CHARS = 60
-_MENTION_RX = re.compile(r'(?<!\S)@(?:"([^"]+)"|(\S*[\\/]\S+))')
+MENTION_RX = re.compile(r'(?<!\S)@(?:"([^"]+)"|(\S*[\\/]\S+))')
 
 
 def sessions_dir() -> Path:
@@ -79,26 +80,30 @@ def make(
     }
 
 
+def plain_words(text: str) -> str:
+    """What was typed, on one line. An attached or mentioned file is written as its path; its name
+    says enough."""
+    text = MENTION_RX.sub(lambda at: re.split(r"[\\/]", at[1] or at[2])[-1], text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def derive_title(messages: list[dict]) -> str:
     """The first words of a chat: its name until a model gives it one, or for good when none does."""
-    for m in messages:
-        if m.get("role") == "user":
-            # What the person wrote, without the text of attached files.
-            shown = m.get("_display_content")
-            raw = shown if isinstance(shown, str) else m.get("content")
-            # Content may be a list (tool/assistant payloads), not a str —
-            # coerce so re.sub / slicing don't blow up.
-            text = ("" if raw is None else str(raw)).strip()
-            # An attached file is written as its path in the workspace; its name says enough.
-            text = _MENTION_RX.sub(lambda at: re.split(r"[\\/]", at[1] or at[2])[-1], text)
-            text = re.sub(r"\s+", " ", text).strip()
-            if len(text) > _TITLE_CHARS:
-                cut = text[:_TITLE_CHARS]
-                if text[_TITLE_CHARS] != " " and " " in cut[_TITLE_CHARS // 2 :]:
-                    cut = cut.rsplit(" ", 1)[0]
-                text = cut.rstrip() + "…"
-            return text or "untitled"
-    return "untitled"
+    asked = [m for m in messages if m.get("role") == "user"]
+    # "/skill" in the terminal puts the steps of a skill in front of the first question.
+    m = next((m for m in asked if is_turn_start(m)), asked[0] if asked else {})
+    # What the person wrote, without the text of attached files.
+    shown = m.get("_display_content")
+    raw = shown if isinstance(shown, str) else m.get("content")
+    # Content may be a list (tool/assistant payloads), not a str —
+    # coerce so re.sub / slicing don't blow up.
+    text = plain_words("" if raw is None else str(raw))
+    if len(text) > _TITLE_CHARS:
+        cut = text[:_TITLE_CHARS]
+        if text[_TITLE_CHARS] != " " and " " in cut[_TITLE_CHARS // 2 :]:
+            cut = cut.rsplit(" ", 1)[0]
+        text = cut.rstrip() + "…"
+    return text or "untitled"
 
 
 def save(session: dict, *, touch: bool = True) -> Path:
@@ -123,6 +128,8 @@ def save(session: dict, *, touch: bool = True) -> Path:
     rows: list[tuple[str, str, float]] = []
 
     def change(stored: str | None) -> list[tuple[str, str, float]]:
+        written.clear()  # it is asked twice when the database had to be repaired first
+        rows.clear()
         base = session.get(_BASE)
         if stored is not None and base is not None and stored != base:
             theirs, before = _read(session["id"], stored), _read(session["id"], base)
@@ -143,6 +150,20 @@ def save(session: dict, *, touch: bool = True) -> Path:
         for item in written:
             _write_file(_path(item["id"]), item)
     return p
+
+
+def keep_checklist(session: dict, todos: list[dict]) -> None:
+    """Store the checklist of a chat with it: `/todo` was empty when the chat was opened again."""
+    if todos:
+        session["todos"] = [dict(todo) for todo in todos]
+    else:
+        session.pop("todos", None)
+
+
+def checklist_of(session: dict) -> list[dict]:
+    todos = session.get("todos")
+    lines = todos if isinstance(todos, list) else []
+    return [dict(todo) for todo in lines if isinstance(todo, dict) and todo.get("text")]
 
 
 def _dump(session: dict) -> str:
@@ -322,26 +343,54 @@ def delete(session_id: str) -> bool:
     return storage.delete("sessions", session_id) or existed
 
 
+def _entry(session_id: str, stored: str) -> dict | None:
+    """What the list says about a chat. None when it can't be read."""
+    data = _read(session_id, stored)
+    if data is None:
+        return None
+    return {
+        "id": data["id"],
+        "title": data["title"],
+        "model": data.get("model", "?"),
+        "project_id": data.get("project_id", ""),
+        "project": data.get("project"),
+        "workspace": str(data.get("workspace") or ""),
+        "updated_at": data["updated_at"],
+        "turns": sum(1 for m in data["messages"] if m.get("role") == "user"),
+    }
+
+
+# Something else in it is another shape: see `storage.summaries`.
+_ENTRY_SHAPE = ",".join(_entry("", "{}") or ())
+
+
 def list_all() -> list[dict]:
+    """Every chat with its name and its dates, newest first. What is said in them isn't read."""
     storage.migrate_json_files("sessions", sessions_dir().glob("*.json"))
-    out = []
-    for key, stored in storage.texts("sessions"):
-        data = _read(key, stored)
-        if data is None:
-            continue
-        out.append(
-            {
-                "id": data["id"],
-                "title": data["title"],
-                "model": data.get("model", "?"),
-                "project_id": data.get("project_id", ""),
-                "project": data.get("project"),
-                "updated_at": data["updated_at"],
-                "turns": sum(1 for m in data["messages"] if m.get("role") == "user"),
-            }
-        )
+    out = [entry for _, entry in storage.summaries("sessions", _ENTRY_SHAPE, _entry) if entry]
     out.sort(key=lambda s: s["updated_at"], reverse=True)
     return out
+
+
+# A chart or a question with buttons, as the model writes it into its answer.
+_PANEL_RX = re.compile(r"```hud\s*(.*?)(?:```|\Z)", re.DOTALL)
+_PANEL_LOOKS_RX = re.compile(r'"(?:panel|type|color|accent|level|trend|url)"\s*:\s*"[^"]*"')
+# The last quote may be missing: a panel that was cut off.
+_PANEL_SAID_RX = re.compile(r'("(?:[^"\\]|\\.)*"?)(\s*:)?|-?\d[\d.]*')
+
+
+def _panel_words(panel: re.Match) -> str:
+    """The words on a card, without the JSON around them. "title" found every chat with a chart, and
+    what was found stood between brackets and quotes."""
+    words = []
+    for said in _PANEL_SAID_RX.finditer(_PANEL_LOOKS_RX.sub("", panel[1])):
+        if said[2]:
+            continue  # the name of a field
+        try:
+            words.append(str(json.loads(said[0], strict=False)))
+        except ValueError:
+            words.append(said[0].strip('"'))
+    return " ".join(words)
 
 
 def spoken(messages: list[dict]) -> list[tuple[str, str]]:
@@ -360,7 +409,8 @@ def spoken(messages: list[dict]) -> list[tuple[str, str]]:
         if i in visible:
             text = _display_user_content(m)
         elif m.get("role") == "assistant":
-            text = reasoning.answer_of(str(m.get("content") or "")).strip()
+            text = reasoning.answer_of(str(m.get("content") or ""))
+            text = _PANEL_RX.sub(_panel_words, text).strip()
         else:
             continue
         if text:
@@ -380,15 +430,41 @@ def fold(text: str) -> str:
     return _MARKS_RX.sub("", flat)
 
 
-# What each chat says, folded: {id: (hash of the stored text, title, what was said)}. Folding 500
-# chats takes half a second and the sidebar searches at every keystroke, so only what changed since
-# the last one is read again.
-_FOLDED: dict[str, tuple[int, str, str]] = {}
+class _Folded(NamedTuple):
+    mark: int  # the hash of the stored text this was read from
+    title: str
+    said: str
+    project: str  # its id; the name can change without the chat
+
+
+# What each chat says, folded. Folding 500 chats takes half a second and the page searches at every
+# keystroke, so only what changed since the last search is read again.
+_FOLDED: dict[str, _Folded] = {}
+
+
+def _library() -> list[tuple[str, str, _Folded, str]]:
+    """Every chat, newest first: (id, stored text, what it says, the folded name of its project)."""
+    storage.migrate_json_files("sessions", sessions_dir().glob("*.json"))
+    names = {p["id"]: " ".join(fold(p["name"]).split()) for p in projects.list_all()}
+    rows = storage.texts("sessions")
+    out = []
+    for key, stored in rows:
+        chat, mark = _FOLDED.get(key), hash(stored)
+        if chat is None or chat.mark != mark:
+            data = _read(key, stored) or {"title": "", "messages": []}
+            title = " ".join(fold(data["title"]).split())
+            said_there = " ".join(fold(" ".join(t for _, t in spoken(data["messages"]))).split())
+            chat = _Folded(mark, title, said_there, str(data.get("project_id") or ""))
+            _FOLDED[key] = chat
+        out.append((key, stored, chat, names.get(chat.project, "")))
+    for gone in set(list(_FOLDED)) - {key for key, _ in rows}:
+        _FOLDED.pop(gone, None)
+    return out
 
 
 def search(query: str, limit: int = 50) -> list[dict]:
-    """The chats that have every word of *query* in their title or in what was said, those with
-    the words together first, then the newest.
+    """The chats that have every word of *query* in their title, in what was said or in the name
+    of their project, those with the words together first, then the newest.
 
     It used to look for the query in the stored record. So "user" or "content" found every chat,
     a chat was found by what the model had only thought, and a quote or two lines found nothing.
@@ -396,58 +472,150 @@ def search(query: str, limit: int = 50) -> list[dict]:
     phrase = " ".join(fold(query).split())
     if not phrase:
         return []
-    storage.migrate_json_files("sessions", sessions_dir().glob("*.json"))
-    rows = storage.texts("sessions")
     found = []
-    for at, (key, stored) in enumerate(rows):
-        mark, title, said_there = _FOLDED.get(key, (None, "", ""))
-        if mark != hash(stored):
-            data = _read(key, stored) or {"title": "", "messages": []}
-            title = " ".join(fold(data["title"]).split())
-            said_there = " ".join(fold(" ".join(t for _, t in spoken(data["messages"]))).split())
-            _FOLDED[key] = (hash(stored), title, said_there)
-        if all(word in title or word in said_there for word in phrase.split()):
-            rank = 0 if phrase in title else 1 if phrase in said_there else 2
+    for at, (key, stored, chat, project) in enumerate(_library()):
+        if all(w in chat.title or w in chat.said or w in project for w in phrase.split()):
+            rank = 0 if phrase in chat.title else 1 if phrase in chat.said else 2
             found.append((rank, at, key, stored))
-    for gone in set(list(_FOLDED)) - {key for key, _ in rows}:
-        _FOLDED.pop(gone, None)
     chats = [_read(key, stored) for _, _, key, stored in sorted(found)[: max(1, limit)]]
     return [chat for chat in chats if chat is not None]
 
 
-def snippets(messages: list[dict], query: str, before: int = 30, after: int = 60, most: int = 1):
+# Every word the chats have, for finding one that was typed with a slip. It only grows, and the
+# texts themselves decide what is found, so a word that is gone does no harm.
+_WORDS: set[str] = set()
+_WORDS_OF: dict[str, int] = {}
+_LETTERS_RX = re.compile(r"[^\W\d_]+")
+
+
+def search_close(query: str, limit: int = 50) -> list[tuple[dict, str]]:
+    """What `search` would find had each word been typed without a slip, as (chat, the words it
+    has). For when `search` finds nothing: "landlrd" found nothing at all."""
+    typed = fold(query).split()
+    library = _library()
+    for key, _, chat, project in library:
+        if _WORDS_OF.get(key) != chat.mark:
+            _WORDS.update(_LETTERS_RX.findall(f"{chat.title} {chat.said} {project}"))
+            _WORDS_OF[key] = chat.mark
+    words = list(_WORDS)
+    options = []
+    for word in typed:
+        close = [w for w in words if one_slip(word, w)] if len(word) > 3 and word.isalpha() else []
+        # The one that starts most like it first: "gitar" is a guitar before it is a sitar.
+        close.sort(key=lambda w: (-len(os.path.commonprefix([word, w])), w))
+        options.append([word, *close])
+    found = []
+    for key, stored, chat, project in library:
+        texts = (chat.title, chat.said, project)
+        meant = [next((w for w in some if any(w in t for t in texts)), "") for some in options]
+        if meant and all(meant):
+            found.append((key, stored, " ".join(meant)))
+        if len(found) >= max(1, limit):
+            break
+    chats = [(_read(key, stored), meant) for key, stored, meant in found]
+    return [(chat, words) for chat, words in chats if chat is not None]
+
+
+def one_slip(typed: str, word: str) -> bool:
+    """Whether *typed* is *word* with one letter wrong, missing, too many, or swapped with the next.
+    The start of a longer word counts too, once enough of it is there to mean it."""
+
+    def same(rest: str, of: str) -> bool:
+        return rest == of or (len(typed) > 5 and len(rest) > 2 and of.startswith(rest))
+
+    if len(typed) > len(word) + 1 or (len(typed) < 6 and len(typed) < len(word) - 1):
+        return False
+    at = 0
+    for a, b in zip(typed, word):
+        if a != b:
+            break
+        at += 1
+    left, right = typed[at:], word[at:]
+    return (
+        same(left[1:], right[1:])
+        or same(left, right[1:])
+        or same(left[1:], right)
+        or (left[:2] == right[1::-1] and len(left) > 1 and same(left[2:], right[2:]))
+    )
+
+
+def snippets(
+    messages: list[dict],
+    query: str,
+    before: int = 30,
+    after: int = 60,
+    most: int = 1,
+    title: str = "",
+) -> list[tuple[str, str]]:
     """Where *query* is said: up to *most* pairs of (role, the words around it). Empty when only
-    the title has it."""
-    phrase = " ".join(fold(query).split())
+    the title has it.
+
+    From the first message that has all the words, or else from the one with most of them. The
+    longest word used to decide alone: "garden week 12" led to week 1, the first to say "garden",
+    which the chat's title says too. So what is not in *title* counts first.
+    """
+    words = fold(query).split()
+    known = fold(title)
     said_here = [(role, " ".join(text.split())) for role, text in spoken(messages)]
-    for wanted in [phrase, *sorted(phrase.split(), key=len, reverse=True)]:
-        out = []
-        for role, text in said_here:
-            span = _find(text, wanted) if wanted else None
-            if span is None:
-                continue
-            start, end = max(0, span[0] - before), span[1] + after
-            words = text[start:end].strip()
-            out.append((role, ("…" if start else "") + words + ("…" if end < len(text) else "")))
-            if len(out) == most:
+    fits = [_fit(fold(text), words, known) for _, text in said_here]
+    best = max(fits, default=())
+    return [
+        (role, _excerpt(text, words, before, after))
+        for (role, text), fit in zip(said_here, fits)
+        if fit and fit == best
+    ][:most]
+
+
+def _fit(text: str, words: list[str], known: str) -> tuple[int, ...]:
+    """How well a folded text answers a search: how many of the words it has, those nobody knows
+    from the title first, then how many of them stand together. The page does it the same way when
+    it opens a chat at what was found (`foundFit`)."""
+    here = [w for w in words if w in text]
+    if not here:
+        return ()
+    n = len(words)
+    together = next(
+        size
+        for size in range(n, 0, -1)
+        if any(" ".join(words[i : i + size]) in text for i in range(n - size + 1))
+    )
+    return (sum(w not in known for w in here), len(here), together)
+
+
+def _excerpt(text: str, words: list[str], before: int, after: int) -> str:
+    """The place in *text* where most of the words stand closest together, cut between words."""
+    # Folding can make a text longer or shorter ("ß", "é" typed as two characters), so a place in
+    # the folded text is not one in the text.
+    letters = [text.lower()] if text.isascii() else [fold(char) for char in text]
+    flat = "".join(letters)
+    places = range(len(text)) if text.isascii() else [i for i, f in enumerate(letters) for _ in f]
+    hits = sorted(
+        (m.start(), m.end(), word)
+        for word in set(words)
+        for m in re.finditer(re.escape(word), flat)
+    )
+    if not hits:
+        return ""
+    best, place = (0, 0), (0, 0)
+    for i, (start, end, _) in enumerate(hits):
+        seen: set[str] = set()
+        for j in range(i, len(hits)):
+            at, to, word = hits[j]
+            if at - start > before + after:
                 break
-        if out:
-            return out
-    return []
-
-
-def _find(text: str, wanted: str) -> tuple[int, int] | None:
-    """Where the folded *wanted* is in *text*. Folding can make a text longer or shorter ("ß",
-    "é" typed as two characters), so a place in the folded text is not one in the text."""
-    if wanted not in fold(text):
-        return None
-    flat, places = [], []
-    for i, char in enumerate(text):
-        folded = fold(char)
-        flat.append(folded)
-        places.extend([i] * len(folded))
-    at = "".join(flat).find(wanted)
-    return None if at < 0 else (places[at], places[at + len(wanted) - 1] + 1)
+            if word not in seen:
+                seen.add(word)
+                end = max(end, to)
+                if (len(seen), start - end) > best:
+                    best, place = (len(seen), start - end), (start, end)
+    first, last = places[place[0]], places[place[1] - 1] + 1
+    start, end = max(0, first - before), min(len(text), last + after)
+    if start and text[start - 1] != " ":
+        start = text.find(" ", start, first) + 1 or start
+    if end < len(text) and text[end] != " ":
+        space = text.rfind(" ", last, end)
+        end = space if space >= 0 else end
+    return ("…" if start else "") + text[start:end].strip() + ("…" if end < len(text) else "")
 
 
 def fmt_time(ts: int) -> str:

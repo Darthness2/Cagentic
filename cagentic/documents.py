@@ -23,7 +23,7 @@ import zipfile
 from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
-from typing import IO, Iterable, Iterator
+from typing import IO, Callable, Iterable, Iterator
 
 from . import text_files
 
@@ -38,13 +38,18 @@ _EXTRACT_SECONDS = 30.0
 _MAX_PART_BYTES = 200 * 1024 * 1024
 
 _PICTURE = "This kind of picture can't be read. Save it as a PNG or JPEG and add that."
+_IPHONE = (
+    "This is an iPhone photo (HEIC), which can't be read here. Open it, save it as a JPEG and "
+    "add that."
+)
 _EXPORT = "This file can't be read. Export it as a PDF and add that."
 # What people attach that has no reader in the standard library, and the way to get its text in.
 _INSTEAD = {
     ".doc": "This is the old Word format. Open it in Word, save it as .docx and add that.",
     ".xls": "This is the old Excel format. Open it in Excel, save it as .xlsx and add that.",
     ".ppt": "This is the old PowerPoint format. Open it in PowerPoint, save it as .pptx and add that.",
-    **dict.fromkeys((".heic", ".heif", ".avif", ".tif", ".tiff", ".ico", ".psd"), _PICTURE),
+    **dict.fromkeys((".heic", ".heif"), _IPHONE),
+    **dict.fromkeys((".avif", ".tif", ".tiff", ".ico", ".psd"), _PICTURE),
     **dict.fromkeys((".pages", ".numbers", ".key", ".epub", ".one", ".vsdx", ".pub"), _EXPORT),
     **dict.fromkeys(
         (".zip", ".rar", ".7z", ".gz", ".tar", ".tgz"),
@@ -53,7 +58,8 @@ _INSTEAD = {
 }
 _NOT_TEXT = "There is no text in this file, so a model can't read it."
 _DAMAGED = "This file is damaged and can't be opened."
-_GOES_ON = "… [the document goes on: read_file shows the rest of its lines]"
+_THE_REST = "read_file shows the rest of its lines]"
+_GOES_ON = f"… [the document goes on: {_THE_REST}"
 _NO_TEXT = "(the document has no readable text)"
 _SCANNED = (
     "(no extractable text — this PDF is likely scanned images. "
@@ -88,16 +94,27 @@ def extract_text(path: Path, most: int | None = _EXTRACT_CHAR_CAP) -> str:
     ext = path.suffix.lower()
     if ext == ".pdf":
         return _extract_pdf(path, most)
-    if ext in (".docx", ".docm"):
-        return _extract_docx(path, most)
     readers = {".xlsx": _xlsx, ".xlsm": _xlsx, ".pptx": _pptx, ".pptm": _pptx}
+    readers |= {".docx": _docx, ".docm": _docx}
     if ext in SUPPORTED:
         with _open_zip(path) as zf:
             try:
                 return _capped(readers.get(ext, _open_document)(zf), most) or _NO_TEXT
-            except (KeyError, ValueError, ET.ParseError, zipfile.BadZipFile, OSError) as e:
+            except (
+                KeyError,
+                ValueError,
+                RecursionError,  # nested deeper than any program writes it
+                ET.ParseError,
+                zipfile.BadZipFile,
+                OSError,
+            ) as e:
                 raise DocumentError(_DAMAGED) from e
     raise DocumentError(_INSTEAD.get(ext, f"unsupported document type: {ext or '(no extension)'}"))
+
+
+def goes_on(text: str) -> bool:
+    """Whether `extract_text` left out the rest of a long document."""
+    return text.endswith(_THE_REST)
 
 
 def instead(path: Path) -> str:
@@ -216,13 +233,73 @@ def _ref(el: ET.Element) -> str:
     return next((v for k, v in el.attrib.items() if k.startswith("{") and _local(k) == "id"), "")
 
 
+_TABLES = ("tbl", "table")
+
+
+def _lines(el: ET.Element, text_of: Callable[[ET.Element], str]) -> Iterator[str]:
+    """The paragraphs in *el*, and each row of a table as one line with its cells in their columns.
+
+    Every cell used to be a line of its own, and nothing said any more which price belonged to what.
+    Where a table only lays out the page (a CV, a letter in a frame), its paragraphs stay lines.
+    """
+    for child in el:
+        name = _local(child.tag)
+        if name in ("p", "h"):
+            yield text_of(child)
+        if name in _TABLES:
+            for row in _nearest(child, "tr", "table-row"):
+                cells, column, layout = [], 1, False
+                for cell in _nearest(row, "tc", "table-cell", "covered-table-cell"):
+                    lines = [line for line in _lines(cell, text_of) if line.strip()]
+                    cells.append((column, lines))
+                    layout |= len(lines) > 5 or any(True for _ in _find(cell, *_TABLES))
+                    # Word has one cell where the others have the empty ones as well.
+                    wide = _named(next(_nearest(cell, "gridSpan"), cell), "val")
+                    column += int(wide or _named(cell, "number-columns-repeated") or 1)
+                filled = [lines for _, lines in cells if lines]
+                if layout or (len(filled) == 1 and len(filled[0]) > 1):
+                    yield from (line for lines in filled for line in lines)
+                elif filled:
+                    yield _row((at, " ".join(lines)) for at, lines in cells)
+        elif name != "Fallback":  # the same text box once more, for an older Word
+            yield from _lines(child, text_of)
+
+
+def _nearest(el: ET.Element, *names: str) -> Iterator[ET.Element]:
+    """The first elements of these names on every way down, but not those of a table inside."""
+    for child in el:
+        name = _local(child.tag)
+        if name in names:
+            yield child
+        elif name not in _TABLES:
+            yield from _nearest(child, *names)
+
+
+_MARKS = {"tab": "\t", "br": "\n", "cr": "\n", "noBreakHyphen": "-"}
+
+
+def _office_text(p: ET.Element) -> str:
+    """The text of a Word or PowerPoint paragraph. Paragraphs inside it (a text box) come on their
+    own, and what is set for it isn't text: a tab stop is called like a tab."""
+    out = ""
+    for child in p:
+        name = _local(child.tag)
+        if name == "t":
+            out += child.text or ""
+        elif name in _MARKS:
+            out += _MARKS[name]
+        elif name not in ("p", "pPr", "rPr", "Fallback"):
+            out += _office_text(child)
+    return out
+
+
 def _paragraphs(root: ET.Element) -> Iterator[str]:
-    for p in _find(root, "p"):
-        text = "".join(
-            "\n" if _local(el.tag) == "br" else (el.text or "") for el in _find(p, "t", "br")
-        )
-        if text.strip():
-            yield text
+    return (text for text in _lines(root, _office_text) if text.strip())
+
+
+def _docx(zf: zipfile.ZipFile) -> Iterator[str]:
+    root = _xml(zf, "word/document.xml")
+    return _lines(next(_find(root, "body"), root), _office_text)
 
 
 def _pptx(zf: zipfile.ZipFile) -> Iterator[str]:
@@ -388,52 +465,7 @@ def _open_document(zf: zipfile.ZipFile) -> Iterator[str]:
     for n, page in enumerate(pages or [body], 1):
         if pages:
             yield f"[slide {n} of {len(pages)}]"
-        for p in _find(page, "p", "h"):
-            text = _odf_text(p)
-            if text.strip():
-                yield text
-
-
-# --------------------------------------------------------------- DOCX -------
-
-# WordprocessingML main namespace — stable across every .docx since 2007.
-_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-
-
-def _extract_docx(path: Path, most: int | None) -> str:
-    with _open_zip(path) as zf:
-        try:
-            root = _xml(zf, "word/document.xml")
-        except (KeyError, ET.ParseError, zipfile.BadZipFile) as e:
-            raise DocumentError(_DAMAGED) from e
-
-    body = root.find(f"{_W}body")
-    if body is None:
-        body = root
-
-    paragraphs: list[str] = []
-    total = 0
-    # Each <w:p> is a paragraph; walking its subtree in document order keeps
-    # text runs, tabs and line breaks in the sequence they appear. Paragraphs
-    # inside tables are picked up too (iter() recurses), just flattened.
-    for para in body.iter(f"{_W}p"):
-        parts: list[str] = []
-        for node in para.iter():
-            tag = node.tag
-            if tag == f"{_W}t":  # a run of text
-                parts.append(node.text or "")
-            elif tag == f"{_W}tab":  # tab stop
-                parts.append("\t")
-            elif tag in (f"{_W}br", f"{_W}cr"):  # line / carriage break
-                parts.append("\n")
-        paragraphs.append("".join(parts))
-        total += len(paragraphs[-1])
-        if most is not None and total > most:
-            paragraphs.append(_GOES_ON)
-            break
-
-    text = "\n".join(paragraphs).strip()
-    return text or _NO_TEXT
+        yield from (text for text in _lines(page, _odf_text) if text.strip())
 
 
 # --------------------------------------------------------------- PDF --------
@@ -500,10 +532,7 @@ def _extract_pdf(path: Path, most: int | None) -> str:
         if i == len(pages):
             break
         if most is not None and total > most:
-            out.append(
-                f"… [these are the first {i} of {len(pages)} pages: read_file shows the rest of "
-                "its lines]"
-            )
+            out.append(f"… [these are the first {i} of {len(pages)} pages: {_THE_REST}")
             break
         if time.monotonic() > end:
             out.append(f"… [only the first {i} of {len(pages)} pages: the rest takes too long]")

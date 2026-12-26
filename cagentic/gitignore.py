@@ -229,6 +229,8 @@ def branch_label(root: Path) -> str:
     import subprocess
     import time
 
+    from . import processes
+
     key = str(root)
     now = time.monotonic()
     hit = _STATUS_CACHE.get(key)
@@ -236,26 +238,31 @@ def branch_label(root: Path) -> str:
         return hit[1]
 
     label = ""
-    try:
-        head = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-        if head.returncode == 0:
-            label = head.stdout.strip()
-            # --porcelain is the stable, parseable form; anything at all on
-            # stdout means the tree has uncommitted changes.
-            dirty = subprocess.run(
-                ["git", "-C", str(root), "status", "--porcelain"],
+    git = processes.program("git")
+    # Only in a repository: a Mac without the developer tools has a `git` that opens a window
+    # offering them, and it came back every few seconds.
+    if git and any((folder / ".git").exists() for folder in (root, *root.parents)):
+
+        def ask(*args: str) -> str | None:
+            # No fsmonitor: that is a program the folder's own git config names. UTF-8, as git
+            # writes: in a Windows code page a branch with an umlaut or a Ş came out as rubbish.
+            done = subprocess.run(
+                [git, "-c", "core.fsmonitor=false", "-C", str(root), *args],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
+                stdin=subprocess.DEVNULL,
                 timeout=3,
             )
-            if dirty.returncode == 0 and dirty.stdout.strip():
+            return done.stdout.strip() if done.returncode == 0 else None
+
+        try:
+            label = ask("rev-parse", "--abbrev-ref", "HEAD") or ""
+            # --porcelain is the stable, parseable form; anything at all on
+            # stdout means the tree has uncommitted changes.
+            if label and ask("status", "--porcelain"):
                 label += "*"
-    except (OSError, subprocess.SubprocessError):
-        label = ""
+        except (OSError, subprocess.SubprocessError):
+            label = ""
     _STATUS_CACHE[key] = (now, label)
     return label

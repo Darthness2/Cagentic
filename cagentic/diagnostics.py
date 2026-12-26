@@ -3,17 +3,46 @@
 from __future__ import annotations
 
 import os
+import platform
 import shutil
+import sqlite3
 from pathlib import Path
 
-from . import command_utils, config, sessions
-from .providers import build_client, context_window_for, parse_model
-from .storage import database_path
+from . import __version__, command_utils, config, sessions, storage
+from .providers import CLOUD, context_window_for, parse_model, service_name
 
 # How much of the window the uncompactable floor may take before this is a finding rather than a
 # note. The chat still works above it (the engine always leaves it a fifth of the window), but with
 # less than half left its older messages are summarised all the time.
 _FLOOR_LIMIT = 0.5
+
+
+def about() -> str:
+    """What a report of a problem has to say first."""
+    system = platform.platform(aliased=True, terse=True)
+    return f"{__version__} on {system}, Python {platform.python_version()}"
+
+
+def _chosen_model(cfg: dict, spec: str) -> tuple[bool, str]:
+    """Whether the chosen model can be talked to, and what to do if not.
+
+    Any answer from its provider was enough, so a model that had been deleted passed with a tick,
+    and so did a cloud key that is refused.
+    """
+    from . import model_choice
+
+    try:
+        model = model_choice.resolve(spec, cfg, exact=True, wake=False)
+        provider = parse_model(spec)[0]
+        if provider not in CLOUD:
+            return True, f"{model.name} is installed"
+        label = service_name(cfg, provider)
+        for refused in model_choice.cloud(cfg)[1]:
+            if str(refused).startswith(label):
+                raise refused
+        return True, f"{model.name}, at {label}"
+    except model_choice.Unusable as exc:
+        return False, model_choice.in_one_line(exc, exc.outside)
 
 
 def run(cfg: dict) -> dict:
@@ -22,6 +51,7 @@ def run(cfg: dict) -> dict:
     def add(name: str, ok: bool, detail: str) -> None:
         checks.append({"name": name, "ok": ok, "detail": detail})
 
+    add("version", True, about())
     cfg_dir = config.config_dir()
     try:
         cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -36,15 +66,12 @@ def run(cfg: dict) -> dict:
 
     model_spec = str(cfg.get("model") or "")
     if model_spec:
-        provider, model = parse_model(model_spec)
         try:
-            client = build_client(cfg, provider)
-            available = client.list_models()
-            add("provider", True, f"{provider}:{model}; {len(available)} model(s) visible")
-        except Exception as exc:
-            add("provider", False, f"{provider}: {exc}")
+            add("provider", *_chosen_model(cfg, model_spec))
+        except Exception as exc:  # a diagnostic must never be the thing that breaks
+            add("provider", False, f"{model_spec}: {exc}")
     else:
-        add("provider", False, "no model configured")
+        add("provider", False, "No model is chosen yet. Choose one with: cagentic --setup")
 
     # What every request costs before a single word of conversation: the tool
     # definitions plus the system prompt. Neither can be compacted away, so when
@@ -91,8 +118,15 @@ def run(cfg: dict) -> dict:
 
     roots = os.environ.get("CAGENTIC_WORKSPACE_ROOTS") or str(Path.cwd())
     add("workspace_roots", True, roots)
-    add("sqlite", True, str(database_path()))
-    add("sessions", True, f"{len(sessions.list_all())} saved")
+    try:
+        saved = len(sessions.list_all())
+        # Asked after the reading, which is what finds the damage. It said all was well while the
+        # database was being put together again from a backup.
+        trouble = storage.problem()
+        add("sqlite", not trouble, trouble or str(storage.database_path()))
+        add("sessions", True, f"{saved} saved")
+    except (OSError, sqlite3.Error) as exc:
+        add("sqlite", False, str(exc))
     add("git", shutil.which("git") is not None, shutil.which("git") or "not installed")
     raw_browser = cfg.get("browser")
     browser = raw_browser if isinstance(raw_browser, dict) else {}
