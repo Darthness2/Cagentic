@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import socket
 import threading
 import time
@@ -941,12 +942,14 @@ def test_a_model_that_couldnt_be_loaded_comes_with_the_step_that_helps(
     monkeypatch.setattr(ollama, "load", load)
     pg.evaluate("m => loadModel(m)", QWEN)
     notice = pg.locator("#appToast.show")
-    expect(notice).to_contain_text("couldn\u2019t be loaded")
+    said = str(error).replace(f'"{QWEN}"', "Qwen3 0.6B")  # by the name it has everywhere
+    named = said.startswith("Qwen3 0.6B")  # "Qwen3 couldn't be loaded. Qwen3 isn't installed."
+    whole = said if named else f"Qwen3 0.6B couldn\u2019t be loaded. {said}"
+    expect(notice).to_have_text(re.compile("^" + re.escape(whole)))
     expect(notice.locator(".toast-act")).to_have_text([help_with_it] if help_with_it else [])
 
     pg.click("#modelSwitch")
     row = pg.locator("#mmList .mm-row", has=pg.locator(".mm-item.active"))
-    said = str(error).replace(f'"{QWEN}"', "Qwen3 0.6B")  # by the name it has everywhere
     expect(row.locator(".mem-detail")).to_have_text(said)
     button = row.locator("[data-mem]")
     if help_with_it:

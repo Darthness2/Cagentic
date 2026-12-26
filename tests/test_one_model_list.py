@@ -787,9 +787,14 @@ def test_after_a_crash_the_row_says_when_the_half_model_is_gone(engine):
     later.recall()
     assert later.list()[0]["error"].endswith("What had arrived is being removed.")
     later.clear_interrupted()
-    assert later.list()[0]["error"].endswith(
-        "What had arrived was removed, so a retry starts over."
-    )
+    gone = "was closed. What had arrived was removed, so a retry starts over."
+    assert later.list()[0]["error"].endswith(gone)
+    # It stays noted until Magnitude runs again, and each start until then said it once more.
+    for _start in range(2):
+        later = local_models.Downloads(closes="Cagentic")
+        later.recall()
+        later.clear_interrupted()
+        assert later.list()[0]["error"].endswith(gone)
 
 
 def test_a_model_magnitude_refuses_goes_to_ollama_if_it_can_run_there(gateway, engine, monkeypatch):
