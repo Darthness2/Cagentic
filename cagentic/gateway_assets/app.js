@@ -3720,11 +3720,13 @@ function showProjectCtx(e,projectId){
   requestAnimationFrame(()=>m.querySelector('.ctx-item')?.focus());
 }
 function hideCtx(restoreFocus=false){
-  const opener=_ctxOpener;
+  let opener=_ctxOpener;
+  // Drawn again under the open menu, the list has another button there.
+  if(opener&&!opener.isConnected) opener=nameRow(_projCtxId?{kind:'project',id:_projCtxId}:{kind:'chat',id:_ctxChatId})?.querySelector('.ci-menu-btn,.sg-menu');
   $('#ctxMenu').classList.add('hidden');
   opener?.setAttribute('aria-expanded','false');
   _ctxChatId=null; _projCtxId=null; _ctxOpener=null;
-  if(restoreFocus&&opener?.isConnected) opener.focus();
+  if(restoreFocus) opener?.focus();
 }
 document.addEventListener('click',e=>{
   const m=$('#ctxMenu');
@@ -4794,6 +4796,7 @@ async function catchUp(){
   let b;
   try{ b=await api(forChat('/api/bootstrap')); requireCurrent(b); }catch(e){ return; }
   if(state.busy||state.creatingChat||!Array.isArray(b.chats)) return;
+  if((b.user_name||'')!==state.userName){ state.userName=b.user_name||''; if(log.querySelector('.j-empty')) showEmpty(); }
   const day=new Date().toDateString(), same=JSON.stringify([b.chats,b.projects])===JSON.stringify([state.chats,state.projects]);
   // A message that was sent, asked again or taken back elsewhere, or another version of it: the last
   // question here isn't the last one there.

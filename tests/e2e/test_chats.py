@@ -194,6 +194,10 @@ def test_the_keyboard_keeps_its_place_in_the_sidebar(app, window):
     page.focus(f"[aria-label='Open menu for {gone}']")
     page.evaluate("renderSessions()")
     assert page.evaluate(at) == f"Open menu for {gone}"
+    page.keyboard.press("Enter")  # and the same while its menu is open
+    page.evaluate("renderSessions()")
+    page.keyboard.press("Escape")
+    until(lambda: page.evaluate(at), f"Open menu for {gone}")
     for key in ("Enter", "End", "Enter", "Tab", "Enter"):
         page.keyboard.press(key)
         page.wait_for_timeout(60)
@@ -434,6 +438,14 @@ def test_coming_back_to_the_window_shows_what_was_added_elsewhere(app, window):
         lambda: page.locator(".user-message-text").all_inner_texts(),
         ["one about some trees", "asked in the terminal"],
     )
+
+
+def test_a_new_name_greets_in_every_window(app, window):
+    page = window()
+    assert page.inner_text(".j-empty-title") == "What should we work on?"
+    app.update_settings({"user_name": "Nora"})
+    page.evaluate("_caughtUpAt = 0; window.dispatchEvent(new Event('focus'))")
+    until(lambda: page.inner_text(".j-empty-title"), "What should we work on, Nora?")
 
 
 def test_a_chat_is_renamed_where_its_name_stands(app, window):
