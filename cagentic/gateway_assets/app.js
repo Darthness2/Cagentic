@@ -3292,6 +3292,7 @@ function statsRow(s){
   const read=(+s.input||0)+(+s.cache_read||0)+(+s.cache_write||0);
   if(read) facts.push('Read '+read.toLocaleString(UI_LANG)+' tokens'+(s.cache_read?', '+(+s.cache_read).toLocaleString(UI_LANG)+' of them from the cache':''));
   if(out) facts.push('Wrote '+out.toLocaleString(UI_LANG)+' tokens'+(writing>=.2?' in '+writing.toFixed(1)+' s':''));
+  if(s.cost&&s.cost.helpers>0) facts.push('Helpers cost '+fmtCost(s.cost.helpers)+' of it');
   if(s.load_ms>=1000) facts.push('Loading the model took '+fmtSeconds(s.load_ms));
   if(s.model) facts.push(s.model.replace(/^ollama:/,''));
   if(!parts.length) return null;

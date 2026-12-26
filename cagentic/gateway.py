@@ -97,6 +97,7 @@ from .providers import (
     OPENAI_URL,
     MissingKeyError,
     WrongKeyError,
+    ask_briefly,
     check_cloud,
     cloud_address,
     cloud_key,
@@ -3029,19 +3030,15 @@ class Gateway:
         return not any(m.get("role") == "user" for m in messages)
 
     @staticmethod
-    def _ask_title(client, model: str, msgs: list[dict]) -> str:
-        """Ask *model* for a 3-6 word title; "" when it can't give one."""
+    def _ask_title(client, model: str, msgs: list[dict], count=None) -> str:
+        """Ask *model* for a 3-6 word title; "" when it can't give one. *count* hears what that
+        used."""
         convo = "\n".join(f"{m['role']}: {_clean(m.get('content') or '')[:300]}" for m in msgs[:4])
         prompt = f"{_NAME_IT}\n\n{convo}"
         try:
             # A new chat is named before its first reply starts, so this call is time the user
             # waits through: a local model is asked not to reason about five words first.
-            if hasattr(client, "short_answer"):
-                reply = client.short_answer(model, prompt)
-            else:
-                ask = [{"role": "user", "content": prompt}]
-                reply = client.chat(model, ask, options={"temperature": 0.2}).get("content")
-            title = _as_title(_clean(reply or ""))
+            title = _as_title(_clean(ask_briefly(client, model, prompt, count=count)))
         except Exception:
             if not hang_up.stopped():
                 _log.warning("autotitle: model call failed, falling back", exc_info=True)
@@ -3108,7 +3105,7 @@ class Gateway:
 
         def work() -> None:
             with hang_up.on(asking):
-                result["title"] = self._ask_title(client, model, said)
+                result["title"] = self._ask_title(client, model, said, engine.count_cost)
 
         worker = threading.Thread(target=work, name="cagentic-chat-title", daemon=True)
         worker.start()
@@ -3324,7 +3321,7 @@ class Gateway:
             run.text = _clean(run.text)
             said = run.render()
             if routines.get_routine(self._routine_id):  # or it was deleted meanwhile
-                chat = routine_agent.keep(routine, said, spec or self._model_spec)
+                chat = routine_agent.keep(routine, said, spec or self._model_spec, run.stats)
                 routines.keep_chat(self._routine_id, chat)
             return said
         finally:

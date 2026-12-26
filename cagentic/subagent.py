@@ -420,6 +420,7 @@ def fork_subagent(
         failed = f"{type(e).__name__}: {e}"
     finally:
         unfollow()
+        parent.count_helper(sub)
         if sub_state.edit_history:
             # /undo and /rewind knew nothing of the files a helper had changed.
             edits = [*parent.state.edit_history, *sub_state.edit_history]

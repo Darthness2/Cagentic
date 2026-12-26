@@ -285,6 +285,28 @@ def _price(model_spec: str, cfg: dict) -> _Price | None:
     return _PRICES.get(_SNAPSHOT.sub("", name.lower()))
 
 
+def ask_briefly(
+    client: Any,
+    model: str,
+    prompt: str,
+    *,
+    limit: int = 0,
+    count: Callable[[dict], None] | None = None,
+) -> str:
+    """Something short for the app itself, such as a chat's name, without paying for thoughts about
+    it. *limit* is for the engines on this computer, which have a way of their own: with a cloud
+    model what little it does think would count towards it. *count* hears what that used."""
+    if hasattr(client, "short_answer"):
+        longest = {"limit": limit} if limit else {}
+        return str(client.short_answer(model, prompt, **longest) or "")
+    ask = [{"role": "user", "content": prompt}]
+    options = {"temperature": 0.2, "effort": "low", "think": False}
+    reply = client.chat(model, ask, options=options) or {}
+    if count is not None:
+        count(reply.get("usage") or {})
+    return str(reply.get("content") or "")
+
+
 def estimate_cost(usage: dict, model_spec: str, cfg: dict) -> float | None:
     """USD for one request, or None when the model has no known rate.
 

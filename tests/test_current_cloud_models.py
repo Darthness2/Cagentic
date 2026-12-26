@@ -39,6 +39,7 @@ from cagentic import anthropic_client, hang_up
 from cagentic.engine import QueryEngine
 from cagentic.ollama_client import OllamaError
 from cagentic.openai_client import OpenAIClient, OpenAIError
+from cagentic.providers import ask_briefly, estimate_cost
 from cagentic.state import AppState
 
 READ_FILE = {
@@ -261,6 +262,18 @@ def test_what_a_reply_cost_is_counted(cloud):
     }
 
 
+def test_what_a_helper_cost_is_part_of_the_reply(cloud, agent):
+    """A cent stood under a reply whose helpers had cost a dollar."""
+    cloud.replies = [[call("agent_call", prompt="Read a.txt")], [say("one")], [say("It says one.")]]
+    engine = agent("claude-opus-5-6")
+    engine.state.update(yolo=True, active_model_spec="anthropic:claude-opus-5-6")
+    done = next(e.data for e in engine.submit_message("Have a helper look") if e.kind == "done")
+    assert len(cloud.asked) == 3 and done["text"] == "It says one."
+    one = estimate_cost(cloud.usage, "anthropic:claude-opus-5-6", {})
+    cost = done["stats"]["cost"]
+    assert cost["spent"] == pytest.approx(3 * one) and cost["helpers"] == pytest.approx(one)
+
+
 def test_what_openrouter_charged_is_what_is_said(cloud, agent, monkeypatch):
     # Its models have no price here, so nothing was said, though every answer has it in it.
     monkeypatch.setattr(OpenAIClient, "_service", "openrouter.ai")
@@ -438,7 +451,9 @@ def test_a_gpt_that_cannot_stop_thinking_keeps_it_short(cloud, agent):
 @pytest.mark.parametrize("model", [*GPT, *CLAUDE])
 def test_the_name_of_a_chat_is_not_thought_about(cloud, model):
     client = cloud.openai() if model in GPT else cloud.anthropic()
-    assert client.short_answer(model, "Name this chat.") == "Hello."
+    used: list[dict] = []
+    assert ask_briefly(client, model, "Name this chat.", count=used.append) == "Hello."
+    assert used[0]["output"] == 34  # it is on the bill, too
     body = cloud.asked[-1]
     if effort := (body.get("output_config") or body.get("reasoning") or {}).get("effort"):
         assert effort in ("none", "low")

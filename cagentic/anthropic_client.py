@@ -591,13 +591,6 @@ class AnthropicClient:
     ) -> dict:
         return in_one_piece(self.chat_stream_assembled(model, messages, tools, options))
 
-    def short_answer(self, model: str, prompt: str, limit: int = 32) -> str:
-        """A few words for the app itself, such as a chat's name, without paying for thoughts about
-        it. *limit* is for local models: here what little it does think would count towards it."""
-        ask = [{"role": "user", "content": prompt}]
-        options = {"temperature": 0.2, "effort": "low", "think": False}
-        return self.chat(model, ask, None, options).get("content") or ""
-
     # ------------------------------------------------------------------
     # Streaming chat
     # ------------------------------------------------------------------

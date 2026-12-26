@@ -646,6 +646,8 @@ def _report_cost(agent: Agent) -> None:
     # A chat can go from one model to another, and only some of them have a known price.
     more = " and what the replies of models without a published rate cost"
     ui.list_item("cost", detail=fmt_cost(spent) + (more if report["unpriced"] else ""))
+    if report["helpers"] > 0:
+        ui.list_item("helpers", detail=f"{fmt_cost(report['helpers'])} of it")
     saved = report.get("saved") or 0.0
     if saved >= 0.005:
         ui.list_item("saved by caching", detail=fmt_cost(saved))

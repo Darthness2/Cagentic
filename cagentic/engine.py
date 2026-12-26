@@ -91,8 +91,9 @@ _NO_USAGE = {
     "load_ms": 0,
     "write_ms": 0,
 }
-# What the requests came to in dollars, and how many went to a model whose price isn't known.
-_NO_BILL = {"spent": 0.0, "saved": 0.0, "unpriced": 0}
+# What the requests came to in dollars, how much of it was for helpers, and how many went to a
+# model whose price isn't known.
+_NO_BILL = {"spent": 0.0, "saved": 0.0, "helpers": 0.0, "unpriced": 0}
 
 # How many identical tool-call/result repeats to tolerate before steering
 # the model. Was 2 — far too eager: any innocent duplicate tripped a steer.
@@ -1993,11 +1994,11 @@ class QueryEngine:
 
         cfg = self.config or {}
         known = self._own_window.get(self._spec, (0, 0.0))[0]
-        if known and self._own_server() and not window_by_hand(self._spec, cfg):
+        if known and self.own_server() and not window_by_hand(self._spec, cfg):
             return known
         return context_window_for(self._spec, cfg)
 
-    def _own_server(self) -> bool:
+    def own_server(self) -> bool:
         """Whether the model runs in a program of one's own on this computer or in the house: LM
         Studio, or llama.cpp's server. They load a model with a length that is set there."""
         from .providers import is_public, own_service, parse_model
@@ -2015,7 +2016,7 @@ class QueryEngine:
         """
         from .providers import parse_model
 
-        spec, own = self._spec, self._own_server()
+        spec, own = self._spec, self.own_server()
         ask = getattr(self.client, "model_limits", None)
         if not own and parse_model(spec)[0] != "ollama" or not callable(ask):
             # OpenRouter has models by the same names as LM Studio, whose address stood here before.
@@ -2036,7 +2037,14 @@ class QueryEngine:
         return self._own_window[spec][0]
 
     def _count(self, usage: dict) -> None:
-        """Adds what one request used, and what it cost.
+        """Adds what one request of a reply used, and what it cost."""
+        for key in _NO_USAGE:
+            self._usage[key] += usage.get(key, 0)
+        self.count_cost(usage)
+
+    def count_cost(self, usage: dict, spec: str = "") -> None:
+        """Adds what one request cost: of a reply, or for something beside it (the chat's name, a
+        summary, learning), which was paid for and in no number anywhere.
 
         Priced here, by the model that was asked and the length of this request. All tokens of a
         chat used to be priced as the model's it was on at the end: a chat begun on this computer
@@ -2044,16 +2052,22 @@ class QueryEngine:
         """
         from .providers import cost_without_cache, estimate_cost
 
-        for key in _NO_USAGE:
-            self._usage[key] += usage.get(key, 0)
-        cfg = self.config or {}
-        spent = estimate_cost(usage, self._spec, cfg)
+        cfg, spec = self.config or {}, spec or self._spec
+        spent = estimate_cost(usage, spec, cfg)
         if spent is None:
             self._bill["unpriced"] += 1
             return
-        full = cost_without_cache(usage, self._spec, cfg)
+        full = cost_without_cache(usage, spec, cfg)
         self._bill["spent"] += spent
         self._bill["saved"] += max(0.0, (full or 0.0) - spent)
+
+    def count_helper(self, helper: QueryEngine) -> None:
+        """Adds what a helper cost to the chat that sent it. "$0.01" stood under a reply whose
+        helpers had cost fifty times as much."""
+        bill = helper._bill
+        for key in ("spent", "saved", "unpriced"):
+            self._bill[key] += bill[key]
+        self._bill["helpers"] += bill["spent"]
 
     def cost_report(self, *, turn: bool = False) -> dict:
         """What the chat cost since it was opened, or with *turn* its current turn — computed here
@@ -2061,8 +2075,8 @@ class QueryEngine:
 
         `spent` is None (not 0.0) when the model has no known rate, so a
         renderer can say "unknown" instead of implying the turn was free.
-        `saved` is what prompt caching took off the bill. `unpriced` says that some of the
-        requests aren't in it.
+        `saved` is what prompt caching took off the bill, and `helpers` the part of `spent` that
+        helpers cost. `unpriced` says that some of the requests aren't in it.
         """
         base = self._bill_at_turn_start if turn else _NO_BILL
         bill = {key: value - base[key] for key, value in self._bill.items()}
@@ -2070,6 +2084,7 @@ class QueryEngine:
         return {
             "spent": bill["spent"] if known else None,
             "saved": bill["saved"] if known else None,
+            "helpers": bill["helpers"],
             "unpriced": bill["unpriced"] > 0,
             "model": self._spec,
         }
@@ -2153,7 +2168,7 @@ class QueryEngine:
 
         if parse_model(self._spec)[0] == "ollama":
             return self._model_maximum() == self.context_window()
-        return not self._own_server()
+        return not self.own_server()
 
     def _more_room(self) -> str:
         """What to do about a window that is too small, as the end of a sentence."""
@@ -2202,7 +2217,7 @@ class QueryEngine:
         fail or make no sense, for a reason no amount of shortening the chat can fix. And when
         there is room for no tool at all, where it is only a number in another program."""
         window = self.context_window()
-        if 0 < window < TINY_WINDOW and self._own_server() and self.state.tools_enabled:
+        if 0 < window < TINY_WINDOW and self.own_server() and self.state.tools_enabled:
             if (self._spec, window) not in _told_no_tools:
                 _told_no_tools.add((self._spec, window))
                 yield Message("warn", {"text": NO_ROOM_FOR_TOOLS.format(window=window)})
@@ -3245,6 +3260,7 @@ class QueryEngine:
                     reply = self.client.chat(
                         model=self.model, messages=ask, tools=None, options=options, **extra
                     )
+                self.count_cost(reply.get("usage") or {})
                 result["text"] = reasoning.answer_of(str(reply.get("content") or ""))
             except Exception:
                 if not self.stopping():
