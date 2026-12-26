@@ -193,6 +193,18 @@ def test_an_overview_of_0_7_0_is_not_shown_beside_what_it_was_about():
     assert proactive.unread_count() == 2
 
 
+def test_after_some_days_away_what_is_nearest_stands_first():
+    """All of it is noticed in one moment, and the bell had it in any order."""
+    now = time.time()
+    for hours in (30, 2, 50, 8, 90):
+        reminders.add(f"{hours} hours ago", due_at=now - hours * 3600)
+    personal_os.create_event("Dentist", start_at=now + 600, end_at=now + 4200)
+    proactive.scan(now=now)
+    shown = [item["title"].split(" in ")[0] for item in proactive.board()["items"]]
+    assert "Dentist" in shown[0]
+    assert shown[1:] == [f"{hours} hours ago" for hours in (2, 8, 30, 50, 90)]
+
+
 def test_a_snoozed_reminder_rings_again_at_its_new_time():
     kept = reminders.add("Call the dentist", due_at=_at(9))
     assert len(_between(_at(9), _at(9, 5))) == 1
