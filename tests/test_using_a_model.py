@@ -540,15 +540,17 @@ def _ending(
     model: str = "gemma3:12b",
     fixed: bool = False,
     others: tuple[str, ...] = (),
+    longer: bool = True,
 ):
     """What the page shows for a reply that ended like this: the sentence, then its buttons.
 
-    *fixed*: it has looked since, and what was missing is there. *others* are in memory too."""
+    *fixed*: it has looked since, and what was missing is there. *others* are in memory too.
+    *longer*: this model can read more at once than it does now."""
     if isinstance(error, Exception):
         error = {"how": "failed", "text": str(error), "code": getattr(error, "code", "other")}
     setup = (
         f"const state={{settings:{{models:[],model:{json.dumps(model)}}}}}, mm={{catalog:null}},"
-        "mem={available:true,rows:new Map()}, _ctxUsage={adjustable:true};"
+        f"mem={{available:true,rows:new Map()}}, _ctxUsage={{adjustable:{json.dumps(longer)}}};"
         f"{json.dumps(others)}.forEach(name=>mem.rows.set(name,{{name,state:'loaded'}}));"
         "function modelState(){ return {kind:'idle'}; } function getOllama(){}"
         f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)}}};"
@@ -645,6 +647,14 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
         'OpenAI doesn\'t offer "gpt-9" to this key.',
         "Try another model",
     ]
+    full_chat = {"how": "failed", "code": "too_long", "text": engine.TOO_LONG}
+    assert _ending(full_chat) == [
+        "This chat is too long for this model, even with the older messages summed up.",
+        "Ask in a new chat",
+        "Raise the context length",
+    ]
+    # One made for 2,048 tokens can't be given more, and in a new chat it may be too much as well.
+    assert _ending(full_chat, longer=False)[1:] == ["Ask in a new chat", "Try another model"]
     assert _ending(engine.STOPPED) == ["This reply was stopped.", "Try again"]
 
 

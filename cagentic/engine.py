@@ -1884,8 +1884,8 @@ class QueryEngine:
             "shorten_at": shorten_at if shorten_at < limit else 0,
             # The window is too small for all the tools that are switched on.
             "fewer_tools": self.tool_groups() != active_groups(self.state.tool_groups),
-            # Only a local model's window is a setting; a cloud model's is fixed.
-            "adjustable": parse_model(self._spec)[0] == "ollama",
+            # Only a local model's window is a setting, up to what the model was made for.
+            "adjustable": parse_model(self._spec)[0] == "ollama" and self._model_maximum() != limit,
         }
 
     def compact_threshold(self) -> int:
