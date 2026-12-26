@@ -2018,8 +2018,9 @@ function waysToAModel(){
     ...(quick?[{icon:'i-arrow-down',title:'Start with a smaller one',sub:modelTitle(small.model)+', about '+fmtSize(small.size)+'. Quicker to download and to answer',run:()=>getFirst(small.model)}]:[]),
     ...NO_MODEL];
 }
-// The next thing to do is to write, so the message box gets the focus and not the Cancel button.
-async function getFirst(model){ await mbStartPull(model,modelTitle(model)); if(!_visibleDialog()) input.focus(); }
+// The next thing to do is to write, so the message box has the focus at once. Until the gateway had
+// answered it was on the Cancel button, whose space bar stopped the download at the first word.
+function getFirst(model){ mbStartPull(model,modelTitle(model)); input.focus(); }
 // The way to a first model, on the first screen itself: what to download, how far it is, and what
 // went wrong if it did. It led to a window with four tabs, and the wait was spent looking at it.
 function drawFirstModel(){
@@ -5000,6 +5001,18 @@ function closeModelMenu(){
 for(const type of ['mousedown','mouseup','click','dblclick']) document.addEventListener(type,e=>{
   if(e.detail>1&&performance.now()-mm.chosenAt<600){ e.preventDefault(); e.stopPropagation(); }
 },true);
+// Many people double-click everything. Where the first click had put something else under the pointer,
+// the second one pressed that: Download became Cancel, and the download was gone before it began.
+// The same for a button that says the opposite now, and for a menu that would open and close.
+let _firstPress='';
+for(const type of ['mousedown','click']) document.addEventListener(type,e=>{
+  const b=e.target.closest('button,a,[role="button"]');
+  const says=b?[b.textContent.trim()||b.title,...['expanded','pressed','checked'].map(is=>b.getAttribute('aria-'+is))].join():'';
+  if(e.detail>1&&says!==_firstPress){ e.preventDefault(); e.stopPropagation(); } // nor does it take the focus
+  if(type==='click'&&e.detail<2) _firstPress=says;
+},true);
+// And Enter held a moment too long is one press.
+document.addEventListener('keydown',e=>{ if(e.repeat&&e.key==='Enter'&&e.target.closest('button,a')) e.preventDefault(); },true);
 // The menu belongs to whoever is in it: Tab past its end, or a shortcut leading elsewhere, closes it.
 document.addEventListener('focusin',e=>{
   if(modelMenuOpen()&&!e.target.closest('#modelMenu,#modelSwitch')) closeModelMenu();
@@ -6477,7 +6490,7 @@ $('#stDeleteAll').onclick=()=>{
 // dial in data-tune and posts only that one; an empty box is "automatic" (null). What the
 // model allows comes from /api/tuning, asked for when the pane opens rather than on every
 // settings read, because it talks to Ollama.
-let _tuneStatus=null, _tuneAsk=0;
+let _tuneStatus=null, _tuneAsk=0, _tnMoving=false;
 const TN_CTX=[4096,8192,16384,24576,32768,49152,65536,98304,131072,196608,262144,524288,1048576];
 const tnK=n=>n%1024===0||n>=10240?Math.round(n/1024)+'K':n.toLocaleString(UI_LANG);
 // The slider stops at what the model supports; the box beside it takes any number.
@@ -6525,17 +6538,17 @@ function tnFill(){
       el.value=s; return;
     }
     if(el.type==='number'){ el.placeholder=params[name]!==undefined?'Auto ('+params[name]+')':'Auto'; }
-    if(el===active&&el.type==='number') return;
+    if(el.type==='number'&&(el===active||_tnMoving&&name==='num_ctx')) return;
     el.value=v===null||v===undefined?'':v;
     if(!el.closest('.st-row').querySelector('.st-field-error')) return;
     stFieldError(el,''); if(name==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint');
   });
   $('#tnCompactVal').textContent=t.compact_at+'%';
   const stops=tnStops(), range=$('#tnCtxRange'), tokens=t.num_ctx||tnAuto(); range.max=stops.length-1;
-  if(range!==active){ let at=stops.findIndex(n=>n>=tokens); range.value=at<0?stops.length-1:at; }
+  if(range!==active&&!_tnMoving){ let at=stops.findIndex(n=>n>=tokens); range.value=at<0?stops.length-1:at; }
   range.setAttribute('aria-valuetext',(t.num_ctx?'':'Automatic, ')+tnK(tokens)+' tokens');
   $('#tn-num_ctx').placeholder='Auto ('+tnK(tnAuto())+')';
-  tnCtxHint(t.num_ctx);
+  if(!_tnMoving) tnCtxHint(t.num_ctx);
   $('#tnLayersHint').textContent='0 runs the model on the processor only. Automatic fits as many as it can.'+(limits.layers?' This model has '+limits.layers+'.':'');
   tnPaintStatus();
 }
@@ -6588,7 +6601,9 @@ document.querySelectorAll('#stPane-tuning [data-tune]').forEach(el=>{
   });
 });
 $('#tn-compact_at').addEventListener('input',e=>{ $('#tnCompactVal').textContent=e.target.value+'%'; });
-$('#tnCtxRange').addEventListener('input',e=>{ const n=tnStops()[+e.target.value]; $('#tn-num_ctx').value=n; tnCtxHint(n); });
+// While the slider is held, an answer to something else doesn't put the saved number back beside it.
+for(const type of ['pointerup','change','blur']) $('#tnCtxRange').addEventListener(type,()=>{ _tnMoving=false; });
+$('#tnCtxRange').addEventListener('input',e=>{ const n=tnStops()[+e.target.value]; _tnMoving=true; $('#tn-num_ctx').value=n; tnCtxHint(n); });
 $('#tnCtxRange').addEventListener('change',e=>tnSave('num_ctx',tnStops()[+e.target.value]));
 $('#tnReset').onclick=()=>showConfirm('Every setting on this page, temperature included, goes back to how Cagentic came.',
   ()=>{ saveSetting({tuning_reset:true}).then(memPoll); },{title:'Reset this page?',ok:'Reset'});
@@ -7086,7 +7101,8 @@ function mbDraw(box,html){
   // A bar takes the place of the Download that was pressed. The row keeps the focus then, and Tab
   // goes on from there; without the row it is the search box, or the message box on the first screen.
   if(!next&&again&&again.tabIndex<0) again.tabIndex=-1; // a row that is a button can have it already
-  (next||again||$(box.id==='firstModel'?'#input':mb.tab==='recommended'?'#mbTabRec':'#mbSearch')).focus({preventScroll:true});
+  const first=box.id==='firstModel', write=first&&had.matches('[data-pull]'); // see getFirst
+  (!write&&(next||again)||$(first?'#input':mb.tab==='recommended'?'#mbTabRec':'#mbSearch')).focus({preventScroll:true});
 }
 function mbEmpty(title,body,action){
   return '<div class="mb-empty"><strong>'+esc(title)+'</strong><p>'+esc(body)+'</p>'+(action||'')+'</div>';

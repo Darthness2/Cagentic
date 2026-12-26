@@ -492,11 +492,23 @@ def test_a_context_length_that_is_too_much_says_so_before_it_is_loaded(gw, pg):
         until(lambda s=said: s in hint())
         warns = "pending" in (pg.get_attribute("#tnCtxHint", "class") or "")
         assert warns is (typed != "40960")
-    # The slider says it while it is moved, before anything is saved.
-    pg.evaluate("const r=$('#tnCtxRange'); r.value=0; r.dispatchEvent(new Event('input'))")
+    # The slider says it while it is moved, before anything is saved, and an answer to something
+    # else that comes meanwhile doesn't put the saved number back.
+    slider = pg.locator("#tnCtxRange")
+    slider.scroll_into_view_if_needed()
+    box = slider.bounding_box()
+    left, right, y = box["x"] + 1, box["x"] + box["width"] - 1, box["y"] + box["height"] / 2
+    pg.mouse.move(right, y)
+    pg.mouse.down()
+    pg.mouse.move(left, y, steps=4)
     assert "leaves little room" in hint()
-    pg.evaluate("const s=$('#tnCtxRange'); s.value=s.max; s.dispatchEvent(new Event('input'))")
+    pg.evaluate("tnLoadStatus()")
+    pg.wait_for_function("performance.getEntriesByName(location.origin+'/api/tuning').length>1")
+    pg.wait_for_timeout(100)
+    assert "leaves little room" in hint() and pg.input_value("#tn-num_ctx") == "4096"
+    pg.mouse.move(right, y, steps=4)
     assert "won\u2019t load" in hint()
+    pg.mouse.up()
     # Unknown is not said, and neither is advice nobody can use.
     for longest in ({"good": None, "slow": None}, {"good": 0, "slow": 262144}, None):
         local.tuning["longest"] = longest
