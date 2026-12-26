@@ -1599,12 +1599,14 @@ def test_no_notice_about_a_model_that_the_header_is_at_work_with(dialog: Dialog)
     dialog.until(lambda: "Loading" in page.inner_text("#msState"), "the header to say so")
     dialog.says[PULLS] = {"pulls": [pull(mine), pull(other)]}
     page.evaluate("mbPoll()")
-    dialog.until(lambda: page.evaluate("mb.pulls.length") == 2, "the downloads")
+    dialog.until(lambda: page.evaluate("mb.said.length") == 2, "the downloads")
+    # The page clears the row of a model that is in use, as nobody needs that one any more.
+    dialog.says[PULL + "/dismiss"] = {"pulls": [pull(other)]}
     dialog.says[PULLS] = {"pulls": [pull(mine, "done"), pull(other)]}
-    dialog.until(lambda: page.evaluate("mb.pulls[0].state") == "done", "the first one")
+    dialog.wait_for_request(PULL + "/dismiss")
     page.wait_for_timeout(400)
     assert note.count() == 0
-    dialog.says[PULLS] = {"pulls": [pull(mine, "done"), pull(other, "done")]}
+    dialog.says[PULLS] = {"pulls": [pull(other, "done")]}
     sync_api.expect(note).to_contain_text("Qwen3 8B is downloaded.")
     assert note.get_by_role("button", name="Use it").is_visible()
 

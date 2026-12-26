@@ -4998,7 +4998,7 @@ function memPaint(){
   paintOllamaStrip();
   if(tnOpen()) tnPaintStatus();
   // "Couldn't be loaded" goes when it is loaded again, or gone.
-  const said=$('#appToast'); if(said&&said._about&&(mem.rows.get(said._about)||{}).state!=='error') said.onclick();
+  const said=$('#appToast'); if(said&&said._about&&said._about!=='download'&&(mem.rows.get(said._about)||{}).state!=='error') said.onclick();
 }
 // -- Ollama itself --
 // "Some models may be missing" said nothing about why or what to do. One line, one button, and it
@@ -8208,6 +8208,8 @@ function mbLine(parts){ return parts.filter(Boolean).map(esc).join(' \u00b7 '); 
 // "Get models" begins with what runs here; the sidebar's Models goes back to where one was.
 function openModels(tab,go){
   closeHeaderMenu(); closeModelMenu();
+  // The row at the foot of the window says the same, with the same button.
+  const said=$('#appToast'); if(said&&said._about==='download') said.onclick();
   if(!mbIsOpen()) mb.query.installed=''; // a filter from last time looked like missing models
   openDialog('#modelsModal','#mbSearch');
   // With the keyboard: a line ago the search box was still hidden if "For this PC" was open last.
@@ -8987,7 +8989,7 @@ async function mbEnded(p){
   const waited=!state.settings.model&&_queue.length; // what was written goes out now, which says it all
   if(p.state==='cancelled'&&!mbNotGone(p)) mbToast('Stopped downloading '+name+'.');
   if(mbNotGone(p)) mbAfterCancel(p);
-  if(p.state==='error'&&!mbIsOpen()) toast('Couldn’t download '+name+'.',true,look);
+  if(p.state==='error'&&!mbIsOpen()){ toast('Couldn’t download '+name+'.',true,look); $('#appToast')._about='download'; }
   if(p.state!=='done') return;
   // It isn't in the list of installed models yet, and its button would say Download again.
   mb.settling.add(mbKey(p.model));
@@ -9064,6 +9066,7 @@ function mbTellInterrupted(){
   try{ if(localStorage.getItem('cagentic_told_interrupted')===start) return; localStorage.setItem('cagentic_told_interrupted',start); }catch(e){}
   if(rows.length>1) toast(rows.length+' downloads didn’t finish, because Cagentic was closed.',true,{label:'Show',run:()=>openModels()});
   else toast(modelTitle(rows[0].model)+' didn’t finish downloading, because Cagentic was closed.',true,{label:'Try again',run:()=>mbStartPull(rows[0].model,rows[0].label)});
+  $('#appToast')._about='download';
 }
 function mbRenderDownloads(){
   const box=$('#mbDownloads'); if(!box) return;
