@@ -20,10 +20,14 @@ from cagentic import engine, github, hang_up, permissions, steps, tool_labels, t
 from cagentic.state import AppState
 
 
-@pytest.fixture
-def hub(monkeypatch):
+@pytest.fixture(autouse=True)
+def without_a_token_of_this_computer(monkeypatch):
     for name in ("GITHUB_TOKEN", "GH_TOKEN"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def hub(monkeypatch):
     with GitHub() as server:
         monkeypatch.setattr(github, "API", server.address)
         yield server

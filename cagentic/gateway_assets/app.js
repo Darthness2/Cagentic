@@ -989,10 +989,12 @@ function addPlanBlock(steps,done){
    say which answer it came from. */
 
 // The blocks of a reply: its text, and each card where it was written. A mark stands in for a card
-// while the text is read, so that a list, and the sources at the end, go on past it.
-function replyBlocks(raw,arriving){
+// while the text is read, so that a list, and the sources at the end, go on past it. *cut*: it ended in
+// the middle.
+function replyBlocks(raw,arriving,cut){
   const found=[], text=String(raw||'').replace(HUD_RX,(whole,body,end)=>arriving&&!end?whole:'\n\n\uE000'+(found.push([body.trim(),!end])-1)+'\uE001\n\n');
-  return mdBlocks(completeStreamingMarkdown(shownText(text,arriving),!arriving),arriving).map(b=>{
+  const said=shownText(text,arriving);
+  return mdBlocks(cut?cutOff(said):completeStreamingMarkdown(said,!arriving),arriving).map(b=>{
     const m=/^<p>\uE000(\d+)\uE001<\/p>$/.exec(b), card=m&&found[m[1]];
     return card?'<div class="card-slot" data-raw="'+esc(card[0])+'"'+(card[1]?' data-half="1"':'')+'></div>':b;
   });
@@ -3041,8 +3043,9 @@ function completeStreamingMarkdown(src,final){
 // into "**Day 2: Bel". A number in brackets is whole, though: only on its way can it become a link.
 function cutOff(said){ return completeStreamingMarkdown(said,/\]\s*$/.test(said)); }
 function closeLastLine(row){
-  const said=(row._rawParts||[]).at(-1), body=said&&[...row.querySelectorAll('.assistant-content > .msg-body')].at(-1);
-  if(body&&body.nextElementSibling?.matches('.msg-actions,.thinking-row')!==false) paintBlocks(body,mdBlocks(cutOff(shownText(said))));
+  const body=[...row.querySelectorAll('.assistant-content > .msg-body')].at(-1);
+  if(!body?._raw||body.nextElementSibling?.matches('.msg-actions,.thinking-row')===false) return;
+  paintBlocks(body,replyBlocks(body._raw,false,true)); fillCards(body);
 }
 // Only from the first block that changed. Drawing the whole reply again for every piece of text
 // threw away the reader's selection and any click on a code block's Copy, and made a long reply

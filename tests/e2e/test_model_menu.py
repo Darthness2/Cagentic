@@ -485,7 +485,7 @@ def test_the_default_model_leaves_the_open_chat_alone(gw, pg) -> None:
 def test_a_chat_that_cant_be_opened_says_why(gw, pg, monkeypatch) -> None:
     # Any reason ended in "Cagentic isn't responding", a red dot and "Try again", also where the
     # gateway had just answered and trying again couldn't help.
-    monkeypatch.setattr(gw, "load_chat", lambda _id: {"error": "Add an OpenAI key first."})
+    monkeypatch.setattr(gw, "load_chat", lambda *_: {"error": "Add an OpenAI key first."})
     pg.evaluate("loadChat('abc')")
     expect(pg.locator("#log")).to_contain_text("Couldn’t open the chat. Add an OpenAI key first.")
     expect(pg.locator("#gatewayStatusText")).to_have_text("")
