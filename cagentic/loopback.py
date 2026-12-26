@@ -11,7 +11,7 @@ had to get past both:
   Windows asks a port that refused it again and again before it believes it, for two seconds, and
   they stood in front of every single request: the first word of a reply, each step of one that
   uses tools, each look at what is in memory. Browsers hide it by trying both addresses at once.
-  With Ollama off it was four seconds before that could be said.
+  With Ollama off it was four seconds before that could be said, so here it is asked only once.
 
 Neither is a setting of `requests`: a proxy can be refused call by call, where one that is forgotten
 is the same bug again, and the order of the addresses not at all. So `install()` puts itself in
@@ -39,7 +39,8 @@ _ADDRESSES = {
 }
 # Where something answered at "localhost", by port. A server in WSL may be at ::1 alone.
 _answers_at: dict[int, str] = {}
-# What listens on this computer is there at once, however busy it is: Windows itself picks up.
+# What listens on this computer is there at once, however busy it is: Windows itself picks up. This
+# is for a Windows from before 2017, where `_ask_once` does nothing.
 _PATIENCE = 0.5
 
 
@@ -60,17 +61,66 @@ def should_bypass_proxies(url: Any, no_proxy: str | None = None) -> bool:
     return (name is not None and is_this_computer(name)) or _should_bypass_proxies(url, no_proxy)
 
 
+def _ask_once(sock: socket.socket) -> None:
+    """Have Windows take the first refusal of this connection for an answer.
+
+    It asked three times, half a second apart. So with Ollama off every page that shows models took
+    a second to open, and the look at what is in memory gave up first: "slow", not "off".
+    """
+    if sys.platform == "win32":
+        import ctypes
+
+        # A TCP_INITIAL_RTO_PARAMETERS: the usual wait for an answer, and no SYN after the first.
+        wish = (ctypes.c_ubyte * 4)(0xFF, 0xFF, 0xFE, 0)
+        returned = ctypes.c_ulong()
+        ctypes.WinDLL("ws2_32").WSAIoctl(
+            ctypes.c_void_p(sock.fileno()),
+            ctypes.c_ulong(0x98000011),  # SIO_TCP_INITIAL_RTO
+            ctypes.byref(wish),
+            ctypes.c_ulong(ctypes.sizeof(wish)),
+            None,
+            ctypes.c_ulong(0),
+            ctypes.byref(returned),
+            None,
+            None,
+        )
+
+
+def _connect(
+    address: tuple[str, int], patience: float, source_address: Any = None, options: Any = None
+) -> socket.socket:
+    """What urllib3 does for one address, with a socket that `_ask_once` had first."""
+    sock = socket.socket(
+        socket.AF_INET6 if ":" in address[0] else socket.AF_INET, socket.SOCK_STREAM
+    )
+    try:
+        for option in options or ():
+            sock.setsockopt(*option)
+        _ask_once(sock)
+        sock.settimeout(patience)
+        if source_address:
+            sock.bind(source_address)
+        sock.connect(address)
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
 def create_connection(
-    address: tuple[str, int], timeout: Any = None, *args: Any, **kwargs: Any
+    address: tuple[str, int],
+    timeout: Any = None,
+    source_address: Any = None,
+    socket_options: Any = None,
 ) -> socket.socket:
     host, port = address
     addresses = _ADDRESSES.get(host.strip("[]").lower())
     if addresses is None:
-        return _create_connection(address, timeout, *args, **kwargs)
+        return _create_connection(address, timeout, source_address, socket_options)
     patience = min(timeout, _PATIENCE) if isinstance(timeout, (int, float)) else _PATIENCE
     for at in sorted(addresses, key=lambda a: a != _answers_at.get(port)):
         try:
-            connection = _create_connection((at, port), patience, *args, **kwargs)
+            connection = _connect((at, port), patience, source_address, socket_options)
         except OSError:
             continue
         # The half second is for connecting. Left on the socket it was all the time there was to send

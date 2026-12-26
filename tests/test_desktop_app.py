@@ -401,6 +401,7 @@ def test_localhost_is_looked_for_where_ollama_listens(monkeypatch):
             raise ConnectionRefusedError(address)
         return a_connection
 
+    monkeypatch.setattr(loopback, "_connect", connect)
     monkeypatch.setattr(loopback, "_create_connection", connect)
     monkeypatch.setattr(loopback, "_answers_at", {})
     for _ in range(2):
@@ -428,6 +429,24 @@ def test_only_connecting_to_this_computer_has_half_a_second(listening):
     for asked, stays in ((7, 7), (0.2, 0.2), (None, None), (object(), socket.getdefaulttimeout())):
         with loopback.create_connection(("localhost", listening), asked) as connection:
             assert connection.gettimeout() == stays
+
+
+def test_an_ollama_that_is_off_is_off_at_once():
+    """Windows asks a port that refused it three times, half a second apart. With Ollama off every
+    page that shows models took a second to open, and the look at the memory called it "slow"."""
+    from cagentic import loopback
+    from cagentic.ollama_client import OllamaClient
+
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        nobody = taken.getsockname()[1]
+    began = time.monotonic()
+    for name in ("localhost", "127.0.0.1", "[::1]"):
+        with pytest.raises(ConnectionRefusedError):
+            loopback.create_connection((name, nobody), 5)
+    assert desktop.ollama_state(OllamaClient(f"http://localhost:{nobody}")) == "stopped"
+    # "localhost" is two addresses, so that was six connections, and half a second for each.
+    assert time.monotonic() - began < 1.5
 
 
 def test_ollama_behind_a_proxy_is_not_ours_to_start(monkeypatch):
