@@ -1335,6 +1335,8 @@ class DesktopApp:
 
             desktop_macos.set_dock_visible(True)
         try:
+            if sys.platform == "win32":
+                desktop_windows.bring_into_view(self._hwnd())
             window.show()
             # Only from the taskbar: "restore" also gives a window that fills the screen its small
             # size back, and that is what each click on the tray icon did.

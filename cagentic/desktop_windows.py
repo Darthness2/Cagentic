@@ -57,6 +57,17 @@ class _MonitorInfo(ctypes.Structure):
     ]
 
 
+class _Placement(ctypes.Structure):
+    _fields_ = [
+        ("length", wintypes.UINT),
+        ("flags", wintypes.UINT),
+        ("showCmd", wintypes.UINT),
+        ("ptMinPosition", wintypes.POINT),
+        ("ptMaxPosition", wintypes.POINT),
+        ("rcNormalPosition", wintypes.RECT),
+    ]
+
+
 def be_dpi_aware() -> None:
     """Have Windows leave the app's pixels alone, instead of enlarging a small picture of it.
 
@@ -113,6 +124,23 @@ def unminimise(hwnd: int) -> None:
     """Back from the taskbar to what it was before, which may be filling the screen."""
     if sys.platform == "win32" and hwnd:
         _dll("user32").ShowWindow(ctypes.c_void_p(hwnd), 9)  # SW_RESTORE
+
+
+def bring_into_view(hwnd: int) -> None:
+    """Put a window back on a screen when the one it was on is gone.
+
+    Windows does that by itself, but not for a hidden window. Cagentic in the tray and the second
+    screen unplugged: "Open Cagentic" opened it where nobody could see it.
+    """
+    window, place = ctypes.c_void_p(hwnd), _Placement(length=ctypes.sizeof(_Placement))
+    try:
+        user32 = _dll("user32")
+        user32.MonitorFromWindow.restype = ctypes.c_void_p
+        if hwnd and not user32.MonitorFromWindow(window, 0):  # MONITOR_DEFAULTTONULL
+            if user32.GetWindowPlacement(window, ctypes.byref(place)):
+                user32.SetWindowPlacement(window, ctypes.byref(place))  # moves what no screen shows
+    except (AttributeError, OSError):
+        _log.debug("could not see to it that the window is on a screen", exc_info=True)
 
 
 def hand_over_focus() -> None:

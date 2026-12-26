@@ -960,12 +960,17 @@ def test_opening_from_the_tray_leaves_the_size_alone(tmp_path, monkeypatch):
     app = desktop.DesktopApp(tmp_path / "log")
     app.window = window = NativeWindow()
     on_windows(monkeypatch, window)
-    back = []
+    back, seen = [], []
     monkeypatch.setattr(desktop.desktop_windows, "unminimise", back.append)
+    monkeypatch.setattr(
+        desktop.desktop_windows, "bring_into_view", lambda hwnd: seen.append(window.asked.copy())
+    )
     for state in ("normal", "maximized"):
         window.state = state
+        window.asked.clear()
         app.bring_forward()
         assert window.state == state and not back
+        assert seen.pop() == [], "put on a screen before it shows"
     window.state = "minimized"
     app.bring_forward()
     assert back == [7] and "restore" not in window.asked
@@ -998,6 +1003,39 @@ def test_windows_says_how_a_window_is_and_gives_it_back():
     main = desktop_windows.work_area(None, None, 1280)
     assert main and main[2] > main[0] and main[3] > main[1]
     assert desktop_windows.work_area(-15_000, 100, 1280) == main, "there is no screen that far out"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="asks Windows itself")
+@pytest.mark.parametrize("filled_the_screen", [False, True])
+def test_a_window_whose_screen_is_gone_opens_on_another_one(filled_the_screen):
+    """Windows moves a window when its screen is unplugged, but not one that is in the tray."""
+    import ctypes
+
+    from cagentic import desktop_windows
+
+    user32 = ctypes.WinDLL("user32")
+    user32.CreateWindowExW.restype = user32.MonitorFromWindow.restype = ctypes.c_void_p
+    hwnd = user32.CreateWindowExW(
+        0, "Static", "Cagentic test", 0x00CF0000, 50, 50, 500, 400, None, None, None, None
+    )
+    handle = ctypes.c_void_p(hwnd)
+    try:
+        if filled_the_screen:
+            user32.ShowWindow(handle, 3)
+            user32.ShowWindow(handle, 0)
+        user32.SetWindowPos(handle, None, 25_000, 300, 500, 400, 0x14)  # nothing else changes
+        assert not user32.MonitorFromWindow(handle, 0)
+        desktop_windows.bring_into_view(hwnd)
+        assert user32.MonitorFromWindow(handle, 0)
+        assert desktop_windows.shape(hwnd) == ("maximized" if filled_the_screen else "normal")
+        place = desktop_windows._Placement(length=ctypes.sizeof(desktop_windows._Placement))
+        user32.GetWindowPlacement(handle, ctypes.byref(place))
+        desktop_windows.bring_into_view(hwnd)
+        again = desktop_windows._Placement(length=ctypes.sizeof(desktop_windows._Placement))
+        user32.GetWindowPlacement(handle, ctypes.byref(again))
+        assert bytes(place) == bytes(again), "one that is in view stays where it is"
+    finally:
+        user32.DestroyWindow(handle)
 
 
 # ---------------------------------------------------------------- the page's browser -------
