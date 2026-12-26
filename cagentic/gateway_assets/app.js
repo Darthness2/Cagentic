@@ -1006,13 +1006,16 @@ const _known=v=>isFinite(asNumber(v,NaN));
 const _NAMES=['label','name','category','x','title','key','day','date','month','year'];
 const _VALUES=['value','values','data','y'];
 function chartData(p){
-  if(_isMap(p.data)&&_pick(p.data,'labels','datasets','series','values','items')) p={...p,...p.data};
+  // {"data":{"data":{...}}}
+  for(let deep=0;deep<3&&_isMap(p.data)&&_pick(p.data,'labels','datasets','series','values','items','data');deep++) p={...p,data:undefined,...p.data};
   let names=_list(_pick(p,'labels','categories','x','names')), sets=null;
   for(const v of ['datasets','series','items','data','values','points','bars','slices','segments','rows','y'].map(k=>p[k])){
     if(_isMap(v)&&Object.values(v).some(_known)){ names=Object.keys(v); sets=[{values:Object.values(v)}]; }
     else if(!_list(v).length) continue;
-    else if(v.every(o=>Array.isArray(_pick(o,..._VALUES,'points'))))
+    else if(v.every(o=>Array.isArray(_pick(o,..._VALUES,'points')))){
       sets=v.map(o=>({name:_pick(o,'label','name','title'),values:_pick(o,..._VALUES,'points'),color:[o.borderColor,o.color,o.backgroundColor].find(c=>typeof c==='string')}));
+      if(!names.length) names=_list(v[0].labels);   // [{"labels":[],"values":[]}]
+    }
     else if(v.every(_isMap)){
       const first=v[0], has=Object.keys(first), one=_VALUES.find(k=>k in first);
       const name=_NAMES.find(k=>k in first)||has.find(k=>k!==one&&!_known(first[k]))||has.find(k=>k!==one&&has.length>1&&(typeof first[k]==='string'||(first[k]>=1900&&first[k]<=2100)));

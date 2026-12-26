@@ -518,6 +518,8 @@ def test_a_chart_is_read_in_every_shape_it_is_written_in(page) -> None:
         {"data": two},
         {"labels": ["Mon", "Tue"], "datasets": [{"data": [3, 5]}]},
         {"data": {"labels": ["Mon", "Tue"], "datasets": [{"data": [3, 5]}]}},
+        {"data": {"data": {"labels": ["Mon", "Tue"], "values": [3, 5]}}},
+        {"data": [{"labels": ["Mon", "Tue"], "values": [3, 5]}]},  # qwen3:0.6b
         {"values": {"Mon": 3, "Tue": 5}},
         {"rows": [["Mon", 3], ["Tue", 5]]},
         {"points": [{"x": "Mon", "y": 3}, {"x": "Tue", "y": 5}]},
