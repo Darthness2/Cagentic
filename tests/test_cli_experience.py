@@ -1917,6 +1917,7 @@ def test_commands_reject_ignored_extra_arguments(tmp_path, monkeypatch, capsys):
 
 def test_gateway_catalog_help_and_handlers_stay_in_sync(tmp_path, monkeypatch):
     gateway = _gateway(tmp_path, monkeypatch, client=_CommandClient())
+    gateway.lan = True  # where /token is offered: pairing is paused for everybody else
     gateway.agent.state.update(mcp=_MCPStub())
     monkeypatch.setattr(gateway_module._config, "save", lambda _cfg: None)
     monkeypatch.setattr(gateway_module.sessions, "save", lambda _session, **_: None)

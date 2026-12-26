@@ -5859,7 +5859,9 @@ class Gateway:
         """What the composer lists when "/" is typed: the catalogue _handle_cmd answers to, then
         the commands of the folder the chat works in, which are sent like any other message."""
         rows: list[dict] = [
-            {"name": name, "args": args, "hint": hint} for name, args, hint in GATEWAY_COMMANDS
+            {"name": name, "args": args, "hint": hint}
+            for name, args, hint in GATEWAY_COMMANDS
+            if name != "token" or self.lan  # as Settings leaves out Devices while that is paused
         ]
         for name, summary in command_summaries(self.engine.state.workspace).items():
             if name not in GATEWAY_COMMAND_NAMES:
