@@ -889,18 +889,18 @@ def list_all_models(
     # What is on this computer goes into the cache by itself, as it may be renewed again while
     # the providers below, on the internet, are still being asked.
     on_this_computer(cfg)
-    result: dict[str, list[str]] = {}
-
     for provider in CLOUD:
         if connected(cfg, provider):
             try:
-                result[provider] = _cloud_models(cfg, provider)
+                check_cloud(cfg, provider)
             except Exception:
-                result[provider] = []
+                _log.debug("%s could not be checked", provider, exc_info=True)
 
     with _MODEL_CACHE_LOCK:
         local = {key: _MODEL_CACHE[key] for key in ("ollama", "magnitude")}
-        _MODEL_CACHE = {**local, **result}
+        # Of the key there is now: another one may have been saved while the old one was asked.
+        cloud = {p: list(cloud_status(cfg, p).models) for p in CLOUD if connected(cfg, p)}
+        _MODEL_CACHE = {**local, **cloud}
         _MODEL_CACHE_AT = time.monotonic()
         return {key: list(value) for key, value in _MODEL_CACHE.items()}
 
