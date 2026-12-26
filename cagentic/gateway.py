@@ -4025,7 +4025,7 @@ class Gateway:
                 **m,
                 "also": [],
                 "can_chat": can_chat(m),
-                **fits(m["size"], m["title"], "" if m["external"] else "moe"),
+                **fits(m["size"], m["title"], "" if m.get("external") else "moe"),
             }
             for m in found.magnitude
         ]
