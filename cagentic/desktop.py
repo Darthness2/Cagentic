@@ -1781,6 +1781,41 @@ def _get_webview2() -> None:
         webbrowser.open(WEBVIEW2_DOWNLOAD_URL)
 
 
+def _left_out() -> list[str]:
+    """What a packager can lose without anybody missing it before it is wanted: a module that only
+    a chat asks for, the certificates of every https address, the typefaces, the updates' key."""
+    import importlib
+    import pkgutil
+
+    import requests
+
+    from . import __path__ as package
+    from . import gateway
+
+    lost = []
+    ours = [m.name for m in pkgutil.walk_packages(package, "cagentic.")]
+    for name in [*ours, "click", "prompt_toolkit", "pypdf", "ssl", "sqlite3"]:
+        if name == "cagentic.__main__":
+            continue  # starts the terminal
+        try:
+            importlib.import_module(name)
+        except Exception as exc:
+            lost.append(f"{name} can't be loaded: {exc}")
+    needed = {
+        "the certificates for https": Path(requests.certs.where()).is_file(),
+        "the key that updates are signed with": updater.public_key() is not None,
+        "the typefaces": bool(gateway._FONTS),
+    }
+    with contextlib.suppress(ImportError):  # which self_test() says itself
+        import webview
+
+        window = Path(webview.__file__).parent
+        needed["pywebview's part in the page"] = any(window.rglob("api.js"))
+        if sys.platform == "win32":
+            needed["what finds WebView2"] = any(window.rglob("WebView2Loader.dll"))
+    return lost + [f"{what}: not in the build" for what, there in needed.items() if not there]
+
+
 def self_test() -> int:
     """Check a build without opening a window: assets are present and a gateway serves them.
 
@@ -1790,7 +1825,7 @@ def self_test() -> int:
     import urllib.request
 
     failures = []
-    for name in ("splash.html", "cagentic.png", "cagentic.ico", "menubar.png"):
+    for name in ("splash.html", "update.js", "cagentic.png", "cagentic.ico", "menubar.png"):
         if not _asset_path(name).is_file():
             failures.append(f"missing desktop asset {name}")
     if not extension_origin():
@@ -1863,6 +1898,7 @@ def self_test() -> int:
     os.environ["XDG_CONFIG_HOME"] = str(tmp / "config")
     (tmp / "work").mkdir()
     os.environ["CAGENTIC_WORKSPACE_ROOTS"] = str(tmp / "work")
+    failures += _left_out()
     from .agent import Agent
     from .gateway import Gateway
     from .ollama_client import OllamaClient
