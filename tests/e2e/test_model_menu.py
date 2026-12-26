@@ -568,8 +568,10 @@ def test_the_open_menu_stays_where_it_was_scrolled_to(gw, pg, ollama) -> None:
     pg.mouse.move(5, 5)
     pg.evaluate("$('#mmList').scrollTop=600")
     ollama.names.append("family40:1b")
-    pg.evaluate("loadModelCatalog()")
-    expect(pg.locator("#mmList .mm-item")).to_have_count(44)
+    # More than once: the first answer can be to a question from just before that.
+    drawn = """async () => { await loadModelCatalog();
+        return document.querySelectorAll('#mmList .mm-item').length === 44; }"""
+    pg.wait_for_function(drawn)
     assert pg.evaluate("$('#mmList').scrollTop") == 600
 
 
