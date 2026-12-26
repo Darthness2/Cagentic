@@ -65,11 +65,13 @@ def fmt_tokens(n: int) -> str:
 
 
 def fmt_bytes(n: float) -> str:
-    """ "36.0 GB", "167 MB", "12 KB". Decimal, as Ollama and Hugging Face count."""
-    for unit, name, digits in ((1e9, "GB", 1), (1e6, "MB", 0), (1e3, "KB", 0)):
+    """ "5.2 GB", "36 GB", "167 MB", "12 KB". Decimal, as Ollama and Hugging Face count, and
+    written as in the page (`fmtSize` in app.js)."""
+    for unit, name in ((1e9, "GB"), (1e6, "MB"), (1e3, "KB")):
         # What rounds up to the next unit belongs to it: never "1000 MB".
         if n >= unit * 0.9995:
-            return f"{n / unit:.{digits}f} {name}"
+            digits = 1 if unit == 1e9 and n < 1e11 else 0
+            return f"{n / unit:.{digits}f}".removesuffix(".0") + f" {name}"
     return f"{int(n)} bytes"
 
 

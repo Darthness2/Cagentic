@@ -143,8 +143,8 @@ def _run(ollama, model=MODEL):
     manager = _manager(ollama)
     manager.start(model)
     deadline = time.time() + 10
-    # What had arrived is removed after the row says how it ended.
-    while (manager.active() or manager._tracked) and time.time() < deadline:
+    # What had arrived is removed after the row says how it ended, and the reason is made exact last.
+    while not all(run.over for run in manager._runs.values()) and time.time() < deadline:
         time.sleep(0.01)
     return manager.list()[0]
 

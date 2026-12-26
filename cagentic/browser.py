@@ -122,6 +122,17 @@ def _write_private(path: str | Path, text: str) -> None:
         _log.warning("could not chmod %s", path, exc_info=True)
 
 
+def bridge_from(config: object) -> BrowserBridge:
+    """A bridge with the port and the site rules of the settings, not started yet."""
+    section = config.get("browser") if isinstance(config, dict) else None
+    section = section if isinstance(section, dict) else {}
+    try:
+        port = 0 if isinstance(section.get("port"), bool) else int(section.get("port", 8765))
+    except (TypeError, ValueError):
+        port = 8765
+    return BrowserBridge(port=port if 1 <= port <= 65535 else 8765, site_rules=section.get("sites"))
+
+
 def _version() -> str:
     try:
         return __import__("cagentic").__version__

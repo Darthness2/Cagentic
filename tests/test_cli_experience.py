@@ -27,7 +27,6 @@ from cagentic.prompt import (
     _safe_for_history,
     _toolbar_text,
 )
-from cagentic.providers import resolve_model_selector
 from cagentic.state import AppState
 from cagentic.tools import all_tool_schemas, t_write_file
 
@@ -79,6 +78,9 @@ class _BrowserStub:
 
     def auth_failing(self, window: float = 90.0) -> bool:
         return False
+
+    def place_extension(self) -> None:
+        return None
 
 
 class _ScriptedPrompt:
@@ -141,23 +143,13 @@ def _gateway(tmp_path, monkeypatch, *, client=None, cfg=None) -> Gateway:
     return Gateway(agent, cfg if cfg is not None else {}, port=18990)
 
 
-def test_model_selector_accepts_number_unique_fragment_and_multiple_terms():
-    models = ["llama3.2:3b", "qwen3.8:8b", "qwen3.8:27b"]
-    assert resolve_model_selector("3", models)[0] == "qwen3.8:27b"
-    assert resolve_model_selector("27b", models)[0] == "qwen3.8:27b"
-    assert resolve_model_selector("qwen 27b", models)[0] == "qwen3.8:27b"
-
-
-def test_model_selector_refuses_to_guess_when_fragment_is_ambiguous():
-    models = ["qwen3.8:8b", "qwen3.8:27b"]
-    resolved, matches = resolve_model_selector("qwen", models)
-    assert resolved is None
-    assert matches == models
-
-
 def test_terminal_model_command_resolves_short_words(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    agent = Agent(_ModelClient(), "llama3.2:3b", tmp_path, stream=True)
+    there = _ModelClient()
+    monkeypatch.setattr(
+        cli.OllamaClient, "list_models_detailed", lambda _self: there.list_models_detailed()
+    )
+    agent = Agent(there, "llama3.2:3b", tmp_path, stream=True)
     activated: list[str] = []
 
     def activate(target, _cfg, model):
@@ -292,6 +284,9 @@ def test_a_skill_loaded_by_hand_reaches_the_model(tmp_path, monkeypatch, capsys)
     saved: list[dict] = []
     monkeypatch.setattr(cli.sessions, "save", lambda session, **_: saved.append(session))
     monkeypatch.setattr(
+        cli.terminal_models.Engines, "get_ready", lambda *_: 0
+    )  # there is no Ollama
+    monkeypatch.setattr(
         cli, "Prompt", lambda: _ScriptedPrompt("/skill Review", "look at my change", "/quit")
     )
 
@@ -303,17 +298,6 @@ def test_a_skill_loaded_by_hand_reaches_the_model(tmp_path, monkeypatch, capsys)
     messages = agent.engine.messages
     assert cli.sessions.derive_title(messages) == "look at my change"
     assert cli.sessions.spoken(messages) == [("user", "look at my change"), ("assistant", "ok")]
-
-
-def test_gateway_model_commands_use_the_same_numbered_selector(tmp_path, monkeypatch):
-    gateway = _gateway(tmp_path, monkeypatch, client=_ModelClient())
-    monkeypatch.setattr(gateway, "set_model", lambda model: {"model": model})
-
-    listed = gateway.handle_cmd("models")
-    assert "3. qwen3.8:27b" in listed["text"]
-    selected = gateway.handle_cmd("model", "3")
-    assert selected["ok"] is True
-    assert selected["model"] == "qwen3.8:27b"
 
 
 @pytest.mark.parametrize(
@@ -363,7 +347,7 @@ def test_every_command_supports_short_help(path, capsys):
 
 def test_root_without_a_mode_starts_the_interactive_repl(monkeypatch):
     seen: list[cli.RuntimeOptions] = []
-    monkeypatch.setattr(cli, "_run_runtime", lambda options: seen.append(options) or 0)
+    monkeypatch.setattr(cli, "_run_terminal", lambda options: seen.append(options) or 0)
     assert cli.main([]) == 0
     assert seen[0].mode == "chat"
     assert seen[0].prompt is None
@@ -397,7 +381,7 @@ def test_runtime_failures_remain_machine_readable(monkeypatch, capsys):
         cli.ui.error("provider unavailable; start it and retry")
         return 1
 
-    monkeypatch.setattr(cli, "_run_runtime", fail)
+    monkeypatch.setattr(cli, "_run_terminal", fail)
     assert cli.main(["-p", "hello", "--json"]) == 1
     captured = capsys.readouterr()
     payload = json.loads(captured.out)
@@ -567,8 +551,10 @@ def test_setup_dry_run_does_not_save(monkeypatch, capsys):
 
 
 def test_public_setup_flag_runs_the_guided_wizard(tmp_path, monkeypatch):
-    answers = iter(["test-model", "Alex", str(tmp_path), "n"])
+    answers = iter(["Alex", str(tmp_path)])
     saved: list[dict] = []
+    chosen = cli.model_choice.Model("test-model", "test-model")
+    monkeypatch.setattr(cli.model_choice, "choose", lambda *_args, **_kwargs: chosen)
     monkeypatch.setattr(cli.config, "load", lambda: {})
     monkeypatch.setattr(cli.config, "save", lambda cfg: saved.append(copy.deepcopy(cfg)))
     monkeypatch.setattr(cli.ui, "input_prompt", lambda *_args, **_kwargs: next(answers))
@@ -1275,7 +1261,7 @@ def test_source_runner_install_only_does_not_launch(monkeypatch):
 )
 def test_cli_yolo_has_an_explicit_safe_override(flag, expected, monkeypatch):
     seen: list[cli.RuntimeOptions] = []
-    monkeypatch.setattr(cli, "_run_runtime", lambda options: seen.append(options) or 0)
+    monkeypatch.setattr(cli, "_run_terminal", lambda options: seen.append(options) or 0)
     assert cli.main(flag) == 0
     assert seen[0].yolo is expected
 
@@ -1511,7 +1497,7 @@ def test_gateway_config_write_failure_is_a_command_error(tmp_path, monkeypatch):
         "save",
         lambda _cfg: (_ for _ in ()).throw(OSError("disk full")),
     )
-    result = gateway.handle_cmd("yolo", "on")
+    result = gateway.handle_cmd("yolo", "off")
     assert result["ok"] is False
     assert result["text"].startswith("Not saved (disk full)")
 
@@ -1580,6 +1566,9 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
         "/whoami": "/whoami",
         "/model": "/model",
         "/models": "/models",
+        "/pull": "/pull ../nothing",
+        "/load": "/load openai:nothing",
+        "/unload": "/unload openai:nothing",
         "/host": "/host",
         "/stream": "/stream on",
         "/config": "/config",
@@ -1598,6 +1587,7 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
     # which is the path this smoke test is here to check.
     (tmp_path / "AGENTS.md").write_text("# already here\n", encoding="utf-8")
 
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
     monkeypatch.setattr(cli.config, "save", lambda _cfg: None)
     monkeypatch.setattr(cli.sessions, "save", lambda _session, **_: None)

@@ -72,6 +72,28 @@ def _read(text: str) -> str:
         ("yarın akşam 8'de", "2026-12-26 20:00"),
         ("cuma günü saat 15:00'te", "2027-01-01 15:00"),
         ("yirmi dakika sonra", "2026-12-25 17:47"),
+        ("in twenty five minutes", "2026-12-25 17:52"),
+        ("in fünfundzwanzig Minuten", "2026-12-25 17:52"),
+        ("yirmi beş dakika sonra", "2026-12-25 17:52"),
+        ("in a couple of hours", "2026-12-25 19:27"),
+        ("in a few minutes", "2026-12-25 17:30"),
+        ("in 3 days at 9am", "2026-12-28 09:00"),
+        ("in 5 months", "2027-05-25 17:27"),
+        ("at nine thirty", "2026-12-25 21:30"),
+        ("nine thirty pm", "2026-12-25 21:30"),
+        ("noon on friday", "2027-01-01 12:00"),
+        ("tonight at 1", "2026-12-26 01:00"),
+        ("first thing tomorrow", "2026-12-26 09:00"),
+        ("later today", "2026-12-25"),
+        ("tuesday next week at 4pm", "2026-12-29 16:00"),
+        ("december 26th, 2026 at 9:00 am", "2026-12-26 09:00"),
+        ("the 3rd at 8pm", "2027-01-03 20:00"),
+        ("29 february", "2028-02-29"),
+        ("12/27/26", "2026-12-27"),
+        ("27.12.26 um 15 Uhr", "2026-12-27 15:00"),
+        ("yesterday at 15:00", "2026-12-24 15:00"),
+        ("now", "2026-12-25 17:27"),
+        (str(int(NOW * 1000)), "2026-12-25 17:27"),
         # Never a guess: the caller asks for a date instead.
         ("3/4 09:00", "?"),
         ("Friday, December 26 at 9:00", "?"),
@@ -80,6 +102,15 @@ def _read(text: str) -> str:
         ("every day at 9", "?"),
         ("someday", "?"),
         ("25:00", "?"),
+        ("13pm", "?"),
+        ("tomorrow at 9:75", "?"),
+        ("in 3 hours at 9am", "?"),
+        ("in 5 decades", "?"),
+        ("friday or saturday", "?"),
+        ("after lunch", "?"),
+        ("next weekend", "?"),
+        ("may", "?"),
+        ("am", "?"),
         ("", "?"),
     ],
 )
@@ -326,7 +357,7 @@ def test_a_goal_says_what_is_wrong_with_it():
         "ERROR: nothing was saved"
     )
     assert "50%" in _call("goal_update", title="learn spanish", progress=0.5)
-    assert "[completed]" in _call("goal_update", id="spanish", status="done")
+    assert "completed)" in _call("goal_update", id="spanish", status="done")
     assert [g["title"] for g in personal_os.list_goals()] == ["Learn Spanish"]
 
 

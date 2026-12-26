@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -88,22 +89,16 @@ def make_dmg(app: Path, out: Path) -> None:
         subprocess.check_call(["ditto", str(app), str(stage / app.name)])
         (stage / "Applications").symlink_to("/Applications")
         out.unlink(missing_ok=True)
-        subprocess.check_call(
-            [
-                "hdiutil",
-                "create",
-                "-volname",
-                "Cagentic",
-                "-srcfolder",
-                str(stage),
-                "-fs",
-                "HFS+",
-                "-format",
-                "UDZO",
-                "-ov",
-                str(out),
-            ]
-        )
+        command = ["hdiutil", "create", "-volname", "Cagentic", "-srcfolder", str(stage)]
+        command += ["-fs", "HFS+", "-format", "UDZO", "-ov", str(out)]
+        # hdiutil mounts the image to fill it. Now and then macOS still has something in it open
+        # when it should be put away, "create failed - Resource busy", and a moment later it works.
+        for pause in (10, 30, 60):
+            if subprocess.call(command) == 0:
+                return
+            print(f"  hdiutil failed; trying again in {pause} seconds", file=sys.stderr)
+            time.sleep(pause)
+        subprocess.check_call(command)
 
 
 def make_zip(app: Path, out: Path) -> None:

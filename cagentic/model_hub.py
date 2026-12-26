@@ -33,7 +33,8 @@ import unicodedata
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterable
-from functools import cache
+from datetime import date
+from functools import cache, lru_cache, partial
 from itertools import islice
 from typing import Any, Callable, NamedTuple, Sequence
 from urllib.parse import parse_qsl, quote, unquote
@@ -67,11 +68,12 @@ SORTS = {
 # Q4_K_M is the quality/size point both Ollama and LM Studio default to.
 _PREFERRED_QUANTS = ("Q4_K_M", "UD-Q4_K_XL", "UD-Q4_K_M", "Q4_K_S", "IQ4_XS", "Q4_0")
 
-_QUANT_TOKEN_RX = re.compile(
-    r"^(?:(?:I|P?T|P)?Q\d(?:_[A-Z0-9]+)*|BF16|FP?16|F32|FP8|MXFP[48](?:_MOE)?|NVFP4(?:_MOE)?"
-    r"|ROCMFP[A-Z0-9_]+)$",
-    re.IGNORECASE,
+_QUANT = (
+    r"(?:(?:I|P?T|P)?Q\d(?:_[A-Z0-9]+)*|BF16|FP?16|F32|FP8|MXFP[48](?:_MOE)?|NVFP4(?:_MOE)?"
+    r"|ROCMFP[A-Z0-9_]+)"
 )
+_QUANT_TOKEN_RX = re.compile(f"^{_QUANT}$", re.IGNORECASE)
+_QUANT_IN_NAME_RX = re.compile(f"(?<![A-Z0-9]){_QUANT}(?![A-Z0-9])", re.IGNORECASE)
 _DROPPED_RX = re.compile(r"Q4_0_(?:4_4|4_8|8_8)")
 _OF_A_PART = frozenset({"MTP", "HEAD", "EMBD", "OUT", "ENGRAM", "PLE"})
 # The quantization names Hugging Face's Ollama endpoint accepts as a tag: llama.cpp's
@@ -104,6 +106,10 @@ _SHARD_RX = re.compile(r"-(\d{5})-of-(\d{5})(?=\.gguf$)", re.IGNORECASE)
 
 class HubError(RuntimeError):
     """A catalogue request failed; the message is fit to show the user."""
+
+
+class NoSuchRepo(HubError):
+    """Hugging Face has no such repository, or doesn't show it to everybody."""
 
 
 def valid_repo(repo: str) -> bool:
@@ -255,6 +261,18 @@ def clear_cache() -> None:
         _cache.clear()
 
 
+def _until_it_answers(refusal: requests.Response) -> str:
+    """How long Hugging Face takes no more requests, by its own word: "3 minutes".
+
+    It counts 500 in five minutes for everybody behind one connection, so an office or a dormitory
+    can use them up together. "Try again in a minute" was mostly too soon.
+    """
+    told = re.search(r"(?:^|;)\s*t=(\d+)", refusal.headers.get("RateLimit", ""))
+    seconds = told[1] if told else refusal.headers.get("Retry-After", "")
+    minutes = -(-int(seconds) // 60) if seconds.isdecimal() else 5
+    return f"{minutes} minutes" if minutes > 1 else "a minute"
+
+
 def _hf_ask(url: str, params: Any = None) -> requests.Response:
     from . import __version__
 
@@ -269,12 +287,15 @@ def _hf_ask(url: str, params: Any = None) -> requests.Response:
         raise HubError(
             "Hugging Face could not be reached. Check your internet connection."
         ) from exc
-    if r.status_code == 404:
-        raise HubError("That repository was not found on Hugging Face.")
+    # Without an account a name that doesn't exist gets 401, and one that wants its terms accepted
+    # answers: "private or gated" sent whoever had mistyped looking for a licence.
+    if r.status_code in (401, 403, 404):
+        raise NoSuchRepo("There is no such repository on Hugging Face, or it is private.")
     if r.status_code == 429:
-        raise HubError("Hugging Face is rate limiting requests. Try again in a minute.")
-    if r.status_code in (401, 403):
-        raise HubError("That repository is private or gated on Hugging Face.")
+        raise HubError(
+            "Hugging Face has had too many requests from your internet connection. "
+            f"Try again in {_until_it_answers(r)}."
+        )
     if r.status_code != 200:
         raise HubError(f"Hugging Face returned an error ({r.status_code}).")
     return r
@@ -304,7 +325,8 @@ def _hf_get(path: str, params: Any = None) -> Any:
 _QUANTIZED_OF = "base_model:quantized:"
 
 _EXPAND = (
-    *("author", "downloads", "likes", "gated", "lastModified", "pipeline_tag", "tags", "gguf"),
+    *("author", "downloads", "likes", "gated", "createdAt", "lastModified", "pipeline_tag"),
+    *("tags", "gguf"),
     "siblings",  # the names of its files
 )
 
@@ -333,6 +355,7 @@ _CANNOT_CHAT = {
     "pictures": "This model makes pictures or videos, so you can't chat with it.",
     "search": "This model sorts text or searches it, so you can't chat with it.",
     "part": "These files are only a part that goes with another model, so you can't chat with them.",
+    "small": "The file here is far too small to be the model that it is named after.",
     "none": "This repository has no GGUF files.",
     "unknown": "Nothing here says that this is a model you can talk to.",
 }
@@ -344,7 +367,9 @@ _SURE_WORDS = {
 # These are in some ("Voice-Actor-12B"), so they count only where nothing speaks for a chat.
 _LIKELY_WORDS = {
     **dict.fromkeys(("audio", "audiocpp", "speech", "voice", "music", "transcribe"), "sound"),
-    **dict.fromkeys(("diffusion", "comfyui", "image", "video", "vae", "sdxl", "sd3"), "pictures"),
+    **dict.fromkeys(("acestep", "diarization"), "sound"),
+    **dict.fromkeys(("diffusion", "comfyui", "image", "video", "vae", "sd1"), "pictures"),
+    **dict.fromkeys(("sdxl", "sd3"), "pictures"),
     **dict.fromkeys(("flux", "flux1", "flux2", "krea", "krea2", "wan", "wan2", "ltx"), "pictures"),
     **dict.fromkeys(("ltxv", "hyvid", "cosmos", "t2i", "t2v", "i2v", "ti2v"), "pictures"),
 }
@@ -395,6 +420,10 @@ def _not_for_chat(item: dict, files: list[str] | None) -> str:
         whole = [f for f in files if not _is_projector(f) and not _is_helper_file(f)]
         if not whole:
             return "part" if files else "none"
+        # All of its files are one thing, so that is what it read: "gemma-4-12B-it-assistant" in
+        # five sizes only guesses ahead for gemma-4-12B-it.
+        if _is_helper_kind(kind) and len({" ".join(_name_words(f)) for f in files}) == 1:
+            return "part"
         # Where it read an adapter, a model beside it has a quantization in its name.
         if kind and not writes and not side:
             parts = _PART_WORDS.difference(name, ("mtp", "fastmtp"))
@@ -403,9 +432,17 @@ def _not_for_chat(item: dict, files: list[str] | None) -> str:
                 for f in whole
             ):
                 return likely or "part"
-    if talks or purpose or writes:
+        # "llama-8b-Q4_K_M.gguf" with 0.04 billion parameters is an adapter under a model's name.
+        told, named = float(gguf.get("total") or 0), _sizes_in(files[0])
+        if len(files) == 1 and 0 < told and told < 0.2 * min(named, default=0):
+            return "small"
+    if talks or purpose:
         return ""
-    if side or kind in _HELPER_ARCHITECTURES or 0 < (gguf.get("total") or 0) < 1e8:
+    if writes:
+        # "MiniMax-Music3" is written down like a language model, and writes music.
+        own = [*_words(kind), *(word.rstrip("0123456789") for word in name)]
+        return next((_LIKELY_WORDS[word] for word in own if word in _LIKELY_WORDS), "")
+    if side or _is_helper_kind(kind) or 0 < (gguf.get("total") or 0) < 1e8:
         kind = ""  # too small for a model, so it was an adapter without a sign of that in its name
     return likely or ("unknown" if kind else "")
 
@@ -421,23 +458,44 @@ def _repo_summary(item: dict) -> dict | None:
     # Only "a quantization of X" makes two repositories the same model. A fine-tune, merge or
     # adapter also names what it started from, and it is a different model.
     base = next((t[len(_QUANTIZED_OF) :] for t in tags if t.startswith(_QUANTIZED_OF)), "")
+    says = " ".join([name, base, *(t for t in tags if ":" not in t)])
+    files = _gguf_names(item.get("siblings"), "rfilename")
     return {
         "id": repo,
         "base": base if "/" in base else "",
+        "changed": bool(_CHANGED_RX.search(says)),
         "author": item.get("author") or author,
         "name": name,
         "downloads": int(item.get("downloads") or 0),
         "likes": int(item.get("likes") or 0),
+        "created": item.get("createdAt") or "",
         "updated": item.get("lastModified") or item.get("createdAt") or "",
         "pipeline": item.get("pipeline_tag") or "",
         "gated": bool(item.get("gated")),
-        "params": int(gguf.get("total") or 0),
         "architecture": gguf.get("architecture") or "",
         "context_length": int(gguf.get("context_length") or 0),
+        "completes": _only_completes(name, gguf, files, "conversational" in tags),
         "vision": "image-text-to-text" == item.get("pipeline_tag")
         or any(t in ("vision", "image-text-to-text", "multimodal") for t in tags),
-        "cannot_chat": cannot_chat(item, _gguf_names(item.get("siblings"), "rfilename")),
+        "cannot_chat": cannot_chat(item, files),
+        # Only asked for the rows that are shown: it takes as long as all the rest of a row.
+        "weight": partial(_weight, name, gguf, files or []),
     }
+
+
+def _only_completes(name: str, gguf: dict, files: list[str] | None, talks: bool) -> bool:
+    """Whether a model goes on with a text rather than answer it, as far as one can see.
+
+    *talks* is whether Hugging Face found a template for conversations in the one of the *files*
+    that it read. A model that everybody trains on ("Qwen3.5-9B-Base") can have one all the same.
+    """
+    words = _model_words(name)
+    if _FAMILIES.intersection(words) and ("base" in words or {"gemma", "pt"} <= {*words}):
+        return True
+    kind, told = str(gguf.get("architecture") or ""), float(gguf.get("total") or 0)
+    # The first part of a split model can hold next to nothing, and no template either.
+    whole = len(files or ()) == 1 or told > 0.5 * min(_sizes_in(name), default=1e9)
+    return not talks and whole and bool(kind) and not _is_helper_kind(kind)
 
 
 def cannot_chat(item: dict, files: list[str] | None) -> str:
@@ -453,14 +511,15 @@ def _gguf_names(listing: Any, key: str) -> list[str] | None:
     return [name for name in names if name.lower().endswith(".gguf")]
 
 
-def search_hf(query: str = "", sort: str = "trending", limit: int = 30) -> list[dict]:
-    """GGUF repositories on the Hub matching *query* that one can chat with, most relevant first.
+def search_hf(
+    query: str = "", sort: str = "trending", limit: int = 100, tag: str = ""
+) -> list[dict]:
+    """The GGUF repositories Hugging Face finds for *query*, as it orders and understands them.
 
-    One that can't chat is in it only when *query* is its full name, and says so (`cannot_chat`).
+    With *tag* only those that have it. `find` makes of it what a person is shown.
     """
-    query = (query or "").strip()[:120]
+    query = query.strip()
     sort_key = SORTS.get(sort, "trendingScore")
-    limit = max(1, min(int(limit or 30), 100))
 
     def fetch() -> list[dict]:
         params: list[tuple[str, str]] = [
@@ -469,6 +528,8 @@ def search_hf(query: str = "", sort: str = "trending", limit: int = 30) -> list[
             ("direction", "-1"),
             ("limit", str(limit)),
         ]
+        if tag:
+            params.append(("filter", tag))
         if query:
             params.append(("search", query))
         try:
@@ -481,59 +542,577 @@ def search_hf(query: str = "", sort: str = "trending", limit: int = 30) -> list[
             data = _hf_get("/models", params)
         if not isinstance(data, list):
             raise HubError("Hugging Face returned an unexpected response.")
-        found = [s for s in (_repo_summary(i) for i in data if isinstance(i, dict)) if s]
-        return [s for s in found if not s["cannot_chat"] or s["id"].lower() == query.lower()]
+        return [s for s in (_repo_summary(i) for i in data if isinstance(i, dict)) if s]
 
-    return _cached(f"search\0{query.lower()}\0{sort_key}\0{limit}", fetch)
+    return _cached(f"search\0{query.lower()}\0{sort_key}\0{limit}\0{tag}", fetch)
 
 
-# What a re-upload adds to the name of the model it repackages: the format, the quantization
-# and the "imatrix" marker some quantizers use. Stripped so two uploads of one model compare
-# equal; parameter counts and words like "coder" or "instruct" are left, since those are
-# different models.
-_REPACK_RX = re.compile(
-    r"[-_.](?:gguf|imatrix|i1|I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|FP16|F32)(?=$|[-_.])", re.IGNORECASE
+# Who puts out models of their own, and who packs everybody's. Their builds come before a
+# stranger's in a search. One that is missing here is only listed further down.
+_MAKERS = frozenset(
+    {"01-ai", "ai-sage", "ai21labs", "aleph-alpha", "allenai", "amazon", "amazon-fmr"}
+    | {"apple", "arcee-ai", "baai", "baidu", "bigcode", "bytedance-seed", "cerebras"}
+    | {"cloudflare", "coherelabs", "databricks", "deepcogito", "deepseek-ai", "dots-studio"}
+    | {"eleutherai", "facebook", "google", "h2oai", "huggingfaceh4", "huggingfacetb"}
+    | {"ibm-granite", "ifm", "inclusionai", "internlm", "jetbrains", "kakaocorp", "kwaipilot"}
+    | {"lgai-exaone", "liquidai", "llm-jp", "lmsys", "maincode", "meta-llama", "meta-models"}
+    | {"microsoft", "minimaxai", "miromind-ai", "mistralai", "moonshotai", "nanbeige"}
+    | {"naver-hyperclovax", "nousresearch", "nvidia", "openai", "openbmb", "openchat"}
+    | {"opengvlab", "ornith-ai", "perplexity-ai", "pfnet", "poolside", "primeintellect"}
+    | {"prism-ml", "qihoo360", "qwen", "rednote-hilab", "sail", "salesforce", "sarvamai"}
+    | {"servicenow-ai", "skywork", "snowflake", "speakleash", "stabilityai", "stepfun-ai"}
+    | {"swiss-ai", "tencent", "thinkingmachines", "thomsonreuters", "tiiuae", "tinyllama"}
+    | {
+        "tokyotech-llm",
+        "upstage",
+        "vikhyatk",
+        "xai-org",
+        "xiaomimimo",
+        "yandex",
+        "zai-org",
+        "zyphra",
+    }
+)
+_PACKERS = frozenset(
+    {"angelslim", "atomicchat", "bartowski", "bullerwins", "byteshape"}
+    | {"featherless-ai-quants", "gabriellarson", "gaianet", "ggml-org", "hugging-quants"}
+    | {"ista-daslab", "legraphista", "lmstudio-community", "magnitudedev", "maziyarpanahi"}
+    | {"mradermacher", "mudler", "mungert", "prithivmlmods", "quantfactory", "second-state"}
+    | {"thebloke", "ubergarm", "unsloth", "vultr", "xylolabs"}
+)
+# Words in a model's name about who made it and how a build of it was packed. The model stays the
+# same with them, where any other word can mean that somebody trained it on.
+_MAKER_WORDS = frozenset({"nvidia", "meta", "google", "microsoft", "openai", "mistralai", "ibm"})
+_PACKING = frozenset(
+    {"gguf", "ggufs", "ggml", "hf", "imatrix", "imat", "i1", "ud", "mtp", "qat", "qad", "gsq"}
+    | {"rco", "apex", "bnb", "gptq", "awq", "4bit", "8bit", "16bit", "int4", "int8", "dflash"}
+    | {"dflash2", "dspark", "eagle3", "unpacked", "quant", "quants"}
+    | {"quantized", "unquantized", "quantization", "quantizations"}
+)
+# Which release of the build it is, and what memory or context it was made for.
+_EDITION_RX = re.compile(r"v\d+(?:\.\d+)*|\d+gb|\d+k|1m")
+# A model whose refusals were taken out, or that was mixed from several.
+_CHANGED_RX = re.compile(
+    r"ablit|ablat|censor|derestrict|heret|heres[iy]|obliter|unbound|unfilter|nsfw|jailbr"
+    r"|(?<![a-z])merged?(?![a-z])|mergekit",
+    re.IGNORECASE,
 )
 
 
-def _model_key(summary: dict) -> str:
-    base = str(summary.get("base") or "")
-    name = base.rsplit("/", 1)[-1] if base else str(summary.get("name") or "")
-    previous = None
-    while previous != name:
-        previous, name = name, _REPACK_RX.sub("", name)
-    return re.sub(r"[^a-z0-9]+", "", name.lower()) or str(summary.get("id") or "").lower()
+def _model_words(name: str, owner: str = "") -> list[str]:
+    """The words of a repository's name without its quantization, a number being one of its own.
+
+    One person writes "Qwen 3 4B", another "Qwen3-4B" and bartowski "Qwen_Qwen3-4B-GGUF".
+    """
+    name = name.lower()
+    before, _, after = name.partition("_")
+    if after and (before == owner.lower() or before in _MAKERS):
+        name = after
+    words: list[str] = []
+    for word in re.split(r"[^a-z0-9.]+", _QUANT_IN_NAME_RX.sub(" ", name)):
+        word = word.strip(".")
+        numbered = re.fullmatch(r"([a-z]{2,})(\d.*)", word) if word not in _PACKING else None
+        words += numbered.groups() if numbered else [word]
+    words = [word for word in words if word]
+    while len(words) > 1 and words[0] in _MAKER_WORDS:  # "Meta-Llama-3.1-8B", "NVIDIA-Nemotron-3"
+        del words[0]
+    return words
 
 
-def group_repos(results: list[dict]) -> list[dict]:
+def _added_words(repo: dict) -> list[str]:
+    """What a repository's name says beyond the model that it was quantized from.
+
+    Uncensored, merged and trained versions declare the original as their base just like a plain
+    copy does, and only their name tells.
+    """
+    owner, _, base = str(repo.get("base") or "").partition("/")
+    author = str(repo.get("author") or "")
+    # Who trains a model calls it after himself ("Llama-3.1-8B-SAM"), who packs one may as well.
+    packer = _model_words(author) if author.lower() in _PACKERS else ()
+    known = _model_words(base, owner)
+    # "gptoss" is the base's "gpt-oss".
+    ends = range(1, len(known) + 1)
+    known += ["".join(known[start:end]) for end in ends for start in range(end)]
+    aside = {*_model_words(owner), *packer, *_PACKING, *_MAKER_WORDS, *_PACKERS}
+
+    def explained(word: str) -> bool:
+        plain = word in aside or _EDITION_RX.fullmatch(word)
+        return word in known or bool(plain and not _CHANGED_RX.search(word))
+
+    return [w for w in _model_words(str(repo.get("name") or ""), owner) if not explained(w)]
+
+
+def _model_key(repo: dict) -> str:
+    """The same text for all repositories that hold one model.
+
+    That is its name without the packing. Before a changed one goes whose it is ("someone/…"):
+    two people's "Qwen3-8B-Uncensored" are two models.
+    """
+    owner, _, name = str(repo.get("base") or "").partition("/")
+    known = _MAKERS | _PACKERS
+    added = bool(name and _added_words(repo))
+    # Where only the tags say that it was changed, the makers' own names don't mean this one.
+    if added or not name or repo.get("changed") and owner.lower() in known:
+        owner, name = str(repo.get("author") or ""), str(repo.get("name") or "")
+    key = "".join(word for word in _model_words(name, owner) if word not in _PACKING)
+    # Who packs everybody's models calls them by their names, and may only be wrong in the base.
+    own = (added or repo.get("changed")) and owner.lower() not in known
+    if own or _CHANGED_RX.search(key):
+        return f"{owner}/{key}".lower()
+    return key or str(repo.get("id") or "").lower()
+
+
+def is_hopeless(row: dict) -> bool:
+    """Whether it is known of a search result that nothing of it can run on this computer."""
+    return row.get("fit") == "no" or bool(row.get("unsupported"))
+
+
+def group_repos(results: list[dict], first: str = "") -> list[dict]:
     """One entry per model: re-uploads of the same weights fold under a single row.
 
     A popular model is quantized and uploaded by a dozen accounts, and a search used to show
-    all of them one after another. Repositories that declare the same base model (or, when they
-    declare none, whose names differ only by packaging) become one entry with the rest under
-    `variants`, most downloaded first, so nothing is hidden for good. The model's own maker
-    leads when they publish a GGUF; otherwise the most downloaded upload does. Groups keep the
-    position of their first member, so the Hub's ranking survives.
+    all of them one after another. Repositories that hold the same model (`_model_key`) become one
+    entry with the rest under `variants`, most downloaded first, so nothing is hidden for good.
+    The model's own maker leads when they publish a GGUF, then who packs everybody's models, then
+    the most downloaded upload. One for which Hugging Face wants an account never does while there
+    is another, and neither does one that can't run on this computer.
+    *first*, a repository somebody asked for by name, always leads. Groups keep the position of
+    their first member, so the order of *results* survives.
     """
     groups: dict[str, list[dict]] = {}
     for item in results:
         groups.setdefault(_model_key(item), []).append(item)
     out = []
-    for members in groups.values():
-        maker = ""
-        for member in members:
-            base = str(member.get("base") or "")
-            if base:
-                maker = base.split("/", 1)[0].lower()
-                break
+    for key, members in groups.items():
+        bases = [str(member.get("base") or "") for member in members]
+        maker = next(filter(None, [key if "/" in key else "", *bases]), "").partition("/")[0]
 
-        def rank(member: dict) -> tuple[int, int]:
-            own = bool(maker) and str(member.get("author") or "").lower() == maker
-            return (0 if own else 1, -int(member.get("downloads") or 0))
+        def rank(member: dict) -> tuple[bool, bool, bool, bool, bool, int]:
+            author = str(member.get("author") or "").lower()
+            asked = bool(first) and str(member.get("id") or "").lower() == first.lower()
+            loads = int(member.get("downloads") or 0)
+            known = author in _MAKERS or author in _PACKERS
+            gated, hopeless = bool(member.get("gated")), is_hopeless(member)
+            return not asked, gated, hopeless, author != maker.lower(), not known, -loads
 
         ordered = sorted(members, key=rank)
         out.append({**ordered[0], "variants": [dict(m) for m in ordered[1:]]})
     return out
+
+
+def _side_by_side(*questions: Callable[[], Any]) -> list[Any]:
+    """The answers to several questions for Hugging Face, asked at the same time.
+
+    In place of an answer stands the `HubError` that came instead; without any answer the first
+    of them is raised. The threads are daemons, so that none holds up the app when it closes.
+    """
+    answers: list[Any] = [None] * len(questions)
+
+    def ask(number: int) -> None:
+        try:
+            answers[number] = questions[number]()
+        except Exception as exc:
+            answers[number] = exc
+
+    others = [threading.Thread(target=ask, args=(n,), daemon=True) for n in range(1, len(answers))]
+    for thread in others:
+        thread.start()
+    ask(0)
+    for thread in others:
+        thread.join()
+    failed = [a for a in answers if isinstance(a, Exception)]
+    unexpected = [a for a in failed if not isinstance(a, HubError)]
+    if unexpected or len(failed) == len(answers):
+        raise (unexpected or failed)[0]
+    return answers
+
+
+# Families and makers, for who writes "mistal", and in "qwen3 8b for coding" for what to look for.
+_FAMILIES = frozenset(
+    {"aya", "bonsai", "codestral", "command", "deepseek", "devstral", "dolphin", "ernie"}
+    | {"exaone", "falcon", "gemma", "gigachat", "glm", "gpt", "granite", "hermes", "hunyuan"}
+    | {"inkling", "internlm", "jamba", "kimi", "laguna", "lfm", "llama", "magistral", "mimo"}
+    | {"minicpm", "minimax", "ministral", "mistral", "mixtral", "muse", "nanbeige", "nemotron"}
+    | {"olmo", "ornith", "oss", "phi", "pixtral", "qwen", "qwq", "seed", "smollm", "solar"}
+    | {"starcoder", "step", "tinyllama", "yi"}
+)
+# These have no files, but many a model is called after the one whose answers it learned from.
+_TEACHERS = frozenset({"claude", "fable", "gemini", "grok", "haiku", "mythos", "opus", "sonnet"})
+# Families that somebody can have meant who made a slip. The others are too short to tell or are
+# words of their own, like "speed" for "seed".
+_EASY_TO_MISTYPE = {
+    *(family for family in _FAMILIES if len(family) > 3),
+} - {"command", "muse", "seed", "solar", "step"}
+# What is said for a family that has another name there. Only pretenders are called "ChatGPT".
+_ALSO_CALLED = {
+    "chatgpt": ["gpt", "oss"],
+    "alibaba": ["qwen"],
+    "zhipu": ["glm"],
+    **dict.fromkeys(("gwen", "kwen", "quen"), ["qwen"]),
+}
+# Words that everybody means and no model has in its name.
+_NO_HELP = _PACKING | {"model", "models", "ollama", "latest", "download"}
+# What a model can do has other words in its name, or none: "Qwen3-Coder", and most that read
+# images are only called "gemma-4".
+_CODES = frozenset({"code", "coder", "coding", "programming"})
+_SEES = frozenset(
+    {"vision", "visual", "image", "images", "picture", "pictures", "photo", "photos"}
+    | {"multimodal", "vlm"}
+)
+
+
+def _means(word: str, typed: str, loose: bool = False) -> bool:
+    """Whether a name's *word* is what was *typed*.
+
+    A number is one of its own: "3" is also 3.2, but never "35B", and a "3B" only if nothing else
+    fits (*loose*).
+    """
+    if word == typed or word == "e" + typed:  # "4B" is what people call "gemma-4-E4B"
+        return True
+    rest = word[len(typed) :]
+    return (
+        typed[-1].isdigit()
+        and word.startswith(typed)
+        and (rest.startswith(".") or loose and rest in ("b", "m"))
+    )
+
+
+def _relevance(repo: dict, words: list[str], loose: bool = False) -> int:
+    """How well a repository's name fits what was typed.
+
+    4 for that very model, 3 for another of that family with all the words, 2 when only a part of
+    the name is meant ("Hermes-3-Llama-3.1-8B" for "llama"), 1 when a word isn't finished yet.
+    Hugging Face finds a word anywhere: "Qwen4-35B" for "qwen 3".
+    """
+    author = str(repo.get("author") or "").lower()
+    owner = str(repo.get("base") or "").partition("/")[0].lower()
+    own = _model_words(str(repo["name"]), owner)
+    typed = "".join(words)
+    begin = next((n for n in range(1, len(own) + 1) if "".join(own[:n]) == typed), 0)
+    if begin and len(words) > 1:
+        rest = [w for w in own[begin:] if w not in _ASIDE and not _ASIDE_RX.fullmatch(w)]
+        any_version = not any(word[-1].isdigit() for word in words)
+        if all(
+            _SIZE_WORD_RX.fullmatch(w)
+            or _EDITION_RX.fullmatch(w)
+            or any_version
+            and re.fullmatch(r"\d+(?:\.\d+)?", w)
+            for w in rest
+        ):
+            return 4
+
+    whole = {author, *_model_words(author)}
+    if repo.get("vision"):
+        whole |= _SEES
+    if _CODES.intersection(own):
+        whole |= _CODES - {"coder"}
+    makers = [name for name in (author, owner) if name in _MAKERS]
+    # The "4" of "Qwen4-35B-ik-llama" is nothing for "llama 4".
+    others = [w in _FAMILIES | _TEACHERS and w not in words for w in ["", *own]]
+    named = [w for w, other in zip(own, others) if not other or not w[0].isdigit()]
+
+    def has(word: str) -> bool:
+        # "Devstral" is what somebody finds as well who looks for "mistral".
+        made = len(word) > 2 and any(maker.startswith(word) for maker in makers)
+        return made or word in whole or any(_means(w, word, loose) for w in named)
+
+    # In "tulu-8b-uf-mean-70b" the model has the 8 billion, and learned from a larger one.
+    sizes = [w for w in own if _SIZE_WORD_RX.fullmatch(w)]
+    larger = bool(sizes) and any(_SIZE_WORD_RX.fullmatch(w) and w in sizes[1:] for w in words)
+    if larger and sizes[0] not in words:
+        return 2 if all(map(has, words)) else 0
+    if begin or all(map(has, words)):
+        families = [own.index(word) for word in words if word in _FAMILIES and word in own]
+        its_own = not any(others[: min(families) + 1]) if families else not _FAMILIES & {*words}
+        return 3 if its_own else 2
+    unfinished = [word for word in words if not has(word)]
+    return int(
+        all(
+            not word[-1].isdigit() and any(w.startswith(word) for w in (*named, *whole))
+            for word in unfinished
+        )
+    )
+
+
+def _relevances(rows: dict[str, dict], words: list[str], text: str) -> dict[str, int]:
+    """`_relevance` for all *rows*, and not 0 for each of them while there is any likeness.
+
+    5 is for a name that was typed as it stands there.
+    """
+    fits = {name: _relevance(row, words) for name, row in rows.items()}
+    if not any(fits.values()):
+        fits = {name: _relevance(row, words, loose=True) for name, row in rows.items()}
+    return fits | {name: 5 for name, row in rows.items() if row["name"].lower() == text.lower()}
+
+
+def _standing(repo: dict) -> int:
+    """0 for a build by the maker or by one who packs everybody's models, 2 for a changed model."""
+    author, maker = str(repo.get("author") or ""), str(repo.get("base") or "").partition("/")[0]
+    if repo.get("changed"):
+        return 2
+    if repo.get("gated"):
+        return 1
+    if author.lower() in _MAKERS:
+        return 0
+    if repo.get("base") and _added_words(repo):
+        return 1
+    # unsloth keeps copies of the originals, and others quantize those.
+    return 0 if author.lower() in _PACKERS and maker.lower() in _MAKERS | {"unsloth"} else 1
+
+
+_SOME_DAY = date(2026, 1, 1).toordinal()
+
+
+def _popularity(repo: dict) -> float:
+    """What is downloaded of it in a month, one that is a year older counting for half.
+
+    Programs from years ago still fetch "Mistral-7B-v0.1" every night. Who types "mistral" now
+    means what came since.
+    """
+    try:
+        born = date.fromisoformat(str(repo.get("created") or repo.get("updated") or "")[:10])
+    except ValueError:
+        return 0.0
+    return int(repo.get("downloads") or 0) * 2.0 ** ((born.toordinal() - _SOME_DAY) / 365)
+
+
+def _place(repo: dict, fit: int, words: list[str]) -> tuple:
+    """What the results for some *words* are sorted by.
+
+    The maker's and the known packagers' builds with all the words come first, then theirs with a
+    word that isn't finished yet, then a stranger's, then what somebody changed. Among these goes
+    what answers before what only goes on with a text, what probably runs well on this computer
+    before what is slow and what doesn't run, and the very model before others of that name. For
+    what is no model's name ("japanese", "roleplay") the strangers' have their turn as well, when
+    people use them a lot.
+    """
+    # Who asks for an "abliterated" one means what somebody changed.
+    standing = min(_standing(repo), 1 if _CHANGED_RX.search(" ".join(words)) else 2)
+    # Another family's model with that name in it has to be far more popular to be what was meant,
+    # and that it runs well here is no reason to put it first.
+    popular = _popularity(repo) * (1 if fit > 2 else 0.1)
+    runs = {"slow": 1, "no": 2}.get(str(repo.get("fit_guess")), 0) if fit > 2 else 2
+    if fit < 2:
+        group = 1 if fit and not standing else 4
+    else:
+        group = (0, 2, 3)[standing]
+    if group == 2 and not any(map(_names_a_model, words)):
+        group, fit, popular = 0, 3, popular * 0.1
+    return group, fit < 5, bool(repo.get("completes")), runs, fit < 4, -popular
+
+
+def _look_for(words: list[str], sort: str) -> list[partial[list[dict]]]:
+    """The questions that bring what fits *words*.
+
+    Hugging Face looks for each word anywhere in a name, so a lone "3" is also in "35B". Written
+    as "qwen3" it has to stand like that, but at the beginning, which misses "google_gemma-3".
+    """
+    # In a search "trending" brought the variants strangers put out this week before the models
+    # themselves. What most people download is what somebody who types "gemma" means.
+    order = "downloads" if sort == "trending" else sort
+
+    def texts(words: list[str]) -> list[str]:
+        # Hugging Face finds a coder by "code", but not by "coding".
+        apart = " ".join("code" if w in _CODES - {"coder"} else w for w in words)
+        together = re.sub(r"(?<=[a-z]{2}) (?=\d(?: |$))", "", apart)
+        return list(dict.fromkeys([together, apart]))
+
+    asks = [partial(search_hf, text, order, limit=200) for text in texts(words)]
+    others = [word for word in words if word not in _SEES]
+    if others != words:
+        text = texts(others)[0]
+        asks.append(partial(search_hf, text, order, limit=200, tag="image-text-to-text"))
+    return asks
+
+
+def _summary_of(repo: str) -> list[dict]:
+    """The row for one repository, whether it holds GGUF files or not."""
+    row = _repo_summary({"id": repo, **_described(repo)})
+    return [row] if row else []
+
+
+def _builds_of(repo: str) -> list[dict]:
+    """The repositories that say they were quantized from *repo*, the most used ones first."""
+    try:
+        return search_hf("", "downloads", tag=_QUANTIZED_OF + repo)
+    except HubError as exc:
+        _log.info("could not look for builds of %s: %s", repo, exc)
+        return []
+
+
+def _real_name(rows: Iterable[dict], words: list[str]) -> str:
+    """The maker's repository of a model that everybody calls something else; "" if there is none.
+
+    "Mistral 5 Nano" is "mistralai/NemoChonk-Nano-95B-A7B-Preview" on Hugging Face, and so are the
+    builds of it that everybody uses. Only a few people's copies had the name one looks for (Dec
+    2026), and those say what they were made from.
+    """
+    if words[0] not in _FAMILIES or len(words) < 2 or _CHANGED_RX.search(" ".join(words)):
+        return ""
+    named = [row for row in rows if "".join(_model_words(row["name"])).startswith("".join(words))]
+    if not all(map(_standing, named)):
+        return ""
+    authors: dict[str, set[str]] = {}
+    for row in named:
+        authors.setdefault(row["base"], set()).add(row["author"])
+    base = max(authors, key=lambda name: len(authors[name]), default="")
+    if not base or base.partition("/")[0].lower() not in _MAKERS:
+        return ""
+    agreed = sum(row["base"] == base for row in named) * 2 >= len(named)
+    return base if agreed and len(authors[base]) > 1 else ""
+
+
+def _names_a_model(word: str) -> bool:
+    """Whether a word that was typed is a family, a version or a size."""
+    return word in _FAMILIES or word[-1].isdigit() or bool(_SIZE_WORD_RX.fullmatch(word))
+
+
+def _corrected(words: list[str], likeness: float, strict: bool = False) -> list[str]:
+    """What was typed, with the family that somebody meant in place of a slip of the finger.
+
+    With *strict* only words that say something about a model stay: no "best for" in "best for
+    coding".
+    """
+    better: list[str] = []
+    for word in words:
+        if _names_a_model(word) or word in _CODES or word in _SEES:
+            better.append(word)
+            continue
+        meant = _ALSO_CALLED.get(word)
+        meant = meant or difflib.get_close_matches(word, _EASY_TO_MISTYPE, n=1, cutoff=likeness)
+        better += meant or ([] if strict else [word])
+    return better
+
+
+class Here(NamedTuple):
+    """What decides whether a model runs on this computer, for lists that can't ask about each."""
+
+    hw: hardware.Hardware
+    context: int = hardware.DEFAULT_CONTEXT
+    # Why nothing here can run that kind of model (its architecture, and the repository's name); ""
+    # when nothing is known against it.
+    cannot_run: Callable[[str, str], str] = lambda architecture, repo: ""
+
+
+def _judged(rows: list[dict], here: Here) -> list[dict]:
+    """*rows* with what speaks against each on this computer, as far as one can tell from a search.
+
+    `fit` and `fit_note` (see `hardware.verdict`) say "no" when even the smallest file is too big,
+    and nothing else: more than that takes a look at the files. `unsupported` is why it can't run.
+    `fit_guess` is how a decent copy of it probably does, which is only good for an order.
+    """
+    keys = [_model_key(row) for row in rows]
+    weights = [row["weight"]() for row in rows]
+    # Where Hugging Face read a file that only goes with the model, another upload of it can tell.
+    known: dict[str, int] = {}
+    for key, (_, likely) in zip(keys, weights):
+        if likely:
+            known[key] = min(likely, known.get(key, likely))
+    judged = []
+    for row, key, (least, likely) in zip(rows, keys, weights):
+        kind = "" if _is_helper_kind(row["architecture"]) else row["architecture"]
+        model = {"name": row["id"], "architecture": kind, "longest": row["context_length"]}
+        # The kinds differ in the room that a conversation takes, so without one that is left out.
+        model["context"] = here.context if kind else 0
+        # A model has a longest conversation. What has none goes with a model, whatever it is called:
+        # "deepseek4-vision" said "Can't run yet" of a DeepSeek V4.1 that runs.
+        why = here.cannot_run(kind, row["id"]) if kind and row["context_length"] else ""
+        # What is too big stays that, also when an update of Ollama brings support for its kind.
+        fit, note = "unknown", why
+        verdict = hardware.verdict(here.hw, least, **model)
+        if verdict["fit"] == "no":
+            fit, note = "no", re.sub(r"(?<=eeds )about", "at least", verdict["fit_note"])
+        guess = "no" if why else hardware.fit(here.hw, likely or known.get(key, 0), **model)
+        marks = {"fit": fit, "fit_note": note, "unsupported": why, "fit_guess": guess}
+        judged.append({**row, **marks})
+    return judged
+
+
+def _shown(
+    rows: Iterable[dict],
+    sort: str,
+    repo: str = "",
+    fits: dict[str, int] | None = None,
+    words: Sequence[str] = (),
+    here: Callable[[], Here] | None = None,
+) -> dict:
+    """The answer of `find` for *rows*; *fits* is how well each suits the *words*, if there are any."""
+    rows = list(rows)
+    chat = [r for r in rows if not r["cannot_chat"] or r["id"] == repo]
+    chat = _judged(chat, here()) if here else chat
+    chat = [{key: value for key, value in r.items() if key != "weight"} for r in chat]
+    if fits is not None:
+        if sort in ("downloads", "likes", "updated"):
+            chat.sort(key=lambda r: r[sort], reverse=True)
+        else:
+            chat.sort(key=lambda r: _place(r, fits[r["id"]], list(words)))
+        chat.sort(key=lambda r: r["id"] != repo)
+    return {"results": group_repos(chat, repo)[:30], "left_out": len(rows) - len(chat)}
+
+
+def find(query: str = "", sort: str = "trending", here: Callable[[], Here] | None = None) -> dict:
+    """What a search on Hugging Face shows: `results`, and how many were `left_out`.
+
+    One entry per model that one can chat with (see `group_repos`). A repository that is asked for
+    by its full name or its address comes first, also when nobody can chat with it, and says so
+    then (`cannot_chat`); for a model that isn't GGUF come the GGUF builds made from it. For words
+    the best fitting model leads (see `_place`), unless *sort* asks for an order. *here* is asked
+    once Hugging Face has answered, and with it the results say what can't run on this computer
+    (see `_judged`).
+    """
+    at = read_pasted(query)
+    text = at.get("hub") or at.get("name") or at["words"]
+    repo = text.partition(":")[0]
+    repo = repo if valid_repo(repo) else ""
+    named = _model_words(repo.partition("/")[2] or text.replace(":", " "))
+    words = [word for word in named if word not in _NO_HELP][:12]
+    if not words and not repo:
+        if text and not re.search(r"[a-z0-9]", text.lower()):
+            return {"results": [], "left_out": 0}  # in letters that no name there has
+        return _shown(search_hf("", sort), sort, here=here)
+
+    asks = _look_for(words, sort) if words else []
+    if repo:
+        builds_of = partial(search_hf, "", "downloads", tag=_QUANTIZED_OF + repo)
+        asks += [builds_of, partial(_summary_of, repo)]
+    answers: list[list[dict]] = [
+        [] if isinstance(answer, HubError) else answer for answer in _side_by_side(*asks)
+    ]
+    rows = {row["id"]: row for answer in answers for row in answer}
+    fits = _relevances(rows, words, text)
+    if repo:
+        builds, itself = answers[-2:]
+        if itself:
+            repo = itself[0]["id"]  # it can have got another name since
+            # An original has no GGUF file. What was made from it is what one can download.
+            made = any(not build["cannot_chat"] for build in builds)
+            if made and itself[0]["cannot_chat"] == _CANNOT_CHAT["none"]:
+                del rows[repo]
+        asked = {repo, *(row["id"] for row in builds)}
+        close = [row for name, row in rows.items() if fits[name] or name in asked]
+        return _shown(close, sort, repo, fits, words, here)
+    if rows:
+        original = _real_name(rows.values(), words)
+        for row in _builds_of(original) if original else ():
+            rows[row["id"]] = row
+            fits[row["id"]] = max(3, fits.get(row["id"], 0))
+        close = [row for name, row in rows.items() if fits[name]]
+        found = _shown(close or rows.values(), sort, fits=fits, words=words, here=here)
+        # Somebody else has made the same slip ("mistal"): his come after what was meant.
+        better = _corrected(words, 0.85)
+        if better == words or any(not _standing(row) for row in close):
+            return found
+        meant = find(" ".join(better), sort, here)
+        ids = {row["id"] for row in meant["results"]}
+        more = [row for row in found["results"] if row["id"] not in ids]
+        return {**meant, "results": [*meant["results"], *more][:30] if close else meant["results"]}
+    # Nothing at all: a slip of the finger, or words that no name has ("best for coding"). If that
+    # isn't it, then no such model can do what was asked for.
+    likely = _corrected(words, 0.75, strict=True)
+    better = likely if likely != words else [w for w in words if _names_a_model(w)]
+    if better and better != words:
+        return find(" ".join(better), sort, here)
+    return {"results": [], "left_out": 0}
 
 
 _INCOMPLETE = "Parts of it are missing on Hugging Face, so it can't be downloaded"
@@ -659,8 +1238,13 @@ _PART_WORDS = frozenset(
 
 
 # "35B" and "135M" in a name, and not the "A3B" that says how much of a mixture works at a time.
-_SIZE_RX = re.compile(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)([bm])(?![a-z0-9])", re.IGNORECASE)
+# Neither is it the "17B" of "Llama-4-Scout-17B-16E", which has 108: that is what works of it.
+_SIZE_RX = re.compile(
+    r"(?<![a-z0-9.])(\d+(?:\.\d+)?)([bm])(?![a-z0-9]|[-_]\d+e(?![a-z0-9]))", re.IGNORECASE
+)
 _TIMES = {"b": 1e9, "m": 1e6}
+# A word that is a size, as in "gemma-4-E4B" too.
+_SIZE_WORD_RX = re.compile(r"e?\d+(?:\.\d+)?[bm]")
 
 
 def _words(text: str) -> list[str]:
@@ -691,6 +1275,7 @@ def _is_projector(path: str) -> bool:
     return "mmproj" in path.lower().rsplit("/", 1)[-1]
 
 
+@lru_cache(maxsize=2048)  # asked more than once for each of the 4,000 names in a search answer
 def _is_helper_file(path: str) -> bool:
     """Whether a file's name says that it goes with a model and isn't one."""
     *folders, name = path.lower().split("/")
@@ -753,14 +1338,74 @@ def _without_parts(models: list[dict]) -> list[dict]:
     return whole
 
 
+# The bits that each number takes at least, by how a quantization's name begins: what llama.cpp packs
+# its numbers in, a little rounded down. None of 236 repositories had less (Dec 2026).
+_LEAST_BITS = {"IQ1": 1.5, "TQ1": 1.6, "Q2_K": 2.6, "IQ3": 3.0, "Q3_K": 3.4}
+# What each takes in the smallest file that is still a decent copy.
+_DECENT_BITS = 3
+
+
+def _least_bits(quant: str) -> float:
+    quant = quant.removeprefix("UD-")
+    known = [bits for start, bits in _LEAST_BITS.items() if quant.startswith(start)]
+    # Not more than four: some originals have no more ("gpt-oss-20b-F16.gguf" is 5 bits).
+    return known[0] if known else min(_bits({"quant": quant}) or 1, 4) * 0.95
+
+
+def _weight(name: str, gguf: dict, files: list[str]) -> tuple[int, int]:
+    """What the smallest model in a repository takes at least, and a decent one probably, in bytes.
+
+    A search answer has the names of all *files*, but the size of only the one that Hugging Face
+    read (*gguf*). So the first number is a limit that no file there is under, and what is too big
+    by it is too big in every size. 0 is for what can't be told.
+    """
+    kind = str(gguf.get("architecture") or "")
+    told, size = int(gguf.get("total") or 0), int(gguf.get("totalFileSize") or 0)
+    if not kind or _is_helper_kind(kind):
+        told = size = 0  # it read a file that only goes with the model
+    models = [f for f in files if not (_is_projector(f) or _is_helper_file(f))]
+    whole = {_SHARD_RX.sub("", f) for f in models}
+    # By the folder, and the name without a quantization.
+    bits: dict[tuple[str, str], float] = {}
+    decent: dict[tuple[str, str], int] = {}
+    for path in whole:
+        quant = quant_of(path)
+        build = path.rpartition("/")[0], _without_quant(path, quant)[2]
+        bits[build] = min(bits.get(build, 16), _least_bits(quant))
+        good = max(_bits({"quant": quant}), _DECENT_BITS)
+        decent[build] = min(decent.get(build, 32), good)
+    named = {build: _sizes_in(" ".join([name, *build])) for build in bits}
+    smallest = min(map(min, filter(None, named.values())), default=0)
+    if told < 0.5 * smallest and any(map(_SHARD_RX.search, models)):
+        told = size = 0  # it read a small file beside a split model
+    if len(whole) == 1 and size:
+        return size, size
+    # Where one name begins all the others, they are builds of one model, and what it read of one
+    # is true of all: "DeepSeek-V4.1" has no size in its name. Else the smallest size named counts.
+    names = {rest for _, rest in bits}
+    if told and names and all(rest.startswith(min(names, key=len)) for rest in names):
+        numbers = dict.fromkeys(bits, float(told))
+    elif bits and all(named.values()):
+        numbers = {build: min([*sizes, told or math.inf]) for build, sizes in named.items()}
+    else:
+        return 0, 0
+    least = min(min(numbers[build] * bits[build] / 8 for build in bits), size or math.inf)
+    return int(least), int(min(numbers[build] * decent[build] / 8 for build in bits))
+
+
+def _sizes_in(name: str) -> list[float]:
+    """The numbers of parameters that a name gives: 0.6e9 for "Qwen3-0.6B" or "qwen3-0_6b"."""
+    name = re.sub(r"(?<![a-z0-9.])0[_-](?=\d+b)", "0.", name.lower())
+    return [float(number) * _TIMES[unit] for number, unit in _SIZE_RX.findall(name)]
+
+
 def _is_that_model(repo: str, model: dict) -> bool:
     """Whether the files are large enough to hold the model that they are named after.
 
     One bit for each parameter is the least there is. "Qwen4-35B-A3B" files of 0.3 MB steer that
     model, and others of 0.4 GB are a piece of it for an engine of its own.
     """
-    name = f"{repo} {model['files'][0]}".lower()
-    sizes = [float(n) * _TIMES[unit] for n, unit in _SIZE_RX.findall(name)]
+    sizes = _sizes_in(f"{repo} {model['files'][0]}")
     return not sizes or model["size"] * 8 >= min(sizes) * 0.75
 
 
@@ -870,11 +1515,39 @@ _HELPER_ARCHITECTURES = frozenset(
 )
 
 
+def _is_helper_kind(architecture: str) -> bool:
+    """Whether an architecture is that of a file that goes with a model: "gemma4-assistant"."""
+    kind = architecture.lower()
+    ends = r"(assistant|mtp|dfly|draft|engram)$"
+    return kind in _HELPER_ARCHITECTURES or bool(re.search(ends, kind))
+
+
+def is_kind(architecture: str) -> bool:
+    """Whether an architecture is known, and that of a model rather than of a part of one."""
+    return bool(architecture) and not _is_helper_kind(architecture)
+
+
 def _described(repo: str) -> dict:
     """What Hugging Face says about a repository, as in a search result."""
     expand = [("expand[]", field) for field in _EXPAND]
     found = _cached(f"about\0{repo}", lambda: _hf_get(f"/models/{repo}", expand))
     return found if isinstance(found, dict) else {}
+
+
+def _row_of(repo: str) -> dict:
+    """What is known of a repository, as a row of a search; {} if there is no such repository.
+
+    Most are opened from a list, and Hugging Face has said it all for that list.
+    """
+    now = time.monotonic()
+    with _cache_lock:
+        lists = [
+            rows
+            for key, (at, rows) in _cache.items()
+            if key.startswith("search\0") and now - at < _CACHE_TTL
+        ]
+    known = (row for rows in lists for row in rows if row["id"] == repo)
+    return next(known, None) or next(iter(_summary_of(repo)), {})
 
 
 def architecture(model: str) -> str:
@@ -885,9 +1558,9 @@ def architecture(model: str) -> str:
     repo = match[1]
 
     def fetch() -> str:
-        gguf = _described(repo).get("gguf")
-        reported = str(gguf.get("architecture") or "") if isinstance(gguf, dict) else ""
-        if reported and reported not in _HELPER_ARCHITECTURES:
+        row = _row_of(repo)
+        reported = str(row.get("architecture") or "")
+        if reported and row["context_length"] and not _is_helper_kind(reported):
             return reported
         listing = hf_files(repo)
         offered = [q for q in listing["quants"] if q["model"] == listing["recommended"]]
@@ -981,6 +1654,14 @@ def _add_shared_part(repo: str, models: list[dict], tables: list[dict]) -> None:
                 break
 
 
+def _without_quant(path: str, quant: str) -> tuple[str, int, str]:
+    """A file's name, where its *quant* stands in it, and what is left without that."""
+    stem = _stem(path)
+    at = stem.upper().rfind(quant) if quant else -1
+    rest = stem if at < 0 else stem[:at].rstrip("-_. ") + stem[at + len(quant) :]
+    return stem, at if at >= 0 else len(stem), rest.lower()
+
+
 def _shared_start(names: list[str]) -> str:
     """What all *names* begin with, up to the end of a word."""
     start = os.path.commonprefix(names)
@@ -995,12 +1676,7 @@ def _label(models: list[dict]) -> None:
     Usually that is the quantization. Files that differ in more than that get the words that
     tell them apart as well: "Q4_0" and "QAD-Q4_0", or "earth-Q4_K_M" and "fire-Q4_K_M".
     """
-    names = []
-    for model in models:
-        stem, quant = _stem(model["files"][0]), model["quant"]
-        at = stem.upper().rfind(quant) if quant else -1
-        rest = stem if at < 0 else stem[:at].rstrip("-_. ") + stem[at + len(quant) :]
-        names.append((stem, at if at >= 0 else len(stem), rest.lower()))
+    names = [_without_quant(model["files"][0], model["quant"]) for model in models]
     rests = [rest for _, _, rest in names]
     usual, count = Counter(rests).most_common(1)[0] if rests else ("", 0)
     # One file with a name of its own doesn't make the others' labels longer.
@@ -1095,23 +1771,23 @@ def hf_files(repo: str) -> dict:
         files: list[dict] = []
         tables: list[dict] = []
         paths: list[str] = []
-        projector = False
+        projectors: list[dict] = []
         for entry in tree:
             if not isinstance(entry, dict) or entry.get("type") != "file":
                 continue
             path = str(entry.get("path") or "")
             if not path.lower().endswith(".gguf"):
                 continue
-            # Vision projectors ride along with the model; Ollama fetches the
-            # one it needs, so they aren't a choice the user makes.
-            if _is_projector(path):
-                projector = True
-                continue
-            # Hugging Face hands out the helpers too, if a tag happens to name one first.
-            paths.append(path)
             raw_lfs = entry.get("lfs")
             lfs: dict = raw_lfs if isinstance(raw_lfs, dict) else {}
             file = {"path": path, "size": int(entry.get("size") or lfs.get("size") or 0)}
+            # Vision projectors ride along with the model; Ollama fetches the
+            # one it needs, so they aren't a choice the user makes.
+            if _is_projector(path):
+                projectors.append(file)
+                continue
+            # Hugging Face hands out the helpers too, if a tag happens to name one first.
+            paths.append(path)
             if _is_table_file(path):
                 tables.append(file)
             elif not _is_helper_file(path):
@@ -1140,13 +1816,18 @@ def hf_files(repo: str) -> dict:
                 model["model"] = _own_tag(model, taken)
                 taken.add(model["model"].lower())
             model["model"] = f"hf.co/{repo}:{model['model']}"
+        # The part that reads images is fetched with each of them and loaded beside it. Without it
+        # a file "of 15.7 GB" downloaded as 19.5 (Muse Glimmer 1.5).
+        projector = _pick_projector(projectors) or {"size": 0}
+        for model in models:
+            model["size"] += projector["size"]
         quants = sorted(models, key=lambda m: (m["size"], m["label"]))
         return {
             "repo": repo,
             "url": f"https://huggingface.co/{repo}",
             "quants": quants,
             "recommended": _recommended(quants),
-            "vision": projector,
+            "vision": bool(projectors),
         }
 
     return _cached(f"files\0{repo}", fetch)
@@ -1158,18 +1839,19 @@ def repository(repo: str) -> dict:
     Its `architecture`, the longest context it takes (`context_length`), and why one `cannot_chat`
     with it; "" or 0 where nothing is known.
     """
-    info = hf_files(repo)
-    try:
-        about = {**_described(repo), "id": repo}
-    except HubError as exc:
-        _log.info("could not read about %s: %s", repo, exc)
-        about = {"id": repo}
-    gguf = about.get("gguf")
+    # At the same time: from a slow line, one after the other took twice as long.
+    info, row = _side_by_side(partial(hf_files, repo), partial(_row_of, repo))
+    if isinstance(info, HubError):
+        raise info
+    unknown = isinstance(row, HubError)
+    if unknown:
+        _log.info("could not read about %s: %s", repo, row)
+        row = _repo_summary({"id": repo}) or {}
     return {
         **info,
-        "architecture": architecture(repo),
-        "context_length": int(gguf.get("context_length") or 0) if isinstance(gguf, dict) else 0,
-        "cannot_chat": cannot_chat(about, _gguf_names(about.get("siblings"), "rfilename")),
+        "architecture": "" if unknown else architecture(repo),
+        "context_length": row.get("context_length", 0),
+        "cannot_chat": row.get("cannot_chat", ""),
     }
 
 
@@ -1200,7 +1882,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "inkling-2-mini",
-        "desc": "Thinking Machines' small mixture of experts for chat, code and images.",
+        "desc": "Thinking Machines' smaller model for chat, code and images, quick for its size.",
         "sizes": {"26b-a5b": 18},
         "caps": ["vision", "tools", "thinking"],
         "arch": "inkling2_loop",
@@ -1214,7 +1896,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "gemma4",
-        "desc": "Google's open family beside Gemini: reasoning, coding and images, from laptops up.",
+        "desc": "Google's open models for chat, code and images, in sizes from laptops up.",
         "sizes": {"e2b": 7.2, "e4b": 9.6, "12b": 7.7, "26b": 18, "31b": 20},
         "caps": ["vision", "tools", "thinking"],
         "arch": "gemma4",
@@ -1222,7 +1904,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "qwen3.5",
-        "desc": "Alibaba's multimodal family in every size: chat, code, vision and reasoning.",
+        "desc": "Alibaba's all-rounders for chat, code and images, in every size.",
         "sizes": {"0.8b": 1.0, "2b": 2.7, "4b": 3.4, "9b": 6.6, "27b": 17, "35b": 24, "122b": 81},
         "caps": ["vision", "tools", "thinking"],
         "arch": "qwen35",
@@ -1237,7 +1919,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "ornith-1.5",
-        "desc": "Trained for coding agents, and strong at it for its size.",
+        "desc": "Trained to write and fix code in many steps, and strong at it for its size.",
         "sizes": {"9b": 6.7, "35b": 23, "122b": 77},
         "caps": ["vision", "tools", "thinking"],
         "arch": "qwen35",
@@ -1245,14 +1927,14 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "mistral-5-nano",
-        "desc": "Mistral AI's 95B mixture of experts, for computers with a lot of memory.",
+        "desc": "Mistral AI's model for computers with a lot of memory, quick for its size.",
         "sizes": {"95b-a7b": 58},
         "caps": ["vision", "tools", "thinking"],
         "arch": "nemochonk",
     },
     {
         "name": "qwen3.6",
-        "desc": "Qwen update focused on agentic coding.",
+        "desc": "Alibaba's update of Qwen 3.5, better at code and at using tools.",
         "sizes": {"27b": 17, "35b": 24},
         "caps": ["vision", "tools", "thinking"],
         "arch": "qwen35",
@@ -1260,21 +1942,21 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "nemotron-3.5-lightning",
-        "desc": "NVIDIA's quick mixture of experts for agents.",
+        "desc": "NVIDIA's quick model for work in many steps, with tools.",
         "sizes": {"30b": 25},
         "caps": ["tools", "thinking"],
         "arch": "nemotron_h_moe",
     },
     {
         "name": "nemotron-3.5-bolt",
-        "desc": "NVIDIA's 74B mixture of experts, packed to fit in 24 GB.",
+        "desc": "NVIDIA's 74B model, trained to be packed into 24 GB, and quick for its size.",
         "sizes": {"74b-a9b-iq2": 24},
         "caps": ["vision", "tools", "thinking"],
         "arch": "nemotron_h_moe",
     },
     {
         "name": "qwen3",
-        "desc": "Dense and mixture-of-experts models with a switchable thinking mode.",
+        "desc": "Alibaba's models of 2025, which can think first or answer at once.",
         "sizes": {
             **{"0.6b": 0.523, "1.7b": 1.4, "4b": 2.5, "8b": 5.2, "14b": 9.3},
             **{"30b": 19, "32b": 20, "235b": 142},
@@ -1285,7 +1967,7 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "qwen3-coder",
-        "desc": "Alibaba's coding and agentic models, built for long tool-calling sessions.",
+        "desc": "Alibaba's models for code, built for long work with tools.",
         "sizes": {"30b": 19, "480b": 290},
         "caps": ["tools"],
         "arch": "qwen3moe",
@@ -1313,14 +1995,14 @@ OLLAMA_LIBRARY: list[dict] = [
     },
     {
         "name": "lfm2.5",
-        "desc": "Liquid AI's mixtures of experts, quick even without a graphics card.",
+        "desc": "Liquid AI's models, quick even without a graphics card.",
         "sizes": {"8b": 5.2, "24b": 14.5},
         "caps": ["tools", "thinking"],
         "arch": "lfm2moe",
     },
     {
         "name": "glm-4.7-flash",
-        "desc": "Z.ai's 30B mixture of experts for code and tools.",
+        "desc": "Z.ai's 30B model for code and tools, quick for its size.",
         "sizes": {"": 19},
         "caps": ["tools", "thinking"],
         "arch": "deepseek2",
@@ -1510,11 +2192,8 @@ def _maker(name: str) -> str:
     return match.group(0) if match else name
 
 
-# Words in a model's name about who made it, which build it is or how it was packed.
-_ASIDE = frozenset(
-    {"gguf", "it", "instruct", "chat", "latest", "preview", "imatrix", "i1", "ud", "mtp", "qat"}
-    | {"qad", "gsq", "rco", "nvidia", "meta", "google", "microsoft", "openai", "mistralai", "ibm"}
-)
+# What says nothing about which model it is, but which build of it.
+_ASIDE = _PACKING | _MAKER_WORDS | {"it", "instruct", "chat", "latest", "preview"}
 # How much of it works at a time ("A3B"), when it came out ("2512"), what it is made for ("24GB").
 _ASIDE_RX = re.compile(r"a\d+(?:\.\d+)?b|\d{4}|\d+gb")
 
@@ -1531,7 +2210,7 @@ def _name_parts(name: str) -> tuple[list[str], str]:
         name = name.rsplit("/", 1)[-1]
     words, size = [], ""
     for word in re.split(r"[-:\s]+", name):
-        if not size and re.fullmatch(r"e?\d+(?:\.\d+)?[bm]", word):
+        if not size and _SIZE_WORD_RX.fullmatch(word):
             size = word
         elif (
             word not in _ASIDE and not _ASIDE_RX.fullmatch(word) and not _QUANT_TOKEN_RX.match(word)
@@ -1637,12 +2316,11 @@ def recommend(
     code = next((m for m in _CODE if m not in (best, alt, fast) and runs_well(m)), "")
     vision = "" if sees(best) or sees(alt or best) else next(filter(sees, others), "")
     big = general[0] if general[0] != best else ""
+    goes = "stays quick" if big else "runs well"
     chosen = {
         "best": (
             best,
-            "The most capable model that runs well on this computer."
-            if known and not big
-            else "The most capable model that stays quick on this computer."
+            f"The most capable model that {goes} on this computer. {hardware.loading(about(best))}"
             if known
             else "A safe start for most computers.",
         ),
@@ -1650,7 +2328,7 @@ def recommend(
         "fast": (fast, "Answers quicker, for everyday questions."),
         "code": (code, "Trained for writing and fixing code."),
         "vision": (vision, "Reads images and screenshots."),
-        "big": (big, hardware.patience(machine)),
+        "big": (big, hardware.patience(machine, about(big)) if big else ""),
     }
     picks = []
     for role, (model, why) in chosen.items():
@@ -1662,7 +2340,7 @@ def recommend(
                 "model": model,
                 "family": entry["name"],
                 "role": role,
-                "why": why,
+                "why": why.strip(),
                 "desc": entry["desc"],
                 "caps": list(entry["caps"]),
                 "size": about(model),
@@ -2073,6 +2751,12 @@ class PullManager:
                 )
         self._records.end(key)
         return True
+
+    def over(self, model: str) -> bool:
+        """Whether nothing is done for it any more; after a cancel, with its files removed, too."""
+        with self._lock:
+            run = self._runs.get(pull_key(clean_model_name(model)))
+            return run is None or run.over
 
     def dismiss(self, model: str) -> None:
         key = pull_key(clean_model_name(model))

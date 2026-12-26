@@ -58,8 +58,9 @@ from .services.compact import (
 )
 from .services.transcript import record as record_transcript
 from .state import AppState
+from .steps import told
 from .tasks import TaskGraph, TaskKind, new_id
-from .tool_labels import activity_pair, label_pair, permission_label, running_label
+from .tool_labels import words
 from .tools import (
     TOOL_GROUPS,
     ToolContext,
@@ -576,9 +577,8 @@ def _summarize_args(name: str, args: dict) -> str:
     if name == "note_search":
         return str(args.get("query", ""))
     if name == "reminder_add":
-        text = str(args.get("text", ""))
-        when = args.get("when")
-        return text[:60] + (f"  @ {when}" if when else "")
+        # Without its time: the approval shows that in full, and the result as it was understood.
+        return str(args.get("text", ""))[:60]
     if name == "mcp_call":
         return f"{args.get('server', '?')}/{args.get('tool', '?')}"
     if name in ("web_fetch", "web_search"):
@@ -610,10 +610,7 @@ def _summarize_args(name: str, args: dict) -> str:
         url = str(args.get("url", ""))
         return url if len(url) < 80 else url[:77] + "…"
     if name in ("calendar_event_add", "goal_create", "routine_create"):
-        # "Added an event" said nothing about which one, or when.
-        title = str(args.get("title") or args.get("name") or args.get("prompt") or "")
-        at = args.get("start") or args.get("target") or args.get("when")
-        return title[:60] + (f"  @ {at}" if at else "")
+        return str(args.get("title") or args.get("name") or args.get("prompt") or "")[:60]
     # Every other tool says what it is about in one of these. "Replaced lines" without the
     # file, and "Used a skill" without its name, left the reader to guess.
     about = next((str(args[key]) for key in _ABOUT if args.get(key)), "")
@@ -1512,7 +1509,7 @@ class StreamingToolExecutor:
         tool = canonical_name(name)
         tid = new_id(TaskKind.BASH if tool == "run_bash" else TaskKind.TOOL)
         summary = _summarize_args(tool, args)
-        _labels = label_pair(tool)
+        phrases = words(tool)
         yield Message(
             "tool_call",
             {
@@ -1521,18 +1518,7 @@ class StreamingToolExecutor:
                 "args": args,
                 "role": role,
                 "summary": summary,
-                # Renderers show these instead of the identifier. Sent from here so the
-                # terminal, the web page and the phone cannot drift apart on wording, and
-                # both forms travel so a client can collapse repeats without asking again.
-                "label": _labels[0],
-                "label_plural": _labels[1],
-                # The same thing not done yet ("Run a command"), for a row that is still
-                # running, waiting for approval, or was never allowed to run.
-                "ask": permission_label(tool),
-                # For the one line that stands for all the steps of a reply: what was done,
-                # and what is being done right now.
-                "did": activity_pair(tool),
-                "doing": running_label(tool),
+                **phrases,
             },
             task_id=tid,
         )
@@ -1543,12 +1529,13 @@ class StreamingToolExecutor:
                 {
                     "id": tid,
                     "name": name,
-                    "label": _labels[0],
-                    "label_plural": _labels[1],
+                    "label": phrases["label"],
+                    "label_plural": phrases["label_plural"],
                     "result": err,
                     "ok": False,
                     "first_line": err.splitlines()[0],
                     "role": role,
+                    **told(tool, args, err, summary),
                 },
                 task_id=tid,
             )
@@ -1666,12 +1653,13 @@ class StreamingToolExecutor:
             {
                 "id": tid,
                 "name": name,
-                "label": _labels[0],
-                "label_plural": _labels[1],
+                "label": phrases["label"],
+                "label_plural": phrases["label_plural"],
                 "result": result,
                 "ok": ok,
                 "first_line": first_line,
                 "role": role,
+                **told(tool, args, result, summary),
                 "ctx_root": str(ctx.root),
                 "images": images,
                 "undo": getattr(ctx, "undo", None),

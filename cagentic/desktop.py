@@ -107,12 +107,7 @@ def _cant_run(client: Any, model: dict) -> str:
     """Why this Ollama can't run one of its own models, or ""."""
     from . import ollama_support
 
-    name = str(model["name"])
-    details = model.get("details")
-    # Ollama's own library only has what Ollama runs, so for those only a failure seen before counts.
-    from_hub = name.startswith(("hf.co/", "huggingface.co/"))
-    family = str(details.get("family") or "") if from_hub and isinstance(details, dict) else ""
-    return ollama_support.installed_problem(client, name, family)
+    return ollama_support.listed_problem(client, model)
 
 
 # ------------------------------------------------------------------------------ ollama ------
@@ -127,6 +122,8 @@ OLLAMA_LOOK = 0.25
 # How long Ollama may take to come up. A Windows computer that was just switched on needs 20 s and
 # more for it. Nobody waits in front of this: the app is open meanwhile.
 OLLAMA_PATIENCE = 90.0
+# A Linux service comes up by itself, with the computer or a moment after it crashed.
+OLLAMA_SERVICE_PATIENCE = 5.0
 
 
 def _is_local_host(host: str) -> bool:
@@ -143,7 +140,20 @@ def _can_start(host: str) -> bool:
     """
     at = urlparse(host)
     ours = _is_local_host(host) and at.scheme == "http" and at.path in ("", "/")
-    return ours and ollama_launch_command() is not None
+    return ours and not _is_a_service(host) and ollama_launch_command() is not None
+
+
+_SERVICE_FOLDERS = ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system")
+
+
+def _is_a_service(host: str) -> bool:
+    """Whether the Ollama at *host* is the service its installer sets up on Linux.
+
+    That one runs as a user of its own and keeps the models in that user's folder. Started from
+    here instead, Ollama answered with an empty list, as if every model had been deleted.
+    """
+    usual = _is_local_host(host) and urlparse(host).port == 11434
+    return usual and any(Path(folder, "ollama.service").exists() for folder in _SERVICE_FOLDERS)
 
 
 def ollama_launch_command() -> list[str] | None:
@@ -253,18 +263,20 @@ def _bring_up(client: Any) -> str:
     state = ollama_state(client)
     if state == "running":
         return ""
-    command = ollama_launch_command()
-    if state == "stopped" and _is_local_host(client.host) and command is None:
+    command, service = ollama_launch_command(), _is_a_service(client.host)
+    if state == "stopped" and _is_local_host(client.host) and command is None and not service:
         return "Ollama isn't installed on this computer."
-    process = None
-    if state == "stopped":
+    process, patience = None, OLLAMA_PATIENCE
+    if state == "stopped" and service:
+        patience = OLLAMA_SERVICE_PATIENCE
+    elif state == "stopped":
         if command is None or not _can_start(client.host):
             return _not_running(client.host)
         process = start_ollama(command, client.host)
         if process is None:
             return "Ollama couldn't be started. Open it yourself, then try again."
         _log.info("starting Ollama")
-    deadline = time.monotonic() + OLLAMA_PATIENCE
+    deadline = time.monotonic() + patience
     while time.monotonic() < deadline:
         time.sleep(OLLAMA_LOOK)
         # Asked before the look: one that lost its port to another Ollama has ended, too.
@@ -274,6 +286,8 @@ def _bring_up(client: Any) -> str:
             return ""
         if ended and state == "stopped":
             return "Ollama was started but stopped again. Open it yourself to see what it says."
+    if service and state == "stopped":
+        return _not_running(client.host)
     did = "was started, but it" if process else "is running, but it"
     return f"Ollama {did} doesn't answer. Restart it, then try again."
 
@@ -727,6 +741,14 @@ class DesktopApi:
 
         open_folder(config.config_dir())
 
+    def open_workspace(self) -> None:
+        """Settings > General: the folder Cagentic works in."""
+        open_folder(self._app.gateway.workspace_folder())
+
+    def choose_workspace(self) -> dict:
+        """Settings > General > Change…: pick another one. Answers when the window is closed."""
+        return self._app.choose_workspace()
+
     def theme_changed(self, theme: str) -> None:
         """The app reports its resolved theme so the title bar (and next launch) can follow."""
         if theme in ("dark", "light"):
@@ -835,6 +857,22 @@ class DesktopApp:
         self.prefs["theme"] = theme
         save_prefs(self.prefs)
         self._apply_chrome()
+
+    def choose_workspace(self) -> dict:
+        """Ask for a folder in the system's own window and have Cagentic work in it.
+
+        Gives back nothing when that window was closed without a choice.
+        """
+        import webview
+
+        # pywebview 6 has a name of its own for this. The one before it is on its way out.
+        kinds = getattr(webview, "FileDialog", None)
+        picked = self.window.create_file_dialog(
+            webview.FOLDER_DIALOG if kinds is None else kinds.FOLDER,
+            directory=str(self.gateway.workspace_folder()),
+        )
+        folder = picked if isinstance(picked, str) else next(iter(picked or ()), "")
+        return self.gateway.choose_workspace(str(folder)) if folder else {}
 
     # -- window chrome -----------------------------------------------------
 
@@ -1382,6 +1420,10 @@ def self_test() -> int:
             pass
         else:
             failures.append("Pillow's ImageMath is in the build")
+        from .browser import _shipped_version
+
+        if not _shipped_version():
+            failures.append("the Chrome extension is not in the build")
 
     if sys.platform == "darwin":
         # The Cocoa side a packager can lose: pywebview's backend, pystray's macOS backend

@@ -1045,10 +1045,32 @@ def describe_change(name: str, args: dict, state: AppState, *, colorize: bool = 
         return ""
 
 
+def change_target(name: str, args: dict, workspace: Path) -> dict[str, str]:
+    """The file a call would change: its name, its folder in short, and its whole path.
+
+    "notes.md" is relative to a folder nobody has in mind while chatting, so the card asked for a
+    yes to a file without saying where it would be.
+    """
+    path = args.get("path")
+    if name not in EDIT_TOOLS or not isinstance(path, str) or not path:
+        return {}
+    from .tools import _resolve
+
+    try:
+        full = Path(os.path.normpath(_resolve(path, workspace)))
+    except (OSError, ValueError, RuntimeError):
+        return {}
+    parts = full.parent.parts
+    folder = Path(*parts[-2:]) if len(parts) > 2 else full.parent
+    return {"file": full.name, "folder": str(folder), "path": str(full)}
+
+
 # Longest request shown whole at a prompt. The middle is what goes, never the end:
 # that is where a long command would hide its last step.
 REQUEST_MAX_CHARS = 4000
 
+# Alone, one of these needs no name in front: "Open this page?", then the address.
+_SAYS_IT_ALL = frozenset("url path text title message name query content question".split())
 _SECRET_ARG = re.compile(r"password|passwd|secret|token|api_?key", re.IGNORECASE)
 # Direction marks and zero-width characters can make a command read as another one.
 _INVISIBLE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
@@ -1085,8 +1107,11 @@ def describe_request(name: str, args: dict) -> str:
                 value = "••••"
             elif not isinstance(value, str):
                 value = json.dumps(value, ensure_ascii=False, default=str)
-            lines.append(f"{key}: {value}")
-        text = "\n".join(lines)
+            lines.append((str(key), value))
+        if len(lines) == 1 and lines[0][0] in _SAYS_IT_ALL:
+            text = lines[0][1]
+        else:
+            text = "\n".join(f"{key.replace('_', ' ')}: {value}" for key, value in lines)
     text = _INVISIBLE.sub(lambda m: f"\\u{ord(m.group()):04x}", text).strip()
     if len(text) > REQUEST_MAX_CHARS:
         keep = REQUEST_MAX_CHARS // 2

@@ -67,6 +67,55 @@ def test_one_that_comes_back_does_so_every_time_and_once_after_a_break():
     assert reminders.get(kept.id).status == "pending"
 
 
+def test_one_that_stays_open_is_mentioned_again_each_morning():
+    """It stood behind the bell, and nobody was told again."""
+
+    def again(at: float) -> list[tuple[str, str]]:
+        return [(item["title"], item["body"]) for item in proactive.still_open(at)]
+
+    kept = reminders.add("Call the dentist", due_at=_at(15))
+    hidden = reminders.add("Pay rent", due_at=_at(15))
+    reminders.add("Pills", due_at=_at(15), repeat={"days": list(range(7)), "time": "15:00"})
+    first = {item["title"]: item["id"] for item in proactive.scan(now=_at(15))}
+    proactive.dismiss(first["Pay rent"])
+    assert again(_at(23)) == again(_at(0, 1, day=1)) == []  # not at midnight
+    said = [("Call the dentist", "Still open. It was due yesterday at 15:00.")]
+    assert again(_at(9, day=1)) == said
+    assert again(_at(9, 1, day=1)) == again(_at(20, day=1)) == []
+    assert [title for title, _ in again(_at(12, day=2))] == ["Call the dentist"]
+    # It is the same line at the bell, new again, and gone once it is dealt with.
+    items = {item["id"]: item for item in proactive.list_notifications(include_dismissed=True)}
+    assert len(items) == 3 and not items[first["Call the dentist"]]["read"]
+    reminders.done(kept.id)
+    assert again(_at(9, day=3)) == [] and reminders.get(hidden.id).status == "pending"
+
+
+def test_a_long_one_can_be_read_to_its_end():
+    words = "Ask the landlord about the heating, the kitchen window and the second key"
+    # The title of a message gets one line there, and is cut off wherever that ends.
+    assert proactive.on_screen({"title": words, "body": "Due today", "kind": "reminder"}) == (
+        "Reminder",
+        f"{words}\nDue today",
+    )
+    assert proactive.on_screen({"title": "Call mum", "body": ""}) == ("Call mum", "")
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_one_in_any_language_reaches_the_screen(monkeypatch, platform):
+    ran: list[list[str]] = []
+    monkeypatch.setattr(proactive.sys, "platform", platform)
+    monkeypatch.setattr(proactive.os, "name", "posix")
+    monkeypatch.setattr(proactive.subprocess, "run", lambda cmd, **_kw: ran.append(cmd))
+    proactive._desktop_notify({"title": '-- "Müll" rausbringen', "body": "a\nb"})
+    if platform == "darwin":  # a string AppleScript can read: it knows \" and \n, not \u00fc
+        assert ran[0][-1] == (
+            'display notification "a\\nb" with title "Cagentic" '
+            'subtitle "-- \\"Müll\\" rausbringen"'
+        )
+    else:
+        assert ran[0][-3:] == ["--", '-- "Müll" rausbringen', "a\nb"]
+
+
 def test_a_clock_set_back_does_not_ring_twice():
     reminders.add("Call the dentist", due_at=_at(9))
     assert len(_between(_at(8, 30), _at(9, 30))) == 1

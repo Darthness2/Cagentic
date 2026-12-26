@@ -276,7 +276,7 @@ Cagentic launches each server as a subprocess on first use and keeps a long-live
 | `/notes` | list saved notes |
 | `/note <name>` | show one note |
 | `/remind` | list active reminders |
-| `/remind add <text>` | add one (use `text @ in 2h` for time) |
+| `/remind add <text>` | add one (`text @ in 2h` or `text @ tomorrow 9am` rings then) |
 | `/remind done <id>` | mark done |
 | `/remind delete <id>` | delete |
 | `/remind all` | include completed reminders |
@@ -322,14 +322,16 @@ Cagentic launches each server as a subprocess on first use and keeps a long-live
 | `/plan on\|off` | read-only mode |
 | `/effort low\|medium\|high` | how hard the model works per turn |
 | `/todo [add <text>\|done <n>\|clear]` | manage the per-session todo list |
-| `/yolo [on\|off]` | toggle auto-approve for tool calls |
+| `/yolo [on\|off]` | act without asking first |
 
 ### System
 | | |
 |---|---|
 | `/diag` | model / workspace / tools / MCP / data status |
 | `/model [name]`, `/models` | switch / list models |
-| `/host [url]` | switch Ollama host |
+| `/pull [name]` | download a model, or see which suit this computer |
+| `/load [name]`, `/unload [name]` | put a model in memory before the first message / free the memory it takes up |
+| `/host [address]` | show or change where Ollama runs |
 | `/config`, `/set <key> <value>` | view / edit saved config |
 | `/login github` | save a GitHub PAT using a hidden prompt |
 | `/login openai` | save an OpenAI API key using a hidden prompt |

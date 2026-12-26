@@ -1665,8 +1665,8 @@ def t_reminder_add(args: dict, ctx: ToolContext) -> str:
     except ValueError as e:
         return _unclear(e)
     if not r.due_at:
-        return f"OK: saved without a time, so it will not ring: {r.text} [{r.id}]"
-    return f"OK: the reminder is set: {r.text} ({r.due()}) [{r.id}]{_kept_silent(ctx)}"
+        return f"OK: {r.id}  {r.text}  (without a time, so it will not ring)"
+    return f"OK: {r.id}  {r.text}  ({r.due()}){_kept_silent(ctx)}"
 
 
 def _kept_silent(ctx: ToolContext) -> str:
@@ -1676,7 +1676,7 @@ def _kept_silent(ctx: ToolContext) -> str:
     cfg = getattr(getattr(ctx, "engine", None), "config", None) or {}
     if get_value(cfg, "proactive.enabled", True) is False:
         return (
-            '\nIt will NOT ring: "Watch my schedule and deadlines" is off in Settings > '
+            '\nIt will NOT ring: "Reminders, deadlines and routines" is off in Settings > '
             "Notifications. Tell the user."
         )
     if get_value(cfg, "proactive.desktop_notifications", True) is False:
@@ -1708,7 +1708,7 @@ def t_reminder_done(args: dict, ctx: ToolContext) -> str:
         return problem or f"ERROR: no reminder {rid}"
     if r.status == "done":
         return f"OK: done: {r.text}"
-    return f"OK: done for this time: {r.text} ({r.due()}). reminder_delete ends it for good."
+    return f"OK: done for this time: {r.text}  ({r.due()})\n[reminder_delete ends it for good]"
 
 
 def t_reminder_delete(args: dict, ctx: ToolContext) -> str:
@@ -1760,12 +1760,14 @@ def t_reminder_update(args: dict, ctx: ToolContext) -> str:
 
 
 def _goal_line(goal: dict) -> str:
-    target = goal.get("target_at")
-    until = f", by {when.say(target, timed=False).removeprefix('on ')}" if target else ""
+    done, target = goal.get("progress"), goal.get("target_at")
     status = goal.get("status", "active")
-    return f"{goal['title']}  {goal.get('progress', 0)}%{until}" + (
-        f"  [{status}]" if status != "active" else ""
-    )
+    said = [
+        f"{done}%" if done else "",
+        f"by {when.say(target, timed=False).removeprefix('on ')}" if target else "",
+        status if status != "active" else "",
+    ]
+    return goal["title"] + (f"  ({', '.join(filter(None, said))})" if any(said) else "")
 
 
 def t_goal_create(args: dict, ctx: ToolContext) -> str:
@@ -1784,7 +1786,7 @@ def t_goal_create(args: dict, ctx: ToolContext) -> str:
         )
     except ValueError as e:
         return _unclear(e)
-    return f"OK: {_goal_line(goal)}  [{goal['id']}]"
+    return f"OK: {goal['id']}  {_goal_line(goal)}"
 
 
 def t_goal_list(args: dict, ctx: ToolContext) -> str:
@@ -1809,30 +1811,30 @@ def t_goal_update(args: dict, ctx: ToolContext) -> str:
         goal = _personal_os.update_goal(goal_id, **changes)
     except ValueError as e:
         return _unclear(e)
-    return f"OK: {_goal_line(goal)}  [{goal_id}]" if goal else f"ERROR: no goal {goal_id}"
+    return f"OK: {goal_id}  {_goal_line(goal)}" if goal else f"ERROR: no goal {goal_id}"
 
 
 def t_goal_delete(args: dict, ctx: ToolContext) -> str:
     goal_id, problem = _which("goal", args)
-    if problem:
-        return problem
-    return "OK: deleted" if _personal_os.delete_goal(goal_id) else f"ERROR: no goal {goal_id}"
+    goal = _personal_os.get_goal(goal_id)
+    if goal is None or not _personal_os.delete_goal(goal_id):
+        return problem or f"ERROR: no goal {goal_id}"
+    return f"OK: deleted: {goal['title']}"
 
 
 def _event_line(event: dict) -> str:
-    place = f" @ {event['location']}" if event.get("location") else ""
     status = str(event.get("status") or "confirmed")
-    return f"{event['title']}{place}  ({_personal_os.say_span(event)})" + (
-        f"  [{status}]" if status != "confirmed" else ""
-    )
+    more = [event.get("location"), status if status != "confirmed" else ""]
+    said = ", ".join(str(part) for part in (_personal_os.say_span(event), *more) if part)
+    return f"{event['title']}  ({said})"
 
 
 def _saved_event(event: dict) -> str:
     # A model writes the year it was trained in. Yesterday is a slip as well, more often than not.
     over = float(event.get("end_at") or 0) < time.time()
-    return f"OK: {_event_line(event)}  [{event['id']}]" + (
-        f"\nThat is in the past, it is now {when.say_now()}. Unless the user meant that, "
-        "correct it with calendar_event_update."
+    return f"OK: {event['id']}  {_event_line(event)}" + (
+        f"\n[That is in the past, it is now {when.say_now()}. Unless the user meant that, "
+        "correct it with calendar_event_update]"
         if over
         else ""
     )
@@ -1900,10 +1902,10 @@ def t_calendar_event_update(args: dict, ctx: ToolContext) -> str:
 
 def t_calendar_event_delete(args: dict, ctx: ToolContext) -> str:
     event_id, problem = _which("event", args)
-    if problem:
-        return problem
-    gone = _personal_os.delete_event(event_id)
-    return "OK: deleted" if gone else f"ERROR: no calendar event {event_id}"
+    event = _personal_os.get_event(event_id)
+    if event is None or not _personal_os.delete_event(event_id):
+        return problem or f"ERROR: no calendar event {event_id}"
+    return f"OK: deleted: {event['title']}"
 
 
 def t_personal_briefing(args: dict, ctx: ToolContext) -> str:
@@ -2089,8 +2091,8 @@ def t_email_connection_delete(args: dict, ctx: ToolContext) -> str:
 
 
 def _routine_line(routine: dict) -> str:
-    on = "" if routine.get("enabled", True) else "  [off]"
-    return f"{routine['name']}  ({_routines.say_times(routine)})" + on
+    off = "" if routine.get("enabled", True) else ", off"
+    return f"{routine['name']}  ({_routines.say_times(routine)}{off})"
 
 
 def _routine_times(args: dict, known: dict | None = None) -> dict:
@@ -2107,12 +2109,12 @@ def _saved_routine(routine: dict, ctx: ToolContext) -> str:
     from .config import get_value
 
     cfg = getattr(getattr(ctx, "engine", None), "config", None) or {}
-    said = f"OK: {_routine_line(routine)}  [{routine['id']}]"
+    said = f"OK: {routine['id']}  {_routine_line(routine)}"
     if not routine.get("enabled", True):
         return said + "\nIt doesn't run while it is off."
     if get_value(cfg, "proactive.enabled", True) is False:
         return (
-            f'{said}\nIt will NOT run: "Watch my schedule and deadlines" is off in Settings > '
+            f'{said}\nIt will NOT run: "Reminders, deadlines and routines" is off in Settings > '
             "Notifications. Tell the user."
         )
     said += (
@@ -2122,7 +2124,7 @@ def _saved_routine(routine: dict, ctx: ToolContext) -> str:
     if routine.get("web"):
         return said + " It can use the web, and doesn't see the calendar, notes or chats."
     return (
-        said + " It can't use the web: if the task needs that, call routine_update with web=true."
+        said + "\n[It can't use the web. If the task needs that, call routine_update with web=true]"
     )
 
 
@@ -2390,21 +2392,10 @@ def _browser(ctx: ToolContext):
     if state is None:
         return None
     if getattr(state, "browser", None) is None:
-        from .browser import BrowserBridge
+        from .browser import bridge_from
 
         engine = getattr(ctx, "engine", None)
-        cfg = (engine.config if engine is not None else {}) or {}
-        browser_cfg = cfg.get("browser")
-        if not isinstance(browser_cfg, dict):
-            browser_cfg = {}
-        raw_port = browser_cfg.get("port", 8765)
-        try:
-            port = 0 if isinstance(raw_port, bool) else int(raw_port)
-        except (TypeError, ValueError):
-            port = 8765
-        if not 1 <= port <= 65535:
-            port = 8765
-        bridge = BrowserBridge(port=port, site_rules=browser_cfg.get("sites"))
+        bridge = bridge_from(engine.config if engine is not None else {})
         if bridge.start():
             state.update(browser=bridge)
         return bridge
