@@ -2011,8 +2011,10 @@ function drawCards(cards){
 }
 function waysToAModel(){
   const have=readyModels().length, picks=(mb.rec&&mb.rec.picks)||[], small=picks.find(p=>p.role==='fast');
-  // The best one for a strong computer is a download of an hour on a slow line.
-  const pull=firstPull(), quick=small&&!have&&!ollamaOff()&&picks[0].size>8e9&&(!pull||pull.state==='error'&&mbKey(pull.model)!==mbKey(small.model));
+  // The best one for a strong computer is a download of an hour on a slow line, so the smaller one
+  // stays on offer while that runs.
+  const pull=firstPull(), size=pull&&((picks.find(p=>mbKey(p.model)===mbKey(pull.model))||{}).size||pull.total); // known before the first byte
+  const quick=small&&!have&&!ollamaOff()&&picks[0].size>8e9&&(!pull||!mbPull(small.model)&&(pull.state==='error'||size>small.size*2));
   return [
     ...(have?[{icon:'i-check',title:'Pick one you already have',sub:have===1?'1 model is ready':have+' models are ready',run:()=>toggleModelMenuSoon()}]:[]),
     ...(quick?[{icon:'i-arrow-down',title:'Start with a smaller one',sub:modelTitle(small.model)+', about '+fmtSize(small.size)+'. Quicker to download and to answer',run:()=>getFirst(small.model)}]:[]),
@@ -2028,11 +2030,11 @@ function drawFirstModel(){
   const pull=firstPull(), going=pull&&pull.state!=='error'&&!pull.warning, name=pull?modelTitle(pull.model):'';
   const without=going&&pull.ollama==='stopped'?ollamaAway(pull.problem):null; // nothing is on its way then
   const say=(el,text)=>{ if(el.textContent!==text) el.textContent=text; };
-  say(box.parentElement.querySelector('.j-empty-title'),without?without.title:going?'Your model is on its way':'Choose a model to start');
+  say(box.parentElement.querySelector('.j-empty-title'),without?without.title:mb.pulls.filter(p=>p.state==='running').length>1?'Your models are on their way':going?'Your model is on its way':'Choose a model to start');
   say(box.parentElement.querySelector('.j-empty-sub'),without?without.text:going?'Write your first message now if you like. It is sent when '+name+' is ready.'
     :'A model is what answers you. It can run on this computer or in the cloud.');
   drawCards(waysToAModel());
-  if(pull){ mbDraw(box,mbDownloadRow(pull)); mbBindDownloads(box); return; }
+  if(pull){ mbDraw(box,mb.pulls.filter(isFirstPull).map(mbDownloadRow).join('')); mbBindDownloads(box); askForPicks(); return; }
   // Models to choose from make a download the second-best idea; the list below leads with them.
   if(mmModels().some(m=>!isCloudModel(m.spec)&&!m.missing)){ box.innerHTML=''; return; }
   if(ollamaOff()){
@@ -2051,9 +2053,21 @@ function drawFirstModel(){
   }
   if(mb.rec||mb.recError){ box.innerHTML=''; return; } // nothing to suggest: the ways below remain
   box.innerHTML='<div class="first-card" aria-hidden="true"><div class="mb-skel-lines"><i></i><i></i></div></div>';
-  mbFetchRecommended().catch(()=>{}).then(drawFirstModel);
+  askForPicks();
 }
-function firstPull(){ return mb.pulls.find(p=>p.state==='running')||mb.pulls.find(p=>p.state==='error'||p.warning||mb.settling.has(mbKey(p.model))); }
+let _picksAsked=false;
+function askForPicks(){
+  if(mb.rec||mb.recError||_picksAsked) return;
+  _picksAsked=true; mbFetchRecommended().catch(()=>{}).then(()=>{ _picksAsked=false; drawFirstModel(); });
+}
+// The rows of the first screen: what runs, and what went wrong, also while another one still runs.
+function isFirstPull(p){ return p.state==='running'||p.state==='error'||!!p.warning||mb.settling.has(mbKey(p.model)); }
+// Of several that run, the one with the least still to come: whichever is ready first is the one that
+// answers what was written meanwhile.
+function firstPull(){
+  const left=p=>p.usable?0:p.total?p.total-p.completed:Infinity, running=mb.pulls.filter(p=>p.state==='running');
+  return running.sort((a,b)=>left(a)-left(b)||0)[0]||mb.pulls.find(isFirstPull);
+}
 // "Ask Cagentic\u2026" with nobody there to ask.
 function syncModelNeed(){
   input.placeholder=state.settings.model?'Ask Cagentic\u2026':mb.pulls.some(p=>p.state==='running')?'Write your first message\u2026':'Choose a model first';

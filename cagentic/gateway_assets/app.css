@@ -3771,6 +3771,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .first-text strong { font: 600 16px/1.35 var(--ui); color: var(--text); overflow-wrap: anywhere; }
 .first-card > .mb-btn { flex: none; }
 .first-model .mb-dl { min-height: 88px; }
+.first-model .mb-dl + .mb-dl { margin-top: var(--s-2); }
 .first-model .mb-dl-top { flex-wrap: wrap; row-gap: 0; }
 .first-model .mb-dl-name { flex: 1; font-size: 16px; font-weight: 600; }
 .first-model .mb-dl-meta { order: 1; flex: 1 0 100%; }

@@ -1626,6 +1626,39 @@ def test_a_first_model_is_one_click_away_and_the_first_message_can_wait_for_it(
     assert page.inner_text("#msName") == "Qwen3 30B"
 
 
+def test_of_two_first_downloads_the_sooner_one_is_waited_for(dialog: Dialog) -> None:
+    """An hour is long, and the smaller model that had been on offer went away with the click on the
+    big one. Whoever found it again saw only the download asked for last, and read that the message
+    goes out when that one is ready. It goes out with the first of them."""
+    big = pull("qwen3:30b", total=19 * GB, completed=GB, status="Downloading…")
+    dialog.says[PULLS] = {"pulls": [big]}
+    _without_a_model(dialog, "#firstModel .mb-dl")
+    page = dialog.page
+    page.fill("#input", "Hello there")
+    page.keyboard.press("Enter")
+    sync_api.expect(page.locator("#queueHead")).to_have_text("Sent when Qwen3 30B is ready")
+    small = pull("qwen3:4b", total=3 * GB, completed=GB // 2, status="Downloading…")
+    both = {"pulls": [big, small]}
+    dialog.says[PULL] = dialog.says[PULLS] = both
+    page.click("#starterPromptList .qcard:has-text('Start with a smaller one')")
+    names = page.locator("#firstModel .mb-dl-name")
+    sync_api.expect(names).to_have_text(["Qwen3 30B", "Qwen3 4B"])
+    assert [asked["model"] for path, asked in dialog.asked if path == PULL] == ["qwen3:4b"]
+    sync_api.expect(page.locator("#queueHead")).to_have_text("Sent when Qwen3 4B is ready")
+    assert page.inner_text(".j-empty-title") == "Your models are on their way"
+    assert "when Qwen3 4B is ready" in page.inner_text(".j-empty-sub")
+    assert "smaller" not in page.inner_text("#starterPromptList")
+    boxes = [row.bounding_box() for row in page.locator("#firstModel .mb-dl").all()]
+    assert boxes[1]["y"] > boxes[0]["y"] + boxes[0]["height"]  # two cards, not one on the other
+    # One that fails beside the other says so here too: only the one still running was shown.
+    failed = pull("qwen3:4b", state="error", error="The disk is full.", status="Failed")
+    dialog.says[PULL] = dialog.says[PULLS] = {"pulls": [big, failed]}
+    sync_api.expect(page.locator("#firstModel")).to_contain_text("The disk is full.")
+    sync_api.expect(names).to_have_text(["Qwen3 30B", "Qwen3 4B"])
+    assert page.inner_text(".j-empty-title") == "Your model is on its way"
+    sync_api.expect(page.locator("#queueHead")).to_have_text("Sent when Qwen3 30B is ready")
+
+
 def test_a_double_click_is_one_click(dialog: Dialog) -> None:
     """Many people double-click everything. Cancel had taken the place of Download by the second click,
     so the first model never began to arrive."""
