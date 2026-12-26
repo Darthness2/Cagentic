@@ -441,7 +441,7 @@ def next_moment(now: float) -> float:
     return min((at for at in moments if at > now), default=now + 3600)
 
 
-def _together(created: list[dict]) -> dict:
+def together(created: list[dict]) -> dict:
     """One message for many: after a week away nobody wants twelve of them in a row."""
     names = [str(item["title"]) for item in created]
     rest = f" and {len(names) - 3} more" if len(names) > 3 else ""
@@ -454,6 +454,8 @@ def _together(created: list[dict]) -> dict:
 #   from an id with no Start-menu shortcut behind it is silently dropped on
 #   Windows 10/11, and registering one means writing a shortcut; borrowing
 #   PowerShell's means the toast says "Windows PowerShell" but actually shows.
+#   The app has a better way (`DesktopApp.announce`), and this for when there
+#   is no tray icon to show it.
 # * Title and body travel in environment variables and become XML text nodes
 #   inside the script, never spliced into the command line — they come from
 #   inbox items and model output, i.e. other people's text.
@@ -547,6 +549,11 @@ def _desktop_notify(item: dict) -> None:
         _log.debug("desktop notification delivery failed", exc_info=True)
 
 
+def announce(created: list[dict]) -> None:
+    for item in created if len(created) <= 3 else [together(created)]:
+        _desktop_notify(item)
+
+
 # A routine that fails is tried again for so long before anyone is told: Ollama may still be
 # starting, or a game may have the memory. A model that was deleted doesn't come back by itself.
 PATIENCE = 20 * 60
@@ -585,6 +592,10 @@ class ProactiveMonitor:
         self.browser_connected = browser_connected or (lambda: False)
         self.on_notification = on_notification
         self.on_routine = on_routine
+        # The app's window replaces these two. It knows whether somebody is looking at it.
+        self.in_front: Callable[[], bool] = lambda: False
+        self.announce: Callable[[list[dict]], None] = announce
+        self.for_the_page: set[str] = set()  # what the system hasn't shown, so that the page does
         # Routines that are being tried again: since when, when last, and what is in the way.
         self.failing: dict[str, tuple[float, float, str]] = {}
         self._stop = threading.Event()
@@ -632,12 +643,19 @@ class ProactiveMonitor:
         """Say what is due now."""
         now = time.time()
         created = scan(self.config, now=now) + still_open(now)
-        if self.desktop_notifications and created:
-            for item in created if len(created) <= 3 else [_together(created)]:
-                _desktop_notify(item)
+        self._announce(created)
         for item in created:
             self._tell(item)
         return created
+
+    def _announce(self, created: list[dict]) -> None:
+        """Have the system show them, or leave it to the page that the person is looking at."""
+        if not created:
+            return
+        if self.desktop_notifications and not self.in_front():
+            self.announce(created)
+        else:
+            self.for_the_page.update(str(item["id"]) for item in created)
 
     def _tell(self, item: dict) -> None:
         if self.on_notification:
@@ -700,8 +718,7 @@ class ProactiveMonitor:
 
     def _show(self, notice: dict | None) -> None:
         if notice:
-            if self.desktop_notifications:
-                _desktop_notify(notice)
+            self._announce([notice])
             self._tell(notice)
 
     def _run(self, stop: threading.Event) -> None:

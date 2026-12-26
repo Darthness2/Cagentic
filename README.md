@@ -111,7 +111,10 @@ the Chrome extension's side panel, a browser tab at `http://localhost:8700`, and
 - **Windows, no Python needed:** download `Cagentic-Setup-<version>.exe` from
   the [releases](https://github.com/Darthness2/Cagentic/releases) (or the
   `cagentic-windows` artifact of the latest *Desktop* workflow run) and run it.
-  It installs for your user only, so it never asks for an administrator.
+  It installs for your user only, so it never asks for an administrator. The
+  installer isn't signed with a certificate Windows knows yet, so Windows may
+  say that it protected your PC: click **More info**, then **Run anyway**.
+  In-app updates don't ask that.
 - **Mac, no Python needed:** download `Cagentic-<version>-mac-apple-silicon.dmg`
   (M1 or later) or `…-mac-intel.dmg` from the releases, open it and drag
   Cagentic to Applications. The app isn't signed by Apple yet, so the first
@@ -141,13 +144,13 @@ Linux desktop without a tray, closing the window quits. If the app won't start,
 its log is `~/.config/cagentic/logs/desktop.log`.
 
 The installed app updates itself, on Windows and on a Mac. It checks GitHub for a new release
-when it opens and every six hours; when there is one, a card in the corner says
+when it opens and every six hours; when there is one, a card in the window says
 **Cagentic 0.2.0 is available** with an **Update and restart** button, which
 downloads the installer (on a Mac, the new app), checks it, installs it and
 reopens Cagentic. A Mac app can only replace itself from the Applications folder
-of an account that can write there; otherwise the card links to the download. **Later** hides the card until the next version; Settings →
-Updates and the tray menu both have **Check for updates**. The installer isn't code-signed, so each release
-is signed with the project's own key instead, and the app runs nothing that
+of an account that can write there; otherwise the card links to the download. **Remind me later** puts it
+off for three days; Settings → Updates and the tray menu both have **Check for updates**. The installer isn't
+code-signed, so each release is signed with the project's own key instead, and the app runs nothing that
 doesn't carry that signature. Releasing is in
 [`packaging/release/README.md`](packaging/release/README.md).
 
@@ -486,7 +489,7 @@ Routines do something by themselves at set times. Ask for one in a chat: "every 
 - One that needs the internet gets web search and web pages *instead of* all that. It is shown nothing of yours, because a page it reads could tell it to send that somewhere. Creating one always asks you first.
 - On a local model it waits until nothing was said for three minutes, and a message you send while it runs goes first. If it can't run (Ollama isn't up yet), it is tried again for twenty minutes, and then you are told why. One that was missed because Cagentic was closed runs once when it is back, as long as that is nearer than its next time.
 
-Cagentic also tells you about reminders when they are due, events 15 minutes before they start, events that overlap, and goals in the last week before their date. Each comes once: as a notification of your system (macOS, Linux via `notify-send`, and Windows toasts through the built-in Windows PowerShell, shown under its name), and at the bell in the window, which is there as long as something waits. Both the watching and the system notifications can be switched off in **Settings > Notifications**.
+Cagentic also tells you about reminders when they are due, events 15 minutes before they start, events that overlap, and goals in the last week before their date. Each comes once: as a notification of your system (on Linux via `notify-send`; on Windows a click on it opens Cagentic), and at the bell in the window, which is there as long as something waits. In the desktop app you also hear it when a reply stands still until you allow or answer something and you are in another window. Both the watching and the system notifications can be switched off in **Settings > Notifications**.
 
 The frontend is shipped as package assets rather than embedded in Python. API chat requests may include a saved session `id`; those sessions run through isolated actors with separate engines, message buffers, workspace boundaries, repository defaults, and locks.
 
