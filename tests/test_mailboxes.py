@@ -259,6 +259,16 @@ def test_no_error_of_python_reaches_the_person(error, words, caplog):
     assert "app-password" not in said + caplog.text
 
 
+def test_no_password_is_sent_after_a_stop(server):
+    server.late = 0.4  # twice: a secure connection is tried first
+    call = hang_up.Call()
+    threading.Timer(0.1, call.hang_up).start()
+    with hang_up.on(call), pytest.raises(integrations.Problem):
+        _connect(server)
+    time.sleep(1.2)
+    assert server.sign_ins == 0 and not any("app-password" in line for line in server.heard)
+
+
 def test_stop_ends_the_wait_for_a_server_that_says_nothing(server):
     # It was waited for until the server had been silent for fifteen seconds.
     server.silent = True
@@ -402,7 +412,7 @@ def test_a_new_password_goes_to_the_mailbox_that_is_there(server):
     cid = _connect(server, name="Work mail")["connection"]["id"]
     server.people[ME] = "new-one"
     result = inbox.sync_email_connection(cid)
-    assert result["error"].endswith("connect this mailbox again with the new one.")
+    assert result["error"].endswith("type the new one in Settings > Tools.")
     again = _connect(server, "new-one")
     assert again["again"] and again["connection"]["name"] == "Work mail"
     assert [item["id"] for item in inbox.list_email_connections()] == [cid]

@@ -1916,6 +1916,8 @@ def t_calendar_event_list(args: dict, ctx: ToolContext) -> str:
     if not events:
         span = {"start_at": start, "end_at": end, "all_day": True}
         said = _personal_os.say_span(span).removesuffix(", all day")
+        if not _integrations.names():  # "nothing tomorrow" was said with a full day on the phone
+            behind = "\n[None of the user's own calendars is connected: this knows only what was added here.]"
         return f"(no calendar events {said}){behind}"
     calendars = _integrations.names()
     more = f"\n… {len(events) - 100} more" if len(events) > 100 else ""
@@ -4574,7 +4576,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_connection_create",
-            "description": "Connect the user's calendar. kind ical: the secret iCal address of a Google or Outlook calendar, only read. kind caldav: an account with a password, like iCloud (caldav.icloud.com), Fastmail or Nextcloud, both ways; most want an app password.",
+            "description": "Connect the user's calendar. kind ical: the secret iCal address of a Google or Outlook calendar, only read. kind caldav: an account with a password, like iCloud (caldav.icloud.com), Fastmail or Nextcloud, both ways; most want an app password. The user can also do it in Settings > Tools, where you don't see the password.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4728,7 +4730,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "Connect the user's mailbox (IMAP), so that inbox_list shows their unread mail: who "
                 "wrote, when and about what, not the text. Needs their e-mail address and a "
                 "password. Gmail, iCloud and Yahoo want an app password, made on their website. "
-                "Outlook.com and Hotmail can't be connected."
+                "Outlook.com and Hotmail can't be connected. The user can also do it in Settings > "
+                "Tools, where you don't see the password."
             ),
             "parameters": {
                 "type": "object",
