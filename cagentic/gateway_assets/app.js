@@ -2050,6 +2050,8 @@ async function showVersion(row,part,arrow){
   const y=topOf(row)-log.scrollTop, back=!arrow.previousElementSibling;
   try{ setCurrent(await api('/api/chat/version',{id:row._id,version:+arrow.dataset.to,...shownChat()})); }
   catch(e){ toast(e.status?e.message:'Couldn’t open the other version. Try again.',true); return; }
+  // "The message after it stays with the earlier version" is no news once that is the one on show.
+  const said=$('#appToast.show:not(.err):not(.has-action)'); if(said) said.onclick();
   // The question stays where it is, and what differs changes below it. From the end of a long reply
   // the other one is shown from its beginning.
   const now=getThread().querySelectorAll(users)[at]; if(!now) return;

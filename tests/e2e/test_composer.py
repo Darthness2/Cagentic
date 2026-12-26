@@ -553,6 +553,7 @@ def test_editing_an_earlier_question_loses_nothing(page, app):
     assert until(lambda: rows(page) == after and versions(page) == ["", "", "2/2", ""])
     page.click('.versions [aria-label="Earlier version of this message"]')
     assert until(lambda: rows(page) == before)
+    assert page.query_selector("#appToast.show") is None, "it is no news any more"
     assert until(lambda: saved(gw) == before)
     page.click('.versions [aria-label="Later version of this message"]')
     assert until(lambda: rows(page) == after)
