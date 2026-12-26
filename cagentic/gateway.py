@@ -3501,8 +3501,12 @@ class Gateway:
                             web=web,
                             stop_asked=self._routine_stop.is_set,
                         )
-                except Exception:
+                except Exception as exc:
                     if not call.ended:
+                        gone = getattr(exc, "code", "") == "not_installed"
+                        # That reason has the exact name, which is what a terminal needs typed.
+                        if gone and (why := self._why_not(spec)):
+                            raise routine_agent.RoutineFailed(why, "not_installed") from exc
                         raise
             if run is None or (call.ended and not run.actions):
                 if self._routine_stop.is_set():
