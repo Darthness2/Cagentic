@@ -1183,7 +1183,7 @@ const _short=n=>new Intl.NumberFormat('en-US',{notation:'compact',maximumFractio
 const _known=v=>isFinite(asNumber(v,NaN));
 
 // The data may stand in a field of its own, the way the tool show_widget has it.
-const _unpacked=p=>_isMap(p.data)?{...p.data,...p}:p;
+const _unpacked=p=>_isMap(p.data)?{...p.data,...p,title:p.title||p.data.title}:p;  // an empty title says nothing
 // What is counted. A currency and a per cent sign stand at every number, any other unit ("kg",
 // "steps") once, beside the title.
 const _SIGNS={eur:'\u20ac',euro:'\u20ac',euros:'\u20ac',usd:'$',dollar:'$',dollars:'$',gbp:'\u00a3',try:'\u20ba',tl:'\u20ba',lira:'\u20ba',jpy:'\u00a5',inr:'\u20b9',percent:'%',pct:'%'}, _SIGN=/^[$\u20ac\u00a3\u00a5\u20ba\u20b9\u20a9%]$/;
@@ -6805,7 +6805,7 @@ const ST_JOIN={
     help:'<ul class="st-steps st-provider-note"><li>Google: open <a href="https://calendar.google.com/calendar/r/settings" target="_blank" rel="noopener noreferrer">your calendar\u2019s settings</a>, choose the calendar on the left, and copy \u201cSecret address in iCal format\u201d.</li>'+
       '<li>Outlook: in the browser, under Settings, Calendar, Shared calendars, publish the calendar and copy the ICS link.</li>'+
       '<li>iCloud: <code>caldav.icloud.com</code>, with your Apple account and an <a href="https://account.apple.com" target="_blank" rel="noopener noreferrer">app-specific password</a>.</li></ul>'},
-  mailbox:{add:'Add a mailbox',fields:[['address','E-mail','you@example.com'],['password','Password',''],['host','Mail server','Only if it isn\u2019t found']],
+  mailbox:{add:'Add a mailbox',fields:[['address','Email','you@example.com'],['password','Password',''],['host','Mail server','Only if it isn\u2019t found']],
     help:'<small class="st-provider-note">Gmail, iCloud and Yahoo want an app password, which you create in your account there (<a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener noreferrer">the page for Gmail</a>). Outlook.com and Hotmail can\u2019t be connected. Cagentic reads who wrote, when and about what, and changes nothing in the mailbox.</small>'},
 };
 let _stJoin={kind:'',error:'',busy:false}, _stAccountAt='';
@@ -6837,7 +6837,7 @@ async function stJoinNow(){
   if(_stJoin.busy) return;
   const change={do:'add',kind:_stJoin.kind};
   ST_JOIN[_stJoin.kind].fields.forEach(([key])=>{ change[key]=$('#join-'+key).value; });
-  if(!change.address.trim()){ $('#join-address').focus(); stStatus(change.kind==='mailbox'?'Type the e-mail address first.':'Paste the address first.',true); return; }
+  if(!change.address.trim()){ $('#join-address').focus(); stStatus(change.kind==='mailbox'?'Type the email address first.':'Paste the address first.',true); return; }
   const mine=_stJoin={..._stJoin,error:'',busy:true}, since=mm.changes;
   stStatus(''); stFillNeeds();
   try{

@@ -117,7 +117,7 @@ PROVIDERS = (
         r"(?:.+\.)?t-online\.de",
         "secureimap.t-online.de",
         "wants its separate password for mail programs here, not the one of your Telekom login. You "
-        "set it in the settings of your e-mail there.",
+        "set it in the settings of your email there.",
     ),
     Provider(
         "Fastmail",

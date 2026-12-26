@@ -1264,6 +1264,11 @@ def test_odd_units_names_and_kinds_are_read_too(page) -> None:
         "Offline \u2713 \u2717",
         "a",
     ]
+    # The title beside the data, with an empty one where it belongs.
+    warning = {"level": "warn", "title": "Low battery", "text": "Plug it in."}
+    assert show(page, {"panel": "alert", "title": "", "data": warning}) == [
+        "Low battery Plug it in."
+    ]
     # Without a kind, what is there says what it is.
     kinds = "[...document.querySelectorAll('.pn-card, .ix-panel')].map(e => e.dataset.kind || e.className)"
     show(page, {"labels": ["A"], "values": [1]}, {"rows": [["a", "b"]]}, {"options": ["Yes", "No"]})
