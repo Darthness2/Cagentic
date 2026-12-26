@@ -26,6 +26,7 @@ from cagentic import (
     magnitude,
     model_choice,
     model_hub,
+    ollama_client,
     ollama_support,
     providers,
     terminal_models,
@@ -1046,6 +1047,18 @@ def test_unload_right_away_does(chat, ollama, waits) -> None:
     chat("hello", client=talker)
     end = time.monotonic() + 5
     while ollama.inside and time.monotonic() < end:  # nothing in the chat waits for that
+        time.sleep(0.01)
+    assert ollama.inside == []
+
+
+def test_a_changed_stay_holds_for_the_model_in_memory(chat, ollama, waits) -> None:
+    """It said "applied live", and the model stayed for the half hour it was loaded with."""
+    ollama.models = [tag("qwen3:8b")]
+    talker = Talker(ollama)
+    ollama_client._LAST_ASKED[talker.host, "qwen3:8b"] = {}  # as the real one notes with a load
+    chat("hello", "/set ollama.keep_alive 0", client=talker)
+    end = time.monotonic() + 5
+    while ollama.inside and time.monotonic() < end:
         time.sleep(0.01)
     assert ollama.inside == []
 

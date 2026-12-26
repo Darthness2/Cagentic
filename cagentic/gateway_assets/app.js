@@ -4791,7 +4791,9 @@ function memEvery(){
   if(mem.failed) return document.hidden?20000:Math.min(5000,mem.failed*1000);
   if(mem.stale||memPending()||mem.ollama==='starting'||(wait.phase&&wait.phase!=='thinking')) return 1000;
   if(document.hidden) return 120000;  // coming back asks at once, see lookAtModels
-  return mem.ollama==='slow'?3000:memWatched()||!mem.known?4000:20000;
+  // When a model's time is up it goes by itself, and it was "in memory and ready" for 20 s more.
+  const goes=[...mem.rows.values()].filter(r=>r.state==='loaded'&&r.expires_in>0).map(r=>r.expires_in*1000+1500);
+  return Math.min(mem.ollama==='slow'?3000:memWatched()||!mem.known?4000:20000,...goes);
 }
 // Back from another window, from the tray or from sleep: models may have come and gone meanwhile.
 let _modelsSeen=-1e9, _lookedAt=-1e9;

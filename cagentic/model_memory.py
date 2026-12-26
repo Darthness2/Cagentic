@@ -32,9 +32,11 @@ from .ollama_client import (
     OllamaError,
     OllamaUnreachableError,
     _is_apple_silicon,
+    is_ours,
     model_key,
     used_briefly,
 )
+from .tuning import frees_at_once
 
 _log = logging.getLogger(__name__)
 
@@ -315,6 +317,24 @@ class ModelMemory:
         for m in files:
             if model_key(str(m.get("name"))) == model_key(op["model"]):
                 op["file_size"] = int(m.get("size") or 0)
+
+    def keep_as_set(self) -> None:
+        """Call this when the setting for how long a model stays was changed: it holds for what we
+        have in memory already too, not from the next message on. Waits a moment at most."""
+
+        def apply() -> None:
+            now, client = self._ollama.look(10, after=self._ollama.mark()), self._client()
+            if now.late or now.error is not None:
+                return
+            for m in self._listed(now).values():
+                if not frees_at_once(client.keep_alive):
+                    client.keep(m)
+                elif is_ours(client.host, m["name"]):
+                    self.unload(m["name"], asked_for=False)
+
+        work = threading.Thread(target=apply, name="cagentic-model-stay", daemon=True)
+        work.start()
+        work.join(PATIENCE)
 
     def reply_over(self) -> None:
         """Call this when a reply has ended, or is about to: with "Unload right away" its models

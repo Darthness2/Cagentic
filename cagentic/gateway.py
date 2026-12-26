@@ -4440,6 +4440,7 @@ class Gateway:
         if not isinstance(changes, dict):
             return ["tuning must map a setting to its value"]
         errors: list[str] = []
+        stay = tuning.read(self.config, "keep_alive")
         for name, value in changes.items():
             dial = tuning.BY_NAME.get(str(name))
             if dial is None:
@@ -4451,6 +4452,8 @@ class Gateway:
                 continue
             tuning.store(self.config, dial.name, value)
             self._apply_shared_runtime_setting(dial.key, tuning.read(self.config, dial.name))
+        if tuning.read(self.config, "keep_alive") != stay:
+            self.model_memory.keep_as_set()
         return errors
 
     def tuning_status(self) -> dict:

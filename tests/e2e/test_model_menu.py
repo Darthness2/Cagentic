@@ -15,6 +15,7 @@ import os
 import socket
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -1071,6 +1072,18 @@ def test_a_reply_that_breaks_off_shows_in_the_header_at_once(gw, pg, ollama, mon
 
     expect(pg.locator(".ending .note-text")).to_contain_text("in the middle of the reply")
     expect(pg.locator("#msState")).to_have_text("Ollama is off", timeout=3000)
+
+
+def test_a_model_whose_time_is_up_is_gone_from_the_header_at_once(gw, pg, ollama) -> None:
+    """It was "in memory and ready", with a green dot, for up to 20 seconds after it had gone."""
+    ollama.load(QWEN)
+    goes = datetime.now(timezone.utc) + timedelta(seconds=3)
+    ollama.inside[QWEN]["expires_at"] = goes.isoformat()
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+    pg.wait_for_timeout(2000)
+    ollama.unload(QWEN)
+    expect(pg.locator("#msDot")).to_have_class("ms-dot idle", timeout=5000)
 
 
 def test_an_answer_being_written_proves_that_its_model_is_there(
