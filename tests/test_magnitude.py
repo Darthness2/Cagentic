@@ -1021,6 +1021,68 @@ def test_an_engine_that_was_already_running_is_left_alone(monkeypatch):
     magnitude.engine.stop()
 
 
+@pytest.fixture()
+def served(cli, monkeypatch):
+    """The copies of `magnitude serve` that this process started, one after the other."""
+    copies: list[_Process] = []
+    start, run = magnitude.subprocess.Popen, magnitude.subprocess.run
+
+    def end(command, **_k):  # as Windows does it
+        return copies[-1].terminate() if command[0] == "taskkill" else run(command, **_k)
+
+    def begin(command, **_k):
+        if command[1:] != ["serve"]:
+            return start(command, **_k)
+        copies.append(_Process())
+        return copies[-1]
+
+    monkeypatch.setattr(magnitude, "alive", lambda _url: any(c.poll() is None for c in copies))
+    monkeypatch.setattr(magnitude.subprocess, "Popen", begin)
+    monkeypatch.setattr(magnitude.subprocess, "run", end)
+    monkeypatch.setattr(magnitude.Engine, "REST", 0.05)
+    yield copies
+    magnitude.engine._over = True
+
+
+def test_the_magnitude_we_started_ends_once_nothing_needs_it(cli, served):
+    # After "Unload" it kept 600 MB and more until Cagentic was closed, while somebody played a game,
+    # and nothing on the page showed that or could end it.
+    busy = [
+        {"_tag": "Installed", "residencyState": {"_tag": "Ready"}},
+        {"_tag": "Installing", "progress": {}},
+        {"_tag": "Optimizing"},
+    ]
+    cli.models = [record(busy[0])]
+    assert magnitude.engine.ensure()
+    for held in busy:
+        cli.models = [record(held)]
+        time.sleep(0.3)
+        assert not served[0].ended
+    cli.models = [record(INSTALLED)]
+    deadline = time.monotonic() + 5
+    while not served[0].ended and time.monotonic() < deadline:
+        magnitude.engine.known_models()  # what the menu asks for doesn't keep it
+        time.sleep(0.01)
+    assert served[0].ended and len(served) == 1
+    assert [m["id"] for m in magnitude.engine.known_models()] == [MODEL]  # still offered
+    assert magnitude.engine.ensure() and len(served) == 2 and not served[1].ended
+
+
+def test_a_message_in_the_moment_it_ends_starts_it_again(cli, served, monkeypatch):
+    cli.models = [record(INSTALLED)]
+    ending, end = threading.Event(), _Process.terminate
+
+    def slowly(process):
+        ending.set()
+        time.sleep(0.2)  # it still answers for that long
+        end(process)
+
+    monkeypatch.setattr(_Process, "terminate", slowly)
+    assert magnitude.engine.ensure() and ending.wait(5)
+    assert magnitude.engine.ensure() and served[0].ended
+    assert len(served) == 2 and not served[1].ended
+
+
 def test_nothing_starts_it_again_once_the_app_quits(monkeypatch):
     # Whoever waited for its start tried again at once: a second Magnitude 2 ms after the quit had
     # ended the first, and nobody was left to end that one.

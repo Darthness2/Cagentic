@@ -540,6 +540,8 @@ class Engine:
     COMES_BACK = 20.0
     # For two of them nothing answered at all.
     SIGN_OF_LIFE = 5.0
+    # The time between two looks at whether the copy we started is needed; two that say no end it.
+    REST = 120.0
 
     def __init__(self) -> None:
         self._models = Latest(self._look)
@@ -556,6 +558,8 @@ class Engine:
         self._live: set[str] = set()  # what this process is downloading right now
         self._ours: set[str] = set()  # what is in memory because this process asked for it
         self._over = False  # the app quits, and nobody would end a Magnitude started now
+        self._used = 0.0  # when it was last asked for something, other than what it has
+        self._leaving = False  # ours is perhaps being ended just now, so an answer of it is no news
         self._own_memory: bool | None = None
         self._known: list[dict] | None = None
         self._sized: set[str] = set()
@@ -565,8 +569,9 @@ class Engine:
     def ensure(self) -> bool:
         """Make sure Magnitude answers, starting it if it is installed. Can take a minute. When it
         doesn't, `trouble` says why."""
+        self._used = time.monotonic()
         url = base_url()
-        if alive(url):
+        if not self._leaving and alive(url):
             return True
         command = executable()
         if not command:
@@ -590,6 +595,9 @@ class Engine:
             self._process = process  # before the look at `_over`: `stop` does it in reverse
             if self._answers(url, START_TIMEOUT):
                 self.broken = False
+                threading.Thread(
+                    target=self._rest, args=(process,), name="cagentic-magnitude", daemon=True
+                ).start()
                 self._discard_cut_off()
                 return True
             code = process.poll()
@@ -634,6 +642,40 @@ class Engine:
                 until = began + self.COMES_BACK
             time.sleep(0.25)
         return False
+
+    def _rest(self, process: subprocess.Popen) -> None:
+        """End the copy this process started once nothing has needed it for a while.
+
+        It keeps some 600 MB without any model (0.3.51), and graphics memory where there is some.
+        Somebody who presses Unload before a game wants that, too. The next message starts it again:
+        a few seconds, before a load that takes longer.
+        """
+        idle = False
+        while self._process is process and not self._over:
+            began = time.monotonic()
+            time.sleep(self.REST)
+            before, idle = idle, not self._needed()
+            if not (before and idle):
+                continue
+            with self._start_lock:
+                self._leaving = True  # before the look at `_used`: `ensure` does it in reverse
+                try:
+                    if self._process is process and self._used < began:
+                        _log.info("ending Magnitude, which had nothing to do for a while")
+                        self._end_process()
+                        self._ours.clear()
+                        self.changed()
+                finally:
+                    self._leaving = False
+
+    def _needed(self) -> bool:
+        """Is anything in memory or under way, whoever asked for it? Yes where it doesn't say."""
+        try:
+            rows = self.rows()
+        except MagnitudeError:
+            return True
+        under_way = (*_RESIDENT, "downloading", "removing")
+        return bool(self._live) or any(m["state"] in under_way or m["tuning"] for m in rows)
 
     def stop(self) -> None:
         """The app quits: end its downloads, and the copy of Magnitude it started. One that isn't
@@ -748,6 +790,7 @@ class Engine:
             raise ValueError(action)
         if not valid_model(model):
             raise MagnitudeError("That isn't a model Magnitude can use.")
+        self._used = time.monotonic()
         if action == "load":
             self.limit_context(model)
         elif action in ("stop", "rm"):
