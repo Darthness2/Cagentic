@@ -901,12 +901,14 @@ def _ending(
     longer: bool = True,
     at_home: bool = False,
     before: str = "",
+    asked: int = 2,
 ):
     """What the page shows for a reply that ended like this: the sentence, then its buttons.
 
     *fixed*: it has looked since, and what was missing is there. *others* are in memory too.
     *longer*: this model can read more at once than it does now. *at_home*: LM Studio runs it.
-    *before*: the model it was that ended so, when another has been chosen since."""
+    *before*: the model it was that ended so, when another has been chosen since. *asked*: how many
+    questions the chat has."""
     if isinstance(error, Exception):
         error = {"how": "failed", "text": str(error), "code": getattr(error, "code", "other")}
     setup = (
@@ -916,7 +918,8 @@ def _ending(
         f"{json.dumps(others)}.forEach(name=>mem.rows.set(name,{{name,state:'loaded'}}));"
         "function modelState(){ return {kind:'idle'}; } function getOllama(){}"
         f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)},"
-        f"spec:{json.dumps(before or model)}}};"
+        f"spec:{json.dumps(before or model)},parentElement:{{matches:()=>false,"
+        f"querySelectorAll:()=>({{length:{asked}}})}}}};"
     )
     return page(
         f"(e=>{{ const ways=waysOut(e,note); return [endingText(e.text,ways),...ways.map(w=>w[0])]; }})({json.dumps(error)})",
@@ -1033,6 +1036,9 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
         "Ask in a new chat",
         "Try another model",
     ]
+    # The first question of a chat, with a book pasted into it: a new chat is the same again.
+    assert _ending(full_chat, asked=1)[1:] == ["Raise the context length", "Try another model"]
+    assert _ending(at_most, longer=False, asked=1)[1:] == ["Try another model"]
     # LM Studio loads it with a length that is set there, so there the advice helps.
     said, *ways = _ending(full_chat, model="openai:qwen/qwen3-8b", longer=False, at_home=True)
     assert said == engine.TOO_LONG and ways == ["Ask in a new chat", "Try another model"]

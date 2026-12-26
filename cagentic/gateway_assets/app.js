@@ -2679,7 +2679,12 @@ function waysOut({how,code,text},note){
   if(code==='no_memory'&&memOthers(spec).length) return [['Unload the others',async()=>{ await memAlone(spec); note.busy=false; regenerate(note); },'Unloading…'],other,...(isBig(spec)?[]:[tune('Lower the context length','num_ctx')])];
   if(code==='no_memory') return isBig(spec)?[other,again]:[other,tune('Lower the context length','num_ctx'),again];
   if(says('Lower the context length')) return [tune('Lower the context length','num_ctx'),other,again];
-  if(code==='too_long') return [['Ask in a new chat',()=>askInNewChat(note)],says('context length')&&_ctxUsage?.adjustable?tune('Raise the context length','num_ctx'):other];
+  if(code==='too_long'){
+    const more=says('context length')&&_ctxUsage?.adjustable&&tune('Raise the context length','num_ctx');
+    // It is the question that is too long, or the model that reads very little: a new chat is the same again.
+    if(note.parentElement?.querySelectorAll('.msg-row.user').length===1) return more?[more,other]:[other];
+    return [['Ask in a new chat',()=>askInNewChat(note)],more||other];
+  }
   if(says('Turn thinking off')) return [tune('Change it in Tuning','think'),again,other];
   if(says('Set “Longest reply”')) return [tune('Change it in Tuning','num_predict'),again,other];
   if(says('"Give up after"')) return [again,other,tune('Wait longer','read_timeout')];
