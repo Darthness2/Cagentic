@@ -3180,8 +3180,12 @@ class PullManager:
     def _forget(self, run: _Run) -> None:
         """The files belong to an installed model now, or are gone with it."""
         tracked = self._tracked.pop(run.key, None)
-        if tracked is not None:
+        if tracked is None:
+            return
+        try:
             tracked.finished()
+        except Exception:  # its disk may be full now. The next start finds out whose they are.
+            _log.warning("could not clear the notes of %s", run.model, exc_info=True)
 
     def _owns(self, run: _Run) -> bool:
         with self._lock:

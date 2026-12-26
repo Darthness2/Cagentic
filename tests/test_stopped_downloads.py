@@ -7,6 +7,7 @@ stopped the half model doesnt stay on the pc".
 import json
 import os
 import socket
+import sqlite3
 import threading
 import time
 
@@ -615,6 +616,22 @@ def test_starting_again_during_the_check_of_the_cancelled_one_is_written_down(bl
     app.stop()
     process()()
     assert [row["interrupted"] for row in _app(ollama).list()] == [True]
+
+
+def test_a_disk_without_room_for_a_note_does_not_keep_a_finished_download_running(
+    blobs, monkeypatch
+):
+    # The model had taken the last bytes of the disk, so nothing could be written about it any
+    # more, not even that it was ready: "Finishing up…" until Cagentic was closed.
+    manager = _manager(_Ollama(blobs, end={"status": "success"}))
+
+    def full(*_args):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(storage, "delete", full)
+    manager.start(MODEL)
+    _until(lambda: not manager.active())
+    assert manager.list()[0]["status"] == "Ready to use"
 
 
 def test_a_complete_file_goes_too_unless_an_installed_model_uses_it(blobs):
