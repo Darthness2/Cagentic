@@ -797,3 +797,15 @@ def test_a_number_that_is_too_large_is_told_the_limit(gw, pg):
     pg.fill("#tn-num_ctx", "12")
     pg.press("#tn-num_ctx", "Tab")
     until(lambda: "1,024 or more" in pg.inner_text(".st-field-error"))
+
+
+def test_the_context_meter_comes_back_with_a_model(gw, pg):
+    # The last model was deleted and another one chosen: the meter of the open chat stayed away
+    # until the next reply, because it asked while there was none yet.
+    send(pg, "hello")
+    meter = pg.locator("#tokenStats")
+    until(lambda: not pg.evaluate("state.busy") and meter.is_visible())
+    pg.evaluate("adoptModel('')")
+    until(lambda: not meter.is_visible())  # nothing reads this chat now, so there is no share of it
+    pg.evaluate("adoptModel('test-model')")
+    until(meter.is_visible)

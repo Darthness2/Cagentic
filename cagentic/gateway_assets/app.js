@@ -4357,9 +4357,10 @@ function setModelBadge(m){
 function adoptModel(spec,since=mm.changes){
   if(typeof spec!=='string'||mm.switching||since!==mm.changes) return;
   const other=spec!==state.settings.model;
-  if(other){ mm.changes++; refreshContextMeter(); }
+  if(other) mm.changes++;
   if(spec&&!state.settings.model) setTimeout(sendWaiting,0);
   state.settings.model=spec; if(mm.catalog) mm.catalog.active=spec;
+  if(other) refreshContextMeter(); // which asks whether there is a model
   setModelBadge(spec); refreshModelMenu();
   if(other&&tnOpen()) tnLoadStatus();
   const got=mbPull(spec); if(got&&got.state==='done'&&!got.warning) mbDismiss(got.model);
