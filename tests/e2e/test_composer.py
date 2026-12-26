@@ -361,7 +361,8 @@ def test_stop_never_sends_the_waiting_message(page):
     assert until(lambda: not busy(page))
     time.sleep(0.5)
     assert page.input_value("#input") == "waiting"
-    assert rows(page) == ["hello", "re: hello", "quiet"]
+    # The answer was done before the Stop got there: it is in the chat, and so it is shown.
+    assert rows(page) == ["hello", "re: hello", "quiet", "re: quiet"]
 
 
 # -- attachments, long messages and double clicks ----------------------------------

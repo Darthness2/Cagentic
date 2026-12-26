@@ -1999,6 +1999,10 @@ function drawVersions(row){
     acts.insertBefore(box,acts.querySelector('.done-stats'));
   }
 }
+function placeVersions(d){
+  const row=[...getThread().querySelectorAll('.msg-row.user')].find(el=>el._id===d.id);
+  if(row){ row._versions=d.versions; drawVersions(row); }
+}
 async function showVersion(row,part,arrow){
   if(waitForReply()) return;
   const thread=getThread(), users='.msg-row.user', trimmed=(thread.querySelector('.thread-trimmed')||{})._rows||[];
@@ -3334,9 +3338,7 @@ function handle(ev){
   if(live.retrying&&!['info','warn','error','compact','chat_titled'].includes(k)) dropStep();
   if(k==='user'){
     if(d.id&&live.userRow) live.userRow._id=d.id;
-  } else if(k==='versions'){
-    const row=[...getThread().querySelectorAll('.msg-row.user')].find(el=>el._id===d.id);
-    if(row){ row._versions=d.versions; drawVersions(row); }
+  } else if(k==='versions'){ placeVersions(d);
   } else if(k==='delta'){
     if(!live.body) ensureLiveBody();
     live.raw+=d.text||'';
@@ -5745,36 +5747,44 @@ function finishTurn(announce=true, refresh=true){
   if(refresh) refreshChats();
 }
 let _abortCtrl=null;
+const LAST_WORDS_MS=500;   // a reply that takes longer than this to end is not waited for
 async function abortGeneration(){
   if(!state.busy||live.stopping) return;
   const mine=live, which={chat:state.currentId,reply:mine.id}; mine.stopping=true;
   // Let go of the stream before telling the gateway. The other way round, a reply that ended by
   // itself in between sent the waiting message, and this Stop then cut off its answer.
-  hangUp();
+  hangUp(); clearThinking();
+  try{ await fetch('/api/abort',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(which)}); }catch(e){}
+  const end=await Promise.race([hearTheEnd(which,mine),new Promise(go=>setTimeout(go,LAST_WORDS_MS))]);
+  if(live!==mine) return;   // another chat was opened while the gateway answered
   // The half-written reply stays on screen, so it has to stop looking live:
   // without this its block cursor kept blinking until the page was reloaded.
-  clearThinking(); settleLiveBody();
-  const cut=[...mine.toolRows.values()].filter(row=>row.classList.contains('pending'));
-  settleStaleTurnUI();
-  try{ await fetch('/api/abort',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(which)}); }catch(e){}
-  if(cut.length) hearTheEnd(which,mine,cut);
-  if(live!==mine) return;   // another chat was opened while the gateway answered
-  const undone=undoEmptyEdit();
-  if(!undone) addEnding({how:'stopped',text:'This reply was stopped.'});
+  clearThinking(); settleLiveBody(); settleStaleTurnUI();
+  const undone=(!end||end.undone)&&undoEmptyEdit();
+  if(!undone&&!end) addEnding({how:'stopped',text:'This reply was stopped.'});
   finishTurn(false,!undone);
   if(undone){ undone.reopen(); if(undone.answer) toast('Stopped. The old reply is still here.'); }
+  else if(end&&end.undone) await reconcileCurrent();
 }
-// How the steps ended that Stop came into. The page has let go of the reply by then: a file that was
-// written in that moment stood there as "Stopped", and so did a command that had printed something.
-async function hearTheEnd({chat,reply},mine,rows){
+// What was on its way when Stop was pressed: the last words, how a step ended, and the arrows that
+// lead to the reply before this one. The page has let go of the stream by then. It went without: a
+// reply asked for again and then stopped seemed to have replaced the old one for good, a file that
+// was written in that moment stood there as "Stopped". Tells how the reply ended.
+async function hearTheEnd({chat,reply},mine){
+  let end=null;
   try{
     await readSSE(await fetch('/api/chat/events?chat='+encodeURIComponent(chat)+'&reply='+encodeURIComponent(reply)+'&after='+mine.seen),ev=>{
+      if(ev.kind==='end') end=ev.data;
+      if(live===mine){ takeEvent(ev); return; }
+      // It took its time, and the page has gone on: only what belongs to something drawn already.
       const row=ev.kind==='tool_result'&&mine.toolRows.get(ev.data.id);
-      if(!rows.includes(row)||!row.isConnected) return;
+      if(ev.kind==='versions') placeVersions(ev.data);
+      if(!row||!row.isConnected) return;
       const box=row.closest('.msg-row'); finishToolRow(row,ev.data);
       box.querySelector('.made-files')?.remove(); closeReply(box);
     });
   }catch(e){}   // another message has been sent since, say
+  return end;
 }
 function restoreComposerDraft(text,presentation={}){
   const display=presentation.displayText!==undefined?presentation.displayText:_splitUserPayload(text).text;
