@@ -825,14 +825,14 @@ body {
 .pn-svg .spot { fill: transparent; }
 .pn-svg .spot:hover { fill: var(--surface); }
 .pn-legend { display: flex; flex-wrap: wrap; gap: var(--s-1) var(--s-4); margin-bottom: var(--s-1); color: var(--text-2); font-size: var(--fs-xs); }
-.pn-legend i, .pn-parts i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; }
+.pn-legend i, .pn-parts i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
 .pn-legend i { margin-right: 6px; }
 .pn-bars { display: grid; grid-template-columns: fit-content(45%) minmax(48px, 1fr) fit-content(35%); align-items: center; gap: 3px var(--s-3); font-size: var(--fs-xs); }
 .pn-bars .first { margin-top: 5px; }
 .pn-bars .name, .pn-parts .name { color: var(--text-2); overflow-wrap: anywhere; }
 .pn-bars .v, .pn-parts .v { color: var(--text); text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .pn-bars .track { position: relative; height: 14px; }
-.pn-bars .track i { position: absolute; top: 0; bottom: 0; min-width: 1px; border-radius: 3px; }
+.pn-bars .track i { position: absolute; top: 0; bottom: 0; min-width: 1px; border-radius: 2px; }
 .pn-pie { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-4) var(--s-5); }
 .pn-pie svg { width: 132px; flex: none; }
 .pn-pie circle { fill: none; stroke-width: 22; }
@@ -858,8 +858,8 @@ body {
 .pn-progress + .pn-progress { margin-top: var(--s-2); }
 .pn-progress > :first-child { display: flex; justify-content: space-between; gap: var(--s-4); margin-bottom: 6px; font-size: var(--fs-sm); }
 .pn-progress span + span { color: var(--text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.pn-progress .track { height: 6px; overflow: hidden; border-radius: 3px; background: var(--surface-2); }
-.pn-progress .track i { display: block; height: 100%; border-radius: 3px; background: var(--series-1); }
+.pn-progress .track { height: 6px; overflow: hidden; border-radius: var(--r-pill); background: var(--surface-2); }
+.pn-progress .track i { display: block; height: 100%; border-radius: var(--r-pill); background: var(--series-1); }
 .pn-web + .pn-web { padding-top: var(--s-3); border-top: 1px solid var(--border); }
 .pn-web :is(a, b) { color: var(--text); font-size: var(--fs-sm); font-weight: 550; text-decoration: none; overflow-wrap: anywhere; }
 .pn-web a:hover { text-decoration: underline; }
@@ -889,8 +889,8 @@ body {
 .pn-weather .days .rain { color: var(--text-dim); font-size: var(--fs-xs); }
 .pn-weather .days .lo { color: var(--text-dim); text-align: right; }
 .pn-weather .days .hi { text-align: right; }
-.pn-weather .days .track { position: relative; height: 5px; border-radius: 3px; background: var(--surface-2); }
-.pn-weather .days .track i { position: absolute; top: 0; bottom: 0; border-radius: 3px; background: var(--series-1); }
+.pn-weather .days .track { position: relative; height: 5px; border-radius: var(--r-pill); background: var(--surface-2); }
+.pn-weather .days .track i { position: absolute; top: 0; bottom: 0; border-radius: var(--r-pill); background: var(--series-1); }
 .pn-weather .row, .pn-market .others .row, .pn-events .row { display: contents; }
 .pn-market .head b { font-size: 20px; font-weight: 600; }
 .pn-market .price { text-align: right; }
@@ -1819,7 +1819,7 @@ kbd {
 .notice-wrap[hidden] { display: none; }
 .notice-count {
   position: absolute; top: 4px; right: 3px; min-width: 15px; height: 15px; padding: 0 4px;
-  border-radius: 8px; background: var(--accent); color: var(--on-accent);
+  border-radius: var(--r-pill); background: var(--accent); color: var(--on-accent);
   font: 600 10px/15px var(--ui); text-align: center; font-variant-numeric: tabular-nums;
 }
 .notice-count:empty { display: none; }
@@ -3162,7 +3162,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .ctx-head strong { color: var(--text); font-weight: 600; }
 .ctx-warn .ctx-head span { color: var(--warn); }
 .ctx-hot .ctx-head span { color: var(--hot); }
-.ctx-bar { display: flex; gap: 2px; height: 6px; margin: var(--s-3) 0; border-radius: 3px; background: var(--surface-2); overflow: hidden; }
+.ctx-bar { display: flex; gap: 2px; height: 6px; margin: var(--s-3) 0; border-radius: var(--r-pill); background: var(--surface-2); overflow: hidden; }
 .ctx-seg { min-width: 2px; }
 .ctx-dot { width: 8px; height: 8px; border-radius: 2px; background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border-h); }
 .ctx-seg.instructions, .ctx-dot.instructions { background: color-mix(in srgb, var(--text) 34%, transparent); }

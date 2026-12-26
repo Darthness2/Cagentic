@@ -207,6 +207,16 @@ WRITTEN = {
     "```py\nx=1\n": 'data-raw="x=1"',
     "\\[ \\frac{a+b}{2} \\times x^{2} \\]": '<div class="tex">(a+b)/2 × x<sup>2</sup></div>',
     "It is $5 or $10, and $x_1$.": 'It is $5 or $10, and <span class="tex">x<sub>1</sub></span>.',
+    # Where Markdown writes down what a number stands for, a person reads a source.
+    'So [1].\n\n[1]: https://a.b/lion "How a lion [roars]"\n[2]: https://www.a.b/x/': (
+        '[1]</a> <a href="https://a.b/lion" title="https://a.b/lion" target="_blank" '
+        'rel="noopener noreferrer">How a lion roars</a><br>'
+    ),
+    "It rained [^1].\n\n[^1]: Measured in *May*.": (
+        "<p>It rained [1].</p><p>[1] Measured in <em>May</em>.</p>"
+    ),
+    "Use [^a] or [x]: y": "<p>Use [^a] or [x]: y</p>",
+    "[1]: https://www.a.b/x/": ">a.b/x</a></p>",
 }
 
 # An answer with its sources below it -> the numbers in it that lead there, and to which one.
@@ -263,7 +273,7 @@ class TestWhatModelsWrite(unittest.TestCase):
         link = re.compile(r'<a href="([^"]*)" title="([^"]*)"[^>]*>(.*?)</a>')
         for (text, expected), got in zip(SOURCED.items(), render(*SOURCED)):
             with self.subTest(text):
-                answer = got["html"].split("Sources:")[0]
+                answer = re.split(r"Sources:|<p>(?=(?:<a [^>]*>)?\[1\])", got["html"])[0]
                 found = [
                     (to, said.strip("[]"))
                     for to, title, said in link.findall(answer)

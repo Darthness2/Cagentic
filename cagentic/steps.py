@@ -68,13 +68,16 @@ _NOT_RUN: tuple[tuple[str, str], ...] = (
     (r"denied by the user, who said never|permission cache: never", "You said never for this tool"),
     (r"user denied|denied by the user|the user did not approve", "You said no"),
     (r"not approved, because nobody answered", "Nobody answered in time"),
-    (r"the reply was stopped", "Stopped"),
+    (r"(?:not finished, because )?the reply was stopped", "Stopped"),
     (r"plan mode is on", "Plan mode is on"),
     (r"dry run is on", "Dry run is on"),
     (r"denied by rule (?P<why>.+)", "Your rule {why} forbids it"),
     (r"tool '\S+' is not in an enabled", "This tool is turned off in Settings"),
     (r"blocked by hook(?: \((?P<why>.+)\))?", "Your hook stopped it: {why}"),
 )
+
+# What the model reads of a call that Stop came before.
+STOPPED = "not finished, because the reply was stopped."
 
 _WRONG_WAY = "The model used this tool the wrong way"
 _UNREACHED = "The page couldn\u2019t be reached"

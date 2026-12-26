@@ -410,7 +410,9 @@ def _received(response: requests.Response, url: str, call: hang_up.Call) -> _Got
                 note = f"This is the beginning: the page is larger than {fmt_bytes(most)}."
                 break
         else:
-            if size > len(data) and "Content-Encoding" not in response.headers:
+            if call.ended:  # on a Mac our own end of the connection reads like the page's
+                note = _TOO_SLOW
+            elif size > len(data) and "Content-Encoding" not in response.headers:
                 note = _BROKEN_OFF
     except requests.RequestException as exc:
         # What has come is worth more than an error: articles stand at the beginning of a page,

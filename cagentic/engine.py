@@ -58,6 +58,7 @@ from .services.compact import (
 )
 from .services.transcript import record as record_transcript
 from .state import AppState
+from .steps import STOPPED as STOPPED_STEP
 from .steps import told
 from .tasks import TaskGraph, TaskKind, new_id
 from .tool_labels import running_label, words
@@ -2325,9 +2326,7 @@ class QueryEngine:
             if m.get("role") == "tool" or str(m.get("content") or "").startswith("Tool result for ")
         )
         for call in _calls_of(message)[answered:]:
-            self._record_unrun_call(
-                call["function"]["name"], role, "not finished, because the reply was stopped."
-            )
+            self._record_unrun_call(call["function"]["name"], role, STOPPED_STEP)
 
     def sees_pictures(self, model: str = "") -> bool | None:
         """Whether the model can look at a picture. None when its server doesn't say."""
