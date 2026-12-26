@@ -2032,10 +2032,12 @@ class WindowInUse(HideableWindow):
         return self.focused if "hasFocus" in script else None
 
 
-def app_in_the_corner(tmp_path, monkeypatch, gateway) -> tuple[desktop.DesktopApp, list[str]]:
+def app_in_the_corner(
+    tmp_path, monkeypatch, gateway, platform="win32"
+) -> tuple[desktop.DesktopApp, list[str]]:
     app = desktop.DesktopApp(tmp_path / "log")
     app.window, app.tray = WindowInUse(), TrayStub()
-    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "platform", platform)
     opened: list[str] = []
     monkeypatch.setattr(app, "bring_forward", lambda: opened.append("window"))
     app._before_gateway(gateway)
@@ -2071,9 +2073,10 @@ def test_a_reminder_comes_from_cagentic_and_a_click_opens_the_bell(tmp_path, mon
         app._stop.set()
 
 
-def test_the_computer_stays_awake_while_cagentic_works(tmp_path, monkeypatch):
-    """Windows sends it to sleep when nobody touches it, also in the middle of a download."""
-    from cagentic import desktop_windows
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_the_computer_stays_awake_while_cagentic_works(tmp_path, monkeypatch, platform):
+    """It is sent to sleep when nobody touches it, also in the middle of a download."""
+    from cagentic import desktop_macos, desktop_windows
     from cagentic.agent import Agent
     from cagentic.gateway import Gateway
     from cagentic.ollama_client import OllamaClient
@@ -2097,9 +2100,10 @@ def test_the_computer_stays_awake_while_cagentic_works(tmp_path, monkeypatch):
     download["state"] = "done"
 
     asked: list[bool] = []
-    monkeypatch.setattr(desktop_windows, "stay_awake", asked.append)
+    system = desktop_macos if platform == "darwin" else desktop_windows
+    monkeypatch.setattr(system, "stay_awake", asked.append)
     monkeypatch.setattr(desktop, "AWAKE_LOOK", 0.01)
-    app, _ = app_in_the_corner(tmp_path, monkeypatch, gateway)
+    app, _ = app_in_the_corner(tmp_path, monkeypatch, gateway, platform)
 
     def wait_for(expected: list[bool]) -> None:
         deadline = time.monotonic() + 5

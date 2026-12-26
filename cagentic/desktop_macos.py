@@ -19,6 +19,7 @@ What a Mac person expects from a resident app, and where each lives:
   taskbar, and comes back when the window opens (the activation policy);
 - a message in the corner of the screen comes from Cagentic, and a click on it opens Cagentic
   (`notify`);
+- the Mac doesn't fall asleep in the middle of a download (`stay_awake`);
 - the `cagentic` terminal command, which a drag-to-Applications install has no installer step
   to set up: a link in /usr/local/bin into the app, made once on request after macOS's own
   administrator prompt. Being a link, every app update moves the command with it.
@@ -175,6 +176,31 @@ def set_dock_visible(visible: bool) -> None:
             app.activateIgnoringOtherApps_(True)
 
     on_main_thread(apply)
+
+
+_work: Any = None  # what macOS has been told about
+
+
+def stay_awake(on: bool) -> None:
+    """Whether macOS leaves out sending the Mac to sleep because nobody touches it.
+
+    Nor does it slow the app down for having no window open ("App Nap") while this is on. The
+    screen turns off as always, and closing the lid or choosing "Sleep" still does what it says.
+    """
+    global _work
+    try:
+        from Foundation import NSActivityUserInitiated, NSProcessInfo
+
+        process = NSProcessInfo.processInfo()
+        if on and _work is None:
+            _work = process.beginActivityWithOptions_reason_(
+                NSActivityUserInitiated, "Cagentic is working"
+            )
+        elif not on and _work is not None:
+            process.endActivity_(_work)
+            _work = None
+    except Exception:
+        _log.debug("could not tell macOS about sleep", exc_info=True)
 
 
 # ------------------------------------------------------------------------- notifications ----

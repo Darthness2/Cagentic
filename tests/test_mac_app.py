@@ -405,6 +405,30 @@ def test_the_gateway_relaxes_its_policy_only_for_the_desktop_window(tmp_path, mo
         gateway.stop()
 
 
+def test_the_mac_hears_that_it_should_stay_awake(monkeypatch):
+    """Told once, however often it is asked, and what was told is what is taken back."""
+    told: list[tuple] = []
+    process = SimpleNamespace(
+        beginActivityWithOptions_reason_=lambda kind, why: told.append((kind, why)) or "token",
+        endActivity_=lambda token: told.append((token,)),
+    )
+    foundation = SimpleNamespace(
+        NSActivityUserInitiated=0xFFFFFF,
+        NSProcessInfo=SimpleNamespace(processInfo=lambda: process),
+    )
+    monkeypatch.setitem(sys.modules, "Foundation", foundation)
+    monkeypatch.setattr(desktop_macos, "_work", None)
+    desktop_macos.stay_awake(False)
+    assert told == []
+    for _ in range(2):
+        desktop_macos.stay_awake(True)
+        desktop_macos.stay_awake(True)
+        assert told.pop() == (0xFFFFFF, "Cagentic is working") and not told
+        desktop_macos.stay_awake(False)
+        desktop_macos.stay_awake(False)
+        assert told.pop() == ("token",) and not told
+
+
 # ---------------------------------------------------------------------- its messages ----
 
 

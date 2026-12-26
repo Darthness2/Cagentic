@@ -1616,7 +1616,7 @@ class DesktopApp:
         threading.Thread(
             target=self._watch_replies, args=(gateway,), name="cagentic-replies", daemon=True
         ).start()
-        if sys.platform == "win32":
+        if sys.platform in ("win32", "darwin"):
             threading.Thread(
                 target=self._keep_awake, args=(gateway,), name="cagentic-awake", daemon=True
             ).start()
@@ -1738,16 +1738,21 @@ class DesktopApp:
                 self.announce([item], clicked=functools.partial(self.open_chat, item["chat"]))
 
     def _keep_awake(self, gateway: Any) -> None:
-        """Keep Windows from sending the computer to sleep while Cagentic works.
+        """Keep the computer from going to sleep while Cagentic works.
 
-        It does that when nobody has touched it for a while, whatever is going on: a model of
-        30 GB, left to download overnight, stood at a tenth in the morning.
+        Windows and macOS send it there when nobody has touched it for a while, whatever is going
+        on: a model of 30 GB, left to download overnight, stood at a tenth in the morning.
         """
+        stay_awake = desktop_windows.stay_awake
+        if sys.platform == "darwin":
+            from . import desktop_macos
+
+            stay_awake = desktop_macos.stay_awake
         awake = False
         while not self._stop.wait(AWAKE_LOOK):
             if gateway.works_alone() != awake:
                 awake = not awake
-                desktop_windows.stay_awake(awake)
+                stay_awake(awake)
 
     def _have_page_look(self) -> None:
         """Have the page ask again which models there are, and whether Ollama is on.
