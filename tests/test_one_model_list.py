@@ -1099,7 +1099,7 @@ def test_a_model_that_is_here_again_is_no_longer_said_to_be_missing(gateway, eng
     here.clear()
     gateway.load_model("qwen3:8b")
     gateway.load_model(BIG)
-    until(lambda: missing() == {"qwen3:8b", BIG})
+    until(lambda: missing() == {"qwen3:8b", BIG}, 30)  # a busy computer takes its time for both
     time.sleep(0.4)
     assert missing() == {"qwen3:8b", BIG}
     here.append({"name": "qwen3:8b", "size": 5 * GB})

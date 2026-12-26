@@ -2103,12 +2103,14 @@ def test_a_question_in_a_window_behind_others_is_said(tmp_path, monkeypatch):
     gateway._active_emit = lambda kind, data: asked.append(data["id"])
     app, opened = app_in_the_corner(tmp_path, monkeypatch, gateway)
 
-    def ask(answer: str, call, *args) -> None:
-        count = len(asked)
+    def ask(answer: str, call, *args, said: bool = True) -> None:
+        count, notes = len(asked), len(app.tray.notes)
         turn = threading.Thread(target=call, args=args, daemon=True)
         turn.start()
-        deadline = time.monotonic() + 5
-        while len(asked) == count and time.monotonic() < deadline:
+        deadline = time.monotonic() + 5  # a busy computer looks later
+        while time.monotonic() < deadline and (
+            len(asked) == count or (said and len(app.tray.notes) == notes)
+        ):
             time.sleep(0.01)
         time.sleep(0.2)  # several looks
         if answer:
@@ -2132,10 +2134,10 @@ def test_a_question_in_a_window_behind_others_is_said(tmp_path, monkeypatch):
         ask("", gateway._resolve, "run_bash", {"command": "ls"}, gateway.engine.state)
         assert app.tray.titles[1:] == ["Waiting for your OK"], "once, however long it waits"
         app.window.focused = True
-        ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"])
+        ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"], said=False)
         app.window.focused = False
         gateway.proactive_monitor.desktop_notifications = False
-        ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"])
+        ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"], said=False)
         assert len(app.tray.notes) == 2
     finally:
         app._stop.set()
