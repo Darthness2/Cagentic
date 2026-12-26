@@ -46,6 +46,8 @@ class Meter:
         with self._lock:
             now, before = self._clock(), self._here
             self._here = completed
+            if before is None:
+                self._last = now  # the files are known, so from here on it is the line that is slow
             if before is None or completed <= before:
                 return
             if now - self._last > _BREAK:

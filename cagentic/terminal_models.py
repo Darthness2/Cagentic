@@ -36,6 +36,7 @@ from . import (
     model_memory,
     ollama_support,
     tuning,
+    typeahead,
     ui,
 )
 from .fmt import fmt_bytes
@@ -162,25 +163,52 @@ def _share(row: dict) -> float:
     return min(1.0, row["completed"] / row["total"]) if row["total"] else 0.0
 
 
+def _why_it_waits(row: dict) -> tuple[str, str]:
+    """Why a download waits, as a sentence, and what of that has room in its line: "trying again in
+    12s". "" and "" for one that doesn't.
+
+    The line said "waiting for the connection" whatever it was, also with a server that was busy,
+    or an Ollama that wasn't running.
+    """
+    if not row["waiting"]:
+        return "", ""
+    why, trying, when = row["status"].partition(" Trying again")
+    return why, (trying + when).strip(" …").lower() or "waiting"
+
+
 def progress(row: dict) -> str:
     """ "42% · 2.2 of 5.2 GB · 38 MB/s · about 2 min left", or what is being done instead."""
     done, total = row["completed"], row["total"]
-    on_its_way = row["waiting"] or row["status"].startswith("Downloading")
-    if not total or done >= total or not on_its_way:
-        return "waiting for the connection" if row["waiting"] else row["status"].rstrip("…")
+    waits = _why_it_waits(row)[1]
+    if not total or done >= total or not (waits or row["status"].startswith("Downloading")):
+        return waits or row["status"].rstrip("…")
     whole = fmt_bytes(total)
     so_far = fmt_bytes(done).removesuffix(whole[whole.index(" ") :])
     going = (
-        ["waiting for the connection"]
-        if row["waiting"] or row["stalled"]
+        [waits or "waiting for the connection"]
+        if waits or row["stalled"]
         else [f"{fmt_bytes(row['rate'])}/s" if row["rate"] else "", _time_left(row["eta"])]
     )
     return " · ".join(filter(None, [f"{int(_share(row) * 100)}%", f"{so_far} of {whole}", *going]))
 
 
+@contextlib.contextmanager
+def busy(label: str) -> Iterator[ui.Spinner]:
+    """A spinner beside *label*, which what is typed meanwhile doesn't end up in."""
+    with typeahead.unseen(), ui.Spinner(label) as line:
+        yield line
+
+
+def ask(question: str, default: str = "") -> str:
+    """Answers can only be given to a question that is there to read: these come after a wait, and
+    an Enter from before it said yes to "Delete it?"."""
+    typeahead.forget_typed()
+    return ui.input_prompt(question, default).strip()
+
+
 def _yes(question: str, *, enter: bool = False) -> bool:
     """*enter* is what Enter alone means."""
-    answer = ui.input_prompt(question, "Y/n" if enter else "y/N").strip().casefold()
+    answer = ask(question, "Y/n" if enter else "y/N").casefold()
     return answer in ("y", "yes") or enter and not answer
 
 
@@ -275,9 +303,7 @@ class Engines:
 
     def __init__(self, cfg: dict) -> None:
         self.cfg = cfg
-        self.pulls = model_hub.ollama_downloads(
-            self._ollama, ensure_ollama=lambda: self._wake_ollama() == ""
-        )
+        self.pulls = model_hub.ollama_downloads(self._ollama, ensure_ollama=self._wake_ollama)
         self.big_pulls = local_models.Downloads(closes="its terminal")
         self.memory: model_memory.ModelMemory = model_memory.ModelMemory(
             self._ollama,
@@ -352,15 +378,13 @@ class Engines:
         """
         row, tells = self._inside(spec)
         there = row.get("state") == "loaded" and not row["reload"]
-        _ours.setdefault(_key(spec), not there)
         if there or not (row or tells):
             return 0.0  # it is there, or nobody can tell: then the message itself loads it
-        _ours[_key(spec)] = True
         memory, name = self._memory_of(spec), parse_model(spec)[1]
         began, loaded = time.monotonic(), False
         memory.load(name)
         try:
-            with ui.Spinner(_on_its_way(spec, {})) as line:
+            with busy(_on_its_way(spec, {})) as line:
                 while not loaded and not stopping():
                     row, tells = self._inside(spec)
                     if row.get("state") == "error":
@@ -435,7 +459,7 @@ class Engines:
         spec, name, size = row["name"], display_name(row["name"]), size_text(row["size"])
         try:
             self._memory_of(spec).unload(spec)
-            with ui.Spinner(f"unloading {name}") as line:
+            with busy(f"unloading {name}") as line:
                 while (row := self._inside(spec)[0]) and not row["error"]:
                     if row["waits_for"] == "reply":
                         line.set_label(f"unloading {name}: {_WAITS['reply']}")
@@ -468,7 +492,7 @@ class Engines:
         download one. What costs more than the time is asked in any case. Raises NoSuchModel.
         """
         try:
-            with ui.Spinner("looking it up"):
+            with busy("looking it up"):
                 offer = self._look_up(typed)
         except NoSuchModel:
             raise
@@ -598,7 +622,7 @@ class Engines:
             return False
         model = row["model"]
         try:
-            with _closing_is_ctrl_c(), _Line() as line:
+            with _closing_is_ctrl_c(), typeahead.unseen(), _Line() as line:
                 self._watch(model, line)
         except KeyboardInterrupt:
             self._stop(model)
@@ -617,13 +641,14 @@ class Engines:
                 told.add("")  # not for a look that finds everything here already
                 line.clear()
                 ui.meta("Ctrl+C stops the download")
-            # The line only has room for "waiting". Why, and that it goes on by itself, is said
-            # once above it, when it isn't over in a moment.
-            why = row["status"] if row["waiting"] and "Trying again" not in row["status"] else ""
+            # Why it waits is said above the line, once. After a minute there is more to say: that
+            # what has arrived is kept.
+            why = _why_it_waits(row)[0]
             if why and why not in told:
+                more = next((why.removeprefix(w) for w in told if w and why.startswith(w)), "")
                 told.add(why)
                 line.clear()
-                ui.warn(why)
+                (ui.meta if more else ui.warn)(more.strip() or why)
             line.show(display_name(model), progress(row), _share(row))
             time.sleep(_Line.EVERY)
 
@@ -632,7 +657,7 @@ class Engines:
         pulls.cancel(model)
         end = time.monotonic() + self.TIDYING
         with contextlib.suppress(KeyboardInterrupt):  # a second one: then it goes on by itself
-            with ui.Spinner("stopping, and removing what had arrived"):
+            with busy("stopping, and removing what had arrived"):
                 while not pulls.over(model) and time.monotonic() < end:
                     time.sleep(0.05)
 
@@ -642,7 +667,7 @@ class Engines:
         if not _yes("Delete it?", enter=not row["status"].startswith("Already")):
             return
         try:
-            with ui.Spinner("deleting"):
+            with busy("deleting"):
                 if local_models.is_big(model):
                     magnitude.engine.delete(local_models.bare(model))
                 else:
@@ -678,16 +703,6 @@ class Engines:
 
 
 _engines: Engines | None = None
-
-
-# By model: whether this run had it loaded. False for one that was in memory before its first use.
-_ours: dict[str, bool] = {}
-
-
-def may_free(model: str) -> bool:
-    """Whether the end of this run frees *model*. Closing a terminal took the model away from the
-    app beside it, which had loaded it, after a single message to the same one."""
-    return _ours.get(_key(model), True)
 
 
 def engines(cfg: dict) -> Engines:

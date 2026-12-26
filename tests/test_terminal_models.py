@@ -9,6 +9,9 @@ showed what the app shows. These hold them to the one list in `model_choice`.
 from __future__ import annotations
 
 import ast
+import os
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -118,7 +121,6 @@ def ollama(monkeypatch, tmp_path) -> Ollama:
     monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
     monkeypatch.setattr(terminal_models, "_engines", None)
-    monkeypatch.setattr(terminal_models, "_ours", {})
     return fake
 
 
@@ -603,13 +605,15 @@ def test_ctrl_c_stops_a_download_and_says_what_is_left_of_it(
 
 
 def test_a_download_that_waits_says_what_for_and_goes_on(registry, capsys) -> None:
-    """The line itself has room for "waiting for the connection" and no more."""
-    offline = OllamaError("dial tcp: lookup registry.ollama.ai: no such host")
-    registry.steps = [(1 * GB, 5 * GB), offline, offline, offline, (5 * GB, 5 * GB)]
+    """The line itself has room for "trying again in 5s" and no more. For the first minute that was
+    all: "waiting for the connection", also when Hugging Face was busy or Ollama wasn't there."""
+    busy = OllamaError("pull model manifest: 429: too many requests")
+    registry.steps = [(1 * GB, 5 * GB), busy, busy, busy, (5 * GB, 5 * GB)]
     assert terminal_models.engines({}).download("qwen3:8b")
     said = " ".join(capsys.readouterr().out.split())
-    assert said.count("What has arrived is kept, and the download goes on") == 1
-    assert said.endswith("qwen3:8b is ready.")
+    assert said.count("! The download server is limiting downloads right now.") == 1
+    assert said.count("· What has arrived is kept, and the download goes on") == 1
+    assert said.endswith("qwen3:8b is ready.") and "connection" not in said
 
 
 @pytest.mark.parametrize(
@@ -623,12 +627,13 @@ def test_a_download_that_waits_says_what_for_and_goes_on(registry, capsys) -> No
         ({"completed": 440e6}, "8% · 440 MB of 5.2 GB"),
         ({"stalled": 4}, "42% · 2.2 of 5.2 GB · waiting for the connection"),
         (
-            {"status": "No internet. Trying again in 5s…", "waiting": True, "rate": 38e6},
-            "42% · 2.2 of 5.2 GB · waiting for the connection",
+            {"status": "It's busy. Trying again in 5s…", "waiting": True, "rate": 38e6},
+            "42% · 2.2 of 5.2 GB · trying again in 5s",
         ),
+        ({"status": "It's busy. Trying again…", "waiting": True, "total": 0}, "trying again"),
         (
-            {"status": "No internet. Trying again…", "waiting": True, "total": 0},
-            "waiting for the connection",
+            {"status": "It's busy. The download starts as soon as it can.", "waiting": True},
+            "42% · 2.2 of 5.2 GB · waiting",
         ),
         (
             {"completed": 5.2e9, "status": "Downloaded. Checking the files…"},
@@ -849,6 +854,56 @@ def test_pull_alone_suggests_what_suits_this_computer(chat, hub, ollama, answers
     assert "Suggested for this computer (32 GB memory, 16 GB graphics memory)" in said
     assert "The most capable model that runs well on this computer" in said
     assert len(ollama.models) == 1 and "is ready" in said
+
+
+# -- typing while something runs ---------------------------------------------------------------
+
+
+@pytest.fixture()
+def keyboard(monkeypatch):
+    """Types into a real terminal, which is this process's keyboard. Answers what it echoed."""
+    if os.name == "nt":
+        pytest.skip("Windows shows a key only when a prompt reads it")
+    import pty
+
+    ours, theirs = pty.openpty()
+    os.set_blocking(ours, False)
+
+    def press(keys: str) -> str:
+        os.write(ours, keys.encode())
+        time.sleep(0.05)
+        try:
+            return os.read(ours, 1000).decode()
+        except BlockingIOError:
+            return ""
+
+    with open(theirs, encoding="utf-8") as stdin:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        yield press
+    os.close(ours)
+
+
+def test_what_is_typed_during_a_download_stays_out_of_its_line(keyboard) -> None:
+    """The keys stood behind the numbers, and each Enter left a copy of the line behind. What was
+    typed is not lost: it is the next message."""
+    assert keyboard("a") == "a"
+    with terminal_models.busy("loading Qwen3-8B into memory"):
+        assert keyboard("what is this\n") == ""
+    assert keyboard("b") == "b"
+    assert sys.stdin.readline() == "awhat is this\n"
+
+
+def test_an_enter_from_before_a_question_is_not_its_answer(keyboard, monkeypatch) -> None:
+    """ "Delete it? [Y/n]" came at the end of a download, and an Enter pressed while that ran
+    deleted the model."""
+
+    def reads(_question: str, _default: str) -> str:
+        keyboard("n\n")
+        return sys.stdin.readline().rstrip("\n")
+
+    monkeypatch.setattr(ui, "input_prompt", reads)
+    keyboard("\n")
+    assert not terminal_models._yes("Delete it?", enter=True)
 
 
 # -- in memory ---------------------------------------------------------------------------------
@@ -1305,20 +1360,3 @@ def test_a_message_without_an_ollama_says_what_to_do(ollama, monkeypatch, addres
     ollama.down = OllamaUnreachableError("connection refused")
     said = terminal_models.Engines({"host": address})._wake_ollama()
     assert said.startswith("Ollama isn't") and said.endswith(step)
-
-
-def test_closing_a_terminal_leaves_the_model_that_the_app_loaded(ollama, monkeypatch) -> None:
-    """One message to the model that was in memory already, and /quit took it away from the app
-    beside, whose next message loaded all of it again."""
-    ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b")]
-    ollama.load("qwen3:8b", None)
-    engines, freed = terminal_models.engines({}), []
-    for _ in range(2):  # from the second message on, both are there
-        engines.bring_in("qwen3:8b")
-        engines.bring_in("llama3.2:3b")
-    host = OllamaClient().host
-    asked = [(host, "qwen3:8b"), (host, "llama3.2:3b")]
-    monkeypatch.setattr("cagentic.ollama_client.models_asked_for", lambda: asked)
-    monkeypatch.setattr(OllamaClient, "unload", lambda _self, name, *_a: freed.append(name))
-    cli._free_used_models()
-    assert freed == ["llama3.2:3b"]

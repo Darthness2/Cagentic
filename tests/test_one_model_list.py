@@ -934,11 +934,10 @@ def test_a_load_says_that_it_waits_for_magnitudes_other_model(gateway, engine, m
     assert "error" not in gateway.set_model(f"magnitude:{other}")
     gateway._begin_reply(lambda *a: None)
     gateway.load_model(BIG)
-    until(lambda: engine.asked == [("load", BIG_ID)])
-    assert _big_row(gateway)["waits_for"] == "reply"
-    engine.shown[1]["state"] = "unloading"  # what it says from then on
-    assert _big_row(gateway)["waits_for"] == "reply"
+    until(lambda: _big_row(gateway)["waits_for"] == "reply")
     gateway._end_reply()
+    until(lambda: engine.asked == [("load", BIG_ID)])
+    engine.shown[1]["state"] = "unloading"  # what it says from then on
     assert _big_row(gateway)["waits_for"] == "room"
     engine.shown = [row(state="loading")]
     assert _big_row(gateway)["waits_for"] == ""
@@ -947,6 +946,25 @@ def test_a_load_says_that_it_waits_for_magnitudes_other_model(gateway, engine, m
     gateway.unload_model(BIG)  # and it can be called off before Magnitude has taken the order
     until(lambda: engine.asked[-1] == ("stop", BIG_ID) and not gateway.big_memory._ops)
     assert not over.is_set()
+
+
+def test_a_load_called_off_during_a_reply_leaves_the_model_that_writes_it(gateway, engine):
+    # Magnitude had taken the order: it let the reply end, and then threw its model out for one
+    # that nobody wanted any more.
+    other = "hf:unsloth/Other-8B-A1B-GGUF/Other-8B-A1B-Q4_K_M.gguf"
+    engine.shown = [row(), row(other, state="loaded")]
+    assert "error" not in gateway.set_model(f"magnitude:{other}")
+    gateway._begin_reply(lambda *a: None)
+    gateway.load_model(BIG)
+    until(lambda: _big_row(gateway)["waits_for"] == "reply")
+    time.sleep(0.4)
+    assert engine.asked == []
+    gateway.unload_model(BIG)
+    assert _big_row(gateway) is None
+    gateway._end_reply()
+    until(lambda: not gateway.big_memory._ops)
+    time.sleep(0.4)
+    assert engine.asked == []
 
 
 def test_a_model_that_magnitude_does_not_free_says_so(gateway, engine, monkeypatch):

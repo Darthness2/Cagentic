@@ -175,7 +175,7 @@ def local(cfg: dict, *, wake: bool = False) -> tuple[list[Model], Unusable | Non
     from . import desktop
 
     client = build_client(cfg, "ollama")
-    with ui.Spinner("looking for models") as spinner:
+    with terminal_models.busy("looking for models") as spinner:
         here = on_this_computer(cfg)
         problem = here.problem
         stopped = bool(problem) and desktop.ollama_state(client) == "stopped"
@@ -260,7 +260,7 @@ def _ollamas(client: Any, rows: list[dict], here: _Here) -> list[Model]:
 def cloud(cfg: dict) -> tuple[list[Model], list[Unusable]]:
     """The chat models of every provider there is a key for, and each key that isn't accepted."""
     models, refused = [], []
-    with ui.Spinner("looking at your cloud providers"):
+    with terminal_models.busy("looking at your cloud providers"):
         for provider, label in CLOUD.items():
             try:
                 listed = _cloud_models(cfg, provider)
@@ -338,7 +338,7 @@ def show(models: list[Model], current: str = "") -> list[str]:
 
 
 def _wake_magnitude(model: Model) -> None:
-    with ui.Spinner("starting Magnitude, which runs this model"):
+    with terminal_models.busy("starting Magnitude, which runs this model"):
         running = magnitude.engine.ensure()
     if not running:
         raise Unusable(
@@ -420,7 +420,7 @@ def resolve(
                 in_chat="the Cagentic app sets it up when you download a model that needs it",
             )
         # Ollama isn't asked: on Windows a refused connection to it takes seconds.
-        with ui.Spinner("looking for the model"):
+        with terminal_models.busy("looking for the model"):
             models, trouble = _magnitudes(set(), _Here(cfg)), None
     else:
         models, trouble = local(cfg, wake=wake)
@@ -500,7 +500,7 @@ def _cloud_model(provider: str, name: str, cfg: dict, *, look: bool = True) -> M
         ) from None
     spec = f"{provider}:{name}"
     if look:
-        with ui.Spinner(f"asking {label}"):
+        with terminal_models.busy(f"asking {label}"):
             listed = {known.casefold(): known for known in client.list_models()}
         # A provider's newest models aren't always in its list, so an unknown name stays as typed.
         spec = listed.get(spec.casefold(), spec)
@@ -512,7 +512,7 @@ def _cloud_model(provider: str, name: str, cfg: dict, *, look: bool = True) -> M
 
 def _suggested(cfg: dict) -> list[Model]:
     """What the app's "For this PC" page suggests: `Gateway.model_recommendations`."""
-    with ui.Spinner("looking at this computer"):
+    with terminal_models.busy("looking at this computer"):
         machine, context = terminal_models.this_computer(cfg)
         here = on_this_computer(cfg)
         found = model_hub.recommend(machine, context, [*here.ollama, *here.magnitude])
@@ -539,7 +539,7 @@ def _found(typed: str, cfg: dict) -> list[Model]:
     shows."""
     machine, context = terminal_models.this_computer(cfg)
     trouble, repos = "", []
-    with ui.Spinner(f"looking for {typed}"):
+    with terminal_models.busy(f"looking for {typed}"):
         families = model_hub.search_library(typed, machine, context)[:4]
         try:
             here = model_hub.Here(machine, context)
@@ -574,7 +574,7 @@ def _pick_download(typed: str, cfg: dict) -> str:
     shown = show(offers)
     print()
     ui.meta("or any other name from ollama.com/library or huggingface.co")
-    typed = ui.input_prompt("Number or name to download").strip()
+    typed = terminal_models.ask("Number or name to download")
     number = _number(typed)
     try:
         return typed if number is None else _row(number, shown)
@@ -678,7 +678,7 @@ def choose(
         ui.meta("or any other name from ollama.com/library or huggingface.co")
     label = "Number or name" if usable else "Number or name to download"
     while True:
-        answer = ui.input_prompt(label, default).strip() or default
+        answer = terminal_models.ask(label, default) or default
         if not answer:
             ui.meta("type one of the numbers, or Ctrl+C to leave")
             continue

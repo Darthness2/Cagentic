@@ -9,22 +9,27 @@ hangs up on whom, and when, is most of the point.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import select
 import socket
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from cagentic import desktop, sessions
+from cagentic import desktop, hang_up, sessions
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.engine import STOPPED
 from cagentic.gateway import Gateway
-from cagentic.ollama_client import OllamaClient, OllamaUnreachableError
+from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
+from cagentic.tuning import in_seconds
+
+NEVER = datetime(2300, 1, 1, tzinfo=timezone.utc)
 
 
 class FakeOllama:
@@ -38,6 +43,7 @@ class FakeOllama:
             "index": {"capabilities": ["embedding"], "context": 2048},
         }
         self.loaded: dict[str, int] = {}
+        self.frees_at: dict[str, datetime] = {}  # not in here: never
         self.can_load = threading.Event()  # cleared: a load goes on until it is set
         self.can_load.set()
         self.can_answer = threading.Event()  # cleared: the prompt is being read, no word yet
@@ -90,6 +96,12 @@ class FakeOllama:
                 fake.loads.append(model)
                 return True
 
+            def answered(self, body: dict) -> None:
+                """From the end of a request on, Ollama counts how long its model stays."""
+                stay = in_seconds(body.get("keep_alive", "5m")) or 0
+                frees = datetime.now(timezone.utc) + timedelta(seconds=min(stay, 1e9))
+                fake.frees_at[body["model"]] = frees
+
             def do_GET(self) -> None:  # noqa: N802
                 if self.path == "/api/ps" and not fake.tells_loaded:
                     return self.answer({"error": "404 page not found"}, 404)
@@ -100,7 +112,7 @@ class FakeOllama:
                             "size": 10,
                             "size_vram": 10,
                             "context_length": c,
-                            "expires_at": "2100-01-01T00:00:00Z",
+                            "expires_at": fake.frees_at.get(n, NEVER).isoformat(),
                         }
                         for n, c in fake.loaded.items()
                     ]
@@ -145,6 +157,7 @@ class FakeOllama:
                         fake.loaded.pop(model, None)
                         return self.answer({"done": True, "done_reason": "unload"})
                     if self.load(model, body):
+                        self.answered(body)
                         self.answer({"done": True, "done_reason": "load"})
                     return None
                 if "completion" not in known["capabilities"]:
@@ -164,6 +177,7 @@ class FakeOllama:
                     gate = fake.can_work
                 if not self.load(model, body) or not self.wait(gate):
                     return None
+                self.answered(body)
                 if body.get("keep_alive") == 0:
                     fake.loaded.pop(model, None)
                 if not body.get("stream"):
@@ -915,6 +929,25 @@ def test_stop_also_ends_helpers_that_work_side_by_side(gw, ollama) -> None:
     assert len(ollama.worked()) == 2
 
 
+def test_whoever_ends_a_call_also_ends_a_reply_that_comes_in_one_piece(ollama) -> None:
+    # The summary of a long chat is asked for that way. After Stop, New chat or Quit, Ollama went on
+    # writing it for nobody, and the next message waited behind that.
+    ollama.can_answer.clear()
+    call, client = hang_up.Call(), OllamaClient(ollama.url)
+
+    def ask() -> None:
+        with hang_up.on(call), contextlib.suppress(OllamaError):
+            client.chat("big", [{"role": "user", "content": "Sum it up"}])
+
+    asking = threading.Thread(target=ask, daemon=True)
+    asking.start()
+    _until(lambda: len(ollama.chats()) == 1)
+    call.hang_up()
+    asking.join(3)
+    assert not asking.is_alive()
+    _until(lambda: ollama.hung_up == ["/api/chat"])
+
+
 def test_a_summary_is_not_worth_loading_a_model(gw, ollama) -> None:
     ollama.loaded = {"small": 8192}
     chat = [{"role": "user", "content": "Hello"}]
@@ -1041,6 +1074,26 @@ def test_the_request_after_stop_is_answered(gw, path, body, token) -> None:
     finally:
         page.close()
         gw.stop()
+
+
+def test_an_answer_is_not_kept_back_until_the_page_confirms_its_beginning(gw) -> None:
+    # Head and body of an answer are two packets, and the system held the second one until the
+    # first was confirmed. So everything the page asked took 40 ms, and a click asks several times.
+    assert gw.start()
+    page = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=10)
+    took = []
+    try:
+        for _ in range(30):
+            asked = time.perf_counter()
+            page.request("GET", "/api/models/pulls", headers={"X-Cagentic-Token": gw.token})
+            page.getresponse().read()
+            took.append(time.perf_counter() - asked)
+    finally:
+        page.close()
+        gw.stop()
+    # The first ones are confirmed at once whatever is done. One of the others being quick is
+    # enough: a computer that is busy with something else makes some of them wait.
+    assert min(took[15:]) < 0.025
 
 
 def test_a_message_says_why_ollama_cannot_be_started(gw, monkeypatch) -> None:

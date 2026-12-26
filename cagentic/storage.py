@@ -110,6 +110,17 @@ def texts(namespace: str) -> list[tuple[str, str]]:
     return [(str(key), str(payload)) for key, payload in rows]
 
 
+def dates(namespace: str) -> list[tuple[str, float]]:
+    """Every record as (key, date), newest first. The records themselves aren't read, and those of
+    fifty long chats are 250 MB."""
+    with _LOCK, _connect() as db:
+        rows = db.execute(
+            "SELECT key, updated_at FROM objects WHERE namespace=? ORDER BY updated_at DESC, key",
+            (namespace,),
+        ).fetchall()
+    return [(str(key), float(updated_at)) for key, updated_at in rows]
+
+
 def get(namespace: str, key: str):
     payload = text(namespace, key)
     if payload is None:

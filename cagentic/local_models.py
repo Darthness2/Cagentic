@@ -569,6 +569,10 @@ class Memory:
                 running = engine.ensure()
                 if not running:
                     raise OllamaUnreachableError(engine.trouble)
+                # Magnitude has one model in memory. Once it has heard of the next one it throws
+                # the last one out after its answer, also when nobody wants the next any more.
+                while self._another_answers(model) and hold("reply"):
+                    time.sleep(0.25)
                 if hold(""):
                     op["asked"] = True
                     engine.act("load", model, lambda: op["state"] == "loading")
@@ -586,6 +590,13 @@ class Memory:
             else:
                 # From here Magnitude's own list says how far it is, and why if it fails.
                 op["state"] = "watched"
+
+    def _another_answers(self, model: str) -> bool:
+        """Is a reply of ours being written by another model that Magnitude has in memory?"""
+        return any(
+            state == "loaded" and other != model and self._answering(PREFIX + other)
+            for other, state in _states().items()
+        )
 
     def unload(self, spec: str) -> None:
         """Free a model, or stop loading it. Never waits: its row says how far that is, and why

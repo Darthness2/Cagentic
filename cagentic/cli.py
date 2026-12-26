@@ -2725,15 +2725,14 @@ def _free_used_models(patience: float = 4.0) -> None:
 
     It used to be the chosen model, asked of the client the run had begun with. The one used before
     a switch stayed in memory for half an hour then, and a model this run had only chosen was taken
-    from under another program that was working with it.
+    from under another program that was working with it. So was one that both had used: closing the
+    app took it from the terminal beside it, and closing the terminal from the app.
     """
     from .ollama_client import models_asked_for
 
-    # Half of it for the connection, half for the answer.
     free = {
-        f"{name} on {host}": partial(OllamaClient(host).unload, name, patience / 2)
+        f"{name} on {host}": partial(OllamaClient(host).let_go, name, patience)
         for host, name in models_asked_for()
-        if terminal_models.may_free(name)
     }
     _side_by_side(free, patience)
 

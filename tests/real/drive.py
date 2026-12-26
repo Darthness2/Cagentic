@@ -8,7 +8,9 @@ first. Every step says what it saw and how long it took; none stops at a surpris
 It installs programs, ends every Ollama it finds and deletes models, so run it only on a computer
 that is thrown away afterwards (.github/workflows/real-engines.yml does):
 
-    python tests/real/drive.py
+    python tests/real/drive.py          all of it
+    python tests/real/drive.py start    only how an Ollama comes up that was just installed
+    python tests/real/drive.py rest     all but that
 """
 
 from __future__ import annotations
@@ -33,6 +35,8 @@ BIG_TOO = "magnitude:hf:unsloth/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf"  # 640 MB
 WORK = Path(os.environ.get("DRIVE_WORK") or tempfile.mkdtemp(prefix="cagentic-real-"))
 SURPRISES: list[str] = []
 BEGAN = time.monotonic()
+# Nothing here may outlast the machine: a job that is cut off leaves no list of what was wrong.
+LONGEST = float(os.environ.get("DRIVE_MINUTES") or 40) * 60
 
 
 def serve(port: int) -> None:
@@ -185,7 +189,7 @@ class App:
         rows = self.ask("/api/models/pulls")[1].get("pulls", [])
         return next((row for row in rows if row["model"] == model), {})
 
-    def follow(self, model: str, until=lambda row: False, timeout: float = 900) -> dict:
+    def follow(self, model: str, until=lambda row: False, timeout: float = 300) -> dict:
         """Watch a download until it is over, or *until* says that this is far enough."""
         end, last, rates = time.monotonic() + timeout, "", []
         while time.monotonic() < end:
@@ -226,8 +230,14 @@ def run(*command: str, timeout: float = 600, **kw) -> subprocess.CompletedProces
 def processes(*names: str) -> list[str]:
     """The running programs with one of *names* in theirs."""
     if WINDOWS:
-        listed = run("tasklist", "/FO", "CSV", "/NH").stdout.splitlines()
-        rows = [line.split('","')[0].strip('"') for line in listed if line]
+        listed = run(
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            "Get-CimInstance Win32_Process | ForEach-Object"
+            ' { "$($_.Name) $($_.ProcessId) < $($_.ParentProcessId): $($_.CommandLine)" }',
+        ).stdout.splitlines()
+        rows = [line for line in listed if line and "drive.py" not in line]
     else:
         listed = run("ps", "-axo", "comm=,args=").stdout.splitlines()
         rows = [line for line in listed if "drive.py" not in line]
@@ -278,6 +288,59 @@ def install_ollama() -> None:
         done = run("ditto", "-x", "-k", str(target), "/Applications")
     say(f"      installed: exit code {done.returncode} {done.stderr[-200:]}")
     target.unlink()
+
+
+def server_program() -> str:
+    """Ollama's server without its app."""
+    if WINDOWS:
+        return str(Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Ollama" / "ollama.exe")
+    if MAC:
+        return "/Applications/Ollama.app/Contents/Resources/ollama"
+    return str(WORK / "bin" / "ollama")
+
+
+def ollama_answers() -> bool:
+    import requests
+
+    try:
+        return requests.get("http://127.0.0.1:11434/api/version", timeout=2).ok
+    except requests.RequestException:
+        return False
+
+
+def have_ollama() -> None:
+    """Make sure of a server for the steps that aren't about how it starts."""
+    if ollama_answers():
+        return
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    with (WORK / "ollama.log").open("ab") as log:
+        subprocess.Popen(
+            [server_program(), "serve"],
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            creationflags=flags,
+        )
+    look(wait(ollama_answers, 60) is not None, "the drive's own `ollama serve` answers")
+
+
+def what_ollama_says() -> None:
+    """What it has written down, and which of its programs run."""
+    for program in processes("ollama"):
+        say(f"      runs: {program}")
+    folder = (
+        Path(os.environ["LOCALAPPDATA"]) / "Ollama" if WINDOWS else Path.home() / ".ollama" / "logs"
+    )
+    try:
+        told = sorted(folder.iterdir())
+    except OSError as exc:
+        say(f"      {folder}: {exc}")
+        return
+    say(f"      in {folder}: {[(p.name, p.stat().st_size) for p in told]}")
+    for path in told:
+        if path.suffix in (".log", ".pid"):
+            text = path.read_text("utf-8", "replace")[-6000:]
+            print(f"--- {path.name} ---\n{text}\n---", flush=True)
 
 
 def models_folder() -> Path:
@@ -355,14 +418,44 @@ def without_ollama(app: App) -> None:
         f"start: {status} {answer} in {took:.1f} s",
     )
     app.ask("/api/models/pull", {"model": SMALL})
-    row = app.follow(SMALL, timeout=60)
-    look(row.get("state") == "error", f"a download without Ollama: {row.get('error')}")
+    # It waits, says for what, and goes on by itself once Ollama is there.
+    row = app.follow(SMALL, lambda row: bool(row.get("problem")), timeout=30)
+    look(
+        row.get("state") == "running" and "installed" in str(row.get("problem")),
+        f"a download without Ollama: {json.dumps(row)[:600]}",
+    )
+
+
+def a_fresh_ollama(app: App) -> None:
+    """Straight after its installer, which starts it too. Nobody has ever opened it."""
+    came = wait(ollama_answers, 45)
+    look(came is not None, f"the installer brings a server by itself, after {came} s")
+    what_ollama_says()
+    end_ollama()
+    look(wait(lambda: not ollama_answers(), 15) is not None, "it can be ended")
+    status, answer, took = app.ask("/api/ollama/start", {}, timeout=150)
+    good = look(status == 200 and took < 40, f"Ollama starts: {status} {answer} in {took:.1f} s")
+    what_ollama_says()
+    if good:
+        end_ollama()
+        time.sleep(2)
+        status, answer, took = app.ask("/api/ollama/start", {}, timeout=150)
+        look(status == 200 and took < 40, f"and again: {status} {answer} in {took:.1f} s")
+        return
+    # Which part of it is it? Its app as somebody opens it, and its server alone.
+    end_ollama()
+    if WINDOWS:
+        subprocess.Popen([server_program().replace("ollama.exe", "ollama app.exe")])
+    else:
+        run("open", "-a", "Ollama")
+    came = wait(ollama_answers, 45)
+    look(came is not None, f"opened by hand it brings a server after {came} s")
+    what_ollama_says()
+    end_ollama()
+    have_ollama()
 
 
 def first_model(app: App) -> None:
-    status, answer, took = app.ask("/api/ollama/start", {}, timeout=150)
-    look(status == 200 and took < 40, f"Ollama starts: {status} {answer} in {took:.1f} s")
-    say(f"      programs: {processes('ollama')}")
     app.get("/api/models/loaded", within=3)
     app.ask("/api/models/pull", {"model": SMALL})
     row = app.follow(SMALL)
@@ -442,7 +535,9 @@ def ollama_dies(app: App) -> None:
         f"      the page is told: {loaded.get('ollama')}, {loaded.get('problem')}, {loaded.get('models')}"
     )
     status, answer, took = app.ask("/api/ollama/start", {}, timeout=150)
-    look(status == 200, f"started again: {status} {answer} in {took:.1f} s")
+    if not look(status == 200, f"started again: {status} {answer} in {took:.1f} s"):
+        what_ollama_says()
+        have_ollama()
     seen = app.chat("Say hello in one word.")
     look(any(k == "delta" for _, k, _ in seen), f"and it answers: {ending(seen)}")
     end_ollama()
@@ -452,6 +547,7 @@ def ollama_dies(app: App) -> None:
         app.loaded().get(SMALL, {}).get("state") == "loaded",
         f"Load starts Ollama by itself, {took} s: {json.dumps(app.loaded())[:300]}",
     )
+    have_ollama()
 
 
 def half_a_model(app: App) -> None:
@@ -612,7 +708,7 @@ def the_end(app: App) -> None:
     look(not inside, f"nothing of ours stays in memory: {inside}")
 
 
-def main() -> None:
+def main(part: str = "") -> None:
     os.environ["DRIVE_WORK"] = str(WORK)
     os.environ["XDG_CONFIG_HOME"] = str(WORK / "config")
     os.environ["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
@@ -624,23 +720,43 @@ def main() -> None:
 
     def step(what) -> None:
         print(f"\n== {what.__name__.replace('_', ' ')} ==", flush=True)
+        if time.monotonic() - BEGAN > LONGEST:
+            look(False, f"no time left for {what.__name__}")
+            return
         try:
             what(app)
         except Exception:
             look(False, f"{what.__name__} broke off:\n{traceback.format_exc()}")
 
-    step(without_ollama)
+    def the_rest() -> None:
+        time.sleep(5)
+        end_ollama()  # the installer's
+        have_ollama()
+        steps = (first_model, in_and_out, stopping, ollama_dies, half_a_model, deleting)
+        for what in (*steps, the_terminal, the_second_engine, the_end):
+            step(what)
+
+    def results() -> None:
+        print(f"\n{len(SURPRISES)} to look at:", *(f"- {s}" for s in SURPRISES), sep="\n")
+        print("\n--- app.log ---")
+        print(app.log.read_text("utf-8", "replace")[-30000:], flush=True)
+
+    def too_long() -> None:
+        look(False, f"not over after {LONGEST / 60 + 5:.0f} minutes, so it ends here")
+        results()
+        os._exit(1)
+
+    last_call = threading.Timer(LONGEST + 300, too_long)
+    last_call.daemon = True
+    last_call.start()
+    if part != "start":
+        step(without_ollama)
     install_ollama()
-    time.sleep(5)
-    end_ollama()
-    for what in (first_model, in_and_out, stopping, ollama_dies, half_a_model, deleting):
-        step(what)
-    step(the_terminal)
-    step(the_second_engine)
-    step(the_end)
-    print(f"\n{len(SURPRISES)} to look at:", *(f"- {s}" for s in SURPRISES), sep="\n")
-    print("\n--- app.log ---")
-    print(app.log.read_text("utf-8", "replace")[-30000:])
+    if part != "rest":
+        step(a_fresh_ollama)
+    if part != "start":
+        the_rest()
+    results()
 
 
 if __name__ == "__main__":
@@ -649,4 +765,4 @@ if __name__ == "__main__":
     else:
         for stream in (sys.stdout, sys.stderr):
             stream.reconfigure(encoding="utf-8", errors="replace")
-        main()
+        main(*sys.argv[1:2])
