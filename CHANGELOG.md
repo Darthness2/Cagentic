@@ -124,6 +124,7 @@ publishes a release.
 
 - **Menus, dialogs and buttons are drawn once.** The "⋮" menus, the model menu and the list behind
   "/" were four designs, and buttons came in three sizes. Dialogs open and close without a flash.
+  After Esc no thick ring stays around the button you had clicked.
 - **The title of a chat makes room for the model's name.** With a long name the two were written on
   top of each other.
 - **Notices stand in the top line** of the chat or the dialog. "Saved" and the rest came up over your

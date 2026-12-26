@@ -765,7 +765,7 @@ async function refreshContextMeter(){
 function closeContextPanel(restoreFocus=false){
   const panel=$('#ctxPanel'), wasOpen=!panel.classList.contains('hidden');
   panel.classList.add('hidden'); $('#tokenStats').setAttribute('aria-expanded','false');
-  if(wasOpen&&restoreFocus) $('#tokenStats').focus();
+  if(wasOpen&&restoreFocus) refocus($('#tokenStats'));
 }
 function toggleContextPanel(){
   const opening=$('#ctxPanel').classList.contains('hidden');
@@ -796,6 +796,12 @@ function _focusableIn(el){
   return [...el.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]')]
     .filter(node=>node.tabIndex>=0&&!node.hidden&&node.getClientRects().length);
 }
+// The ring is for finding your way with the keys. To the browser Esc is one of them, so "Models",
+// opened with a click, had a thick ring around it once its window was closed again.
+let _withKeys=false;
+document.addEventListener('pointerdown',()=>{ _withKeys=false; },true);
+document.addEventListener('keydown',e=>{ if(e.key==='Tab'||e.key.startsWith('Arrow')) _withKeys=true; },true);
+function refocus(el){ el.focus(_withKeys||el===input?{}:{focusVisible:false}); }
 function openDialog(target, initialSelector, returnFocus){
   const modal=typeof target==='string'?$(target):target; if(!modal) return;
   hideCtx(); closeModelMenu(); closeHeaderMenu();
@@ -819,7 +825,7 @@ function closeDialog(target){
   requestAnimationFrame(()=>{
     const under=_visibleDialog(), el=document.activeElement;
     if(el&&el!==document.body&&el.isConnected&&!el.closest('.modal.hidden')) return;
-    if(opener&&opener.isConnected&&opener.getClientRects().length&&(!under||under.contains(opener))) opener.focus();
+    if(opener&&opener.isConnected&&opener.getClientRects().length&&(!under||under.contains(opener))) refocus(opener);
     else if(under) (_focusableIn(under)[0]||under).focus();
     else if(input&&!input.disabled) input.focus();
   });
@@ -3663,7 +3669,7 @@ function hideCtx(restoreFocus=false){
   $('#ctxMenu').classList.add('hidden');
   opener?.setAttribute('aria-expanded','false');
   _ctxChatId=null; _projCtxId=null; _ctxOpener=null;
-  if(restoreFocus&&opener?.isConnected) opener.focus();
+  if(restoreFocus&&opener?.isConnected) refocus(opener);
 }
 document.addEventListener('click',e=>{
   const m=$('#ctxMenu');
@@ -5418,7 +5424,7 @@ $('#mmSearch').addEventListener('keydown',e=>{
   }
 });
 $('#modelMenu').addEventListener('keydown',e=>{
-  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); mm.from.focus(); return; }
+  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); refocus(mm.from); return; }
   // A click on Unload leaves the keyboard on it: a word went nowhere, and the space after it pressed
   // the button again. It looks for a model, and the arrows go through the list.
   if(inUse(e.target,FIELDS)) return;
@@ -5452,7 +5458,7 @@ function closeHeaderMenu(restoreFocus=false){
   const menu=$('#headerMenu'), trigger=$('#headerMenuBtn'); if(!menu||!trigger) return;
   const wasOpen=!menu.classList.contains('hidden');
   menu.classList.add('hidden'); trigger.setAttribute('aria-expanded','false');
-  if(wasOpen&&restoreFocus) requestAnimationFrame(()=>trigger.focus());
+  if(wasOpen&&restoreFocus) requestAnimationFrame(()=>refocus(trigger));
 }
 function toggleHeaderMenu(){
   const menu=$('#headerMenu'), trigger=$('#headerMenuBtn');
@@ -5542,7 +5548,7 @@ function closeNotices(restoreFocus=false){
   const panel=$('#noticePanel'); if(panel.classList.contains('hidden')) return;
   const inside=panel.contains(document.activeElement);
   panel.classList.add('hidden'); $('#noticeBtn').setAttribute('aria-expanded','false');
-  if(inside&&restoreFocus) $('#noticeBtn').focus();
+  if(inside&&restoreFocus) refocus($('#noticeBtn'));
 }
 $('#noticeBtn').addEventListener('click',()=>{ $('#noticePanel').classList.contains('hidden')?openNotices():closeNotices(true); });
 $('#noticeList').addEventListener('click',e=>{
