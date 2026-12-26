@@ -92,6 +92,69 @@ def keyboard_for_prompt() -> contextlib.AbstractContextManager[None]:
     return reader.paused() if reader is not None else contextlib.nullcontext()
 
 
+def _keyboard() -> int | None:
+    """The terminal that keys come from, where there is one whose settings are ours to change."""
+    if os.name == "nt":
+        return None
+    try:
+        fd = sys.stdin.fileno()
+        if not os.isatty(fd):
+            return None
+    except (AttributeError, OSError, ValueError):
+        return None
+    try:
+        # Started with "&", a program that changes its terminal's settings is stopped for it.
+        return fd if os.tcgetpgrp(fd) == os.getpgrp() else None
+    except OSError:
+        return fd  # not the terminal we were started from, so nobody minds
+
+
+@contextlib.contextmanager
+def unseen() -> Iterator[None]:
+    """Keep what is typed off the screen for as long as a line there is drawn over itself.
+
+    The terminal wrote each key behind that line, and every Enter left a copy of the line standing.
+    Nothing typed is lost: it is there for the next prompt. Windows shows a key only when a prompt
+    reads it, and while a turn runs `TypeAhead` shows it.
+    """
+    fd = _keyboard()
+    if fd is None or _running is not None:
+        yield
+        return
+    import termios
+
+    try:
+        before = termios.tcgetattr(fd)
+        without = termios.tcgetattr(fd)
+        without[3] &= ~(termios.ECHO | termios.ECHONL)
+        termios.tcsetattr(fd, termios.TCSANOW, without)
+    except termios.error:
+        yield
+        return
+    try:
+        yield
+    finally:
+        with contextlib.suppress(termios.error):
+            termios.tcsetattr(fd, termios.TCSANOW, before)
+
+
+def forget_typed() -> None:
+    """Drop what was typed before a question could be read: it can't be meant as the answer."""
+    if os.name == "nt":
+        import msvcrt
+
+        if sys.stdin is not None and sys.stdin.isatty():
+            while msvcrt.kbhit():  # type: ignore[attr-defined]
+                msvcrt.getwch()  # type: ignore[attr-defined]
+        return
+    fd = _keyboard()
+    if fd is not None:
+        import termios
+
+        with contextlib.suppress(termios.error):
+            termios.tcflush(fd, termios.TCIFLUSH)
+
+
 class TypeAhead:
     """Background type-ahead line reader + live echo, active only during a turn.
 
