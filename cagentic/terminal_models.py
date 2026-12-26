@@ -23,7 +23,7 @@ import signal
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import requests
@@ -249,6 +249,7 @@ class Offer:
     chosen: str = ""  # why this size, when the name left that open
     cant: str = ""  # why nobody can chat with it
     here: bool = False  # on this computer already, so this only looks for a newer version
+    sizes: dict[str, str] = field(default_factory=dict)  # what to fetch for each size, if it asks
 
     def __str__(self) -> str:
         about = size_text(self.size)
@@ -284,6 +285,16 @@ def _closing_is_ctrl_c() -> Iterator[None]:
 def _best_of(name: str, sizes: list[str], best: str) -> str:
     """Why *best* is asked about, and what else there is: it said "comes in 8 sizes" and not which."""
     return f"{name} comes as {', '.join(filter(None, sizes))}, and {best} suits this computer best"
+
+
+def _yes_or_size(offer: Offer, enter: bool) -> bool | str:
+    """The answer to "gemma4 comes as 12b, 26b, …, download 26b?", where typing "12b" was a no.
+    What to fetch, for another size."""
+    said = ask(f"Download {offer}?", f"{'Y/n' if enter else 'y/N'}, or a size").casefold()
+    size = next((what for name, what in offer.sizes.items() if name.casefold() == said), "")
+    if not size and re.search(r"\d", said):
+        ui.warn(f"It doesn't come as {said}.")
+    return size or said in ("y", "yes") or enter and not said
 
 
 def _tags_of(q: dict) -> set[str]:
@@ -520,10 +531,13 @@ class Engines:
         except ValueError as exc:
             ui.warn(str(exc))
             return ""
-        ready = self._agreed(offer, ask) and self.download(offer.model)
+        agreed = self._agreed(offer, ask)
+        if isinstance(agreed, str):  # another size of it
+            return self.fetch(agreed, ask=False)
+        ready = agreed and self.download(offer.model)
         return offer.model if ready and not offer.cant else ""
 
-    def _agreed(self, offer: Offer, ask: bool) -> bool:
+    def _agreed(self, offer: Offer, ask: bool) -> bool | str:
         if offer.here:
             if offer.chosen:
                 ui.meta(offer.chosen)  # another one may have been meant
@@ -543,7 +557,7 @@ class Engines:
             return _yes("Download it anyway?")
         if offer.chosen:
             ui.meta(offer.chosen)
-            return _yes(f"Download {offer}?", enter=not ask)
+            return _yes_or_size(offer, enter=not ask)
         return not ask or _yes(f"Download {offer} now?")
 
     def _look_up(self, typed: str) -> Offer:
@@ -566,7 +580,7 @@ class Engines:
         row = next((r for r in rows if r["name"] == family.casefold()), None)
         if row is None or size and size not in row["about"]:
             return Offer(name)  # Ollama knows many more
-        chosen = ""
+        chosen, sizes = "", {}
         if not size and row["sizes"]:
             fits = row["fits"]
             # The largest that runs well; else one that runs at all; else the smallest there is.
@@ -575,9 +589,10 @@ class Engines:
             name = f"{family}:{size}"
             if len(row["sizes"]) > 1 and fits[size] != "no":
                 chosen = _best_of(family, row["sizes"], size)
+                sizes = {each: f"{family}:{each}" for each in row["sizes"]}
         cant = EMBEDS if "embedding" in row["caps"] else ""
         fit, why = row["fits"][size], row["fit_notes"][size]
-        return Offer(name, row["about"][size], fit, why, chosen, cant)
+        return Offer(name, row["about"][size], fit, why, chosen, cant, sizes=sizes)
 
     def _on_the_hub(self, name: str, repo: str, tag: str, have: set[str]) -> Offer:
         """The file of a repository that *tag* names, or the one that suits this computer best, by
@@ -615,10 +630,11 @@ class Engines:
             tag = ""
             named = [q for q in quants if q["model"] == info["recommended"]]
         if named:
-            q, chosen = named[0], ""
+            q, chosen, others = named[0], "", {}
             if not tag and len(quants) > 1:
                 chosen = _best_of(title, sizes, q["label"] or q["quant"] or "this one")
-            return Offer(q["model"], q["size"], q["fit"], q["fit_note"], chosen)
+                others = {each: f"{name.removesuffix(':latest')}:{each}" for each in sizes if each}
+            return Offer(q["model"], q["size"], q["fit"], q["fit_note"], chosen, sizes=others)
         if not quants:
             raise ValueError(f"There is nothing in {title} that can be downloaded and run here.")
         if tag:

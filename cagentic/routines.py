@@ -225,6 +225,11 @@ def run_now(routine_id: str) -> dict | None:
     return routine
 
 
+def not_now(routine_id: str) -> None:
+    """Take a "Run now" back that hasn't begun."""
+    _asked.discard(routine_id)
+
+
 def is_asked(routine_id: str) -> bool:
     return routine_id in _asked
 

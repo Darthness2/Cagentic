@@ -186,7 +186,8 @@ def _setup_wizard(cfg: dict, *, named: str | None = None, dry_run: bool = False)
     name = ui.input_prompt("Your name", str(cfg.get("user_name") or "")).strip()
     if name:
         cfg["user_name"] = name
-    roots = ui.input_prompt("Allowed workspace roots (separate with OS path separator)").strip()
+    between = f'Folders the app may work in, with "{os.pathsep}" between them'
+    roots = ui.input_prompt(between).strip()
     if roots:
         config.set_value(cfg, "gateway.workspace_roots", roots.split(os.pathsep))
     # No LAN question any more: network access is plain HTTP until it is
@@ -1213,14 +1214,18 @@ def repl(
     def _choose_model() -> model_choice.Model | None:
         """`/model` alone: the list and the question of a first start, where Enter keeps the model
         in use. It said the name of that one and sent people to `/models`, then back again."""
+        nonlocal shown_models
+        numbers: list[str] = []  # for a "/load 3" below the list, whatever came of the question
         try:
-            return model_choice.choose(cfg, current=_active_spec())
+            return model_choice.choose(cfg, current=_active_spec(), numbers=numbers)
         except model_choice.Unusable as exc:
             ui.warn(str(exc))
             if exc.in_chat:
                 ui.meta(exc.in_chat)
         except (EOFError, KeyboardInterrupt):
             print()
+        finally:
+            shown_models = numbers or shown_models
         return None
 
     def _download_for(name: str) -> model_choice.Model | None:

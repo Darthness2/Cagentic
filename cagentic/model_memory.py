@@ -26,6 +26,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
+from requests.exceptions import SSLError
+
 from .hang_up import Call
 from .ollama_client import (
     ModelLoadError,
@@ -209,6 +211,7 @@ class ModelMemory:
                 return
             op = {"model": model, "state": "loading", "call": Call(), "turn": next(turns)}
             op["since"] = time.monotonic()
+            op["host"] = self._host()
             self._ops[key] = op
             self._cancelled.discard(key)
         threading.Thread(
@@ -398,6 +401,11 @@ class ModelMemory:
                 problem = _not_running(self._host()) if again else self._start_ollama()
                 if problem:
                     raise OllamaUnreachableError(problem) from exc
+            except OllamaError as exc:
+                if why := _refused(self._host(), exc):
+                    text = f"{why} Check the address in Settings > Models."
+                    raise OllamaError(text, retry=False) from exc
+                raise
 
     def _weigh(self, op: dict) -> None:
         """How much there is to load, and into what; nothing when Ollama doesn't say."""
@@ -571,9 +579,10 @@ class ModelMemory:
             answer = self._ollama.last()
             asked, listed = answer.value or ("", None)
             host = self._host()
-            available = listed is not None and asked == host
+            refused = _refused(host, answer.error)
+            available = listed is not None and asked == host and not refused
             # Also when this look is late: Windows needs two seconds to say that nobody is there.
-            off = listed is None and asked == host and answer.error is None
+            off = bool(refused) or listed is None and asked == host and answer.error is None
             slow = not off and (late or answer.error is not None or not available)
             rows = {
                 key: _named(_loaded_row(m), host, str(m.get("digest") or ""))
@@ -593,6 +602,7 @@ class ModelMemory:
                 if op["state"] == "error" and (
                     inside
                     or age > ERROR_TTL
+                    or op.get("host", host) != host  # the address is another one by now
                     or (op.get("code") == "not_running" and available and not slow)
                 ):
                     del self._ops[key]
@@ -635,7 +645,7 @@ class ModelMemory:
             "available": available,
             "ollama": ollama,
             # Why starting it from here is no way out, while it is off; "" when it may be one.
-            "problem": _cannot_start(host) if off else "",
+            "problem": refused or (_cannot_start(host) if off else ""),
             # Apple silicon has one memory for everything, so a "processor share" means nothing.
             "unified": _is_apple_silicon(),
             "total": sum(r["size"] for r in rows.values()),
@@ -647,6 +657,19 @@ def _is_starting(host: str) -> bool:
     from .desktop import ollama_is_starting
 
     return ollama_is_starting(host)
+
+
+def _refused(host: str, error: Exception | None) -> str:
+    """Why nothing gets through to the Ollama at an https address, "" for any other *error*. It
+    was taken for one that hangs, and the app's advice was to quit it and start it again."""
+    if not isinstance(error and error.__cause__, SSLError) or host not in str(error):
+        return ""
+    why = (
+        "this computer doesn't trust its certificate. An address with http:// needs none."
+        if "certificate" in str(error)
+        else "it takes no secure connection. Its address has to start with http://."
+    )
+    return f"Ollama can't be reached at {host}, because {why}"
 
 
 def _cannot_start(host: str) -> str:

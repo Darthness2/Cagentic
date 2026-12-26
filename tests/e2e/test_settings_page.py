@@ -1279,10 +1279,13 @@ def test_a_saved_address_says_at_once_whether_ollama_is_there(gw, pg, monkeypatc
     monkeypatch.setattr(desktop, "ollama_is_missing", lambda _host: False)
     monkeypatch.setattr(desktop, "_can_start", lambda _host: True)
     pg.evaluate("openSettings('models')")
+    row = pg.locator("[data-provider=ollama]")
+    # The page has looked before those two lines: "Not installed" could still come in below.
+    pg.evaluate("memPoll()")
+    sync_api.expect(row.locator(".st-provider-state")).to_have_text("Not running")
     pg.evaluate("""() => { window.said = [];
       const at = document.querySelector('[data-provider=ollama] .st-provider-state');
       new MutationObserver(() => said.push(at.textContent)).observe(at, {childList: true}); }""")
-    row = pg.locator("[data-provider=ollama]")
     with SmallOllama() as there:
         for typed, states in (
             ("127.0.0.1:9", ["Checking\u2026", "Not running"]),

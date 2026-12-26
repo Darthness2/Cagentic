@@ -14,6 +14,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import requests
@@ -598,6 +599,40 @@ def test_starting_ollama_is_only_offered_where_it_can_help(monkeypatch, host, co
     fake.up = False
     said = memory.status()["problem"]
     assert said.startswith(problem) and bool(said) == bool(problem)
+
+
+@pytest.mark.parametrize(
+    "error, why",
+    [
+        ("certificate verify failed", "this computer doesn't trust its certificate."),
+        ("wrong version number", "it takes no secure connection."),
+    ],
+)
+def test_an_https_address_that_is_refused_is_not_an_ollama_that_hangs(error, why) -> None:
+    # "Ollama is open but has stopped answering. If it stays like this, quit it and start it
+    # again" stood at the top, "Not answering" in Settings. Only a reply gave the reason.
+    fake = FakeOllama()
+    fake.host = "https://ollama.example:11434"
+
+    def refused(*_args, **_kwargs) -> Any:
+        exc = requests.exceptions.SSLError(error)
+        raise ollama_client._no_connection(fake.host, exc) from exc
+
+    fake.loaded_models = fake.load = refused
+    status = ModelMemory(lambda: fake).status()
+    assert (status["ollama"], status["available"]) == ("stopped", False)
+    said = f"Ollama can't be reached at {fake.host}, because {why}"
+    assert status["problem"].startswith(said) and "http://" in status["problem"]
+
+    memory = ModelMemory(lambda: fake)
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "error"})
+    # The page has the button for that by these words.
+    error = memory.status()["models"][0]["error"]
+    assert error.startswith(said) and error.endswith("Check the address in Settings > Models.")
+    fake.host = "http://ollama.example:11434"  # corrected
+    del fake.loaded_models
+    assert _states(memory) == {}
 
 
 def test_no_ollama_is_only_said_while_there_is_none() -> None:

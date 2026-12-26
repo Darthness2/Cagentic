@@ -1058,6 +1058,28 @@ def test_the_toolbars_hints_give_way_to_where_you_are():
     assert "@ files" in _toolbar_text(context, 110)
 
 
+def test_the_toolbar_cuts_no_name_that_has_room():
+    """ "Qwen3 0.6B (Q4_K_M, uns… · …Documents/projects/cagentic" stood in 120 columns, and in 80
+    the folder ended before its own name."""
+    model = "Qwen3 0.6B (Q4_K_M, unsloth)"
+    context = {
+        "model": model,
+        "workspace": "/home/me/Documents/projects/cagentic",
+        "mode": "act",
+        "approval": "ask changes",
+        "tools": "tools off",
+    }
+    for columns in (76, 80, 100, 120, 160):
+        toolbar = _toolbar_text(context, columns)
+        assert f"· {model} ·" in toolbar and "/cagentic  |  " in toolbar, columns
+        assert len(toolbar) <= columns
+    assert "/home/me/Documents/projects/cagentic" in _toolbar_text(context, 120)
+    # Too narrow for both: the folder stays, as a whole.
+    assert _toolbar_text(context, 60) == " act · ask changes · …/cagentic  |  / commands · @ files "
+    # A short model still has its place there.
+    assert "· SmolLM2 135M ·" in _toolbar_text({**context, "model": "SmolLM2 135M"}, 60)
+
+
 def test_repl_toolbar_context_tracks_live_workspace_and_mode(tmp_path, monkeypatch):
     agent = _agent(tmp_path, monkeypatch)
     workspace = tmp_path / "next workspace"

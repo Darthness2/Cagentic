@@ -6699,7 +6699,7 @@ function stRenderProviders(){
         :on?count.replace(' ',' chat '):mem.available?'No models yet':mem.ollama==='starting'?'Starting…':mem.ollama==='slow'?'Not answering':'Checking…';
       if(label==='Checking…') on=false;
       card.querySelector('.st-provider-kind').textContent=p.elsewhere?'On another computer':'On this computer';
-      const host=$('#setOllamaHost'), says=refused||(off&&far&&!_stTyped.has(host.id)?(p.host||'').replace(/^https?:\/\//,'')+' doesn’t answer. Ollama has to run there, with “Expose Ollama to the network” turned on in its settings.':'');
+      const host=$('#setOllamaHost'), says=refused||(off&&far&&!_stTyped.has(host.id)?/, because /.test(mem.problem)?mem.problem:(p.host||'').replace(/^https?:\/\//,'')+' doesn’t answer. Ollama has to run there, with “Expose Ollama to the network” turned on in its settings.':'');
       if(wrong.textContent!==says) wrong.textContent=says;
       refused?host.setAttribute('aria-invalid','true'):host.removeAttribute('aria-invalid');
       keep(host,p.host);

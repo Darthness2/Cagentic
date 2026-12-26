@@ -3156,13 +3156,18 @@ class QueryEngine:
         return _Reply(message, usage, end=end)
 
     def _stream_reply(self, source: _StreamGen) -> Generator[Message, None, _Reply]:
+        from .providers import sent_to
+
         final: dict | None = None
+        # A model on this computer reads the whole chat before its first word, minutes for a long
+        # one; as the app says it (`waitHint` in app.js). It was called "prompt-eval" here.
+        here = not sent_to(str(self.state.active_model_spec or self.model))
+        long_wait = "reading the whole chat" if here else "still thinking"
         spinner = ui.Spinner(
             "thinking",
             escalations=[
-                (10.0, "thinking · prompt-eval"),
-                (30.0, "still thinking · check VRAM in /diag"),
-                (60.0, "still thinking · Ctrl+C to abort"),
+                (10.0, long_wait),
+                (60.0, f"{long_wait} · Ctrl+C stops it"),
             ],
             # A helper's stood over the reply of its chat, and over the prompt after that.
             shown=not self.state.unattended,

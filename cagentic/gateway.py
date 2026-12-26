@@ -3484,7 +3484,9 @@ class Gateway:
                 self._routine_call = call
                 try:
                     if self._runs_here(worker):
-                        if not self._routine_may_load(self._routine_id, spec):
+                        # "Run now" is the person's own word, as a message to that model is.
+                        asked = routine.get("asked")
+                        if not asked and not self._routine_may_load(self._routine_id, spec):
                             return None
                         self._bring_in_model(worker, lambda *_: None, call)
                     if not call.ended:
@@ -3501,8 +3503,12 @@ class Gateway:
                             web=web,
                             stop_asked=self._routine_stop.is_set,
                         )
-                except Exception:
+                except Exception as exc:
                     if not call.ended:
+                        gone = getattr(exc, "code", "") == "not_installed"
+                        # That reason has the exact name, which is what a terminal needs typed.
+                        if gone and (why := self._why_not(spec)):
+                            raise routine_agent.RoutineFailed(why, "not_installed") from exc
                         raise
             if run is None or (call.ended and not run.actions):
                 if self._routine_stop.is_set():
@@ -3585,7 +3591,9 @@ class Gateway:
         if running:
             state = "Running now…"
         elif routines.is_asked(rid):
-            state = "Starting…"
+            # Models on this computer answer one after the other.
+            waits = self._model_in_use() and _parse_model(self._model_spec)[0] not in CLOUD
+            state = "It starts when the reply is done." if waits else "Starting…"
         elif failing:
             state = f"It couldn't run yet, and is tried again in a few minutes. {failing[2]}"
         elif routines.is_due(routine):
@@ -3628,6 +3636,7 @@ class Gateway:
         elif action in ("on", "off"):
             found = routines.update_routine(item, enabled=action == "on")
         elif action in ("stop", "delete"):
+            routines.not_now(item)
             if self._routine_id == item:
                 self._routine_stop.set()
                 self._routine_call.hang_up()
