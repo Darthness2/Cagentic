@@ -222,6 +222,24 @@ def test_the_cli_link_starts_the_cli_not_the_window(tmp_path):
     assert entry.is_cli(r"C:\Program Files\Cagentic\cagentic.com")
 
 
+def test_a_new_mac_has_no_python(monkeypatch):
+    """Its python3 opens a window that offers Apple's developer tools, for every script tried."""
+    from cagentic import processes, tools
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    apples, folders = "/usr/bin/python3", set()
+    monkeypatch.setattr(tools.os.path, "isdir", lambda path: path in folders)
+    monkeypatch.setattr(processes, "program", lambda name: apples)
+    assert tools.python_here() == ""
+    assert "no Python on this Mac" in tools.shell_description()
+    folders.add("/Library/Developer/CommandLineTools")
+    assert tools.python_here() == "python3"
+    assert "Python" not in tools.shell_description()
+    folders.clear()
+    monkeypatch.setattr(processes, "program", lambda name: "/opt/homebrew/bin/python3")
+    assert tools.python_here() == "python3"
+
+
 def test_what_macos_keeps_back_is_said_with_where_to_allow_it(tmp_path, monkeypatch):
     """After one "Don't Allow" macOS never asks again, and the app spoke of a file open in Word."""
     from cagentic import tools

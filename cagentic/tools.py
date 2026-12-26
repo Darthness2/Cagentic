@@ -3372,13 +3372,17 @@ _INSTEAD = {
 
 
 def python_here() -> str:
-    """The command that starts Python on this PC, "" when there is none.
+    """The command that starts Python on this computer, "" when there is none.
 
     Its installer leaves `python` off the PATH unless asked, and Windows has links of that name to
     its own Store. So the `python script.py` that every model writes failed on a PC with Python.
     """
     from . import processes
 
+    if sys.platform == "darwin" and processes.program("python3") in (None, "/usr/bin/python3"):
+        # Apple's own opens a window that offers the developer tools, as long as they aren't there.
+        its = ("/Library/Developer/CommandLineTools", "/Applications/Xcode.app")
+        return "python3" if any(map(os.path.isdir, its)) else ""
     if os.name != "nt":
         return "python3"
     found = processes.program("python")
@@ -3455,6 +3459,8 @@ def shell_description(config: object = None, commands: bool = True) -> str:
         return system
     if not windows:
         text = f"{system}. run_bash is sh."
+        if not python_here():
+            text += " There is no Python on this Mac."
     elif windows_posix_shell():
         text = "Windows. run_bash is Git Bash: Unix commands, paths like /c/Users."
     else:
