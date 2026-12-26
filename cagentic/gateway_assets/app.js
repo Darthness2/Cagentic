@@ -9042,7 +9042,7 @@ function mbPaintPulls(){
     :failed?is(failed)+(failed.warning?' can’t run here':' wasn’t downloaded'):trying?is(trying)+': '+trying.status:ready?is(ready)+' is ready to use':'';
   const text=one&&running.length&&pct?one+' \u00b7 '+pct:one, badge=$('#sidebarPullBadge'), strip=$('#mmPulls');
   // One number for two of them goes backwards, with the second one's start and with the first one's end.
-  const short=running.length>1?running.length+' downloads':running.length?pct||'\u2026':failed?(failed.warning?'Can’t run':'Failed'):trying?'100%':ready?'Ready':'';
+  const short=running.length>1?running.length+' downloads':running.length?pct||'\u2026':failed?(failed.warning?'Can’t run':'Failed'):trying?'Checking':ready?'Downloaded':'';
   badge.classList.toggle('hidden',!short); if(badge.textContent!==short) badge.textContent=short;
   if(state.settings&&!state.settings.model) paintModelState();
   $('#sidebarModelsBtn').title=text;

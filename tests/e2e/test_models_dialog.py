@@ -1571,7 +1571,11 @@ def test_a_model_that_is_only_tried_out_is_no_download_any_more(dialog: Dialog) 
     assert page.inner_text("#mmPulls") == "Downloading Qwen3 8B · 25%"
     dialog.says[PULLS] = {"pulls": [here]}
     page.wait_for_selector(f"#mmPulls:has-text('Gemma 3 4B: {trying}')")
-    assert page.inner_text("#sidebarPullBadge") == "100%"
+    # "100%" stood there for the minutes this takes, and "Ready" after it: what is ready?
+    assert page.inner_text("#sidebarPullBadge") == "Checking"
+    dialog.says[PULLS] = {"pulls": [{**here, "state": "done", "status": "Ready to use"}]}
+    page.wait_for_selector("#mmPulls:has-text('Gemma 3 4B is ready to use')")
+    assert page.inner_text("#sidebarPullBadge") == "Downloaded"
     # From its first moment on, a small model is so many of its MB, not "0 GB of 523 MB".
     small = pull("qwen3:0.6b", total=523_000_000, status="Downloading…")
     dialog.says[PULLS] = {"pulls": [small]}
