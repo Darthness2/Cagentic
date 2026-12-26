@@ -277,12 +277,19 @@ def describe_request_error(exc: Exception, url: str) -> str:
             for sign in ("name or service not known", "nodename nor servname", "nameresolution")
         ):
             return f"ERROR: can't reach {host or url}. Is this computer online?"
-        if "connection refused" in lowered:
+        if "connection refused" in lowered or _was_refused(exc):
             return f"ERROR: {host or url} refused the connection."
         return f"ERROR: can't reach {host or url}. It may be down, or this computer is offline."
     # Anything else: one line of the underlying message, never the traceback.
     first = text.splitlines()[0] if text else exc.__class__.__name__
     return f"ERROR: fetch failed for {host or url}: {_one_line(first)}"
+
+
+def _was_refused(exc: BaseException | None) -> bool:
+    """By what lies under it: Windows puts it in words of its own, in the person's language."""
+    while exc is not None and not isinstance(exc, ConnectionRefusedError):
+        exc = exc.__cause__ or exc.__context__
+    return exc is not None
 
 
 def _one_line(text: str, limit: int = 200) -> str:

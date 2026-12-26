@@ -84,6 +84,15 @@ class TestRequestErrorMessages(unittest.TestCase):
             self.assertIn(expected, out, type(exc).__name__)
             self.assertEqual(len(out.splitlines()), 1, type(exc).__name__)
 
+    def test_a_refused_connection_is_known_in_every_language(self) -> None:
+        # Windows says it in its own, so there it was "may be down, or this computer is offline".
+        said = "Hedef makine etkin olarak reddettiğinden bağlantı kurulamadı"
+        with mock.patch("socket.socket.connect", side_effect=ConnectionRefusedError(10061, said)):
+            with self.assertRaises(self.requests.exceptions.ConnectionError) as caught:
+                self.requests.get("http://127.0.0.1:9/a", timeout=5)
+        out = self.describe(caught.exception, "http://127.0.0.1:9/a")
+        self.assertEqual(out, "ERROR: 127.0.0.1 refused the connection.")
+
     def test_unknown_error_is_still_one_bounded_line(self) -> None:
         exc = self.requests.exceptions.RequestException("boom\n" + "x" * 5000)
         out = self.describe(exc, "https://example.test/a")
