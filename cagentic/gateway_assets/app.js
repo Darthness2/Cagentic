@@ -1971,8 +1971,10 @@ async function reconcileCurrent(message){
 // Regenerate used to throw the old reply away, and the best of three is not always the last.
 // row._versions says for each of the two which one this is and where its arrows lead.
 function replyTo(row){
+  // Not the row of what a helper brought later: after a reload the arrows stood there, and before it
+  // under the reply.
   let last=null;
-  for(let el=row.nextElementSibling;el&&!el.matches('.msg-row.user');el=el.nextElementSibling) if(el.matches('.msg-row.assistant')) last=el;
+  for(let el=row.nextElementSibling;el&&!el.matches('.msg-row.user');el=el.nextElementSibling) if(el.matches('.msg-row.assistant')&&!(last&&el.matches('.apart'))) last=el;
   return last;
 }
 function drawVersions(row){
