@@ -8127,7 +8127,8 @@ function openModels(tab,go){
   closeHeaderMenu(); closeModelMenu();
   if(!mbIsOpen()) mb.query.installed=''; // a filter from last time looked like missing models
   openDialog('#modelsModal','#mbSearch');
-  mbSelectTab(tab||mb.tab,{focus:false,go});
+  // With the keyboard: a line ago the search box was still hidden if "For this PC" was open last.
+  mbSelectTab(tab||mb.tab,{go});
   if(mb.tab==='recommended') requestAnimationFrame(()=>$('#mbTabRec').focus());
   mbRefreshInstalled();
   mbPoll(); memPoll();
