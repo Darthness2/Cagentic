@@ -67,26 +67,29 @@ function keepLook(key,value){
   }catch(e){}
 }
 let prefs={...PREF_DEFAULTS};
-try{
-  const saved=JSON.parse(localStorage.getItem('cagentic_prefs')||'{}');
-  for(const k of Object.keys(PREF_DEFAULTS)) if(typeof saved[k]===typeof PREF_DEFAULTS[k]) prefs[k]=saved[k];
-}catch(e){}
+function readPrefs(){
+  try{
+    const saved=JSON.parse(localStorage.getItem('cagentic_prefs')||'{}');
+    for(const k of Object.keys(PREF_DEFAULTS)) if(typeof saved[k]===typeof PREF_DEFAULTS[k]) prefs[k]=saved[k];
+  }catch(e){}
+}
+readPrefs();
+// A second tab kept the looks it had come up with, and its next change put them back for both.
+window.addEventListener('storage',e=>{
+  if(e.key==='cagentic_prefs'){ readPrefs(); applyPrefs(); syncHint(); }
+  else if(e.key==='cagentic_theme'&&THEMES.includes(e.newValue)) applyTheme(e.newValue);
+});
 function applyPrefs(){
   const d=document.documentElement.dataset;
   d.text=prefs.textSize; d.width=prefs.width; d.density=prefs.density;
   d.codewrap=prefs.codeWrap?'on':'off'; d.stats=prefs.showStats?'on':'off';
   d.motion=prefs.reduceMotion?'reduce':'auto'; d.starters=prefs.starters?'on':'off';
-  const hint=document.getElementById('hintText');
-  if(hint){
-    const mod=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'')?'\u2318':'Ctrl';
-    hint.textContent=prefs.sendKey==='mod'?mod+'+Enter to send \u2022 Enter for a new line':'Enter to send \u2022 Shift+Enter for a new line';
-  }
 }
 function setPref(key,value){
   if(!(key in PREF_DEFAULTS)) return;
   prefs[key]=value;
   keepLook('cagentic_prefs',JSON.stringify(prefs));
-  applyPrefs(); fitCards(true);
+  applyPrefs(); syncHint(); fitCards(true);
 }
 applyPrefs();
 
@@ -7086,6 +7089,7 @@ $('#setModel').addEventListener('change',async e=>{
 $('#setTemp').addEventListener('input',e=>{ $('#tempVal').textContent=(+e.target.value).toFixed(2); });
 $('#setTemp').addEventListener('change',e=>saveSetting({temperature:parseFloat(e.target.value)}));
 $('#setGwPort').addEventListener('change',e=>{
+  if(!e.target.value&&!e.target.validity.badInput) e.target.value=e.target.placeholder;   // emptied: the usual one
   const port=parseInt(e.target.value,10);
   // Say it under the field and leave what was typed, so it can be corrected.
   // It used to appear in the dialog's header while the field silently reverted.

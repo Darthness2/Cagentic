@@ -437,6 +437,22 @@ def test_a_question_hands_the_keyboard_back_to_settings(gw, pg):
     until(lambda: not pg.is_visible("#stTab-devices"))
 
 
+def test_a_look_chosen_in_one_tab_counts_in_the_other(gw, pg):
+    # The other tab kept its own, and the next change there put the first one back for both.
+    browser = pg.context.browser.new_context()
+    one, two = browser.new_page(), browser.new_page()
+    for tab in (one, two):
+        tab.goto(pg.url)
+        until(lambda tab=tab: tab.evaluate("state.bootReady"))
+    look = "[document.documentElement.dataset.theme, document.documentElement.dataset.text]"
+    one.evaluate("applyTheme('light'); setPref('textSize','large')")
+    until(lambda: two.evaluate(look) == ["light", "large"])
+    two.evaluate("setPref('codeWrap',true)")
+    one.reload()
+    assert one.evaluate(look) == ["light", "large"]
+    browser.close()
+
+
 def test_the_look_stays_when_the_app_comes_up_on_another_port(gw, pg):
     # A browser keeps localStorage per port: after "Port" was changed, or when another program had
     # it, theme, text size and voice were back to how they came.
@@ -1074,6 +1090,13 @@ def test_a_number_in_tuning_changes_only_by_what_is_typed(gw, pg):
     pg.mouse.wheel(0, 60)
     pg.wait_for_timeout(100)
     assert port.input_value() == was
+    port.fill("9000")
+    port.press("Tab")
+    until(lambda: gw.config["gateway"]["port"] == 9000)
+    port.fill("")  # it said "Enter a port number", with the usual one written in the empty box
+    port.press("Tab")
+    until(lambda: gw.config["gateway"]["port"] == 8700)
+    assert port.input_value() == "8700"
 
 
 def test_a_comma_is_a_decimal_point_in_tuning(gw, pg):
