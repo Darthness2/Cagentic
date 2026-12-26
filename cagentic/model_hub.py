@@ -2792,7 +2792,10 @@ class PullManager:
         with self._lock:
             current = self._pulls.get(run.key)
             if current and current["state"] == "running":
-                self._runs[run.key].nudge.set()  # it may be waiting for its next try: now, then
+                running = self._runs[run.key]
+                running.nudge.set()  # it may be waiting for its next try: now, then
+                if self._row(run.key)["stalled"] >= self.QUIET and not running.finishing:
+                    running.call.hang_up()  # or sit on a line that is dead: a new one, then
                 return self._row(run.key)
             self._pulls[run.key] = self._entry(run.model, label)
             earlier = self._runs.get(run.key)
