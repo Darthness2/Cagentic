@@ -363,6 +363,28 @@ def test_stop_never_sends_the_waiting_message(page):
     assert rows(page) == ["hello", "re: hello", "quiet"]
 
 
+def test_a_waiting_message_that_comes_back_brings_the_keyboard_along(page):
+    # Esc put it back in the box, and the keyboard stayed on what had been clicked last: Enter
+    # folded the model's thoughts again instead of sending it.
+    say(page, "hello")
+    clicked = "document.querySelector('.msg-row button').focus()"
+    start(page, "quiet")
+    say(page, "waiting", wait=False)
+    page.evaluate(clicked)
+    page.keyboard.press("Escape")
+    assert until(lambda: page.input_value("#input") == "waiting")
+    assert page.evaluate("document.activeElement.id") == "input"
+
+    # Not from under somebody who types somewhere else.
+    page.fill("#input", "")
+    start(page, "quiet")
+    say(page, "waiting", wait=False)
+    page.click("#modelSwitch")
+    page.evaluate("abortGeneration()")
+    assert until(lambda: page.input_value("#input") == "waiting")
+    assert page.evaluate("document.activeElement.id") == "mmSearch"
+
+
 # -- attachments, long messages and double clicks ----------------------------------
 
 

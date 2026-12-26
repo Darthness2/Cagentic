@@ -1583,6 +1583,31 @@ def test_a_model_that_is_only_tried_out_is_no_download_any_more(dialog: Dialog) 
     page.wait_for_selector("#mbDownloads .mb-dl-meta:has-text('0 of 523 MB')")
 
 
+def test_no_notice_about_a_model_that_the_header_is_at_work_with(dialog: Dialog) -> None:
+    """Chosen while it was tried out, the model was "ready" in a notice right beside "Loading 14s".
+    And ready is what a model in memory is; this one is downloaded."""
+    page, note = dialog.page, dialog.page.locator("#appToast.show")
+    mine, other = "gemma3:4b", "qwen3:8b"
+    dialog.says[INSTALLED] = {"available": True, "models": [model(mine), model(other)]}
+    dialog.says[LOADED] = {
+        **{"available": True, "ollama": "running", "big": False},
+        "models": [{"name": mine, "state": "loading", "since": 14, "waits_for": ""}],
+    }
+    dialog.choose(mine)
+    page.evaluate("memPoll()")
+    dialog.until(lambda: "Loading" in page.inner_text("#msState"), "the header to say so")
+    dialog.says[PULLS] = {"pulls": [pull(mine), pull(other)]}
+    page.evaluate("mbPoll()")
+    dialog.until(lambda: page.evaluate("mb.pulls.length") == 2, "the downloads")
+    dialog.says[PULLS] = {"pulls": [pull(mine, "done"), pull(other)]}
+    dialog.until(lambda: page.evaluate("mb.pulls[0].state") == "done", "the first one")
+    page.wait_for_timeout(400)
+    assert note.count() == 0
+    dialog.says[PULLS] = {"pulls": [pull(mine, "done"), pull(other, "done")]}
+    sync_api.expect(note).to_contain_text("Qwen3 8B is downloaded.")
+    assert note.get_by_role("button", name="Use it").is_visible()
+
+
 def test_a_download_that_cagentic_was_closed_on_is_told_when_it_opens(dialog: Dialog) -> None:
     """Somebody lets it run over night, and Windows restarts for an update. The only word about it
     was in the Models window, which nobody opens to look for one."""

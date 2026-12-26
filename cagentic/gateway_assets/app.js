@@ -8992,8 +8992,10 @@ async function mbEnded(p){
   mb.settling.delete(mbKey(p.model)); mbRenderDownloads(); mbRerender();
   if(p.warning){ if(!mbIsOpen()) toast(name+' is downloaded, but can’t run here.',true,look); return; }
   if(!state.settings.model) await takeModel(mbOwnName(p.model)); // nobody else to answer
-  if(mbKey(state.settings.model)===mbKey(p.model)){ if(!waited||mbIsOpen()) mbToast(name+' is ready.'); }
-  else if(!mbIsOpen()) toast(name+' is ready.',false,{label:'Use it',run:()=>takeModel(mbOwnName(p.model))});
+  // Chosen while it was tried out: "is ready" stood beside "Loading 14s" in the header.
+  const inUse=/^(?:loading|loaded)$/.test(modelState(state.settings.model).kind);
+  if(mbKey(state.settings.model)===mbKey(p.model)){ if((!waited||mbIsOpen())&&!inUse) mbToast(name+' is downloaded.'); }
+  else if(!mbIsOpen()) toast(name+' is downloaded.',false,{label:'Use it',run:()=>takeModel(mbOwnName(p.model))});
 }
 function mbPercent(p){ return p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0; }
 function mbLeft(seconds){
