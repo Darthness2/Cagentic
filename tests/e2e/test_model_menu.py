@@ -254,6 +254,21 @@ def test_the_new_name_never_stands_beside_the_old_models_state(gw, pg, ollama) -
     assert LLAMA in ollama.inside
 
 
+def test_typing_right_after_a_choice_leaves_the_model_before_it_out_of_memory(gw, pg, ollama) -> None:
+    # The first letter loads the model that answers. While the gateway took the choice, that was still
+    # the one before: 36 GB came in from the disk, and the model just chosen waited for them.
+    asked: list[str] = []
+    pg.on("request", lambda r: asked.append(r.post_data) if r.url.endswith("/load") else None)
+    slowly(pg, "**/api/model", 0.6)
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    pg.keyboard.type("Hello there", delay=20)
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+    assert pg.input_value("#input") == "Hello there"
+    assert QWEN not in ollama.inside and LLAMA in ollama.inside
+    assert len(asked) == 1 and LLAMA in asked[0]
+
+
 def test_the_header_and_the_chat_count_the_same_seconds(gw, pg, ollama) -> None:
     # One load, two clocks: "Loading 7s" at the top and "8s" beside the message that waited for it.
     ollama.loading = 3.5

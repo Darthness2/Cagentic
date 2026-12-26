@@ -4949,7 +4949,9 @@ async function chooseModel(spec){
 let _warmed='';
 function warmModel(){
   const spec=state.settings.model, text=input.value.trim();
-  if(!spec||!text||text.startsWith('/')||state.busy||_warmed===spec||!/^(idle|starting)$/.test(modelState(spec).kind)||!mem.known) return;
+  // Not while another one is being chosen: whoever typed right after the click loaded the model they had
+  // just left, and the one they wanted had to wait until that was in memory.
+  if(mm.switching||!spec||!text||text.startsWith('/')||state.busy||_warmed===spec||!/^(idle|starting)$/.test(modelState(spec).kind)||!mem.known) return;
   _warmed=spec; loadModel(spec);
 }
 // Choosing a model means wanting to use it, so it goes into memory at once and the first message
