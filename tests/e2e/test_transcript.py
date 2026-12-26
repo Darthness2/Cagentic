@@ -739,6 +739,35 @@ def test_a_file_a_reply_wrote_stands_at_its_end(app, page, monkeypatch) -> None:
     page.wait_for_selector("#appToast.show:has-text('new.txt isn’t there any more.')")
 
 
+def test_a_change_to_a_file_is_undone_where_it_is_shown(app, page) -> None:
+    """The terminal had an /undo, and the app nothing."""
+    say(page, "twice")
+    finish(page)
+    work = app[0].agent.state.workspace
+
+    def shown() -> list[list[str]]:
+        parts = page.locator(".tool-activity > summary, .tool-line"), page.locator(".made-name")
+        return [part.all_text_contents() for part in parts]
+
+    page.click(".tool-activity > summary")
+    for line in page.locator("button.tool-line").all():
+        line.click()
+    undo = page.get_by_role("button", name="Undo", exact=True)
+    assert undo.count() == 2
+    undo.nth(0).click()
+    page.wait_for_selector("#appToast.show:has-text('a.txt is deleted again')")
+    assert undo.count() == 1 and not (work / "a.txt").exists() and (work / "b.txt").exists()
+    (work / "b.txt").write_text("mine")
+    undo.click()
+    page.wait_for_selector("#appToast.show:has-text('b.txt changed after Cagentic')")
+    assert (work / "b.txt").read_text() == "mine"
+    live = shown()
+    assert live[0][1:] == ["Wrotea.txt1 line added, undone", "Wroteb.txt1 line added"]
+    assert live[1] == ["b.txt"]
+    reloaded(page)
+    assert shown() == live
+
+
 def test_the_dot_stays_at_the_end_of_the_text_in_a_chat_that_has_scrolled(app, page) -> None:
     """It was laid out against the window and not the message, so it hung in the empty space below
     the reply, as far down as the chat had scrolled."""

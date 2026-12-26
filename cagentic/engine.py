@@ -1791,6 +1791,7 @@ class StreamingToolExecutor:
                 "ctx_root": str(ctx.root),
                 "images": images,
                 "undo": getattr(ctx, "undo", None),
+                "edit": getattr(ctx, "edit", ""),
             },
             task_id=tid,
         )
@@ -3385,6 +3386,8 @@ class QueryEngine:
                     msg["images"] = images
                 if d.get("undo"):
                     msg["_undo"] = d["undo"]
+                if d.get("edit"):
+                    msg["_edit"] = d["edit"]
                 self.messages.append(msg)
                 self._record_transcript("tool", result, name=name)
                 # Told after it is written down: whoever is listening may be gone, and the work of

@@ -453,6 +453,10 @@ their edit counts, and `/rewind <n>` undoes turn n **and everything after it** â
 files *and* conversation, so the model's history matches what's on disk again.
 It refuses if you've edited a file yourself since Cagentic wrote it.
 
+In the app, open the step that changed a file and click **Undo** above the change.
+The newest change of a file goes first, a file you have edited since is left as it
+is, and the model is told. Undo is there until you quit Cagentic.
+
 ### Personal OS in chat
 
 The gateway is a chat surface, not a dashboard â€” there are no separate

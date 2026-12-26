@@ -41,7 +41,7 @@ import threading
 import time
 import unicodedata
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
@@ -137,7 +137,7 @@ from .services.compact import (
 from .state import ChatState
 from .token_count import count_messages
 from .tool_labels import FOLDED_GROUPS, GROUP_LABELS
-from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups, widget_call
+from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups, revert_edits, widget_call
 from .workspaces import WorkspaceError, WorkspacePolicy, in_words
 
 if TYPE_CHECKING:
@@ -779,7 +779,9 @@ def _attachments(text: str, uploads: dict) -> list[dict]:
     return found
 
 
-def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> list[dict]:
+def _tool_details(
+    tool_calls: list[dict], messages: list[dict], start: int, edits: Collection[str] = ()
+) -> list[dict]:
     """Pair an assistant message's stored tool_calls with the result
     messages recorded right after it, in call order.
 
@@ -788,24 +790,25 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
     one {name, summary, ok, first_line} dict per call; ok is None when no
     result was found (e.g. the turn was aborted mid-call). A call the loop
     guard dropped is left out: it never ran, and the live page never showed it.
-    One that Stop came before did stand there, and it says so.
+    One that Stop came before did stand there, and it says so. *edits* are the
+    changes to files that can still be undone.
     """
     from . import tool_labels
     from .engine import _summarize_args
     from .tools import canonical_name, tidy_arguments
 
-    # Tool name, result text, whether it ran, and what it did to a memory or a skill.
-    results: list[tuple[str, str, bool, dict | None]] = []
+    # Tool name, result text, whether it ran, and what it did to a memory or a skill, or a file.
+    results: list[tuple[str, str, bool, dict | None, str]] = []
     for m in messages[start : start + len(tool_calls) * 2]:
         role = m.get("role")
         content = m.get("content") or ""
         ran = not m.get("_unrun") or content.endswith(steps.STOPPED)
         if role == "tool":
-            results.append((m.get("name", "?"), content, ran, m.get("_undo")))
+            results.append((m.get("name", "?"), content, ran, m.get("_undo"), m.get("_edit", "")))
         elif role == "user" and content.startswith("Tool result for "):
             header, _, rest = content.partition("\n")
             called = header[len("Tool result for ") :].rstrip(":")
-            results.append((called, rest, ran, m.get("_undo")))
+            results.append((called, rest, ran, m.get("_undo"), m.get("_edit", "")))
         elif role == "system":
             continue  # loop-steering notes interleave with results
         else:
@@ -823,15 +826,15 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
                 args = {}
         ok = None
         first_line = result = ""
-        ran, undo = True, None
-        for j, (rname, result, ran, undo) in enumerate(results):
+        ran, undo, edit = True, None, ""
+        for j, (rname, result, ran, undo, edit) in enumerate(results):
             if rname == name:
                 ok = not result.startswith("ERROR")
                 first_line = result.splitlines()[0][:300] if result else ""
                 results.pop(j)
                 break
         else:
-            undo = None
+            undo, edit = None, ""
         if ok is not None and not ran:
             continue
         # Under the names the live row had: "Ran command" for a call to `bash` too, and the file
@@ -850,6 +853,8 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
         if undo:
             # False once the memory or the skill has been changed again since.
             detail["undo"] = undo if _learn.kept_by(undo).still_holds(undo) else False
+        if edit in edits:
+            detail["edit"] = edit
         # What these two put on the page besides their row. The stream sends it as an event of
         # its own; a chat opened again has only the call to rebuild it from.
         if name == "show_widget" and ok and first_line.startswith("OK: displayed"):
@@ -2594,6 +2599,8 @@ class Gateway:
         visible_users = _visible_user_indices(messages)
         summarised = summarised_turn(messages)
         uploads = uploads or {}
+        states = (*(c.engine.state for c in self._all_chats()), *self._left.values())
+        edits = {str(entry.get("id")) for state in states for entry in list(state.edit_history)}
         for i, m in enumerate(messages):
             role = m.get("role")
             if role == "system":
@@ -2660,13 +2667,43 @@ class Gateway:
                     if tool_calls:
                         # Rich per-call info (args summary + outcome) so
                         # clients can re-render tool chips after a reload.
-                        msg["tool_details"] = _tool_details(tool_calls, messages, i + 1)
+                        msg["tool_details"] = _tool_details(tool_calls, messages, i + 1, edits)
                     out.append(msg)
             # What the page said beside the text (see _ReplyRecord). A tool's result has no
             # item of its own, so what followed one goes with the message that called it.
             if out and m.get("_notes"):
                 out[-1].setdefault("notes", []).extend(m["_notes"])
         return out
+
+    def undo_edit(self, edit: str, chat: _Chat) -> dict:
+        """Take back what one step of a chat did to a file, as /undo does in the terminal."""
+        if not chat.lock.acquire(blocking=False):
+            return {"error": "A reply is being written. Undo this when it is finished."}
+        try:
+            self._catch_up(chat)
+            state = chat.engine.state
+            step = next((m for m in chat.engine.messages if edit and m.get("_edit") == edit), None)
+            later = list(state.edit_history)
+            while later and later[0].get("id") != edit:
+                del later[0]
+            if step is None or not later:
+                return {"error": "This change can't be undone any more."}
+            change = later.pop(0)
+            path = change["path"]
+            name = Path(path).name
+            if any(entry["path"] == path for entry in later):
+                return {"error": f"A later step changed {name} as well. Undo that one first."}
+            undone, problems = revert_edits([change])
+            if not undone:
+                return {"error": problems[0].replace(path, name) + "."}
+            state.update(edit_history=[e for e in state.edit_history if e is not change])
+            step["content"] = f"{step['content']}\n{steps.UNDONE}"
+            step.pop("_sent", None)
+            self._save_current(chat, touch=False)
+        finally:
+            chat.lock.release()
+        back = "is deleted again" if change["op"] == "create" else "is as it was before"
+        return {"ok": True, "said": f"{name} {back}"}
 
     def add_page(self, page: dict, chat: _Chat | None = None) -> tuple[dict, int]:
         """Keep the page beside the extension's side panel as a file for the next message.
@@ -7561,6 +7598,11 @@ class _Handler(BaseHTTPRequestHandler):
             chat = self._shown_chat(b, away=True)
             result, status = gw.show_file(str(b.get("path") or ""), str(b.get("how") or ""), chat)
             self._json(result, status=status)
+            return
+        if path == "/api/files/undo":
+            b = self._body()
+            result = gw.undo_edit(str(b.get("edit") or ""), self._shown_chat(b, away=True))
+            self._json(result, status=400 if result.get("error") else 200)
             return
         if path == "/api/chats/rename":
             b = self._body()

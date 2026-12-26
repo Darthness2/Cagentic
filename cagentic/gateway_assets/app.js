@@ -2293,7 +2293,7 @@ function finishToolRow(row,t){
   row.classList.add(went==='ok'?'ok':'bad'); row.classList.toggle('unrun',went==='unrun');
   line.querySelector('.tname').textContent=(known?t.step||tool.label:tool.ask)||tool.label||tool.name||'';
   line.querySelector('.tres').textContent=known?t.outcome||'':'Stopped';
-  row._view=t.body?()=>stepView(t.body):null;
+  row._view=t.body?()=>stepView(t.body,t.edit&&(b=>undoStep(row,t.edit,b))):null;
   row._made=went==='ok'&&t.body&&t.body.wrote?t.body:null;
   if(row._view) line.replaceWith(stepButton(row,line));
   syncToolActivity(row.closest('.tool-activity'));
@@ -2311,7 +2311,7 @@ function openStep(row,open){
 }
 /* What opens under a step: the command and what it printed, the change, or what was read. It is the
    box code in a reply has, with Copy in the same place. */
-function stepView(d){
+function stepView(d,undo){
   const box=document.createElement('div'), file=d.path?String(d.path).split(/[\\/]/).pop():'';
   box.className='codeblock tool-view'+(d.prose?' prose':'');
   const name=file||(d.command?'Terminal':d.url?String(d.url).replace(/^https?:\/\/(?:www\.)?([^/?#]*).*$/,'$1'):d.error?'Error message':'Result');
@@ -2321,6 +2321,7 @@ function stepView(d){
   };
   if(d.opens) act('Open',()=>showFile(d.path,'open'));
   if(d.path) act('Show in folder',()=>showFile(d.path,'folder'));
+  if(undo) act('Undo',e=>undo(e.currentTarget));
   if(/^https?:/.test(d.url||'')) acts.insertAdjacentHTML('beforeend','<a class="cb-act" target="_blank" rel="noopener noreferrer" href="'+esc(safeUrl(d.url))+'">Open page</a>');
   if(d.text){
     box.dataset.raw=d.text;
@@ -2338,6 +2339,18 @@ function stepView(d){
   if(d.more) say('\u2026 and '+d.more.toLocaleString('en')+' more characters','step-note');
   if(d.note) say(d.note,'step-note');
   box.append(pre); return box;
+}
+// Only the terminal had an /undo for what the model does to files.
+async function undoStep(row,edit,button){
+  button.disabled=true;
+  try{ toast((await api('/api/files/undo',{edit,...shownChat()})).said); }
+  catch(e){ button.disabled=false; toast(e.message||'Couldn\u2019t undo that. Try again.',true); return; }
+  button.remove(); row._made=null;
+  row.closest('.tool-activity').querySelector('summary').focus({preventScroll:true});
+  const done=row.querySelector('.tres'), reply=row.closest('.msg-row'), made=reply.querySelector('.made-files');
+  done.textContent=[done.textContent,'undone'].filter(Boolean).join(', ');   // steps.told says it like this too
+  syncToolActivity(row.closest('.tool-activity'));
+  if(made){ made.remove(); closeReply(reply); }
 }
 // Text with its web addresses as links, and nothing else made of it.
 function linked(el,text){

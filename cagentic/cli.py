@@ -61,6 +61,7 @@ from .providers import (
     parse_model as _parse_model_provider,
 )
 from .services.compact import SUMMARY_MARKER
+from .tools import revert_edits as _revert_edits
 
 OUTPUT_FORMAT = click.Choice(("text", "json", "stream-json"), case_sensitive=False)
 SERVICE = click.Choice(("github", "openai", "anthropic"), case_sensitive=False)
@@ -2734,69 +2735,6 @@ def _branch_label(workspace: Path) -> str:
     except Exception:
         # The toolbar must never be the thing that breaks the prompt.
         return ""
-
-
-def _revert_edits(entries: list[dict]) -> tuple[int, list[str]]:
-    """Restore the given edit-history entries. Returns (reverted, problems).
-
-    Shared by /undo and /rewind so both enforce the same guard: never revert a
-    file the user has touched since Cagentic wrote it. Entries must already be
-    ordered newest-first, because two edits to one file only unwind correctly
-    in reverse.
-
-    All or nothing: with a problem anywhere, no file is touched. /rewind says
-    that it reverted nothing, and with some files already put back the next try
-    found those "changed after Cagentic's edit", so it could never succeed.
-    """
-    from .text_files import _put
-    from .tools import _read_text_robust, _write_text_raw
-
-    problems: list[str] = []
-    now: dict[Path, str | None] = {}
-    for entry in entries:
-        path = Path(entry["path"])
-        created = entry.get("op", "edit") == "create"
-        try:
-            if path not in now:
-                now[path] = _read_text_robust(path) if path.exists() else None
-        except (OSError, ValueError) as exc:
-            problems.append(f"{path}: {exc}")
-            now[path] = None
-            continue
-        if now[path] is None and not created:
-            problems.append(f"{path} no longer exists")
-        elif now[path] not in (None, entry.get("after", "")):
-            problems.append(f"{path} changed after Cagentic's edit; review it before reverting")
-        now[path] = None if created else entry.get("before", "")
-    if problems:
-        return 0, list(dict.fromkeys(problems))
-
-    reverted = 0
-    held: dict[Path, bytes | None] = {}
-    for entry in entries:
-        path = Path(entry["path"])
-        try:
-            if path not in held:
-                held[path] = path.read_bytes() if path.exists() else None
-            if entry.get("op", "edit") == "create":
-                path.unlink(missing_ok=True)
-            else:
-                # Same raw write the edit tools use: Path.write_text would
-                # translate "\n" to os.linesep and turn an LF file into CRLF
-                # on Windows, so a revert would leave a whole-file diff behind.
-                _write_text_raw(path, entry.get("before", ""), entry.get("encoding"))
-            reverted += 1
-        except OSError as exc:
-            # A file that another program holds open on Windows: the ones before it go back too.
-            problems.append(f"{path}: {exc}")
-            for done, data in held.items():
-                try:
-                    if data is not None:
-                        _put(done, data, done.exists())
-                except OSError as again:
-                    problems.append(f"{done}: {again}")
-            return 0, list(dict.fromkeys(problems))
-    return reverted, problems
 
 
 def _user_message_indices(messages: list[dict]) -> list[int]:
