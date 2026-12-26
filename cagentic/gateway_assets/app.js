@@ -4439,11 +4439,12 @@ const forChat=(path,{chat,empty}=shownChat())=>path+'?chat='+encodeURIComponent(
 // *patience* is the longest to wait, for a question that is asked again and again: a connection can
 // die without a word (the computer slept), and one that waited for it for ever was the last. *stop*
 // ends the request from outside.
+let _leaving=false; // the page is being closed: what is sent now has to outlive it
 async function api(path,body,patience=0,stop=patience?new AbortController():null){
   const asked=++lists.clock, timer=patience?setTimeout(()=>stop.abort(),patience):0;
   let r, data, unreadable=false;
   try{
-    r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:stop?stop.signal:undefined});
+    r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:stop?stop.signal:undefined,keepalive:_leaving});
     try{ data=await r.json(); }catch(e){ if(!(e instanceof SyntaxError)) throw e; unreadable=true; }
   }catch(e){
     // The browser's own words are "Failed to fetch".
@@ -6081,11 +6082,12 @@ let _ownDrag=false;
 window.addEventListener('dragstart',()=>{ _ownDrag=true; }); window.addEventListener('dragend',()=>{ _ownDrag=false; });
 function _dropsText(e){
   const kinds=e.dataTransfer?[...e.dataTransfer.types]:[];
-  return !_ownDrag&&!kinds.includes('Files')&&(kinds.includes('text/uri-list')||kinds.includes('text/plain'))&&!_visibleDialog()&&!(e.target.closest&&e.target.closest('input,textarea'));
+  return !_ownDrag&&!kinds.includes('Files')&&(kinds.includes('text/uri-list')||kinds.includes('text/plain'))&&!(e.target.closest&&e.target.closest('input,textarea'));
 }
-window.addEventListener('dragover',e=>{ if(_dropsText(e)){ e.preventDefault(); e.dataTransfer.dropEffect='copy'; } });
+// Behind a dialog there is no message to add it to, and the browser would open the link over the app.
+window.addEventListener('dragover',e=>{ if(_dropsText(e)){ e.preventDefault(); e.dataTransfer.dropEffect=_visibleDialog()?'none':'copy'; } });
 window.addEventListener('drop',e=>{
-  if(!_dropsText(e)) return; e.preventDefault();
+  if(!_dropsText(e)) return; e.preventDefault(); if(_visibleDialog()) return;
   const link=e.dataTransfer.getData('text/uri-list').split(/\r?\n/).find(l=>l&&!l.startsWith('#')), text=(link||e.dataTransfer.getData('text/plain')).trim();
   input.focus(); const before=input.value.slice(0,input.selectionStart);
   // Typed in, so that Ctrl+Z takes it back.
@@ -7120,6 +7122,10 @@ $('#setSysPrompt').addEventListener('blur',e=>{
   if(!_stPromptTimer) return;
   clearTimeout(_stPromptTimer); _stPromptTimer=null; saveSetting({system_prompt:e.target.value});
 });
+// A box saves itself when it is left. A window that was closed or reloaded with the cursor still in
+// one took what was typed there with it: a name, the last sentence of the instructions.
+window.addEventListener('pagehide',()=>{ _leaving=true; document.activeElement?.blur(); });
+window.addEventListener('pageshow',()=>{ _leaving=false; });
 $('#stProviders').addEventListener('click',async e=>{
   const btn=e.target.closest('button[data-act]'); if(!btn||e.detail>1) return; // the rest of a double click finds an empty box
   const card=btn.closest('.st-provider'), provider=card.dataset.provider, act=btn.dataset.act;

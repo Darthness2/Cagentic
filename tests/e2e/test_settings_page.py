@@ -20,7 +20,7 @@ import pytest
 sync_api = pytest.importorskip("playwright.sync_api")
 
 from cagentic import gateway as gateway_module  # noqa: E402
-from cagentic import memory, reminders, skills  # noqa: E402
+from cagentic import memory, projects, reminders, skills  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 
@@ -130,6 +130,29 @@ def test_instructions_that_could_not_be_saved_are_kept(gw, pg):
     assert pg.input_value("#setSysPrompt") == "Answer in Dutch."
     pg.keyboard.press("Escape")
     until(lambda: gw.get_settings()["system_prompt"] == "Answer in Dutch.")
+
+
+def test_what_was_typed_last_outlives_the_window(gw, pg):
+    """These boxes save when they are left. A window that was closed with the cursor in one lost it."""
+    project = projects.create("Garden")
+    pg.reload()
+    pg.wait_for_selector("#input:enabled")
+    pg.evaluate("openSettings('general')")
+    pg.fill("#setName", "Nora")
+    pg.reload()
+    until(lambda: gw.get_settings()["user_name"] == "Nora")
+    pg.wait_for_selector("#input:enabled")
+    pg.evaluate("openSettings('personalization')")
+    pg.click("#setSysPrompt")
+    pg.keyboard.type("Answer in one line.")
+    pg.reload()
+    until(lambda: gw.get_settings()["system_prompt"] == "Answer in one line.")
+    pg.wait_for_selector("#input:enabled")
+    pg.evaluate("id => showProjectConfig(id)", project["id"])
+    pg.click("#projConfigPrompt")
+    pg.keyboard.type("Metric units.")
+    pg.goto("about:blank")
+    until(lambda: projects.load(project["id"])["system_prompt"] == "Metric units.")
 
 
 def test_instructions_that_are_too_long_say_they_were_cut(pg):
