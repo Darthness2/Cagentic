@@ -794,7 +794,7 @@ function openDialog(target, initialSelector, returnFocus){
   $('#restorePillBtn').setAttribute('aria-expanded','false');
   _dialogReturnFocus.set(modal,returnFocus||document.activeElement);
   modal.classList.remove('hidden');
-  syncSidebarUI();
+  syncSidebarUI(); moveToast();
   // At once, not a frame later: the first letters typed after Ctrl+K were lost, and Enter then
   // opened what the rest of the word found.
   const initial=initialSelector?modal.querySelector(initialSelector):null;
@@ -804,7 +804,7 @@ function closeDialog(target){
   const modal=typeof target==='string'?$(target):target; if(!modal) return;
   modal.classList.add('hidden');
   const opener=_dialogReturnFocus.get(modal); _dialogReturnFocus.delete(modal);
-  syncSidebarUI();
+  syncSidebarUI(); moveToast();
   // The opener is often gone by now (a sidebar row that was re-rendered, a menu
   // item that closed), which used to leave focus on <body>. The composer is the
   // place a keyboard user most likely wants next. A question that was asked on top of
@@ -2513,6 +2513,9 @@ function keepToastClear(t){
   const dialog=_visibleDialog(), bar=dialog?dialog.querySelector('.st-head,.mb-head,.modal-head'):$('.hud-header');
   if(bar) [bar,...bar.querySelectorAll('button,h2')].forEach(n=>_toastLine.observe(n));
 }
+// A dialog that opens has a line of its own: a notice from before it lay over the tabs of the Models
+// window, and took the click on "Hugging Face".
+function moveToast(){ const t=$('#appToast.show'); if(t){ placeToast(t); keepToastClear(t); } }
 // Three seconds are enough for "Deleted Gemma 3 4B." and not for why a model couldn't be loaded.
 function toastTime(t,least){
   return Math.max(least,Math.min(15000,t.firstChild?t.firstChild.textContent.length*60:0));

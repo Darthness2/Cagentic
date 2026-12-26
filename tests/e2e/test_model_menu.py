@@ -1519,6 +1519,22 @@ def test_a_notice_covers_neither_the_question_nor_a_button(gw, pg, width) -> Non
     assert box["x"] >= 0 and box["x"] + box["width"] <= width and box["y"] > 0
 
 
+def test_a_notice_makes_way_for_a_window_that_opens_under_it(gw, pg) -> None:
+    # It stood in the line of the chat, which is where the tabs of the Models window come: a click on
+    # "Hugging Face" closed "Qwen3 14B didn't finish downloading" and opened nothing.
+    pg.set_viewport_size({"width": 1280, "height": 820})
+    words = "Qwen3 14B didn’t finish downloading, because Cagentic was closed."
+    pg.evaluate("text => toast(text, true, {label: 'Try again', run() {}})", words)
+    assert pg.evaluate(COVERED) == []
+    pg.evaluate("openModels('installed')")
+    pg.wait_for_timeout(300)
+    assert pg.evaluate(COVERED) == []
+    pg.evaluate("closeModels()")  # and back into the line of the chat
+    pg.wait_for_timeout(300)
+    box, line = (pg.locator(at).bounding_box() for at in ("#appToast.show", ".hud-header"))
+    assert box["y"] < line["y"] + line["height"]
+
+
 def test_a_shortcut_goes_by_shift_and_not_by_the_case_of_its_letter(gw, pg) -> None:
     # With Caps Lock on, Ctrl+Shift+M listened to the microphone and Ctrl+M opened nothing.
     pg.evaluate("() => { window.heard = 0; toggleMic = () => { heard++; }; }")
