@@ -8,10 +8,23 @@ the stand-ins in them took anything. The one here (cloud_services.py) is as stri
 
 from __future__ import annotations
 
+import base64
 import json
+import re
 
 import pytest
-from cloud_services import CLAUDE, GPT, CloudServices, call, fail, redacted, say, stop, think
+from cloud_services import (
+    CLAUDE,
+    GPT,
+    CloudServices,
+    call,
+    fail,
+    picture,
+    redacted,
+    say,
+    stop,
+    think,
+)
 
 from cagentic import anthropic_client
 from cagentic.engine import QueryEngine
@@ -477,3 +490,95 @@ def test_a_chat_without_ids_is_sent_the_same_way_each_time(cloud, agent):
     ask(engine, "And now?")
     first, second = (body["input"] for body in cloud.asked)
     assert second[: len(first)] == first
+
+
+# -- pictures -------------------------------------------------------------------------------------
+
+
+def seen(cloud: CloudServices) -> list[str]:
+    """The kinds of the pictures in the last request, wherever they are in it."""
+    return re.findall(
+        r"image/(\w+)", re.sub(r"[A-Za-z0-9+/=]{100,}", "", json.dumps(cloud.asked[-1]))
+    )
+
+
+@pytest.mark.parametrize(
+    "model", ["claude-opus-5-6", "claude-haiku-4-5", "gpt-6.2-sol", "compatible"]
+)
+def test_a_picture_gets_to_the_model(cloud, agent, tmp_path, model):
+    # It was left out without a word, and the model described a picture it had never got.
+    engine = agent("gpt-4o" if model == "compatible" else model)
+    if model == "compatible":
+        engine.client = cloud.compatible()
+    (tmp_path / "cat.png").write_bytes(base64.b64decode(picture("png")))
+    (tmp_path / "dog.png").write_bytes(base64.b64decode(picture("webp")))  # not what it says it is
+    assert ask(engine, "Compare @cat.png and @dog.png")["delta"] == "Hello."
+    assert seen(cloud) == ["png", "webp"]
+    assert ask(engine, "Thanks")["delta"] == "Hello."
+    assert seen(cloud) == ["png", "webp"]  # it is still in the chat
+    assert cloud.refusals == []
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "gpt-6.2-sol", "compatible"])
+def test_a_picture_that_a_tool_took_gets_to_the_model(cloud, agent, model):
+    engine = agent("gpt-4o" if model == "compatible" else model)
+    if model == "compatible":
+        engine.client = cloud.compatible()
+    engine.messages += [
+        {"role": "user", "content": "What is on the page?"},
+        step(called("browser_screenshot", {}, id="c1"), called(id="c2")),
+        {**result("browser_screenshot", "OK: saved"), "images": [picture("jpeg")]},
+        result(),
+        {"role": "assistant", "content": "A cat."},
+    ]
+    assert ask(engine, "Sure?")["delta"] == "Hello."
+    assert seen(cloud) == ["jpeg"]
+    assert cloud.refusals == []
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "gpt-6.2-sol"])
+def test_a_picture_the_service_does_not_take_is_said_not_to_be_there(cloud, agent, tmp_path, model):
+    engine = agent(model)
+    (tmp_path / "old.bmp").write_bytes(b"BM" + b"0" * 100)
+    ask(engine, "What is this? @old.bmp")
+    assert "couldn't be sent to you" in json.dumps(cloud.asked[-1])
+    assert (seen(cloud), cloud.refusals) == ([], [])
+
+
+def test_a_picture_that_is_refused_does_not_end_the_chat(cloud, agent, tmp_path):
+    # The same picture is part of every later message. Claude takes 8000 pixels, for instance.
+    engine = agent("claude-opus-5-6")
+    (tmp_path / "wide.png").write_bytes(base64.b64decode(picture("png", width=9000)))
+    (tmp_path / "cat.png").write_bytes(base64.b64decode(picture("png")))
+    ask(engine, "What is this? @wide.png")
+    assert "couldn't be sent to you" in json.dumps(cloud.asked[-1])
+    ask(engine, "And this? @cat.png")
+    assert seen(cloud) == ["png"]
+    assert len(cloud.refusals) == 1
+
+
+NO_EYES = [
+    (400, "Failed to deserialize the JSON body into the target type: messages[1]: unknown variant "
+     "`image_url`, expected `text` at line 1 column 1234"),
+    (400, "messages[1].content must be a string"),
+    (404, "No endpoints found that support image input"),
+    (500, "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj"),
+    (400, "Model does not support images. Please use a model that does."),
+    (400, "At most 0 image(s) may be provided in one prompt."),
+    (400, "Invalid content type. image_url is only supported by certain models."),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("status, words", NO_EYES)
+def test_a_model_without_eyes_answers_and_says_so(cloud, agent, tmp_path, status, words):
+    # DeepSeek, Groq, OpenRouter, llama.cpp, LM Studio, vLLM and an older OpenAI model.
+    engine = agent("gpt-4o")
+    engine.client = cloud.compatible()
+    (tmp_path / "cat.png").write_bytes(base64.b64decode(picture("png")))
+    cloud.replies = [[fail(status, "invalid_request_error", words)]]
+    assert ask(engine, "What is this? @cat.png") == {"thinking": "", "delta": "Hello.", "error": ""}
+    assert "you can't see pictures" in json.dumps(cloud.asked[-1])
+    assert engine.sees_pictures() is False  # so the page says it before the next one is sent
+    asked = len(cloud.asked)
+    ask(engine, "And now?")
+    assert (len(cloud.asked), seen(cloud)) == (asked + 1, [])

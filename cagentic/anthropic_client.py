@@ -27,9 +27,11 @@ import requests
 
 from .openai_client import (
     CloudError,
+    Eyes,
     as_bytes,
     explain_no_answer,
     name_of,
+    picture_type,
     read_error,
     read_events,
     refusal,
@@ -191,6 +193,22 @@ def _mark_last_block(blocks: list[dict]) -> bool:
     return True
 
 
+def _picture(encoded: str) -> dict:
+    source = {"type": "base64", "media_type": picture_type(encoded), "data": encoded}
+    return {"type": "image", "source": source}
+
+
+def _pictures_at(body: dict, said: str) -> list[str]:
+    """The pictures that a refusal points at: "messages.0.content.1.image.source.base64: …"."""
+    at = re.match(r"messages\.(\d+)\.content\.(\d+)\.", said)
+    if at is None:
+        return []
+    block = body["messages"][int(at[1])]["content"][int(at[2])]
+    inner = block.get("content")
+    blocks = [block, *(inner if isinstance(inner, list) else [])]
+    return [b["source"]["data"] for b in blocks if b.get("type") == "image"]
+
+
 class AnthropicClient:
     """HTTP wrapper around the Anthropic Messages API."""
 
@@ -206,6 +224,7 @@ class AnthropicClient:
         # What a model turned out not to take, once it said so.
         self._refused: dict[str, set[str]] = {}
         self._longest: dict[str, int] = {}
+        self._eyes = Eyes(most=10 * 1024 * 1024)
         # Replies word for word, by the name of the chat they end, and where their thoughts belong.
         self._replies: dict[str, list[dict]] = {}
         self._thoughts: dict[str, _Thought] = {}
@@ -220,8 +239,12 @@ class AnthropicClient:
         )
 
     # ------------------------------------------------------------------
-    # Model listing
+    # Models
     # ------------------------------------------------------------------
+
+    def model_limits(self, model: str) -> dict:
+        """What a model turned out not to be able to do."""
+        return self._eyes.limits(model)
 
     def list_models(self) -> list[str]:
         return [f"anthropic:{m}" for m in _BUILTIN_MODELS]
@@ -235,14 +258,14 @@ class AnthropicClient:
 
         Returns (system_text, anthropic_messages).
         """
-        system, norm, _name = self._convert(messages)
+        system, norm, _name = self._convert(messages, "")
         return system, norm
 
-    def _convert(self, messages: list[dict]) -> tuple[str, list[dict], str]:
+    def _convert(self, messages: list[dict], model: str) -> tuple[str, list[dict], str]:
         """The same, and the name of the chat that this request holds."""
         system = name = ""
         out: list[dict] = []
-        for m in tidy_history(messages, strict=True):
+        for m in tidy_history(messages, True, lambda picture: self._eyes.unseen(model, picture)):
             role, text = m["role"], m["content"]
             name = name_of(name, m)
             if role == "system":
@@ -251,14 +274,17 @@ class AnthropicClient:
                 # earlier one would silently lose context.
                 system = f"{system}\n{text}" if system else text
                 continue
-            blocks = [{"type": "text", "text": text}] if text.strip() else []
+            blocks: list[dict] = [{"type": "text", "text": text}] if text.strip() else []
+            pictures = [_picture(p) for p in m.get("images") or ()]
             if role == "tool":
                 role = "user"
+                result = [*pictures, *blocks] if pictures else text
                 blocks = [
-                    {"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": text}
+                    {"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": result}
                 ]
             elif role != "assistant":
                 role = "user"
+                blocks = [*pictures, *blocks]
             elif reply := self._replies.get(name):
                 # Copies, because a cache mark goes on the last one.
                 blocks = [dict(block) for block in reply]
@@ -427,7 +453,7 @@ class AnthropicClient:
         """The request, the name of the chat in it, and the place of the reply to it. Without the
         reasoning of earlier replies when *thoughts* is off."""
         options = options or {}
-        system, norm, name = self._convert(messages)
+        system, norm, name = self._convert(messages, model)
         body: dict[str, Any] = {
             "model": model,
             "max_tokens": min(
@@ -562,11 +588,13 @@ class AnthropicClient:
                 words, retry = explain_no_answer("Anthropic", e)
                 raise AnthropicError(words, retry=retry) from e
             if status == 400:
-                said = read_error(text).text
-                if said.startswith("messages.") and thoughts and "`thinking`" in said:
+                said = read_error(text)
+                if said.text.startswith("messages.") and thoughts and "`thinking`" in said.text:
                     thoughts = False
                     continue
-                if self._learn(model, body, said):
+                if self._eyes.refused(model, said, messages, _pictures_at(body, said.text)):
+                    continue
+                if self._learn(model, body, said.text):
                     continue
             raise refusal(AnthropicError, "Anthropic", status, text, model, headers)
 

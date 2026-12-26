@@ -77,6 +77,18 @@ def fail_in_stream(kind: str, message: str) -> tuple:
     return ("fail_in_stream", kind, message)
 
 
+def picture(kind: str, width: int = 40) -> str:
+    """The beginning of a picture, which is all that is looked at here, in base64."""
+    size = width.to_bytes(4, "big") + (30).to_bytes(4, "big")
+    starts = {
+        "png": b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + size,
+        "jpeg": b"\xff\xd8\xff\xe0\x00\x10JFIF",
+        "webp": b"RIFF\x24\x00\x00\x00WEBPVP8 ",
+        "gif": b"GIF89a",
+    }
+    return base64.b64encode(starts[kind] + bytes(120)).decode()
+
+
 class Refused(Exception):
     def __init__(self, status: int, kind: str, message: str, param: str = "", code: str = ""):
         super().__init__(message)
@@ -362,6 +374,12 @@ class _Anthropic:
                 raise _bad(
                     f"{where}.image.source.base64.data: The image was specified using the "
                     f"{source['media_type']} media type, but the image appears to be another one"
+                )
+            raw = base64.b64decode(data)
+            if raw.startswith(b"\x89PNG") and int.from_bytes(raw[16:20], "big") > 8000:
+                raise _bad(
+                    f"{where}.image.source.base64.data: At least one of the image dimensions exceed "
+                    "max allowed size: 8000 pixels"
                 )
             self.pictures += 1
         elif kind in _THINKING:

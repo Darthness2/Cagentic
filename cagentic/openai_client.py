@@ -21,7 +21,7 @@ import time
 import uuid
 from datetime import date
 from email.utils import parsedate_to_datetime
-from typing import Any, Generator, Iterable, Iterator, NamedTuple
+from typing import Any, Callable, Generator, Iterable, Iterator, NamedTuple
 from urllib.parse import urlparse
 
 import requests
@@ -360,19 +360,26 @@ def _make_call_id() -> str:
 _NO_RESULT = "ERROR: this step was interrupted, so there is no result."
 
 
-def tidy_history(messages: list[dict], strict: bool) -> list[dict]:
+def tidy_history(
+    messages: list[dict], strict: bool, unseen: Callable[[str], str] = lambda _picture: ""
+) -> list[dict]:
     """The chat with every call named, numbered and answered once, whoever wrote it.
 
     The services refuse a request over a single call without a result, a name with a dot in it or
     an id they have seen before, and with it every later message of that chat. A chat can hold all
     of that: another model wrote it, or the app was closed in the middle of a step. With *strict*
     an id is also made to fit; some services' models read their own odd ones, so those stay there.
+
+    *unseen* says why the model can't be sent a picture, or "" when it can: see `Eyes`.
     """
     out: list[dict] = []
     waiting: list[dict] = []  # the results that the last step still needs, one per call
     seen: set[str] = set()
     for m in messages:
         role, content = m.get("role") or "user", m.get("content") or ""
+        if pictures := m.get("images"):
+            m = {**m, "images": [p for p in pictures if not unseen(p)]}
+            content = "\n\n".join(dict.fromkeys(filter(None, [content, *map(unseen, pictures)])))
         if role == "tool":
             named = (i for i, call in enumerate(waiting) if call["name"] == _call_name(m))
             if waiting:
@@ -411,6 +418,72 @@ def _call_input(function: dict) -> dict:
         args = json.dumps(args) if not isinstance(args, str) else args
         args = json.loads(args, parse_constant=lambda _name: None)
     return args if isinstance(args, dict) else {}
+
+
+# A picture is known by its first bytes. Its name can be wrong, and a service refuses a picture
+# that isn't what it is said to be.
+_PICTURES = {"/9j/": "jpeg", "iVBORw0KGgo": "png", "R0lGOD": "gif", "UklGR": "webp"}
+_ABOUT_PICTURES = re.compile(
+    r"(?<![a-z])image|\bvision\b|multi-?modal|content\W.{0,60}must be a string|expected `text`",
+    re.I,
+)
+# Of those, the ones about this picture. The others say that the model can't see any.
+_THIS_PICTURE = re.compile(
+    r"(valid|unsupported|process|load|decode|read) (\w+ )?image|image data|image\.source|base64"
+    r"|dimension|exceed|too (large|small)|appears to be",
+    re.I,
+)
+# What the model reads in place of a picture. Without it, it describes one it never saw.
+_NO_EYES = "(There is a picture here, and you can't see pictures. Say that.)"
+_NOT_SENT = (
+    "(There is a picture here that couldn't be sent to you. It is damaged, too large, or not a "
+    "PNG, JPEG, GIF or WebP. Say that.)"
+)
+
+
+def picture_type(encoded: str) -> str:
+    """ "image/png" and the like, or "" for a kind that the services don't take."""
+    return next(
+        (f"image/{kind}" for start, kind in _PICTURES.items() if encoded.startswith(start)), ""
+    )
+
+
+class Eyes:
+    """Which pictures a model can be sent, learned from what is refused.
+
+    Pictures were left out of every request without a word, and the model described one it had
+    never got. One that is refused is left out as well, but the model is told so: it stays in the
+    chat, and would have every later message refused.
+    """
+
+    def __init__(self, most: int) -> None:
+        self._most = most  # the longest that a picture may be, in base64
+        self._blind: set[str] = set()
+        self._bad: set[int] = set()
+
+    def unseen(self, model: str, picture: str) -> str:
+        if model in self._blind:
+            return _NO_EYES
+        fits = picture_type(picture) and len(picture) <= self._most
+        return "" if fits and hash(picture) not in self._bad else _NOT_SENT
+
+    def refused(self, model: str, said: _Said, messages: list[dict], bad: list[str]) -> bool:
+        """Whether to ask again, now that this is known. Without a hint which picture is *bad* it
+        is taken to be the newest: the ones before it went through."""
+        if not _ABOUT_PICTURES.search(f"{said.names} {said.text}"):
+            return False
+        sent = [[p for p in m.get("images") or () if not self.unseen(model, p)] for m in messages]
+        newest: list[str] = next(filter(None, reversed(sent)), [])
+        if not newest:
+            self._blind.discard(model)  # it wasn't about the pictures after all
+        elif "image" in said.names or _THIS_PICTURE.search(said.text):
+            self._bad.update(map(hash, bad or newest))
+        else:
+            self._blind.add(model)
+        return bool(newest)
+
+    def limits(self, model: str) -> dict:
+        return {"vision": False} if model in self._blind else {}
 
 
 def as_bytes(body: dict) -> bytes:
@@ -478,6 +551,10 @@ def name_of(before: str, message: dict) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
+def _address(picture: str) -> str:
+    return f"data:{picture_type(picture)};base64,{picture}"
+
+
 class _Asked(NamedTuple):
     """A request that was answered."""
 
@@ -516,6 +593,7 @@ class OpenAIClient:
         # What a model turned out not to take, and where it wants to be asked, once it said so.
         self._refused: dict[str, set[str]] = {}
         self._at_responses: dict[str, bool] = {}
+        self._eyes = Eyes(most=20 * 1024 * 1024)
         # Replies word for word, by the name of the chat they end. A model picks up its reasoning
         # from them in the next step; the chat itself keeps only what a person reads.
         self._replies: dict[str, list[dict]] = {}
@@ -589,6 +667,10 @@ class OpenAIClient:
                 if any(item.get("type") == "reasoning" for item in body.get("input") or ()):
                     self._replies.clear()  # it can't read its own reasoning any more: go without
                     continue
+            if status in (400, 404, 415, 422, 500) and self._eyes.refused(
+                model, said, messages, []
+            ):
+                continue
             raise refusal(OpenAIError, self._service, status, text, model, headers)
 
     @staticmethod
@@ -602,8 +684,12 @@ class OpenAIClient:
         return status in (404, 405) and not about_model and "rs_" not in said.text
 
     # ------------------------------------------------------------------
-    # Model listing
+    # Models
     # ------------------------------------------------------------------
+
+    def model_limits(self, model: str) -> dict:
+        """What a model turned out not to be able to do."""
+        return self._eyes.limits(model)
 
     def list_models(self) -> list[str]:
         """Return available models, prefixed with 'openai:' for disambiguation."""
@@ -626,12 +712,30 @@ class OpenAIClient:
     # ------------------------------------------------------------------
 
     def _normalize(self, messages: list[dict]) -> list[dict]:
+        """`_messages` as text alone, for Magnitude, which puts the pictures in by itself."""
+        return self._messages("", [{**m, "images": None} for m in messages])
+
+    def _tidy(self, model: str, messages: list[dict]) -> list[dict]:
+        strict = self._service == "OpenAI"
+        return tidy_history(messages, strict, lambda picture: self._eyes.unseen(model, picture))
+
+    def _messages(self, model: str, messages: list[dict]) -> list[dict]:
         """Cagentic's messages as `/chat/completions` wants them."""
         out: list[dict] = []
-        for m in tidy_history(messages, strict=self._service == "OpenAI"):
-            role, content = m["role"], m["content"]
+        shown: list[dict] = []  # by tools, whose own messages can only hold text here
+        for m in self._tidy(model, messages):
+            role, text = m["role"], m["content"]
+            pictures = [
+                {"type": "image_url", "image_url": {"url": _address(p)}}
+                for p in m.get("images") or ()
+            ]
+            if shown and role != "tool":
+                out.append({"role": "user", "content": shown})
+                shown = []
             if role == "tool":
-                out.append({"role": role, "tool_call_id": m["tool_call_id"], "content": content})
+                out.append({"role": role, "tool_call_id": m["tool_call_id"], "content": text})
+                if pictures:
+                    shown += [{"type": "text", "text": f"(From {m['name']}:)"}, *pictures]
             elif role == "assistant":
                 calls = [
                     {
@@ -645,19 +749,28 @@ class OpenAIClient:
                     for tc in m["tool_calls"]
                 ]
                 out.append(
-                    {"role": role, "content": content, **({"tool_calls": calls} if calls else {})}
+                    {"role": role, "content": text, **({"tool_calls": calls} if calls else {})}
                 )
-            elif out and out[-1]["role"] == role:
-                # Two in a row from one side, which some models don't take.
-                out[-1]["content"] = f"{out[-1]['content']}\n{content}".strip()
             else:
-                out.append({"role": role, "content": content})
-        return out
+                parts = [*pictures, {"type": "text", "text": text}] if text.strip() else pictures
+                if not out or out[-1]["role"] != role:
+                    out.append({"role": role, "content": parts if pictures else text})
+                    continue
+                # Two in a row from one side, which some models don't take.
+                before = out[-1]["content"]
+                if isinstance(before, str) and not pictures:
+                    out[-1]["content"] = f"{before}\n{text}".strip()
+                else:
+                    before = (
+                        [{"type": "text", "text": before}] if isinstance(before, str) else before
+                    )
+                    out[-1]["content"] = [*before, *parts]
+        return [*out, {"role": "user", "content": shown}] if shown else out
 
     def _chat_body(
         self, model: str, messages: list[dict], tools: list[dict] | None, options: dict | None
     ) -> dict[str, Any]:
-        body: dict[str, Any] = {"model": model, "messages": self._normalize(messages)}
+        body: dict[str, Any] = {"model": model, "messages": self._messages(model, messages)}
         if tools:
             body["tools"] = tools
         if options and "temperature" in options:
@@ -668,7 +781,7 @@ class OpenAIClient:
         self, model: str, messages: list[dict], tools: list[dict] | None, options: dict | None
     ) -> tuple[dict[str, Any], str]:
         """The request for `/responses`, and the name of the chat so far."""
-        norm = self._normalize(messages)
+        norm = self._tidy(model, messages)
         # OpenAI keeps what is sent there for thirty days unless it is told not to.
         body: dict[str, Any] = {"model": model, "store": False}
         if len(norm) > 1 and norm[0]["role"] == "system":
@@ -701,15 +814,20 @@ class OpenAIClient:
 
     @staticmethod
     def _items(m: dict) -> list[dict]:
-        """One message of `/chat/completions` as `/responses` wants it."""
+        """One message of the chat as `/responses` wants it."""
+        content: Any = m["content"]
+        if pictures := m.get("images"):
+            words = [{"type": "input_text", "text": content}] if content.strip() else []
+            content = [{"type": "input_image", "image_url": _address(p)} for p in pictures] + words
         if m["role"] == "tool":
-            cid, text = m["tool_call_id"], m["content"]
-            return [{"type": "function_call_output", "call_id": cid, "output": text}]
+            cid = m["tool_call_id"]
+            return [{"type": "function_call_output", "call_id": cid, "output": content}]
         items: list[dict] = []
-        if m["content"] or m["role"] != "assistant":
-            items.append({"role": m["role"], "content": m["content"]})
-        for tc in m.get("tool_calls") or []:
-            items.append({"type": "function_call", "call_id": tc["id"], **tc["function"]})
+        if content or m["role"] != "assistant":
+            items.append({"role": m["role"], "content": content})
+        for tc in m["tool_calls"]:
+            fn = {**tc["function"], "arguments": json.dumps(tc["function"]["arguments"])}
+            items.append({"type": "function_call", "call_id": tc["id"], **fn})
         return items
 
     def _keep(self, name: str, message: dict, items: list[dict]) -> None:
