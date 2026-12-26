@@ -3679,7 +3679,7 @@ def t_exit_plan_mode(args: dict, ctx: ToolContext) -> str:
     return "OK: plan mode OFF."
 
 
-def t_todo_write(args: dict, ctx: ToolContext) -> str:
+def t_checklist(args: dict, ctx: ToolContext) -> str:
     from .permissions import tool_is_enabled
 
     state = getattr(ctx, "state", None)
@@ -3698,11 +3698,10 @@ def t_todo_write(args: dict, ctx: ToolContext) -> str:
         if theirs.pop(todo["text"].casefold(), None):
             todo["by"] = "user"
     kept = [t for t in theirs.values() if t.get("status") in _task_store.OPEN]
-    said = [f"OK: {len(todos)} todo(s):"]
+    said = [f"OK: {len(todos)} on the checklist:"]
     said += [f"  [{t['status']}] {t['text']}" for t in todos + kept]
     if not state.todos and len(todos) in (1, 2) and tool_is_enabled("reminder_add", state):
-        # Hardly a job with several steps. "Add X to my to-do list" came here because of the name
-        # of this tool, and in the next chat that list was empty.
+        # Hardly a job with several steps, so it may be the user's: in the next chat it is gone.
         said.append(
             "[This checklist is for your own steps and stays in this chat. If it is the user who "
             "has to do this, put it on their to-do list now: reminder_add, without when.]"
@@ -4268,7 +4267,7 @@ TOOLS: dict[str, ToolFn] = {
     "ask_user_question": t_ask_user_question,
     "enter_plan_mode": t_enter_plan_mode,
     "exit_plan_mode": t_exit_plan_mode,
-    "todo_write": t_todo_write,
+    "checklist": t_checklist,
     "tool_search": t_tool_search,
     "config_get": t_config_get,
     "config_set": t_config_set,
@@ -5592,7 +5591,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "todo_write",
+            "name": "checklist",
             "description": "Your own checklist for a job with several steps in this chat. Send the "
             "whole list each time. What the user has to do goes to reminder_add.",
             "parameters": {
@@ -5882,7 +5881,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "brief",
     ],
     "interaction": ["ask_user_question"],
-    "planning": ["enter_plan_mode", "exit_plan_mode", "todo_write"],
+    "planning": ["enter_plan_mode", "exit_plan_mode", "checklist"],
     "system": ["config_get", "config_set", "sleep", "skill", "skill_save", "tool_search"],
     # Long-term memory of the user. On by default: it is one small schema, and
     # without it nothing the user says outlives the chat it was said in.
@@ -6079,8 +6078,12 @@ TOOL_ALIASES: dict[str, str] = {
     "google": "web_search",
     "google_search": "web_search",
     "internet_search": "web_search",
-    "todo": "todo_write",
-    "todos": "todo_write",
+    # Its name until Dec 2026, in saved chats and rules. Asked for "my to-do list", a small model
+    # took the tool with "todo" in its name, and the next chat had nothing on the list.
+    "todo_write": "checklist",
+    "todowrite": "checklist",
+    "todo": "checklist",
+    "todos": "checklist",
     # personal-assistant friendly aliases
     "note": "note_write",
     "save_note": "note_write",

@@ -37,7 +37,7 @@ _EXIT = re.compile(r"(?:PASS|FAIL) \(exit code (-?\d+)\)")
 _HTTP = re.compile(r"HTTP (\d{3})\b")
 _SIZE = re.compile(r".+ {2}\(([^()]+)\)(?: {2}(.+))?$")  # notes.md  (5 lines), or a time
 _CHANGE = re.compile(r"\S+ .* \+(\d+) -(\d+)(?: |$)")  # wrote notes.md +3 -0
-_ITEMS = re.compile(r"(\d+) ([\w-]+)\(s\)")  # 2 todo(s):
+_ITEMS = re.compile(r"(\d+) ([\w-]+)\(s\)")  # 2 message(s):
 # The number a tool gave a thing. The model names it by that later; to anybody else it is noise.
 _ID = re.compile(r"\b(?:created )?(?=\w*\d)[a-z]{0,10}_?[0-9a-f]{6,}(?:  | \u2014 )")
 _HAS_IDS = re.compile(
@@ -157,7 +157,7 @@ _FAILED: tuple[tuple[str, str], ...] = (
 def in_a_persons_words(tool: str) -> bool:
     """Whether only `told` can say what came of this tool: its own answer is full of numbers to ask
     by, or the list as the model wrote it."""
-    return bool(_HAS_IDS.match(tool)) or tool == "todo_write"
+    return bool(_HAS_IDS.match(tool)) or tool == "checklist"
 
 
 def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
@@ -275,7 +275,7 @@ def _outcome(tool: str, args: dict, first: str, result: str, about: str) -> str:
         return "None" if "_list" in tool else "Nothing found"
     if tool in _SHOWN_ELSEWHERE or tool in SHELL_TOOLS or _HTTP.match(first):
         return "It goes on in the background" if tool == "bash_async" else ""
-    if tool == "todo_write":
+    if tool == "checklist":
         marks = [mark for mark, _ in _checklist(args)]
         done = marks.count("\u2713")
         return f"{done} of {len(marks)} done" if done else _count(len(marks), "step") * bool(marks)
@@ -366,7 +366,7 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
         if tool == "note_get":
             text = re.sub(r"^--- .+ ---\n", "", text)  # the file it is kept in
         text = textwrap.dedent(text)
-        if tool == "todo_write":
+        if tool == "checklist":
             text = "\n".join(f"{mark} {item}" for mark, item in _checklist(args))
         shown["url"] = str(args.get("url") or "") if tool == "web_fetch" else ""
     if (tool in EDIT_TOOLS or tool == "read_file") and not first.startswith("ERROR"):

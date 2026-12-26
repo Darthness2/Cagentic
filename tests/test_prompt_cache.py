@@ -303,7 +303,7 @@ def test_what_the_model_puts_on_a_list_changes_no_instructions(tmp_path, monkeyp
     begun = (_prompt(engine), engine._tool_schemas())
     engine.messages.append({"role": "user", "content": "hello"})
     steps: list[tuple[str, dict]] = [
-        ("todo_write", {"items": ["Read it", {"text": "Sum it up", "status": "active"}]}),
+        ("checklist", {"items": ["Read it", {"text": "Sum it up", "status": "active"}]}),
         ("task_create", {"title": "Paint the door"}),
         ("task_update", {"id": "door", "status": "done"}),
         ("reminder_add", {"text": "Buy paint"}),

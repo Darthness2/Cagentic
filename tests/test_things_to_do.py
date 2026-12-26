@@ -17,11 +17,18 @@ from test_cli_experience import _agent, _ScriptedPrompt
 from cagentic import agent, cli, inbox, reminders, sessions, ui
 from cagentic.background import BackgroundExecutor
 from cagentic.engine import Message, _summarize_args
+from cagentic.permissions import can_use_tool
 from cagentic.state import AppState
 from cagentic.steps import told
 from cagentic.tasks import TaskGraph
 from cagentic.tool_labels import label_pair
-from cagentic.tools import ToolContext, dispatch, tidy_arguments, times_and_names
+from cagentic.tools import (
+    ToolContext,
+    all_tool_schemas,
+    dispatch,
+    tidy_arguments,
+    times_and_names,
+)
 
 Call = Callable[..., str]
 DAY = 86400
@@ -157,7 +164,7 @@ def test_the_terminal_says_it_in_the_same_words(
         return " ".join(ui._strip_ansi(capsys.readouterr().out).split())
 
     assert row("task_create", title="Buy milk") == "✓ Added a task Buy milk"
-    assert row("todo_write", items=["Read it", "Change it"]) == "✓ Updated its checklist 2 steps"
+    assert row("checklist", items=["Read it", "Change it"]) == "✓ Updated its checklist 2 steps"
     assert row("task_list") == "✓ Listed tasks 1 task"
     # Ctrl-O shows the list itself, without the numbers.
     assert agent.step_results[-1] == ("Listed tasks", "Buy milk")
@@ -185,39 +192,41 @@ def test_the_terminal_says_it_in_the_same_words(
 def test_a_checklist_is_read_however_it_was_written(
     ctx: ToolContext, call: Call, args: dict
 ) -> None:
-    result = call("todo_write", **args)
+    result = call("checklist", **args)
     assert ctx.state.todos == [
         {"text": "Read it", "status": "done"},
         {"text": "Change it", "status": "pending"},
     ]
-    assert _step("todo_write", args, result) == "Kept a checklist 1 of 2 done"
-    shown = told("todo_write", tidy_arguments("todo_write", args), result)["body"]["text"]
+    assert _step("checklist", args, result) == "Kept a checklist 1 of 2 done"
+    shown = told("checklist", tidy_arguments("checklist", args), result)["body"]["text"]
     assert shown == "✓ Read it\n○ Change it"
 
 
 def test_a_checklist_that_cannot_be_read_leaves_the_old_one(ctx: ToolContext, call: Call) -> None:
-    call("todo_write", items=["Read it"])
-    assert call("todo_write", items=[{"id": 1, "status": "done"}]).startswith("ERROR: nothing was")
-    assert call("todo_write").startswith("ERROR: missing argument 'items'")
+    call("checklist", items=["Read it"])
+    assert call("checklist", items=[{"id": 1, "status": "done"}]).startswith("ERROR: nothing was")
+    assert call("checklist").startswith("ERROR: missing argument 'items'")
     assert [todo["text"] for todo in ctx.state.todos] == ["Read it"]
-    call("todo_write", items=[])
+    call("checklist", items=[])
     assert ctx.state.todos == []
 
 
 def test_a_checklist_that_looks_like_the_persons_own_list_says_where_that_is(
     ctx: ToolContext, call: Call
 ) -> None:
-    # "Add 'renew my passport' to my to-do list", asked of a real small model. It took the tool with
-    # "todo" in its name, and the next chat had nothing on the list.
+    # "Add 'renew my passport' to my to-do list", asked of a real small model. It took this tool,
+    # which had "todo" in its name, and the next chat had nothing on the list.
+    names = [schema["function"]["name"] for schema in all_tool_schemas()]
+    assert "checklist" in names and not [name for name in names if "todo" in name]
     args = {"items": ["Renew my passport"]}
-    result = call("todo_write", **args)
+    result = call("checklist", **args)
     assert "[This checklist is for your own steps" in result and "reminder_add" in result
-    assert "reminder_add" not in str(told("todo_write", args, result))
-    assert "reminder_add" not in call("todo_write", items=[{"text": "It", "status": "done"}])
-    call("todo_write", items=[])
-    assert "reminder_add" not in call("todo_write", items=["Read it", "Change it", "Test it"])
+    assert "reminder_add" not in str(told("checklist", args, result))
+    assert "reminder_add" not in call("checklist", items=[{"text": "It", "status": "done"}])
+    call("checklist", items=[])
+    assert "reminder_add" not in call("checklist", items=["Read it", "Change it", "Test it"])
     ctx.state.update(todos=[], tool_groups={"planning"})
-    assert "reminder_add" not in call("todo_write", **args)
+    assert "reminder_add" not in call("checklist", **args)
 
 
 def test_todo_in_the_terminal_says_whose_list_it_is(tmp_path, monkeypatch, capsys) -> None:
@@ -234,14 +243,22 @@ def test_todo_in_the_terminal_says_whose_list_it_is(tmp_path, monkeypatch, capsy
     assert "only in this chat; /remind add keeps it for all of them" in said
 
 
+def test_the_checklist_answers_to_its_old_name(ctx: ToolContext, call: Call) -> None:
+    # In saved chats, in rules, and in models that know it from elsewhere.
+    for name in ("todo_write", "TodoWrite"):
+        ctx.state.update(todos=[], permission_rules={"deny": [name]})
+        assert call(name, todos=[{"content": "Read it"}]).startswith("OK: 1 on the checklist")
+        assert not can_use_tool("checklist", {}, ctx.state, lambda *_: "always")[0]
+
+
 def test_what_the_person_put_on_the_checklist_stays_there(ctx: ToolContext, call: Call) -> None:
     # `/todo add` in the terminal. The model had never heard of it, and its next list took it away.
     ctx.state.update(todos=[{"text": "Call mum", "status": "pending", "by": "user"}])
-    assert "Call mum" in call("todo_write", items=["Read it"]).splitlines()[-1]
-    call("todo_write", items=[{"text": "Read it", "status": "done"}])
+    assert "Call mum" in call("checklist", items=["Read it"]).splitlines()[-1]
+    call("checklist", items=[{"text": "Read it", "status": "done"}])
     assert [todo["text"] for todo in ctx.state.todos] == ["Read it", "Call mum"]
-    call("todo_write", items=["Read it", {"text": "call mum", "status": "done"}])
-    call("todo_write", items=["Read it"])
+    call("checklist", items=["Read it", {"text": "call mum", "status": "done"}])
+    call("checklist", items=["Read it"])
     assert [todo["text"] for todo in ctx.state.todos] == ["Read it"]
 
 
@@ -322,7 +339,7 @@ def test_a_list_says_what_stands_on_the_others(ctx: ToolContext, call: Call) -> 
     assert "[Also open: 1 in reminder_list.]" in call("task_list")
     call("task_create", title="Write the tests")
     call("inbox_capture", title="Call the bank")
-    call("todo_write", items=["Read [it]"])
+    call("checklist", items=["Read [it]"])
     assert "[Also open: 1 in task_list, 1 in inbox_list, on this chat's checklist: Read (it).]" in (
         call("reminder_list")
     )

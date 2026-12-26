@@ -18,7 +18,13 @@ from .engine import STOPPED, Message, QueryEngine
 from .ollama_client import OllamaClient
 from .state import AppState
 from .steps import HELPER_DID, RAISED, in_a_persons_words, reported
-from .tools import ToolContext, ask_at_the_terminal, last_truncated, was_cut
+from .tools import (
+    ToolContext,
+    ask_at_the_terminal,
+    canonical_name,
+    last_truncated,
+    was_cut,
+)
 
 
 class Agent:
@@ -466,7 +472,9 @@ def _render_result(call: dict, result: str, first_line: str, ok: bool, rs: _Rend
     heading = _tool_heading(name, labels, 1)
     in_short = str(call.get("outcome") or "")
     whole = _whole(result)
-    if ok and in_a_persons_words(name) and not was_cut(result):  # not "created t9f3e2c1  Buy milk"
+    if (
+        ok and in_a_persons_words(canonical_name(name)) and not was_cut(result)
+    ):  # not "created t9f3e2c1  Buy milk"
         whole = str((call.get("body") or {}).get("text") or in_short)
     printed = _printed(whole)
     asked = str((call.get("args") or {}).get("command") or about)
@@ -505,7 +513,7 @@ def _render_result(call: dict, result: str, first_line: str, ok: bool, rs: _Rend
     rs.run = _ToolRun(name, [about])
     # What starts something in the background answers the model alone, with a number to ask by. And
     # what stands apart follows as a whole.
-    told = name.endswith("_async") or call.get("apart") or in_a_persons_words(name)
+    told = name.endswith("_async") or call.get("apart") or in_a_persons_words(canonical_name(name))
     outcome = in_short if told else _outcome(result)
     if name in ("agent_call", "helper_report") and in_short != outcome:  # "1 step not done"
         outcome = " · ".join(filter(None, (in_short, outcome)))
