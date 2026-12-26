@@ -291,6 +291,22 @@ def test_an_answer_that_comes_while_somebody_types_is_not_kept_for_the_new_words
     dialog.until(lambda: (SEARCH, {"q": "qwen", "sort": "trending"}) in dialog.asked, "the search")
 
 
+def test_home_and_end_go_to_the_first_and_the_last_tab(dialog: Dialog) -> None:
+    # As in Settings, whose sections did that already.
+    page = dialog.page
+    page.click("#mbTabLib")
+    page.focus("#mbTabLib")
+    for key, tab in (
+        ("End", "installed"),
+        ("ArrowRight", "recommended"),
+        ("ArrowLeft", "installed"),
+    ):
+        page.keyboard.press(key)
+        assert page.evaluate("[mb.tab, document.activeElement.dataset.tab]") == [tab, tab], key
+    page.keyboard.press("Home")
+    assert page.evaluate("[mb.tab, document.activeElement.dataset.tab]") == ["recommended"] * 2
+
+
 def test_grey_boxes_say_what_they_wait_for(dialog: Dialog) -> None:
     """With Hugging Face slow the window was seven grey bars for up to half a minute, without a word
     about whom it waits for, or whether it still does."""

@@ -9112,9 +9112,9 @@ $('#mmPulls').onclick=()=>openModels();
 if(IS_MAC) $('#mbTabRec').textContent='For this Mac';
 document.querySelectorAll('.mb-tab').forEach(b=>b.onclick=()=>mbSelectTab(b.dataset.tab));
 $('.mb-tabs').addEventListener('keydown',e=>{
-  if(e.key!=='ArrowRight'&&e.key!=='ArrowLeft') return;
   const tabs=[...document.querySelectorAll('.mb-tab')], at=tabs.findIndex(t=>t.dataset.tab===mb.tab);
-  const next=tabs[(at+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length];
+  const to={ArrowRight:at+1,ArrowLeft:at-1,Home:0,End:-1}[e.key], next=tabs[(to+tabs.length)%tabs.length];
+  if(!next) return;
   e.preventDefault(); mbSelectTab(next.dataset.tab,{focus:false}); next.focus();
 });
 function mbSearchNow(go){ clearTimeout(mb.searchTimer); mb.goTo=go||''; return mb.tab==='hf'?mbSearchHf():mbSearchLibrary(); }
