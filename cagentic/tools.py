@@ -5987,6 +5987,17 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "name": ("title", "routine"),
     "prompt": ("task", "instructions", "instruction", "description", "text", "content", "what"),
     "web": ("internet", "web_access", "use_web", "needs_web"),
+    "message": ("commit_message", "msg", "title", "subject", "text"),
+    "all": ("add_all", "all_files"),
+    "staged": ("cached",),
+    "count": ("limit", "n", "max_count", "number"),
+    "limit": ("count", "max_results", "num_results", "per_page", "n"),
+    "repo": ("repository", "repo_name", "full_name"),
+    "number": ("issue_number", "pull_number", "pr_number", "issue", "pull_request", "pr", "id"),
+    "body": ("description", "content", "text"),
+    "state": ("status",),
+    "ref": ("branch", "commit", "sha", "tag"),
+    "commit": ("commit_hash", "hash", "sha", "revision", "rev", "ref"),
 }
 # One moment, as models spread it over fields of their own: the day apart from the hour.
 _TIME_ALIASES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {

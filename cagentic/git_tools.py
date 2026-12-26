@@ -249,8 +249,50 @@ def t_git_status(args: dict, ctx: ToolContext) -> str:
     return _truncate_ends("\n".join(parts))
 
 
+def _whole_or_cut(diff: str, note: str = "") -> str:
+    """A diff, with what to do about one that is too long to show."""
+    if len(diff) > MAX_DIFF_CHARS:
+        note = (
+            f"(This diff is {len(diff):,} characters, too long to show whole. Use stat=true for "
+            "the list of files, then paths=[...] for a few at a time.)"
+            + (f"\n{note}" if note else "")
+        )
+    return _truncate_ends(diff.rstrip("\n"), MAX_DIFF_CHARS) + (f"\n\n{note}" if note else "")
+
+
+def _of_commit(named: str, specs: list[str], stat: bool, root: Path) -> str:
+    """What one commit changed, below what was written about it.
+
+    "What did I do in the last commit?" was answered from the files as they are now: nothing.
+    """
+    rc, found = 1, ""
+    if not named.startswith("-"):  # an option of git's, and "--output=x" writes a file
+        rc, found, _ = _run_git(["rev-parse", "--verify", "--quiet", f"{named}^{{commit}}"], root)
+    if rc != 0:
+        return (
+            f"ERROR: there is no commit {named} here. git_log lists them. HEAD is the newest, "
+            "HEAD~1 the one before it."
+        )
+    cmd = ["show", "--relative", "--no-color", "--no-ext-diff", "--date=short"]
+    # A merge changed what it brought in, which is how it differs from the side it was made on.
+    cmd += [
+        "-m",
+        "--first-parent",
+        "--format=%h  %ad  %an%n%n%B%x00",
+        *(["--stat"] if stat else []),
+    ]
+    rc, out, err = _run_git([*cmd, found.strip(), "--", *(specs or ["."])], root)
+    if rc != 0:
+        return f"ERROR: git show failed: {(err or out).strip()}"
+    about, _, changes = out.partition("\0")
+    if not changes.strip():
+        where = ", ".join(s.removeprefix("./") for s in specs if s != ".") or "this folder"
+        return f"(commit {named} changed nothing in {where})"
+    return f"{about.strip()}\n\n" + _whole_or_cut(changes.lstrip("\n"))
+
+
 def t_git_diff(args: dict, ctx: ToolContext) -> str:
-    """The actual changes — unstaged by default, staged with staged=true."""
+    """The actual changes — unstaged by default, staged with staged=true, or one commit's."""
     root = Path(ctx.root)
     _prefix, problem = _repo(ctx)
     if problem:
@@ -258,6 +300,8 @@ def t_git_diff(args: dict, ctx: ToolContext) -> str:
     specs, problem = _pathspecs(args, ctx)
     if problem:
         return problem
+    if commit := str(args.get("commit") or "").strip():
+        return _of_commit(commit, specs, bool(args.get("stat")), root)
 
     staged = bool(args.get("staged", False))
     # --relative: paths from the workspace, and nothing outside it.
@@ -294,13 +338,7 @@ def t_git_diff(args: dict, ctx: ToolContext) -> str:
             )
         where = "staged" if staged else "unstaged"
         return f"(no {where} changes)" + (f"\n{note}" if note else "")
-    if len(out) > MAX_DIFF_CHARS:
-        note = (
-            f"(This diff is {len(out):,} characters, too long to show whole. Use stat=true for "
-            "the list of files, then paths=[...] for a few at a time.)"
-            + (f"\n{note}" if note else "")
-        )
-    return _truncate_ends(out.rstrip("\n"), MAX_DIFF_CHARS) + (f"\n\n{note}" if note else "")
+    return _whole_or_cut(out, note)
 
 
 def t_git_log(args: dict, ctx: ToolContext) -> str:
@@ -545,13 +583,15 @@ GIT_TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "git_diff",
             "description": (
-                "The changes, line by line: what is not staged yet, or staged=true for "
-                "what a commit would take. stat=true shows only how much per file."
+                "The changes, line by line: what is not staged yet, staged=true for what a "
+                "commit would take, or commit=HEAD for what the newest commit did (HEAD~1 the "
+                "one before). stat=true shows only how much per file."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "staged": {"type": "boolean"},
+                    "commit": {"type": "string"},
                     "stat": {"type": "boolean"},
                     "paths": {"type": "array", "items": {"type": "string"}},
                 },

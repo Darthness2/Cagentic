@@ -303,6 +303,42 @@ def test_a_path_that_does_not_exist_is_not_reported_as_unchanged(ctx):
     assert t_git_log({"paths": ["nope.py"]}, ctx) == "(no commits touch nope.py)"
 
 
+def test_what_a_commit_changed_can_be_read(ctx, repo, tmp_path_factory):
+    """ "What did I do in the last commit?" was answered with "(no unstaged changes)"."""
+    (repo / "tracked.txt").write_text("better\n")
+    git(repo, "commit", "-qam", "Make it better", "-m", "It was only the original.")
+    out = t_git_diff({"commit": "HEAD"}, ctx)
+    assert "Make it better" in out and "It was only the original." in out
+    assert "-original" in out and "+better" in out
+    first = t_git_diff({"commit": "HEAD~1"}, ctx)
+    assert "initial commit" in first and "+original" in first and "better" not in first
+    assert "tracked.txt | 2 +-" in t_git_diff({"commit": "HEAD", "stat": True}, ctx)
+    # Only what it did in the workspace, and what it did to a file.
+    (repo / "sub").mkdir()
+    (repo / "sub" / "in.txt").write_text("in\n")
+    (repo / "tracked.txt").write_text("best\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "Two files")
+    inside = ToolContext(root=repo / "sub", state=ctx.state)
+    out = t_git_diff({"commit": "HEAD"}, inside)
+    assert "+in" in out and "best" not in out
+    assert "changed nothing in this folder" in t_git_diff({"commit": "HEAD~1"}, inside)
+    out = t_git_diff({"commit": "HEAD", "paths": ["sub/in.txt"]}, ctx)
+    assert "+in" in out and "best" not in out
+    # Something else than a commit, or an option of git's.
+    aside = tmp_path_factory.mktemp("aside") / "written"
+    for wrong in ("nothing", f"--output={aside}", "HEAD~99", "HEAD:tracked.txt"):
+        out = t_git_diff({"commit": wrong}, ctx)
+        assert out.startswith("ERROR: ") and "git_log" in out, out
+    assert not aside.exists()
+
+
+def test_what_a_merge_brought_in_can_be_read(ctx, two_sides):
+    git(two_sides, "merge", "-q", "-X", "theirs", "--no-edit", "other")
+    out = t_git_diff({"commit": "HEAD"}, ctx)
+    assert "Merge branch 'other'" in out and "-ours" in out and "+theirs" in out, out
+
+
 def test_a_missing_git_is_named(ctx, monkeypatch):
     monkeypatch.setenv("PATH", "/nonexistent")
     assert "git is not installed" in t_git_status({}, ctx)
