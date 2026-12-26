@@ -2366,6 +2366,11 @@ kbd {
 .st-needs[hidden] { display: none; }
 .st-needs + .st-row { border-top: 1px solid var(--border); }
 .st-needs .st-inline { align-self: stretch; max-width: 460px; }
+.st-needs .st-inline:has(> .st-textarea) { max-width: none; align-items: flex-end; }
+.st-inline > .st-textarea { flex: 1; min-width: 0; min-height: 0; font: var(--fs-xs)/1.5 var(--code); }
+.st-servers { align-self: stretch; border: 1px solid var(--border); border-radius: var(--r-control); }
+.st-servers .st-mem-acts { align-items: center; gap: var(--s-2); }
+.st-servers .st-mem-acts .toggle { margin-right: 0; }
 .st-needs-line { display: flex; align-items: center; gap: var(--s-2); color: var(--text-2); font-size: var(--fs-xs); line-height: 1.5; }
 .st-needs-line a { color: var(--text); text-underline-offset: 2px; }
 .st-needs-line .st-dot { margin: 0 3px; }

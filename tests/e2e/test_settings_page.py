@@ -7,7 +7,9 @@ save, text thrown away because saving failed.
 
 from __future__ import annotations
 
+import json
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -450,6 +452,59 @@ def test_a_tool_says_what_it_still_needs(gw, pg, monkeypatch):
     assert not pg.is_visible("#tg-system")
     pg.click("#tgMore summary")
     assert pg.is_visible("#needs-mcp a")
+
+
+def test_a_server_is_set_up_and_looked_after_in_settings(gw, pg, tmp_path):
+    # It said "None is set up yet" and linked to a page about editing a file, and a server that
+    # couldn't start said so only in the middle of a chat.
+    (tmp_path / "server.py").write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    asked = json.loads(line)\n"
+        "    result = {'protocolVersion': '2025-06-18', 'capabilities': {}, 'tools': [{'name': 'a'}]}\n"
+        "    if 'id' in asked:\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': asked['id'], 'result': result}), flush=True)\n",
+        encoding="utf-8",
+    )
+    good = {"command": sys.executable, "args": [str(tmp_path / "server.py")]}
+    pg.evaluate("openSettings('tools')")
+    pg.click("#tgMore summary")
+    needs = pg.locator("#needs-mcp")
+    sync_api.expect(needs).to_contain_text("None is set up yet")
+    try:
+        pg.click("[data-do='server-add']")
+        pg.wait_for_selector("#settingsStatus:has-text('Paste the block first.')", timeout=5000)
+        pg.fill("#setServer", '"notes": {')
+        pg.click("[data-do='server-add']")
+        pg.wait_for_selector("#settingsStatus:has-text('Copy all of it')", timeout=5000)
+        assert pg.input_value("#setServer") == '"notes": {', "it can still be completed"
+        servers = {"notes": good, "gone": {"command": "no-such-program"}}
+        pg.fill("#setServer", json.dumps({"mcpServers": servers}))
+        pg.click("[data-do='server-add']")
+        rows = needs.locator(".st-mem-row")
+        sync_api.expect(rows).to_have_count(2, timeout=8000)
+        # One that somebody set up is no detail any more.
+        assert pg.locator("#stToolGroups #needs-mcp").count() == 1
+        sync_api.expect(rows.nth(0)).to_contain_text(
+            "no-such-program isn't installed", timeout=8000
+        )
+        sync_api.expect(rows.nth(1)).to_contain_text("1 tool", timeout=8000)
+        assert pg.input_value("#setServer") == ""  # its key doesn't stay in the page
+
+        pg.fill("#setServer", "the next one")
+        pg.click("[data-do='server-check'][data-name='gone']")
+        pg.wait_for_timeout(300)
+        assert pg.evaluate("document.activeElement.dataset.name") == "gone"
+        pg.click(".st-mem-row:has-text('notes') .toggle")
+        sync_api.expect(rows.nth(1)).to_contain_text("Switched off", timeout=8000)
+        assert "enabled" in gw.config["mcp"]["servers"]["notes"]
+        pg.click("[data-do='server-remove'][data-name='gone']")
+        pg.click("button:has-text('Remove server')")
+        sync_api.expect(rows).to_have_count(1, timeout=8000)
+        assert list(gw.config["mcp"]["servers"]) == ["notes"]
+        assert pg.input_value("#setServer") == "the next one", "what is typed outlasts all that"
+    finally:
+        gw.agent.state.mcp.shutdown()
 
 
 def test_the_folder_is_chosen_in_settings(gw, pg, tmp_path):

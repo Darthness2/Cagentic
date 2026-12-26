@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
+from cagentic import config as settings
 from cagentic import mcp_config
 from cagentic.mcp_client import (
     FALLBACK_PROTOCOL_VERSION,
@@ -479,3 +480,117 @@ def test_a_disabled_server_is_skipped():
         }
     )
     assert manager.servers == {} and manager.names() == []
+
+
+# ------------------------------------------------------- added in Settings, or by hand ----
+
+
+FRAGMENT = '"notion": {"command": "npx", "args": ["-y", "x"]}'
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"mcpServers": {%s}}' % FRAGMENT,
+        '{"mcp": {"servers": {%s}}}' % FRAGMENT,
+        '{"servers": {%s}, "inputs": []}' % FRAGMENT,  # .vscode/mcp.json
+        "{%s}" % FRAGMENT,
+        FRAGMENT,
+        FRAGMENT + ",\n",
+        "```json\n{%s}\n```" % FRAGMENT,
+        '{\n  // your servers\n  "mcpServers": {%s,},\n}' % FRAGMENT,
+        "{%s}" % FRAGMENT.replace('"notion"', "\u201cnotion\u201d"),
+        "\ufeff{%s}" % FRAGMENT,
+    ],
+)
+def test_a_block_is_taken_the_way_its_page_shows_it(text):
+    assert mcp_config.pasted(text) == {"notion": {"command": "npx", "args": ["-y", "x"]}}
+
+
+def test_the_address_of_a_hosted_server_is_enough():
+    assert mcp_config.pasted(" https://mcp.notion.com/mcp\n") == {
+        "notion": {"url": "https://mcp.notion.com/mcp"}
+    }
+    assert list(mcp_config.pasted("http://127.0.0.1:8000/mcp")) == ["127.0.0.1"]
+    assert list(mcp_config.pasted("http://localhost:8000/mcp")) == ["localhost"]
+
+
+@pytest.mark.parametrize(
+    "text, said",
+    [
+        ("", "Paste the block"),
+        ("npx -y @notionhq/notion-mcp-server", "isn't a whole block"),
+        ('{"mcpServers": {"notion": {"command": "npx"', "isn't a whole block"),
+        ('{"command": "npx"}', "has no name"),
+        ('{"name": "notion"}', "There is no server in this"),
+        ('{"notion": {"command": "npx", "env": {"KEY": "${input:key}"}}}', "notion: "),
+        ("[1, 2]", "isn't a whole block"),
+    ],
+)
+def test_what_isnt_a_block_is_answered_with_what_to_copy(text, said):
+    with pytest.raises(mcp_config.Unusable, match=said):
+        mcp_config.pasted(text)
+
+
+def test_a_server_is_put_switched_and_removed_wherever_it_stands():
+    config = {"mcpServers": {"a": {"command": "old"}, "b": {"command": "b", "disabled": True}}}
+    mcp_config.put(config, "a", {"command": "new"})
+    assert mcp_config.servers_in(config)["a"] == {"command": "new"}
+    mcp_config.switch(config, "b", True)
+    assert mcp_config.servers_in(config)["b"] == {"command": "b"}
+    mcp_config.switch(config, "a", False)
+    assert not mcp_config.switched_on(mcp_config.servers_in(config)["a"])
+    for name in "ab":
+        mcp_config.remove(config, name)
+    assert mcp_config.servers_in(config) == {}
+
+
+def test_a_server_written_into_the_file_is_there_without_a_restart(tmp_path, monkeypatch):
+    """Closing the window doesn't end the app, so the restart that it took had to be looked for."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    settings.save({"mcpServers": {"a": {"command": "a"}}})
+    loaded = settings.load()
+    manager = MCPManager(loaded)
+    first = manager.servers["a"]
+
+    def write(text: str) -> None:
+        settings.config_path().write_text(text, encoding="utf-8")
+        loaded.stamp = 0  # two edits within the same tick of the file system's clock
+
+    write('{"mcpServers": {"a": {"command": "a"}, "b": {"command": "b"}}}')
+    assert manager.names() == ["a", "b"] and manager.servers["a"] is first
+    write('{"mcpServers": {"b": {"command": "corrected"}}}')
+    assert manager.names() == ["b"] and manager.servers["b"].command == ["corrected"]
+    write('{"mcpServers": {"b": {"command": "corrected"},}')
+    assert manager.names() == ["b"] and "mistake near line 1" in manager.file_problem
+    # What the program saves next still leaves the hand edit alone.
+    write('{"mcpServers": {"c": {"command": "c"}}}')
+    assert manager.names() == ["c"] and manager.file_problem == ""
+    loaded["user_name"] = "Sam"
+    write('{"mcpServers": {"c": {"command": "c"}, "d": {"command": "d"}}}')
+    settings.save(loaded)
+    assert manager.names() == ["c", "d"]
+
+
+def test_how_a_server_is_doing_is_told_in_one_place(stdio_server):
+    manager = MCPManager(
+        {
+            "mcpServers": {
+                "bad": {"command": "npx 'x"},
+                "good": {"command": stdio_server.command},
+                "gone": {"command": "no-such-program-here"},
+                "off": {"command": "x", "disabled": True},
+            }
+        }
+    )
+    try:
+        states = {one["name"]: one["state"] for one in manager.overview()}
+        assert states == {"bad": "failed", "good": "idle", "gone": "idle", "off": "off"}
+        manager.check("good", "gone", "bad")
+        rows = {one["name"]: one for one in manager.overview()}
+        assert (rows["good"]["state"], rows["good"]["said"]) == ("ready", "1 tool")
+        assert rows["gone"]["state"] == "failed" and "isn't installed" in rows["gone"]["said"]
+        with pytest.raises(MCPError, match="off is switched off"):
+            manager.get("Off")
+    finally:
+        manager.shutdown()

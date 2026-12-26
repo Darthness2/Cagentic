@@ -150,6 +150,8 @@ class Config(dict):
     def __init__(self, values: dict) -> None:
         super().__init__(values)
         self.base: dict[str, Any] = copy.deepcopy(values)
+        self.stamp = 0  # of the file, when `reread` last looked at it
+        self.mistake = ""  # what it said about the file then
 
 
 _problem = ""
@@ -425,6 +427,44 @@ def save(cfg: dict) -> None:
         with contextlib.suppress(OSError):
             # Always the same content, so a key removed in Settings is gone from here too.
             _write(backup_path(), data)
+
+
+def reread(cfg: dict, *keys: str) -> str:
+    """Take over what config.json says now about these settings. "", or what is wrong with it.
+
+    For the ones that people write there by hand, going by a server's own instructions. The app
+    only read them when it started, and closing its window doesn't end it.
+    """
+    if not isinstance(cfg, Config):
+        return ""
+    try:
+        stamp = config_path().stat().st_mtime_ns
+        if stamp == cfg.stamp:
+            return cfg.mistake
+        raw = _patiently(config_path().read_bytes)
+    except OSError:
+        return cfg.mistake
+    with _SAVE_LOCK:
+        cfg.stamp, cfg.mistake = stamp, ""
+        try:
+            stored = _parse(raw)
+        except ValueError as exc:
+            cfg.mistake = (
+                f"Your settings file {exc}. What you change in it counts once that is corrected."
+            )
+            return cfg.mistake
+        stored = {key: stored[key] for key in keys if key in stored}
+        fresh = _map_secrets(_usable(stored, _DEFAULTS, []), secret_store.unprotect)
+        for key in keys:
+            if cfg.get(key) != cfg.base.get(key):
+                continue  # changed here, and not saved yet
+            value = fresh.get(key, copy.deepcopy(_DEFAULTS.get(key)))
+            for settings in (cfg, cfg.base):
+                if value is None:
+                    settings.pop(key, None)
+                else:
+                    settings[key] = copy.deepcopy(value)
+    return ""
 
 
 def default(key: str) -> Any:

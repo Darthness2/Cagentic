@@ -76,6 +76,7 @@ from . import learn as _learn
 from .browser import bridge_of, extension_origin
 from .fmt import fmt_bytes
 from .github import whose_token
+from .mcp_client import MCPManager
 from .ollama_client import OllamaError, can_chat
 from .project_scope import command_summaries
 from .providers import (
@@ -3131,7 +3132,8 @@ class Gateway:
 
     def _tool_group_settings(self) -> list[dict]:
         active = active_groups(self.agent.state.tool_groups)
-        servers = list(mcp_config.servers_in(self.config))
+        entries = mcp_config.servers_in(self.config)
+        servers = sorted(name for name, it in entries.items() if mcp_config.switched_on(it))
         groups = []
         for name in dict.fromkeys([*GROUP_LABELS, *TOOL_GROUPS]):
             if name not in TOOL_GROUPS:
@@ -3149,7 +3151,7 @@ class Gateway:
                     "enabled": self.panels_enabled if name == "widgets" else name in active,
                     # One that somebody set up is no longer a detail.
                     "more": (name in FOLDED_GROUPS or name not in GROUP_LABELS)
-                    and not (name == "mcp" and servers),
+                    and not (name == "mcp" and entries),
                 }
             )
         return groups
@@ -3180,8 +3182,40 @@ class Gateway:
                 "from_env": bool(from_env) and not state.github_token,
                 **self._github_said,
             },
-            "mcp": {"servers": list(mcp_config.servers_in(self.config))},
+            "mcp": {"servers": self._mcp().overview(), "problem": self._mcp().file_problem},
         }
+
+    def _mcp(self) -> MCPManager:
+        state = self.agent.state
+        if state.mcp is None:
+            state.update(mcp=MCPManager(self.config))
+        return state.mcp
+
+    def change_server(self, data: dict) -> dict:
+        """Add MCP servers by the block that a server's own page shows, or check, switch or remove
+        one. Only the page on this computer gets here: a server is a program that it starts."""
+        what, name, manager = data.get("do"), str(data.get("name") or ""), self._mcp()
+        manager.refresh()  # what was written into the file by hand meanwhile stays
+        if what == "add":
+            try:
+                found = mcp_config.pasted(str(data.get("text") or ""))
+            except mcp_config.Unusable as exc:
+                return {"error": str(exc)}
+            for added, entry in found.items():
+                mcp_config.put(self.config, added, entry)
+        elif name not in mcp_config.servers_in(self.config):
+            return {"error": "That server isn't in the settings any more."}
+        elif what == "switch":
+            mcp_config.switch(self.config, name, data.get("on") is True)
+        elif what == "remove":
+            mcp_config.remove(self.config, name)
+        elif what != "check":
+            return {"error": "That didn't work. Reload the page and try again."}
+        problem = None if what == "check" else self._persist_command_config()
+        manager.refresh()
+        manager.check(*(found if what == "add" else [name]))
+        settings = self.get_settings()
+        return {**settings, "error": problem} if problem else settings
 
     def _use_github_token(self, token: str | None) -> None:
         """Save a GitHub access token, and ask GitHub whose it is: one that was only half copied
@@ -6184,25 +6218,18 @@ class Gateway:
             return {"ok": True, "text": "\n".join(lines)}
 
         if cmd == "mcp":
-            from .mcp_client import MCPManager
-
-            if agent.state.mcp is None:
-                agent.state.update(mcp=MCPManager(cfg))
-            manager = agent.state.mcp
+            manager = self._mcp()
             if not full_arg:
-                names = manager.names()
-                if not names:
+                if not manager.names() and not mcp_config.servers_in(cfg):
                     return {"ok": True, "text": "no MCP servers configured"}
-                return {
-                    "ok": True,
-                    "text": "MCP servers:\n" + "\n".join(f"  {name}" for name in names),
-                }
+                lines = [f"  {one['name']}: {one['said']}" for one in manager.overview()]
+                return {"ok": True, "text": "MCP servers:\n" + "\n".join(lines)}
             try:
                 tools = manager.list_tools(full_arg)
             except Exception as exc:
                 return {"ok": False, "text": str(exc)}
             if not tools:
-                return {"ok": True, "text": f"server '{full_arg}' exposes no tools"}
+                return {"ok": True, "text": f"{full_arg} has no tools"}
             lines = [f"{full_arg}: {len(tools)} tool(s)"]
             for tool in tools[:40]:
                 name = tool.get("name", "?")
@@ -6913,6 +6940,16 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             result = gw.erase_all_data()
             self._json(result, status=409 if result.get("error") else 200)
+            return
+        if path == "/api/servers":
+            if not self._from_this_screen():
+                self._json(
+                    {"error": "This can only be changed on the computer Cagentic runs on."},
+                    status=403,
+                )
+                return
+            result = gw.change_server(self._body())
+            self._json(result, status=400 if result.get("error") else 200)
             return
         if path == "/api/files/show":
             if not self._from_this_screen():

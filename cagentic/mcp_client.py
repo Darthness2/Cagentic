@@ -26,6 +26,7 @@ What people ran into, and what holds now:
 
 from __future__ import annotations
 
+import copy
 import itertools
 import json
 import logging
@@ -37,7 +38,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import __version__, mcp_config, mcp_text
-from .config import is_secret_key
+from .config import is_secret_key, reread
 from .mcp_transports import Http, MCPError, Program, SessionOver
 from .steps import STOPPED
 
@@ -356,7 +357,14 @@ class MCPServer:
 
     def list_tools(self, *, force: bool = False, stopping: Stopping = _never) -> list[dict]:
         if self.tools is None or force:
-            self.tools = self._all("tools/list", "tools", stopping)
+            try:
+                self.tools = self._all("tools/list", "tools", stopping)
+            except Stopped:
+                raise
+            except MCPError as exc:
+                self.problem = str(exc)
+                raise
+            self.problem = ""
         return self.tools
 
     def call_tool(self, name: str, arguments: dict, *, stopping: Stopping = _never) -> dict:
@@ -436,72 +444,123 @@ class MCPManager:
     """Holds one MCPServer per configured server. Lazy-starts on first use."""
 
     def __init__(self, config: dict | None = None) -> None:
-        self.config = config or {}
+        self.config = {} if config is None else config
         self.servers: dict[str, MCPServer] = {}
         # Those whose entry can't be used, with the reason.
         self.problems: dict[str, str] = {}
-        self._load_from_config()
+        self.file_problem = ""  # the settings file itself can't be read
+        self._made_from: dict[str, Any] = {}
+        self._checking: set[str] = set()
+        self._lock = threading.Lock()
+        self.refresh()
 
-    def _load_from_config(self) -> None:
-        for name, entry in mcp_config.servers_in(self.config).items():
-            if not mcp_config.switched_on(entry):
-                continue
-            try:
-                server = MCPServer(name=name, **mcp_config.read(entry))
-            except mcp_config.Unusable as exc:
-                self.problems[name] = str(exc)
-                logger.warning("mcp server '%s' can't be used: %s", name, exc)
-                continue
-            server.verify = lambda: not self.config.get("insecure_ssl")
-            self.servers[name] = server
+    def refresh(self) -> None:
+        """Go by the settings as they are now, also by what somebody has just written into the file.
+
+        It took a restart, and closing the window isn't one: the app stays in the tray.
+        """
+        with self._lock:
+            self.file_problem = reread(self.config, "mcp", "mcpServers")
+            entries = mcp_config.servers_in(self.config)
+            entries = {name: it for name, it in entries.items() if mcp_config.switched_on(it)}
+            for name, made_from in list(self._made_from.items()):
+                if name not in entries or entries[name] != made_from:
+                    del self._made_from[name]
+                    self.problems.pop(name, None)
+                    if server := self.servers.pop(name, None):
+                        threading.Thread(target=server.stop, daemon=True).start()
+            for name, entry in entries.items():
+                if name not in self._made_from:
+                    self._made_from[name] = copy.deepcopy(entry)
+                    self._make(name, entry)
+
+    def _make(self, name: str, entry: Any) -> None:
+        try:
+            server = MCPServer(name=name, **mcp_config.read(entry))
+        except mcp_config.Unusable as exc:
+            self.problems[name] = str(exc)
+            logger.warning("mcp server '%s' can't be used: %s", name, exc)
+            return
+        server.verify = lambda: not self.config.get("insecure_ssl")
+        self.servers[name] = server
 
     def names(self) -> list[str]:
         """Every server that is switched on, also one that can't be used: asking for it says why."""
+        self.refresh()
         return sorted([*self.servers, *self.problems])
 
     def get(self, name: str) -> MCPServer:
         """The server of that name, which starts when it is first asked something."""
         # Whether it is "notion" or "Notion", a model doesn't always remember.
-        name = next((one for one in self.names() if one.lower() == name.strip().lower()), name)
+        known = [*self.names(), *mcp_config.servers_in(self.config)]
+        name = next((one for one in known if one.lower() == name.strip().lower()), name)
         if name in self.problems:
             raise MCPError(f"{name} can't be started. {self.problems[name]}")
+        if name in known and name not in self.servers:
+            raise MCPError(
+                f"{name} is switched off. Settings > Tools > MCP servers has its switch."
+            )
         if name not in self.servers:
             there = ", ".join(self.names())
             raise MCPError(
                 f"There is no MCP server called {name}. "
-                + (f"There are: {there}." if there else "None is set up yet.")
+                + (f"There are: {there}. " if there else "None is set up yet. ")
+                + self.file_problem
             )
         return self.servers[name]
 
-    def list_tools(self, server: str, *, stopping: Stopping = _never) -> list[dict]:
-        return self.get(server).list_tools(stopping=stopping)
+    def list_tools(self, server: str) -> list[dict]:
+        """What a server has now, for a person who asks."""
+        return self.get(server).list_tools(force=True)
 
     def overview(self) -> list[dict]:
         """Every server in the settings, and how it is doing: {name, state, said, tools}.
 
         `state` is "ready", "starting", "idle" (it starts when it is needed), "failed", or "off".
         """
+        self.refresh()
         rows = []
-        entries = mcp_config.servers_in(self.config)
-        for name in sorted({*entries, *self.servers}):
+        for name in sorted({*mcp_config.servers_in(self.config), *self.servers}, key=str.lower):
             server = self.servers.get(name)
             tools: int | None = None
             if server is None:
                 wrong = self.problems.get(name, "")
                 state, said = ("failed", wrong) if wrong else ("off", "Switched off")
+            elif server.starting or (name in self._checking and not server.running):
+                state, said = "starting", "Starting… The first time can take a few minutes."
+            elif server.problem:
+                state, said = "failed", server.problem
             elif server.running:
                 tools = None if server.tools is None else len(server.tools)
                 state, said = "ready", "Running"
                 if tools is not None:
                     said = f"{tools} tool{'' if tools == 1 else 's'}"
-            elif server.starting:
-                state, said = "starting", "Starting…"
-            elif server.problem:
-                state, said = "failed", server.problem
             else:
                 state, said = "idle", "Starts when it is needed"
             rows.append({"name": name, "state": state, "said": said, "tools": tools})
         return rows
+
+    def check(self, *names: str) -> None:
+        """Start servers to see whether they work. `overview` tells: this waits only a moment, which
+        is enough for most of them, and for a program that isn't there."""
+
+        def look(server: MCPServer) -> None:
+            try:
+                server.list_tools(force=True)
+            except MCPError:
+                pass  # it is in `server.problem`
+            finally:
+                self._checking.discard(server.name)
+
+        looks = []
+        for name in names:
+            if (server := self.servers.get(name)) and name not in self._checking:
+                self._checking.add(name)
+                looks.append(threading.Thread(target=look, args=(server,), daemon=True))
+                looks[-1].start()
+        until = time.monotonic() + 1
+        for one in looks:
+            one.join(max(0.0, until - time.monotonic()))
 
     def find_tool(self, called: str) -> tuple[str, str] | None:
         """The (server, tool) that a call by this name can only mean, or None.

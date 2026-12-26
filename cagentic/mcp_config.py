@@ -13,6 +13,7 @@ opening.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -33,18 +34,29 @@ class Unusable(ValueError):
 
 def servers_in(config: dict) -> dict[str, Any]:
     """Every server's entry by its name, whichever of the usual places it stands in."""
-    mcp = config.get("mcp")
-    mcp = mcp if isinstance(mcp, dict) else {}
     found: dict[str, Any] = {}
-    for block in (mcp.get("servers"), mcp.get("mcpServers"), config.get("mcpServers")):
-        for name, entry in block.items() if isinstance(block, dict) else ():
-            if name == "mcpServers" and isinstance(entry, dict) and not _starts_something(entry):
-                # The copied block, pasted whole into ours.
-                for inner, its in entry.items():
-                    found.setdefault(str(inner), its)
-            else:
+    for block in _blocks(config):
+        for name, entry in block.items():
+            if not _is_a_block(name, entry):
                 found.setdefault(str(name), entry)
     return found
+
+
+def _blocks(config: dict) -> list[dict]:
+    """The places that hold servers by their name."""
+    mcp = config.get("mcp")
+    mcp = mcp if isinstance(mcp, dict) else {}
+    blocks = []
+    for block in (mcp.get("servers"), mcp.get("mcpServers"), config.get("mcpServers")):
+        if isinstance(block, dict):
+            blocks.append(block)
+            # The copied block, pasted whole into ours.
+            blocks += [entry for name, entry in block.items() if _is_a_block(name, entry)]
+    return blocks
+
+
+def _is_a_block(name: str, entry: Any) -> bool:
+    return name == "mcpServers" and isinstance(entry, dict) and not _starts_something(entry)
 
 
 def switched_on(entry: Any) -> bool:
@@ -71,6 +83,77 @@ def read(entry: Any) -> dict[str, Any]:
         "env": _texts(entry.get("env"), "env"),
         "cwd": os.path.expanduser(cwd) if isinstance(cwd, str) else "",
     }
+
+
+def pasted(text: str) -> dict[str, dict]:
+    """The servers in a block that somebody copied from a server's page. Raises `Unusable`."""
+    if address := re.fullmatch(r"\s*(https?://([^/\s:]+)\S*)\s*", text):
+        # All that the page of a hosted one shows. "mcp.notion.com" is called notion.
+        said = [one for one in address[2].split(".")[:-1] if one not in ("mcp", "www", "api")]
+        name = said[-1] if said and not said[-1].isdigit() else address[2]
+        return {name: {"url": address[1]}}
+    block = _object(text)
+    if isinstance(block.get("servers"), dict):  # the file that VS Code has only for servers
+        block = {"mcpServers": block["servers"]}
+    if _starts_something(block):
+        raise Unusable('The server has no name yet. Put one in front of it: "notion": { … }')
+    named = {k: v for k, v in block.items() if isinstance(v, dict) and _starts_something(v)}
+    found = servers_in(block) or named
+    if not found:
+        raise Unusable(
+            'There is no server in this. Its page shows a block that has a "command" or a '
+            '"url" in it, and often begins with "mcpServers".'
+        )
+    for name, entry in found.items():
+        try:
+            read(entry)
+        except Unusable as exc:
+            raise Unusable(f"{name}: {exc}") from None
+    return found
+
+
+def _object(text: str) -> dict:
+    """The block as it was meant. Pages leave out the braces around it, or put comments into it, and
+    copying takes along the marks of a code block."""
+    text = re.sub(r"^\s*```\w*|```\s*$", "", text.strip().lstrip("\ufeff")).strip()
+    if not text:
+        raise Unusable("Paste the block from the server's page first.")
+    plain = text.translate({0x201C: '"', 0x201D: '"', 0xA0: " "})
+    plain = re.sub(r"(?m)^\s*//.*$", "", plain)
+    plain = re.sub(r",(\s*[}\]])", r"\1", plain)
+    for one in (text, plain, "{" + plain.strip().rstrip(",") + "}"):
+        try:
+            block = json.loads(one)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(block, dict):
+            return block
+    raise Unusable("This isn't a whole block. Copy all of it, from the first { to the last }.")
+
+
+def put(config: dict, name: str, entry: dict) -> None:
+    """Set a server up, in place of one of that name."""
+    remove(config, name)
+    if not isinstance(config.get("mcp"), dict):
+        config["mcp"] = {}
+    mcp = config["mcp"]
+    if not isinstance(mcp.get("servers"), dict):
+        mcp["servers"] = {}
+    mcp["servers"][name] = entry
+
+
+def remove(config: dict, name: str) -> None:
+    for block in _blocks(config):
+        block.pop(name, None)
+
+
+def switch(config: dict, name: str, on: bool) -> None:
+    for block in _blocks(config):
+        if isinstance(entry := block.get(name), dict):
+            entry.pop("disabled", None)
+            entry.pop("enabled", None)
+            if not on:
+                entry["enabled"] = False
 
 
 def split_command(line: str, *, windows: bool = os.name == "nt") -> list[str]:
