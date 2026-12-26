@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import hang_up
@@ -60,27 +61,33 @@ class Trace:
 
     def __init__(self) -> None:
         self.steps: list[str] = []
+        self.now = ""  # the step it is at, or the last one it took
         self._about: dict[str, str] = {}
         self._undone: set[int] = set()
         self._for_the_chat = False
 
     def note(self, kind: str, data: dict) -> None:
         if kind == "tool_call":
-            self._about[str(data.get("id"))] = str(data.get("summary") or "")
+            self._about[str(data.get("id"))] = about = str(data.get("summary") or "")
+            doing = str(data.get("doing") or "")
+            self.now = f"{doing}: {about}" if about not in ("", ".") else doing
         elif kind == "tool_denied":
             self._for_the_chat |= data.get("reason") == NOBODY_TO_ASK
         elif kind == "tool_result":
             step, outcome = str(data.get("step") or ""), str(data.get("outcome") or "")
             about = " ".join(self._about.pop(str(data.get("id")), "").split())
+            if about == ".":  # the folder it works in
+                about = Path(str(data.get("ctx_root") or "")).name
             what = f"{step} {about}".strip()
-            if data.get("went") == "ok":
-                what += f", {outcome}" if outcome else ""
+            if data.get("went") == "ok" and not outcome[:1].isupper():
+                what += f", {outcome}" if outcome else ""  # "Read notes.txt, 3 lines"
             else:
                 if data.get("went") == "unrun":
                     self._undone.add(len(self.steps))
                     what = f"Not done: {what[:1].lower()}{what[1:]}"
                 what += f". {outcome.rstrip('.')}." if outcome else ""
             self.steps.append(what)
+            self.now = what
 
     def __str__(self) -> str:
         """For the chat that sent it, after the answer. Empty when it used no tools."""

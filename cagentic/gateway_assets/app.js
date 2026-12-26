@@ -2950,8 +2950,10 @@ function paintWait(){
   }
   row.querySelector('.thinking-timer').textContent=seconds<1?'':fmtSeconds(Math.floor(seconds)*1000)+(usual>seconds?' of about '+fmtSeconds(usual*1000):'');
   // What a step is about: "Running a command", then the command.
-  const about=row.querySelector('.thinking-about'), what=wait.phase==='tool'?toolNow()?.querySelector('.tsum')?.textContent||'':'';
+  const tool=wait.phase==='tool'&&toolNow(), about=row.querySelector('.thinking-about'), at=row.querySelector('.thinking-at');
+  const what=tool&&tool.querySelector('.tsum')?.textContent||'', step=tool&&tool._at?'\u00b7 '+tool._at:'';
   if(about.textContent!==what) about.textContent=what;
+  if(at.textContent!==step) at.textContent=step;
   const hint=row.querySelector('.thinking-hint'), more=waitHint(seconds);
   if(hint.textContent!==more){ hint.textContent=more; if(more) scrollDown(); }
 }
@@ -2990,7 +2992,7 @@ function statusLine(){
     t.setAttribute('role','status'); t.setAttribute('aria-live','polite');
     // Before the first word it is where the reply will be: the mark, what is happening, for how
     // long, and, once it takes a while, one line on why.
-    t.innerHTML=avatarHTML()+'<span class="thinking-text"><span class="thinking-main"><span class="thinking-label"></span><span class="thinking-about"></span><span class="thinking-timer" aria-hidden="true"></span></span><span class="thinking-hint"></span></span>';
+    t.innerHTML=avatarHTML()+'<span class="thinking-text"><span class="thinking-main"><span class="thinking-label"></span><span class="thinking-about"></span><span class="thinking-at"></span><span class="thinking-timer" aria-hidden="true"></span></span><span class="thinking-hint"></span></span>';
   }
   keepThinkingLast(); clearInterval(wait.timer); wait.timer=setInterval(paintWait,250);
 }
@@ -3079,6 +3081,9 @@ function handle(ev){
     const row=toolRowFor(d); if(row) finishToolRow(row,d);
     if(state.busy) showStatus(toolNow()?'tool':'thinking');
     if(/_async$/.test(d.name)) lookBeside();
+  } else if(k==='tool_progress'){
+    // "Asking a helper" stood there for minutes, and nothing said whether it got anywhere.
+    const row=live.toolRows.get(d.id); if(row){ row._at=d.text; if(live.thinking) paintWait(); }
   } else if(k==='permission'){ showPermission(d);
   } else if(k==='question'){ showQuestion(d);
   } else if(k==='context'){
@@ -4976,13 +4981,17 @@ async function lookBeside(answer){
 function paintBeside(jobs){
   const box=$('#besideBox'), list=$('#besideList'), now=jobs.map(j=>j.id).join();
   box.classList.toggle('hidden',!jobs.length);
-  // Only the times are written again: the Stop button under the pointer would be a new one each time.
+  // Only what changes is written again: the Stop button under the pointer would be a new one each time.
   if(now!==beside.jobs){
     beside.jobs=now;
-    list.innerHTML=jobs.map(j=>'<li class="queue-row" data-job="'+esc(j.id)+'"><span class="tool-spin" aria-hidden="true"></span><span class="queue-text" title="'+esc(j.title)+'">'+esc(j.title)+'</span><span class="queue-files"></span>'+
+    list.innerHTML=jobs.map(j=>'<li class="queue-row" data-job="'+esc(j.id)+'"><span class="tool-spin" aria-hidden="true"></span><span class="queue-text" title="'+esc(j.title)+'">'+esc(j.title)+'<span class="queue-now"></span></span><span class="queue-files"></span>'+
       '<button class="icon-btn sm" type="button" title="Stop" aria-label="Stop: '+esc(j.title)+'"><svg class="ico" aria-hidden="true"><use href="#i-stop"/></svg></button></li>').join('');
   }
-  jobs.forEach((j,i)=>{ list.children[i].querySelector('.queue-files').textContent=fmtSeconds(j.seconds*1000); });
+  jobs.forEach((j,i)=>{
+    const row=list.children[i];
+    row.querySelector('.queue-files').textContent=fmtSeconds(j.seconds*1000);
+    row.querySelector('.queue-now').textContent=j.now||'';
+  });
 }
 $('#besideList').addEventListener('click',e=>{
   const b=e.target.closest('button'); if(!b||b.disabled) return;

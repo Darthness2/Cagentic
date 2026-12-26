@@ -1516,6 +1516,8 @@ class StreamingToolExecutor:
         # Set by a front end that can put a question to somebody and wait for the answer. The
         # terminal does not need one — it owns stdin — so this stays None there.
         self.ask_user: Callable[[str, list[str]], str] | None = None
+        # Told what a long call is at (its id, and a few words). Can come from any thread.
+        self.progress: Callable[[str, str], None] | None = None
         # Seconds of this turn spent on a person who was asked something.
         self.waited = 0.0
         # Calls the person said no to since their last message. Models repeat a
@@ -1698,7 +1700,14 @@ class StreamingToolExecutor:
             yield dispatch(name, args, ctx)
 
         spin_label = running_label(tool) + (f"  {summary[:60]}" if summary else "")
-        with ui.Spinner(spin_label):
+        with ui.Spinner(spin_label) as spinner:
+
+            def progress(text: str) -> None:
+                spinner.set_label(f"{spin_label} \u00b7 {text}")
+                if self.progress is not None:
+                    self.progress(tid, text)
+
+            ctx.progress = progress
             try:
                 if name in _CAN_BE_LEFT and isinstance(self.engine, QueryEngine):
                     (result,) = self.engine._until_stopped(run())

@@ -3203,6 +3203,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .queue-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
 .queue-files { flex: none; margin-right: var(--s-2); color: var(--text-dim); font-size: var(--fs-xs); }
 .queue-row .tool-spin { margin-right: var(--s-1); }
+.queue-now { margin-left: var(--s-2); color: var(--text-dim); }
 .queue-row .icon-btn.sm { flex: none; width: 28px; height: 28px; }
 .queue-row .icon-btn.sm .ico { width: 14px; height: 14px; }
 
@@ -3340,7 +3341,9 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .thinking-row .thinking-text { padding-top: 0; }
 .thinking-row .thinking-main { flex-wrap: nowrap; min-height: 28px; align-items: center; min-width: 0; }
 .thinking-row :is(.thinking-label, .thinking-timer) { flex: none; white-space: nowrap; }
-.thinking-about { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); }
-.thinking-about:empty, .thinking-row .thinking-timer:empty { display: none; }
+.thinking-about, .thinking-at { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); }
+/* Where there is little room, what a helper is at matters more than its whole job. */
+.thinking-about { flex-shrink: 3; }
+.thinking-row :is(.thinking-about, .thinking-at, .thinking-timer):empty { display: none; }
 .thinking-row.in-reply .j-avatar { display: none; }
 .msg-body:empty { display: none; }

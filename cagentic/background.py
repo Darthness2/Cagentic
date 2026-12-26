@@ -111,6 +111,10 @@ class BackgroundJob:
     quiet: bool = False  # whoever ended it knows, so its chat needn't be told
     started_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
+    now: str = ""  # the step a helper is at
+
+    def say(self, now: str) -> None:
+        self.now = now
 
 
 def _write_down(job: BackgroundJob, **facts: Any) -> None:
@@ -199,14 +203,14 @@ class BackgroundExecutor:
         return self._start(job, self._run_bash, command, cwd, timeout, sandbox, network, config)
 
     def submit_dream(
-        self, prompt: str, run: Callable[[str], str], chat: str = "", title: str = ""
+        self, prompt: str, run: Callable[[BackgroundJob], str], chat: str = "", title: str = ""
     ) -> str:
-        """Run a helper in the background: `run(prompt)` gives its result, as `agent_call` does.
+        """Run a helper in the background: `run(job)` gives its result, as `agent_call` does.
         *title* is what a person knows it by."""
         label = title or prompt[:120]
         job = BackgroundJob(id=new_id(TaskKind.DREAM), kind="dream", label=label, chat=chat)
         # Asked for now: the chat may have been left by the time the thread gets going.
-        return self._start(job, self._run_dream, prompt, run, self.errand(chat))
+        return self._start(job, self._run_dream, run, self.errand(chat))
 
     def status(self, job_id: str) -> Optional[BackgroundJob]:
         with self._lock:
@@ -384,8 +388,7 @@ class BackgroundExecutor:
     def _run_dream(
         self,
         job: BackgroundJob,
-        prompt: str,
-        run: Callable[[str], str],
+        run: Callable[[BackgroundJob], str],
         errand: ContextManager[Call],
     ) -> None:
         nothing = "ERROR: the helper ended without an answer: "
@@ -394,7 +397,7 @@ class BackgroundExecutor:
                 job.call = call
                 if job.stopping:
                     call.hang_up()
-                text = run(prompt) or nothing + "It said nothing."
+                text = run(job) or nothing + "It said nothing."
             unfinished = f"ERROR: {STOPPED}"
             if text.startswith(unfinished) and not job.stopping:
                 # Somebody needed the memory its model was in. What it did until then stays.

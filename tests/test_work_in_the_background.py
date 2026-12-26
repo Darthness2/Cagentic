@@ -10,6 +10,7 @@ from __future__ import annotations
 import sys
 import time
 from pathlib import Path
+from typing import Iterator
 
 import pytest
 from test_before_the_first_word import FakeOllama, Turn, _until
@@ -40,7 +41,7 @@ def ollama():
 
 
 @pytest.fixture
-def gw(ollama, tmp_path, monkeypatch) -> Gateway:
+def gw(ollama, tmp_path, monkeypatch) -> Iterator[Gateway]:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path / "root"))
     monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
@@ -50,7 +51,9 @@ def gw(ollama, tmp_path, monkeypatch) -> Gateway:
     gw = Gateway(agent, config, port=19562)
     gw.engine.learning = False
     gw.engine.state.permissions["agent_call_async"] = "always"
-    return gw
+    yield gw
+    background.end_quietly(lambda _job: True)
+    gw.proactive_monitor.enabled = False  # what just ended would ring in the next test's folder
 
 
 def run_a_command(gw: Gateway, ollama: FakeOllama, folder: Path) -> str:
@@ -218,6 +221,31 @@ def test_what_a_helper_found_is_there_without_another_message(gw, ollama) -> Non
     assert Turn(gw, "What did it find?").ends_within(5)
     assert str(ollama.chats()[-1]["messages"]).count("The helper for") == 1
     assert gw.beside(chat)["ended"] == []  # that was before this message
+
+
+def test_the_page_says_what_a_helper_is_at(gw, ollama) -> None:
+    """In the chat that waits for it, and above the message box for one in the background."""
+    gw.engine.state.permissions["agent_call"] = "always"
+    look = [{"function": {"name": "list_dir", "arguments": {}}}]
+    ollama.work_calls = [look]
+    job = {"title": "Look", "prompt": "ERRAND: what is there?"}
+    ollama.tool_calls = [{"function": {"name": "agent_call", "arguments": job}}]
+    waits = Turn(gw, "Have a helper look")
+
+    def at() -> list[dict]:
+        return [d for k, d in waits.events if k == "tool_progress"]
+
+    _until(lambda: len(at()) == 2)  # it is still at work: its second step waits
+    assert [d["text"] for d in at()] == ["Looking in a folder", "Looked in root, 0 items"]
+    [call] = [d for k, d in waits.events if k == "tool_call"]
+    assert {d["id"] for d in at()} == {call["id"]}
+    ollama.can_work.set()
+    assert waits.ends_within(5)
+
+    ollama.work_calls = [look]
+    send_a_helper(gw, ollama)
+    ollama.can_work.set()
+    _until(lambda: gw.beside(gw.session["id"])["running"][0]["now"] == "Looked in root, 0 items")
 
 
 def test_the_bell_says_it_when_nobody_was_looking(gw, ollama, monkeypatch) -> None:

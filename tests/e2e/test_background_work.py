@@ -25,7 +25,8 @@ FOUND = "The second one is wrong: its <b>date</b> is from last year."
 
 
 class SendsHelpers(ScriptedClient):
-    """A model that hands everything to a helper, which works until `can_end` is set."""
+    """A model that hands everything to a helper, which looks around, then works until `can_end`
+    is set."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -34,12 +35,21 @@ class SendsHelpers(ScriptedClient):
     def _reply(self, messages):
         asked = [str(m.get("content")) for m in messages if m.get("role") == "user"]
         if asked and asked[0].startswith("JOB"):
+            if messages[-1].get("role") == "user":
+                return self._call("grep", {"pattern": "a <b>date</b>"})
             self.can_end.wait(20)
             return {"role": "assistant", "content": FOUND}
-        if messages[-1].get("role") != "user" or "background" not in asked[-1]:
+        if messages[-1].get("role") != "user":
             return {"role": "assistant", "content": "I have sent a helper."}
-        job = {"prompt": "JOB: read all three", "title": "Read all <three>"}
-        call = {"function": {"name": "agent_call_async", "arguments": job}}
+        tool = "agent_call_async" if "background" in asked[-1] else "agent_call"
+        return self._call(tool, {"prompt": "JOB: read all three", "title": "Read all <three>"})
+
+    def chat(self, model=None, messages=(), **k):
+        told = super().chat(model, messages, **k)
+        return told.get("message", told)  # with the calls: this is how a helper asks
+
+    def _call(self, name, arguments):
+        call = {"function": {"name": name, "arguments": arguments}}
         return {"role": "assistant", "content": "", "tool_calls": [call]}
 
 
@@ -60,7 +70,7 @@ def pg(client, tmp_path, monkeypatch):
     config = {"gateway": {"port": PORT}, "proactive": {"desktop_notifications": False}}
     gateway = Gateway(agent, config, port=PORT)
     gateway.engine.learning = False
-    gateway.engine.state.permissions["agent_call_async"] = "always"
+    gateway.engine.state.permissions.update(agent_call="always", agent_call_async="always")
     assert gateway.start()
     try:
         with sync_api.sync_playwright() as p:
@@ -96,6 +106,19 @@ def test_what_a_helper_found_appears_by_itself(client, pg):
     pg.wait_for_selector(".msg-row.apart")
     assert pg.locator(".msg-row.apart").count() == 1
     assert pg.inner_text(".msg-row.apart") in live
+
+
+def test_the_page_says_what_a_helper_is_at(client, pg):
+    looked = "Searched for a <b>date</b>"
+    pg.fill("#input", "Which of the three is wrong?")
+    pg.press("#input", "Enter")
+    until(lambda: looked in pg.inner_text(".thinking-row .thinking-at"))
+    assert pg.inner_text(".thinking-row .thinking-label") == "Asking a helper"
+    client.can_end.set()
+    until(lambda: not pg.evaluate("state.busy"))
+    client.can_end.clear()
+    ask(pg)
+    until(lambda: looked in pg.inner_text("#besideBox"))
 
 
 def test_a_helper_can_be_stopped_beside_the_chat(pg):

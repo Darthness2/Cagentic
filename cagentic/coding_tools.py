@@ -15,8 +15,9 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import textwrap
 import uuid
-from typing import Any
+from typing import Any, Callable
 
 from .tools import (
     _EDIT_NOT_FOUND,
@@ -676,11 +677,14 @@ def t_agent_call(args: dict, ctx: ToolContext) -> str:
     if why := why_no_helper(engine.state, groups):
         return f"ERROR: {why}"
     # It ran on to its own end after Stop, and the chat took no message until then.
-    return _helper_result(engine, args, groups, getattr(engine, "stopping", None))
+    stopping = getattr(engine, "stopping", None)
+    return _helper_result(engine, args, groups, ctx.progress or (lambda _: None), stopping)
 
 
-def _helper_result(engine, args: dict, groups: set[str] | None, stop_asked=None) -> str:
-    """Have a helper do the job, and what its chat reads about it.
+def _helper_result(
+    engine, args: dict, groups: set[str] | None, say: Callable[[str], None], stop_asked=None
+) -> str:
+    """Have a helper do the job, and what its chat reads about it. *say* hears of every step.
 
     What the child did, not just what it concluded. A sub-agent used to report
     a paragraph of prose with no way to tell whether it had read the right
@@ -689,13 +693,20 @@ def _helper_result(engine, args: dict, groups: set[str] | None, stop_asked=None)
     from .subagent import Trace, fork_subagent
 
     trace = Trace()
+
+    def follow(kind: str, data: dict) -> None:
+        before = trace.now
+        trace.note(kind, data)
+        if trace.now != before:
+            say(textwrap.shorten(trace.now, 100, placeholder="\u2026"))
+
     answer = fork_subagent(
         engine,
         args["prompt"],
         model=args.get("model"),
         title=args.get("title", "subagent"),
         tool_groups=groups,
-        on_event=trace.note,
+        on_event=follow,
         stop_asked=stop_asked,
     )
     if not answer.startswith("ERROR: "):
@@ -722,7 +733,7 @@ def t_agent_call_async(args: dict, ctx: ToolContext) -> str:
 
     job_id = bg.submit_dream(
         args["prompt"],
-        lambda _prompt: _helper_result(engine, args, groups),
+        lambda job: _helper_result(engine, args, groups, job.say),
         chat=getattr(engine, "session_id", None) or "",
         title=_summarize_args("agent_call_async", args),
     )

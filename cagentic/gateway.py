@@ -410,12 +410,14 @@ class _Stream:
 
     def __init__(self, handler: _Handler) -> None:
         self._handler = handler
+        self._lock = threading.Lock()  # helpers beside each other tell of their steps
 
     def __call__(self, kind: str, data: dict) -> None:
         payload = json.dumps({"kind": kind, "data": data})
         try:
-            self._handler.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
-            self._handler.wfile.flush()
+            with self._lock:
+                self._handler.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                self._handler.wfile.flush()
         except OSError:
             raise _ClientGone()
 
@@ -1717,8 +1719,15 @@ class Gateway:
             emit("widget", {"type": widget_type, "title": title, "data": data})
             return "emitted"
 
+        def progress(call_id: str, text: str) -> None:
+            """What a helper is at, for the line at the end of the reply."""
+            emit = getattr(gw._thread_context, "emit", None) or gw._active_emit
+            if emit is not None:
+                emit("tool_progress", {"id": call_id, "text": text})
+
         self.engine.executor.widget_action = widget_action
         self.engine.executor.ask_user = self.ask_user
+        self.engine.executor.progress = progress
 
     def _refresh_shared_prompts(self) -> None:
         """Refresh both engines after changing their shared AppState."""
@@ -2177,7 +2186,12 @@ class Gateway:
         with self._chat_lock:
             now, jobs = time.time(), background.jobs_of(chat)
             running = [
-                {"id": job.id, "title": job.label, "seconds": int(now - job.started_at)}
+                {
+                    "id": job.id,
+                    "title": job.label,
+                    "now": job.now,
+                    "seconds": int(now - job.started_at),
+                }
                 for job in jobs
                 if job.status == "running"
             ]
@@ -5921,6 +5935,7 @@ class Gateway:
             )
             engine.executor.widget_action = self.engine.executor.widget_action
             engine.executor.ask_user = self.ask_user
+            engine.executor.progress = self.engine.executor.progress
             engine.background.errand = lambda _chat: self._errand(
                 engine, lambda: bool(self._unanswered)
             )

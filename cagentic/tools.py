@@ -195,6 +195,8 @@ class ToolContext:
     pending_images: list = field(default_factory=list)
     # What the call did to a memory or a skill (memory.change), for the Undo beside it in the chat.
     undo: dict | None = None
+    # Says what a long call is at, to whoever waits for it.
+    progress: Callable[[str], None] | None = None
 
     def confirm(self, action: str, detail: str) -> bool:
         """Approval hook for inside a tool.

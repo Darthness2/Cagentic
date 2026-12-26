@@ -169,6 +169,30 @@ def test_what_a_helper_was_not_allowed_to_do_was_not_done(workspace):
     }
 
 
+def test_who_waits_for_a_helper_hears_what_it_is_at(workspace):
+    """The line said "Asking a helper" for minutes, and never whether it got anywhere."""
+    looks = [("list_dir", {}), ("read_file", {"path": "f0.txt"}), ("grep", {"pattern": "zebra"})]
+    writes = ("write_file", {"path": "a.txt", "content": "x"})
+    client = Scripted(*[[call] for call in (*looks, writes)], "Found it.")
+    state = AppState(workspace=workspace, home=workspace, permissions={"agent_call": "always"})
+    parent = QueryEngine(client=client, state=state, model="test", config={})
+    ex = StreamingToolExecutor(state=state, resolver=auto_deny_resolver, engine=parent)
+    heard = []
+    ex.progress = lambda call_id, text: heard.append((call_id, text))
+    events = list(ex.execute([("agent_call", {"prompt": "look"}, "tool")]))
+    assert {call_id for call_id, _ in heard} == {results(events)[0].data["id"]}
+    assert [text for _, text in heard] == [
+        "Looking in a folder",
+        f"Looked in {workspace.name}, 3 items",
+        "Reading a file: f0.txt",
+        "Read f0.txt, 1 line",
+        "Searching in files: zebra",
+        "Searched for zebra. Nothing found.",
+        "Writing a file: a.txt",
+        "Not done: write a file a.txt. Nobody could be asked for a yes.",
+    ]
+
+
 def test_a_long_list_of_steps_keeps_what_was_not_done(workspace):
     reads = [("read_file", {"path": f"f{i % 3}.txt", "start_line": i}) for i in range(1, 30)]
     writes = ("write_file", {"path": "out.txt", "content": "x"})
