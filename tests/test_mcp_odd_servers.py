@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cagentic import mcp_client, mcp_transports
+from cagentic import mcp_client, mcp_transports, processes
 from cagentic.mcp_client import (
     MCPError,
     MCPManager,
@@ -213,7 +213,7 @@ def test_a_server_that_never_answers_is_given_up_and_ended(program, monkeypatch)
 
 def test_a_program_that_isnt_there_is_named_with_where_to_get_it(monkeypatch):
     """It was "[Errno 2] No such file or directory: 'npx'", on Windows "[WinError 2]" alone."""
-    monkeypatch.setattr(mcp_transports, "_places_of_a_new_terminal", lambda: [])
+    monkeypatch.setattr(processes, "_places_of_a_new_terminal", lambda: [])
     server = MCPServer(name="notion", command=["npx", "-y", "x"], env={"PATH": "nowhere"})
     with pytest.raises(MCPError) as error:
         server.list_tools()
@@ -230,7 +230,7 @@ def test_a_program_that_only_a_new_terminal_would_find_is_found(program, monkeyp
     folder = tmp_path / "bin"
     folder.mkdir()
     (folder / "my-npx").symlink_to(sys.executable)
-    monkeypatch.setattr(mcp_transports, "_places_of_a_new_terminal", lambda: [str(folder)])
+    monkeypatch.setattr(processes, "_places_of_a_new_terminal", lambda: [str(folder)])
     server, _log = program("plain")
     server.command[0] = "my-npx"
     assert len(server.list_tools()) == 150

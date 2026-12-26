@@ -1918,6 +1918,9 @@ def main(argv: list[str] | None = None) -> int:
         # Windows' folder at sign-in.
         with contextlib.suppress(OSError):
             os.chdir(Path.home())
+        if sys.platform == "darwin":
+            # For what is looked for by name here: git, ripgrep, Magnitude.
+            os.environ["PATH"] = processes.path_of_a_new_terminal()
     processes.hide_consoles()
     desktop_windows.be_dpi_aware()
     if "--self-test" in args:
