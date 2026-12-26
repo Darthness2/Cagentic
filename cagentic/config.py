@@ -99,7 +99,7 @@ _DEFAULTS: dict[str, Any] = {
     # (personal, gitignore it).
     "permissions": {"allow": [], "deny": []},
     "github": {"token": None},
-    "mcp": {"servers": {}},  # {name: {"command": [...], "env": {...}, "enabled": bool}}
+    "mcp": {"servers": {}},  # {name: {"command": "npx", "args": [...], "env": {...}}}
     # Companion Chrome extension bridge. `sites` is a per-site permission
     # list of host globs — deny always wins, and a non-empty allow turns it
     # into an allow-list. Empty means "any site".

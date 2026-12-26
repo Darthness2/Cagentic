@@ -23,25 +23,20 @@ implement the surface area a personal assistant needs:
     prompts/list        discover server-authored prompt templates
     prompts/get         render one
 
-Each server is configured in config.json under `mcp.servers.<name>`:
+Each server is configured in config.json under `mcp.servers.<name>`, or in a `mcpServers` block
+copied from the server's own page (`mcp_config` reads both):
 
     {
       "mcp": {
         "servers": {
           "notion": {
-            "command": ["npx", "-y", "@notionhq/notion-mcp-server"],
-            "env": {"NOTION_TOKEN": "secret_xxx"},
-            "enabled": true
-          },
-          "gdrive": {
-            "command": ["npx", "-y", "@modelcontextprotocol/server-gdrive"],
-            "env": {},
-            "enabled": true
+            "command": "npx",
+            "args": ["-y", "@notionhq/notion-mcp-server"],
+            "env": {"NOTION_TOKEN": "secret_xxx"}
           },
           "hosted": {
             "url": "https://example.com/mcp",
-            "headers": {"Authorization": "Bearer ..."},
-            "enabled": true
+            "headers": {"Authorization": "Bearer ..."}
           }
         }
       }
@@ -65,7 +60,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import __version__
+from . import __version__, mcp_config
 
 logger = logging.getLogger(__name__)
 
@@ -220,6 +215,7 @@ class MCPServer:
     # stdio-only could not reach one at all.
     command: list[str] = field(default_factory=list)
     url: str = ""
+    cwd: str = ""
     env: dict[str, str] = field(default_factory=dict)
     headers: dict[str, str] = field(default_factory=dict)
     proc: subprocess.Popen | None = None
@@ -267,6 +263,7 @@ class MCPServer:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
+            cwd=self.cwd or None,
             text=True,
             bufsize=1,  # line-buffered
             **popen_kwargs,
@@ -610,63 +607,19 @@ class MCPManager:
     def __init__(self, config: dict | None = None) -> None:
         self.config = config or {}
         self.servers: dict[str, MCPServer] = {}
+        # Those whose entry can't be used, with the reason.
+        self.problems: dict[str, str] = {}
         self._load_from_config()
 
     def _load_from_config(self) -> None:
-        mcp = self.config.get("mcp")
-        servers = mcp.get("servers") if isinstance(mcp, dict) else {}
-        if not isinstance(servers, dict):
-            return
-        for name, spec in servers.items():
-            if not isinstance(name, str) or not isinstance(spec, dict):
+        for name, entry in mcp_config.servers_in(self.config).items():
+            if not mcp_config.switched_on(entry):
                 continue
-            if not spec.get("enabled", True):
-                continue
-            url = spec.get("url")
-            if isinstance(url, str) and url.strip():
-                # A hosted server is addressed, not launched. Only http(s) —
-                # anything else here is a config mistake, and guessing at it
-                # would mean handing an arbitrary scheme to the HTTP stack.
-                if not url.strip().lower().startswith(("http://", "https://")):
-                    logger.warning(
-                        "mcp server '%s': url must be http:// or https://, got %r", name, url
-                    )
-                    continue
-                raw_headers = spec.get("headers")
-                self.servers[name] = MCPServer(
-                    name=name,
-                    url=url.strip(),
-                    headers={
-                        str(k): str(v)
-                        for k, v in (raw_headers or {}).items()
-                        if isinstance(raw_headers, dict)
-                    },
-                )
-                continue
-            command = spec.get("command")
-            if not command:
-                continue
-            # `command` may be a list (preferred) or a shell-style string.
-            # `list("npx -y …")` would split it into single characters and
-            # then Popen tries to exec a program named "n" — so tokenize
-            # strings with shlex instead. Use POSIX rules off Windows so
-            # backslashes in paths aren't eaten as escapes.
-            if isinstance(command, str):
-                import shlex
-
-                command = shlex.split(command, posix=os.name != "nt")
-            elif isinstance(command, (list, tuple)):
-                command = list(command)
-            else:
-                continue
-            if not command:
-                continue
-            env = spec.get("env")
-            self.servers[name] = MCPServer(
-                name=name,
-                command=command,
-                env=dict(env) if isinstance(env, dict) else {},
-            )
+            try:
+                self.servers[name] = MCPServer(name=name, **mcp_config.read(entry))
+            except mcp_config.Unusable as exc:
+                self.problems[name] = str(exc)
+                logger.warning("mcp server '%s' can't be used: %s", name, exc)
 
     def reload(self, config: dict) -> None:
         """Rebuild the server map from a new config. Stops any servers that
@@ -674,14 +627,18 @@ class MCPManager:
         self.shutdown()
         self.config = config
         self.servers = {}
+        self.problems = {}
         self._load_from_config()
 
     def names(self) -> list[str]:
-        return sorted(self.servers.keys())
+        """Every server that is switched on, also one that can't be used: asking for it says why."""
+        return sorted([*self.servers, *self.problems])
 
     def get(self, name: str, *, start: bool = True) -> MCPServer:
         srv = self.servers.get(name)
         if srv is None:
+            if name in self.problems:
+                raise MCPError(f"{name} can't be started. {self.problems[name]}")
             raise MCPError(f"no MCP server named '{name}' — configured: {self.names() or '(none)'}")
         if start:
             srv.start()

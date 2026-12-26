@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
-from . import reminders, storage, when
+from . import mcp_config, reminders, storage, when
 
 GOAL_STATUSES = {"active", "paused", "completed", "cancelled"}
 EVENT_STATUSES = {"confirmed", "tentative", "cancelled"}
@@ -409,9 +409,8 @@ def delete_event(event_id: str) -> bool:
 
 def integration_summary(config: dict, *, browser_connected: bool = False) -> list[dict]:
     items: list[dict] = []
-    mcp = (config.get("mcp") or {}).get("servers") or {}
-    for name, spec in sorted(mcp.items()):
-        enabled = bool(isinstance(spec, dict) and spec.get("enabled", True))
+    for name, spec in sorted(mcp_config.servers_in(config).items()):
+        enabled = mcp_config.switched_on(spec)
         items.append(
             {
                 "id": f"mcp:{name}",

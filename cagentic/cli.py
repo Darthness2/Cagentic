@@ -29,6 +29,7 @@ from . import (
     __version__,
     command_utils,
     config,
+    mcp_config,
     model_choice,
     sessions,
     storage,
@@ -2053,7 +2054,7 @@ def repl(
                     _row(
                         "provider", f"{_client_provider(agent.client)} (cloud — no local VRAM info)"
                     )
-                mcp_servers = list(command_utils.mcp_server_config(cfg))
+                mcp_servers = list(mcp_config.servers_in(cfg))
                 _row("mcp", f"{len(mcp_servers)} configured ({', '.join(mcp_servers) or 'none'})")
                 notes_n = len(_notes.list_all())
                 rems_n = len(_reminders.list_all())
@@ -3239,11 +3240,11 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
     for _line in apply_project_settings(agent.state, cfg):
         logging.getLogger(__name__).info("project settings: %s", _line)
 
-    # Wire MCP manager onto state, but lazy-start servers
-    if command_utils.mcp_server_config(cfg):
-        from .mcp_client import MCPManager
+    # One for the whole program, also when no server is set up yet. The chats share this state's:
+    # each would otherwise start copies of its own later, and nobody stopped those on the way out.
+    from .mcp_client import MCPManager
 
-        agent.state.update(mcp=MCPManager(cfg))
+    agent.state.update(mcp=MCPManager(cfg))
 
     # Start the browser bridge so the Chrome extension can connect.
     configured_browser = cfg.get("browser")

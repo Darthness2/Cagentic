@@ -14,12 +14,14 @@ server which refuses the newer revision gets offered the older one.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
+from cagentic import mcp_config
 from cagentic.mcp_client import (
     FALLBACK_PROTOCOL_VERSION,
     PROTOCOL_VERSION,
@@ -345,8 +347,135 @@ def test_stdio_and_http_servers_coexist():
     assert manager.servers["hosted"].transport == "http"
 
 
+def servers(block: dict) -> dict[str, MCPServer]:
+    manager = MCPManager(block)
+    assert manager.problems == {}
+    return manager.servers
+
+
+NOTION = {
+    "command": "npx",
+    "args": ["-y", "@notionhq/notion-mcp-server"],
+    "env": {"NOTION_TOKEN": "secret_x"},
+}
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"mcpServers": {"notion": NOTION}},  # Claude Desktop, Cursor, and most servers' own pages
+        {"mcp": {"mcpServers": {"notion": NOTION}}},
+        {"mcp": {"servers": {"notion": NOTION}}},
+        {"mcp": {"servers": {"mcpServers": {"notion": NOTION}}}},  # the block pasted into ours
+    ],
+)
+def test_the_block_from_a_servers_own_page_works(block):
+    """It was passed over in silence, and started without its arguments when the outer name was
+    put right: npx on its own waits for input, so all there was to see was a time-out."""
+    server = servers(block)["notion"]
+    assert server.command == ["npx", "-y", "@notionhq/notion-mcp-server"]
+    assert server.env == {"NOTION_TOKEN": "secret_x"}
+
+
+def test_our_own_entry_wins_over_a_copied_one():
+    block = {
+        "mcp": {"servers": {"notion": {"command": ["mine"]}}},
+        "mcpServers": {"notion": NOTION, "other": {"command": "other"}},
+    }
+    found = servers(block)
+    assert found["notion"].command == ["mine"]
+    assert found["other"].command == ["other"]
+
+
+@pytest.mark.parametrize("key", ["url", "serverUrl", "httpUrl"])
+def test_the_address_has_more_than_one_name(key):
+    block = {"mcpServers": {"hosted": {"type": "http", key: " https://example.com/mcp "}}}
+    assert servers(block)["hosted"].url == "https://example.com/mcp"
+
+
+def test_a_program_with_a_space_in_its_path_stays_in_one_piece(tmp_path):
+    folder = tmp_path / "Program Files"
+    folder.mkdir()
+    program = folder / ("server.exe" if os.name == "nt" else "server")
+    program.write_text("")
+    program.chmod(0o755)
+    block = {
+        "mcpServers": {
+            "alone": {"command": str(program)},
+            "with_args": {"command": str(program), "args": ["--port", 3]},
+            "one_line": {"command": f"{program} --port 3"},
+            "gone": {"command": str(folder / "gone.exe"), "args": []},
+        }
+    }
+    found = {name: server.command for name, server in servers(block).items()}
+    assert found["alone"] == [str(program)]
+    assert found["with_args"] == found["one_line"] == [str(program), "--port", "3"]
+    assert found["gone"] == [str(folder / "gone.exe")]
+
+
+def test_a_command_line_is_parted_the_way_the_system_does():
+    """On Windows a backslash is part of a path, and ' is a letter like any other."""
+    line = r""" "C:\Program Files\nodejs\npx.cmd" -y it's --in="C:\My Notes" """
+    parted = [r"C:\Program Files\nodejs\npx.cmd", "-y", "it's", r"--in=C:\My Notes"]
+    assert mcp_config.split_command(line, windows=True) == parted
+    parted = ["npx", "-y", "two words"]
+    assert mcp_config.split_command("npx -y 'two words'", windows=False) == parted
+
+
+def test_numbers_and_switches_reach_the_server_as_text():
+    """A port in "env" made the start fail with "expected str, bytes or os.PathLike object"."""
+    env = {"PORT": 8080, "DEBUG": True, "UNSET": None}
+    block = {"mcpServers": {"x": {"command": "x", "args": ["--port", 8080], "env": env}}}
+    server = servers(block)["x"]
+    assert server.env == {"PORT": "8080", "DEBUG": "true"}
+    assert server.command == ["x", "--port", "8080"]
+
+
+def test_a_variable_is_filled_in(monkeypatch):
+    monkeypatch.setenv("CAGENTIC_TEST_TOKEN", "abc")
+    monkeypatch.delenv("CAGENTIC_TEST_GONE", raising=False)
+    entry = {
+        "url": "https://example.com/${CAGENTIC_TEST_GONE:-mcp}",
+        "headers": {"Authorization": "Bearer ${env:CAGENTIC_TEST_TOKEN}"},
+    }
+    server = servers({"mcpServers": {"x": entry}})["x"]
+    assert server.url == "https://example.com/mcp"
+    assert server.headers == {"Authorization": "Bearer abc"}
+
+
+@pytest.mark.parametrize(
+    "entry, said",
+    [
+        ({"command": "npx -y 'foo"}, "quotation mark"),
+        ({"command": "npx", "env": {"KEY": "${CAGENTIC_TEST_GONE}"}}, "CAGENTIC_TEST_GONE"),
+        ({"command": "npx", "env": {"KEY": "${input:key}"}}, "Put the value itself there"),
+        ({"command": "npx", "args": ["${workspaceFolder}"]}, "only an editor"),
+        ({"command": "npx", "env": ["KEY=1"]}, '"env"'),
+        ({"url": "example.com/mcp"}, "https://"),
+        ({"url": "https://example.com", "headers": {"X-Key": "a\nsecret"}}, "X-Key"),
+        ({"args": ["-y"]}, '"command"'),
+        ("npx -y foo", "{ }"),
+        ({}, '"command"'),
+    ],
+)
+def test_an_entry_that_cant_work_says_why_and_costs_nothing_else(entry, said, monkeypatch):
+    """Most of these were passed over in silence. The first one, a quotation mark that is never
+    closed, kept the whole app from opening."""
+    monkeypatch.delenv("CAGENTIC_TEST_GONE", raising=False)
+    manager = MCPManager({"mcpServers": {"wrong": entry, "good": {"command": "x"}}})
+    assert list(manager.servers) == ["good"]
+    assert manager.names() == ["good", "wrong"]
+    with pytest.raises(MCPError) as error:
+        manager.list_tools("wrong")
+    assert said in str(error.value) and "wrong can't be started" in str(error.value)
+    assert "a\nsecret" not in str(error.value) and "secret" not in str(error.value)
+
+
 def test_a_disabled_server_is_skipped():
     manager = MCPManager(
-        {"mcp": {"servers": {"off": {"url": "https://example.com/mcp", "enabled": False}}}}
+        {
+            "mcp": {"servers": {"off": {"url": "https://example.com/mcp", "enabled": False}}},
+            "mcpServers": {"off too": {"command": "npx 'broken", "disabled": True}},
+        }
     )
-    assert manager.servers == {}
+    assert manager.servers == {} and manager.names() == []

@@ -53,6 +53,7 @@ from . import (
     local_models,
     loopback,
     magnitude,
+    mcp_config,
     model_hub,
     model_memory,
     ollama_support,
@@ -3128,7 +3129,7 @@ class Gateway:
 
     def _tool_group_settings(self) -> list[dict]:
         active = active_groups(self.agent.state.tool_groups)
-        servers = list(command_utils.mcp_server_config(self.config))
+        servers = list(mcp_config.servers_in(self.config))
         groups = []
         for name in dict.fromkeys([*GROUP_LABELS, *TOOL_GROUPS]):
             if name not in TOOL_GROUPS:
@@ -3177,7 +3178,7 @@ class Gateway:
                 "from_env": bool(from_env) and not state.github_token,
                 **self._github_said,
             },
-            "mcp": {"servers": list(command_utils.mcp_server_config(self.config))},
+            "mcp": {"servers": list(mcp_config.servers_in(self.config))},
         }
 
     def _use_github_token(self, token: str | None) -> None:
@@ -6002,7 +6003,7 @@ class Gateway:
                     lines.append("vram:     (not available)")
             else:
                 lines.append(f"provider: {_parse_model(self._model_spec)[0]}")
-            mcp_servers = list(command_utils.mcp_server_config(cfg))
+            mcp_servers = list(mcp_config.servers_in(cfg))
             lines.append(
                 f"mcp:      {len(mcp_servers)} configured ({', '.join(mcp_servers) or 'none'})"
             )

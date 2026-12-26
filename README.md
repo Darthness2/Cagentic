@@ -224,34 +224,25 @@ When you launch Cagentic, overdue reminders are surfaced in the greeting so they
 
 ## Configuring MCP servers
 
-[Model Context Protocol](https://modelcontextprotocol.io/) servers let Cagentic talk to outside services. Add them under `mcp.servers` in `~/.config/cagentic/config.json`:
+[Model Context Protocol](https://modelcontextprotocol.io/) servers let Cagentic talk to outside services. A server's own page usually shows a block that starts with `"mcpServers"`, for Claude Desktop, Cursor or VS Code. Put it into `~/.config/cagentic/config.json` as it is:
 
 ```json
 {
-  "mcp": {
-    "servers": {
-      "notion": {
-        "command": ["npx", "-y", "@notionhq/notion-mcp-server"],
-        "env": {"NOTION_TOKEN": "secret_xxxxxxxxxxxx"},
-        "enabled": true
-      },
-      "gdrive": {
-        "command": ["npx", "-y", "@modelcontextprotocol/server-gdrive"],
-        "env": {},
-        "enabled": true
-      },
-      "slack": {
-        "command": ["npx", "-y", "@modelcontextprotocol/server-slack"],
-        "env": {
-          "SLACK_BOT_TOKEN": "xoxb-...",
-          "SLACK_TEAM_ID": "T..."
-        },
-        "enabled": true
-      }
+  "mcpServers": {
+    "notion": {
+      "command": "npx",
+      "args": ["-y", "@notionhq/notion-mcp-server"],
+      "env": {"NOTION_TOKEN": "secret_xxxxxxxxxxxx"}
+    },
+    "hosted": {
+      "url": "https://example.com/mcp",
+      "headers": {"Authorization": "Bearer ..."}
     }
   }
 }
 ```
+
+Servers can also stand under `mcp.servers`, where older versions had them. `"enabled": false` or `"disabled": true` switches one off, and `${NAME}` takes a value from the environment.
 
 Then in the REPL:
 
