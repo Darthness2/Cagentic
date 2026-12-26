@@ -755,6 +755,7 @@ class ProactiveMonitor:
             if stop.is_set():
                 return
             pause, seen = 60.0, time.time()
+            when.follow_the_zone()
             try:
                 self.look()
                 # From before that: one that fell due while the last was being shown would wait.

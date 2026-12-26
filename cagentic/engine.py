@@ -33,6 +33,7 @@ from . import (
     tuning,
     ui,
     versions,
+    when,
 )
 from .background import BackgroundExecutor
 from .background import message as background_message
@@ -1082,6 +1083,7 @@ def _not_available(groups: set[str], chosen: set[str], window: int, user_name: s
 def _today() -> str:
     """The date for the prompt. Never the time: the prompt would differ in every request, and a
     local model would read all of it again, tool definitions included, for each message."""
+    when.follow_the_zone()
     now = time.localtime()
     return f"{time.strftime('%A, %B', now)} {now.tm_mday}, {time.strftime('%Y (%Y-%m-%d)', now)}"
 
