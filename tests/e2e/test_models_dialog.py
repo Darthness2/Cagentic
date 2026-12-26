@@ -1034,6 +1034,32 @@ def test_the_recommended_file_comes_first(dialog: Dialog) -> None:
     assert names.all_inner_texts() == ["Q4_K_M", "Q2_K", "Q3_K_M", "Q8_0"]
 
 
+def test_a_file_that_runs_slowly_is_not_called_the_best_for_this_computer(dialog: Dialog) -> None:
+    """GPT-OSS 120B, 63.4 GB on a computer with 63 GB: "Best choice for this computer", "Runs
+    slowly", and a white button that said to get it."""
+    page, expect = dialog.page, sync_api.expect
+    fit = {"now": "slow"}
+    dialog.says[FILES] = lambda q: {
+        "quants": [
+            file(q["repo"], label, 63 * GB, fit=fit["now"], fit_note="Takes nearly all the memory")
+            for label in ("Q4_K_M", "Q8_0")
+        ],
+        "recommended": f"hf.co/{q['repo']}:Q4_K_M",
+    }
+    dialog.open("Hf")
+    rows, lead = page.locator("#mbList .mb-row"), page.locator("#mbQuants .mb-quant.lead")
+    rows.nth(0).click()
+    expect(lead).to_contain_text("The smallest that keeps its quality")
+    expect(page.locator("#mbQuants")).to_contain_text("Takes nearly all the memory.")
+    expect(lead).to_contain_text("Q4_K_M")
+    assert lead.locator("[data-pull].primary").count() == 0
+    fit["now"] = "good"
+    rows.nth(1).click()
+    expect(lead).to_contain_text("Recommended for this computer")
+    expect(page.locator("#mbQuants")).not_to_contain_text("Takes nearly all the memory.")
+    assert lead.locator("[data-pull].primary").count() == 1
+
+
 def test_a_model_that_is_here_from_elsewhere_is_not_offered_as_new(dialog: Dialog) -> None:
     """The first row for "qwen" was the model that the person has from Ollama: "Recommended for this
     computer, 37.1 GB, Download", and nothing said that it was here."""
