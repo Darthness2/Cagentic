@@ -36,7 +36,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import Callable
 
@@ -392,10 +391,10 @@ if sys.platform == "win32":  # pragma: no cover - exercised on Windows CI
         for t in readers:
             t.start()
         try:
-            deadline = time.monotonic() + max(0.0, timeout)
+            patience = processes.Patience(max(0.0, timeout))
             while _kernel32.WaitForSingleObject(pi.hProcess, 100) == _WAIT_TIMEOUT:
                 stopped = stop is not None and stop()
-                if not stopped and time.monotonic() < deadline:
+                if not stopped and patience.left() > 0:
                     continue
                 _kernel32.TerminateJobObject(job, 1)
                 for t in readers:

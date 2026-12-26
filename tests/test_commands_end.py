@@ -303,6 +303,25 @@ def test_the_real_cmd_reads_a_command_the_way_it_always_does(
     assert processes.Command(_cmd_line("exit /b 3"), cwd=tmp_path).wait(60).returncode == 3
 
 
+def test_a_build_goes_on_when_the_laptop_is_opened_again(tmp_path: Path, monkeypatch) -> None:
+    """Windows' clock goes on while the computer sleeps, and the build had taken eight hours."""
+    began = time.monotonic()
+
+    def clock() -> float:
+        now = time.monotonic()
+        return now + (8 * 3600 if now - began > 0.4 else 0)
+
+    monkeypatch.setattr(processes, "time", SimpleNamespace(monotonic=clock, sleep=time.sleep))
+    build = [sys.executable, "-c", "import time; time.sleep(1); print('built')"]
+    assert processes.Command(build, cwd=tmp_path).wait(30).stdout.strip() == "built"
+    # What it has left once the lid is open counts as before.
+    began = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        nap = [sys.executable, "-c", "import time; time.sleep(60)"]
+        processes.Command(nap, cwd=tmp_path).wait(1)
+    assert 0.8 < time.monotonic() - began < 20
+
+
 @WINDOWS
 def test_a_time_out_on_windows_does_not_wait_for_the_children(tmp_path: Path) -> None:
     nested = f"\"{sys.executable}\" -c \"import subprocess,sys; subprocess.run([sys.executable, '-c', 'import time; time.sleep(60)'])\""

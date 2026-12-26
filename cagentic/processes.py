@@ -21,6 +21,7 @@ import contextlib
 import glob
 import locale
 import logging
+import math
 import os
 import re
 import signal
@@ -42,6 +43,8 @@ KEEP_BYTES = 1_000_000
 _GRACE = 2.0
 # Seconds between two looks at whether a command only waits for a window to be closed.
 LOOK_FOR_A_WINDOW = 5.0
+# Who waits looks at the clock ten times a second. More than this between two looks: it slept.
+SLEPT = 30.0
 
 NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -53,6 +56,23 @@ _ESCAPES = re.compile(
 
 def timed_out(seconds: float) -> str:
     return f"timed out after {seconds:g} second{'' if seconds == 1 else 's'}"
+
+
+class Patience:
+    """What is left of *seconds*, each time it is asked, without the time the computer slept.
+
+    On Windows the clock goes on then. A build that was running when the lid was closed was ended
+    in the middle as soon as it was opened: "timed out after 600 seconds".
+    """
+
+    def __init__(self, seconds: float) -> None:
+        self._left, self._looked = seconds, time.monotonic()
+
+    def left(self) -> float:
+        before, self._looked = self._looked, time.monotonic()
+        if self._looked - before < SLEPT:
+            self._left -= self._looked - before
+        return self._left
 
 
 class Stopped(Exception):
@@ -590,19 +610,19 @@ class Command:
         With `leave_windows`, one that only waits for a window to be closed (on Windows) counts as
         done, and goes on.
         """
-        deadline = time.monotonic() + timeout
+        patience = Patience(timeout)
         ended = window = ""
-        look = deadline
+        look = math.inf
         if leave_windows and sys.platform == "win32":
             look = time.monotonic() + LOOK_FOR_A_WINDOW
         try:
             while self.proc.poll() is None and not (ended or window):
-                left = deadline - time.monotonic()
+                left = patience.left()
                 if stop is not None and stop():
                     ended = "stopped"
                 elif left <= 0:
                     ended = "timed out"
-                elif look <= time.monotonic() < deadline:
+                elif look <= time.monotonic():
                     window = self._family.window()
                     look = time.monotonic() + LOOK_FOR_A_WINDOW
                 else:
