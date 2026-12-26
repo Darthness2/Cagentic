@@ -186,7 +186,8 @@ def _setup_wizard(cfg: dict, *, named: str | None = None, dry_run: bool = False)
     name = ui.input_prompt("Your name", str(cfg.get("user_name") or "")).strip()
     if name:
         cfg["user_name"] = name
-    roots = ui.input_prompt("Allowed workspace roots (separate with OS path separator)").strip()
+    between = f'Folders the app may work in, with "{os.pathsep}" between them'
+    roots = ui.input_prompt(between).strip()
     if roots:
         config.set_value(cfg, "gateway.workspace_roots", roots.split(os.pathsep))
     # No LAN question any more: network access is plain HTTP until it is
