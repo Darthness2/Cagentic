@@ -158,6 +158,18 @@ _LABELS: dict[str, tuple[str, str]] = {
     "git_diff": ("Reviewed the diff", "Reviewed {n} diffs"),
     "git_log": ("Read the commit log", "Read the commit log {n} times"),
     "git_commit": ("Committed", "Made {n} commits"),
+    # -- github ------------------------------------------------------------
+    "gh_whoami": ("Checked your GitHub account", "Checked your GitHub account {n} times"),
+    "gh_list_repos": ("Listed your repositories", "Listed your repositories {n} times"),
+    "gh_get_repo": ("Looked at a repository", "Looked at {n} repositories"),
+    "gh_get_file": ("Read a file on GitHub", "Read {n} files on GitHub"),
+    "gh_list_issues": ("Listed issues", "Listed issues {n} times"),
+    "gh_get_issue": ("Read an issue", "Read {n} issues"),
+    "gh_create_issue": ("Created a GitHub issue", "Created {n} GitHub issues"),
+    "gh_list_pulls": ("Listed pull requests", "Listed pull requests {n} times"),
+    "gh_get_pull": ("Read a pull request", "Read {n} pull requests"),
+    "gh_search_code": ("Searched code on GitHub", "Searched code on GitHub {n} times"),
+    "github_api": ("Did something on GitHub", "Did {n} things on GitHub"),
     "push_workspace": ("Switched workspace", "Switched workspace {n} times"),
     "pop_workspace": ("Returned to the previous workspace", "Returned workspace {n} times"),
     "enter_plan_mode": ("Started planning", "Started planning {n} times"),
@@ -341,6 +353,14 @@ _WITH_TARGET: dict[str, tuple[str, str]] = {
     "push_workspace": ("Went to", "go to"),
     "skill": ("Used the skill", "use the skill"),
     "mcp_call": ("Used", "use"),
+    "gh_get_repo": ("Looked at", "look at"),
+    "gh_list_issues": ("Listed the issues of", "list the issues of"),
+    "gh_list_pulls": ("Listed the pull requests of", "list the pull requests of"),
+    "gh_get_issue": ("Read issue", "read issue"),
+    "gh_get_pull": ("Read pull request", "read pull request"),
+    "gh_create_issue": ("Created the issue", "create the issue"),
+    "gh_search_code": ("Searched GitHub for", "search GitHub for"),
+    "github_api": ("On GitHub:", "do this on GitHub:"),
     "config_set": ("Changed the setting", "change the setting"),
     "show_widget": ("Showed", "show"),
     "tool_search": ("Looked for a tool for", "look for a tool for"),
@@ -439,7 +459,7 @@ _ASKS: dict[str, str] = {
     "browser_scroll": "Scroll in the browser",
     "browser_close": "Close a browser tab",
     "gh_create_issue": "Create a GitHub issue",
-    "github_api": "Use the GitHub API",
+    "github_api": "Do something on GitHub",
     "team_create": "Create a team",
     "team_delete": "Delete a team",
     "teammate_create": "Add a teammate",
@@ -526,6 +546,7 @@ _ASK_TITLES: dict[str, str] = {
     "note_write": "Save this note?",
     "note_delete": "Delete this note?",
     "git_commit": "Commit this to git?",
+    "github_api": "Do this on GitHub?",
     "exit_plan_mode": "Start on this plan?",
     "agent_call": "Start a helper for this?",
     "agent_call_async": "Start a helper for this in the background?",
@@ -559,4 +580,10 @@ def always_label(name: str) -> str:
     """What "Always allow" covers, on its button: "writing any file", not "this tool"."""
     words = running_label(name)
     words = words[0].lower() + words[1:]
-    return words.replace(" a file", " any file").replace(" a connected tool", " any connected tool")
+    for one, every in (
+        (" a file", " any file"),
+        (" a connected tool", " any connected tool"),
+        (" something on GitHub", " anything on GitHub"),
+    ):
+        words = words.replace(one, every)
+    return words

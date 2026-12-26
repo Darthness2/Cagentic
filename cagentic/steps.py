@@ -27,7 +27,9 @@ _SHOWN_ELSEWHERE = frozenset(
     "show_widget ask_user_question enter_plan_mode exit_plan_mode memory skill_save".split()
 )
 # These answer with something to read. The rest is code or a list, and keeps its columns.
-_PROSE = re.compile(r"web_|agent_|chat_|note_|browser_read|personal_|skill$|mcp_|task_|memory$")
+_PROSE = re.compile(
+    r"web_|agent_|chat_|note_|browser_read|personal_|skill$|mcp_|task_|memory$|gh_get_issue"
+)
 
 _EXIT = re.compile(r"(?:PASS|FAIL) \(exit code (-?\d+)\)")
 _HTTP = re.compile(r"HTTP (\d{3})\b")
@@ -52,6 +54,10 @@ _ROWS = {
     "reminder_list": ("reminder",),
     "goal_list": ("goal",),
     "calendar_event_list": ("event",),
+    "gh_list_repos": ("repository", "repositories"),
+    "gh_list_issues": ("issue",),
+    "gh_list_pulls": ("pull request",),
+    "gh_search_code": ("match", "matches"),
 }
 
 # An answer that only says again what the step is called.
@@ -81,7 +87,7 @@ _NOT_RUN: tuple[tuple[str, str], ...] = (
 # What the model reads of a call that Stop came before.
 STOPPED = "not finished, because the reply was stopped."
 
-_SPEAKS = ("mcp_", "calendar_connection_", "email_connection_")
+_SPEAKS = ("mcp_", "calendar_connection_", "email_connection_", "gh_", "github_")
 # Stands between a helper's answer and what it did, in the result of `agent_call`. The second one
 # is how chats from before Dec 26 2026 have it.
 HELPER_DID = "[What the helper did]"

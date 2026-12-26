@@ -626,6 +626,16 @@ def _summarize_args(name: str, args: dict) -> str:
         return url if len(url) < 80 else url[:77] + "…"
     if name in ("calendar_event_add", "goal_create", "routine_create"):
         return str(args.get("title") or args.get("name") or args.get("prompt") or "")[:60]
+    if name in ("gh_get_issue", "gh_get_pull"):
+        number = str(args.get("number") or "").lstrip("#")
+        number = f"#{number}" if number.isdigit() else number
+        return " in ".join(part for part in (number, str(args.get("repo") or "")) if part)
+    if name == "github_api":
+        from .github import in_words
+
+        return in_words(args)[0]
+    if name.startswith("gh_") and args.get("repo") and not (args.get("path") or args.get("title")):
+        return str(args["repo"])
     # Every other tool says what it is about in one of these. "Replaced lines" without the
     # file, and "Used a skill" without its name, left the reader to guess.
     about = next((str(args[key]) for key in _ABOUT if args.get(key)), "")
@@ -1680,7 +1690,7 @@ class StreamingToolExecutor:
         def ask(name: str, args: dict, state: AppState) -> str:
             # Nobody should be asked about a change that can't be made. They approved an edit
             # that came without a diff, and then read that its text wasn't in the file.
-            ctx = ToolContext(state.workspace, state=state, engine=self.engine)
+            ctx = ToolContext(**state.to_tool_ctx_kwargs(), state=state, engine=self.engine)
             if problem := call_problem(name, args, ctx):
                 impossible.append(problem)
                 return "no"

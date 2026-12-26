@@ -112,6 +112,7 @@ READ_ONLY: set[str] = {
     "gh_get_repo",
     "gh_get_file",
     "gh_list_issues",
+    "gh_get_issue",
     "gh_list_pulls",
     "gh_get_pull",
     "gh_search_code",
@@ -863,6 +864,10 @@ def can_use_tool(
     # aliases by itself, so a rule or a "never" for run_bash used to be skipped
     # by a model that simply called it `bash`.
     name = canonical_name(name)
+    if name.startswith("gh_"):
+        from .github import with_repository
+
+        args = with_repository(args, state)
 
     # Before any permission question: is this tool even available to this agent?
     # A group the caller does not have is not a thing to approve or deny, it is
@@ -1189,6 +1194,11 @@ def describe_request(name: str, args: dict, state: AppState | None = None) -> st
         text = str(args.get("plan") or "")
     elif name == "mcp_call":
         text = _mcp_request(args, state)
+    elif name == "github_api":
+        from .github import in_words
+
+        what, sent = in_words(args)
+        text = "\n".join([what, *_lines(sent.items())])
     else:
         if name in ("agent_call", "agent_call_async") and args.get("prompt"):
             # A name for the job and a narrower set of tools give nobody more to decide.

@@ -2463,6 +2463,10 @@ def call_problem(name: str, args: dict, ctx: ToolContext) -> str:
         return f"ERROR: {problem}" + (f"\n[{_join_there('mailbox')}]" if could else "")
     if name == "calendar_connection_create" and not args.get("url"):
         return t_calendar_connection_create(args, ctx)
+    if name in ("gh_create_issue", "github_api"):
+        from . import github
+
+        return github.problem(name, args, ctx)
     if name != "mcp_call":
         return change_problem(name, args, ctx)
 
@@ -5752,6 +5756,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "gh_get_repo",
         "gh_get_file",
         "gh_list_issues",
+        "gh_get_issue",
         "gh_create_issue",
         "gh_list_pulls",
         "gh_get_pull",
@@ -6151,6 +6156,8 @@ def dispatch(name: str, args: dict, ctx: ToolContext) -> str:
                     "tool %r (alias %r) missing argument %s", canonical, name, e, exc_info=True
                 )
                 return f"ERROR: missing argument {e}"
+            except ToolError as e:
+                return f"ERROR: {e}"
             except Exception as e:
                 logger.warning(
                     "tool %r (alias %r) raised %s", canonical, name, type(e).__name__, exc_info=True
@@ -6178,6 +6185,8 @@ def dispatch(name: str, args: dict, ctx: ToolContext) -> str:
     except KeyError as e:
         logger.warning("tool %r missing argument %s", name, e, exc_info=True)
         return f"ERROR: missing argument {e}"
+    except ToolError as e:
+        return f"ERROR: {e}"
     except Exception as e:
         logger.warning("tool %r raised %s", name, type(e).__name__, exc_info=True)
         return f"ERROR: {type(e).__name__}: {e}"
