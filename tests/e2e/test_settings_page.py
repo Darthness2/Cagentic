@@ -1082,3 +1082,107 @@ def test_a_saved_address_says_at_once_whether_ollama_is_there(gw, pg, monkeypatc
             assert list(dict.fromkeys(pg.evaluate("said"))) == states
             assert pg.input_value("#setOllamaHost") == f"http://{typed}"
             assert pg.evaluate("ollamaOff()") == (typed != there)
+
+
+@pytest.fixture
+def slow_saves(gw, monkeypatch):
+    """Saves that are done, but answered only when the test says so: `slow_saves[n].set()`."""
+    from cagentic import providers
+
+    refused = providers.Cloud("refused", problem="It refused this key.", field="key")
+    monkeypatch.setattr(providers, "_CLOUDS", {})
+    monkeypatch.setattr(providers, "_ask_cloud", lambda *_a: refused)
+    save, gates = gw.update_settings, []
+
+    def held(data):
+        gate = threading.Event()
+        gates.append(gate)
+        answer = save(data)
+        gate.wait(8)
+        return answer
+
+    monkeypatch.setattr(gw, "update_settings", held)
+    return gates
+
+
+def test_what_is_typed_while_a_save_is_answered_stays(gw, pg, slow_saves):
+    # A service or an address where nothing is can take ten seconds. Who saw the wrong digit and
+    # corrected it by then had the old address back in the middle of the new one, and the right
+    # key was cleared away with the wrong one.
+    pg.evaluate("openSettings('models')")
+    for provider, box, first, second in (
+        ("ollama", "#setOllamaHost", "127.0.0.1:9", "127.0.0.1:8"),
+        ("openai", "#setOpenaiBase", "127.0.0.1:9/v1", "127.0.0.1:8/v1"),
+        ("openai", "#setOpenaiKey", "sk-wrong-0123456789", "sk-right-0123456789"),
+        ("anthropic", "#setAnthropicKey", "sk-ant-wrong-0123456789", "sk-ant-right-0123456789"),
+    ):
+        state = pg.locator(f"[data-provider={provider}] .st-provider-state")
+        pg.fill(box, first)
+        pg.press(box, "Enter")
+        sync_api.expect(state).to_have_text("Checking\u2026")
+        pg.fill(box, second)
+        until(lambda: slow_saves)
+        slow_saves.pop().set()
+        sync_api.expect(state).not_to_have_text("Checking\u2026")
+        pg.evaluate("memPoll()")
+        pg.wait_for_timeout(200)
+        assert pg.input_value(box) == second
+
+
+def test_the_end_of_a_save_leaves_the_keyboard_where_somebody_types(gw, pg, slow_saves):
+    # Half of the Anthropic key went into OpenAI's box: that is where the keyboard was put when the
+    # service had refused its own.
+    pg.evaluate("openSettings('models')")
+    pg.fill("#setOllamaHost", "192.168.1.50")
+    pg.fill("#setOpenaiKey", "sk-wrong-0123456789")
+    pg.press("#setOpenaiKey", "Enter")
+    pg.click("#setAnthropicKey")
+    pg.keyboard.type("sk-ant-")
+    until(lambda: slow_saves)
+    slow_saves.pop().set()
+    problem = pg.locator("[data-provider=openai] .st-problem")
+    sync_api.expect(problem).to_have_text("It refused this key.")
+    pg.keyboard.type("0123456789")
+    assert pg.input_value("#setAnthropicKey") == "sk-ant-0123456789"
+    assert pg.input_value("#setOpenaiKey") == ""
+    # Nor does a key for Anthropic send away the address typed for Ollama.
+    pg.press("#setAnthropicKey", "Enter")
+    until(lambda: slow_saves)
+    slow_saves.pop().set()
+    sync_api.expect(pg.locator("[data-provider=anthropic] .st-problem")).not_to_be_empty()
+    pg.evaluate("memPoll()")
+    pg.wait_for_timeout(200)
+    assert pg.input_value("#setOllamaHost") == "192.168.1.50"
+
+
+def test_the_newest_save_of_a_service_says_how_it_ended(gw, pg, slow_saves):
+    # The first of two answers took "Checking…" away and said "Saved" while the second, corrected
+    # address was still being asked; and a service that had answered was "Not connected" until
+    # another one, saved after it, had answered as well.
+    pg.evaluate("openSettings('models')")
+    ollama = pg.locator("[data-provider=ollama] .st-provider-state")
+    pg.fill("#setOllamaHost", "127.0.0.1:9")
+    pg.press("#setOllamaHost", "Enter")
+    until(lambda: len(slow_saves) == 1)
+    pg.press("#setOllamaHost", "Enter")  # again, out of impatience: it is on its way already
+    pg.fill("#setOllamaHost", "127.0.0.1:8")
+    pg.press("#setOllamaHost", "Enter")
+    until(lambda: len(slow_saves) == 2)
+    slow_saves[0].set()
+    pg.wait_for_timeout(500)
+    assert ollama.inner_text() == "Checking\u2026"
+    assert pg.inner_text("#settingsStatus") == "Saving\u2026"
+    slow_saves[1].set()
+    sync_api.expect(ollama).not_to_have_text("Checking\u2026")
+    assert pg.input_value("#setOllamaHost") == "http://127.0.0.1:8"
+
+    pg.fill("#setOpenaiKey", "sk-0123456789abcdef")
+    pg.press("#setOpenaiKey", "Enter")
+    until(lambda: len(slow_saves) == 3)
+    pg.fill("#setAnthropicKey", "sk-ant-0123456789abcdef")
+    pg.press("#setAnthropicKey", "Enter")
+    until(lambda: len(slow_saves) == 4)
+    slow_saves[2].set()
+    openai = pg.locator("[data-provider=openai] .st-provider-state")
+    sync_api.expect(openai).to_contain_text("Key refused")
+    slow_saves[3].set()

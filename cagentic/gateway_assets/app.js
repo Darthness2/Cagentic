@@ -6089,7 +6089,8 @@ async function saveSetting(patch,refused){
     if(mine!==_stNewest){
       // Something else was changed meanwhile. This answer may be older than that change, and
       // filling the page from it put the control back; the last one to arrive settles it.
-      if(_stSaving) return true;
+      // What a service said is this one's alone, and its row waits for it.
+      if(_stSaving){ state.settings.providers=saved.providers; return true; }
       saved=await api('/api/settings');
     }
     adoptSettings(saved,since);
@@ -6248,7 +6249,7 @@ const _stChecking=new Set();
 // is wrong with it (by provider) stands under it. The look at Ollama every few seconds put the saved
 // one back as soon as the cursor was elsewhere: in the box for the key that belongs to it, which
 // then went to the old address.
-const _stTyped=new Set(), _stRefused=new Map();
+const _stTyped=new Set(), _stRefused=new Map(), _stSent=new Map(); // the last: what the save now running was given
 function stRenderProviders(){
   const info=(state.settings&&state.settings.providers)||{};
   const keep=(box,saved)=>{ if(box!==document.activeElement&&!_stTyped.has(box.id)) box.value=saved||''; };
@@ -6310,7 +6311,8 @@ async function stCheckProvider(name){
   const since=mm.changes;
   try{ adoptSettings(await api('/api/providers/check',{provider:name}),since); loadModelCatalog(); }
   catch(e){ stStatus(e.message||'Couldn’t check that. Try again.',true); }
-  _stChecking.delete(name); stRenderProviders();
+  if(!_stSent.has(name)) _stChecking.delete(name); // or a save that came later is still being asked
+  stRenderProviders();
 }
 function stCheckUnknown(){
   const info=(state.settings&&state.settings.providers)||{};
@@ -6581,26 +6583,35 @@ $('#stProviders').addEventListener('click',async e=>{
   // old address first, or the old key to the new one: to another company, either way.
   if(act==='save-base'&&key.value.trim()) patch.openai_api_key=key.value.trim();
   if(act==='save-key'&&base&&base.value.trim()!==(now().base_url||'')) patch.openai_base_url=base.value.trim();
-  const asks=act!=='remove-key', held=document.activeElement===btn, address=base||$('#setOllamaHost');
-  btn.disabled=true; _stRefused.delete(provider); if(asks){ _stChecking.add(provider); stRenderProviders(); }
-  const ok=await saveSetting(patch,text=>/^That address/.test(text)&&!!_stRefused.set(provider,text));
-  if(ok&&act!=='remove-key') _stTyped.delete(address.id);
+  const asks=act!=='remove-key', from=document.activeElement, address=provider==='ollama'?$('#setOllamaHost'):base;
+  // A service may take ten seconds to answer, and what is typed by then is newer than what was sent.
+  // The end of the save put the old address back into the middle of the new one, cleared the right key
+  // away with the wrong one, and sent the keyboard here from another row's box.
+  const sent=new Map([key,address].filter(Boolean).map(box=>[box,box.value])), same=box=>box.value===sent.get(box);
+  const before=_stSent.get(provider);
+  if(asks&&before&&_stChecking.has(provider)&&[...before].every(([box,value])=>box.value===value)) return; // it is on its way
+  _stSent.set(provider,sent);
+  btn.disabled=!asks; _stRefused.delete(provider); if(asks){ _stChecking.add(provider); stRenderProviders(); }
+  const ok=await saveSetting(patch,text=>/^That address/.test(text)&&(_stSent.get(provider)!==sent||!!_stRefused.set(provider,text)));
+  if(ok&&asks&&address&&same(address)) _stTyped.delete(address.id);
   // Whether anything answers there. It was "Saved", and "Not running" until the next look, up to 20 s later.
   if(ok&&act==='save-host') await memPoll();
-  btn.disabled=false; _stChecking.delete(provider);
+  btn.disabled=false;
+  if(_stSent.get(provider)!==sent) return;  // a newer one is on its way, and says how it ended
+  _stSent.delete(provider); _stChecking.delete(provider);
+  const elsewhere=![from,btn,document.body].includes(document.activeElement)||![...sent.keys()].every(same);
   // Clear the field either way: a key is never left sitting in the page.
-  if(key&&('openai_api_key' in patch||act==='save-key'||act==='remove-key')) key.value='';
-  if(ok&&base) base.value=now().base_url||'';  // as it was understood
-  else if(ok&&act==='save-host') address.value=now().host||'';
+  if(key&&same(key)&&('openai_api_key' in patch||act==='save-key'||act==='remove-key')) key.value='';
+  if(ok&&address&&same(address)&&(base||act==='save-host')) address.value=(base?now().base_url:now().host)||'';  // as it was understood
   stRenderProviders();
-  if(_stRefused.has(provider)){ address.focus(); return; }
+  if(_stRefused.has(provider)){ if(!elsewhere) address.focus(); return; }
   // A button that is switched off for a moment drops the keyboard, and the next Tab began at the top.
-  if(held&&document.activeElement===document.body) (btn.hidden?key:btn).focus();
+  if(from===btn&&document.activeElement===document.body) (btn.hidden?key:btn).focus();
   const works=now().models>0&&/^(works|listed)$/.test(now().status);
-  if(ok&&base&&asks&&now().configured&&!works){ stStatus(''); (now().problem_field==='address'?base:key).focus(); } // the line under it says what is wrong
+  if(ok&&base&&asks&&now().configured&&!works){ stStatus(''); if(!elsewhere) (now().problem_field==='address'?base:key).focus(); } // the line under it says what is wrong
   else if(ok) stStatus(act==='remove-key'?'Key removed':act==='save-key'?'Key saved':'Saved');
   // Somebody without a model came for this one's, so the next step is to choose it.
-  if(ok&&base&&asks&&!state.settings.model&&works){
+  if(ok&&base&&asks&&!elsewhere&&!state.settings.model&&works&&!$('#settingsModal').classList.contains('hidden')){
     await loadModelCatalog(); closeSettings();
     requestAnimationFrame(()=>toggleModelMenuSoon()); // after the closing window gave the focus back
   } else if(ok) loadModelCatalog();
