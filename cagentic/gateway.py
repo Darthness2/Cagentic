@@ -95,6 +95,7 @@ from .providers import (
     env_key,
     is_public,
     look_again,
+    ollama_host,
     save_cloud,
     service_name,
     takes_tools,
@@ -3467,7 +3468,7 @@ class Gateway:
     def _ollama_is_here(self) -> bool:
         from .desktop import _is_local_host
 
-        return _is_local_host(str(_build_client(self.config, "ollama").host))
+        return _is_local_host(ollama_host(self.config))
 
     def _where(self, models: Iterable[str]) -> str:
         """The heading over models that aren't in the cloud. Ollama's can be on another computer,
