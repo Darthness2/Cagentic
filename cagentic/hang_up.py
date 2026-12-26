@@ -179,6 +179,13 @@ def post(url: str, **kwargs: Any) -> requests.Response:
     return requests.post(url, **kwargs) if call is None else call.post(url, **kwargs)
 
 
+def get(url: str, **kwargs: Any) -> requests.Response:
+    """`requests.get` for an address on the internet, whose certificate is checked: `trusted()`."""
+    with requests.Session() as session:
+        listen(session)
+        return session.get(url, **kwargs)
+
+
 def stopped() -> bool:
     """Whether a request failed here because somebody hung up, not because something broke."""
     call = current()

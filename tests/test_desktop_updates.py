@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cagentic import __version__, desktop, desktop_background, ed25519, updater
+from cagentic import __version__, desktop, desktop_background, ed25519, hang_up, updater
 
 ROOT = Path(__file__).resolve().parents[1]
 SECRET = bytes(range(32))
@@ -150,18 +150,14 @@ class FakeResponse:
 
 
 def test_check_offers_only_a_newer_verified_release(monkeypatch):
-    import requests
-
-    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(data=signed("9.0.0")))
+    monkeypatch.setattr(hang_up, "get", lambda *a, **k: FakeResponse(data=signed("9.0.0")))
     assert updater.check(key=KEY).version == "9.0.0"
-    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(data=signed(__version__)))
+    monkeypatch.setattr(hang_up, "get", lambda *a, **k: FakeResponse(data=signed(__version__)))
     assert updater.check(key=KEY) is None
 
 
 def test_no_release_yet_is_not_an_error(monkeypatch):
-    import requests
-
-    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(status=404))
+    monkeypatch.setattr(hang_up, "get", lambda *a, **k: FakeResponse(status=404))
     assert updater.check(key=KEY) is None
 
 
@@ -171,7 +167,7 @@ def test_offline_is_an_update_error(monkeypatch):
     def offline(*a, **k):
         raise requests.ConnectionError("down")
 
-    monkeypatch.setattr(requests, "get", offline)
+    monkeypatch.setattr(hang_up, "get", offline)
     with pytest.raises(updater.UpdateError, match="GitHub can't be reached"):
         updater.check(key=KEY)
 
@@ -180,11 +176,9 @@ def test_offline_is_an_update_error(monkeypatch):
 
 
 def test_a_download_that_matches_the_signature_is_kept(monkeypatch, tmp_path):
-    import requests
-
     payload = b"the real installer"
     monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
-    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(body=payload))
+    monkeypatch.setattr(hang_up, "get", lambda *a, **k: FakeResponse(body=payload))
     seen: list[tuple[int, int]] = []
     path = updater.download(
         updater.parse_manifest(signed(payload=payload), KEY), lambda d, t: seen.append((d, t))
@@ -194,10 +188,8 @@ def test_a_download_that_matches_the_signature_is_kept(monkeypatch, tmp_path):
 
 
 def test_a_swapped_installer_is_deleted_never_run(monkeypatch, tmp_path):
-    import requests
-
     monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
-    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(body=b"evil installer!"))
+    monkeypatch.setattr(hang_up, "get", lambda *a, **k: FakeResponse(body=b"evil installer!"))
     update = updater.parse_manifest(signed(payload=b"real installer!"), KEY)
     with pytest.raises(updater.UpdateError, match="deleted"):
         updater.download(update, lambda d, t: None)
@@ -205,22 +197,20 @@ def test_a_swapped_installer_is_deleted_never_run(monkeypatch, tmp_path):
 
 
 def test_an_update_that_was_put_off_is_not_downloaded_again(monkeypatch, tmp_path):
-    import requests
-
     payload = b"the real installer"
     update = updater.parse_manifest(signed(payload=payload), KEY)
     monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
-    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(body=payload))
+    monkeypatch.setattr(hang_up, "get", lambda *a, **k: FakeResponse(body=payload))
     folder = tmp_path / "cagentic-update"
     folder.mkdir()
     (folder / "Cagentic-0.1.0-Setup.exe").write_bytes(b"what an earlier update left")
     path = updater.download(update, lambda d, t: None)
     assert list(folder.iterdir()) == [path]
-    monkeypatch.setattr(requests, "get", lambda *a, **k: pytest.fail("downloaded again"))
+    monkeypatch.setattr(hang_up, "get", lambda *a, **k: pytest.fail("downloaded again"))
     assert updater.download(update, lambda d, t: None) == path
     # Only what is still exactly the signed file is taken as it is.
     path.write_bytes(b"the evil installer")
-    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(body=payload))
+    monkeypatch.setattr(hang_up, "get", lambda *a, **k: FakeResponse(body=payload))
     assert updater.download(update, lambda d, t: None).read_bytes() == payload
 
 
@@ -243,23 +233,21 @@ def test_what_goes_wrong_with_a_download_is_said_and_leaves_nothing(monkeypatch,
 
     full = OSError(errno.ENOSPC, "No space left on device")
     for error, said in ((requests.ConnectionError("reset"), "broke off"), (full, "enough room")):
-        monkeypatch.setattr(requests, "get", lambda *a, error=error, **k: Breaks(error))
+        monkeypatch.setattr(hang_up, "get", lambda *a, error=error, **k: Breaks(error))
         with pytest.raises(updater.UpdateError, match=said):
             updater.download(update, lambda d, t: None)
         assert list((tmp_path / "cagentic-update").iterdir()) == []
     cancelled = threading.Event()
     cancelled.set()
-    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(body=b"the real installer"))
+    monkeypatch.setattr(hang_up, "get", lambda *a, **k: FakeResponse(body=b"the real installer"))
     with pytest.raises(updater.Cancelled):
         updater.download(update, lambda d, t: None, cancelled)
     assert list((tmp_path / "cagentic-update").iterdir()) == []
 
 
 def test_a_download_larger_than_signed_stops_early(monkeypatch, tmp_path):
-    import requests
-
     monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
-    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(body=b"x" * 64))
+    monkeypatch.setattr(hang_up, "get", lambda *a, **k: FakeResponse(body=b"x" * 64))
     update = updater.parse_manifest(signed(payload=b"x" * 8), KEY)
     with pytest.raises(updater.UpdateError, match="deleted"):
         updater.download(update, lambda d, t: None)
@@ -995,21 +983,17 @@ def test_a_tampered_mac_entry_is_rejected():
 
 
 def test_a_release_without_a_mac_build_is_no_update_on_a_mac(monkeypatch):
-    import requests
-
     monkeypatch.setattr(updater, "platform_key", lambda *a, **k: "macos-intel")
-    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(data=signed("9.0.0")))
+    monkeypatch.setattr(hang_up, "get", lambda *a, **k: FakeResponse(data=signed("9.0.0")))
     assert updater.check(key=KEY) is None
 
 
 def test_the_download_keeps_the_releases_file_name(monkeypatch, tmp_path):
-    import requests
-
     payload = b"mac zip bytes"
     manifest = signed()
     manifest["macos-apple-silicon"] = mac_entry(payload=payload)
     monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
-    monkeypatch.setattr(requests, "get", lambda *a, **k: FakeResponse(body=payload))
+    monkeypatch.setattr(hang_up, "get", lambda *a, **k: FakeResponse(body=payload))
     update = updater.parse_manifest(manifest, KEY, "macos-apple-silicon")
     assert (
         updater.download(update, lambda d, t: None).name == "Cagentic-9.0.0-mac-apple-silicon.zip"

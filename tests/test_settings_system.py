@@ -349,7 +349,6 @@ def cloud(monkeypatch):
     monkeypatch.setattr(
         requests.Session, "get", lambda session, url, **_kw: service.get(url, session.headers)
     )
-    monkeypatch.setattr(requests, "get", lambda url, **_kw: service.get(url, {}))
     return service
 
 

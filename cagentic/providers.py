@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 import requests
 
 from . import config as _config
+from . import hang_up
 from .model_memory import Latest
 
 _log = logging.getLogger(__name__)
@@ -880,7 +881,7 @@ def _ask_cloud(client: Any, provider: str, base: str) -> Cloud:
             base = f"{base}/v1"
     if found.status == "works" and is_public(base) and base != OPENAI_URL:
         try:
-            anybody = requests.get(f"{base}/models", timeout=(5.0, 10.0)).ok
+            anybody = hang_up.get(f"{base}/models", timeout=(5.0, 10.0)).ok
         except requests.RequestException:
             anybody = False
         if anybody:
