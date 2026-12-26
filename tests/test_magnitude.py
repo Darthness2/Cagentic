@@ -588,6 +588,50 @@ def test_an_unfamiliar_record_costs_facts_not_the_list():
     assert row["name"] == "local:x:1" and row["fit"] == "checking"
 
 
+def _changed(part, path=()):
+    """*part* with one of its fields renamed, or with another kind of value, for each of them."""
+    for key, value in part.items():
+        yield (*path, key), {**{k: v for k, v in part.items() if k != key}, key + "New": value}
+        for other in (None, "new", 7, 1.5, True, [], ["new"], {}, {"_tag": "New"}):
+            yield (*path, key), {**part, key: other}
+        if isinstance(value, dict):
+            for where, inner in _changed(value, (*path, key)):
+                yield where, {**part, key: inner}
+
+
+def test_a_newer_magnitude_that_says_things_otherwise_costs_facts_not_the_list(cli):
+    # Magnitude updates itself unless Cagentic installed it. A field that was a record and became a
+    # word took the whole list away, and with it every model and every load that was watched.
+    memory = {
+        "_tag": "Failed",
+        "failure": {"code": "memory_shortage", "message": "no"},
+        "fraction": 0.4,
+        "allocation": {
+            "contextWindowTokens": 9,
+            "memoryDomains": [{"kind": "System", "hostBytes": 5}],
+        },
+    }
+    held = {
+        "_tag": "Installed",
+        "residencyState": memory,
+        "progress": {"stage": "queued", "completedBytes": 1, "totalBytes": 2},
+        "failure": {"_tag": "InsufficientDiskSpace", "requiredBytes": 2, "availableBytes": 1},
+    }
+    origin = {"_tag": "External", "source": {"_tag": "Ollama"}}
+    whole = record(held, origin=origin)
+    whole["servingState"]["capabilities"]["reasoning"] = {"efforts": ["none", "high"]}
+    whole["servingState"]["metadata"] = {"quantizationName": "Q4_K_M", "storageBytes": 3}
+    other = record(INSTALLED, modelId=OTHER)
+    for state in ("Installed", "InstallFailed", "Installing", "External"):
+        for where, model in _changed({**whole, "acquisitionState": {**held, "_tag": state}}):
+            cli.models = [model, other]
+            rows = {m["id"]: m for m in magnitude.engine.rows()}
+            assert rows[OTHER]["state"] == "installed", where
+            assert MODEL in rows or where == ("modelId",), where
+            local_models.facts(rows.get(MODEL) or rows[OTHER])
+            local_models._held(rows.get(MODEL) or rows[OTHER])
+
+
 @pytest.mark.parametrize("model", ["--force", "", "hf:a b", "a/b/../../c d", "/etc/passwd"])
 def test_a_name_that_could_be_an_option_or_a_path_is_never_run(cli, model):
     with pytest.raises(magnitude.MagnitudeError):
