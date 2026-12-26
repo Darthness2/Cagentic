@@ -76,8 +76,10 @@ def model_key(name: str) -> str:
     return name.removesuffix(":latest")
 
 
-# What each Ollama listed last: server -> {key: (name, which file)}.
+# What each Ollama listed last: server -> {key: (name, digest)}.
 _LISTED: dict[str, dict[str, tuple[str, str]]] = {}
+# Which file that is, by server and digest, where the digest alone doesn't say: `_note_files`.
+_FILES: dict[tuple[str, str], str] = {}
 
 
 def names_of(host: str, model: str, digest: str = "") -> list[str]:
@@ -89,7 +91,9 @@ def names_of(host: str, model: str, digest: str = "") -> list[str]:
     """
     listed = _LISTED.get(host, {})
     digest = digest or listed.get(model_key(model), ("", ""))[1]
-    return sorted(name for name, its in listed.values() if digest and its == digest) or [model]
+    file = _FILES.get((host, digest), digest)
+    same = (name for name, its in listed.values() if file and _FILES.get((host, its), its) == file)
+    return sorted(same) or [model]
 
 
 def memory_key(host: str, model: str, digest: str = "") -> str:
@@ -1088,9 +1092,7 @@ class OllamaClient:
         # Some proxies and custom builds omit "name"; an entry that can't be identified
         # is skipped rather than crashing the whole listing.
         rows = [m for m in models or [] if _is_listed(m)]
-        _LISTED[host] = {
-            model_key(str(m["name"])): (str(m["name"]), str(m.get("digest") or "")) for m in rows
-        }
+        self._note_files(host, rows)
         for m in rows:
             key, details = (host, model_key(str(m["name"]))), m.get("details")
             told = _facts_of(
@@ -1101,6 +1103,42 @@ class OllamaClient:
             if key not in _FACTS or told["can"] is not None or told["context"]:
                 _FACTS[key] = {**told, "asked": False}
         return rows
+
+    def _note_files(self, host: str, rows: list[dict]) -> None:
+        """Note which file each of *rows* is, for `names_of`.
+
+        A copy has the digest of its original. What `ollama create` made of a model has one of its
+        own, and only `/api/show` tells that it runs the same file. So both are asked about, once,
+        and nobody waits for that.
+        """
+        listed = {
+            model_key(str(m["name"])): (str(m["name"]), str(m.get("digest") or "")) for m in rows
+        }
+        _LISTED[host] = listed
+        parents = {
+            model_key(str(m["name"])): model_key(str(details.get("parent_model") or ""))
+            for m in rows
+            if isinstance(details := m.get("details"), dict)
+        }
+        family = {key for key, parent in parents.items() if parent} | {*parents.values()}
+        new = {digest: name for key, (name, digest) in listed.items() if key in family}
+        new = {digest: name for digest, name in new.items() if (host, digest) not in _FILES}
+        _FILES.update({(host, digest): digest for digest in new})
+
+        def ask() -> None:
+            for digest, name in new.items():
+                shown = self._show(name)
+                lines = str(shown.get("modelfile") or "").splitlines()
+                file = [line for line in lines if line.startswith(("FROM ", "ADAPTER "))]
+                # One that wants the memory shared out in another way is loaded anew for that. How
+                # long a context it wants doesn't count, because we always say that ourselves.
+                own = [line.split() for line in str(shown.get("parameters") or "").splitlines()]
+                own = [p for p in own if p and p[0] in MEMORY_OPTIONS and p[0] != "num_ctx"]
+                if file:
+                    _FILES[host, digest] = f"{file} {own}"
+
+        if new:
+            threading.Thread(target=ask, name="cagentic-model-files", daemon=True).start()
 
     def _said(self, r: requests.Response) -> dict:
         """The JSON object in an answer; whatever answers with anything else isn't Ollama."""

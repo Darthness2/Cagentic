@@ -42,7 +42,8 @@ class FakeOllama:
             "eyes": {"capabilities": ["completion", "tools", "vision"], "context": 32768},
             "index": {"capabilities": ["embedding"], "context": 2048},
         }
-        self.copy_of: dict[str, str] = {}  # another name of the same file, as `ollama cp` makes
+        self.copy_of: dict[str, str] = {}  # another name of the same model, as `ollama cp` makes
+        self.made_from: dict[str, str] = {}  # its file with other instructions, by `ollama create`
         self.loaded: dict[str, int] = {}
         self.frees_at: dict[str, datetime] = {}  # not in here: never
         self.can_load = threading.Event()  # cleared: a load goes on until it is set
@@ -126,7 +127,10 @@ class FakeOllama:
                             "digest": fake.digest(n),
                             "size": 10,
                             "capabilities": m["capabilities"],
-                            "details": {"context_length": m["context"]},
+                            "details": {
+                                "context_length": m["context"],
+                                "parent_model": fake.made_from.get(n, ""),
+                            },
                         }
                         for n, m in fake.models.items()
                     ]
@@ -153,9 +157,14 @@ class FakeOllama:
                     return self.answer({"error": f"model '{model}' not found"}, 404)
                 if self.path == "/api/show":
                     info = {"general.architecture": "x", "x.context_length": known["context"]}
-                    return self.answer(
-                        {"capabilities": known["capabilities"], "model_info": info, "details": {}}
-                    )
+                    told = {
+                        "capabilities": known["capabilities"],
+                        "model_info": info,
+                        "details": {},
+                        "modelfile": f"# made up\nFROM /blobs/{fake.file(model)}\nTEMPLATE x",
+                        "parameters": known.get("parameters", ""),
+                    }
+                    return self.answer(told)
                 if self.path == "/api/generate":
                     if body.get("keep_alive") == 0:
                         fake.loaded.pop(fake.held_as(model), None)
@@ -227,10 +236,13 @@ class FakeOllama:
     def digest(self, name: str) -> str:
         return f"of-{self.copy_of.get(name, name)}"
 
+    def file(self, name: str) -> str:
+        return self.digest(self.made_from.get(name, name))
+
     def held_as(self, name: str) -> str:
         """What *name* is called in memory: a file is there once, under the name it was first asked
         for by. Asked of the real one (0.40.25), also after that name was deleted."""
-        held = [n for n in self.loaded if self.digest(n) == self.digest(name)]
+        held = [n for n in self.loaded if self.file(n) == self.file(name)]
         return held[0] if held else name
 
     def chats(self) -> list[dict]:
@@ -1305,3 +1317,22 @@ def test_deleting_one_of_two_names_leaves_the_model_in_memory(twins, ollama, gon
     assert status == 200 and ollama.loaded and _states(twins) == {stays: "loaded"}
     twins.unload_model("", everything=True)
     _until(lambda: not ollama.loaded and _states(twins) == {})
+
+
+@pytest.mark.parametrize("own, same", [("", True), ("num_gpu    3", False)])
+def test_a_model_made_from_another_is_that_one_in_memory(gw, ollama, monkeypatch, own, same):
+    # "qwen3-pirate", made of qwen3 with `ollama create`, is the same file with other instructions.
+    for noted in ("_LAST_ASKED", "_USES", "_LISTED", "_FILES"):
+        monkeypatch.setattr(ollama_client, noted, {}, raising=False)
+    ollama.models["pirate"] = {**ollama.models["big"], "parameters": f"{own}\ntemperature 1"}
+    ollama.made_from["pirate"] = "big"
+    gw.installed_models()
+    gw.load_model("big")
+    _until(lambda: _states(gw) == {"big": "loaded"})
+    _until(lambda: not any(t.name == "cagentic-model-files" for t in threading.enumerate()))
+    [row] = gw.memory_status()["models"]
+    # Unless it asks for the memory in another way itself: then Ollama loads it anew.
+    assert row["also"] == (["pirate"] if same else [])
+    gw.installed_models()
+    shown = [body["model"] for path, body in ollama.asked if path == "/api/show"]
+    assert sorted(shown) == ["big", "pirate"]  # once is enough
