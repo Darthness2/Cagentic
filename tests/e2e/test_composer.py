@@ -674,6 +674,10 @@ def test_dictation_follows_the_browser_language_and_ends_with_the_message(app):
         page.evaluate("heard.say('merhaba dünya')")
         assert until(lambda: rows(page) == ["merhaba", "re: merhaba"])
         assert page.input_value("#input") == ""
+        # "Microphone access was denied." didn't say what to do about it.
+        page.evaluate("heard.onerror({error: 'not-allowed'})")
+        said = page.locator("#appToast.show")
+        sync_api.expect(said).to_contain_text("You can allow it in your browser")
         browser.close()
 
 
@@ -751,3 +755,26 @@ def test_a_link_from_another_program_lands_in_the_message(page) -> None:
     drop("#log", "text/plain", text="this page?")
     assert page.input_value("#input") == "What is on this page?"
     assert len(page.context.pages) == 1
+
+
+PASTE = """([html, text, name]) => {
+  const what = new DataTransfer();
+  if (html) what.setData('text/html', html);
+  if (text) what.setData('text/plain', text);
+  what.items.add(new File([new Uint8Array([137, 80, 78, 71])], name, {type: 'image/png'}));
+  const event = new ClipboardEvent('paste', {clipboardData: what, bubbles: true, cancelable: true});
+  document.querySelector('#input').dispatchEvent(event);
+  return event.defaultPrevented; // or else the browser puts the words in
+}"""
+
+
+def test_a_table_from_excel_is_pasted_as_its_words(page) -> None:
+    """Excel and Word put a picture of what was copied beside its words. The picture was taken, which
+    most models on a computer of one's own can't see."""
+    cells = ["<table><tr><td>Rent</td><td>900</td></tr></table>", "Rent\t900", "image.png"]
+    assert page.evaluate(PASTE, cells) is False
+    assert page.query_selector(".attach-chip") is None
+    # A picture copied from a page brings its address and no words, and a file its name.
+    assert page.evaluate(PASTE, ['<img src="https://example.com/cat.png">', "", "image.png"])
+    assert page.evaluate(PASTE, ["", "cat.png", "cat.png"])
+    until(lambda: len(page.query_selector_all("#attachBar .attach-chip")) == 2)

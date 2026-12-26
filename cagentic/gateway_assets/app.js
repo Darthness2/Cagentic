@@ -2410,13 +2410,31 @@ function toast(text,isErr,action){
   // The cursor stays in the message box. On a button that is gone, Enter pressed that and sent nothing.
   t.onmousedown=e=>e.preventDefault();
   t.onclick=away; t.onmouseenter=()=>clearTimeout(t._h); t.onmouseleave=()=>{ clearTimeout(t._h); if(!stays) t._h=setTimeout(away,1500); };
-  // Over what it is about: the open dialog, or else the chat. The window's middle is neither.
-  const over=(document.querySelector('.modal:not(.hidden) .modal-card')||$('#mainContent')).getBoundingClientRect();
-  const half=t.offsetWidth/2+8, middle=over.left+over.width/2;
-  t.style.left=Math.max(half,Math.min(window.innerWidth-half,middle))+'px';  // never past the edge
+  placeToast(t);
   const time=toastTime(t,isErr?8000:action?6400:3200);
   t.classList.remove('show'); void t.offsetWidth; t.classList.add('show'); t.inert=false;
   clearTimeout(t._h); t.classList.toggle('stays',stays); if(!stays) t._h=setTimeout(away,time);
+}
+// Into the top line of what it is about, the chat or the open dialog, beside everything that can be
+// pressed there. Below that line it stood over the question, which is at the top of the window while
+// its answer is being written. It still goes below when the line has no room for it.
+function placeToast(t){
+  const dialog=_visibleDialog(), over=(dialog&&dialog.querySelector('.modal-card')||$('#mainContent')).getBoundingClientRect();
+  const bar=dialog?dialog.querySelector('.st-head,.mb-head,.modal-head'):$('.hud-header');
+  const line=(bar&&bar.offsetHeight?bar:$('.hud-header')).getBoundingClientRect(), half=t.offsetWidth/2+8;
+  let from=0, to=window.innerWidth, middle=(over.left+over.right)/2, top=line.bottom+8;
+  if(bar){
+    // A chat's own title may be covered for three seconds, a button and a dialog's title may not.
+    const taken=[...bar.querySelectorAll('button,h2')].filter(n=>!n.closest('.conversation-heading')&&n.offsetWidth).map(n=>n.getBoundingClientRect());
+    const mid=(line.left+line.right)/2, left=Math.max(line.left,...taken.filter(r=>r.left<mid).map(r=>r.right)), right=Math.min(line.right,...taken.filter(r=>r.left>=mid).map(r=>r.left));
+    if(right-left>=2*half){
+      from=left; to=right; top=line.top+Math.max(8,(line.height-t.offsetHeight)/2);
+      // Close beside the tabs it looked like one more of them.
+      middle=mid-half>=left&&mid+half<=right?mid:(left+right)/2;
+    }
+  }
+  t.style.left=Math.max(from+half,Math.min(to-half,middle))+'px';  // never past the edge
+  t.style.top=top+'px';
 }
 // Three seconds are enough for "Deleted Gemma 3 4B." and not for why a model couldn't be loaded.
 function toastTime(t,least){
@@ -3330,6 +3348,13 @@ function announceVoiceError(message){
   toast(message,true);
   setTimeout(()=>{ if(status&&status.textContent===message) status.textContent=''; },3000);
 }
+// What to do about it. "Microphone access was denied." left everybody to find out where.
+function micNotAllowed(){
+  const where=!IS_DESKTOP?'in your browser, beside this page’s address'
+    :IS_MAC?'in System Settings, under Privacy & Security, Microphone'
+    :/Win/.test(navigator.platform)?'in Windows Settings, under Privacy & security, Microphone':'in your computer’s settings';
+  return 'Cagentic isn’t allowed to use the microphone. You can allow it '+where+'.';
+}
 if(!SR){
   // No speech engine in this window (some desktop web views have none). Say so
   // on the button instead of offering a control that can only fail.
@@ -3342,7 +3367,7 @@ if(SR){
   recog.onend=()=>setVoiceInputState(false);
   recog.onerror=e=>{
     setVoiceInputState(false); if(e.error==='aborted') return;   // see dropDictation
-    announceVoiceError({'not-allowed':'Microphone access was denied.','audio-capture':'No microphone was found.','no-speech':'Nothing was heard. Try again.',
+    announceVoiceError({'not-allowed':micNotAllowed(),'audio-capture':'No microphone was found.','no-speech':'Nothing was heard. Try again.',
       'service-not-allowed':'Voice input isn\u2019t available in this window.','network':'Voice input couldn’t reach the speech service.'}[e.error]||'Voice input stopped. You can keep typing.');
   };
   recog.onresult=e=>{
@@ -4505,19 +4530,23 @@ function memApply(r){
     if(m.state==='loading'&&!mem.since.has(key)) mem.since.set(key,Date.now()-(+m.since||0)*1000);
     if(m.state==='loaded'&&mem.since.has(key)) noteLoadTime(m.name,(Date.now()-mem.since.get(key))/1000);
   }
-  for(const key of [...mem.since.keys()]) if((mem.rows.get(key)||{}).state!=='loading') mem.since.delete(key);
   // Anything on screen that already shows it needs no message on top of it: they used to land on
   // the menu's own search box, repeating the row below.
   const seen=!$('#modelMenu').classList.contains('hidden')||(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed')||!!wait.phase;
   if(!seen) for(const [key,was] of before){
     const now=mem.rows.get(key);
-    if(was.state==='loading'&&now&&now.state==='loaded') toast(modelTitle(was.name)+' is ready');
+    if(was.state==='loading'&&now&&now.state==='loaded'){
+      // Beside the model's name it says so every time. A notice is for a wait worth looking away for:
+      // it came up over the question after every few seconds that a model needs once you write.
+      if(!state.busy&&!input.value.trim()&&Date.now()-(mem.since.get(key)||Date.now())>=10000) toast(modelTitle(was.name)+' is ready');
+    }
     else if(was.state==='loading'&&now&&now.state==='error'){
       const fix=loadFix(now); toast(modelTitle(was.name)+' couldn’t be loaded. '+(now.error||'Try again.'),true,fix?{label:fix[0],run:fix[1]}:null);
     }
     else if(was.state==='unloading'&&now&&now.state==='loaded'&&now.error) toast(modelTitle(was.name)+' is still in memory. '+now.error,true);
     else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is unloaded');
   }
+  for(const key of [...mem.since.keys()]) if((mem.rows.get(key)||{}).state!=='loading') mem.since.delete(key);
   memPaint(); syncWait(); paintModelState();
   if(mem.ollama+mem.problem!==was) drawFirstModel();
   if(!mb.known&&!mb.listError&&mb.tab==='installed'&&mbIsOpen()&&ollamaSilent()) mbShowInstalled(); // grey bars for as long as it hung
@@ -5502,6 +5531,10 @@ $('#fileInput').addEventListener('change',e=>{
 input.addEventListener('paste',e=>{
   const items=[...(e.clipboardData&&e.clipboardData.items||[])];
   const files=items.filter(it=>it.kind==='file').map(it=>it.getAsFile()).filter(Boolean);
+  // Excel and Word put a picture of what was copied beside its words. A table pasted from there came
+  // as a picture that most local models can't see. A picture copied by itself brings no words.
+  const words=e.clipboardData&&e.clipboardData.getData('text/html')&&e.clipboardData.getData('text/plain').trim();
+  if(words&&files.every(f=>f.type.startsWith('image/')&&/^image\.\w+$/.test(f.name))) return;
   if(files.length){ e.preventDefault(); addFiles(files); }
 });
 // Drag/drop over the whole page, with a counter so nested dragleave events
@@ -5858,8 +5891,8 @@ document.addEventListener('keydown',e=>{
   if(_visibleDialog()&&e.key!=='Escape') return;
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); openPalette(); return; }
   if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='o'){ e.preventDefault(); newChat(); return; }
-  if((e.ctrlKey||e.metaKey)&&e.key==='m'){ e.preventDefault(); toggleMic(); return; }
-  if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='m'&&!_visibleDialog()){ e.preventDefault(); toggleModelMenu(); return; }
+  // By Shift, not by the case of the letter: with Caps Lock on, the one opened the other.
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='m'){ e.preventDefault(); if(!e.shiftKey) toggleMic(); else if(!_visibleDialog()) toggleModelMenu(); return; }
   // Ctrl+S used to open Settings too; it means "save" everywhere else, and
   // Ctrl+, is the settings key people already know.
   if((e.ctrlKey||e.metaKey)&&e.key===','){ e.preventDefault(); openSettings(); return; }

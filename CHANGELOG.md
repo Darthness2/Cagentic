@@ -70,6 +70,9 @@ publishes a release.
   "/" were four designs, and buttons came in three sizes. Dialogs open and close without a flash.
 - **The title of a chat makes room for the model's name.** With a long name the two were written on
   top of each other.
+- **Notices stand in the top line** of the chat or the dialog. "Saved" and the rest came up over your
+  question, or across the line under a dialog's title. "Gemma 3 12B is ready" appears only after a
+  wait of ten seconds or more, and not while you write or a reply is coming.
 - The search window (Ctrl+K) leaves the chat behind it readable.
 - A notice stays as long as it takes to read and while the pointer is on it, and a click puts it
   away. It stands over what it is about.
@@ -268,6 +271,11 @@ publishes a release.
   lines have the whole width of the box,** with the buttons under them.
 - Opening a chat puts the cursor in the message box. Esc in the two "⋮" menus closes the menu
   without also stopping the reply. Enter waits for a file that is still uploading.
+- **What you copy in Excel or Word is pasted as text.** Both put a picture of it beside the words, and
+  the picture was attached.
+- A microphone that isn't allowed says where to allow it, instead of "Microphone access was denied."
+- Shortcuts work with Caps Lock on. Ctrl+Shift+M listened to the microphone instead of opening the
+  model menu.
 - The first screen suggests things anybody would ask.
 - "Older messages condensed" no longer appears in new chats where nothing was condensed.
 - The sidebar has one left edge, and the first line of code blocks is no longer indented.

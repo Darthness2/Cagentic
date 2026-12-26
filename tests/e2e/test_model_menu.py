@@ -1078,3 +1078,74 @@ def test_an_effort_that_was_refused_goes_back(gw, pg) -> None:
 
     expect(pg.locator("#appToast.show")).to_contain_text("Not now.")
     expect(pg.locator("#mmEffort [aria-checked=true]")).to_have_text("Medium")
+
+
+# -- notices ------------------------------------------------------------------------------------
+
+LOADS = """([model, seconds]) => {
+  const told = state => memApply({available: true, ollama: 'running',
+    models: [{name: model.replace('ollama:', ''), state, size: 6e9, since: seconds}]});
+  told('loading'); told('loaded');
+}"""
+
+
+def test_ready_is_said_after_a_long_wait_and_not_over_what_you_write(gw, pg) -> None:
+    """ "Gemma 3 12B is ready" came up after every few seconds that a model needs once you write,
+    and stood over the question while its answer was already coming."""
+    notice = pg.locator("#appToast.show")
+    pg.evaluate(LOADS, [QWEN, 4])
+    assert notice.count() == 0
+    pg.fill("#input", "hello there")
+    pg.evaluate(LOADS, [QWEN, 90])
+    assert notice.count() == 0
+
+    pg.fill("#input", "")
+    pg.evaluate(LOADS, [QWEN, 90])
+    expect(notice).to_contain_text("is ready")
+
+
+COVERED = """() => {
+  const over = document.querySelector('#appToast.show').getBoundingClientRect();
+  const under = n => { const r = n.getBoundingClientRect();
+    return r.width && r.left < over.right && r.right > over.left && r.top < over.bottom && r.bottom > over.top; };
+  const dialog = document.querySelector('.modal:not(.hidden)');
+  return [...(dialog || document).querySelectorAll('button, h2, input, .msg-row.user .bubble')]
+    .filter(n => n.id !== 'appToast' && !n.closest('#appToast, .conversation-heading') && under(n))
+    .map(n => n.id || n.textContent.trim());
+}"""
+
+
+@pytest.mark.parametrize("width", [1280, 760])
+def test_a_notice_covers_neither_the_question_nor_a_button(gw, pg, width) -> None:
+    # It stood under the top line, where the question is while it is being answered, and in a
+    # dialog across the line below the title.
+    pg.set_viewport_size({"width": width, "height": 600})
+    pg.fill("#input", "a question that is long enough to reach across half of the window " * 3)
+    pg.press("#input", "Enter")
+    pg.wait_for_selector(".msg-row.assistant:has-text('Hello from the fake model')")
+    until(pg, "!state.busy")
+    for where in ("0", "openSettings()", "openModels('installed')"):
+        pg.keyboard.press("Escape")
+        pg.evaluate(f"() => {{ {where}; toast('Deleted Gemma 3 4B.'); }}")
+        pg.wait_for_timeout(300)
+        assert pg.evaluate(COVERED) == [], where
+    # What doesn't fit there stands below the line, inside the window.
+    pg.evaluate(
+        "() => toast('It needs 21 GB, and 9 GB are free. ' + 'Unload the others. '.repeat(9), true)"
+    )
+    box = pg.locator("#appToast.show").bounding_box()
+    assert box["x"] >= 0 and box["x"] + box["width"] <= width and box["y"] > 0
+
+
+def test_a_shortcut_goes_by_shift_and_not_by_the_case_of_its_letter(gw, pg) -> None:
+    # With Caps Lock on, Ctrl+Shift+M listened to the microphone and Ctrl+M opened nothing.
+    pg.evaluate("() => { window.heard = 0; toggleMic = () => { heard++; }; }")
+    menu = pg.locator("#modelMenu")
+    pg.keyboard.press("Control+Shift+m")  # what Caps Lock makes of the M
+    expect(menu).to_be_visible()
+    pg.keyboard.press("Control+Shift+M")
+    expect(menu).to_be_hidden()
+    pg.keyboard.press("Control+M")
+    pg.keyboard.press("Control+m")
+    expect(menu).to_be_hidden()
+    assert pg.evaluate("heard") == 2
