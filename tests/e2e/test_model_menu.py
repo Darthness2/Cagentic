@@ -254,6 +254,20 @@ def test_the_new_name_never_stands_beside_the_old_models_state(gw, pg, ollama) -
     assert LLAMA in ollama.inside
 
 
+def test_the_header_keeps_the_new_name_while_the_list_arrives(gw, pg) -> None:
+    # The menu asks for its list as it opens. With a slow Ollama that came while the gateway was still
+    # taking the choice, and the header named the model before it again for that long.
+    slowly(pg, "**/api/model", 0.8)
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    assert pg.evaluate("loadModelCatalog().then(() => [mm.switching, msName.textContent])") == [
+        True,
+        "Llama 3.2 3B",
+    ]
+    until(pg, "!mm.switching")
+    assert pg.inner_text("#msName") == "Llama 3.2 3B"
+
+
 def test_typing_right_after_a_choice_leaves_the_model_before_it_out_of_memory(
     gw, pg, ollama
 ) -> None:

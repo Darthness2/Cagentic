@@ -4343,7 +4343,7 @@ function fmtSize(n){
   if(n>=1e6) return Math.round(n/1e6)+' MB';
   return n>0?Math.max(1,Math.round(n/1e3))+' KB':'';
 }
-function setModelBadge(m){
+function setModelBadge(m=modelNamed()){
   const n=$('#msName'); if(!n) return;
   n.textContent=m?modelTitle(m):'Choose a model'; paintModelState();
   syncModelNeed();
@@ -4507,7 +4507,7 @@ async function loadModelCatalog(){
     if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
     c.groups=cloudApart(c.groups); mm.catalog=c;
     if(since===mm.changes) state.settings.effort=c.effort||state.settings.effort;
-    adoptModel(c.active,since); setModelBadge(state.settings.model); refreshModelMenu(); stFillModels(); drawFirstModel();
+    adoptModel(c.active,since); setModelBadge(); refreshModelMenu(); stFillModels(); drawFirstModel();
   }catch(e){}
 }
 // -- what is in memory --
