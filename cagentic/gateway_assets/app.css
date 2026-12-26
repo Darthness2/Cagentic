@@ -2300,7 +2300,10 @@ kbd {
 .hdr-project::after { content: "/"; margin-left: var(--s-2); color: var(--border-h); }
 .hdr-project:hover { color: var(--text); }
 .hdr-project:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-@container header (max-width: 760px) { .hdr-project { display: none; } }
+/* The chat's own name needs the room in a narrow header. This was a @container rule for a container
+   that never existed, so beside a long project's name a chat was called "D". */
+@media (max-width: 760px) { .hdr-project { display: none; } }
+@media (min-width: 901px) and (max-width: 1020px) { body:not(.sidebar-collapsed) .hdr-project { display: none; } }
 /* The name of a project is its settings' title, and can be typed over right there. */
 .pc-name { flex: 1; min-width: 0; height: 32px; margin: 0 var(--s-3) 0 calc(-1 * var(--s-2) - 1px); padding: 0 var(--s-2); background: transparent; border: 1px solid transparent; border-radius: var(--r-control); color: var(--text); font: 600 var(--fs-base)/1.2 var(--ui); text-overflow: ellipsis; }
 .pc-name:hover { border-color: var(--border); }
