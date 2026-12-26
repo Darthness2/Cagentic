@@ -94,6 +94,8 @@ HELPER_DID = "[What the helper did]"
 _HELPER_DID = re.compile(rf"\n+(?:{re.escape(HELPER_DID)}|\[what it did\])\n")
 
 _WRONG_WAY = "The model used this tool the wrong way"
+# Said to the model by every kind of tool, also by those that speak for themselves.
+_MISCALLED = re.compile(r"missing argument|unsupported method|body has to be an object", re.I)
 _UNREACHED = "The page couldn\u2019t be reached"
 
 # Why a step failed, by the beginning of the tool's own message. The first match counts, and
@@ -184,6 +186,7 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
         # A connected tool speaks for itself: its "invalid token" isn't the model's mistake. What is
         # wrong with a calendar or a mailbox is said to the person in the first place.
         known = "" if tool.startswith(_SPEAKS) else _reason(_FAILED, error)
+        known = _WRONG_WAY if _MISCALLED.match(error) else known
         outcome = known or _sentence(error) or "It didn\u2019t work"
         name = "ok" if tool in SHELL_TOOLS and error.startswith("timed out") else "bad"
     else:

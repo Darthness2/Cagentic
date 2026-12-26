@@ -96,6 +96,9 @@ def test_an_answer_without_the_things_meant_for_the_model(run) -> None:
     run("read_file", path="notes.md")
     wrong = run("replace_lines", path="notes.md")
     assert line(*wrong) == "Couldn’t edit notes.md The model used this tool the wrong way"
+    untitled = "ERROR: missing argument 'title': what the issue is called"
+    in_words = "Couldn’t create a GitHub issue The model used this tool the wrong way"
+    assert line("gh_create_issue", {"body": "It crashes"}, untitled) == in_words
 
 
 def test_a_command_opens_to_what_it_printed_and_nothing_else() -> None:
