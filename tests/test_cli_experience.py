@@ -1259,6 +1259,42 @@ def test_tool_support_keys_allow_provider_and_dotted_model_names():
     assert cfg["models"]["anthropic:claude.5"]["tools_supported"] is False
 
 
+def test_source_runner_on_windows_waits_and_keeps_every_argument_whole(monkeypatch, tmp_path):
+    """The shell had its prompt back while Cagentic ran, and both read what was typed."""
+    folder = tmp_path / "Ada Lovelace"
+    folder.mkdir()
+    script, seen = folder / "run.py", folder / "seen.txt"
+    script.write_text(
+        "import sys, pathlib\n"
+        "pathlib.Path(sys.argv[1]).write_text('|'.join(sys.argv[1:]))\n"
+        "sys.exit(7)\n"
+    )
+    monkeypatch.setattr(source_runner, "_venv_python", lambda: sys.executable)
+    monkeypatch.setattr(source_runner.os, "execv", lambda *_a: pytest.fail("ends this process"))
+    monkeypatch.setattr(sys, "argv", [str(script), str(seen), "-p", "two words"])
+    with monkeypatch.context() as on_windows:
+        on_windows.setattr(source_runner.os, "name", "nt")
+        assert source_runner._reexec_in_venv() == 7
+    assert seen.read_text() == f"{seen}|-p|two words"
+
+
+def test_source_runner_leaves_ctrl_c_to_cagentic(monkeypatch):
+    class Running:
+        presses = 2
+
+        def wait(self) -> int:
+            if self.presses:
+                self.presses -= 1
+                raise KeyboardInterrupt
+            return 0
+
+    monkeypatch.setattr(source_runner.subprocess, "Popen", lambda _command: Running())
+    monkeypatch.setattr(source_runner, "_venv_python", lambda: sys.executable)
+    with monkeypatch.context() as on_windows:
+        on_windows.setattr(source_runner.os, "name", "nt")
+        assert source_runner._reexec_in_venv() == 0
+
+
 def test_source_runner_install_only_does_not_launch(monkeypatch):
     monkeypatch.setattr(source_runner, "_in_project_venv", lambda: True)
     monkeypatch.setattr(source_runner, "_install_deps", lambda: True)
