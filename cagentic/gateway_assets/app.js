@@ -2458,7 +2458,10 @@ function placeToast(t){
 }
 // What stands in that line can grow meanwhile: the number on the Installed tab comes with the list,
 // and pushed the first tab under a notice that stood beside it. Not from under the pointer, though.
-const _toastLine=new ResizeObserver(()=>{ const t=$('#appToast.show'); if(t&&!t.matches(':hover')) placeToast(t); });
+const toastAgain=()=>{ const t=$('#appToast.show'); if(t&&!t.matches(':hover')) placeToast(t); };
+const _toastLine=new ResizeObserver(toastAgain);
+// A window that opens grows into its place: measured on the way there, a notice lay on the search box.
+document.addEventListener('animationend',e=>{ if(e.animationName==='modalIn') toastAgain(); });
 function keepToastClear(t){
   _toastLine.disconnect();
   const dialog=_windowWithALine(), bar=dialog?dialog.querySelector('.st-head,.mb-head'):$('.hud-header');
