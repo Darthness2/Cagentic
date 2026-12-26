@@ -1951,22 +1951,30 @@ function truncateAfter(row, includeSelf){
 
 // Draws the chat again from what is saved, where a failed reply says why it failed. `message` is
 // for what the chat doesn't know, such as a message that was never accepted.
+let _lostNote=null;   // what says that the app is out of reach, until it isn't any more
 async function reconcileCurrent(message){
   const shown=shownChat();
   try{
     const b=await api(forChat('/api/bootstrap',shown)), current=requireCurrent(b);
     if(shown.chat!==state.currentId) return false;   // left meanwhile
     state.chats=b.chats||[]; state.projects=b.projects||[];
+    if(_lostNote){ _lostNote=null; setBootReady(true); }
     hush(); setCurrent(current); renderSessions(); setConnectionState('online');
     const last=(current.messages||[]).at(-1);
     if(message&&!(last&&last.ending&&last.ending.text===message)) addNote(message,true);
     return true;
   }catch(e){
     setConnectionState('offline'); setBootReady(false);
-    addNote('Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
+    if(!_lostNote?.isConnected) _lostNote=addNote('Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
+    if(!mem.failed) mem.failed=1;   // from now on it is asked every few seconds
+    clearTimeout(mem.timer); mem.timer=setTimeout(memPoll,memEvery());
     return false;
   }
 }
+// The computer went to sleep in the middle of a reply, say: the browser drops its connections then, and
+// the second try failed with them. The window stayed like that, with the message box off, above an app
+// that was there and had finished the reply.
+async function comeBack(){ if(await reconcileCurrent()&&!state.busy) unqueue(true); }
 // ‹ 2/3 ›: every version of a question, or of its reply, with all that came after it (versions.py).
 // Regenerate used to throw the old reply away, and the best of three is not always the last.
 // row._versions says for each of the two which one this is and where its arrows lead.
@@ -5076,6 +5084,7 @@ function memBroke(){ lastWord.at=0; return memPoll(); }
 function memFound(){
   const gone=mem.failed>1; mem.failed=0;
   if(state.bootReady&&appGone()) setConnectionState('online');
+  if(_lostNote) comeBack();
   if(gone){ loadModelCatalog(); mbPoll(); }
 }
 // Every second while something is moving, a few seconds while a list of models is open, and now and
