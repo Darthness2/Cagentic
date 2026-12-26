@@ -316,7 +316,7 @@ def is_result(m: dict) -> bool:
 
 _READ_NOTE = "you have read this already; call the tool again if you need it"
 _RESULT_NOTE = "the result is longer than you can read at once; ask for a smaller part of it"
-_TEXT_NOTE = "the text is longer than you can read at once"
+_TEXT_NOTE = "the text is longer than you can read at once; read_file shows any line of a file"
 
 
 # --------- the summary ---------------------------------------------------

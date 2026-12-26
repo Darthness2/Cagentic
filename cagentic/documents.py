@@ -53,7 +53,8 @@ _INSTEAD = {
 }
 _NOT_TEXT = "There is no text in this file, so a model can't read it."
 _DAMAGED = "This file is damaged and can't be opened."
-_GOES_ON = "… [the document goes on: read_file shows the rest of its lines]"
+_THE_REST = "read_file shows the rest of its lines]"
+_GOES_ON = f"… [the document goes on: {_THE_REST}"
 _NO_TEXT = "(the document has no readable text)"
 _SCANNED = (
     "(no extractable text — this PDF is likely scanned images. "
@@ -104,6 +105,11 @@ def extract_text(path: Path, most: int | None = _EXTRACT_CHAR_CAP) -> str:
             ) as e:
                 raise DocumentError(_DAMAGED) from e
     raise DocumentError(_INSTEAD.get(ext, f"unsupported document type: {ext or '(no extension)'}"))
+
+
+def goes_on(text: str) -> bool:
+    """Whether `extract_text` left out the rest of a long document."""
+    return text.endswith(_THE_REST)
 
 
 def instead(path: Path) -> str:
@@ -521,10 +527,7 @@ def _extract_pdf(path: Path, most: int | None) -> str:
         if i == len(pages):
             break
         if most is not None and total > most:
-            out.append(
-                f"… [these are the first {i} of {len(pages)} pages: read_file shows the rest of "
-                "its lines]"
-            )
+            out.append(f"… [these are the first {i} of {len(pages)} pages: {_THE_REST}")
             break
         if time.monotonic() > end:
             out.append(f"… [only the first {i} of {len(pages)} pages: the rest takes too long]")

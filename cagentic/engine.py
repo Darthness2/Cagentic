@@ -1350,7 +1350,13 @@ def process_user_input(raw: str, workspace: Path | None = None, home: Path | Non
         selected = lines[lo:hi]
         numbered = "\n".join(f"{lo + i + 1:>5}  {ln}" for i, ln in enumerate(selected))
         range_hdr = f":{s}-{e}" if s else ""
-        attachments.append(f"--- @{p}{range_hdr}  ({len(lines)} lines total) ---\n{numbered}")
+        total = f"{len(lines)} lines total"
+        if _documents.goes_on(text):
+            # A contract of 120 pages said "1105 lines total", and those were its first 24. The
+            # last line is the note that says so, and stands where the next one comes.
+            n = len(lines)
+            total = f"the first {n - 1} lines, read_file shows more from start_line={n}"
+        attachments.append(f"--- @{p}{range_hdr}  ({total}) ---\n{numbered}")
     if not attachments:
         return {"role": "user", "content": raw}
     body = raw + "\n\n" + "\n\n".join(attachments)
