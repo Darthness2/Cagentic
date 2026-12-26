@@ -32,6 +32,7 @@ from .ollama_client import (
     OllamaError,
     OllamaUnreachableError,
     _is_apple_silicon,
+    asks,
     is_ours,
     model_key,
     names_of,
@@ -541,6 +542,9 @@ class ModelMemory:
             }
             now = time.monotonic()
             loading = [op["asked"] for op in self._ops.values() if op.get("asked")]
+            # Ollama never says that a load waits. The model that is to make room for it has no time
+            # left from then on, though, and stays for as long as somebody gets an answer from it.
+            going = [r["name"] for r in rows.values() if r["expires_in"] == 0]
             for key, op in list(self._ops.items()):
                 age, inside = now - op["since"], key in rows
                 if op["state"] == "kept":  # it was to go and didn't
@@ -575,6 +579,9 @@ class ModelMemory:
                     row["reload"] = self._client().loads_again({"name": op["model"]})
                 if op.get("asked") and op["asked"] > min(loading):
                     row["waits_for"] = "load"  # Ollama brings in one model at a time
+                elif op.get("asked") and going:
+                    ours = any(asks(host, name) for name in going)
+                    row["waits_for"] = "reply" if ours else "program"
                 if op.get("asked") and self.is_silent():
                     row["waits_for"] = "silent"  # whether it is loading at all nobody can tell
                 if op["state"] == "unloading" and inside:
@@ -640,9 +647,10 @@ def blank_row(name: str) -> dict:
         "also": [],  # the other names it is installed under: "gemma4" is "gemma4:12b", for one
         "state": "loaded",
         "since": None,  # how many seconds that has been so; None for a model that is simply there
-        # What an in-between state is held up by: "reply", the answer being written; "room", the
-        # other engine freeing memory; "engine", the program that runs the model starting; "load",
-        # another model being loaded first; or "silent", an Ollama that has stopped answering.
+        # What an in-between state is held up by: "reply", the answer being written; "program", one
+        # that another program gets; "room", the other engine freeing memory; "engine", the program
+        # that runs the model starting; "load", another model being loaded first; or "silent", an
+        # Ollama that has stopped answering.
         "waits_for": "",
         "file_size": 0,  # on disk, known while it is loading
         "reload": False,  # loaded with other memory settings than the next message asks for

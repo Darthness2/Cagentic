@@ -208,6 +208,7 @@ _WAITS = {
     "room": "making room in memory",
     "load": "waiting for another model to finish loading",
     "reply": "waiting for an answer to finish",
+    "program": "waiting for another program's answer to finish",
     "silent": "waiting for Ollama to answer",
 }
 
