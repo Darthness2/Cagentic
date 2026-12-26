@@ -6435,7 +6435,7 @@ function openSettings(pane,opts={}){
   let remembered='general';
   try{ remembered=sessionStorage.getItem('cagentic_settings_pane')||'general'; }catch(e){}
   stFieldError($('#setGwPort'),'');  // the field shows the saved port again, so its complaint goes too
-  _stTyped.clear(); _stRefused.clear();
+  _stTyped.clear(); _stRefused.clear(); tnForget();
   stStatus(''); stFill(); stRenderKeys(); populateVoiceSelect(); stDesktopFill(); stLoadMemory();
   stSelectPane(typeof pane==='string'?pane:remembered);
   openDialog('#settingsModal','.st-tab.active',returnFocus);
@@ -6756,10 +6756,9 @@ function tnFill(){
       el.value=s; return;
     }
     if(el.type==='number'){ el.placeholder=params[name]!==undefined?'Auto ('+params[name]+')':'Auto'; }
-    if(el.type==='number'&&(el===active||_tnMoving&&name==='num_ctx')) return;
+    // A refused number waits to be corrected, with the reason beside it. Both were gone with the next change.
+    if(el.type==='number'&&(el===active||el.getAttribute('aria-invalid')||_tnMoving&&name==='num_ctx')) return;
     el.value=v===null||v===undefined?'':v;
-    if(!el.closest('.st-row').querySelector('.st-field-error')) return;
-    stFieldError(el,''); if(name==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint');
   });
   $('#tnCompactVal').textContent=t.compact_at+'%';
   const stops=tnStops(), range=$('#tnCtxRange'), tokens=t.num_ctx||tnAuto(); range.max=stops.length-1;
@@ -6792,6 +6791,8 @@ function tnPaintStatus(){
   if(now.textContent!==text) now.textContent=text;
   now.classList.toggle('pending',slow);
 }
+function tnFieldOk(el){ stFieldError(el,''); if(el.dataset.tune==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint'); }
+function tnForget(){ document.querySelectorAll('#stPane-tuning [aria-invalid]').forEach(tnFieldOk); }
 function tnOpen(){ return !$('#settingsModal').classList.contains('hidden')&&!$('#stPane-tuning').hidden; }
 async function tnSave(name,value){
   const saved=await saveSetting({tuning:{[name]:value}});
@@ -6812,7 +6813,7 @@ document.querySelectorAll('#stPane-tuning [data-tune]').forEach(el=>{
       stFieldError(el,'Enter '+whole+(hi>=1048576&&!(+el.value>hi)?', '+lo+' or more.':' from '+lo+' to '+hi.toLocaleString(UI_LANG)+'.'));
       return;
     }
-    stFieldError(el,''); if(name==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint');
+    tnFieldOk(el);
     // Emptying a box goes back to the default: automatic, or Cagentic's own number.
     const fallback=(state.settings.tuning_defaults||{})[name];
     tnSave(name,el.value===''?(fallback===undefined?null:fallback):+el.value).then(()=>{ if(el.value==='') tnFill(); });
@@ -6837,7 +6838,7 @@ for(const type of ['pointerup','change','blur']) $('#tnCtxRange').addEventListen
 $('#tnCtxRange').addEventListener('input',e=>{ const n=tnStops()[+e.target.value]; _tnMoving=true; $('#tn-num_ctx').value=n; tnCtxHint(n); });
 $('#tnCtxRange').addEventListener('change',e=>tnSave('num_ctx',tnStops()[+e.target.value]));
 $('#tnReset').onclick=()=>showConfirm('Everything on this page goes back to its original value, temperature included.',
-  ()=>{ saveSetting({tuning_reset:true}).then(memPoll); },{title:'Reset this page?',ok:'Reset'});
+  ()=>{ tnForget(); saveSetting({tuning_reset:true}).then(memPoll); },{title:'Reset this page?',ok:'Reset'});
 $('#tokenStats').onclick=toggleContextPanel;
 $('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettings('tuning'); };
 $('#ctxTools').onclick=()=>{ closeContextPanel(true); openSettings('tools'); };

@@ -887,6 +887,32 @@ def test_a_number_that_is_too_large_is_told_the_limit(gw, pg):
     until(lambda: "1,024 or more" in pg.inner_text(".st-field-error"))
 
 
+def test_a_refused_number_waits_to_be_corrected(gw, pg):
+    # It went back to the old one, and the reason with it, as soon as the next box was saved: too
+    # fast to be read by somebody who changes a few in a row.
+    pg.evaluate("openSettings('tuning')")
+    pg.click("#tnMore > summary")
+    pg.fill("#tn-keep_recent", "9999")
+    pg.fill("#tn-top_k", "30")
+    pg.press("#tn-top_k", "Tab")
+    until(lambda: pg.evaluate("state.settings.tuning.top_k") == 30)
+    until(lambda: pg.inner_text("#settingsStatus") == "Saved")
+    wrong = pg.locator(".st-field-error")
+    assert wrong.all_inner_texts() == ["Enter a whole number from 4 to 200."]
+    assert pg.input_value("#tn-keep_recent") == "9999"
+    # The reset and the next time Settings opens show what is saved.
+    saved = str(gw.get_settings()["tuning"]["keep_recent"])
+    for back in ("closeSettings(); openSettings('tuning')", "$('#tnReset').click()"):
+        pg.fill("#tn-keep_recent", "9999")
+        pg.press("#tn-keep_recent", "Tab")
+        assert wrong.count() == 1
+        pg.evaluate(back)
+        if "Reset" in back:
+            pg.click("#confirmOk")
+        until(lambda: pg.input_value("#tn-keep_recent") == saved)
+        assert wrong.count() == 0
+
+
 def test_the_context_meter_comes_back_with_a_model(gw, pg):
     # The last model was deleted and another one chosen: the meter of the open chat stayed away
     # until the next reply, because it asked while there was none yet.
