@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from cagentic import known_folders, permissions
-from cagentic.engine import fetch_system_prompt_parts
+from cagentic.engine import fetch_system_prompt_parts, process_user_input
 from cagentic.state import AppState
 from cagentic.tools import ToolContext, t_list_dir, t_read_file, t_set_workspace, t_write_file
 
@@ -41,6 +41,13 @@ def test_a_file_for_the_desktop_gets_there(home) -> None:
     t_write_file({"path": "Downloads/a.txt", "content": "x"}, at(home))
     t_write_file({"path": "Desktops/b.txt", "content": "x"}, at(home))
     assert (home / "Downloads" / "a.txt").is_file() and (home / "Desktops" / "b.txt").is_file()
+
+
+def test_a_file_named_in_a_message_is_found_there(home) -> None:
+    (home / "OneDrive" / "Masaüstü" / "list.txt").write_text("milk")
+    for named in ("@Desktop/list.txt", "@~/Desktop/list.txt"):
+        said = process_user_input(f"What is in {named}?", home, home)["content"]
+        assert "milk" in said, named
 
 
 def test_what_is_left_at_the_old_place_can_still_be_used(home) -> None:

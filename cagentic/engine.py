@@ -1348,8 +1348,7 @@ def _resolve_mention(
         p = home / expanded[2:]
     else:
         p = Path(_os.path.expanduser(expanded))
-    if not p.is_absolute():
-        p = workspace / p
+    p = known_folders.really(p if p.is_absolute() else workspace / p, workspace)
     # "Look at @notes.txt." The last dot ends the sentence, and the file was left out for it.
     for file in (p.with_name(p.name.rstrip(".")) if p.name.rstrip(".") else p, p):
         if file.is_file():
