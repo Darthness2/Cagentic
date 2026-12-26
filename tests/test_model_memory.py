@@ -145,8 +145,11 @@ def test_a_load_behind_the_second_answer_of_another_program_says_so_too(
     assert _why(memory, "second") == ""  # it may be on its way out
     time.sleep(1.7)
     _until(lambda: _why(memory, "second") == says)
+    # An older Ollama lists a model while it comes in, and then it does.
+    fake.inside["second"] = {"name": "second", "size": 14 * GB, "size_vram": 14 * GB}
+    _until(lambda: _why(memory, "second") == "")
     fake.gate.set()
-    _until(lambda: "second" in fake.inside)
+    _until(lambda: not _loading_threads())
 
 
 def test_a_load_behind_another_programs_answer_does_not_claim_to_be_loading(monkeypatch) -> None:

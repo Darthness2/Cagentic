@@ -330,16 +330,18 @@ class ModelMemory:
         )
 
     @staticmethod
-    def _in_the_way(op: dict, there: list[dict], asked: float) -> list[str]:
+    def _in_the_way(op: dict, there: list[dict], inside: bool, asked: float) -> list[str]:
         """Which of the models in memory (*there*, when that was *asked*) Ollama has a load wait for.
 
         It never says that a load waits. One that has to make room goes at once, though, unless
         somebody is getting an answer from it. So it is one that has no time left and is still here,
         or, as an earlier answer's time goes on being told, any that is still here after a moment
-        and that there can't be room beside.
+        and that there can't be room beside. An older Ollama lists the one on its way in as well
+        (it is *inside*): then nothing is waited for.
         """
         going = [row["name"] for row in there if row["expires_in"] == 0]
-        if going or not there or asked - op.get("told", asked) < 1.5 or op.get("hw") is None:
+        soon = asked - op.get("told", asked) < 1.5
+        if going or inside or soon or not there or op.get("hw") is None:
             return going
         from . import hardware
 
@@ -604,7 +606,9 @@ class ModelMemory:
                     row["reload"] = self._client().loads_again({"name": op["model"]})
                 if op.get("asked") and op["asked"] > min(loading):
                     row["waits_for"] = "load"  # Ollama brings in one model at a time
-                elif op.get("asked") and (busy := self._in_the_way(op, there, answer.asked)):
+                elif op.get("asked") and (
+                    busy := self._in_the_way(op, there, inside, answer.asked)
+                ):
                     ours = any(asks(host, name) for name in busy)
                     row["waits_for"] = "reply" if ours else "program"
                 if op.get("asked") and self.is_silent():
