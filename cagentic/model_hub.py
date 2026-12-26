@@ -1123,7 +1123,10 @@ def _shown(
         else:
             chat.sort(key=lambda r: _place(r, fits[r["id"]], list(words)))
         chat.sort(key=lambda r: r["id"] != repo)
-    return {"results": group_repos(chat, repo)[:30], "left_out": len(rows) - len(chat)}
+    shown = group_repos(chat, repo)[:30]
+    for row in shown:
+        row["identity"] = which_model("hf.co/" + row["id"])
+    return {"results": shown, "left_out": len(rows) - len(chat)}
 
 
 def find(query: str = "", sort: str = "trending", here: Callable[[], Here] | None = None) -> dict:
@@ -2329,22 +2332,25 @@ def identity(name: str) -> tuple[str, str]:
     return "".join(words), size
 
 
+def which_model(name: str, size: int = 0) -> str:
+    """`identity` in one word, for the rows of every list: rows with the same one are one model.
+
+    *size* in bytes tells which one "gemma4:latest" is, for the families of the library.
+    """
+    family, its_size = identity(name)
+    if size and not its_size:
+        for entry in OLLAMA_LIBRARY:
+            if identity(entry["name"])[0] == family:
+                nearest = min(entry["sizes"], key=lambda s: abs(_about(entry, s) - size))
+                its_size = identity(_library_name(entry, nearest))[1]
+    return f"{family} {its_size}".strip()
+
+
 def _installed(entry: dict, size: str, have: Iterable[dict]) -> str:
     """What a size of a library family is called on this computer; "" if it isn't here."""
-    family, wanted = identity(_library_name(entry, size))
-    for model in have:
-        name = str(model["name"])
-        found, its_size = identity(name)
-        if found != family:
-            continue
-        if not its_size:  # "gemma4:latest" is the one it is as large as
-            bytes_ = int(model.get("size") or 0)
-            same = size == min(entry["sizes"], key=lambda s: abs(_about(entry, s) - bytes_))
-        else:
-            same = its_size == wanted
-        if same:
-            return name
-    return ""
+    wanted = which_model(_library_name(entry, size))
+    here = (m for m in have if which_model(str(m["name"]), int(m.get("size") or 1)) == wanted)
+    return str(next(here, {"name": ""})["name"])
 
 
 # With nothing read from the machine, suggest what an 8 GB laptop without a graphics card
@@ -2537,6 +2543,7 @@ def search_library(
             {
                 **{key: entry[key] for key in ("name", "desc", "caps")},
                 "sizes": [size for size in entry["sizes"] if size],
+                "identities": {s: which_model(_library_name(entry, s)) for s in entry["sizes"]},
                 "about": {size: _about(entry, size) for size in entry["sizes"]},
                 "fits": {size: verdict["fit"] for size, verdict in verdicts.items()},
                 "fit_notes": {size: verdict["fit_note"] for size, verdict in verdicts.items()},

@@ -1023,6 +1023,13 @@ def test_a_search_begins_with_what_was_meant(monkeypatch, typed, first):
         assert len(names) == len(first.split())
 
 
+def test_a_result_says_which_model_it_is_whoever_packed_it(monkeypatch):
+    # So that the page can say of one from Ollama that it is here already.
+    _hugging_face(monkeypatch, *SHELF)
+    found = model_hub.find("qwen3 8b")["results"]
+    assert found[0]["identity"] == model_hub.which_model("qwen3:8b") == "qwen3 8b"
+
+
 def test_an_order_that_was_asked_for_is_kept(monkeypatch):
     _hugging_face(monkeypatch, *SHELF)
     loads = [row["downloads"] for row in model_hub.find("qwen3 8b", "downloads")["results"]]

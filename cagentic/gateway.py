@@ -4021,6 +4021,8 @@ class Gateway:
             {**m, "also": [], "can_chat": can_chat(m), **fits(m["size"], m["title"])}
             for m in found.magnitude
         ]
+        for m in models:
+            m["identity"] = model_hub.which_model(m["name"], m["size"])
         host = self._ollama_client().host
         for m in found.ollama:
             raw_details = m.get("details")
@@ -4047,6 +4049,8 @@ class Gateway:
                     "source": "huggingface" if name.startswith(_HF_PREFIXES) else "ollama",
                     # Nobody else has a model that was made here, from another one or from a file.
                     "again": not details.get("parent_model") and model_hub.is_published(name),
+                    # The search results say the same word of the same model from anybody else.
+                    "identity": model_hub.which_model(name, size),
                     "unsupported": m.get("unsupported") or "",
                     **(
                         {"fit": "", "fit_note": ""}

@@ -8239,6 +8239,13 @@ function mbKey(name){
 // Ollama being off uninstalls nothing either, so the names it last gave still count then.
 function mbInstalledSet(){ return new Set((mb.known?[...mb.installed.map(m=>m.name),...mb.asleep]:state.settings.models||[]).map(mbKey)); }
 function mbInstalledRow(name){ return mb.installed.find(m=>mbKey(m.name)===mbKey(name)); }
+// The copy on this computer of the model that a search result stands for, whoever packed it and
+// whichever engine has it: "qwen4:35b-a3b" from Ollama was offered as new under Hugging Face.
+function mbMine(identity){
+  const all=identity?mb.installed.filter(m=>m.identity===identity&&!m.remote):[];
+  return all.find(m=>mbKey(m.name)===mbKey(state.settings.model))||all[0]||null;
+}
+function mbFrom(m){ return m.source==='found'?'another app':modelParts(m.name).owner||(isBig(m.name)?'Magnitude':'Ollama'); }
 // What to call a model when asking for it: the name it is installed by, if it is.
 function mbOwnName(name){ return (mbInstalledRow(name)||{name}).name; }
 function mbPull(name){ return mb.pulls.find(p=>mbKey(p.model)===mbKey(name)); }
@@ -8472,8 +8479,11 @@ function mbLabelLater(ask,wait=700){
 }
 function mbShowFiles(repo){
   const info=mb.files[repo], box=$('#mbQuants'); if(!info||!box) return;
-  mbRenderChoices(box,(info.quants||[]).map(q=>({model:q.model,name:q.label,size:q.size,fit:info.unsupported?'':q.fit,note:q.fit_note,
-    wanted:mbIsWanted(q),best:q.model===info.recommended&&!info.unsupported,cant:q.downloadable===false&&!mbInstalledSet().has(mbKey(q.model))})),
+  const mine=mbMine((mb.group||{}).identity), isMine=q=>!!mine&&mbKey(q.model)===mbKey(mine.name);
+  const rows=(info.quants||[]).map(q=>({model:q.model,name:q.label,size:q.size,fit:info.unsupported?'':q.fit,note:q.fit_note,
+    wanted:mbIsWanted(q),best:q.model===info.recommended&&!info.unsupported,mine:isMine(q),cant:q.downloadable===false&&!mbInstalledSet().has(mbKey(q.model))}));
+  if(mine&&!rows.some(r=>r.mine)) rows.push({model:mine.name,name:(modelParts(mine.name).owner&&modelParts(mine.name).build)||mine.name,size:mine.size,fit:mine.fit,note:mine.fit_note,mine:true,from:mbFrom(mine)});
+  mbRenderChoices(box,rows,
     {warn:info.unsupported,sizes:'Smaller files are quicker and less exact. Bigger ones answer more like the original.',
      none:'Nothing here can be downloaded: there is no complete GGUF file.'+(mbGroupRepos(mb.group).length>1?' Try the same model from others, below.':'')});
 }
@@ -8481,11 +8491,13 @@ function mbShowFiles(repo){
 // one solid button in view, and the rest is folded under it. It was a wall of 23 names like Q5_K_S,
 // and the first one in sight was the worst. *rows* go from small to large.
 function mbRenderChoices(box,rows,o){
-  const can=rows.filter(r=>!r.cant), wanted=can.find(r=>r.wanted), best=can.find(r=>r.best&&r.fit!=='no');
-  const top=[wanted,best].filter((r,i,all)=>r&&all.indexOf(r)===i), rest=rows.filter(r=>!top.includes(r));
+  const can=rows.filter(r=>!r.cant), wanted=can.find(r=>r.wanted), mine=can.find(r=>r.mine);
+  // Nobody needs a second copy of a model that runs as well as this one would.
+  const best=can.find(r=>r.best&&r.fit!=='no'&&(!mine||mine.fit!=='good'&&r.fit==='good'));
+  const top=[wanted,mine,best].filter((r,i,all)=>r&&all.indexOf(r)===i), rest=rows.filter(r=>!top.includes(r));
   const size=r=>r.size?(r.about?'about ':'')+fmtSize(r.size):'';
   const row=(r,lead)=>'<div class="mb-quant'+(lead?' lead':'')+'" data-row="'+esc(r.model)+'"><div class="mb-quant-text">'+
-      (lead?'<span class="mb-eyebrow">'+(r===wanted?'The one you asked for':r.fit==='slow'?'Best choice for this computer':'Recommended for this computer')+'</span>':'')+
+      (lead?'<span class="mb-eyebrow">'+(r===wanted?'The one you asked for':r.from?'You have it from '+esc(r.from):r.mine?'On this computer':r.fit==='slow'?'Best choice for this computer':'Recommended for this computer')+'</span>':'')+
       '<span class="mb-quant-name"><code>'+esc(r.name)+'</code></span></div>'+
       '<span class="mb-quant-fit">'+mbFit(r.fit,r.note)+'</span><span class="mb-quant-size">'+esc(size(r))+'</span>'+
       '<span class="mb-quant-action">'+(r.cant?'<span class="mb-state-pill" title="These files don’t add up to one model.">Incomplete</span>'
@@ -8532,7 +8544,7 @@ function mbRenderHfList(){
   const list=$('#mbList');
   if(mb.error){ mbFail(list,'Hugging Face couldn’t be searched',mb.error,mbSearchHf); return; }
   if(!mb.results.length){ list.innerHTML=mbEmpty('Nothing found','Try a shorter name, such as qwen, gemma or llama.'); return; }
-  mbDraw(list,mb.results.map((m,i)=>mbRow({i,raw:m.id,title:mbRepoTitle(m),on:mbGroupHas(m,mb.selected),have:mbHaveRepo(m),
+  mbDraw(list,mb.results.map((m,i)=>mbRow({i,raw:m.id,title:mbRepoTitle(m),on:mbGroupHas(m,mb.selected),have:mbHaveRepo(m)||!!mbMine(m.identity),
     line:[m.author,...mbCaps([m.vision?'vision':'',m.gated?'gated':''].filter(Boolean)),m.updated?'updated '+mbAgo(m.updated):''],
     side:mbAgainst(m)+'<span title="'+mbCount(m.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(m.downloads)+'</span>'})).join(''));
   list.querySelectorAll('.mb-row').forEach(b=>b.onclick=e=>mbOpenRepo(mb.results[+b.dataset.i],null,'',!e.detail));
@@ -8736,7 +8748,7 @@ function mbRenderLibraryList(){
     // The size that was typed is what the row answers for: "gpt-oss 120b" was told "20B runs well",
     // and "gemma 27b" that it is installed, because the 4B was.
     const own=mbKey(m.name+(m.asked?':'+m.asked:'')), rest=m.asked?'-':':', judged=m.asked&&sizes.length>1?m.fits[m.asked]:'';
-    return mbRow({i,raw:m.name,title:modelParts(m.name).title,desc:m.desc,on:mb.selected===m.name,have:here.some(n=>(n===own||n.startsWith(own+rest))&&!(mbInstalledRow(n)||{}).remote),
+    return mbRow({i,raw:m.name,title:modelParts(m.name).title,desc:m.desc,on:mb.selected===m.name,have:here.some(n=>(n===own||n.startsWith(own+rest))&&!(mbInstalledRow(n)||{}).remote)||Object.entries(m.identities||{}).some(([s,is])=>(!m.asked||s===m.asked)&&mbMine(is)),
       line:[sizes.length>1?sizes[0]+' to '+sizes[sizes.length-1]:sizes[0]||'',...mbCaps((m.caps||[]).filter(c=>c==='vision'||c==='embedding'))],
       side:FIT[judged]?'<span class="mb-fit mb-fit-'+judged+'" title="'+esc((m.fit_notes||{})[m.asked]||FIT[judged][1])+'"><i aria-hidden="true"></i>'+esc(m.asked.toUpperCase())+' '+(judged==='no'?'is too big':FIT[judged][0].toLowerCase())+'</span>'
         :m.best?'<span class="mb-fit mb-fit-good" title="The largest size that runs well on this computer"><i aria-hidden="true"></i>'+(sizes.length>1?esc(m.best.toUpperCase())+' runs well':'Runs well')+'</span>':mbFit(fits.includes('slow')?'slow':fits.length&&fits.every(f=>f==='no')?'no':'')});
@@ -8764,7 +8776,11 @@ function mbOpenFamily(m,byKey,want){
 function mbRenderFamily(){
   const m=mb.results.find(r=>r.name===mb.selected), box=$('#mbQuants'); if(!m||!box) return;
   const sizes=m.sizes.length?m.sizes:[''];
-  mbRenderChoices(box,sizes.map(s=>({model:s?m.name+':'+s:m.name,name:s?s.toUpperCase():'Standard',size:(m.about||{})[s],about:true,fit:(m.fits||{})[s],best:!!s&&s===m.best,wanted:!!s&&s===mb.want})),
+  mbRenderChoices(box,sizes.map(s=>{
+    const model=s?m.name+':'+s:m.name, mine=mbInstalledSet().has(mbKey(model))?null:mbMine((m.identities||{})[s]);
+    return {name:s?s.toUpperCase():'Standard',best:!!s&&s===m.best,wanted:!!s&&s===mb.want,
+      ...(mine?{model:mine.name,size:mine.size,fit:mine.fit,from:mbFrom(mine)}:{model,size:(m.about||{})[s],about:true,fit:(m.fits||{})[s]})};
+  }),
     {sizes:'Bigger models answer better, but more slowly.'});
 }
 

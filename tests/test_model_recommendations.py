@@ -513,6 +513,20 @@ def test_one_model_is_known_under_all_its_names(name: str, model: tuple[str, str
     assert model_hub.identity(name) == model
 
 
+def test_the_rows_of_every_list_say_which_model_they_are() -> None:
+    # The first thing Hugging Face offered Mete for "qwen" was the model he has from Ollama.
+    which = model_hub.which_model
+    everywhere = ["qwen4:35b-a3b", "hf.co/unsloth/Qwen4-35B-A3B-GGUF", "qwen4:35b-a3b-q8_0"]
+    assert {which(name) for name in everywhere} == {"qwen4 35b"}
+    (family,) = (m for m in model_hub.search_library("qwen4") if m["name"] == "qwen4")
+    assert set(family["identities"].values()) == {"qwen4 35b"}
+    # Its size tells which one "latest" is, where the library knows the family.
+    assert which("gemma4:latest", 8_000_000_000) == which("gemma4:12b")
+    assert which("somebodys-own:latest", 8_000_000_000) == "somebodysown"
+    # What was changed, and what runs on Ollama's servers, are others.
+    assert which("hf.co/x/Qwen4-35B-A3B-abliterated-GGUF") != "qwen4 35b" != which("qwen4:cloud")
+
+
 @pytest.mark.parametrize(
     "name",
     [

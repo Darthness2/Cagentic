@@ -1001,6 +1001,65 @@ def test_the_recommended_file_comes_first(dialog: Dialog) -> None:
     assert names.all_inner_texts() == ["Q4_K_M", "Q2_K", "Q3_K_M", "Q8_0"]
 
 
+def test_a_model_that_is_here_from_elsewhere_is_not_offered_as_new(dialog: Dialog) -> None:
+    """The first row for "qwen" was the model that the person has from Ollama: "Recommended for this
+    computer, 37.1 GB, Download", and nothing said that it was here."""
+    page, expect = dialog.page, sync_api.expect
+
+    def here(*models: dict) -> None:
+        dialog.says[INSTALLED] = {"available": True, "models": list(models)}
+        page.evaluate("() => { window.dispatchEvent(new Event('focus')); }")
+
+    mine = model("qwen4:35b-a3b", 36 * GB, identity="qwen4 35b", fit="good")
+    here(mine)
+    name = "acme/Qwen4-35B-A3B-GGUF"
+    found = [repo(name, identity="qwen4 35b"), repo("other/Big-GGUF", identity="big")]
+    dialog.says[SEARCH] = {"results": found}
+    dialog.says[FILES] = lambda q: {
+        "quants": [file(q["repo"], label, 37 * GB) for label in ("Q2_K", "Q4_K_M")],
+        "recommended": f"hf.co/{q['repo']}:Q4_K_M",
+    }
+    dialog.open("Hf")
+    rows = page.locator("#mbList .mb-row")
+    expect(rows.nth(0)).to_contain_text("Installed")
+    expect(rows.nth(1)).not_to_contain_text("Installed")
+    rows.nth(0).click()
+    lead = page.locator("#mbQuants .mb-quant.lead")
+    expect(lead).to_have_count(1)
+    for text in ("You have it from Ollama", "qwen4:35b-a3b", "36 GB", "Use"):
+        expect(lead).to_contain_text(text)
+    expect(page.locator("#mbQuants .mb-fold")).to_have_text("2 other sizes")
+    # One that is slow here leaves room for a better one, below it.
+    here({**mine, "fit": "slow"})
+    expect(lead).to_have_count(2)
+    expect(lead.nth(1)).to_contain_text("Recommended for this computer")
+    # A file of this very repository is not "from" anywhere.
+    here(model(f"hf.co/{name}:Q2_K", 37 * GB, identity="qwen4 35b", fit="good"))
+    expect(lead).to_have_count(1)
+    expect(lead).to_contain_text("On this computer")
+    expect(lead).to_contain_text("Q2_K")
+    # And gone: what was recommended is again.
+    here(model("llama3.2:3b"))
+    expect(lead).to_contain_text("Recommended for this computer")
+    expect(rows.nth(0)).not_to_contain_text("Installed")
+
+
+def test_the_library_knows_a_model_that_came_from_hugging_face(dialog: Dialog) -> None:
+    page, expect = dialog.page, sync_api.expect
+    theirs = model("hf.co/unsloth/Qwen3-8B-GGUF:Q8_0", 9 * GB, identity="qwen3 8b", fit="good")
+    dialog.says[INSTALLED] = {"available": True, "models": [theirs]}
+    family = {**FAMILIES[0], "fits": {"4b": "good", "8b": "good"}, "best": "8b"}
+    family["identities"] = {"4b": "qwen3 4b", "8b": "qwen3 8b"}
+    dialog.says[LIBRARY] = {"results": [family]}
+    dialog.open("Lib")
+    row = page.locator("#mbList [role=option]")
+    expect(row).to_contain_text("Installed")
+    row.click()
+    lead = page.locator("#mbQuants .mb-quant.lead")
+    for text in ("You have it from unsloth", "8B", "9 GB", "Use"):
+        expect(lead).to_contain_text(text)
+
+
 # -- what people paste ----------------------------------------------------------------
 
 TINY = "acme/Tiny-GGUF"

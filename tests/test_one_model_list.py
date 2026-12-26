@@ -528,6 +528,8 @@ def test_both_engines_share_the_installed_list_and_the_menu(gateway, engine):
     assert list(rows) == [BIG, "magnitude:local:mine:cd34", "qwen3:8b"]
     assert rows[BIG]["title"] == f"{REPO}:UD-Q4_K_M" and rows[BIG]["params"] == "35B"
     assert rows["magnitude:local:mine:cd34"]["external"]
+    # What the search results go by, to say of a model that it is here already.
+    assert [m["identity"] for m in rows.values()] == ["qwen4 35b", "mine", "qwen3 8b"]
     (group,) = gateway.model_catalog()["groups"]
     assert group["id"] == "local" and [m["spec"] for m in group["models"]] == list(rows)
     named = group["models"][0]
