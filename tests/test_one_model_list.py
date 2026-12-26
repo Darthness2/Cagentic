@@ -1051,6 +1051,27 @@ def test_a_load_of_a_model_whose_files_are_gone_ends(gateway, engine, monkeypatc
     assert failed["code"] == "not_installed"
 
 
+def test_a_big_model_deleted_while_it_loads_did_not_fail_to_load(gateway, engine, monkeypatch):
+    # Its load was left to end by itself: "couldn't be loaded. This model isn't installed. Download
+    # it", about a model that somebody had just deleted. An Ollama model is freed first.
+    engine.shown = [row()]
+    act, began = engine.act, threading.Event()
+
+    def load(action, model, wanted=None):
+        act(action, model, wanted)
+        if action == "load":
+            began.set()
+            until(lambda: not engine.shown)
+            raise ModelMissingError("This model isn't installed.")
+
+    monkeypatch.setattr(engine, "act", load)
+    gateway.load_model(BIG)
+    assert began.wait(5)
+    assert gateway.delete_local_model(BIG)[1] == 200
+    until(lambda: not gateway.big_memory._ops, 2)
+    assert _big_row(gateway) is None
+
+
 def test_a_model_that_is_here_again_is_no_longer_said_to_be_missing(gateway, engine, monkeypatch):
     # Deleted elsewhere, loaded, and downloaded again as the row advised: "This model isn't
     # installed" stood over it in the menu for another half an hour, with either engine.
