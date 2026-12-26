@@ -1730,7 +1730,11 @@ def test_start_ollama_is_offered_only_where_it_can_be_started(
         strip.locator("button:visible").click()
         page.wait_for_selector("#setOllamaHost:focus")
     elif button:
+        # For the context, not for the page: the link opens a page of its own, which went to
+        # ollama.com for real.
+        page.context.route(
+            "https://ollama.com/**", lambda route: route.fulfill(body=f"at {route.request.url}")
+        )
         with page.expect_popup() as opened:
-            page.route("https://ollama.com/**", lambda route: route.abort())
             strip.locator("button:visible").click()
-        assert opened.value is not None
+        assert "at https://ollama.com/download" in opened.value.inner_text("body")
