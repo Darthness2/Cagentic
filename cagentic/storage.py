@@ -601,10 +601,16 @@ def problem() -> str:
     return " ".join(text for text in (cannot_save(), _problem) if text)
 
 
-def cannot_save() -> str:
+def cannot_save(failed: BaseException | None = None) -> str:
+    """Why nothing can be saved, in words for the person, or "". *failed* is what just went wrong:
+    on a disk that is almost full a chat has no room any more where the little file here has."""
     root = config_dir()
     probe = root / f".probe-{os.getpid()}"
     try:
+        if isinstance(failed, OSError) and failed.errno == errno.ENOSPC:
+            raise failed
+        if isinstance(failed, sqlite3.Error) and "disk is full" in str(failed):
+            raise OSError(errno.ENOSPC, str(failed))
         probe.write_bytes(b"\0" * 65536)
     except FileNotFoundError:
         return ""

@@ -556,7 +556,7 @@ class _Refused(Exception):
 
 def _in_plain_words(exc: Exception) -> str:
     """What the person reads when something failed that nobody had foreseen."""
-    if cannot_save := storage.cannot_save():
+    if cannot_save := storage.cannot_save(exc):
         return cannot_save
     if isinstance(exc, storage.InUse):
         return str(exc)
@@ -2575,7 +2575,7 @@ class Gateway:
     def list_chats(self) -> list[dict]:
         self._flush()
         out, marks = [], self.chat_marks()
-        for s in sessions.list_all():
+        for s in [*self._never_stored(), *sessions.list_all()]:
             out.append(
                 {
                     "id": s["id"],
@@ -2591,6 +2591,21 @@ class Gateway:
             if mark == "new":  # and deleted, in the terminal
                 self._seen(chat_id)
         return out
+
+    def _never_stored(self) -> list[dict]:
+        """Chats that are only in memory, because the disk is full. They stood in no list, so
+        another click and there was no way back to them, although nothing was lost yet."""
+        with self._chat_lock:
+            kept = [
+                (chat.session, self._stored_messages(chat.engine))
+                for chat in self._chats.values()
+                if not (chat.saved_mark[0] or chat.emit or chat.deleted)
+            ]
+        return [
+            {**session, "turns": len(_visible_user_indices(messages))}
+            for session, messages in kept
+            if messages
+        ]
 
     def render_messages(
         self, messages: list[dict], uploads: dict | None = None, edits: Collection[dict] = ()
@@ -3125,10 +3140,11 @@ class Gateway:
             attachments = [kept / folder for kept in self._upload_folders()] if folder else []
             try:
                 sessions.delete(chat_id)
-            except OSError:
+            except OSError as exc:
                 # Windows won't delete a file another program has open, a backup for instance.
                 _log.warning("could not delete chat %s", chat_id, exc_info=True)
-                return {"error": "Another program is using its file. Try again in a moment."}
+                in_use = "Another program is using its file. Try again in a moment."
+                return {"error": storage.cannot_save(exc) or in_use}
             for copies in attachments:
                 shutil.rmtree(copies, ignore_errors=True)
             # The page says the chat is deleted, and SQLite only marks its place as free: every

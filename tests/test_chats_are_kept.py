@@ -451,6 +451,13 @@ def test_a_chat_that_cannot_be_saved_says_so_and_can_go_on(home, monkeypatch):
         events = say(gw, "hi", chat_id)
         assert ("warn", {"text": gateway_module.NOT_SAVED}) in events
         assert "error" not in [kind for kind, _data in events]  # the reply itself is fine
+    unsaved = gw.session["id"]
+    gw.new_chat()  # it stood in no list then, and there was no way back to it
+    assert [(c["id"], c["title"], c["turns"]) for c in gw.list_chats()] == [
+        (unsaved, "hi", 1),
+        (other, "Seeded", 1),
+    ]
+    assert [m["content"] for m in gw.load_chat(unsaved)["messages"]] == ["hi", "re: hi"]
     monkeypatch.undo()
     os.environ["XDG_CONFIG_HOME"] = str(home / "config")
 
@@ -458,6 +465,17 @@ def test_a_chat_that_cannot_be_saved_says_so_and_can_go_on(home, monkeypatch):
     say(gw, "again", other)
     assert said(gw.session["id"]) == ["hi", "re: hi", "again", "re: again"]
     assert said(other) == ["one", "1", "hi", "re: hi", "again", "re: again"]
+
+
+@pytest.mark.parametrize(
+    "failed",
+    [sqlite3.OperationalError("database or disk is full"), OSError(28, "No space left on device")],
+)
+def test_a_disk_that_is_almost_full_is_told_as_that(home, failed):
+    """There is still room for the few bytes that are tried, and there was none for a chat."""
+    assert storage.cannot_save() == ""
+    assert gateway_module._in_plain_words(failed).startswith("Your disk is full")
+    assert "disk" not in gateway_module._in_plain_words(ValueError("something else"))
 
 
 def test_half_of_an_emoji_does_not_stop_a_chat_from_being_saved(home):
