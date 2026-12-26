@@ -513,16 +513,18 @@ def _render_result(call: dict, result: str, first_line: str, ok: bool, rs: _Rend
 
 def show_ended(message: dict, rs: _RenderState | None = None) -> None:
     """How a job in the background has ended, as its chat has it (`background.message`). Where no
-    reply passes on what a helper has found, all of that follows."""
+    reply passes on what a helper has found, all of that follows, or all of why it didn't finish."""
     rs, step = rs or _RenderState(), reported(message)
     found = str((step["body"] or {}).get("text") or "") if step["name"] == "helper_report" else ""
     if not message["_job"].get("apart"):
         found = ""
+    if found and not step["ok"]:
+        step["outcome"] = ""  # the beginning of what follows
     for kind in ("tool_call", "tool_result"):
         render_event(Message(kind, {**step, "apart": bool(found)}), rs)
     if found:
         rs.run = None
-        ui.assistant(found)
+        (ui.assistant if step["ok"] else ui.warn)(found)
 
 
 def _say_stopped(rs: _RenderState) -> None:

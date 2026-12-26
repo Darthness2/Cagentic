@@ -18,7 +18,7 @@ from test_before_the_first_word import FakeOllama, Turn, _until
 
 from cagentic import background, cli, proactive, sessions, terminal_background, terminal_models
 from cagentic import gateway as gateway_module
-from cagentic.agent import Agent, _RenderState, render_event
+from cagentic.agent import Agent, _RenderState, render_event, show_ended
 from cagentic.background import BackgroundExecutor, message
 from cagentic.engine import Message, QueryEngine
 from cagentic.gateway import Gateway
@@ -653,6 +653,128 @@ def test_quitting_the_terminal_asks_about_what_it_ends(terminal, ollama, monkeyp
         asked
         == ["A helper is still at work: Read it all. If you quit now, it stops. Quit anyway?"] * 2
     )
+
+
+def test_the_terminal_says_what_is_at_work_and_ends_it(
+    terminal, ollama, monkeypatch, tmp_path, capsys
+) -> None:
+    """Only the model could end it there, and nothing said what it was at."""
+    one_helper(ollama)
+    listed: list[str] = []
+
+    def and_a_server() -> None:
+        jobs = terminal.engine.background
+        job = jobs.status(jobs.submit_bash("echo ready; sleep 60", tmp_path, sandbox=False))
+        _until(lambda: job.command is not None and "ready" in "".join(job.command.output()))
+
+    def the_helper_ends() -> None:
+        listed.append(capsys.readouterr().out)
+        ollama.can_work.set()
+        _until(lambda: len(background.running()) == 1)
+
+    typed(
+        terminal,
+        monkeypatch,
+        "In the background",
+        and_a_server,
+        "/background",
+        the_helper_ends,
+        "/background stop 1",
+        "/background stop 3",
+        "/background stop 2",
+        "/background",
+    )
+    assert "In the background\n  1 Read it all\n    helper \u00b7 " in listed[0]
+    assert "  2 echo ready; sleep 60\n    command \u00b7 " in listed[0]
+    assert " \u00b7 ready\n" in listed[0]
+    said = capsys.readouterr().out
+    assert "Read it all: it has ended already" in said and "there is no number 3" in said
+    assert background.running() == [] and "nothing is at work in the background" in said
+
+
+def test_the_person_ends_a_helper_in_the_terminal(terminal, ollama, monkeypatch, capsys) -> None:
+    one_helper(ollama)
+    typed(terminal, monkeypatch, "In the background", "/background stop")
+    row = "  \u00d7 A helper didn\u2019t finish  Read it all  You stopped it\n"
+    assert capsys.readouterr().out.count(row) == 1
+    assert [m["_job"]["status"] for m in terminal.messages if m.get("_job")] == ["cancelled"]
+
+
+def test_a_chat_opened_again_in_the_terminal_has_the_whole_answer(tmp_path, capsys) -> None:
+    # The row had the first words of it, "The file has three lines: one, two, three. Nothing i\u2026".
+    found = (
+        "OK: the helper's answer:\nThe second report is out of date.\n\nIt names the old prices."
+    )
+    broke = "ERROR: the helper ended without an answer: The model is damaged. Download it again."
+    ended = [
+        message(
+            {"id": f"d{n}", "kind": "dream", "label": "Look", "status": status, "result": result},
+            apart=True,
+        )
+        for n, (status, result) in enumerate([("done", found), ("failed", broke)])
+    ]
+    for one in ended:
+        show_ended(one)
+    live = capsys.readouterr().out
+    assert "\u2713 A helper finished  Look\n  \u25cf The second report is out of date.\n" in live
+    assert "It names the old prices." in live
+    assert live.count("The model is damaged.") == 1 and "Download it again." in live
+    asked = {"role": "user", "content": "In the background", "_id": "a"}
+    cli._replay_conversation([asked, {"role": "assistant", "content": "It is on it."}, *ended])
+    assert live in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", ["/unload", "/load small"])
+def test_who_frees_the_memory_in_the_terminal_ends_what_needs_it(
+    terminal, ollama, monkeypatch, capsys, command
+) -> None:
+    one_helper(ollama)
+    begun: list[float] = []
+
+    def at_work() -> None:
+        _until(lambda: len(ollama.worked()) == 1)
+        begun.append(time.monotonic())
+
+    typed(terminal, monkeypatch, "In the background", at_work, command)
+    assert time.monotonic() - begun[0] < 5  # not after everything the helper had to do
+    assert "Its model was unloaded" in (said := capsys.readouterr().out) or (
+        "Another model was loaded meanwhile." in said
+    )
+
+
+@pytest.mark.parametrize("where", ["app", "terminal"])
+def test_unload_right_away_waits_for_a_helper(request, ollama, monkeypatch, where) -> None:
+    """The chat's reply was over, so the model was on its way out, and the helper took that for
+    gone: "Its model was needed for something else"."""
+    look = {"function": {"name": "list_dir", "arguments": {}}}
+    ollama.work_calls = [[look]]
+    if where == "app":
+        gw = request.getfixturevalue("gw")
+        gw.config["ollama"]["keep_alive"] = gw.engine.client.keep_alive = "0"
+        send_a_helper(gw, ollama)
+        rows, jobs = gw.model_memory.status, gw.engine.background
+    else:
+        agent = request.getfixturevalue("terminal")
+        agent.engine.config["ollama"]["keep_alive"] = agent.client.keep_alive = "0"
+        rows, jobs = (
+            terminal_models.engines(agent.engine.config).memory.status,
+            (agent.engine.background),
+        )
+
+    def goes_on() -> None:
+        _until(lambda: [r["state"] for r in rows()["models"]] == ["unloading"])
+        ollama.can_work.set()  # the first step; the second one waits again
+        _until(lambda: len(ollama.worked()) == 2)
+        its_end(ollama)
+
+    if where == "app":
+        goes_on()
+    else:
+        one_helper(ollama)
+        typed(agent, monkeypatch, "In the background", goes_on, "")
+    [job] = jobs.list()
+    assert (job.status, "All done." in job.result) == ("done", True)
+    _until(lambda: not ollama.loaded)  # and then it goes
 
 
 @pytest.mark.parametrize("command", ["/clear", "/retry", "/rewind 1", "/delete"])

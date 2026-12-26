@@ -299,6 +299,7 @@ A server starts when it is first needed. With `npx` or `uvx` in front, the first
 | `/delete <id>` | delete a saved conversation |
 | `/clear` | wipe history (keeps the saved session) |
 | `/retry` | re-run your last message |
+| `/background [stop <n>\|all]` | what is still at work in the background, and end it |
 | `/quit` | leave |
 
 ### Files
