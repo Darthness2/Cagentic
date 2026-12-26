@@ -6,9 +6,7 @@ person: under the id of the request, or under None when it is the end of all of 
 
 A program (`Program`):
 
-- It is looked for where a terminal opened now would look. The app keeps the PATH of the moment it
-  was started, so Node.js installed five minutes ago was missing, and an app started from the Dock
-  of a Mac never sees Homebrew's folder.
+- It is looked for where a terminal opened now would look (`processes.path_of_a_new_terminal`).
 - npx is a batch file on Windows. Only cmd.exe runs those, and it reads the line before the batch
   file does: an `&` in an address started a second command (`through_cmd`).
 - It can be deaf, chatty or dying. Writing to it has a thread of its own, both its outputs are
@@ -25,7 +23,6 @@ An address (`Http`):
 from __future__ import annotations
 
 import contextlib
-import glob
 import itertools
 import json
 import logging
@@ -34,7 +31,6 @@ import queue
 import re
 import shutil
 import subprocess
-import sys
 import threading
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
@@ -176,8 +172,7 @@ def _to_launch(command: list[str], own: dict[str, str]) -> tuple[list[str] | str
     for key, value in own.items():
         # Windows has PATH and Path as one name. A program that is given both picks either.
         env[key.upper() if os.name == "nt" else key] = value
-    places = [*env.get("PATH", "").split(os.pathsep), *_places_of_a_new_terminal()]
-    env["PATH"] = os.pathsep.join(dict.fromkeys(place for place in places if place))
+    env["PATH"] = processes.path_of_a_new_terminal(env.get("PATH", ""))
     program, args = command[0], command[1:]
     found = shutil.which(program, path=env["PATH"])
     if found is None:
@@ -194,41 +189,6 @@ def _missing(program: str) -> str:
     if comes_with := _COMES_WITH.get(program.lower().removesuffix(".exe").removesuffix(".cmd")):
         about += f" It comes with {comes_with}. Install that and try again."
     return about
-
-
-def _places_of_a_new_terminal() -> list[str]:
-    if sys.platform == "win32":
-        import winreg
-
-        found: list[str] = []
-        for root, key in (
-            (
-                winreg.HKEY_LOCAL_MACHINE,
-                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-            ),
-            (winreg.HKEY_CURRENT_USER, "Environment"),
-        ):
-            with contextlib.suppress(OSError), winreg.OpenKey(root, key) as settings:
-                path = str(winreg.QueryValueEx(settings, "Path")[0])
-                found += os.path.expandvars(path).split(os.pathsep)
-        return found
-    home = os.path.expanduser("~")
-    own = ("local/bin", "cargo/bin", "volta/bin", "bun/bin", "deno/bin", "asdf/shims")
-    places = ["/opt/homebrew/bin", "/usr/local/bin", *(f"{home}/.{place}" for place in own)]
-    places.append(f"{home}/.local/share/mise/shims")
-    # These keep a folder for each version of Node, and only their shell function knows which one
-    # is in use. The newest does.
-    for versions in (
-        f"{home}/.nvm/versions/node/*/bin",
-        f"{home}/.local/share/fnm/node-versions/*/installation/bin",
-        f"{home}/Library/Application Support/fnm/node-versions/*/installation/bin",
-    ):
-        places += sorted(glob.glob(versions), key=_by_number, reverse=True)
-    return places
-
-
-def _by_number(path: str) -> list[int]:
-    return [int(number) for number in re.findall(r"\d+", path)]
 
 
 _CMDS_OWN = re.compile(r'([()\][%!^"`<>&|;, *?])')

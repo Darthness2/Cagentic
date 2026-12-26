@@ -17,12 +17,15 @@ comes back a moment later without waiting for it.
 
 from __future__ import annotations
 
+import contextlib
+import glob
 import locale
 import logging
 import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -126,8 +129,61 @@ def readable(raw: bytes) -> str:
     return text
 
 
+def _places_of_a_new_terminal() -> list[str]:
+    if sys.platform == "win32":
+        import winreg
+
+        found: list[str] = []
+        for root, key in (
+            (
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            ),
+            (winreg.HKEY_CURRENT_USER, "Environment"),
+        ):
+            with contextlib.suppress(OSError), winreg.OpenKey(root, key) as settings:
+                path = str(winreg.QueryValueEx(settings, "Path")[0])
+                found += os.path.expandvars(path).split(os.pathsep)
+        return found
+    home = os.path.expanduser("~")
+    own = ("local/bin", "cargo/bin", "volta/bin", "bun/bin", "deno/bin", "asdf/shims")
+    places = ["/opt/homebrew/bin", "/usr/local/bin", *(f"{home}/.{place}" for place in own)]
+    places.append(f"{home}/.local/share/mise/shims")
+    # These keep a folder for each version of Node, and only their shell function knows which one
+    # is in use. The newest does.
+    for versions in (
+        f"{home}/.nvm/versions/node/*/bin",
+        f"{home}/.local/share/fnm/node-versions/*/installation/bin",
+        f"{home}/Library/Application Support/fnm/node-versions/*/installation/bin",
+    ):
+        places += sorted(glob.glob(versions), key=_by_number, reverse=True)
+    return [place for place in places if os.path.isdir(place)]
+
+
+def _by_number(path: str) -> list[int]:
+    return [int(number) for number in re.findall(r"\d+", path)]
+
+
+# What a Mac gives an app that is opened from the Dock.
+_LAUNCHD_PATH = {"/usr/bin", "/bin", "/usr/sbin", "/sbin"}
+
+
+def path_of_a_new_terminal(path: str | None = None) -> str:
+    """PATH (ours, or *path*) with the folders in which a terminal opened now would look as well.
+
+    The app keeps the PATH of the moment it was started, so Node.js installed five minutes ago was
+    "command not found", and an app opened from the Dock never saw anything from Homebrew.
+    """
+    ours = (os.environ.get("PATH", "") if path is None else path).split(os.pathsep)
+    more = _places_of_a_new_terminal()
+    # There Homebrew's python3 comes before Apple's, which only offers to install itself.
+    from_the_dock = sys.platform == "darwin" and set(ours) <= _LAUNCHD_PATH
+    places = [*more, *ours] if from_the_dock else [*ours, *more]
+    return os.pathsep.join(dict.fromkeys(place for place in places if place))
+
+
 def child_environment() -> dict[str, str]:
-    env = dict(os.environ)
+    env = {**os.environ, "PATH": path_of_a_new_terminal()}
     # Without these, git asks for a password in a console nobody can see, and a script
     # that is stopped halfway has printed nothing yet.
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
