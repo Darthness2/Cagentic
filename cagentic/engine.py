@@ -2426,6 +2426,16 @@ class QueryEngine:
         else:
             self.messages.insert(0, {"role": "system", "content": prompt})
 
+    def _look_at_the_prompt(self) -> None:
+        """Before a turn: what the instructions say has to be true.
+
+        Asks the model once how much it can read. That, another model or a new day (the app stays
+        open for weeks) changes what they have to say."""
+        self.context_window()
+        if self._prompt_facts() != self._prompt_made_for:
+            self._write_sections_anew()
+            self.refresh_system_prompt()
+
     def _hook_payload(self, **extra) -> dict:
         base = {
             "session_id": self.session_id,
@@ -2676,12 +2686,7 @@ class QueryEngine:
             self._turn_started = time.monotonic()
             self.executor.waited = 0.0
 
-        # Asks the model once how much it can read. That, another model or a new day (the app
-        # stays open for weeks) changes what the prompt has to say.
-        self.context_window()
-        if self._prompt_facts() != self._prompt_made_for:
-            self._write_sections_anew()
-            self.refresh_system_prompt()
+        self._look_at_the_prompt()
         yield from self._warn_if_hopeless()
         yield from self._warn_if_cut()
         self._refusals = 0
@@ -3132,15 +3137,40 @@ class QueryEngine:
             options["think"] = self._think
         return options
 
-    def _request_messages(self) -> list[dict]:
+    def next_request(self) -> dict | None:
+        """What the model will be sent with the next message, as far as that is known before there
+        is one. For reading ahead (read_ahead.py), between two turns.
+
+        The message has a stand-in: with many models it depends on the last message where the tools
+        go and which thoughts are left out. None for a chat that has to be shortened first, because
+        what is sent then depends on the message.
+        """
+        self._look_at_the_prompt()
+        self._nudge, self._think = "", None
+        budget, _ = self._chat_budget()
+        if estimate_tokens(view(self.messages)) > budget:
+            return None
+        return {
+            "model": self.model,
+            "messages": self._as_sent([*self.messages, {"role": "user", "content": "Hi"}]),
+            "tools": self._tool_schemas() if self.state.tools_enabled else None,
+            "options": self._reply_options(),
+        }
+
+    def _as_sent(self, messages: list[dict]) -> list[dict]:
+        """A chat the way the model reads it."""
         insists = getattr(self.client, "wants_old_thoughts", None)
         old = insists is not None and insists(self.model)
-        messages = normalize_messages_for_api(self.messages, self.model, old_thoughts=old)
+        messages = normalize_messages_for_api(messages, self.model, old_thoughts=old)
         if any(m.get("images") for m in messages) and self.sees_pictures() is False:
             # Ollama drops the picture without a word, and the model describes one it never saw.
             for m in messages:
                 if m.pop("images", None):
                     m["content"] = str(m["content"]).replace(_PICTURE_HERE, _PICTURE_UNSEEN)
+        return messages
+
+    def _request_messages(self) -> list[dict]:
+        messages = self._as_sent(self.messages)
         if self._nudge:
             # Said to the model, not by the user, so it is never part of the chat.
             messages.append({"role": "user", "content": self._nudge})

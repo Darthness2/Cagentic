@@ -127,6 +127,7 @@ from .providers import (
 from .providers import (
     warm_model_cache as _warm_model_cache,
 )
+from .read_ahead import ReadAhead
 from .replies import Reply
 from .services import transcript as _transcript
 from .services.compact import (
@@ -1158,6 +1159,7 @@ class Gateway:
             answering=self._in_use,
         )
         self._what_runs = model_memory.Latest(self._ask_what_runs)
+        self._ahead = ReadAhead()
 
         # Permission prompt bridge. Each prompt gets a unique id; the client
         # must echo that id back when answering, so a stale/duplicate answer
@@ -1334,6 +1336,7 @@ class Gateway:
 
     def stop(self) -> None:
         background.close_all()  # before the errands: a helper is one, and has its own way to end
+        self._ahead.stop()
         self._stop_learning()
         for errand in list(self._errands):  # a routine that isn't done is due at the next start
             errand.hang_up()
@@ -2392,6 +2395,7 @@ class Gateway:
 
     def _go_first(self, spec: str) -> None:
         """A message for a local model is next, before everything that nobody waits for."""
+        self._ahead.stop()
         self._stop_learning()
         for errand in list(self._errands):
             if self._model_id(errand.model) == self._model_id(spec):
@@ -2402,6 +2406,7 @@ class Gateway:
     def _end_errands(self, why: str, only: str = "", but: str = "") -> None:
         """Somebody has decided about the memory, so what goes on unseen there is over: all of it,
         what *only* one model does, or all *but* what that one does."""
+        self._ahead.stop()
         self._stop_learning()
         for errand in list(self._errands):
             same = self._model_id(errand.model) == self._model_id(only or but)
@@ -2409,6 +2414,38 @@ class Gateway:
                 continue
             errand.why = why
             errand.hang_up()
+
+    def read_ahead(self, chat: _Chat) -> None:
+        """Have the model of *chat* read what comes with the next message there, if it is in memory
+        and nobody needs it (read_ahead.py). Asked for by the page: when the model has come in, and
+        when somebody begins to write."""
+        self._ahead.begin((chat, chat.spec), lambda: self._read_ahead(chat))
+
+    def _read_ahead(self, chat: _Chat) -> None:
+        engine = chat.engine
+        read = getattr(engine.client, "read_ahead", None)
+        if read is None or not self._runs_here(engine):
+            return
+        row, _ = self._in_memory(self._spec_of(engine))
+        if row.get("state") != "loaded" or row.get("reload"):
+            return
+        engine.context_window()  # may ask Ollama, and a message must not wait for that
+        # Not between two steps of a reply either: a model keeps what it has read of one chat, and
+        # the next step would find the other one there.
+        replies = any(c.emit is not None and self._runs_here(c.engine) for c in self._all_chats())
+        errands = any(not errand.ended for errand in list(self._errands))
+        if replies or errands or _learn.passes.using() or not chat.lock.acquire(blocking=False):
+            return
+        try:
+            if chat.deleted:
+                return
+            self._rebuild_suffix(chat)
+            with self._chat_settings_applied(chat):
+                request = engine.next_request()
+        finally:
+            chat.lock.release()
+        if request is not None:
+            read(**request)
 
     # -- in the background ----------------------------------------------------
 
@@ -5435,6 +5472,7 @@ class Gateway:
         return self._choose(model)
 
     def _choose(self, model: str) -> dict:
+        self._ahead.stop()  # another one answers now
         with self._model_lock:  # so that chat, default and client are of one choice
             error = self._activate_model(model)
             if error:
@@ -7637,6 +7675,10 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/models/load":
             result, status = gw.load_model(str(self._body().get("model") or ""))
             self._json(result, status=status)
+            return
+        if path == "/api/models/ahead":
+            gw.read_ahead(self._shown_chat(self._body(), away=True))
+            self._json({"ok": True})
             return
         if path == "/api/models/unload":
             data = self._body()

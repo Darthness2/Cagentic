@@ -4933,6 +4933,8 @@ function memApply(r){
     else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is unloaded');
   }
   for(const key of [...mem.since.keys()]) if((mem.rows.get(key)||{}).state!=='loading') mem.since.delete(key);
+  const mine=state.settings.model;
+  if((before.get(memKey(mine))||{}).state==='loading'&&(memRow(mine)||{}).state==='loaded') readAhead();
   memPaint(); syncWait(); paintModelState();
   if(mem.ollama+mem.problem!==was) drawFirstModel();
   if(!mb.known&&!mb.listError&&mb.tab==='installed'&&mbIsOpen()&&ollamaSilent()) mbShowInstalled(); // grey bars for as long as it hung
@@ -5313,8 +5315,22 @@ function warmModel(){
   const spec=state.settings.model, text=input.value.trim();
   // Not while another one is being chosen: whoever typed right after the click loaded the model they had
   // just left, and the one they wanted had to wait until that was in memory.
-  if(mm.switching||!spec||!text||text.startsWith('/')||state.busy||_warmed===spec||!/^(idle|starting)$/.test(modelState(spec).kind)||!mem.known) return;
+  if(mm.switching||!spec||!text||text.startsWith('/')||state.busy) return;
+  const kind=modelState(spec).kind;
+  if(kind==='loaded'){ if(_readFor!==state.currentId+' '+spec) readAhead(); return; }
+  if(_warmed===spec||!/^(idle|starting)$/.test(kind)||!mem.known) return;
   _warmed=spec; loadModel(spec);
+}
+// Before its first word a model reads all that it is sent: its instructions, the tools and the chat so far.
+// On a slow computer that took longer than the answer did, and it only began with Send. It keeps what it has
+// read, so it begins as soon as the model is in memory, and with the first words typed in a chat it may not
+// have read yet. Whether the model is free for that is for the gateway to know.
+let _readFor='';
+function readAhead(){
+  const spec=state.settings.model;
+  if(mm.switching||!spec||state.busy||modelState(spec).kind!=='loaded') return;
+  _readFor=state.currentId+' '+spec;
+  api('/api/models/ahead',shownChat()).catch(()=>{});
 }
 // Choosing a model means wanting to use it, so it goes into memory at once and the first message
 // doesn't wait for it. (It took two clicks, Use and then Load, and the difference was a riddle.)
@@ -5737,7 +5753,7 @@ function takeBackCursor(){
   input.focus({preventScroll:true});
 }
 function finishTurn(announce=true, refresh=true){
-  settleStaleTurnUI(); _warmed='';
+  settleStaleTurnUI(); _warmed=_readFor='';
   // What is said from here on is not part of this reply.
   setBusy(false); resetLive(); refreshContextMeter();
   if(beside.busy) lookBeside();
