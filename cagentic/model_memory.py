@@ -305,6 +305,16 @@ class ModelMemory:
         if key in inside:
             return ""  # there is nothing to make room for
         loads = [o for o in coming.values() if self._answering(o["model"])]
+        for other in coming.values():
+            # A model that was only picked, in another chat: Ollama would load it to the end, minutes
+            # with a big one, and then free it again for ours, which was asked for since (Dec 2026).
+            if other in loads or other["turn"] > op["turn"]:
+                continue
+            if "file_size" not in other:
+                self._weigh(other)
+            size = other.get("file_size", 0)
+            if not self._fits_beside(op, {**inside, "": {"size": size, "size_vram": size}}):
+                self.unload(other["model"])
         if any(o["turn"] < op["turn"] for o in loads) or loads and not self._answering(op["model"]):
             return "" if self._fits_beside(op, inside) else "load"
         there = [str(m.get("name") or m.get("model")) for k, m in inside.items() if k not in coming]
