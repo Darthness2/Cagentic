@@ -27,11 +27,10 @@ LOOK = 0.5
 class Reply:
     """Call it to write an event. It never fails and never waits for a reader."""
 
-    def __init__(self, chat: str, message: str = "", id: str = "", replaces: bool = False) -> None:
+    def __init__(self, chat: str, message: str = "", id: str = "") -> None:
         self.chat = chat
         self.message = message  # what it answers, for a page that comes before it is in the chat
         self.id = id or uuid.uuid4().hex  # the page's own name for it, see Gateway.abort_generation
-        self.replaces = replaces  # an Edit or a Regenerate: stopped at once, the old reply is back
         self.began = time.monotonic()
         # The person's last message before this one, "" for none. Set when the turn has the chat as
         # it answers it: with what the terminal added, and without what an edit takes out.

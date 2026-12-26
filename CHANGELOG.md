@@ -17,11 +17,20 @@ publishes a release.
   `localhost` took that long each time.
 - **An error is one plain sentence and stays with the chat.** A model without tool support can
   answer, and an example in JSON no longer runs as a tool.
+- **A reply goes on without you.** Open another chat and ask something there, reload the page or
+  close the window: the reply is written to its end, and is all there when you come back, with what
+  it wants to ask you. The sidebar shows where one is being written, where one waits for you and
+  where a new one is. All of these used to end it. Quitting asks first.
+- **A second window catches up when you turn to it,** Chrome's side panel beside the app for
+  instance. It joins the reply that is being written, and shows what was changed in the first one.
 - **The first message is never lost,** not even when Cagentic is closed during the reply. An app
   window, a terminal and a phone can use one chat: before, the last one to save won.
 - **A chat looks the same when you open it again.** Steps, times, cards and answered buttons stay as
   they were.
-- **Edit and Regenerate hit the right message,** and the earlier reply can be brought back.
+- **Every version of a reply and of a question stays.** "2/3" with two arrows under it leafs through
+  them, each with all that came after it, also when the chat is opened again. Editing an earlier
+  message removed everything below it for good.
+- Edit and Regenerate hit the right message, also in a long chat.
 - Opening a chat doesn't move it to the top, and chats are named after what they are about.
 - **Word, Excel, PowerPoint and PDF files can be read.** A file that can't be is refused with the
   reason, and Turkish and other letters in names and texts arrive as they are.
@@ -66,7 +75,8 @@ publishes a release.
 - **The top of the window follows the model during a chat too.** It says at once when Ollama stops, and
   "Waiting for Ollama to answer" with what helps when it hangs. It went on saying "Loading".
 - **A model that can't be loaded comes with the step that helps:** a lower context length, room in
-  memory, starting the engine, or a fresh download of a file that is damaged.
+  memory, starting the engine, a fresh download of a file that is damaged, or installing Ollama again
+  when the part of it that runs models is gone.
 - **Two big models no longer load at the same time,** one in Ollama and one in Magnitude, on a
   computer that has room for one. The second says what it waits for, and a model that another program
   pushed out is loaded again.

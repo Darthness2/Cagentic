@@ -146,13 +146,23 @@ front end is a renderer of that stream:
 Adding an event kind means touching `EventKind`, `agent.render_event`, and the
 gateway's SSE mapping together.
 
+A reply belongs to the gateway, not to the page that asked for it. The turn runs on a thread of its
+own and writes to a `replies.Reply`; pages read that from any event on (`/api/chat/events`), so a
+reload, a second window or another chat never ends it. Every chat in memory is a `gateway._Chat`
+(session, engine, model, lock, reply), and `Gateway.session` and `Gateway.engine` are only the shown
+one: code that is about one chat takes its entry. A page can come in late and then reads everything
+from the start, so an event has to be right when it is read twice, and what a page draws at the end
+of a turn must be in an event or in the saved chat (`versions` for the arrows, for example).
+
 Thinking and answer are two channels from the client to the screen (`thinking` and `delta`, saved
 as `thinking` beside `content`). `reasoning.py` is the only place that reads `<think>` tags, for
 models that write them into their answer and for old chats; nothing else may cut them out again.
 A reply that was stopped, failed or cut off keeps what was written and says so in `ending`
 (`{how, text, code?}`, the codes are `ollama_client.ERROR_CODES`) on its last message, so it looks
 the same live and when the chat is opened again. Every user message has an `_id`: edits,
-regenerations and a queue name the message by it, never by a position.
+regenerations and a queue name the message by it, never by a position. What an edit or a regenerate
+takes out of the chat stays with the message that took its place (`versions.py`, the "2/3" with two
+arrows), so nothing that rewrites a chat may drop `_versions`.
 
 ### State and permissions
 

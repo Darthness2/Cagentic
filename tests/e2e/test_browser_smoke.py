@@ -390,8 +390,16 @@ def test_the_page_works_as_narrow_as_chromes_side_panel(page):
         assert words.bounding_box()["width"] > 20
     pg.keyboard.press("Escape")
     pg.evaluate("() => openModels('installed')")
-    for tab in pg.locator(".mb-tab").all():
-        assert inside(tab, ".mb-tabs"), tab.text_content()
+    # How much of the row its tabs need, with the number that comes with the list. They were a pixel
+    # too wide without it, which showed only where letters stand on whole pixels.
+    needs, has = pg.evaluate(
+        "() => { const row = document.querySelector('.mb-tabs');"
+        " document.querySelector('#mbInstalledCount').textContent = '12';"
+        " for (const t of row.children) t.style.flex = 'none';"
+        " return [[...row.children].at(-1).getBoundingClientRect().right"
+        " - row.firstElementChild.getBoundingClientRect().left, row.clientWidth - 6]; }"
+    )
+    assert needs + 8 < has
     assert errors == []
 
 

@@ -218,6 +218,75 @@ def test_what_a_reply_asks_can_be_answered_in_another_window(app, model, window,
     assert (tmp_path / "a.txt").read_text() == "hello"
 
 
+def versions(page):
+    return page.locator(".msg-row .versions").all_inner_texts()
+
+
+def test_an_answer_that_was_asked_for_again_is_the_second_one_after_a_reload(app, model, window):
+    here = window()
+    send(here, "a tale")
+    model.go("a tale")
+    until(lambda: answering(here), False)
+    model.gate("a tale").clear()
+    here.hover(".msg-row.assistant")
+    here.click('.msg-row.assistant [data-act="regen"]')
+    until(lambda: reply(here), "First of a tale.")
+    here.reload()
+    # The first answer is out of sight while the second is written, and nothing counts them yet.
+    until(lambda: reply(here), "First of a tale.")
+    assert here.locator(".msg-row").count() == 2 and versions(here) == [] and answering(here)
+    model.go("a tale")
+    until(lambda: versions(here), ["2/2"])
+    assert reply(here) == "First of a tale. And the rest."
+    here.click('.versions [aria-label="Earlier reply"]')
+    until(lambda: versions(here), ["1/2"])
+
+    # Asked for again, and another chat is open when it is done.
+    model.gate("a tale").clear()
+    here.hover(".msg-row.assistant")
+    here.click('.msg-row.assistant [data-act="regen"]')
+    until(lambda: reply(here), "First of a tale.")
+    new_chat(here)
+    model.go("a tale")
+    until(app.is_busy, False)
+    open_chat(here, "a tale")
+    until(lambda: versions(here), ["3/3"])
+
+
+def to_front(page):
+    """The person comes to this window, some seconds after they were last in it."""
+    page.evaluate("_caughtUpAt = 0; window.dispatchEvent(new Event('focus'))")
+    page.wait_for_timeout(600)
+
+
+def test_a_window_shows_what_another_one_has_done_to_its_chat(app, model, window):
+    # Asked again, or another version, and the number of messages is the same: the other window kept
+    # an answer that was no longer in the chat, and could do nothing with it.
+    here = window()
+    send(here, "a tale")
+    model.go("a tale")
+    until(lambda: answering(here), False)
+    there = window()
+    assert versions(there) == []
+    for page, arrows in ((here, ["2/2"]), (there, ["3/3"])):
+        to_front(page)
+        page.hover(".msg-row.assistant")
+        page.click('.msg-row.assistant [data-act="regen"]')
+        until(lambda page=page, arrows=arrows: versions(page), arrows)
+    to_front(here)
+    until(lambda: versions(here), ["3/3"])
+    there.click('.versions [aria-label="Earlier reply"]')
+    until(lambda: versions(there), ["2/3"])
+
+    # Not in front when it changed, and used before it could look: it is told, and nothing is done
+    # to the version that is there now.
+    asked = len(model.asked)
+    here.hover(".msg-row.assistant")
+    here.click('.msg-row.assistant [data-act="regen"]')
+    here.wait_for_selector(".note-row.err:has-text('changed in another window')")
+    assert versions(here) == ["2/3"] and not answering(here) and len(model.asked) == asked
+
+
 def test_a_question_waits_for_the_next_window(model, window):
     page = window()
     send(page, "ask me")
@@ -573,6 +642,37 @@ def test_the_list_says_what_goes_on_in_another_chat(app, model, window):
     new_chat(page)
     assert mark(page, "write it down") == ""
     assert page.get_attribute("#logsBtn", "aria-label") == "Show or hide the sidebar"
+
+
+def test_a_mark_stands_in_line_and_makes_room_for_the_menu(app, model, window):
+    # Beside the dot the three dots stood elsewhere than in every other row, 4px from it.
+    page = window()
+    page.emulate_media(reduced_motion="reduce")  # a ring that turns is wider than it is
+    send(page, "tale one")
+    model.go("tale one")
+    until(lambda: answering(page), False)
+    new_chat(page)
+    send_and_leave(page, "tale two")
+    until(lambda: mark(page, "tale two"), "Writing a reply")
+
+    def sides(selector):
+        return page.evaluate(
+            """s => [...document.querySelectorAll(s)].map(e => {
+                const r = e.getBoundingClientRect();
+                return [Math.round(r.left), Math.round(r.right)];
+            })""",
+            selector,
+        )
+
+    assert sides(".chat-mark")[0][1] == sides("#sidebarNewChatBtn kbd")[0][1]
+    title = page.locator(".ci-title", has_text="tale two")
+    title.hover()
+    assert not page.locator(".chat-mark").is_visible()
+    assert title.get_attribute("title") == "Writing a reply"
+    assert len({tuple(row) for row in sides(".ci-menu-btn")}) == 1
+    page.mouse.move(700, 400)
+    assert page.locator(".chat-mark").is_visible()
+    model.go("tale two")
 
 
 def test_a_folded_project_says_it_for_the_chats_in_it(app, model, window):

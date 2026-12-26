@@ -931,8 +931,8 @@ def test_a_pass_waits_for_the_terminal_too(tmp_path, passes, monkeypatch) -> Non
     _talk(engine, "a", "b", "c", "d")
     monkeypatch.setattr(learn, "QUIET_SECONDS", 0.4)
     passes._quiet_since -= 1  # quiet for long enough here,
+    said = time.monotonic()  # before it is written down, which can take a while
     learn.Learner().note_turn("chat", "message", "m", 0)  # but not there
-    said = time.monotonic()
     engine.maybe_learn()
     while not client.asked and time.monotonic() - said < 5:
         time.sleep(0.02)
