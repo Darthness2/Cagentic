@@ -142,21 +142,21 @@ def test_a_new_chat_is_in_the_list_before_it_has_a_name(app, window):
 
     page.click(".ci-title:has-text('About one about some trees')")
     page.wait_for_selector(".msg-row.assistant:has-text('re: one about some trees')")
-    app.engine.client.title.set()
     page.click(".ci-title:text-is('two about some rivers')")
     until(lambda: page.locator(".user-message-text").all_inner_texts(), ["two about some rivers"])
     assert listed(page) == ["two about some rivers", "About one about some trees"]
+    app.engine.client.title.set()
+    until(lambda: listed(page), ["About two about some rivers", "About one about some trees"])
 
 
-def test_a_question_typed_while_the_new_chat_opens_goes_into_it(app, window):
-    """A model can take seconds to stop, and the new chat opens only then."""
+def test_a_question_typed_while_the_new_chat_opens_goes_into_it(app, window, monkeypatch):
     page = window()
     say(page, "one about some trees")
-    app._turn_lock.acquire()  # still stopping
+    opened = app.new_chat
+    monkeypatch.setattr(app, "new_chat", lambda *how: time.sleep(0.8) or opened(*how))
     page.click("#sidebarNewChatBtn")
     time.sleep(0.3)
     send(page, "two about some rivers")
-    app._turn_lock.release()
 
     until(lambda: listed(page), ["About two about some rivers", "About one about some trees"])
     until(lambda: page.locator(".user-message-text").all_inner_texts(), ["two about some rivers"])
@@ -175,7 +175,7 @@ def test_a_chat_that_cannot_be_opened_says_why(app, window):
 
     page.click(".ci-title:has-text('About one about some trees')")
     note = page.wait_for_selector(".note-row.err")
-    assert note.inner_text() == "That chat could not be opened. It has been deleted."
+    assert note.inner_text() == "Couldn’t open the chat. It has been deleted."
     assert listed(page) == ["About two about some rivers"]
     assert page.inner_text("#gatewayStatusText") == ""
 

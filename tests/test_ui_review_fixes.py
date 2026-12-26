@@ -134,7 +134,7 @@ def _streams(gw, *pieces: tuple[str, str]) -> None:
             while True:
                 yield ("delta", "")
 
-    gw.agent.client = gw.engine.client = StreamingClient()
+    gw._open.client = gw.engine.client = StreamingClient()
     gw.engine.stream = True
     gw.engine.learning = False
 
@@ -150,10 +150,9 @@ def test_a_stopped_reply_is_kept(gw) -> None:
         if kind == "delta":
             seen.append(data["text"])
             if len(seen) == 3:
-                raise gateway_module._ClientGone()
+                gw.abort_generation()
 
-    with pytest.raises(gateway_module._ClientGone):
-        gw.run_turn("write something long", emit)
+    gw.run_turn("write something long", emit)
 
     kept = {"role": "assistant", "content": "Half an answer that is never sent", "ending": STOPPED}
     assert gw.engine.messages[-1] == kept
@@ -163,7 +162,7 @@ def test_a_stopped_reply_is_kept(gw) -> None:
 def test_the_chat_keeps_what_was_said_beside_a_reply_and_the_model_never_reads_it(gw) -> None:
     # A note was drawn from the stream and lived only in the open page, so a chat opened again
     # had lost it.
-    def fake_submit(message, display_prompt=None, page_context=""):
+    def fake_submit(message, display_prompt=None):
         gw.engine.messages.append({"role": "user", "content": message})
         yield Message("info", {"text": "attached 1 file to this turn", "topic": "attached"})
         yield Message("delta", {"text": "Whole"})
@@ -199,7 +198,7 @@ def test_a_reply_stopped_after_a_tool_ran_keeps_its_last_words(gw) -> None:
             while True:
                 yield ("delta", "")
 
-    gw.agent.client = gw.engine.client = ReadsThenTalks()
+    gw._open.client = gw.engine.client = ReadsThenTalks()
     gw.engine.stream, gw.engine.learning = True, False
     gw.run_turn("read it", lambda kind, _d: kind == "delta" and gw.abort_generation())
 
@@ -213,7 +212,8 @@ def test_a_file_keeps_its_name_when_the_chat_is_opened_again(gw) -> None:
     # The name on disk is made safe: "Ödev taslağı.txt" came back as "_dev_tasla__.txt".
     saved, _status = gw.save_upload("Ödev taslağı.txt", "aGk=")
     gw.engine.messages.append({"role": "user", "content": f'look @"{saved["path"]}"'})
-    (shown,) = gw.render_messages(gw.engine.messages)
+    gw.new_chat()
+    (shown,) = gw.load_chat(gw.list_chats()[-1]["id"])["messages"]
     assert [(a["name"], a["size"]) for a in shown["attachments"]] == [("Ödev taslağı.txt", 2)]
 
 
@@ -231,7 +231,7 @@ def test_opening_another_chat_stops_a_streaming_reply_at_once(gw) -> None:
             finally:
                 closed.append(True)
 
-    gw.agent.client = gw.engine.client = StreamingClient()
+    gw._open.client = gw.engine.client = StreamingClient()
     gw.engine.stream = True
     gw.engine.learning = False
     seen: list[str] = []
@@ -334,8 +334,10 @@ def test_the_sidebar_comes_before_the_conversation_in_tab_order() -> None:
 
 def test_each_chat_keeps_its_own_draft() -> None:
     assert "switchDraft(cur);" in _function("setCurrent")
-    assert "localStorage.setItem(DRAFTS_KEY" in _function("saveDraft")
-    assert "window.addEventListener('pagehide',saveDraft)" in _JS
+    assert "_keepDrafts(all)" in _function("saveDraft")
+    assert "localStorage.setItem(DRAFTS_KEY" in _function("_keepDrafts")
+    leaving = _JS[_JS.index("window.addEventListener('pagehide'") :]
+    assert "saveDraft();" in leaving[: leaving.index("});")]
 
 
 def test_enter_during_a_reply_queues_the_message() -> None:
@@ -343,7 +345,7 @@ def test_enter_during_a_reply_queues_the_message() -> None:
     assert "if(state.busy){" in submit and "queueMessage()" in submit
     finish = _function("finishTurn")
     # Sent only after a reply that completed; handed back after a stop or a failure.
-    assert "unqueue(!announce)" in finish
+    assert "if(!announce) unqueue(true);" in finish and "setTimeout(sendWaiting,0)" in finish
     assert 'id="queueBox"' in _HTML and 'id="queueList"' in _HTML
 
 

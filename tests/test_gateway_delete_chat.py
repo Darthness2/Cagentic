@@ -1,10 +1,9 @@
 """Deleting the chat that is currently open.
 
-Every way of switching chats — `_new_chat_unlocked`, `_load_chat_unlocked`, and even
-`list_chats` — starts by flushing the loaded session to disk. Deleting the open chat
-removed its stored copy and then immediately switched away, so the flush wrote it straight
-back: the row never disappeared, and the new empty session the switch created showed up
-above it. From the phone it looked like delete did nothing except add a chat.
+A chat that is left is stored first, and so is every chat in memory before the list is drawn.
+Deleting the open chat removed its stored copy and then immediately switched away, so it was
+written straight back: the row never disappeared, and the new empty session the switch created
+showed up above it. From the phone it looked like delete did nothing except add a chat.
 """
 
 from __future__ import annotations
@@ -58,7 +57,7 @@ def test_deleting_the_open_chat_actually_removes_it(tmp_path, monkeypatch):
     assert older in {chat["id"] for chat in payload["chats"]}
 
 
-def test_deleting_the_open_chat_opens_the_next_one_instead_of_a_new_one(tmp_path, monkeypatch):
+def test_deleting_the_open_chat_leaves_an_empty_one_open(tmp_path, monkeypatch):
     gw = make_gateway(tmp_path, monkeypatch)
     seed("Older", 100.0)
     newest = seed("Newest", 200.0)
@@ -66,9 +65,28 @@ def test_deleting_the_open_chat_opens_the_next_one_instead_of_a_new_one(tmp_path
     gw.load_chat(newest)
     payload = gw.delete_chat(newest)
 
-    # Deleting a chat should not manufacture one: the list is exactly the survivor.
+    # It opened the next chat in the list, which nobody had chosen, and what was typed next went
+    # there. An empty chat is stored nowhere, so the list is exactly the survivor.
     assert titles(payload) == ["Older"]
-    assert payload["current"]["title"] == "Older"
+    assert payload["current"]["messages"] == []
+    assert payload["current"]["id"] not in {chat["id"] for chat in payload["chats"]}
+
+
+def test_deleting_a_chat_that_only_another_window_shows_leaves_the_open_one_alone(
+    tmp_path, monkeypatch
+):
+    gw = make_gateway(tmp_path, monkeypatch)
+    shown, opened = seed("Shown", 100.0), seed("Opened", 200.0)
+    gw.load_chat(shown)
+    gw.load_chat(opened)  # in a second window, which makes it the open one
+
+    payload = gw.delete_chat(shown, shown=True)
+
+    # The window that asked was showing it, so that one gets an empty chat.
+    assert titles(payload) == ["Opened"]
+    assert payload["current"]["messages"] == []
+    # And the other window still writes into its own.
+    assert gw.open_shown_chat(opened, empty=False).id == opened
 
 
 def test_deleting_the_last_chat_leaves_a_fresh_one_open(tmp_path, monkeypatch):

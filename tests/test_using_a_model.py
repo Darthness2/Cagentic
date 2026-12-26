@@ -312,6 +312,7 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     Stop after 3; and a model chosen in the middle of a wait began with the seconds of the first."""
     setup = r"""
     const kept={}, wait={phase:'loading',spec:'gemma3:12b',since:Date.now()-5000,again:false};
+    const clock=()=>Date.now();
     const LOAD_TIMES_KEY='k', localStorage={getItem:()=>kept.k||'{}',setItem:(k,v)=>{ kept.k=v; }};
     const live={thinking:{}}, mbKey=n=>n, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{};
     """
@@ -540,6 +541,7 @@ def _box(expr: str):
         f"(()=>{{ {expr} }})()",
         "fromComposer",
         "queueMessage",
+        "newReplyId",
         "enqueue",
         "commandIn",
         "unqueue",

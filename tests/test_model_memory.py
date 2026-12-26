@@ -568,10 +568,15 @@ def test_only_a_reply_by_that_model_holds_up_its_unload(tmp_path, monkeypatch) -
         assert gw._at_work("qwen3") and not gw._at_work("other")
         gw._end_reply()
         assert not gw._at_work("qwen3")
-    lock = threading.Lock()
-    gw._actors["x"] = {"lock": lock, "model_spec": "magnitude:Big"}
-    with lock:
-        assert gw._at_work("magnitude:Big") and not gw._at_work("qwen3")
+    # And one in a chat that isn't open.
+    left = gw._open
+    gw._begin_reply(lambda *_: None)
+    with left.lock:
+        gw.new_chat()
+        assert gw._open is not left
+        assert gw._at_work("other") and not gw._at_work("qwen3")
+        gw._end_reply(left)
+        assert not gw._at_work("other")
 
 
 def test_a_slow_ollama_neither_holds_up_the_page_nor_empties_it(monkeypatch) -> None:

@@ -266,8 +266,8 @@ def test_everything_written_during_a_reply_is_sent(page, app):
 
 
 def test_a_waiting_message_never_goes_to_another_chat(page, app):
-    # Opening another chat ended the reply, and the message waiting for it was sent there.
-    gw, _workspace = app
+    # Opening another chat ended the reply, and the message waiting for it was sent there. The
+    # reply goes on now, and the message waits for it in its own chat.
     say(page, "chat one")
     one = page.evaluate("state.currentId")
     page.evaluate("newChat()")
@@ -282,18 +282,26 @@ def test_a_waiting_message_never_goes_to_another_chat(page, app):
     assert rows(page) == ["chat one", "re: chat one"]
     assert page.input_value("#input") == ""
     page.evaluate(f"loadChat('{two}')")
-    assert until(lambda: page.input_value("#input") == "for chat two")
+    assert until(lambda: rows(page)[-2:] == ["for chat two", "re: for chat two"])
+    assert len(rows(page)) == 6 and page.input_value("#input") == ""
 
 
-def test_what_was_not_sent_is_still_there_after_a_reload(page):
+def test_what_was_not_sent_is_still_there_after_a_reload(page, app):
+    gw, _workspace = app
     say(page, "hello")
     start(page, "slow")
     attach(page, "one.txt", b"what the file says")
     say(page, "waiting", wait=False)
+    attach(page, "two.txt", b"for later")
+    page.type("#input", "half a sentence")
     page.reload()
     page.wait_for_selector("#input:enabled")
-    assert until(lambda: page.input_value("#input") == "waiting")
-    assert "one.txt" in attached(page)
+    # The reply goes on, and so does the wait for it.
+    assert until(lambda: busy(page) and page.locator(".queue-row").count() == 1)
+    assert page.input_value("#input") == "half a sentence" and "two.txt" in attached(page)
+    assert until(lambda: len(saved(gw)) == 6 and not busy(page))
+    assert saved(gw)[4].startswith("waiting") and "what the file says" in saved(gw)[4]
+    assert page.input_value("#input") == "half a sentence" and "two.txt" in attached(page)
 
 
 def test_an_attached_file_stays_with_its_chat(page):

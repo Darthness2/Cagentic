@@ -1173,8 +1173,8 @@ def test_gateway_model_switch_restores_per_model_tool_capability(tmp_path, monke
     monkeypatch.setattr(gateway_module, "_build_client", lambda *_args: _NullClient())
 
     assert gateway._activate_model("openai:gpt.5") is None
-    assert gateway.agent.state.active_model_spec == "openai:gpt.5"
-    assert gateway.agent.state.tools_enabled is False
+    assert gateway.engine.state.active_model_spec == "openai:gpt.5"
+    assert gateway.engine.state.tools_enabled is False
 
 
 def test_show_widget_emits_a_widget_event_to_the_web_ui(tmp_path, monkeypatch):

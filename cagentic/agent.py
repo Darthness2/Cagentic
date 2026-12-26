@@ -83,7 +83,8 @@ class Agent:
             def _watch(state, key, val):
                 if key == "tools_enabled" and val is False:
                     try:
-                        on_tools_disabled(self)
+                        # A chat in the app has a state and a model of its own.
+                        on_tools_disabled(state.active_model_spec or self.model)
                     except Exception:
                         pass
 
