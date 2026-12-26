@@ -341,15 +341,15 @@ def test_a_reply_that_ends_while_its_chat_is_being_named_is_stored(home, monkeyp
     client = ScriptedClient()
     gw = make_gateway(home, client)
     chat_id, asked, go = gw.session["id"], threading.Event(), threading.Event()
-    answer, store = client.chat_stream_assembled, sessions.save
+    answer, note = client.chat_stream_assembled, sessions.note
 
     def wait_first(*args, **kwargs):
         asked.set()
         assert go.wait(5)
         yield from answer(*args, **kwargs)
 
-    def the_reply_ends_meanwhile(session, **kwargs):
-        store(session, **kwargs)
+    def the_reply_ends_meanwhile(session, **fields):
+        note(session, **fields)
         go.set()
         deadline = time.monotonic() + 5
         while gw.engine.messages[-1]["role"] != "assistant" and time.monotonic() < deadline:
@@ -359,7 +359,7 @@ def test_a_reply_that_ends_while_its_chat_is_being_named_is_stored(home, monkeyp
     turn = threading.Thread(target=say, args=(gw, "what is a monad?"))
     turn.start()
     assert asked.wait(5)
-    monkeypatch.setattr(sessions, "save", the_reply_ends_meanwhile)
+    monkeypatch.setattr(sessions, "note", the_reply_ends_meanwhile)
     gw.rename_chat(chat_id, "My name for it")
     turn.join(5)
 

@@ -152,6 +152,34 @@ def save(session: dict, *, touch: bool = True) -> Path:
     return p
 
 
+def note(session: dict, **fields: Any) -> None:
+    """Change what stands beside the messages of a chat, such as its name, and nothing else of what
+    is stored.
+
+    `save` stores the messages of this copy with it, and those are not always the ones to keep:
+    while a message is answered again the old answer is only in the store. A new name for the chat
+    wrote over it, and was the end of it when the app was closed before the new answer was there.
+    """
+    session.update(fields)
+    noted: list[tuple[dict, str, bool]] = []
+
+    def change(stored: str | None) -> list[tuple[str, str, float]]:
+        noted.clear()
+        theirs = _read(session["id"], stored) if stored is not None else None
+        if theirs is None:
+            return []  # nothing is stored of it yet: the first save has all of it
+        item = {**theirs, **fields}
+        noted.append((item, _dump(item), stored == session.get(_BASE)))
+        return [(item["id"], text, _as_time(item["updated_at"])) for item, text, _ in noted]
+
+    with _SAVE_LOCK:
+        storage.edit("sessions", session["id"], change)
+        for item, text, only_ours in noted:
+            if only_ours:  # or the next save takes this for somebody else's change
+                session[_BASE] = text
+            _write_file(_path(item["id"]), item)
+
+
 def keep_checklist(session: dict, todos: list[dict]) -> None:
     """Store the checklist of a chat with it: `/todo` was empty when the chat was opened again."""
     if todos:

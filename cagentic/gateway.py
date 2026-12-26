@@ -1737,11 +1737,7 @@ class Gateway:
             "profile": existing["profile"] if profile is None else profile,
         }
         normalised = self.chat_config(data)
-        data["chat_config"] = {**normalised, "mode": own_mode}
-        if target is None:
-            sessions.save(data, touch=False)
-        else:
-            self._save_current(target)
+        self._note_in_chat(data["id"], chat_config={**normalised, "mode": own_mode})
         return {"ok": True, "chat_config": normalised}
 
     def _rebuild_suffix(self, chat: _Chat | None = None) -> None:
@@ -3282,18 +3278,18 @@ class Gateway:
         return session["title"] != given
 
     def rename_chat(self, chat_id: str, title: str) -> dict:
-        title = (title or "").strip()
-        chat = self._known(chat_id)
-        if chat is not None:
-            with self._chat_lock:  # a step of its reply can be on its way to the disk
-                chat.session["title"] = title or "New chat"
-                self._save_current(chat)
-        else:
-            data = sessions.load(chat_id)
-            if data:
-                data["title"] = title or "New chat"
-                sessions.save(data, touch=False)
+        self._note_in_chat(chat_id, title=(title or "").strip() or "New chat")
         return {"chats": self.list_chats()}
+
+    def _note_in_chat(self, chat_id: str, **fields: Any) -> dict | None:
+        """Change what stands beside the messages of a chat, open or not, also while a reply is
+        written in it. Returns the chat, None when there is no such chat."""
+        with self._chat_lock:  # a step of its reply can be on its way to the disk
+            chat = self._known(chat_id)
+            session = chat.session if chat is not None else sessions.load(chat_id)
+            if session is not None:
+                sessions.note(session, **fields)
+        return session
 
     # -- projects ------------------------------------------------------------
 
@@ -3340,17 +3336,10 @@ class Gateway:
         for other in projects.list_all():
             if other["id"] != project_id and chat_id in other.get("chats", []):
                 projects.remove_chat(other["id"], chat_id)
-        # Also update the session's project_id
-        data = sessions.load(chat_id)
-        if data:
-            data["project_id"] = project_id
-            sessions.save(data, touch=False)
-        chat = self._known(chat_id)
-        if chat is not None:
-            # What is in memory is flushed back to disk (`_save_current`), so without
-            # this the write above was overwritten at once and filing the open chat
-            # did nothing.
-            chat.session["project_id"] = project_id
+        # In the chat as well, and in the copy that is in memory: what is there is flushed back to
+        # disk (`_save_current`), and filing the open chat did nothing.
+        self._note_in_chat(chat_id, project_id=project_id)
+        if (chat := self._known(chat_id)) is not None:
             self._apply_project_text(chat.engine, chat.session)
         return {
             "project": proj,
@@ -3360,16 +3349,11 @@ class Gateway:
 
     def remove_chat_from_project(self, project_id: str, chat_id: str) -> dict:
         proj = projects.remove_chat(project_id, chat_id)
-        data = sessions.load(chat_id)
-        if data and data.get("project_id") == project_id:
-            data["project_id"] = ""
-            sessions.save(data, touch=False)
         chat = self._known(chat_id)
+        data = sessions.load(chat_id) if chat is None else chat.session
+        if data and data.get("project_id") == project_id:
+            self._note_in_chat(chat_id, project_id="")
         if chat is not None:
-            # Same in-memory copy as in add_chat_to_project: clear it too, or
-            # the next flush files the chat straight back.
-            if chat.session.get("project_id") == project_id:
-                chat.session["project_id"] = ""
             self._apply_project_text(chat.engine, chat.session)
         return {
             "project": proj,
