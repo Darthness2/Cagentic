@@ -141,8 +141,13 @@ def test_two_builds_of_one_model_can_be_told_apart() -> None:
     ]
 
 
+_BOLT = (
+    "magnitude:hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF/"
+    "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf"
+)
 # As the two engines, Hugging Face, OpenAI, Anthropic and the services in their place spell names.
 _SPELLINGS = [
+    *(_BOLT, "hf.co/x/Foo-30B-A3B-24GB-Q4_K_M-GGUF:Q4_K_M", "foo:7b-16gb", "24gb", "me/x-8GB"),
     *("qwen4:35b-a3b", "ollama:qwen4:35b-a3b", "llama3.2", "llama3.2:latest", "gemma4:e4b-it-qat"),
     *("llama3.1:8b-instruct-q4_K_M", "llama3.2:3b-text-fp16", "mixtral:8x7b", "command-r7b"),
     *("phi4-mini-reasoning:3.8b", "deepseek-coder-v2:16b", "gpt-oss:120b-cloud", "me/my-model:v2"),
@@ -204,8 +209,15 @@ def test_a_name_is_read_right_however_it_is_put_together() -> None:
         "constructor:7b": "Constructor 7B",
         "lfm2.5:8b": "LFM2.5 8B",  # as Hugging Face's copy of it reads
         "gemma4:12b-it-qat": "Gemma 4 12B QAT",
+        # "24GB" is the graphics card it was made to fit. The heading said it above "About 22 GB",
+        # so the model had two sizes.
+        _BOLT: "NVIDIA Nemotron 3.5 Bolt 74B A9B",
+        "hf.co/x/Foo-30B-A3B-24GB-Q4_K_M-GGUF:Q4_K_M": "Foo 30B A3B",
     }
     assert dict(zip(names, titles(*names))) == names
+    # Where it is all that tells two files apart it is said, as any other build.
+    bigger = _BOLT.replace("24GB", "32GB")
+    assert titles(_BOLT, installed=(_BOLT, bigger)) == ["NVIDIA Nemotron 3.5 Bolt 74B A9B (24GB)"]
 
 
 @needs_node

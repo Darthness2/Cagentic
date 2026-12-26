@@ -4481,7 +4481,7 @@ const _MODEL_WORDS={deepseek:'DeepSeek',gpt:'GPT',oss:'OSS',glm:'GLM',lfm:'LFM',
   it:'',latest:'',gguf:'',i1:''};
 // Families written with a space before the version ("Gemma 3"), unlike "Qwen3".
 const _MODEL_SPACED=/^(gemma|llama|mistral|mixtral|ministral|magistral|devstral|codestral|phi|granite|falcon|command|hermes|dolphin|small|nemotron|yi|glm|olmo|exaone)(\d.*)$/i;
-const _MODEL_BUILD=/(?:^|[-_.:@])((?:ud-)?(?:i?q\d+(?:_[a-z0-9]+)*|(?:bf|fp?)(?:16|32)|mxfp\d\w*|int[48]|[48]bit))$/i;
+const _MODEL_BUILD=/(?:^|[-_.:@])((?:ud-)?(?:i?q\d+(?:_[a-z0-9]+)*|(?:bf|fp?)(?:16|32)|mxfp\d\w*|int[48]|[48]bit|\d+gb))$/i;
 function _modelWord(word){
   const low=word.toLowerCase();
   if(Object.hasOwn(_MODEL_WORDS,low)) return _MODEL_WORDS[low];
@@ -4532,7 +4532,7 @@ function modelParts(spec){
     }
     // Hugging Face's own converter names a repository after the build too: "Foo-7B-Q4_K_M-GGUF".
     name=name.replace(/[-_.]gguf$/i,'');
-    const build=_MODEL_BUILD.exec(name); if(build&&build.index){ parts.build=parts.build||build[1]; name=name.slice(0,build.index); }
+    for(let build;(build=_MODEL_BUILD.exec(name))&&build.index;){ parts.build=parts.build||build[1]; name=name.slice(0,build.index); }
     // A name somebody typed ("My model") is already written for people.
     parts.title=/\s/.test(name)?name:_modelWords(name+' '+tag)||name;
     // "UD" says who squeezed it, which is not what tells two builds apart.
