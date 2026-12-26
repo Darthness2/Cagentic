@@ -1215,16 +1215,20 @@ def test_no_more_of_a_model_is_on_the_card_than_the_card_holds(
     assert round(client.model_vram_status("m")["cpu_percent"]) == on_the_processor
 
 
-def test_a_load_without_an_end_is_not_called_a_request() -> None:
+@pytest.mark.parametrize("give_up_after, minutes", [(60, 30), (1800, 30), (7200, 120)])
+def test_a_load_without_an_end_is_not_called_a_request(give_up_after, minutes) -> None:
+    # "Give up after" counts for a load as well when it is longer: a model on a slow disk was given
+    # up after half an hour whatever was set. Shorter, it is meant for a reply that hangs.
     class Silent(Call):
         def post(self, url, **kwargs):
+            assert kwargs["timeout"][1] == minutes * 60
             raise requests.ReadTimeout("Read timed out")
 
     with pytest.raises(OllamaError) as failed:
-        OllamaClient("http://h:1", nonstream_read_timeout=1800).load("m", Silent())
+        OllamaClient("http://h:1", read_timeout=give_up_after).load("m", Silent())
     assert str(failed.value) == (
-        "Ollama was still loading this model after 30 minutes, so Cagentic stopped waiting. "
-        "Restart Ollama, then try again."
+        f"Ollama was still loading this model after {minutes} minutes, so Cagentic stopped "
+        "waiting. Restart Ollama, then try again."
     )
 
 

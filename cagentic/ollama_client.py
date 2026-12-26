@@ -1337,12 +1337,15 @@ class OllamaClient:
             payload["keep_alive"] = "30m"
         self._apply_keep_alive(payload)
         call = call or Call()
+        # "Give up after" in the settings is for a model that has stopped talking. Shorter than
+        # this it would end every load of a big one, which says nothing until it is over.
+        limit = max(self.read_timeout, self.nonstream_read_timeout)
         try:
             with self._noted(payload) as answered:
                 r = call.post(
                     f"{self.host}/api/generate",
                     json=payload,
-                    timeout=(self.connect_timeout, self.nonstream_read_timeout),
+                    timeout=(self.connect_timeout, limit),
                 )
                 if r.status_code == 200:
                     answered()
@@ -1352,7 +1355,7 @@ class OllamaClient:
             if isinstance(e, requests.ConnectionError):
                 raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
             if isinstance(e, requests.ReadTimeout):
-                minutes = round(self.nonstream_read_timeout / 60)
+                minutes = round(limit / 60)
                 raise OllamaError(
                     f"Ollama was still loading this model after {minutes} minutes, so Cagentic "
                     "stopped waiting. Restart Ollama, then try again.",
