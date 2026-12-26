@@ -157,9 +157,21 @@ def _contain(p: Path, root: Path) -> Path:
     return target_real
 
 
+def _from_git_bash(path: str) -> str:
+    """``/c/Users/Ada`` as Windows writes it.
+
+    That is what `pwd` and `ls` say in Git Bash, and a model takes it from there to the file tools:
+    "path escapes workspace: C:\\c\\Users\\Ada".
+    """
+    drive = re.match(r"/(?:mnt/|cygdrive/)?([A-Za-z])(?=/|$)", path)
+    if not drive or os.path.isdir(drive[0]):
+        return path
+    return f"{drive[1].upper()}:/{path[drive.end() + 1 :]}"
+
+
 def _resolve(path: str, root: Path) -> Path:
     expanded = os.path.expanduser(os.path.expandvars(path))
-    p = Path(expanded)
+    p = Path(_from_git_bash(expanded) if _WINDOWS else expanded)
     if not p.is_absolute():
         p = root / p
     return p

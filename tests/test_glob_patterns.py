@@ -14,12 +14,14 @@ it could never return.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
 
+from cagentic import tools
 from cagentic.state import AppState
-from cagentic.tools import ToolContext, t_glob
+from cagentic.tools import ToolContext, t_glob, t_read_file
 
 
 @pytest.fixture()
@@ -176,6 +178,23 @@ def test_windows_and_absolute_ways_to_write_it(ctx, tree):
     for pattern in ("pkg\\*.py", "./pkg/*.py", f"{tree.resolve()}/pkg/*.py"):
         assert found(t_glob({"pattern": pattern}, ctx)) == {"pkg/core.py"}
     assert t_glob({"pattern": "../*"}, ctx).startswith("ERROR: path escapes workspace")
+
+
+def test_git_bashs_way_to_write_a_windows_path(ctx, tree):
+    # The model reads it off `pwd` and hands it to read_file, which looked in C:\\c\\Users.
+    for said, meant in (
+        ("/c/Users/Ada/notes.txt", "C:/Users/Ada/notes.txt"),
+        ("/mnt/d/Work", "D:/Work"),
+        ("/c", "C:/"),
+        ("/code/app.py", "/code/app.py"),
+        ("notes/c/x.txt", "notes/c/x.txt"),
+        ("//nas/c/x.txt", "//nas/c/x.txt"),
+    ):
+        assert tools._from_git_bash(said) == meant
+    if sys.platform == "win32":
+        drive, _, rest = tree.resolve().as_posix().partition(":")
+        said = t_read_file({"path": f"/{drive.lower()}{rest}/pkg/core.py"}, ctx)
+        assert not said.startswith("ERROR"), said
 
 
 def test_nothing_here_but_something_below_says_how_to_find_it(ctx):
