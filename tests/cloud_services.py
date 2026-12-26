@@ -745,7 +745,11 @@ class CloudServices:
             def do_POST(self) -> None:
                 services._answer(self)
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        class Server(ThreadingHTTPServer):
+            def handle_error(self, *_args: Any) -> None:
+                pass  # a client that hung up, or a reply that was cut on purpose
+
+        self._server = Server(("127.0.0.1", port), Handler)
         self._server.daemon_threads = True
         self.port = self._server.server_address[1]
         self.url = f"http://127.0.0.1:{self.port}"

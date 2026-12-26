@@ -11,11 +11,13 @@ from __future__ import annotations
 import json
 
 import pytest
-from cloud_services import CLAUDE, GPT, CloudServices, call, fail, say, stop, think
+from cloud_services import CLAUDE, GPT, CloudServices, call, fail, redacted, say, stop, think
 
 from cagentic import anthropic_client
+from cagentic.engine import QueryEngine
 from cagentic.ollama_client import OllamaError
 from cagentic.openai_client import OpenAIError
+from cagentic.state import AppState
 
 READ_FILE = {
     "type": "function",
@@ -33,6 +35,31 @@ def cloud(monkeypatch):
     monkeypatch.setattr(anthropic_client, "_API_URL", "")  # the stand-in's; put back afterwards
     with CloudServices() as services:
         yield services
+
+
+@pytest.fixture
+def agent(cloud, tmp_path, monkeypatch):
+    """The whole agent on a model of either service, with its real tools and a file to read."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    (tmp_path / "a.txt").write_text("one", encoding="utf-8")
+
+    def make(model: str, **config: object) -> QueryEngine:
+        client = cloud.openai() if model in GPT else cloud.anthropic()
+        state = AppState(workspace=tmp_path, home=tmp_path)
+        engine = QueryEngine(client, state, model, config=config)
+        engine.learning = False
+        return engine
+
+    return make
+
+
+def ask(engine: QueryEngine, text: str = "What is in a.txt?") -> dict[str, str]:
+    """The thinking and the answer that a person sees, and why there is none."""
+    seen = {"thinking": "", "delta": "", "error": ""}
+    for event in engine.submit_message(text):
+        if event.kind in seen:
+            seen[event.kind] += event.data["text"]
+    return seen
 
 
 class Chat:
@@ -202,3 +229,173 @@ def test_a_refusal_that_is_about_something_else_is_not_retried_for_ever(cloud):
     with pytest.raises(OllamaError, match="temperature is not the problem"):
         client.chat("gpt-6.2-sol", [{"role": "user", "content": "Hi"}], None, OPTIONS)
     assert len(cloud.asked) == 1
+
+
+# -- thinking, and how hard -----------------------------------------------------------------------
+
+
+def kinds(message: dict) -> list[str]:
+    return [block["type"] for block in message["content"]]
+
+
+@pytest.mark.parametrize("model", CLAUDE)
+def test_claude_shows_what_it_thinks(cloud, agent, model):
+    # The newer models think with every message and hide it unless they are asked: the reply just
+    # took long. The older ones didn't think at all.
+    cloud.replies = [list(reply) for reply in ROUND_TRIP]
+    seen = ask(agent(model))
+    assert seen["thinking"] == "I should read it.It says one."
+    assert seen["delta"] == "Let me look. It says one."
+    assert cloud.refusals == []
+
+
+@pytest.mark.parametrize("model", CLAUDE)
+def test_claude_goes_on_with_its_own_thoughts(cloud, agent, model):
+    # Without them it starts to think anew after every tool call.
+    engine = agent(model)
+    cloud.replies = [
+        [
+            redacted(),
+            think("I should read it."),
+            say("Let me look. "),
+            call("read_file", path="a.txt"),
+        ],
+        [think("One."), say("It says one.")],
+        [say("Bye.")],
+    ]
+    ask(engine)
+    ask(engine, "Thanks")
+    assert cloud.refusals == []
+    step = ["redacted_thinking", "thinking", "text", "tool_use"]
+    messages = cloud.asked[-1]["messages"]
+    assert [kinds(m) for m in messages] == [
+        ["text"],
+        step,
+        ["tool_result"],
+        ["thinking", "text"],
+        ["text"],
+    ]
+    # They are sealed for Anthropic: no chat holds them, nor a file on the disk.
+    assert "signature" not in json.dumps(engine.messages)
+
+
+def test_a_chat_goes_on_whatever_is_changed_in_it(cloud, agent):
+    # Reasoning is only good behind the very words it followed. The newest models refuse the whole
+    # request when anything before it is different, and would with every later message.
+    engine = agent("claude-opus-5-6")
+    cloud.otherwise = lambda body: (
+        [think("It says one."), say("It says one.")]
+        if kinds(body["messages"][-1]) == ["tool_result"]
+        else [think("Hm."), say("Let me look. "), call("read_file", path="a.txt")]
+    )
+    ask(engine)
+    assert ask(engine)["delta"].endswith("It says one.")
+    thoughts = lambda: sum(kinds(m).count("thinking") for m in cloud.asked[-1]["messages"])  # noqa: E731
+    assert thoughts() == 3
+
+    engine.messages[0]["content"] += "\nAnswer in English."  # an instruction
+    ask(engine)
+    assert thoughts() == 1  # what it thought since
+    engine.state.update(tool_groups={"files"})  # the tools
+    ask(engine)
+    assert thoughts() == 1
+    del engine.messages[1:5]  # an old question
+    ask(engine)
+    assert thoughts() == 1
+    engine.state.update(effort="high")  # how hard it thinks is no part of the chat
+    ask(engine)
+    assert thoughts() == 3
+    assert cloud.refusals == []
+
+
+def test_thoughts_the_service_cannot_read_any_more_are_left_out(cloud, agent):
+    engine = agent("claude-opus-5-6")
+    cloud.replies = [list(reply) for reply in ROUND_TRIP]
+    ask(engine)
+    for blocks in engine.client._replies.values():
+        for block in blocks:
+            if block["type"] == "thinking":
+                block["thinking"] = "Something else."
+    assert ask(engine, "Thanks")["delta"] == "Hello."
+    assert len(cloud.refusals) == 1
+
+
+SWITCH_OFF = {
+    "claude-sonnet-5-5": {"type": "between_tools"},
+    "claude-haiku-5-5": {"type": "disabled"},
+    "claude-opus-5": {"type": "disabled"},
+    "claude-sonnet-5": {"type": "disabled"},
+}
+
+
+@pytest.mark.parametrize("model", CLAUDE)
+def test_thinking_off_means_off_or_as_short_as_the_model_can(cloud, agent, model):
+    engine = agent(model, ollama={"think": False})
+    seen = ask(engine, "Hi")
+    assert (seen["delta"], cloud.refusals) == ("Hello.", [])
+    body = cloud.asked[-1]
+    if model in SWITCH_OFF:
+        assert body["thinking"] == SWITCH_OFF[model]
+    elif CLAUDE[model].on:  # it always thinks
+        assert body["output_config"] == {"effort": "low"}
+    else:
+        assert "thinking" not in body
+        assert body.get("temperature") == (0.4 if CLAUDE[model].sampling else None)
+
+
+@pytest.mark.parametrize("level", ["low", "medium", "high"])
+def test_the_effort_dial_reaches_the_model(cloud, agent, level):
+    for model in ("claude-opus-5-6", "gpt-6.2-sol"):
+        engine = agent(model)
+        engine.state.update(effort=level)
+        ask(engine, "Hi")
+    claude, gpt = cloud.asked
+    assert claude["output_config"] == {"effort": level}
+    assert gpt["reasoning"]["effort"] == level
+    assert cloud.refusals == []
+
+
+def test_a_gpt_that_cannot_stop_thinking_keeps_it_short(cloud, agent):
+    for model, effort, refusals in (("gpt-6.1-terra", "none", 0), ("gpt-6.2-sol", "low", 1)):
+        engine = agent(model, ollama={"think": False})
+        assert ask(engine, "Hi")["delta"] == "Hello."
+        assert ask(engine, "Hi again")["delta"] == "Hello."
+        assert cloud.asked[-1]["reasoning"]["effort"] == effort
+        assert len(cloud.refusals) == refusals  # it is told once
+
+
+@pytest.mark.parametrize("model", [*GPT, *CLAUDE])
+def test_the_name_of_a_chat_is_not_thought_about(cloud, model):
+    client = cloud.openai() if model in GPT else cloud.anthropic()
+    assert client.short_answer(model, "Name this chat.") == "Hello."
+    body = cloud.asked[-1]
+    if effort := (body.get("output_config") or body.get("reasoning") or {}).get("effort"):
+        assert effort in ("none", "low")
+    assert body.get("thinking", {}).get("type") != "enabled"
+
+
+def test_a_model_with_a_shorter_limit_is_asked_for_less(cloud, agent, monkeypatch):
+    from cloud_services import _Claude
+
+    monkeypatch.setitem(CLAUDE, "claude-small", _Claude("adaptive", output=8192))
+    engine = agent("claude-small")
+    assert ask(engine, "Hi")["delta"] == "Hello."
+    assert ask(engine, "Hi again")["delta"] == "Hello."
+    assert cloud.asked[-1]["max_tokens"] == 8192
+    assert len(cloud.refusals) == 1
+
+
+def test_a_model_that_takes_neither_effort_nor_thinking_still_answers(cloud, agent, monkeypatch):
+    from cloud_services import _Claude
+
+    monkeypatch.setitem(CLAUDE, "claude-plain", _Claude("", on=False, efforts=()))
+    engine = agent("claude-plain")
+    assert ask(engine, "Hi")["delta"] == "Hello."
+    refused = len(cloud.refusals)
+    assert ask(engine, "Hi again")["delta"] == "Hello."
+    assert len(cloud.refusals) == refused
+
+
+def test_passages_around_a_thought_do_not_run_into_each_other(cloud, agent):
+    cloud.replies = [[say("First."), think("And then?"), say("Second.")]]
+    assert ask(agent("claude-opus-5-6"), "Hi")["delta"] == "First.\n\nSecond."

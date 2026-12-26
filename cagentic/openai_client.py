@@ -106,7 +106,7 @@ class _Said(NamedTuple):
     param: str = ""  # the field of the request it is about
 
 
-def _read_error(body: str) -> _Said:
+def read_error(body: str) -> _Said:
     try:
         data = json.loads(body)
     except ValueError:
@@ -122,7 +122,7 @@ def _read_error(body: str) -> _Said:
     details, more = error.get("details"), error.get("metadata")
     if isinstance(more, dict) and isinstance(more.get("raw"), str) and more["raw"].strip():
         # OpenRouter writes "Provider returned error" and puts what the provider said beside it.
-        inner = _read_error(more["raw"])
+        inner = read_error(more["raw"])
         if inner.text:
             return inner
     names = [error.get("type"), error.get("code"), error.get("status")]
@@ -171,7 +171,7 @@ def explain_refusal(
     The chat used to show the library's own words: "OpenAI streaming error: 401 Client Error:
     Unauthorized for url: https://api.openai.com/v1/chat/completions".
     """
-    said = _read_error(body)
+    said = read_error(body)
     about = f"{said.names} {said.text}".lower()
 
     def has(phrases: tuple[str, ...]) -> bool:
@@ -276,7 +276,7 @@ def refusal(
     headers: Any = None,
 ) -> CloudError:
     """The error to raise for an answer that isn't a good one."""
-    wait = asked_to_wait(headers, _read_error(body).text)
+    wait = asked_to_wait(headers, read_error(body).text)
     words, retry = explain_refusal(service, status, body, model, wait)
     told = {"true": True, "false": False}.get((headers or {}).get("x-should-retry") or "")
     error = kind(words, retry=retry if told is None else told)
@@ -401,7 +401,7 @@ def _without(body: dict, names: Iterable[str]) -> dict:
     return body
 
 
-def _name_of(before: str, message: dict) -> str:
+def name_of(before: str, message: dict) -> str:
     """A name for a chat up to and including *message*: the same words, the same name.
 
     Of a reply only its words and the ids of its calls count. The engine tidies the rest.
@@ -421,7 +421,7 @@ class _Asked(NamedTuple):
     response: requests.Response
     responses: bool  # whether it went to /responses
     streamed: bool
-    name: str  # of the chat so far, see `_name_of`
+    name: str  # of the chat so far, see `name_of`
 
 
 class OpenAIClient:
@@ -431,6 +431,8 @@ class OpenAIClient:
     not one of them could be used here; everybody else copied `/chat/completions`. OpenAI is asked
     at the first and others at the second, and whoever refuses that and names the other gets it.
     """
+
+    takes_effort = True  # "effort" and "think" among the options of a request
 
     def __init__(
         self,
@@ -505,10 +507,14 @@ class OpenAIClient:
             except requests.RequestException as e:
                 words, retry = explain_no_answer(self._service, e)
                 raise OpenAIError(words, retry=retry) from e
-            said = _read_error(text)
+            said = read_error(text)
             if not moved and self._belongs_elsewhere(responses, status, said, model):
                 self._at_responses[model] = not responses
                 moved = True
+                continue
+            effort = (body.get("reasoning") or {}).get("effort")
+            if effort == "none" and status == 400 and "'none'" in said.text:
+                self._refused.setdefault(model, set()).add("none")
                 continue
             if status in (400, 422) and (spare := _spare(body, said)):
                 self._refused.setdefault(model, set()).add(spare)
@@ -670,16 +676,27 @@ class OpenAIClient:
             functions = [t.get("function") or {} for t in tools]
             body["tools"] = [{"type": "function", "strict": False, **fn} for fn in functions]
         if not model.startswith(_NOT_REASONING):
-            body["reasoning"] = {"summary": "auto"}
+            body["reasoning"] = {"summary": "auto", **self._effort(model, options or {})}
         elif options and "temperature" in options:
             body["temperature"] = options["temperature"]
         name = json.dumps([model, body.get("instructions"), body.get("tools")])
         items: list[dict] = []
         for m in norm:
-            name = _name_of(name, m)
+            name = name_of(name, m)
             items += (m["role"] == "assistant" and self._replies.get(name)) or self._items(m)
         body["input"] = items
         return body, name
+
+    def _effort(self, model: str, options: dict) -> dict[str, str]:
+        """The effort dial, and "Think before answering" when that is off. Nothing for a caller
+        that says neither."""
+        effort = options.get("effort")
+        if options.get("think") is False:
+            if "none" not in self._refused.get(model, ()):
+                effort = "none"
+            elif effort != "high":
+                effort = "low"  # some can't be kept from thinking, only made to be short about it
+        return {"effort": effort} if effort else {}
 
     @staticmethod
     def _items(m: dict) -> list[dict]:
@@ -705,7 +722,7 @@ class OpenAIClient:
         if not any(item["type"] == "reasoning" for item in kept):
             return  # nothing in it that the chat doesn't have
         with self._keeping:
-            self._replies[_name_of(name, message)] = kept
+            self._replies[name_of(name, message)] = kept
             while len(self._replies) > _REPLIES_KEPT:
                 del self._replies[next(iter(self._replies))]
 
@@ -721,6 +738,13 @@ class OpenAIClient:
         options: dict | None = None,
     ) -> dict:
         return self._whole(self._ask(model, messages, tools, options, stream=False), model)
+
+    def short_answer(self, model: str, prompt: str, limit: int = 32) -> str:
+        """A few words for the app itself, such as a chat's name, without paying for thoughts about
+        it. *limit* is for local models: here what little it does think would count towards it."""
+        ask = [{"role": "user", "content": prompt}]
+        options = {"temperature": 0.2, "effort": "low", "think": False}
+        return self.chat(model, ask, None, options).get("content") or ""
 
     def _whole(self, asked: _Asked, model: str) -> dict:
         try:

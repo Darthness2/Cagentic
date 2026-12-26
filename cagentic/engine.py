@@ -2885,7 +2885,13 @@ class QueryEngine:
     def _reply_options(self) -> dict:
         """Sampling for a reply. Read from the config each time, so a change in Settings
         reaches the next reply, sub-agents included. Cloud clients take what they know."""
-        return {**tuning.sample_options(self.config), "temperature": self.temperature}
+        options = {**tuning.sample_options(self.config), "temperature": self.temperature}
+        if getattr(self.client, "takes_effort", False):
+            # What these models have of their own. The dial was only told to them in words, and
+            # the switch in Settings did nothing.
+            options["effort"] = self.state.effort or "medium"
+            options["think"] = tuning.read(self.config, "think")
+        return options
 
     def _request_messages(self) -> list[dict]:
         messages = normalize_messages_for_api(self.messages)
@@ -2959,11 +2965,13 @@ class QueryEngine:
 
         def work() -> None:
             try:
-                # Only the Ollama client takes `think`. A reasoning model would otherwise spend
-                # its whole answer thinking about the summary.
+                # A reasoning model would otherwise spend its whole answer thinking about the
+                # summary.
                 if "think" in inspect.signature(self.client.chat).parameters:
                     extra["think"] = False
                     options["num_predict"] = 700
+                elif getattr(self.client, "takes_effort", False):
+                    options.update(think=False, effort="low")
                 with hang_up.on(self._call):
                     reply = self.client.chat(
                         model=self.model, messages=ask, tools=None, options=options, **extra
