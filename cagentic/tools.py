@@ -5962,6 +5962,7 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
         "directory",
         "dir",
         "folder",
+        "endpoint",
     ),
     "paths": ("files", "file_paths", "path", "file"),
     "content": ("text", "contents", "file_content", "file_text"),
@@ -6096,7 +6097,8 @@ def _tidy(args: dict, schema: dict) -> dict:
     for right, wrong in _ARGUMENT_ALIASES.items():
         if right in takes and tidy.get(right) is None:
             sent = next((w for w in wrong if w not in takes and tidy.get(w) is not None), None)
-            if sent:
+            # A text is no object, but one field of it: github_api takes what stands beside `body`.
+            if sent and _can_be(tidy[sent], takes[right]):
                 tidy[right] = tidy.pop(sent)
     for key, spec in takes.items():
         if key not in tidy:
@@ -6109,6 +6111,11 @@ def _tidy(args: dict, schema: dict) -> dict:
         elif key == "paths" and isinstance(tidy[key], list):
             tidy[key] = [_plain_path(p) if isinstance(p, str) else p for p in tidy[key]]
     return tidy
+
+
+def _can_be(value: Any, spec: dict) -> bool:
+    """False for a plain text where an object is asked for."""
+    return spec.get("type") != "object" or isinstance(_as_type(value, spec), dict)
 
 
 def _as_type(value: Any, spec: dict) -> Any:

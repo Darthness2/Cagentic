@@ -340,6 +340,53 @@ def test_the_card_says_what_a_yes_does(method, path, body, words):
     assert permissions.describe_request("github_api", asked) == words
 
 
+@pytest.mark.parametrize(
+    ("sent", "words", "wire"),
+    [
+        # The text of a comment is a "body" as well, inside the body.
+        (
+            {"path": "/repos/octo/tool/issues/12/comments", "method": "POST", "body": "Fixed"},
+            "Comment on #12 in octo/tool\nbody: Fixed",
+            {"body": "Fixed"},
+        ),
+        # Beside the body instead of in it. It was left aside, and a yes changed nothing.
+        (
+            {"path": "/repos/octo/tool", "method": "PATCH", "description": "Better"},
+            "Change the settings of octo/tool\ndescription: Better",
+            {"description": "Better"},
+        ),
+        (
+            {"endpoint": "/repos/octo/tool/issues/12", "method": "PATCH", "state": "closed"},
+            "Close #12 in octo/tool\nstate: closed",
+            {"state": "closed"},
+        ),
+    ],
+)
+def test_what_is_meant_for_github_reaches_it(sent, words, wire, tmp_path):
+    fixed = tools.tidy_arguments("github_api", sent)
+    ctx = tools.ToolContext(tmp_path, github_token="good")
+    assert tools.call_problem("github_api", fixed, ctx) == ""
+    assert permissions.describe_request("github_api", fixed) == words
+    with patch.object(github, "_ask", side_effect=github.ToolError("sent")) as ask:
+        tools.dispatch("github_api", fixed, ctx)
+    assert ask.call_args.kwargs["json"] == wire
+
+
+def test_nobody_is_asked_about_a_call_that_github_would_refuse(tmp_path):
+    ctx = tools.ToolContext(tmp_path, github_token="good")
+    for args, said in (
+        ({"method": "POST", "body": {"title": "T"}}, "missing argument 'path'"),
+        ({"method": "FETCH", "path": "/repos/octo/tool"}, "unsupported method: FETCH"),
+        (
+            {"method": "POST", "path": "/repos/octo/tool/issues", "body": "It crashes"},
+            'body has to be an object, like {"title": "…"}',
+        ),
+    ):
+        problem = tools.call_problem("github_api", args, ctx)
+        assert problem.startswith("ERROR: ") and said in problem, problem
+        assert tools.dispatch("github_api", args, ctx) == problem
+
+
 def test_the_card_and_the_rules_know_which_repository_is_meant(clone, tmp_path):
     """A call that leaves the repository out goes to the folder's own, and one that writes it as an
     address goes there too. A deny rule for it covered neither."""

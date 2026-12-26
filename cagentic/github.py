@@ -670,7 +670,24 @@ def _call(args: dict) -> tuple[str, str, Any]:
         path = f"/repos/{page[1]}{(page[2] or '').replace('/pull/', '/pulls/')}"
     if not path.lower().startswith("http"):
         path = "/" + path.lstrip("/")
+    if isinstance(body, str) and re.search(r"/comments(?:/\d+)?$", path):
+        body = {"body": body}  # the text of a comment is called that as well
+    beside = {k: v for k, v in args.items() if k not in ("method", "path", "body")}
+    if beside and (body is None or isinstance(body, dict)):
+        # "state": "closed" next to the path. It was left aside, and a yes closed nothing.
+        body = {**beside, **(body or {})}
     return method, path, body
+
+
+def _not_a_call(method: str, path: str, body: Any) -> str:
+    """What is wrong with a raw call before GitHub hears of it, or ""."""
+    if method not in ("GET", "POST", "PATCH", "PUT", "DELETE"):
+        return f"ERROR: unsupported method: {method}"
+    if path == "/":
+        return "ERROR: missing argument 'path', for example /repos/owner/name/labels"
+    if isinstance(body, str):
+        return 'ERROR: body has to be an object, like {"title": "…"}, with what this call takes'
+    return ""
 
 
 def _brief(value: Any) -> Any:
@@ -693,10 +710,8 @@ def _brief(value: Any) -> Any:
 def t_github_api(args: dict, ctx: ToolContext) -> str:
     """Raw GitHub API call — escape hatch."""
     method, path, body = _call(args)
-    if method not in ("GET", "POST", "PATCH", "PUT", "DELETE"):
-        return f"ERROR: unsupported method: {method}"
-    if path == "/":
-        return "ERROR: missing argument 'path', for example /repos/owner/name/labels"
+    if wrong := _not_a_call(method, path, body):
+        return wrong
     if method != "GET":
         if not ctx.confirm("GitHub API write", f"{method} {path}"):
             return "ERROR: user denied"
@@ -727,8 +742,10 @@ def problem(name: str, args: dict, ctx: ToolContext) -> str:
     try:
         if name == "gh_create_issue":
             repository(args, ctx)
-        elif _call(args)[0] == "GET":
-            return ""
+        else:
+            call = _call(args)
+            if (wrong := _not_a_call(*call)) or call[0] == "GET":
+                return wrong
     except ToolError as exc:
         return f"ERROR: {exc}"
     return _need_token(ctx) or ""
