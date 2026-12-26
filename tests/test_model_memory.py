@@ -113,6 +113,123 @@ def test_a_load_is_reported_while_it_runs_and_when_it_is_in() -> None:
     _until(lambda: _states(memory) == {})
 
 
+def _beside_a_reply(monkeypatch, vram: int) -> tuple[FakeOllama, set[str], ModelMemory]:
+    """A reply is being written by a model of 6 GB, on a graphics card of *vram*."""
+    monkeypatch.setattr(
+        hardware, "detect", lambda: hardware.Hardware(ram=64 * GB, vram=vram * GB, gpu="A card")
+    )
+    fake, busy = FakeOllama(), {"first"}
+    fake.files = [{"name": "second", "size": 5 * GB}]
+    fake.inside["first"] = {"name": "first", "size": 6 * GB, "size_vram": 6 * GB}
+    return fake, busy, ModelMemory(lambda: fake, answering=busy.__contains__)
+
+
+def _why(memory: ModelMemory, model: str) -> str:
+    rows = {m["name"]: m for m in memory.status()["models"]}
+    return rows[model]["waits_for"] if model in rows else "no row"
+
+
+def test_a_model_that_is_to_go_after_the_reply_is_loaded_until_then() -> None:
+    # "Unload right away" with two chats at once: the end of the first reply is where the model was
+    # to go, and "Unloading…" stood over it for as long as it wrote the second one.
+    fake, busy = FakeOllama(), {"big"}
+    fake.inside["big"] = {"name": "big", "size": 100, "size_vram": 75}
+    memory = ModelMemory(lambda: fake, answering=busy.__contains__)
+    memory.unload("big", asked_for=False)
+    time.sleep(0.05)
+    assert _states(memory) == {"big": "loaded"}
+    # Or the page, which looks again when the time is up, showed it as loaded for 20 s more.
+    assert memory.status()["models"][0]["expires_in"] == 1
+    memory.unload("big")  # and now somebody asks for it: then that is what it says
+    assert _states(memory) == {"big": "unloading"} and fake.unloads == []
+    busy.clear()
+    _until(lambda: _states(memory) == {})
+    assert fake.unloads == ["big"]
+
+
+def test_a_load_does_not_push_out_the_model_of_a_reply(monkeypatch) -> None:
+    # A model chosen in a second chat while the first one was answered. Ollama has such a load wait
+    # for the request under way and says nothing: "Loading 3m". Then it freed the first model
+    # between two steps of its reply, which had it loaded all over again for the next one.
+    fake, busy, memory = _beside_a_reply(monkeypatch, vram=8)
+    memory.load("second")
+    _until(lambda: _why(memory, "second") == "reply")
+    time.sleep(0.1)
+    assert fake.asked == []
+    busy.clear()
+    _until(lambda: _states(memory).get("second") == "loaded")
+
+
+def test_a_load_waits_for_nothing_where_both_models_fit(monkeypatch) -> None:
+    fake, _busy, memory = _beside_a_reply(monkeypatch, vram=24)
+    memory.load("second")
+    _until(lambda: _states(memory).get("second") == "loaded")
+
+
+def test_a_load_that_waits_for_a_reply_can_be_cancelled(monkeypatch) -> None:
+    fake, _busy, memory = _beside_a_reply(monkeypatch, vram=8)
+    memory.load("second")
+    _until(lambda: _why(memory, "second") == "reply")
+    memory.unload("second")
+    _until(lambda: not _loading_threads())
+    assert fake.asked == [] and _states(memory) == {"first": "loaded"}
+
+
+def test_a_load_goes_after_one_that_a_message_waits_for(monkeypatch) -> None:
+    fake, busy, memory = _beside_a_reply(monkeypatch, vram=8)
+    fake.inside.clear()
+    fake.gate.clear()
+    memory.load("first")  # for the message
+    _until(lambda: fake.asked == ["first"])
+    memory.load("second")
+    _until(lambda: _why(memory, "second") == "load")
+    fake.gate.set()
+    _until(lambda: _why(memory, "second") == "reply")
+    assert fake.asked == ["first"]
+    busy.clear()
+    _until(lambda: _states(memory).get("second") == "loaded")
+
+
+def test_a_load_that_looked_as_the_first_one_ended_still_waits(monkeypatch) -> None:
+    # Neither in the list that Ollama had just given nor among the loads any more: the second load
+    # went ahead, and the first model was pushed out before it had answered. With the real one in
+    # the first try (Dec 2026).
+    fake, _busy, memory = _beside_a_reply(monkeypatch, vram=8)
+    fake.inside.clear()
+    fake.gate.clear()
+    memory.load("first")
+    _until(lambda: fake.asked == ["first"])
+    look, waited = memory._ollama.look, []
+
+    def late(*a, **kw):
+        answer = look(*a, **kw)
+        if threading.current_thread().name == "cagentic-model-load" and not kw and not waited:
+            waited.append(True)
+            fake.gate.set()
+            _until(lambda: memory.turn_of("first") is None)
+        return answer
+
+    monkeypatch.setattr(memory._ollama, "look", late)
+    memory.load("second")
+    _until(lambda: _why(memory, "second") == "reply")
+    assert waited and fake.asked == ["first"]
+    memory.unload("second")
+
+
+def test_two_loads_that_messages_wait_for_do_not_wait_for_each_other(monkeypatch) -> None:
+    fake, busy, memory = _beside_a_reply(monkeypatch, vram=8)
+    fake.inside.clear()
+    busy.add("second")
+    fake.gate.clear()
+    memory.load("first")
+    memory.load("second")
+    _until(lambda: _why(memory, "second") == "load")
+    fake.gate.set()
+    _until(lambda: _states(memory).get("first") == "loaded")
+    busy.discard("first")
+    _until(lambda: _states(memory).get("second") == "loaded")
+
+
 def test_cancel_ends_a_load_at_once() -> None:
     # It used to be only noted: Ollama went on loading for minutes, and nothing else could load.
     fake = FakeOllama()

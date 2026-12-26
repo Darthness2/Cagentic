@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from cagentic import desktop, hang_up, learn, ollama_client, sessions, storage
+from cagentic import desktop, hang_up, hardware, learn, ollama_client, sessions, storage
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.engine import STOPPED
@@ -1175,6 +1175,60 @@ def test_stop_in_a_chat_that_waits_leaves_the_other_reply_alone(gw, ollama) -> N
     ollama.can_answer.set()
     assert first.ends_within(5)
     assert first.text("delta") == "Hello there."
+
+
+def test_a_model_given_up_in_the_line_is_not_loaded(gw, ollama, monkeypatch) -> None:
+    # The first words typed have the model brought in, and with another chat being answered that
+    # waits. For somebody who then chose another one it was loaded all the same as soon as that reply
+    # was over, and the message waited behind it: minutes, with a big one.
+    monkeypatch.setattr(hardware, "detect", lambda: hardware.Hardware(ram=2 * hardware.GB))
+    ollama.models["third"] = ollama.models["small"]
+    ollama.can_answer.clear()
+    first = Turn(gw, "What is in here?")
+    _until(lambda: ollama.loads == ["big"])
+    gw.new_chat()
+    assert "error" not in gw.set_model("small")
+    gw.load_model("small")
+    second = Turn(gw, "What is a comet made of?")
+    _until(second.told)
+    assert [m["name"] for m in gw.memory_status()["models"]] == ["big", "small"]
+
+    assert "error" not in gw.set_model("third")
+    _until(lambda: [m["name"] for m in gw.memory_status()["models"]] == ["big"])
+    ollama.can_answer.set()
+
+    assert first.ends_within(5) and second.ends_within(5)
+    assert ollama.loads == ["big", "third"]
+    assert second.text("delta") == "Hello there."
+
+
+@pytest.mark.parametrize("instead", ["", "small"], ids=["Stop", "another model"])
+def test_a_load_that_two_chats_wait_for_goes_on_for_the_other(
+    gw, ollama, monkeypatch, instead
+) -> None:
+    # Stop in the chat whose message had begun it, or another model chosen there, ended the load for
+    # the second chat too: "Loading Big was cancelled, so there is no answer."
+    monkeypatch.setattr(hardware, "detect", lambda: hardware.Hardware(ram=2 * hardware.GB))
+    ollama.can_load.clear()
+    first = Turn(gw, "Is a heat pump loud?")
+    _until(lambda: ("loading", "") in first.told())
+    chat = gw._open
+    second = _elsewhere(gw, "What is a comet made of?")
+    _until(lambda: ("loading", "") in second.told())
+    if instead:
+        gw.load_chat(chat.id)
+        assert "error" not in gw.set_model(instead)
+        _until(lambda: first.told()[-1] == ("loading", "load"))
+    else:
+        gw.abort_generation(chat.id)
+        assert first.ends_within(3)
+    time.sleep(0.5)
+
+    ollama.can_load.set()
+
+    assert second.ends_within(5) and first.ends_within(5)
+    assert second.text("delta") == "Hello there.", second.text("error")
+    assert ollama.loads == (["big", "small"] if instead else ["big"])
 
 
 def test_two_chats_do_not_push_out_each_others_model(gw, ollama) -> None:

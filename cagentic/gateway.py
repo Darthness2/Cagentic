@@ -2344,10 +2344,11 @@ class Gateway:
         """Is somebody waiting for a reply, in whichever chat?"""
         return any(chat.lock.locked() for chat in self._all_chats())
 
-    def _at_work(self, spec: str) -> bool:
-        """Is this very model needed right now, for a reply or for an errand?"""
+    def _at_work(self, spec: str, but: _Chat | None = None) -> bool:
+        """Is this very model needed right now, for a reply (*but* the one in that chat) or for an
+        errand?"""
         # The one the reply began with; another can have been chosen for the next message.
-        chats = [c for c in self._all_chats() if c.emit is not None]
+        chats = [c for c in self._all_chats() if c.emit is not None and c is not but]
         needed = [self._spec_of(c.engine) for c in chats if not (c.rests or c.behind)]
         needed += [errand.model for errand in list(self._errands) if not errand.ended]
         return any(self._model_id(model) in self._ids(spec) for model in needed if model)
@@ -6173,7 +6174,7 @@ class Gateway:
                     # Also one that the choice before this had begun: nobody waits for it any
                     # more, and the new model would stand in line behind it.
                     if began or waiting:
-                        self._stop_loading(spec)
+                        self._stop_loading(spec, chat)
                     spec, waiting, began = chosen, "", ""
                     if not spec:
                         raise _NoReply(NO_MODEL)
@@ -6217,7 +6218,7 @@ class Gateway:
             if chat is not None:
                 chat.waiting = False
             if call.ended and began:
-                self._stop_loading(began)
+                self._stop_loading(began, chat)
         if call.ended:
             return 0
         if began and not local_models.is_big(spec):
@@ -6265,8 +6266,13 @@ class Gateway:
         waited = False
         try:
             while not call.ended:
+                before = self._spec_of(chat.engine)
                 with self._model_lock:  # as in `_bring_in_model`: one that needs no waiting, maybe
                     self._use_chosen_model(chat)
+                if before != self._spec_of(chat.engine):
+                    self._stop_loading(
+                        before, chat
+                    )  # begun as somebody typed, and it waits as well
                 ahead = self._ahead_of(chat)
                 if ahead is None:
                     break
@@ -6336,9 +6342,12 @@ class Gateway:
     def _memory_of(self, spec: str) -> Any:
         return self.big_memory if local_models.is_big(spec) else self.model_memory
 
-    def _stop_loading(self, spec: str) -> None:
+    def _stop_loading(self, spec: str, chat: _Chat | None) -> None:
+        """*chat* has no use any more for a model that is on its way in, maybe another one has."""
         try:
-            self._memory_of(spec).unload(_parse_model(spec)[1])
+            memory, name = self._memory_of(spec), _parse_model(spec)[1]
+            if memory.turn_of(name) is not None and not self._at_work(spec, but=chat):
+                memory.unload(name)
         except Exception:
             _log.warning("could not stop loading %s", spec, exc_info=True)
 

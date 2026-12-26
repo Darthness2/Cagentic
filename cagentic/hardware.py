@@ -32,6 +32,7 @@ import subprocess
 import sys
 import threading
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -420,6 +421,20 @@ def in_graphics_memory(hw: Hardware, size: int, *, longest: int = 0, **model: An
     context = model.pop("context", DEFAULT_CONTEXT)
     need = needed(size, context=min(context, longest or context), **model)
     return size > 0 and need <= _rooms(hw)[0]
+
+
+def has_room_beside(
+    hw: Hardware, size: int, loaded: Iterable[tuple[int, int]], **model: Any
+) -> bool:
+    """Whether Ollama will hold a model beside the *loaded* ones: (bytes, those on the card) each.
+
+    It does when all of it fits where they are, and has one of them make room otherwise. No, when
+    the computer or the size couldn't be read.
+    """
+    card, together = _rooms(hw)
+    taken = sum(on_card if card else total for total, on_card in loaded)
+    room = 0.0 if hw.unread else (card or together) - taken
+    return 0 < size and needed(size, **model) <= room
 
 
 def verdict(
