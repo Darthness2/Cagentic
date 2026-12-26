@@ -705,6 +705,19 @@ def test_the_dot_stays_at_the_end_of_the_text_in_a_chat_that_has_scrolled(app, p
     finish(page)
 
 
+def test_the_line_under_the_header_goes_with_the_chat_it_belongs_to(page) -> None:
+    """With Windows' animations off, a chat that is emptied is at its top without having scrolled
+    there: the first screen kept the line that says there is more above."""
+    page.emulate_media(reduced_motion="reduce")
+    line = "() => document.querySelector('#app').classList.contains('scrolled')"
+    many = [{"role": r, "content": f"{r} {i}"} for i in range(20) for r in ("user", "assistant")]
+    page.evaluate("many => { clearLog(); drawSaved(many); scrollDown(true); }", many)
+    until(lambda: page.evaluate(line))
+    page.evaluate("newChat()")
+    page.wait_for_selector(".j-empty")
+    until(lambda: not page.evaluate(line))
+
+
 def test_sending_in_a_long_chat_does_not_race_through_it(page) -> None:
     """The rows at the top go once there are more than 320. The place in the chat was noted after
     that, and the height of what had gone was taken off once more: with every message sent, the

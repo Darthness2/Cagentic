@@ -372,12 +372,16 @@ def test_the_page_works_as_narrow_as_chromes_side_panel(page):
     send(pg, "hi")
     pg.wait_for_selector(".msg-row.assistant [data-act=regen]")
 
-    def inside(inner, outer) -> bool:
-        a, b = inner.bounding_box(), outer.bounding_box()
-        across = b["x"] <= a["x"] and a["x"] + a["width"] <= b["x"] + b["width"]
-        return across and b["y"] <= a["y"] and a["y"] + a["height"] <= b["y"] + b["height"]
+    def inside(inner, around: str) -> bool:
+        # Both in one look: a window grows a little while it opens.
+        return inner.evaluate(
+            "(n, around) => { const a = n.getBoundingClientRect(),"
+            " b = n.closest(around).getBoundingClientRect(); return a.width > 0 && b.left <= a.left"
+            " && a.right <= b.right && b.top <= a.top && a.bottom <= b.bottom; }",
+            around,
+        )
 
-    assert inside(pg.locator("#headerMenuBtn"), pg.locator(".hud-header"))
+    assert inside(pg.locator("#headerMenuBtn"), ".hud-header")
     name = pg.locator("#msName")
     assert name.evaluate("n => n.scrollWidth <= n.clientWidth"), "there is room for the whole name"
     pg.locator(".msg-row.user [data-act=edit]").click()
@@ -387,7 +391,7 @@ def test_the_page_works_as_narrow_as_chromes_side_panel(page):
     pg.keyboard.press("Escape")
     pg.evaluate("() => openModels('installed')")
     for tab in pg.locator(".mb-tab").all():
-        assert inside(tab, pg.locator(".mb-tabs")), tab.text_content()
+        assert inside(tab, ".mb-tabs"), tab.text_content()
     assert errors == []
 
 

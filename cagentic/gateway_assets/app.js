@@ -590,7 +590,6 @@ log.addEventListener('scroll',()=>{
   if(top<_lastTop){ if(log.scrollHeight-top-log.clientHeight>1.5) _stick=false; }
   else if(top>_lastTop&&gapBelow()<=END_SLACK) _stick=true;
   _lastTop=top; syncJump();
-  $('#app').classList.toggle('scrolled',top>0);
 });
 // Before the scroll it causes: text arriving in between would take the step back.
 log.addEventListener('wheel',e=>{
@@ -607,6 +606,9 @@ log.addEventListener('click',e=>{
   else setTimeout(()=>{ if(gapBelow()<=END_SLACK) _stick=true; syncJump(); });
 },true);
 function syncJump(){
+  // The line under the header. Not every way back to the top is a scroll: emptied for a new chat, the
+  // log was at its top and the line stayed across the first screen.
+  $('#app').classList.toggle('scrolled',log.scrollTop>0);
   const btn=$('#jumpBtn'); if(!btn) return;
   // The first screen has no end to jump to; the button lay across its greeting.
   const away=(!_stick||_held)&&!$('#app').classList.contains('empty-chat')&&gapBelow()>END_SLACK, card=away&&openCard();
