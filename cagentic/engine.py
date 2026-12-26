@@ -402,7 +402,14 @@ def _text_calls(content: str, native: bool) -> tuple[list[tuple[str, dict]], str
 def _in_code(text: str, at: int) -> bool:
     """Whether this place in an answer is inside a code block or behind a backtick: markup
     there is being talked about."""
-    return text.count("```", 0, at) % 2 == 1 or text[at - 1 : at] == "`"
+    if text.count("```", 0, at) % 2 == 1:
+        return True
+    if text[at - 1 : at] != "`":
+        return False
+    # Not behind the backtick that ends the code: a call in a code block, with <|im_end|> right
+    # behind it, was neither run nor kept off the screen.
+    marks = re.findall("`+", text[text.rfind("\n", 0, at) + 1 : at])
+    return len(marks[-1]) < 3 and marks.count(marks[-1]) % 2 == 1
 
 
 def without_plans(text: str) -> str:
@@ -456,7 +463,7 @@ _JSON_BEGINS = tuple(
     for fence in ("", "```", "```json")
     for key in ("name", "tool", "function")
 )
-_JSON_LINE_RX = re.compile(r"^(?=[ \t]*[`{])", re.MULTILINE)
+_LONGEST_JSON = 60  # characters, with the spaces and line ends that may stand in it
 _MARKUP_RX = re.compile("|".join((*map(re.escape, _MARKS), _JSON_CALL)), re.IGNORECASE)
 _LONGEST_MARK = max(map(len, _MARKS))
 _CALL_BEGINS_WITHIN = 120  # characters behind such a mark, by which it says what it calls
@@ -544,9 +551,12 @@ class _Markup:
                     search = mark.end()  # it is being talked about
                     continue
                 self._looked = max(mark.end(), len(text) - len(closing))
-                if final and kind != "<plan>" and _text_calls(text[start:], self._native)[0]:
-                    self._at = len(text)  # only the end of it is missing
-                elif final:
+                if final:
+                    calls, words = _text_calls(_until_turn_mark(text[start:]), self._native)
+                    if calls and kind != "<plan>":
+                        # Only the end of it is missing, or it has none and more was said behind it.
+                        self._at = len(text)
+                        out += [("delta", words)] if words else []
                     show(len(text))
                 break
             end = found.end()
@@ -580,18 +590,22 @@ class _Markup:
             if not fence:
                 return 0 if text[stop:].strip(" \n`") else waits
             stop = fence.end()
-        if self._native and (text[stop:].strip() or not final):
-            return 0 if text[stop:].strip() else None  # with words behind it, it is an example
+        if self._native:
+            behind = _until_turn_mark(text[stop:]).strip().lower()
+            if behind and (final or not any(m.startswith(behind) for m in _MARKS)):
+                return 0  # with words behind it, it is an example
+            if not final:
+                return None
         return stop if _text_calls(text[start:stop], self._native)[0] else 0
 
 
 def _begun_mark(text: str, start: int, native: bool) -> int:
     """How much of the end of `text` could still turn into one of our marks."""
-    for line in _JSON_LINE_RX.finditer(text, max(start, len(text) - 60)):
-        at = line.start()
-        begun = "".join(text[at:].split()).lower()
-        if any(b.startswith(begun) for b in _JSON_BEGINS) and not (native and text[:at].strip()):
-            return len(text) - at
+    for at in range(max(start, len(text) - _LONGEST_JSON), len(text)):
+        if text[at] in "`{" and not (native and text[:at].strip()):
+            begun = "".join(text[at:].split()).lower()
+            if any(b.startswith(begun) for b in _JSON_BEGINS):
+                return len(text) - at
     for at in range(max(start, len(text) - _LONGEST_MARK), len(text)):
         if text[at] in "<[" and any(m.startswith(text[at:].lower()) for m in _MARKS):
             return len(text) - at

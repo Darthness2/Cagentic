@@ -7,10 +7,13 @@ had been done.
 
 from __future__ import annotations
 
+import random
+import re
+
 import pytest
 
 from cagentic import written_calls
-from cagentic.engine import _Markup, _text_calls
+from cagentic.engine import _Markup, _text_calls, _until_turn_mark
 from cagentic.gateway import Gateway
 
 NOTES = {"path": "notes.txt"}
@@ -147,6 +150,42 @@ def test_a_call_in_plain_json_is_not_typed_out_before_it_runs(fence) -> None:
     # An example is there from its first letters on, not when it is complete.
     markup = _Markup(native=False)
     assert "".join(p for _k, p in markup.feed('```json\n{\n  "name": "my-app",\n  "ver')) != ""
+
+
+def test_what_is_shown_is_what_is_kept_however_it_arrives() -> None:
+    """A call behind words in the same line, or behind a piece that was only a space, was typed out
+    first, and words behind "[TOOL_CALLS]…" were in the chat but never on the screen."""
+    dice = random.Random(7)
+    call = '{"name": "read_file", "arguments": {"path": "a.py"}}'
+    ways = [text for text, _args in WRITTEN.values()]
+    ways += [
+        call,
+        f"```json\n{call}\n```",
+        'Use `{"a": 1}`.',
+        "```py\nd = {1: 2}\n```",
+        "1 < 2 [x]",
+    ]
+    behind = (
+        "",
+        " Then I tell you.",
+        "\n\nThen this.",
+        "<|im_end|>",
+        "<|im_end|>\n<|im_start|>user\nhi",
+    )
+    for native in (True, False):
+        for before in ("", "Sure. ", "I look.\n\n", " ", "\n\n ", "First `x`.\n"):
+            for text in (before + way + after for way in ways for after in behind):
+                markup, out, at = _Markup(native), [], 0
+                while at < len(text) and not markup.over:
+                    size = dice.choice((1, 1, 2, 3, 5, 9, 30))
+                    out += markup.feed(text[at : at + size])
+                    at += size
+                live = "".join(piece for kind, piece in out if kind == "delta")
+                out += markup.feed("", final=True)
+                shown = "".join(piece for kind, piece in out if kind == "delta")
+                calls, kept = _text_calls(_until_turn_mark(text), native)
+                assert shown.split() == kept.split(), (native, text)
+                assert not calls or not {"a.py", "notes.txt"} & set(re.split(r"[^\w.]", live)), text
 
 
 def test_a_chat_opened_again_shows_the_step_and_not_the_marks() -> None:
