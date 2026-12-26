@@ -1557,9 +1557,15 @@ def _goal_items() -> _Items:
 
 
 def _event_items() -> _Items:
-    since = time.time() - 7 * 86400
+    since, copied = time.time() - 7 * 86400, _integrations.names()
     return [
-        (e["id"], e["title"], _event_line(e), float(e.get("end_at") or 0) > since)
+        (
+            e["id"],
+            e["title"],
+            _event_line(e, copied),
+            # A copy of another calendar's event can't be changed here, so it isn't what is meant.
+            float(e.get("end_at") or 0) > since and e.get("source") not in copied,
+        )
         for e in _personal_os.list_events(include_cancelled=True)
     ]
 
@@ -1568,12 +1574,27 @@ def _routine_items() -> _Items:
     return [(r["id"], r["name"], _routine_line(r), True) for r in _routines.list_routines()]
 
 
+def _calendar_items() -> _Items:
+    return [
+        (c["id"], c["name"], f"{c['name']} (from {c['endpoint']})", True)
+        for c in _integrations.list_connections()
+    ]
+
+
 _KINDS: dict[str, Callable[[], _Items]] = {
     "reminder": _reminder_items,
     "goal": _goal_items,
     "event": _event_items,
     "routine": _routine_items,
+    "calendar": _calendar_items,
 }
+
+
+def _kind_of(tool: str) -> str:
+    """What a tool is about, as `_KINDS` has it."""
+    if tool.startswith("calendar_connection_"):
+        return "calendar"
+    return tool.removeprefix("calendar_").split("_")[0]
 
 
 def times_and_names(tool: str, args: dict) -> dict:
@@ -1582,8 +1603,8 @@ def times_and_names(tool: str, args: dict) -> dict:
     The card before "Delete a reminder" said "id: rc3e8f7b5", and the one before adding an event
     "start: friday", without the day that was going to be.
     """
-    kind = tool.removeprefix("calendar_").split("_")[0]
-    if kind not in _KINDS or tool.startswith("calendar_connection") or tool.endswith("_list"):
+    kind = _kind_of(tool)
+    if kind not in _KINDS or tool.endswith("_list"):
         return args
     shown, found = dict(args), ""
     if not tool.endswith(("_add", "_create")):
@@ -1822,9 +1843,12 @@ def t_goal_delete(args: dict, ctx: ToolContext) -> str:
     return f"OK: deleted: {goal['title']}"
 
 
-def _event_line(event: dict) -> str:
+def _event_line(event: dict, calendars: dict[str, str] | None = None) -> str:
+    """An event in one line. *calendars* names those whose events are copies (`names`)."""
     status = str(event.get("status") or "confirmed")
     more = [event.get("location"), status if status != "confirmed" else ""]
+    if name := (calendars or {}).get(str(event.get("source"))):
+        more.append(f"in {name}")
     said = ", ".join(str(part) for part in (_personal_os.say_span(event), *more) if part)
     return f"{event['title']}  ({said})"
 
@@ -1878,15 +1902,45 @@ def t_calendar_event_list(args: dict, ctx: ToolContext) -> str:
     except ValueError:  # "this week": showing more than was asked beats an error
         start, end, _ = _personal_os.event_span("today", "in 30 days", all_day=True)
     events = _personal_os.list_events(start_at=start + 1, end_at=end - 1)
+    behind = "".join(f"\n[{line}]" for line in _integrations.behind())
     if not events:
         span = {"start_at": start, "end_at": end, "all_day": True}
-        return f"(no calendar events {_personal_os.say_span(span).removesuffix(', all day')})"
+        said = _personal_os.say_span(span).removesuffix(", all day")
+        return f"(no calendar events {said}){behind}"
+    calendars = _integrations.names()
     more = f"\n… {len(events) - 100} more" if len(events) > 100 else ""
-    return "\n".join(f"{e['id']}  {_event_line(e)}" for e in events[:100]) + more
+    lines = [f"{e['id']}  {_event_line(e, calendars)}" for e in events[:100]]
+    return "\n".join(lines) + more + behind
+
+
+def _event_to_change(args: dict) -> tuple[str, str]:
+    """The event a call may change, or "" and why it can't.
+
+    A copy of an event from another calendar was changed with an "OK", and the next update put it
+    back without a word: the meeting was said to be moved, and wasn't.
+    """
+    event_id, problem = _which("event", args)
+    calendars = _integrations.names()
+    asked = str(args.get("id") or args.get("title") or "").strip().casefold()
+    if not calendars or not asked:
+        return event_id, problem
+    fitting = [
+        event
+        for event in _personal_os.list_events(include_cancelled=True)
+        if (asked in event["title"].casefold() if problem else event["id"] == event_id)
+    ]
+    copies = [event for event in fitting if event.get("source") in calendars]
+    if not copies or len(copies) < len(fitting):
+        return event_id, problem
+    title, name = copies[0]["title"], calendars[copies[0]["source"]]
+    return "", (
+        f"ERROR: '{title}' is in the calendar '{name}', and this is only a copy of it. Nothing was "
+        "changed. Tell the user to change it there: the copy follows by itself."
+    )
 
 
 def t_calendar_event_update(args: dict, ctx: ToolContext) -> str:
-    event_id, problem = _which("event", args)
+    event_id, problem = _event_to_change(args)
     if problem:
         return problem
     changes = {key: args[key] for key in ("description", "location", "status") if key in args}
@@ -1901,7 +1955,7 @@ def t_calendar_event_update(args: dict, ctx: ToolContext) -> str:
 
 
 def t_calendar_event_delete(args: dict, ctx: ToolContext) -> str:
-    event_id, problem = _which("event", args)
+    event_id, problem = _event_to_change(args)
     event = _personal_os.get_event(event_id)
     if event is None or not _personal_os.delete_event(event_id):
         return problem or f"ERROR: no calendar event {event_id}"
@@ -1920,53 +1974,92 @@ def t_personal_briefing(args: dict, ctx: ToolContext) -> str:
 
 
 def t_calendar_connection_create(args: dict, ctx: ToolContext) -> str:
-    if not args.get("name") or not args.get("url"):
-        return "ERROR: calendar_connection_create requires 'name' and 'url'"
-    connection = _integrations.create_connection(
-        args["name"],
-        args.get("kind", "ical"),
-        args["url"],
-        username=args.get("username", ""),
-        password=args.get("password", ""),
-        direction=args.get("direction"),
-        auto_sync=bool(args.get("auto_sync", True)),
-        sync_interval=args.get("sync_interval", 900),
-    )
-    return f"OK: {connection['id']} — {connection['name']} ({connection['kind']})"
+    if not args.get("url"):
+        return "ERROR: missing argument 'url': the address of the calendar"
+    try:
+        result = _integrations.connect(
+            str(args.get("name") or ""),
+            str(args["url"]),
+            kind=str(args.get("kind") or ""),
+            username=str(args.get("username") or ""),
+            password=str(args.get("password") or ""),
+            direction=args.get("direction") or None,
+            auto_sync=bool(args.get("auto_sync", True)),
+            sync_interval=args.get("sync_interval"),
+        )
+    except ValueError as e:
+        return f"ERROR: {str(e).rstrip('.')}. Nothing was connected."
+    made = result["connection"]
+    now = time.time()
+    source = _integrations.source_of(made)
+    soon = [
+        event
+        for event in _personal_os.list_events(start_at=now, end_at=now + 7 * 86400)
+        if event.get("source") == source
+    ]
+    lines = [
+        f"OK: connected {made['name']}: {made['detail'].split(',')[0]}, "
+        f"{len(soon)} of them in the next 7 days"
+    ]
+    if made["auto_sync"]:
+        lines.append(f"It is read again every {made['sync_interval'] // 60} minutes.")
+    if result["writes_to"] or made["direction"] != "pull" and not made["note"]:
+        to = f"its calendar '{result['writes_to']}'" if result["writes_to"] else "it"
+        lines.append(f"Events the user adds here are added to {to} as well.")
+    if made["note"]:
+        lines.append(made["note"])
+    return "\n".join(lines)
 
 
 def t_calendar_connection_list(args: dict, ctx: ToolContext) -> str:
     connections = _integrations.list_connections()
     if not connections:
-        return "(no calendar connections)"
+        return "(no calendars are connected)"
     return "\n".join(
-        f"{item['id']}  [{item['status']}]  {item['name']}  {item['kind']}  {item['detail']}"
+        f"{item['id']}  {item['name']}  ({_calendar_words(item)}: {item['detail']})"
+        + (f" {item['note']}" if item["note"] else "")
         for item in connections
     )
 
 
+def _calendar_words(connection: dict) -> str:
+    ways = {"pull": "only read", "push": "only written to", "both": "both ways"}
+    return f"{connection['endpoint']}, {ways[connection['direction']]}"
+
+
 def t_calendar_connection_sync(args: dict, ctx: ToolContext) -> str:
-    connection_id = str(args.get("id", ""))
-    if not connection_id:
-        return "ERROR: calendar_connection_sync requires 'id'"
-    result = _integrations.sync_connection(connection_id)
-    if not result.get("ok"):
-        return f"ERROR: {result.get('error', 'sync failed')}"
-    return (
-        f"OK: imported {result['imported']}, updated {result['updated']}, "
-        f"removed {result['removed']}, pushed {result['pushed']}"
+    connection_id, problem = _which("calendar", args)
+    if problem:
+        return problem
+    try:
+        result = _integrations.sync_connection(connection_id)
+    except ValueError as e:
+        return f"ERROR: {e}"
+    name = result["connection"]["name"]
+    if not result["ok"]:
+        return f"ERROR: {result['error']}"
+    counted = {"new": "imported", "changed": "updated", "gone": "removed", "sent there": "pushed"}
+    said = [f"{result[key]} {word}" for word, key in counted.items() if result[key]]
+    note = result["connection"]["note"]
+    return f"OK: {name} is up to date ({', '.join(said) or 'nothing new'})" + (
+        f"\n{note}" if note else ""
     )
 
 
 def t_calendar_connection_delete(args: dict, ctx: ToolContext) -> str:
-    connection_id = str(args.get("id", ""))
-    if not connection_id:
-        return "ERROR: calendar_connection_delete requires 'id'"
-    deleted = _integrations.delete_connection(
-        connection_id,
-        remove_imported_events=bool(args.get("remove_imported_events", False)),
+    connection_id, problem = _which("calendar", args)
+    if problem:
+        return problem
+    # Its events stayed behind by themselves: never brought up to date again, and in every answer.
+    remove = args.get("remove_imported_events") is not False
+    named = {c["id"]: c["name"] for c in _integrations.list_connections()}
+    if not _integrations.delete_connection(connection_id, remove_imported_events=remove):
+        return f"ERROR: there is no calendar '{connection_id}'"
+    what = "Its events are gone from here" if remove else "Copies of its events stay here"
+    return (
+        f"OK: disconnected {named.get(connection_id, connection_id)}\n"
+        f"{what}. The calendar itself is as it was."
     )
-    return "OK: deleted" if deleted else f"ERROR: no connection {connection_id}"
 
 
 def t_notification_list(args: dict, ctx: ToolContext) -> str:
@@ -2299,6 +2392,8 @@ def call_problem(name: str, args: dict, ctx: ToolContext) -> str:
     connected tool that doesn't exist.
     """
     name = TOOL_ALIASES.get(name.lower(), name)
+    if name in ("calendar_event_update", "calendar_event_delete"):
+        return _event_to_change(args)[1]
     if name != "mcp_call":
         return change_problem(name, args, ctx)
 
@@ -4437,7 +4532,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_connection_create",
-            "description": "Connect an iCalendar feed or CalDAV calendar. Credentials remain local. Ask the user for approval before creating it.",
+            "description": "Connect the user's calendar. kind ical: the secret iCal address of a Google or Outlook calendar, only read. kind caldav: an account with a password, like iCloud (caldav.icloud.com), Fastmail or Nextcloud, both ways; most want an app password.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4448,9 +4543,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "password": {"type": "string"},
                     "direction": {"type": "string", "enum": ["pull", "push", "both"]},
                     "auto_sync": {"type": "boolean"},
-                    "sync_interval": {"type": "integer"},
+                    "sync_interval": {"type": "integer", "description": "seconds"},
                 },
-                "required": ["name", "url"],
+                "required": ["url"],
             },
         },
     },
@@ -4458,7 +4553,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_connection_list",
-            "description": "List calendar connections and their last sync state without exposing credentials.",
+            "description": "List the connected calendars, when each was last read, and what is wrong with it.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -4466,10 +4561,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_connection_sync",
-            "description": "Synchronize one calendar connection now.",
+            "description": "Read a connected calendar again now, instead of at its next turn.",
             "parameters": {
                 "type": "object",
-                "properties": {"id": {"type": "string"}},
+                "properties": {"id": {"type": "string", "description": "its id or its name"}},
                 "required": ["id"],
             },
         },
@@ -4478,12 +4573,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_connection_delete",
-            "description": "Delete a calendar connection, optionally removing its imported events.",
+            "description": "Disconnect a calendar. Its events go away here, the calendar itself is not touched.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "id": {"type": "string"},
-                    "remove_imported_events": {"type": "boolean"},
+                    "id": {"type": "string", "description": "its id or its name"},
+                    "remove_imported_events": {
+                        "type": "boolean",
+                        "description": "false keeps copies of its events",
+                    },
                 },
                 "required": ["id"],
             },

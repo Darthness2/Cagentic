@@ -722,9 +722,10 @@ def _why(exc: Exception, connection: dict) -> str:
         return _no_calendar(host)
     if isinstance(exc, caldav.Refused):
         return _refused(exc.status, host, connection)
-    # Without its message, which names the whole address.
-    where = "".join(traceback.format_tb(exc.__traceback__))
-    _log.warning("calendar on %s: %s\n%s", host, type(exc).__name__, where)
+    # Never its message, which names the whole address.
+    expected = isinstance(exc, requests.RequestException)
+    where = "" if expected else "\n" + "".join(traceback.format_tb(exc.__traceback__))
+    _log.warning("calendar on %s: %s%s", host, type(exc).__name__, where)
     if isinstance(exc, requests.exceptions.SSLError):
         return (
             f"The certificate of {host} was not accepted, so nothing was read. The address may be "

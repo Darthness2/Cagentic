@@ -13,13 +13,14 @@ import socket
 import threading
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import pytest
 import requests
 
-from cagentic import hang_up, ical, integrations, personal_os, steps, storage
+from cagentic import hang_up, ical, integrations, personal_os, steps, storage, tools
 
 PRIVATE = "https://calendar.google.com/calendar/ical/me%40gmail.com/private-5f3a9c/basic.ics"
 
@@ -288,6 +289,10 @@ def _titles(cancelled: bool = False) -> list[str]:
     return [event["title"] for event in personal_os.list_events(include_cancelled=cancelled)]
 
 
+def _context() -> tools.ToolContext:
+    return tools.ToolContext(Path.cwd())
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -322,8 +327,9 @@ def test_the_private_address_is_never_shown(bad, caplog):
     cid = _connect(_calendar(_one("a", "Dentist", _soon(1))))
     with caplog.at_level(logging.DEBUG, logger="cagentic"):
         result = integrations.sync_connection(cid, session=Feed(bad))
-    said = f"{result} {integrations.list_connections()}"
-    assert "calendar.google.com" in said
+    listed = tools.t_calendar_connection_list({}, _context())
+    said = f"{result} {integrations.list_connections()} {listed}"
+    assert "calendar.google.com" in listed
     assert "private-5f3a9c" not in said and "Error:" not in said, said
     logged = [record.getMessage() for record in caplog.records]
     assert "private-5f3a9c" not in str(logged) + caplog.text
@@ -726,3 +732,66 @@ def test_stop_ends_a_calendar_that_does_not_answer():
     assert result["error"] == steps.STOPPED
     # Nothing is wrong with the calendar.
     assert integrations.list_connections()[0]["status"] == "synced"
+
+
+# ---------------------------------------------------------------- the tools ----
+
+
+def test_a_copy_is_not_said_to_be_changed():
+    """It was: "OK", and the next update put the meeting back where it was."""
+    _connect(_calendar(_one("a", "Standup", _soon(1)), _one("b", "Dentist", _soon(2))))
+    own = personal_os.create_event("Dentist call", start_at=_soon(3).timestamp())
+    for tool, args in (
+        ("calendar_event_update", {"id": "standup", "start": "friday 15:00"}),
+        ("calendar_event_delete", {"id": personal_os.list_events()[0]["id"]}),
+    ):
+        problem = tools.call_problem(tool, args, _context())  # before anybody is asked
+        assert "is in the calendar 'Work'" in problem
+        assert tools.dispatch(tool, args, _context()) == problem
+    assert _titles() == ["Standup", "Dentist", "Dentist call"]
+    # What is the user's own can be meant by the same word.
+    assert tools.dispatch("calendar_event_delete", {"id": "dentist"}, _context()).startswith("OK")
+    assert personal_os.get_event(own["id"]) is None
+
+
+def test_an_update_that_fails_says_why_in_the_row():
+    cid = _connect(_calendar(_one("a", "Standup", _soon(1))))
+    integrations.update_connection(cid, url="http://127.0.0.1:9/a.ics")
+    said = tools.dispatch("calendar_connection_sync", {"id": "Work"}, _context())
+    row = steps.told("calendar_connection_sync", {"id": "Work"}, said)
+    assert row["went"] == "bad" and row["outcome"] == "127.0.0.1 refused the connection"
+    missing = tools.dispatch("calendar_connection_sync", {"id": "Home"}, _context())
+    assert steps.told("calendar_connection_sync", {}, missing)["outcome"] == "No calendar 'home'"
+
+
+def test_a_calendar_can_be_meant_by_its_name_and_takes_its_events_along():
+    _connect(_calendar(_one("a", "Standup", _soon(1))))
+    assert "nothing new" not in tools.t_calendar_connection_list({}, _context())
+    shown = tools.times_and_names("calendar_connection_delete", {"id": "work"})
+    assert shown == {"calendar": "Work (from calendar.google.com)"}
+    assert tools.dispatch("calendar_connection_delete", {"id": "work"}, _context()).startswith("OK")
+    assert _titles(cancelled=True) == [] and integrations.list_connections() == []
+
+
+def test_a_calendar_that_was_not_read_for_days_is_no_empty_week():
+    cid = _connect(_calendar(_one("a", "Standup", _soon(1))))
+    integrations.sync_connection(cid, session=Feed(Answer(404)))
+    assert "out of date" not in tools.t_calendar_event_list({}, _context())
+    stored = storage.get("os_integrations", cid)
+    storage.put("os_integrations", cid, {**stored, "last_synced_at": time.time() - 3 * 86400}, 0)
+    said = tools.t_calendar_event_list({"start": "today", "end": "today"}, _context())
+    assert "The calendar 'Work' was last read" in said and "out of date" in said
+
+
+def test_connecting_says_what_came_or_why_not(monkeypatch):
+    sessions = iter([Feed(_calendar(_one("a", "Standup", _soon(1)))), Feed(Answer(404))])
+    real = integrations.sync_connection
+    monkeypatch.setattr(
+        integrations, "sync_connection", lambda cid, session=None: real(cid, session=next(sessions))
+    )
+    args = {"name": "Work", "url": PRIVATE}
+    said = tools.dispatch("calendar_connection_create", args, _context())
+    assert said.startswith("OK: connected Work: 1 event, 1 of them in the next 7 days")
+    said = tools.dispatch("calendar_connection_create", {**args, "url": PRIVATE + "x"}, _context())
+    assert said.startswith("ERROR: There is no calendar at this address on calendar.google.com.")
+    assert "private-" not in said and len(integrations.list_connections()) == 1
