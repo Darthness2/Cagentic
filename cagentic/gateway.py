@@ -108,7 +108,7 @@ from .services.compact import (
     summarised_turn,
 )
 from .token_count import count_messages
-from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups
+from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups, widget_call
 from .workspaces import WorkspaceError, WorkspacePolicy
 
 if TYPE_CHECKING:
@@ -710,7 +710,7 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
         # What these two put on the page besides their row. The stream sends it as an event of
         # its own; a chat opened again has only the call to rebuild it from.
         if name == "show_widget" and ok and first_line.startswith("OK: displayed"):
-            detail["widget"] = {k: args.get(k) for k in ("type", "title", "data")}
+            detail["widget"] = dict(zip(("type", "title", "data"), widget_call(args)))
         elif name == "ask_user_question" and not first_line.startswith("ERROR: no terminal"):
             detail["question"] = {
                 "question": str(args.get("question") or args.get("prompt") or args.get("q") or ""),

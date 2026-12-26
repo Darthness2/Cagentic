@@ -3737,14 +3737,45 @@ _WIDGET_SHAPES = (
 )
 
 
-def t_show_widget(args: dict, ctx: ToolContext) -> str:
-    widget_type = str(args.get("type") or "").strip().lower()
-    title = str(args.get("title") or "").strip()
+_WIDGET_NAMES = {
+    "column": "bar",
+    "histogram": "bar",
+    "area": "line",
+    "donut": "pie",
+    "doughnut": "pie",
+    "gauge": "metric",
+    "kpi": "metric",
+    "notice": "alert",
+}
+
+
+def widget_call(args: dict) -> tuple[str, str, object]:
+    """What a show_widget call asks for: its kind, its title and its data.
+
+    A small model writes the data as text, or straight beside the title, and calls a pie a donut.
+    Each of these came back as an error, and the person waited for the whole call to be written
+    again. A chat opened again reads its saved calls with this too, so that both show the same.
+    """
+    kind = str(args.get("type") or "").strip().lower()
+    kind = re.sub(r"[\s_-]*(?:chart|graph|plot)$", "", kind) or kind
     data = args.get("data")
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            pass  # told below what belongs there
+    if data is None:
+        data = {k: v for k, v in args.items() if k not in ("type", "title", "data")} or None
+    if isinstance(data, list):
+        data = {"items": data}
+    title = args.get("title") or (data.get("title") if isinstance(data, dict) else "")
+    return _WIDGET_NAMES.get(kind, kind), str(title or "").strip(), data
+
+
+def t_show_widget(args: dict, ctx: ToolContext) -> str:
+    widget_type, title, data = widget_call(args)
     if widget_type not in _WIDGET_TYPES:
         return f"ERROR: widget type must be one of {', '.join(sorted(_WIDGET_TYPES))}"
-    if not title:
-        return "ERROR: show_widget requires 'title'"
     if not isinstance(data, dict):
         return "ERROR: show_widget requires object 'data'"
     emitted = ctx.widget_action(widget_type, title, data) if ctx.widget_action else None
