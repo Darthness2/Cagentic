@@ -6306,6 +6306,35 @@ def _shell_on_windows(schema: dict) -> dict:
     return {**schema, "function": {**function, "description": said, "parameters": parameters}}
 
 
+def _signs_of_the_country() -> tuple[str, str]:
+    """What stands between the entries of a list and before the cents, in Windows' settings."""
+    if sys.platform != "win32":
+        return ",", "."
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\International") as key:
+            return tuple(str(winreg.QueryValueEx(key, name)[0]) for name in ("sList", "sDecimal"))
+    except OSError:
+        return ",", "."
+
+
+def _tables_on_windows(schema: dict) -> dict:
+    """Excel reads a .csv by the country set in Windows. With a comma in its numbers it splits at
+    ";", so a table with commas stood in one column, and it made the third of May out of 3.5."""
+    function = schema["function"]
+    if function["name"] != "write_file":
+        return schema
+    between, decimal = _signs_of_the_country()
+    wants = [f"{between} between columns"] if between == ";" else []
+    if decimal == ",":
+        wants.append("12,50 for numbers")
+    if not wants:
+        return schema
+    said = f"{function['description']} In a .csv, Excel here wants {' and '.join(wants)}."
+    return {**schema, "function": {**function, "description": said}}
+
+
 @lru_cache(maxsize=32)
 def _cached_tool_schemas(groups: frozenset[str], compact: bool) -> tuple[dict, ...]:
     from .coding_tools import CODING_TOOL_SCHEMAS
@@ -6316,7 +6345,7 @@ def _cached_tool_schemas(groups: frozenset[str], compact: bool) -> tuple[dict, .
     schemas = TOOL_SCHEMAS + CODING_TOOL_SCHEMAS + GIT_TOOL_SCHEMAS + GITHUB_TOOL_SCHEMAS
     filtered = [s for s in schemas if s.get("function", {}).get("name") in allowed]
     if _WINDOWS:
-        filtered = [_shell_on_windows(s) for s in filtered]
+        filtered = [_tables_on_windows(_shell_on_windows(s)) for s in filtered]
     result = [_compact_schema(s) for s in filtered] if compact else filtered
     return tuple(result)
 

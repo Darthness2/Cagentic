@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from cagentic import text_files
+from cagentic import text_files, tools
 from cagentic.cli import _revert_edits
 from cagentic.coding_tools import t_multi_edit
 from cagentic.engine import process_user_input
@@ -107,6 +107,27 @@ def test_a_file_for_other_programs_gets_no_mark(ctx):
         said = t_write_file({"path": name, "content": text}, ctx)
         assert (ctx.root / name).read_bytes() == text.encode(), name
         assert "NOTE" not in said
+
+
+@pytest.mark.parametrize(
+    ("signs", "said"),
+    [
+        ((",", "."), ""),
+        ((";", ","), " In a .csv, Excel here wants ; between columns and 12,50 for numbers."),
+        ((";", "."), " In a .csv, Excel here wants ; between columns."),  # Switzerland
+    ],
+)
+def test_the_model_knows_how_excel_reads_a_table_here(monkeypatch, signs, said):
+    """In a country with a comma in its numbers, a table with commas stood in one column."""
+    monkeypatch.setattr(tools, "_WINDOWS", True)
+    monkeypatch.setattr(tools, "_signs_of_the_country", lambda: signs)
+    for compact in (True, False):
+        told = {
+            schema["function"]["name"]: schema["function"]["description"]
+            for schema in tools._cached_tool_schemas.__wrapped__(frozenset({"files"}), compact)
+        }
+        assert told["write_file"].endswith(f"Asks for approval.{said}")
+        assert "Excel here" not in told["edit_file"]
 
 
 def test_a_script_gets_its_mark_with_its_first_letter_and_the_undo_takes_it_away(ctx):
