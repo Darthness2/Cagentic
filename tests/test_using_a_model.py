@@ -954,6 +954,9 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
         "Lower the context length",
         "Try again",
     ]
+    # Said in other words where it is known that nothing else is in memory; the same buttons.
+    alone = {"code": "no_memory", "text": ollama._explain_no_memory(too_big, others=False)}
+    assert _ending({"how": "failed", **alone}) == _ending(ollama._http_error(500, too_big))
     # Magnitude sizes the context itself, so that setting would do nothing for its models.
     full = ollama._http_error(500, too_big)
     assert _ending(full, model="magnitude:hf:a/b/c.gguf")[1:] == ["Try another model", "Try again"]
