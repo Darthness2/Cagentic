@@ -212,6 +212,7 @@ WRITTEN = {
     r"\(P(A \mid B) = \frac{P(A \cap B)}{P(B)}\)": "P(A | B) = P(A ∩ B)/P(B)<",
     r"\(\binom{n}{k} = \frac{n!}{k!(n-k)!}\)": ">C(n, k) = n!/(k!(n-k)!)<",
     r"\(\mathbf{x}\cdot\mathbf{y} = 2\times\frac{a^2}{b}\)": ">x·y = 2×a<sup>2</sup>/b<",
+    r"\(\|v\| \\ 5\%\ \&\ |x|\)": ">‖v‖ <br> 5% &amp; |x|<",
     r"\(a \equiv b \pmod{7}, 1, \dots, \sqrt{x^2} \lt 90\degree\)": (
         ">a ≡ b (mod 7), 1, …, √(x<sup>2</sup>) &lt; 90°<"
     ),

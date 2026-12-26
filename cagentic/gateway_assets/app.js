@@ -303,7 +303,7 @@ function _tex(s){
   // Braces around what is put in, or \cdot\mathbf{x} becomes \cdotx, which is nothing.
   const arg='\\{((?:[^{}]|\\{(?:[^{}]|\\{[^{}]*\\})*\\})*)\\}', part=x=>/^(?:[\w.α-ωΑ-Ω√]*(?:<su[bp]>[^<]*<\/su[bp]>)*!?|[A-Za-zα-ωΑ-Ω]?\([^()]*\))$/.test(x)?x:'('+x+')';
   const swap=(rx,fn)=>{ for(let i=0,was='';i<8&&was!==s;i++){ was=s; s=s.replace(rx,fn); } };
-  s=s.replace(/\\(?:begin|end)\{[^}]*\}(?:\{[lcr|\s]*\})?/g,'').replace(/\\([{}])/g,(m,c)=>c==='{'?'\x02':'\x03').replace(/(?<!\\)\\&amp;/g,'\x04').replace(/(?<!\\)\\\|/g,'‖');
+  s=s.replace(/\\(?:begin|end)\{[^}]*\}(?:\{[lcr|\s]*\})?/g,'').replace(/\\([{}])/g,(m,c)=>c==='{'?'\x02':'\x03').replace(/\\+(&amp;|\|)/g,(m,c)=>m[1]==='\\'?m:c==='|'?'‖':'\x04');
   swap(new RegExp('\\\\('+Object.keys(_TEX_OVER).join('|')+')(?![A-Za-z])\\s*(?:'+arg+'|([A-Za-z])(?![A-Za-z0-9]))','g'),(m,k,a,b)=>{ const x=_tex(a||b||''); return '{'+x+(/^[A-Za-z]$/.test(x)?_TEX_OVER[k]:'')+'}'; });
   swap(new RegExp('\\\\(?:text|textbf|textit|mathrm|mathbf|mathit|mathsf|mathcal|operatorname|boxed|mathscr|mathfrak|textrm|texttt|boldsymbol|bm|ce|cancel|underline|underbrace|overbrace|overrightarrow)\\*?'+arg,'g'),'{$1}');
   s=s.replace(/\\mathbb\{(\w)\}/g,(m,c)=>_TEX_SETS[c]||c);
