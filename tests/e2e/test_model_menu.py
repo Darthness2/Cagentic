@@ -254,7 +254,9 @@ def test_the_new_name_never_stands_beside_the_old_models_state(gw, pg, ollama) -
     assert LLAMA in ollama.inside
 
 
-def test_typing_right_after_a_choice_leaves_the_model_before_it_out_of_memory(gw, pg, ollama) -> None:
+def test_typing_right_after_a_choice_leaves_the_model_before_it_out_of_memory(
+    gw, pg, ollama
+) -> None:
     # The first letter loads the model that answers. While the gateway took the choice, that was still
     # the one before: 36 GB came in from the disk, and the model just chosen waited for them.
     asked: list[str] = []
@@ -267,6 +269,74 @@ def test_typing_right_after_a_choice_leaves_the_model_before_it_out_of_memory(gw
     assert pg.input_value("#input") == "Hello there"
     assert QWEN not in ollama.inside and LLAMA in ollama.inside
     assert len(asked) == 1 and LLAMA in asked[0]
+
+
+def answering(monkeypatch, ollama) -> list[str]:
+    """The models that are asked for a reply, in order."""
+    asked: list[str] = []
+    reply = ollama.script.chat_stream_assembled
+
+    def stream(model, *a, **k):
+        asked.append(model)
+        return reply(model, *a, **k)
+
+    monkeypatch.setattr(ollama.script, "chat_stream_assembled", stream)
+    return asked
+
+
+def test_a_message_sent_right_after_a_choice_is_for_the_model_just_chosen(
+    gw, pg, ollama, monkeypatch
+) -> None:
+    # The text was there already: a click on the model, and Enter. The gateway hadn't taken the choice
+    # yet, so the model before it answered, and a notice said the new one would "next".
+    asked = answering(monkeypatch, ollama)
+    look = gw._why_not
+    monkeypatch.setattr(gw, "_why_not", lambda spec: time.sleep(0.6) or look(spec))
+    ollama.load(QWEN)
+    pg.evaluate("memPoll()")
+    pg.fill("#input", "Who are you?")
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    pg.keyboard.press("Enter")
+    expect(pg.locator(".msg-row.user")).to_contain_text("Who are you?", timeout=400)
+    expect(pg.locator(".msg-body").last).to_contain_text("Hello from the fake model")
+    assert asked == [LLAMA]
+    assert not pg.locator("#appToast.show").count()
+
+
+def test_a_message_for_a_model_that_cant_be_had_goes_to_no_other(
+    gw, pg, ollama, monkeypatch
+) -> None:
+    # Whoever goes from a company's model to one of their own has a reason, so what they wrote doesn't
+    # go to the first one because the second is gone.
+    asked = answering(monkeypatch, ollama)
+    monkeypatch.setattr(gw, "_why_not", lambda _spec: time.sleep(0.6) or "It isn't there any more.")
+    pg.fill("#input", "This is private")
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    pg.keyboard.press("Enter")
+    expect(pg.locator("#appToast.show")).to_contain_text("isn't there any more")
+    expect(pg.locator("#input")).to_have_value("This is private")
+    expect(pg.locator(".msg-row.user")).to_have_count(0)
+    expect(pg.locator("#msName")).to_have_text("Qwen3 0.6B")
+    assert asked == []
+
+
+def test_another_model_chosen_while_a_message_waits_answers_that_message(
+    gw, pg, ollama, monkeypatch
+) -> None:
+    # "Llama 3.2 will answer your next message" stood over the message it was about to answer.
+    asked = answering(monkeypatch, ollama)
+    ollama.loading = 1.5
+    pg.fill("#input", "hi")
+    pg.press("#input", "Enter")
+    expect(pg.locator(".thinking-label")).to_contain_text("Loading Qwen3")
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    expect(pg.locator(".thinking-label")).to_contain_text("Loading Llama 3.2")
+    assert not pg.locator("#appToast.show").count()
+    expect(pg.locator(".msg-body").last).to_contain_text("Hello from the fake model")
+    assert asked == [LLAMA]
 
 
 def test_the_header_and_the_chat_count_the_same_seconds(gw, pg, ollama) -> None:

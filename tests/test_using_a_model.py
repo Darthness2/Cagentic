@@ -324,16 +324,19 @@ const state={settings:{model:'gemma3:12b',models:[]},bootReady:true,busy:BUSY};
 const mm={catalog:null,changes:0,switching:false,wish:'',chosenAt:0}, wait={phase:'',spec:'',since:0};
 const mem={known:true,available:true,big:false,rows:new Map(ROWS),since:new Map()};
 let _warmed='';
-const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model}; };
+const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model,after_reply:LATER}; };
 const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
 const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, refreshModelMenu=()=>{},
   refreshContextMeter=()=>{}, setConnectionState=()=>{}, tnOpen=()=>false;
 """
 
 
-def _choosing(expr: str, *, typed: str = "", busy: bool = False, rows=()) -> dict:
+def _choosing(
+    expr: str, *, typed: str = "", busy: bool = False, waits: bool = False, rows=()
+) -> dict:
     setup = (
         _CHOOSE.replace("TYPED", json.dumps(typed))
+        .replace("LATER", json.dumps(busy and not waits))
         .replace("BUSY", json.dumps(busy))
         .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
     )
@@ -372,6 +375,9 @@ def test_choosing_a_model_during_a_reply_waits_for_the_next_message() -> None:
     chosen = _choosing("await switchModel('llama3.2:latest')", busy=True)
     assert chosen["asked"] == ["model llama3.2:latest"]
     assert chosen["said"] == ["Llama 3.2 will answer your next message"]
+    # One that still waits for its model isn't a reply yet: this message is the one that gets it.
+    waiting = _choosing("await switchModel('llama3.2:latest')", busy=True, waits=True)
+    assert waiting["asked"] == ["model llama3.2:latest"] and waiting["said"] == []
 
 
 @needs_node

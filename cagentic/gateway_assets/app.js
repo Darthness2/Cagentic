@@ -3274,7 +3274,7 @@ function showStatus(phase){ statusLine(); wait.again=true; setWaitPhase(phase); 
 function showThinking(again){
   statusLine(); scrollDown();
   if(!live.turnStart) live.turnStart=Date.now();
-  const spec=state.settings.model, row=memRow(spec);
+  const spec=modelNamed(), row=memRow(spec);
   wait.spec=spec; wait.again=!!again; wait.told=false; wait.waitsFor=''; wait.size=0;
   const local=spec&&!isCloudModel(spec)&&(!isBig(spec)||!mem.known||mem.big);
   if(local&&!isBig(spec)&&(ollamaOff()||mem.ollama==='starting')) wait.waitsFor='engine';
@@ -4479,7 +4479,7 @@ window.addEventListener('focus',()=>setTimeout(catchUp,300));
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,wish:'',effort:'',why:''};
+const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,settled:null,wish:'',effort:'',why:''};
 const MM_GROUPS=[['local','On this computer'],['openai','OpenAI'],['anthropic','Anthropic']];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -4568,7 +4568,7 @@ function describeModel(spec){
 }
 function paintModelState(){
   const sw=$('#modelSwitch'), dot=$('#msDot'), text=$('#msState'); if(!sw||!dot||!text||!state.settings) return;
-  const spec=mm.switching?mm.wish:state.settings.model; // the one it names, not the one before it
+  const spec=modelNamed();
   const now=appGone()?{dot:'bad',text:'',tip:'Cagentic isn’t responding'}:describeModel(spec);
   dot.className='ms-dot '+now.dot; dot.classList.toggle('hidden',!now.dot);
   if(text.textContent!==now.text) text.textContent=now.text;
@@ -4931,18 +4931,24 @@ function refreshModelMenu(){
 async function chooseModel(spec){
   const under=mm.switching; mm.wish=spec; mm.switching=true; setModelBadge(spec);
   if(under) return null;
-  let sent, model, error;
+  let sent, model, error, later, done; mm.settled=new Promise(r=>{ done=r; });
   do{
     sent=mm.wish; error=null;
     // What somebody chooses is also what their new chats begin with.
-    try{ model=state.settings.default_model=(await api('/api/model',{model:sent})).model; setConnectionState('online'); }
+    try{ const r=await api('/api/model',{model:sent}); model=state.settings.default_model=r.model; later=!!r.after_reply; setConnectionState('online'); }
     catch(e){ error=e; if(e.isNetworkError) setConnectionState('offline'); }
   }while(mm.wish!==sent);
   if(error) try{ model=(await api('/api/settings')).model; }catch(e){}
   mm.switching=false; mm.changes++;
   adoptModel(model===undefined?state.settings.model:model);
-  return {error};
+  done(!error);
+  return {error,later};
 }
+// The model the header names: the one just chosen, also while the gateway is still taking the choice.
+function modelNamed(){ return mm.switching?mm.wish:state.settings.model; }
+// A message sent right after a choice is for the model just chosen, so the gateway learns of that first.
+// False when it can't be had: the one before it may be another company's, and it wasn't asked.
+async function choiceTaken(){ return !mm.switching||mm.settled; }
 // Reading a model from the disk is the longest wait there is, and it only began when a message was
 // sent. It begins with the first words typed now, so much of it is over by then. Once per model and
 // message: someone who cancels or unloads it while writing doesn't get it back at the next key.
@@ -4958,10 +4964,11 @@ function warmModel(){
 // doesn't wait for it. (It took two clicks, Use and then Load, and the difference was a riddle.)
 // Null when another choice came after this one, else {error} with what went wrong, if anything did.
 async function takeModel(m){
-  const before=state.settings.model;
-  if(m!==before||mm.switching){ const r=await chooseModel(m); if(!r||r.error) return r; }
-  // Two models at once would fight over the memory in the middle of a reply.
-  if(state.busy){ if(m!==before) toast(modelTitle(state.settings.model)+' will answer your next message'); return {}; }
+  const before=state.settings.model; let later=false;
+  if(m!==before||mm.switching){ const r=await chooseModel(m); if(!r||r.error) return r; later=r.later; }
+  // Two models at once would fight over the memory in the middle of a reply. A message that still waits
+  // for its model gets this one, and the gateway loads it.
+  if(state.busy){ if(later) toast(modelTitle(state.settings.model)+' will answer your next message'); return {}; }
   if(m!==before&&modelState(before).kind==='loading') await memAct('/api/models/unload',{model:before.replace(/^ollama:/,'')});
   loadModel(state.settings.model);
   return {};
@@ -5368,9 +5375,12 @@ async function send(text,presentation={}){
   if(_draftKey==='new') _draftKey=state.currentId;
   resetLive(); live.userRow=optimistic;
   showThinking(); setBusy(true); compactOrb(true);
-  _abortCtrl=new AbortController(); _unsent=[text,presentation];
+  const {signal}=_abortCtrl=new AbortController(); _unsent=[text,presentation];
+  if(!await choiceTaken()&&!signal.aborted){
+    _unsent=null; clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); finishTurn(false); return;
+  }
   let res;
-  try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,...shown}),signal:_abortCtrl.signal}); }
+  try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,...shown}),signal}); }
   catch(e){
     _unsent=null;
     if(e.name==='AbortError') return;   // Stop and leaving the chat tidy up themselves
