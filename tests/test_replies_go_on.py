@@ -19,6 +19,7 @@ import pytest
 from cagentic import gateway as gateway_module
 from cagentic import sessions, storage
 from cagentic.agent import Agent
+from cagentic.engine import STOPPED
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaError
 from cagentic.replies import Reply
@@ -1020,6 +1021,30 @@ def test_a_failure_nobody_sees_is_in_the_chat_and_the_next_message_is_taken(gw, 
     until(lambda: not gw.is_busy())
     assert (sessions.load(chat) or {})["messages"][-1]["ending"]["how"] == "failed"
     assert not gw._turn_lock.locked()
+
+
+def test_a_reply_in_which_the_app_was_killed_says_so(gw, model) -> None:
+    """There was a question with nothing below it, or a job that looked done after two steps."""
+    ask = {"role": "user", "content": "tidy up"}
+    call = {"id": "1", "type": "function", "function": {"name": "list_dir", "arguments": {}}}
+    step = {"role": "assistant", "content": "", "tool_calls": [call]}
+    found = {"role": "tool", "tool_call_id": "1", "content": "a.txt"}
+
+    def ending(*messages: dict) -> dict | None:
+        gw.engine.load_messages([dict(message) for message in messages])
+        return gw.current_chat()["messages"][-1].get("ending")
+
+    assert ending(ask)["text"] == "Cagentic was closed before it answered."
+    assert ending(ask, step, found)["text"].endswith('Say "continue" to get the rest.')
+    assert ending(ask, step, found, {"role": "assistant", "content": "Done."}) is None
+    assert ending(ask, step | {"ending": STOPPED}, found) == STOPPED
+    with gw._open.lock:  # a reply begins, and has no name yet
+        assert ending(ask) is None
+    # Said in the chat from then on: it went away with the first reload after "Continue".
+    model.say("Here is the rest.", None)
+    send(gw, "Continue").ends()
+    shown = gw.current_chat()["messages"]
+    assert [m.get("ending", {}).get("how") for m in shown] == [None, "stopped", None, None]
 
 
 def test_without_a_thread_to_be_had_the_message_is_answered_all_the_same(

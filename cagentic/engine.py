@@ -2696,7 +2696,7 @@ class QueryEngine:
         finally:
             turn.close()
             if ending is not None and self._turn_open:
-                self._settle(ending)
+                self.settle(ending)
             _poke_browser(self.state, activity="idle")
             if self.sent_from is None:
                 # The end of a helper isn't the end of the reply, which this is for: a sound, say.
@@ -2705,7 +2705,7 @@ class QueryEngine:
             self._note_for_learning(self.messages[start:])
             self.maybe_learn()
 
-    def _settle(self, ending: dict) -> None:
+    def settle(self, ending: dict) -> None:
         """Leave the chat in order after a turn that did not reach its end.
 
         Every tool call gets its one result, what was on screen is kept, and the last message

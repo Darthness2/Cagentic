@@ -359,6 +359,22 @@ def _visible_user_indices(messages: list[dict]) -> list[int]:
     return [index for index, message in enumerate(messages) if is_turn_start(message)]
 
 
+def _left_off(messages: list[dict]) -> dict | None:
+    """How a reply ends in whose middle the app was killed, or the computer went off.
+
+    Every other end is in the chat, as an answer or as an `ending`. This one was a question with
+    nothing below it, or a job that looked done after its second step."""
+    last = next((m for m in reversed(messages) if m.get("role") not in ("system", "tool")), {})
+    if last.get("ending") or last.get("_job"):
+        return None
+    if is_turn_start(last):
+        return {"how": "stopped", "text": "Cagentic was closed before it answered."}
+    if not last.get("tool_calls"):
+        return None
+    text = 'Cagentic was closed before this reply was finished. Say "continue" to get the rest.'
+    return {"how": "cut", "text": text}
+
+
 def _name_user_messages(messages: list[dict]) -> None:
     """Give the user's messages ids in a chat saved before the engine did.
 
@@ -2955,6 +2971,8 @@ class Gateway:
                 "age": int(reply.age * 1000),
                 "events": reply.written,
             }
+        elif current["messages"] and not chat.lock.locked() and (ending := _left_off(messages)):
+            current["messages"][-1]["ending"] = ending
         if chat.missing_folder and current["messages"]:
             current["messages"][-1].setdefault("notes", []).append(
                 {
@@ -6274,6 +6292,8 @@ class Gateway:
             self._begin_reply(emit, chat)
             # An edit is stored when it is done: until then the chat as it was is the one to keep.
             save = (lambda: None) if replaces else (lambda: self._save_step(chat))
+            if ending := _left_off(chat.engine.messages):
+                chat.engine.settle(ending)  # it stays in the chat, where it is said now
             self._answer(chat, message, emit, save, panels)
         finally:
             try:
