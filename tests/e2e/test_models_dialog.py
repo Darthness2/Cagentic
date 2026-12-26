@@ -1867,6 +1867,32 @@ def test_no_notice_about_a_model_that_the_header_is_at_work_with(dialog: Dialog)
     assert note.get_by_role("button", name="Use").is_visible()
 
 
+def test_the_notice_about_a_download_offers_only_what_can_be_done(dialog: Dialog) -> None:
+    """ "Nomic Embed Text is downloaded. Use": the header had its name for a blink and went back, and
+    nobody said that this one can't chat. A Use that was refused for any other reason was as quiet."""
+    page, note = dialog.page, dialog.page.locator("#appToast.show")
+    texts, chats = "nomic-embed-text", "qwen3:8b"
+    dialog.choose("gemma3:4b")
+    dialog.says[INSTALLED] = {
+        "available": True,
+        "models": [model(texts, can_chat=False), model(chats), model("gemma3:4b")],
+    }
+    page.evaluate("mbRefreshSettings=async()=>{}")  # the gateway of these tests has another model
+    use = note.get_by_role("button", name="Use")
+    for name, title in ((texts, "Nomic Embed Text"), (chats, "Qwen3 8B")):
+        dialog.says[PULLS] = {"pulls": [pull(name)]}
+        page.evaluate("mbPoll()")
+        dialog.until(lambda: page.evaluate("mb.said.length") == 1, "the download")
+        page.wait_for_timeout(100)
+        dialog.says[PULLS] = {"pulls": [pull(name, "done")]}
+        sync_api.expect(note).to_contain_text(title + " is downloaded.")
+        assert use.is_visible() == (name == chats)
+
+    dialog.says[USE] = 400
+    use.click()
+    sync_api.expect(note).to_contain_text("the server said no")
+
+
 def test_a_download_that_cagentic_was_closed_on_is_told_when_it_opens(dialog: Dialog) -> None:
     """Somebody lets it run over night, and Windows restarts for an update. The only word about it
     was in the Models window, which nobody opens to look for one."""
