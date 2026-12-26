@@ -230,6 +230,54 @@ def test_a_model_another_program_loads_after_we_called_our_load_off_is_not_ours(
     assert here.loaded == {"big": 32768}
 
 
+def stays(ollama: FakeOllama, model: str) -> float:
+    """How many minutes from now the model leaves memory."""
+    return round((ollama.frees_at[model] - datetime.now(timezone.utc)).total_seconds() / 60)
+
+
+def test_a_changed_stay_is_that_of_the_model_in_memory_too(tmp_path, ollamas):
+    # "Keep the model loaded" was set to an hour, and the menu went on saying "unloads in 4 min",
+    # and it did: the new time came with the next message only (Dec 2026).
+    here, _ = ollamas
+    settings(host=here.url, model="big", ollama={"keep_alive": "5m", "num_ctx": 16384})
+    body = {"model": "small", "keep_alive": "20m"}  # another program works with this one
+    requests.post(f"{here.url}/api/generate", json=body, timeout=5).raise_for_status()
+    with the_app(tmp_path, "big") as app:
+        load(app, "big", here)
+        assert stays(here, "big") == 5
+        for minutes in (60, 30):
+            app.ask("/api/settings", {"tuning": {"keep_alive": f"{minutes}m"}})
+            assert stays(here, "big") == minutes
+        # A dial that needs the model loaded anew waits for the next message, as it did.
+        app.ask("/api/settings", {"tuning": {"num_ctx": 8192, "num_batch": 256}})
+        app.ask("/api/settings", {"tuning": {"keep_alive": -1}})
+        assert stays(here, "big") > 1e6
+        assert (here.url, "big") not in models_asked_for()
+        app.ask("/api/settings", {"tuning_reset": True})
+        assert stays(here, "big") == 30
+        assert here.loads == ["small", "big"] and here.loaded["big"] == 16384
+        assert stays(here, "small") == 20
+        app.ask("/api/settings", {"tuning": {"keep_alive": 0}})
+        until(lambda: here.loaded == {"small": 4096})
+        app.ask("/api/settings", {"tuning": {"keep_alive": "5m"}})
+    assert here.loads == ["small", "big"]  # what has gone isn't brought back by it
+
+
+def test_a_stay_changed_during_a_reply_leaves_the_model_ours(ollamas):
+    # Ollama goes by the last stay it was told, also when an earlier request ends after that.
+    here, _ = ollamas
+    here.loaded = {"big": 32768}
+    client = OllamaClient(here.url, keep_alive="30m")
+    client.load("big")
+    with client._noted({"model": "big", "keep_alive": "30m"}) as answered:
+        client.keep_alive = "5m"
+        client.keep(client.loaded_models()[0])
+        answered()
+    here.frees_at = {"big": in_minutes(5)}
+    client.let_go("big", 4)
+    assert here.loaded == {}
+
+
 def test_unload_during_a_request_of_ours_does_not_lose_count_of_it(ollamas):
     here, _ = ollamas
     here.loaded = {"big": 32768}

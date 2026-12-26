@@ -56,6 +56,9 @@ class _Use:
     times: tuple[float, ...] | None = ()
     theirs: bool = False  # another program was the last to use it
     seen: float = float("-inf")  # when another program's use was last noticed
+    # How long our newest request said the model is to stay. It counts for older ones that end
+    # after it as well, and None is as long as Ollama likes.
+    stay: float | None = None
 
 
 _USES: dict[tuple[str, str], _Use] = {}
@@ -110,6 +113,11 @@ def used_elsewhere(host: str, model: str) -> bool:
     with _uses:
         use = _USES.get((host, model_key(model)))
         return use is not None and (use.theirs or time.time() - use.seen < _STILL_USED)
+
+
+def is_ours(host: str, model: str) -> bool:
+    """Whether *model* is in memory for us alone: this run asked for it, and nobody else since."""
+    return (host, model_key(model)) in _LAST_ASKED and not used_elsewhere(host, model)
 
 
 def used_briefly(host: str) -> list[str]:
@@ -864,13 +872,14 @@ class OllamaClient:
         with _uses:
             use = _USES.setdefault(used, _Use())
             use.running += 1
+            use.stay = stay
         over = False
 
         def answered() -> None:
             nonlocal over
             over = True
             with _uses:
-                use.times = None if stay is None else (time.time() + stay,)
+                use.times = None if use.stay is None else (time.time() + use.stay,)
                 use.theirs = False
 
         try:
@@ -879,10 +888,11 @@ class OllamaClient:
             with _uses:
                 use.running -= 1
                 if not over:  # refused, which changes nothing, or hung up on, which does
-                    if stay is None or use.times is None:
+                    stays = {stay, use.stay}
+                    if use.times is None or None in stays:
                         use.times = None
                     else:
-                        use.times += (time.time() + stay,)
+                        use.times += tuple(time.time() + s for s in stays if s is not None)
 
     @staticmethod
     def _look_for_others(host: str, rows: list[dict], before: dict[tuple[str, str], _Use]) -> None:
@@ -942,6 +952,36 @@ class OllamaClient:
         """A reply uses *model*, or has had it loaded: with "Unload right away" it goes after."""
         if frees_at_once(self.keep_alive):
             _BRIEFLY_USED.add((self.host, model))
+
+    def keep(self, m: dict) -> None:
+        """Have a model that is in memory (*m*, from `loaded_models`) stay as long as the setting
+        says now, if it is one of ours. Ollama takes that at once, also in the middle of a reply."""
+        from .model_memory import seconds_left
+
+        name = str(m.get("name") or "")
+        used = (self.host, model_key(name))
+        left = seconds_left(m.get("expires_at"))
+        with _uses:
+            busy = used in _USES and _USES[used].running > 0
+        # The same request for one that has just left would bring it back.
+        going = not busy and left is not None and left < 5
+        if going or not is_ours(*used):
+            return
+        # With the options it was loaded with: others that have been set since would load it anew.
+        payload = {
+            "model": name,
+            "stream": False,
+            "options": dict(_LAST_ASKED[used]),
+            "keep_alive": self._stay(name),
+        }
+        try:
+            with self._noted(payload) as answered:
+                r = requests.post(f"{used[0]}/api/generate", json=payload, timeout=10)
+                if r.status_code == 200:
+                    answered()
+                    (_STAYING.add if never_frees(self.keep_alive) else _STAYING.discard)(used)
+        except requests.RequestException:
+            _log.debug("could not change how long %s stays", name, exc_info=True)
 
     def for_one_request(self) -> OllamaClient:
         """This client for a request that isn't part of a reply, such as a chat's name later on:

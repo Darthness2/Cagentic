@@ -1051,7 +1051,10 @@ def repl(
         agent.engine.refresh_system_prompt()
 
     def _apply_live_setting(key: str, value) -> bool:
-        return command_utils.apply_runtime_setting(agent.state, agent.engine, key, value)
+        applied = command_utils.apply_runtime_setting(agent.state, agent.engine, key, value)
+        if key == "ollama.keep_alive":
+            terminal_models.engines(cfg).memory.keep_as_set()
+        return applied
 
     def _activate_live_model(model_spec: str) -> None:
         _activate_model(agent, cfg, model_spec)
