@@ -2084,6 +2084,8 @@ class Gateway:
         done in the usual folder, where the file isn't."""
         at = chat.engine.state.workspace
         if at != chat.opened_in:
+            # What it made before that is still in the chat, to be opened from there.
+            storage.put(_WORKED_IN, str(chat.opened_in), str(chat.opened_in))
             chat.opened_in, chat.missing_folder = at, ""
             chat.session["workspace"] = "" if at == self._default_workspace else str(at)
 
@@ -2857,7 +2859,7 @@ class Gateway:
 
         found: Path | None = None
         workspace = (chat or self._open).engine.state.workspace
-        for folder in (workspace, *self._remembered(_WORKED_IN)):
+        for folder in (workspace, self._default_workspace, *self._remembered(_WORKED_IN)):
             try:
                 there = _resolve_contained(path, folder)
                 found = there if found is None or there.exists() else found

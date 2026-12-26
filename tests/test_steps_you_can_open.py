@@ -464,6 +464,19 @@ def test_only_files_of_the_folder_it_works_in_are_shown(gateway, tmp_path) -> No
     assert len(gateway.opened) == 3
 
 
+def test_a_chats_files_open_after_it_went_to_another_folder(gateway, tmp_path) -> None:
+    """ "page.html isn't there any more", though it had just been written: the chat was asked to go
+    on in another folder after that."""
+    chat = gateway._open
+    for name in ("site", "letters"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / f"{name}.txt").write_text("x")
+        chat.engine.state.update(workspace=tmp_path / name)
+        gateway._note_folder(chat)
+    for path in ("letters.txt", "site.txt", "page.html"):
+        assert gateway.show_file(path, "open") == ({"ok": True}, 200), path
+
+
 def test_an_older_chats_file_opens_after_the_folder_was_changed(gateway, tmp_path) -> None:
     letters = tmp_path / "letters"
     letters.mkdir()
