@@ -82,6 +82,7 @@ class Engine:
 
     def install(self):
         self.installed += 1
+        self.broken, self.alive = False, True  # the real one comes back only once it has started
 
     def follow(self, model):
         return next((m for m in self.rows() if m["id"] == model), None)
