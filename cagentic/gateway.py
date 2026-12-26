@@ -647,12 +647,21 @@ def _first_words(message: str) -> str:
     return sessions.derive_title([{"role": "user", "content": message}])
 
 
+_EMPHASIS = re.compile(
+    r"(^|[^\w*/\\])(\*{1,3}|_)(?=[^\W_]|[\"'“(])([^*]*?[^\s*])\2(?![\w*/])",
+)
+
+
 def _as_title(text: str) -> str:
     """The chat title in a model's reply; "" when what it wrote isn't one."""
     line = next((ln for ln in text.splitlines() if ln.strip()), "")
     # A model often answers in Markdown even when asked for plain words, and
-    # "**Binary search**" then sat in the sidebar with its asterisks.
-    line = re.sub(r"[*_`#]+", "", line).strip().strip("\"'“”").rstrip(".,;:").strip()
+    # "**Binary search**" then sat in the sidebar with its asterisks. Only marks go, though:
+    # "Fix my_file_name.py" was called "Fix myfilename.py" (the page's `plainTitle` is the same).
+    line = re.sub(r"^\s*(?:#{1,6}|[-*+>])\s+|`+", "", line).strip()
+    line = _EMPHASIS.sub(r"\1\3", line).rstrip(".,;:").strip()
+    if not re.search('["“”]', line[1:-1]):  # around all of it, not around its first word
+        line = line.strip("\"'“”").rstrip(".,;:").strip()
     # Asked for 3-6 words. A template that ignores "don't think" answers with the start of its
     # reasoning, unmarked: "Okay, the user is asking for the capital of France. I need t".
     return line if len(line.split()) <= 10 and len(line) <= 80 else ""

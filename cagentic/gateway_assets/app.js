@@ -3916,7 +3916,13 @@ function projectsInOrder(){
   const at=p=>Math.max(p.created_at||0,last[p.id]||0);
   return [...state.projects].sort((a,b)=>at(b)-at(a));
 }
-function plainTitle(t){ return String(t||'').replace(/[*_`#]+/g,'').replace(/\s+/g,' ').trim(); }
+// Without the marks of Markdown, and only those: "fix my_file_name.py" stood there as "myfilename.py".
+function plainTitle(t){
+  return String(t||'').replace(/^\s*(?:#{1,6}|[-*+>])\s+|`+/g,'')
+    .replace(/(^|[^\p{L}\p{N}*_\/\\])(\*{1,3}|_)(?=[\p{L}\p{N}"'\u201c(])([^*]*?[^\s*])\2(?![\p{L}\p{N}*_\/])/gu,'$1$3')
+    .replace(/([\p{L}\p{N}.,:;!?)"'\u201d])\*{2,3}(?![\p{L}\p{N}*\/])/gu,'$1')   // the end of one that began before
+    .replace(/\s+/g,' ').trim();
+}
 function currentTitle(){ const c=state.chats.find(c=>c.id===state.currentId); return c?c.title:'New Chat'; }
 function setConversationTitle(value){
   let title=plainTitle(value)||'New chat';

@@ -7,7 +7,10 @@ Markdown asterisks in sidebar titles.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+
+from test_using_a_model import needs_node, page
 
 from cagentic.agent import Agent
 from cagentic.gateway import GATEWAY_COMMANDS, Gateway, _as_title
@@ -90,6 +93,32 @@ def test_titles_lose_their_markdown() -> None:
     assert "function plainTitle(t)" in _JS
     assert _as_title('"**Binary search**"') == "Binary search"
     assert _as_title("\n# Trip to Rome.\nwhy I chose it") == "Trip to Rome"
+    assert _as_title('**"Best" laptop** under 500') == '"Best" laptop under 500'
+
+
+# What is called what. "fix my_file_name.py" stood in the sidebar as "fix myfilename.py".
+_NAMES = {
+    "fix my_file_name.py": "fix my_file_name.py",
+    "`total()` in __init__.py": "total() in __init__.py",
+    "what does **kwargs do": "what does **kwargs do",
+    "2*3*4 or 5 * 3, C# or F#": "2*3*4 or 5 * 3, C# or F#",
+    "all *.txt and src/**/*.py": "all *.txt and src/**/*.py",
+    "**Plan:** the _whole_ *week*": "Plan: the whole week",
+    "## Trip to Rome": "Trip to Rome",
+    "ünlü_dosya.txt, **Şehir** planı": "ünlü_dosya.txt, Şehir planı",
+}
+
+
+def test_a_title_keeps_what_only_looks_like_markdown() -> None:
+    assert {text: _as_title(text) for text in _NAMES} == _NAMES
+
+
+@needs_node
+def test_the_page_keeps_it_too() -> None:
+    shown = page(f"{json.dumps(list(_NAMES))}.map(plainTitle)", "plainTitle")
+    assert shown == list(_NAMES.values())
+    # A piece out of a message, where the search has found something.
+    assert page("plainTitle('the answer**: it is')", "plainTitle") == "the answer: it is"
 
 
 def test_a_model_thinking_out_loud_is_not_a_chat_title() -> None:
