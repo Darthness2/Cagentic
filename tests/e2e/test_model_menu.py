@@ -460,6 +460,59 @@ def test_two_windows_on_two_chats_keep_the_models_of_their_chats(gw, pg) -> None
         assert gw._model_spec == page.evaluate("state.settings.model")
 
 
+def two_chats(pg) -> list[str]:
+    """Two chats with a message each, the second one open."""
+    chats = []
+    for _ in range(2):
+        pg.click("#sidebarNewChatBtn")
+        until(pg, "!document.querySelector('.msg-row')&&!state.creatingChat")
+        pg.fill("#input", "hi there")
+        pg.press("#input", "Enter")
+        pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')")
+        chats.append(pg.evaluate("state.currentId"))
+    return chats
+
+
+def test_a_choice_stays_with_its_chat_when_another_one_is_opened_at_once(gw, pg, ollama) -> None:
+    # The chat opened meanwhile got the name of the choice in its header and its own model as the
+    # one that answers, and that one was put into memory as if it had been chosen.
+    one, two = two_chats(pg)
+    ollama.inside.clear()
+    pg.evaluate("memPoll()")
+    slowly(pg, "**/api/model", 0.8)
+
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
+    until(pg, f"state.currentId === '{one}'")
+    assert pg.inner_text("#msName") == "Qwen3 0.6B"
+    until(pg, "!mm.switching")
+    pg.wait_for_timeout(100)
+    assert pg.inner_text("#msName") == "Qwen3 0.6B"
+    assert (gw.shown_chat(one).spec, gw.shown_chat(two).spec) == (QWEN, LLAMA)
+    assert QWEN not in ollama.inside
+
+
+@pytest.mark.parametrize("opened", ["another chat", "a new chat"])
+def test_a_choice_right_after_a_click_on_another_chat_is_for_that_one(gw, pg, opened) -> None:
+    one, two = two_chats(pg)
+    slowly(pg, "**/api/chats/load" if opened == "another chat" else "**/api/chats/new", 0.6)
+    if opened == "another chat":
+        pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
+    else:
+        pg.click("#sidebarNewChatBtn")
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    assert pg.inner_text("#msName") == "Llama 3.2 3B"
+    assert pg.evaluate("state.currentId") == two  # the other one isn't there yet
+
+    until(pg, "!mm.switching")
+    now = pg.evaluate("state.currentId")
+    assert now == one if opened == "another chat" else now not in (one, two)
+    assert pg.inner_text("#msName") == "Llama 3.2 3B"
+    assert (gw._model_spec, gw.shown_chat(two).spec) == (LLAMA, QWEN)
+
+
 def test_deleting_the_open_chat_leaves_an_empty_one_with_its_model(gw, pg) -> None:
     # Another chat opened by itself, with a model of its own, and the next message went there.
     ids = []
