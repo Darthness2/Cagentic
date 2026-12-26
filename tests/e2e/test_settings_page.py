@@ -709,3 +709,79 @@ def test_a_service_of_ones_own_is_called_by_its_name_everywhere(gw, pg, monkeypa
         groups = "[...document.querySelectorAll('#setModel optgroup')].map(g=>g.label)"
         until(lambda: place in pg.evaluate(groups) or pg.evaluate(groups) == [])
         pg.evaluate("closeSettings()")
+
+
+def test_a_number_in_tuning_changes_only_by_what_is_typed(gw, pg):
+    # Whoever clicked into a box and then scrolled on with the mouse over it changed it on the way:
+    # an empty "Longest reply" became 1, so that every reply ended after one word, and an empty
+    # context length became 1,024. Both said "Saved".
+    Local(pg)
+    pg.set_viewport_size({"width": 1100, "height": 600})
+    pg.evaluate("openSettings('tuning')")
+    pg.click("#tnMore > summary")
+    body = pg.locator("#stBody")
+
+    def saved(name):
+        return gw.get_settings()["tuning"][name]
+
+    for name in ("num_ctx", "num_predict", "min_p"):
+        box = pg.locator(f"#tn-{name}")
+        box.click()
+        box.hover()
+        before = body.evaluate("e=>e.scrollTop")
+        pg.mouse.wheel(0, 60)
+        until(lambda b=before: body.evaluate("e=>e.scrollTop") > b)  # the page moves instead
+        assert box.input_value() == "" and saved(name) in (None, -1)
+        assert pg.evaluate("document.activeElement.id") == f"tn-{name}"
+        pg.keyboard.press("ArrowUp")  # by the browser's rule: the lowest number, and Min P 1
+        assert box.input_value() == ""
+        pg.keyboard.type("1")  # and one can still type
+        assert box.input_value() == "1"
+        pg.keyboard.press("Backspace")
+    port = pg.locator("#setGwPort")
+    pg.evaluate("openSettings('general'); $('#setGwPort').closest('details').open=true")
+    port.click()
+    was = port.input_value()
+    pg.mouse.wheel(0, 60)
+    pg.wait_for_timeout(100)
+    assert port.input_value() == was
+
+
+def test_a_comma_is_a_decimal_point_in_tuning(gw, pg):
+    # The box dropped it without a word: "0,1" was saved as 1, and "0,05" was refused as 5.
+    Local(pg)
+    pg.evaluate("openSettings('tuning')")
+    pg.click("#tnMore > summary")
+    for name, typed, value in (
+        ("min_p", "0,05", 0.05),
+        ("repeat_penalty", "1,1", 1.1),
+        ("presence_penalty", "-0,5", -0.5),
+        ("num_ctx", "16,384", 16384),  # there it can only stand between thousands
+    ):
+        pg.click(f"#tn-{name}")
+        pg.keyboard.type(typed)
+        pg.keyboard.press("Tab")
+        until(lambda n=name, v=value: gw.get_settings()["tuning"][n] == v)
+    # Pasted as well, in place of what is there.
+    pg.evaluate("openSettings('general')")
+    pg.fill("#setName", " 0,9")
+    pg.keyboard.press("ControlOrMeta+A")
+    pg.keyboard.press("ControlOrMeta+C")
+    pg.evaluate("openSettings('tuning')")
+    pg.fill("#tn-top_p", "0.5")
+    pg.keyboard.press("ControlOrMeta+A")
+    pg.keyboard.press("ControlOrMeta+V")
+    pg.keyboard.press("Tab")
+    until(lambda: gw.get_settings()["tuning"]["top_p"] == 0.9)
+
+
+def test_a_number_that_is_too_large_is_told_the_limit(gw, pg):
+    # "Enter a whole number, 1,024 or more" was the answer to 99,999,999,999.
+    Local(pg)
+    pg.evaluate("openSettings('tuning')")
+    pg.fill("#tn-num_ctx", "99999999999")
+    pg.press("#tn-num_ctx", "Tab")
+    until(lambda: "from 1,024 to 10,485,760" in pg.inner_text(".st-field-error"))
+    pg.fill("#tn-num_ctx", "12")
+    pg.press("#tn-num_ctx", "Tab")
+    until(lambda: "1,024 or more" in pg.inner_text(".st-field-error"))

@@ -6649,14 +6649,27 @@ document.querySelectorAll('#stPane-tuning [data-tune]').forEach(el=>{
     }
     // A number box holding something that isn't a number reads as empty; badInput tells them apart.
     if(el.validity.badInput||(el.value!==''&&!el.validity.valid)){
-      const lo=+el.min, hi=+el.max, whole=el.step==='1'?'a whole number':'a number';
-      stFieldError(el,hi>=1048576?'Enter '+whole+', '+lo.toLocaleString(UI_LANG)+' or more.':'Enter '+whole+' from '+lo+' to '+hi.toLocaleString(UI_LANG)+'.');
+      const lo=(+el.min).toLocaleString(UI_LANG), hi=+el.max, whole=el.step==='1'?'a whole number':'a number';
+      stFieldError(el,'Enter '+whole+(hi>=1048576&&!(+el.value>hi)?', '+lo+' or more.':' from '+lo+' to '+hi.toLocaleString(UI_LANG)+'.'));
       return;
     }
     stFieldError(el,''); if(name==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint');
     // Emptying a box goes back to the default: automatic, or Cagentic's own number.
     const fallback=(state.settings.tuning_defaults||{})[name];
     tnSave(name,el.value===''?(fallback===undefined?null:fallback):+el.value).then(()=>{ if(el.value==='') tnFill(); });
+  });
+});
+// A number box changes by itself: the wheel over the one with the keyboard counts it up and down, and so
+// do the arrow keys. Scrolling on made an empty “Longest reply” one token, and that was saved.
+document.querySelectorAll('#settingsModal input[type=number]').forEach(el=>{
+  // While it can't be written to, the wheel passes it by and the page scrolls.
+  el.addEventListener('wheel',()=>{ if(el===document.activeElement&&!el.readOnly){ el.readOnly=true; setTimeout(()=>{ el.readOnly=false; }); } },{passive:true});
+  if(!el.dataset.tune) return;
+  el.addEventListener('keydown',e=>{ if(/^Arrow(Up|Down)$/.test(e.key)&&(el.value===''||el.step==='any')) e.preventDefault(); });
+  // An English window drops a comma without a word: “0,1” was saved as 1.
+  if(el.step==='any') el.addEventListener('beforeinput',e=>{
+    if(!/^[^,]*,[^,]*$/.test(e.data||'')) return;
+    e.preventDefault(); document.execCommand('insertText',false,e.data.trim().replace(',','.'));
   });
 });
 $('#tn-compact_at').addEventListener('input',e=>{ $('#tnCompactVal').textContent=e.target.value+'%'; });
