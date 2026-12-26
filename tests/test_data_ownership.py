@@ -84,6 +84,20 @@ def test_backups_happen_at_most_daily_and_keep_a_week(tmp_path, monkeypatch):
     assert len(storage.list_backups()) == 7
 
 
+def test_the_daily_copies_do_not_fill_the_disk(tmp_path, monkeypatch):
+    """The photos in a chat are in every copy of it: with 300 MB of them, a week took 2 GB."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    storage.put("os_goals", "g1", {"id": "g1", "title": "x" * 500_000})
+    size = storage.backup_now(1.8e9).stat().st_size
+    for room, kept in ((size * 4.5, 4), (size, 2)):
+        monkeypatch.setattr(storage, "BACKUP_ROOM", room)
+        for day in range(1, 6):
+            now = 1.8e9 + day * (DAY + 60)
+            assert storage.maybe_backup(now) or room == size
+        copies = storage.list_backups()
+        assert len(copies) == kept and storage._made_at(copies[-1]) == int(now)
+
+
 def test_nobody_waits_until_the_daily_copy_is_made(tmp_path, monkeypatch):
     """The first start of a day began with a copy of everything, and the window stayed empty until
     that was done."""

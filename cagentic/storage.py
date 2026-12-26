@@ -464,6 +464,9 @@ BACKUP_EVERY_SECONDS = 24 * 3600
 # a week. Seven copies were kept, and for somebody who opens the app once a week the oldest of
 # those was 42 days old (Dec 2026).
 BACKUP_KEEP_SECONDS = 7 * 24 * 3600
+# What they may take together, though the two newest stay in any case. The photos of a chat are in
+# every copy: with 300 MB of them the week took 2 GB that nobody knew of.
+BACKUP_ROOM = 1024 * 1024 * 1024
 _BACKUP_NAME = re.compile(r"state-(\d{8}-\d{6})\.sqlite3")
 
 
@@ -545,10 +548,13 @@ def backup_now(now: float | None = None) -> Path | None:
 
 
 def delete_old_backups(now: float | None = None) -> None:
-    """Delete every copy older than a week, but never the only one that is left."""
+    """Delete every copy older than a week, and the oldest ones when all of them are too large,
+    but never the only one that is left."""
     current = now or time.time()
     copies = list_backups()
     keep = [copy for copy in copies if _usable(copy, current)] or copies[-1:]
+    while len(keep) > 2 and sum(map(_size, keep)) > BACKUP_ROOM:
+        del keep[0]
     for copy in copies:
         if copy in keep:
             continue
