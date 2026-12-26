@@ -1557,6 +1557,9 @@ def test_a_double_click_is_one_click(dialog: Dialog) -> None:
     page.locator("#firstModel [data-pull]").dblclick()
     page.wait_for_selector("#firstModel [data-cancel]")
     assert pressed() == []
+    page.keyboard.type("Hi there")  # and the second one didn't take the keyboard to Cancel either
+    assert pressed() == []
+    assert page.input_value("#input") == "Hi there"
     # The same with a download that failed, where Cancel comes in the place of "Try again".
     dialog.says[PULLS] = {"pulls": [{**row, "state": "error", "can_retry": True}]}
     again = page.locator("#firstModel").get_by_role("button", name="Try again")
