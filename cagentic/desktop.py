@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import atexit
 import errno
+import io
 import json
 import logging
 import os
@@ -39,6 +40,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -57,6 +59,7 @@ WEBVIEW2_DOWNLOAD_URL = (
 )
 
 PROMPT_LOOK = 1.0  # seconds between looks for a question that nobody has seen
+LOG_BYTES = 2 * 1024 * 1024
 
 # The page's two backgrounds, so neither the native window nor the title bar flashes a colour the
 # app never uses while the first paint is on its way. Same values as app.css --bg.
@@ -653,21 +656,52 @@ class SingleInstance:
 # ------------------------------------------------------------------------------ logging -----
 
 
+class LogFile(io.TextIOBase):
+    """desktop.log, for the logging module and for every `print` in the app.
+
+    Nothing that goes wrong with it reaches whoever writes. With a full disk the first `print` of
+    the start ended the start: "Cagentic couldn't start. The log has the details", over a log that
+    said nothing, and no way into the app to delete a model. It also starts over by itself when it
+    has grown long, and keeps the one before: in the tray the app runs for weeks.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self._file: io.FileIO | None = None
+        self._open()
+
+    def _open(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._file = io.FileIO(self._path, "a")
+        except OSError:
+            self._file = None
+
+    def write(self, text: str) -> int:
+        with self._lock:
+            try:
+                if self._file is not None:
+                    self._file.write(text.replace("\n", os.linesep).encode("utf-8", "replace"))
+                    if self._file.tell() > LOG_BYTES:
+                        self._file.close()  # or Windows doesn't let it be renamed
+                        try:
+                            os.replace(self._path, self._path.with_suffix(".log.1"))
+                        finally:
+                            self._open()
+            except OSError:
+                pass
+        return len(text)
+
+
 def setup_logging() -> Path:
     """Send everything to a log file; a windowed build has no console to print to.
 
     stdout and stderr are pointed at it too when they are missing (pythonw, a frozen windowed
     exe) — the runtime's terminal messages would otherwise raise on the first write.
     """
-    log_dir = config.config_dir() / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    path = log_dir / "desktop.log"
-    try:
-        if path.exists() and path.stat().st_size > 2 * 1024 * 1024:
-            os.replace(path, path.with_suffix(".log.1"))
-    except OSError:
-        pass
-    stream = open(path, "a", encoding="utf-8", errors="replace", buffering=1)  # noqa: SIM115
+    path = config.config_dir() / "logs" / "desktop.log"
+    stream: Any = LogFile(path)
     if sys.stdout is None or not getattr(sys.stdout, "isatty", lambda: False)():
         sys.stdout = stream
     if sys.stderr is None or not getattr(sys.stderr, "isatty", lambda: False)():
@@ -679,6 +713,16 @@ def setup_logging() -> Path:
     root.setLevel(logging.INFO)
     _log.info("Cagentic desktop %s starting (python %s)", __version__, sys.version.split()[0])
     return path
+
+
+def _cant_write() -> str:
+    """Why Cagentic can't write to its own folder, or "". A full disk is no reason not to open:
+    this is where models can be deleted."""
+    try:
+        with tempfile.TemporaryFile(dir=_desktop_dir()):
+            return ""
+    except OSError as exc:
+        return "" if exc.errno == errno.ENOSPC else str(exc)
 
 
 def _asset_path(name: str) -> Path:
@@ -1591,8 +1635,6 @@ def _get_webview2() -> None:
         "there, run it, then open Cagentic again.",
         question=True,
     ):
-        import webbrowser
-
         webbrowser.open(WEBVIEW2_DOWNLOAD_URL)
 
 
@@ -1602,7 +1644,6 @@ def self_test() -> int:
     What the Windows build job runs against the frozen exe — the failures a packager introduces
     (a data file left out, a module not collected) all show up here, and none need a display.
     """
-    import tempfile
     import urllib.request
 
     failures = []
@@ -1759,6 +1800,15 @@ def main(argv: list[str] | None = None) -> int:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)  # type: ignore[attr-defined]
         except Exception:
             pass
+
+    if reason := _cant_write():
+        if not background:  # else nobody asked for a window
+            _show_fatal(
+                "Cagentic can't write to its own folder, and it can't open without that:\n\n"
+                f"{config.config_dir()}\n\n({reason})\n\nCheck whether the folder or its drive is "
+                "write-protected, then open Cagentic again."
+            )
+        return 1
 
     app = DesktopApp(log_path)
     app._window_hidden = background and desktop_background.tray_supported()

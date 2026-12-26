@@ -8,6 +8,7 @@ serve-mode hook it relies on in cli.py.
 
 from __future__ import annotations
 
+import errno
 import http.server
 import json
 import queue
@@ -1235,6 +1236,76 @@ def test_only_a_missing_webview2_is_blamed_on_webview2(launch):
     assert code == 1 and browsed == []
     assert "couldn't open its window" in said[0] and "WebView2" not in said[0]
     assert "Python.Runtime.Loader" in said[0] and "desktop.log" in said[0]
+
+
+# ------------------------------------------------------- a disk that is full or protected --
+
+
+class FullDisk:
+    def write(self, data: bytes) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+
+def test_a_log_that_cant_be_written_stops_nobody(tmp_path):
+    """On a full disk the first `print` of the start ended the start."""
+    log = desktop.LogFile(tmp_path / "logs" / "desktop.log")
+    print("before", file=log)
+    file, log._file = log._file, FullDisk()
+    print("lost", file=log, flush=True)
+    log._file = file  # something was deleted
+    print("after: şğı", file=log)
+    text = (tmp_path / "logs" / "desktop.log").read_text(encoding="utf-8")
+    assert text.split() == ["before", "after:", "şğı"]
+    (tmp_path / "a file").write_text("")
+    print("no folder for it", file=desktop.LogFile(tmp_path / "a file" / "desktop.log"))
+
+
+def test_the_log_starts_over_while_the_app_runs(tmp_path, monkeypatch):
+    """It was looked at when the app started, and in the tray the app runs for weeks."""
+    monkeypatch.setattr(desktop, "LOG_BYTES", 2000)
+    path = tmp_path / "desktop.log"
+    log = desktop.LogFile(path)
+
+    def write(name: str) -> None:
+        for number in range(50):
+            log.write(f"{name}{number:02d}\n")
+
+    threads = [threading.Thread(target=write, args=(name,)) for name in "abcdefghijklmno"]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    kept = path.with_suffix(".log.1").read_text().split() + path.read_text().split()
+    assert path.stat().st_size <= 2000 and len(kept) > 400
+    assert {len(line) for line in kept} == {3}, "whole lines only"
+    # Another program reads it, and Windows doesn't let it be renamed: it grows for now.
+    monkeypatch.setattr(desktop.os, "replace", mock_denied)
+    for name in "pqrstuvwxy":
+        write(name)
+    assert "y49" in path.read_text() and path.stat().st_size > 2000
+
+
+def mock_denied(*paths) -> None:
+    raise PermissionError(errno.EACCES, "The process cannot access the file")
+
+
+def test_a_folder_that_cant_be_written_to_is_named(launch, tmp_path, monkeypatch):
+    """It ended with a Python traceback in a box."""
+    (tmp_path / "a file").write_text("")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "a file"))
+    code, said, _ = launch(PyWebview())
+    assert code == 1 and "can't write to its own folder" in said[0]
+    assert str(config.config_dir()) in said[0]
+    assert launch(PyWebview(), "--background")[1] == [], "nobody asked for a window"
+
+
+def test_a_full_disk_doesnt_keep_the_app_from_opening(launch, monkeypatch):
+    def full(**options):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(desktop.tempfile, "TemporaryFile", full)
+    pywebview = PyWebview()
+    assert launch(pywebview) == (0, [], []) and pywebview.opened
 
 
 # ---------------------------------------------------------------- the cli hook -------------
