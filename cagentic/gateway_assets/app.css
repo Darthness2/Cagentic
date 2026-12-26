@@ -969,6 +969,16 @@ body {
 .img-gate:focus-visible { outline: 2px solid var(--focus, var(--text)); outline-offset: 2px; }
 .img-gate strong { font-weight: 600; color: var(--text); }
 
+.hud-window[hidden] { display: none; }
+/* In the reply: the way to the card that belongs to it. */
+.pn-chip {
+  display: flex; align-items: center; gap: var(--s-2); width: fit-content; max-width: 100%; min-height: 36px;
+  margin: var(--s-2) 0; padding: 6px var(--s-3); border: 1px solid var(--border); border-radius: var(--r-control);
+  background: transparent; color: var(--text-2); font: var(--fs-sm) var(--ui); text-align: left; cursor: pointer;
+}
+.pn-chip:hover { border-color: var(--border-h); background: var(--surface); color: var(--text); }
+.pn-chip span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* ---- INTERACTIVE PANELS (inline, clickable) ------------------------------- */
 .ix-panel {
   margin: 10px 0 12px; padding: 13px 15px;
@@ -977,10 +987,7 @@ body {
   position: relative; animation: messageIn .32s var(--ease-out) both;
 }
 .ix-panel::before { display: none; }
-.ix-title {
-  font-size: var(--fs-xs); color: var(--accent);
-  margin-bottom: 11px;
-}
+.ix-title { margin-bottom: 11px; color: var(--text); font-size: var(--fs-sm); font-weight: 550; line-height: 1.45; }
 .ix-panel.ix-used { opacity: .62; border-left-color: var(--text-dim); }
 
 /* action buttons */
@@ -988,7 +995,7 @@ body {
 .ix-btn {
   flex: 0 1 auto; padding: 9px 16px; cursor: pointer;
   border: 1px solid var(--accent); background: var(--accent-dim);
-  color: var(--accent); font: var(--fs-xs) var(--ui);
+  color: var(--accent); font: var(--fs-sm) var(--ui);
   position: relative; overflow: hidden;
   transition: background .18s var(--ease), border-color .18s var(--ease), color .18s var(--ease);
 }
@@ -1027,7 +1034,7 @@ body {
 .ix-input:disabled { opacity: .55; }
 .ix-submit {
   padding: 9px 20px; cursor: pointer; border: 1px solid var(--accent);
-  background: var(--accent-dim); color: var(--accent); font: var(--fs-xs) var(--ui);
+  background: var(--accent-dim); color: var(--accent); font: var(--fs-sm) var(--ui);
   transition: background .18s var(--ease), border-color .18s var(--ease);
 }
 .ix-submit:hover { background: var(--accent-glow); border-color: var(--border-h); }

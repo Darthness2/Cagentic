@@ -102,6 +102,19 @@ CASES: dict[str, list[tuple]] = {
             [],
         )
     ],
+    # A question with buttons, a form, a list to tick off, and a chart.
+    "asks": [
+        (
+            "",
+            "Four things.\n\n"
+            '```hud\n{"panel":"choices","title":"Which?","prompt":"I take","options":["Red","Blue"]}\n```\n'
+            '```hud\n{"panel":"form","fields":[{"name":"city","label":"City"}],"submit":"To {city}."}\n```\n'
+            '```hud\n{"panel":"checklist","items":["Bread","Milk"]}\n```\n'
+            '```hud\n{"panel":"bar","title":"Votes","labels":["Yes","No"],"values":[12,3]}\n```',
+            [],
+        ),
+        ("", "Noted.", []),
+    ],
     "remember": [
         ("", "", [READ, call("memory", op="remember", text="Sam prefers tabs", kind="work")]),
         ("", "Noted.", []),
@@ -611,6 +624,99 @@ def test_what_a_panel_shows_can_be_copied(page) -> None:
         show(page, panel)
         page.click(".hud-win-copy")
         assert page.evaluate("window.copied") == text
+
+
+ASKED = """[...document.querySelectorAll('.ix-panel')].map(p => [p.classList.contains('ix-used'),
+  [...p.querySelectorAll('.ix-active')].map(b => b.innerText.trim()).join(),
+  [...p.querySelectorAll('input')].map(i => i.type === 'checkbox' ? i.checked : i.value).join()])"""
+
+
+def test_what_was_answered_stays_answered(page) -> None:
+    """Opened again, every old button could be pressed once more, and the ticks were gone."""
+    say(page, "asks")
+    finish(page)
+    # Nothing typed: "To ." was sent.
+    page.click(".ix-submit")
+    assert page.locator(".msg-row.user").count() == 1
+    page.click(".ix-check >> nth=1")
+    page.click(".ix-choice >> nth=1")
+    until(lambda: page.locator(".msg-row.user").count() == 2)
+    finish(page)
+    assert page.inner_text(".msg-row.user >> nth=1 >> .user-message-text") == "I take Blue"
+    # The form was not answered, so it still works, here and after the chat was left.
+    half = [[True, "Blue", ""], [False, "", ""], [False, "", "false,true"]]
+    assert page.evaluate(ASKED) == half
+    reloaded(page)
+    assert page.evaluate(ASKED) == half
+    page.fill(".ix-form input", "Izmir")
+    page.press(".ix-form input", "Enter")
+    until(lambda: page.locator(".msg-row.user").count() == 3)
+    finish(page)
+    whole = [half[0], [True, "Send", "Izmir"], half[2]]
+    live = page.evaluate(DUMP)
+    assert page.evaluate(ASKED) == whole
+    assert reloaded(page) == live and page.evaluate(ASKED) == whole
+
+
+def test_the_newest_question_gets_the_answer(page) -> None:
+    ask = {
+        "role": "assistant",
+        "content": '```hud\n{"panel":"actions","buttons":["Yes","No"]}\n```',
+    }
+    chat = [{"role": "user", "content": "Go"}, ask, {"role": "user", "content": "Later"}, ask]
+    page.evaluate("many => { clearLog(); drawSaved(many); }", chat)
+    assert [used for used, *_ in page.evaluate(ASKED)] == [False, False]
+    chat.append({"role": "user", "content": "Yes"})
+    page.evaluate("many => { clearLog(); drawSaved(many); }", chat)
+    assert [used for used, *_ in page.evaluate(ASKED)] == [False, True]
+
+
+def test_a_chart_belongs_to_its_answer(page) -> None:
+    cards = "_visibleWorkspaceWindows().map(w => w.querySelector('.hud-win-title').innerText)"
+    say(page, "asks")
+    finish(page)
+    # The answer has a button to it, and what was closed stays closed until that is pressed.
+    page.click(".hud-win-close")
+    reloaded(page)
+    assert page.evaluate(cards) == []
+    page.click(".pn-chip")
+    assert page.evaluate(cards) == ["Votes"]
+    # Written again without a chart: the old one stood on beside the new answer.
+    page.hover(".msg-row.user")
+    page.click('.msg-row.user [data-act="edit"]')
+    page.fill(".edit-area", "case panels")
+    page.press(".edit-area", "Enter")
+    until(lambda: page.locator(".pn-chip").count() == 3)
+    finish(page)
+    assert page.evaluate(cards) == ["Sales", "Won", "Won"]
+    reloaded(page)
+    assert page.evaluate(cards) == ["Sales", "Won", "Won"]
+
+
+def test_an_answer_that_is_only_a_chart_is_not_an_empty_line(page) -> None:
+    page.evaluate(
+        "navigator.clipboard.writeText = t => { window.copied = t; return Promise.resolve(); }"
+    )
+    chart = '```hud\n{"panel":"bar","title":"Votes","labels":["Yes"],"values":[12]}\n```'
+    page.evaluate(
+        "many => { clearLog(); drawSaved(many); }", [{"role": "assistant", "content": chart}]
+    )
+    assert page.inner_text(".pn-chip") == "Votes"
+    page.hover(".msg-row.assistant")
+    page.click('.msg-row.assistant [data-act="copy"]')
+    assert page.evaluate("window.copied") == "Yes\t12"
+
+
+def test_half_a_panel_is_nothing_to_read(page) -> None:
+    """A reply stopped inside a panel ended in half of its JSON; one without the last fence in all of it."""
+    whole = '{"panel":"bar","title":"Votes","labels":["Yes"],"values":[12]}'
+    for text, cards in ((whole[:30], 0), (whole, 1)):
+        page.evaluate("clearViewport()")
+        chat = [{"role": "assistant", "content": f"Here it comes.\n\n```hud\n{text}"}]
+        page.evaluate("many => { clearLog(); drawSaved(many); }", chat)
+        assert page.inner_text(".msg-body").strip() == "Here it comes."
+        assert page.locator(".j-thread pre").count() == 0
+        assert page.locator(".hud-window").count() == cards
 
 
 HOSTILE = [

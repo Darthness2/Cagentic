@@ -712,12 +712,13 @@ document.addEventListener('click',e=>{
 },true);
 
 // ---- HUD --------------------------------------------------------------------
-const HUD_RX = /```hud\s*\n?([\s\S]*?)```/g;
+// A reply that was stopped, or a model that forgot the last fence, ends inside a block.
+const HUD_RX = /```hud\s*\n?([\s\S]*?)(```|$)/g;
 // What a reply carries for the app rather than for the reader: a chart's JSON, the plan, step
 // markers, a tool call written out by a model without tool support. The page draws each of them
 // itself. One function for the live text, the saved text and Copy: each used to strip its own
 // share, so the plan was shown twice and raw JSON came back after a reload.
-const DIRECTIVES_RX=/```hud\s*\n?[\s\S]*?```|<plan>[\s\S]*?<\/plan>|<step\s+\d+(?:\s*\/\s*\d+)?\s*>|<tool>[\s\S]*?<\/tool>/gi;
+const DIRECTIVES_RX=/```hud\s*\n?[\s\S]*?(?:```|$)|<plan>[\s\S]*?<\/plan>|<step\s+\d+(?:\s*\/\s*\d+)?\s*>|<tool>[\s\S]*?<\/tool>/gi;
 // The same while it is still being typed, from a whole opening mark down to "<pl" or "```h".
 const OPEN_DIRECTIVE_RX=/(?:```hud|<plan>|<tool>|<step\s|<[\uFF5C|]tool\u2581)[\s\S]*$/i;
 const STARTED_DIRECTIVE_RX=/(?:<(?:p(?:l(?:an?)?)?|t(?:o(?:ol?)?)?|s(?:t(?:ep?)?)?)?|```h(?:ud?)?)$/i;
@@ -735,10 +736,10 @@ function extractHud(text){
   const out=[]; let m;
   HUD_RX.lastIndex=0;
   while((m=HUD_RX.exec(text||''))!==null){
-    const raw=m[1].trim(), obj=looseJson(raw);
+    const raw=m[1].trim(), obj=looseJson(raw), half=!m[2];
     // Two panels in one block, as a list or one below the other.
-    if(Array.isArray(obj)&&obj.length&&obj.every(o=>o&&o.panel)) obj.forEach((o,i)=>out.push({raw:raw+'#'+i,obj:o}));
-    else out.push({raw,obj:obj&&typeof obj==='object'?obj:{}});
+    if(Array.isArray(obj)&&obj.length&&obj.every(o=>o&&o.panel)) obj.forEach((o,i)=>out.push({raw:raw+'#'+i,obj:o,half}));
+    else out.push({raw,obj:obj&&typeof obj==='object'?obj:{},half});
   }
   return out;
 }
@@ -853,16 +854,18 @@ function renderPanels(text){
   if(!found.length) return;
   // Handle clear directives first
   found.forEach(({obj})=>{ if(panelKind(obj)==='clear') clearViewport(); });
-  found.forEach(({raw,obj})=>{
+  found.forEach(({raw,obj,half})=>{
     const type=panelKind(obj);
     if(type==='clear') return;
     // Interactive panels live inline in the conversation, in the reply that asked.
     if(INTERACTIVE_TYPES.has(type)){
-      addPart(drawnOr(null,()=>buildInteractive(obj))||asWritten(raw)); scrollDown();
-      return;
+      const asked=drawnOr(null,()=>buildInteractive(obj,raw));
+      if(asked||!half) addPart(asked||asWritten(raw)).closest('.msg-row').classList.remove('tool-only');
+      scrollDown(); return;
     }
-    // What is looked at for longer belongs beside the conversation.
-    if(!showPanel(obj,raw)) addPart(asWritten(raw));
+    // What is looked at for longer belongs beside the conversation. Half of one that can't be drawn
+    // is nothing to read either.
+    if(!showPanel(obj,raw)&&!half) addPart(asWritten(raw));
   });
 }
 // ---- INTERACTIVE WIDGETS ----------------------------------------------------
@@ -873,74 +876,97 @@ function _sendFromWidget(text){
   if(log.querySelector('.j-empty')) clearLog();
   send(text);
 }
-function _markUsed(wrap, activeEl){
+function _markUsed(wrap,activeEl){
   wrap.classList.add('ix-used');
   if(activeEl) activeEl.classList.add('ix-active');
-  wrap.querySelectorAll('button,input').forEach(el=>{ el.disabled=true; });
+  wrap.querySelectorAll('button,input,select').forEach(el=>{ el.disabled=true; });
+}
+// What was ticked off in a list and which cards were closed. Both were as before as soon as the chat
+// was opened again. The oldest go first.
+const _KEPT_KEY='cagentic_panels';
+function panelKept(raw,value){
+  let kept={}, key=5381; try{ kept=JSON.parse(localStorage.getItem(_KEPT_KEY))||{}; }catch(e){}
+  for(const c of raw) key=(key*33^c.codePointAt(0))>>>0;
+  key=state.currentId+':'+key.toString(36);
+  if(value===undefined) return kept[key];
+  delete kept[key]; if(value) kept[key]=value;
+  Object.keys(kept).slice(0,-300).forEach(k=>delete kept[k]);
+  try{ localStorage.setItem(_KEPT_KEY,JSON.stringify(kept)); }catch(e){}
+}
+/* Whether a question was answered is read from what was sent after it, live and in a chat opened
+   again. There, all its buttons could be pressed once more. The newest question comes first: two
+   can offer the same "Yes". */
+function syncAnswered(){
+  const sent=[...getThread().querySelectorAll('.msg-row.user')], taken=new Set();
+  [...getThread().querySelectorAll('.ix-panel')].reverse().forEach(panel=>{
+    if(!panel._answered) return;
+    const after=sent.filter(r=>panel.compareDocumentPosition(r)&Node.DOCUMENT_POSITION_FOLLOWING);
+    let el=null; const row=after.find((r,i)=>!taken.has(r)&&(el=panel._answered(String(r._rawMessage||'').trim(),i===0)));
+    if(!row&&panel._waiting) return; // pressed, and its message waits for the reply being written
+    taken.add(row); panel._waiting=false;
+    panel.classList.remove('ix-used'); panel.querySelectorAll('.ix-active').forEach(b=>b.classList.remove('ix-active'));
+    panel.querySelectorAll('button,input,select').forEach(b=>{ b.disabled=false; });
+    if(row) _markUsed(panel,el);
+  });
 }
 let _interactiveFieldSeq=0;
-function buildInteractive(p){
-  const type=panelKind(p);
-  const wrap=document.createElement('div');
-  wrap.className='ix-panel ix-'+type;
-  const title=p.title?'<div class="ix-title">'+esc(p.title)+'</div>':'';
-  if(type==='actions'){
-    const btns=(p.buttons||p.items||[]);
-    wrap.innerHTML=title+'<div class="ix-actions-row">'+btns.map((b,i)=>{
-      const label=asText(b.label||b.prompt||b);
-      return '<button class="ix-btn" data-i="'+i+'">'+esc(label)+'</button>';
-    }).join('')+'</div>';
-    wrap.querySelectorAll('.ix-btn').forEach(btn=>{ btn.onclick=()=>{
-      const b=btns[+btn.dataset.i];
-      const prompt=asText(b.prompt||b.send||b.label||b);
-      _markUsed(wrap,btn); _sendFromWidget(prompt);
-    }; });
-  } else if(type==='choices'){
-    const opts=(p.options||p.items||[]); const pre=asText(p.prompt||'');
-    wrap.innerHTML=title+'<div class="ix-choices-list">'+opts.map((o,i)=>{
-      const label=asText(o.label||o);
-      return '<button class="ix-choice" data-i="'+i+'"><span class="ix-choice-mark"><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></span>'+esc(label)+'</button>';
-    }).join('')+'</div>';
-    wrap.querySelectorAll('.ix-choice').forEach(btn=>{ btn.onclick=()=>{
-      const o=opts[+btn.dataset.i];
-      const prompt=o.prompt?asText(o.prompt):pre+asText(o.label||o);
-      _markUsed(wrap,btn); _sendFromWidget(prompt);
-    }; });
+const _FIELD_TYPES=/^(?:date|time|datetime-local|month|week|number|email|tel|url)$/;
+function buildInteractive(p,raw){
+  const type=panelKind(p), wrap=document.createElement('div'); wrap.className='ix-panel ix-'+type;
+  const named=o=>asText(_isMap(o)?_pick(o,'label','text','title','name','value','prompt'):o);
+  const put=(title,inner)=>{ wrap.innerHTML=(title?'<div class="ix-title">'+esc(title)+'</div>':'')+inner; };
+  const say=(text,el)=>{ wrap._waiting=true; _markUsed(wrap,el); _sendFromWidget(text); };
+  let title=asText(p.title);
+  if(type==='actions'||type==='choices'){
+    const given=_list(_pick(p,'buttons','options','choices','actions','items')); if(!given.length) return null;
+    let lead=type==='choices'?asText(p.prompt):'';
+    // "Which one?" is the question, not the start of the answer.
+    if(/\?\s*$/.test(lead)){ title=title||lead; lead=''; } else if(lead&&!/\s$/.test(lead)) lead+=' ';
+    const says=given.map(o=>asText(_isMap(o)&&_pick(o,'prompt','send','message')||lead+named(o)).trim());
+    put(title,type==='actions'?'<div class="ix-actions-row">'+given.map(o=>'<button class="ix-btn" type="button">'+esc(named(o))+'</button>').join('')+'</div>'
+      :'<div class="ix-choices-list">'+given.map(o=>'<button class="ix-choice" type="button"><span class="ix-choice-mark"><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></span>'+esc(named(o))+'</button>').join('')+'</div>');
+    const buttons=[...wrap.querySelectorAll('button')];
+    buttons.forEach((b,i)=>{ b.onclick=()=>say(says[i],b); });
+    wrap._answered=text=>buttons[says.indexOf(text)];
   } else if(type==='form'){
-    const fields=(p.fields||[]); const btnLabel=p.button||'Submit';
-    const formId='ix-form-'+(++_interactiveFieldSeq);
-    wrap.innerHTML=title+'<div class="ix-form-fields">'+fields.map((f,i)=>{
-      const name=f.name||('field'+i);
-      const inputId=formId+'-'+i;
-      const lab=f.label?'<label class="ix-flabel" for="'+inputId+'">'+esc(f.label)+'</label>':'';
-      const accessibleName=f.label?'':' aria-label="'+esc(f.placeholder||name)+'"';
-      return '<div class="ix-field">'+lab+'<input id="'+inputId+'" class="ix-input" data-name="'+esc(name)+'" placeholder="'+esc(f.placeholder||'')+'" value="'+esc(f.value||'')+'"'+accessibleName+'/></div>';
-    }).join('')+'</div><button class="ix-submit" type="button">'+esc(btnLabel)+'</button>';
+    const fields=_list(_pick(p,'fields','inputs','items')).map((f,i)=>({...(_isMap(f)?f:{}),label:named(_isMap(f)?{...f,prompt:undefined}:f),name:asText(_isMap(f)&&f.name||(_isMap(f)?'field'+i:f))}));
+    if(!fields.length) return null;
+    let template=asText(p.submit||p.prompt), button=p.button; const hole=/\{\s*([^{}]+?)\s*\}/g;
+    // Without a place for the answers they went out as bare words, or not at all.
+    if(template.search(hole)<0){ button=button||template; template=fields.length>1?fields.map((f,i)=>(f.label||f.name)+': {'+i+'}').join('\n'):'{0}'; }
+    const at=key=>{ const i=fields.findIndex(f=>[f.name,f.label].some(n=>n.toLowerCase()===key.toLowerCase())); return i<0&&/^\d+$/.test(key)?+key:i; };
+    const id='ix-form-'+(++_interactiveFieldSeq)+'-';
+    put(title,'<div class="ix-form-fields">'+fields.map((f,i)=>{
+      const options=_list(f.options||f.choices).map(o=>asText(_isMap(o)?_pick(o,'label','value','name'):o)), about='id="'+id+i+'" class="ix-input"'+(f.label?'':' aria-label="'+esc(f.placeholder||f.name)+'"');
+      return '<div class="ix-field">'+(f.label?'<label class="ix-flabel" for="'+id+i+'">'+esc(f.label)+'</label>':'')+(options.length?'<select '+about+'>'+options.map(o=>'<option'+(o===asText(f.value)?' selected':'')+'>'+esc(o)+'</option>').join('')+'</select>'
+        :'<input '+about+' type="'+(_FIELD_TYPES.test(f.type)?f.type:'text')+'" placeholder="'+esc(f.placeholder||'')+'" value="'+esc(f.value||'')+'"/>')+'</div>';
+    }).join('')+'</div><button class="ix-submit" type="button">'+esc(button||'Send')+'</button>');
+    const inputs=[...wrap.querySelectorAll('.ix-input')], done=wrap.querySelector('.ix-submit'), asked=[...template.matchAll(hole)].map(m=>at(m[1])).filter(i=>inputs[i]);
     const submit=()=>{
-      const vals={};
-      wrap.querySelectorAll('.ix-input').forEach(inp=>{ vals[inp.dataset.name]=inp.value.trim(); });
-      let out=asText(p.submit||p.prompt||'');
-      if(out) out=out.replace(/\{(\w+)\}/g,(m,k)=>vals[k]!==undefined?vals[k]:m);
-      else out=Object.values(vals).filter(Boolean).join(' ');
-      _markUsed(wrap,wrap.querySelector('.ix-submit')); _sendFromWidget(out);
+      // "What's the weather in ?" was sent when nothing had been typed.
+      const empty=inputs.find((el,i)=>asked.includes(i)&&!el.value.trim()&&fields[i].required!==false&&!fields[i].optional);
+      if(empty){ empty.focus(); return; }
+      say(template.replace(hole,(m,key)=>inputs[at(key)]?inputs[at(key)].value.trim():m),done);
     };
-    wrap.querySelector('.ix-submit').onclick=submit;
-    wrap.querySelectorAll('.ix-input').forEach(inp=>inp.addEventListener('keydown',e=>{
-      if(e.key==='Enter'){ e.preventDefault(); submit(); }
-    }));
+    done.onclick=submit;
+    inputs.forEach(el=>el.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); submit(); } }));
+    const words=template.split(hole).filter((_,i)=>i%2===0), form=new RegExp('^'+words.map(w=>w.trim().replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('\\s*([\\s\\S]*?)\\s*')+'$');
+    wrap._answered=(text,next)=>{
+      const m=(next||words.join('').trim().length>3)&&form.exec(text); if(!m) return null;
+      asked.forEach((i,k)=>{ inputs[i].value=m[k+1]; }); return done;
+    };
   } else if(type==='checklist'){
-    const items=(p.items||[]);
-    wrap.innerHTML=title+'<div class="ix-checklist-list">'+items.map(it=>{
-      const label=asText(it.label||it), done=it.done;
-      return '<label class="ix-check'+(done?' checked':'')+'"><input type="checkbox" '+(done?'checked':'')+'/><span class="ix-box"></span><span class="ix-clabel">'+esc(label)+'</span></label>';
-    }).join('')+'</div>';
-    wrap.querySelectorAll('.ix-check').forEach(c=>{
-      const cb=c.querySelector('input');
-      cb.addEventListener('change',()=>c.classList.toggle('checked',cb.checked));
-    });
-  } else { return null; }
+    const items=_list(_pick(p,'items','steps','tasks','list','options')); if(!items.length) return null;
+    const ticked=panelKept(raw)||items.map((it,i)=>_isMap(it)&&(it.done??it.checked??it.completed)===true?i:-1);
+    put(title,'<div class="ix-checklist-list">'+items.map((it,i)=>{ const on=ticked.includes(i);
+      return '<label class="ix-check'+(on?' checked':'')+'"><input type="checkbox"'+(on?' checked':'')+'/><span class="ix-box"></span><span class="ix-clabel">'+esc(named(it))+'</span></label>';
+    }).join('')+'</div>');
+    const boxes=[...wrap.querySelectorAll('input')];
+    boxes.forEach(box=>box.addEventListener('change',()=>{ box.closest('.ix-check').classList.toggle('checked',box.checked); panelKept(raw,boxes.flatMap((b,i)=>b.checked?[i]:[])); }));
+  } else return null;
   return wrap;
 }
+
 // ---- PANELS: WHAT A MODEL PUT IN THEM ----------------------------------------
 /* What a model is told to write (cagentic/gateway.py, _HUD_INSTRUCTIONS; tools.py, _WIDGET_SHAPES)
    and what it writes are two things: a chart comes the way Chart.js takes it, the rows of a table as
@@ -1322,12 +1348,14 @@ function buildPanelInner(p){
   }
 }
 
-/* The card of a panel, beside the conversation. The same one asked for again comes back, and into view:
-   "here it is" was all that happened when it had been closed, or stood further up. */
+/* The card of a panel, beside the conversation, and in the reply a button that brings it into view:
+   nothing told which answer a chart came from, and an answer that was only a chart was an empty line.
+   The same panel asked for again comes back; "here it is" was all that happened when it had been
+   closed, or stood further up. */
 const _CARD_TITLES={bar:'Chart',line:'Chart',pie:'Chart',web:'Links',image:'Picture',metric:'Figure',stats:'Figures',alert:'Notice'};
 function showPanel(p,key,instead){
   let win=state.renderedPanels.get(key);
-  if(!win||!win.isConnected){
+  if(!win){
     const kind=panelKind(p), inner=drawnOr('',()=>buildPanelInner(p))||instead; if(!inner) return false;
     const title=asText(p.title)||_CARD_TITLES[kind]||kind.charAt(0).toUpperCase()+kind.slice(1);
     win=document.createElement('section'); win.className='hud-window'; win.setAttribute('aria-label',title);
@@ -1339,12 +1367,19 @@ function showPanel(p,key,instead){
     const copy=win.querySelector('.hud-win-copy');
     if(win.querySelector(_CARD_ROWS)) _wireCopy(copy,()=>cardText(win)); else copy.remove();
     win.querySelector('.hud-win-close').addEventListener('click',e=>{e.stopPropagation();_closeWindow(win);});
-    state.renderedPanels.set(key,win);
-    $('#windowLayer').appendChild(win); _syncWorkspacePane();
+    state.renderedPanels.set(key,win); win._key=key; win._chips=[];
   }
-  else if(state.closedWindows.includes(win)) _restoreWindow(win);
-  const layer=$('#windowLayer'); layer.scrollTop=win.offsetTop-layer.offsetTop-12;
+  const chip=document.createElement('button'); chip.type='button'; chip.className='pn-chip'; chip._card=win;
+  chip.innerHTML='<svg class="ico sm" aria-hidden="true"><use href="#i-chart"/></svg><span>'+esc(win.getAttribute('aria-label'))+'</span>';
+  chip.onclick=()=>openCard(win);
+  win._chips.push(chip); addPart(chip).closest('.msg-row').classList.remove('tool-only'); openCard(win,_drawing&&panelKept(key)===1);
   return true;
+}
+function openCard(win,closed){
+  const layer=$('#windowLayer'); if(!win.isConnected) layer.appendChild(win);
+  if(closed){ _closeWindow(win); return; }
+  if(state.closedWindows.includes(win)) _restoreWindow(win); else _syncWorkspacePane();
+  layer.scrollTop=win.offsetTop-layer.offsetTop-12;
 }
 // What a card says, to paste: a line for each row and a tab between its cells, so that a table is one
 // again in a spreadsheet.
@@ -1368,10 +1403,14 @@ const WORKSPACE_OVERLAY_MEDIA=window.matchMedia('(max-width: 767px)');
 let _workspaceReturnFocus=null;
 function _visibleWorkspaceWindows(){
   return [...$('#windowLayer').querySelectorAll('.hud-window')]
-    .filter(win=>win.style.display!=='none');
+    .filter(win=>win.style.display!=='none'&&!win.hidden);
 }
 function _syncWorkspacePane(){
   const pane=$('#workspacePane'); if(!pane) return;
+  // A card goes with the reply it came from: the chart of an answer that was written again stood on
+  // beside the new one.
+  $('#windowLayer').querySelectorAll('.hud-window').forEach(win=>{ win.hidden=!win._chips.some(c=>c.isConnected); });
+  _updateRestorePill();
   const wasOpen=!pane.classList.contains('hidden');
   const visible=_visibleWorkspaceWindows();
   const mobileSheet=WORKSPACE_OVERLAY_MEDIA.matches;
@@ -1396,11 +1435,13 @@ function _syncWorkspacePane(){
     requestAnimationFrame(()=>returnFocus.focus());
   }
 }
+function _putAway(win){
+  win.style.display='none'; panelKept(win._key,1);
+  if(!state.closedWindows.includes(win)) state.closedWindows.push(win);
+}
 function _closeWindow(win){
   const ownedFocus=win.contains(document.activeElement);
-  win.style.display='none';
-  if(!state.closedWindows.includes(win)) state.closedWindows.push(win);
-  _updateRestorePill();
+  _putAway(win);
   _syncWorkspacePane();
   if(ownedFocus){
     const remaining=_visibleWorkspaceWindows();
@@ -1409,9 +1450,8 @@ function _closeWindow(win){
   }
 }
 function _restoreWindow(win){
-  win.style.display='';
+  win.style.display=''; panelKept(win._key,0);
   state.closedWindows=state.closedWindows.filter(w=>w!==win);
-  _updateRestorePill();
   _syncWorkspacePane();
 }
 function clampHudWindows(){
@@ -1421,15 +1461,16 @@ function _updateRestorePill(){
   const pill=$('#restorePill');
   const dd=$('#restoreDropdown');
   if(!pill) return;
-  if(state.closedWindows.length===0){
+  const closed=state.closedWindows.filter(w=>!w.hidden);
+  if(!closed.length){
     pill.style.display='none';
     pill.classList.remove('open');
     $('#restorePillBtn').setAttribute('aria-expanded','false');
     return;
   }
   pill.style.display='';
-  pill.querySelector('.restore-pill-count').textContent=state.closedWindows.length;
-  dd.innerHTML=state.closedWindows.map((w,i)=>{
+  pill.querySelector('.restore-pill-count').textContent=closed.length;
+  dd.innerHTML=closed.map((w,i)=>{
     const t=w.querySelector('.hud-win-title');
     const label=t?t.textContent:('Panel '+(i+1));
     return '<button class="restore-item" type="button" role="menuitem" data-ri="'+i+'">'+
@@ -1437,7 +1478,7 @@ function _updateRestorePill(){
   }).join('');
   dd.querySelectorAll('.restore-item').forEach(el=>{
     el.onclick=()=>{
-      const idx=+el.dataset.ri, win=state.closedWindows[idx]; _restoreWindow(win);
+      const idx=+el.dataset.ri, win=closed[idx]; _restoreWindow(win);
       requestAnimationFrame(()=>{
         const remaining=[...dd.querySelectorAll('.restore-item')];
         if(remaining.length) remaining[Math.min(idx,remaining.length-1)].focus();
@@ -1484,16 +1525,11 @@ function clearViewport(){
   _winCascade=0;
   const layer=$('#windowLayer');
   if(layer) layer.innerHTML='';
-  _updateRestorePill();
   _syncWorkspacePane();
 }
 
 $('#workspaceCloseBtn').addEventListener('click',()=>{
-  _visibleWorkspaceWindows().forEach(win=>{
-    win.style.display='none';
-    if(!state.closedWindows.includes(win)) state.closedWindows.push(win);
-  });
-  _updateRestorePill();
+  _visibleWorkspaceWindows().forEach(_putAway);
   _syncWorkspacePane();
   if(!WORKSPACE_OVERLAY_MEDIA.matches) requestAnimationFrame(()=>$('#restorePillBtn')?.focus());
 });
@@ -1739,7 +1775,8 @@ function addUser(text,presentation={}){
   const message=displayText?'<div class="user-message-text">'+esc(displayText)+'</div>':'';
   r.innerHTML='<div class="bubble">'+message+_userAttachmentsHTML(parsed.attachments)+'</div><div class="msg-actions">'+MSG_ACTIONS_HTML+'</div>';
   wireMsgActions(r,idx,text,displayText); showPictures(r);
-  getThread().appendChild(r); foldLong(r); trimThread(); scrollDown(true); return r;
+  getThread().appendChild(r); if(!_drawing) syncAnswered();
+  foldLong(r); trimThread(); scrollDown(true); return r;
 }
 // A pasted log or file filled several screens before the answer. It folds, and opens on request.
 function foldLong(row){
@@ -1762,6 +1799,8 @@ function truncateAfter(row, includeSelf){
     if(cutting) toRemove.push(ch);
   }
   toRemove.forEach(ch=>ch.remove());
+  // After what is done with them: an edit that came to nothing puts them back.
+  requestAnimationFrame(()=>{ syncAnswered(); _syncWorkspacePane(); });
   // Backend edit/delete endpoints address visible user messages by their
   // current zero-based position. Keep the next locally assigned index aligned
   // after truncating an earlier branch of the conversation.
@@ -1931,7 +1970,10 @@ function wireReplyActions(row){
   _wireCopy(acts.querySelector('[data-act="copy"]'), ()=>replyText(row));
   acts.querySelector('[data-act="regen"]').onclick=()=>regenerate(row);
 }
-function replyText(row){ return (row._rawParts||[]).map(t=>shownText(t)).filter(Boolean).join('\n\n'); }
+function replyText(row){
+  // Of an answer that is only a chart or only a question, what stands there.
+  return (row._rawParts||[]).map(t=>shownText(t)).filter(Boolean).join('\n\n')||[...row.querySelectorAll('.pn-chip,.ix-panel')].map(el=>el._card?cardText(el._card):el.innerText).join('\n\n');
+}
 /* The one line over a reply's folded steps, and it says what they were: "Read 2 files, ran a
    command", and "Running a command…" while that goes on. It said "Used 3 tools", so the only way
    to learn what had happened, or what was taking so long, was to open it. */
@@ -3466,7 +3508,7 @@ function drawSaved(messages){
     // One message that can't be drawn must not keep the whole chat shut.
     console.error('A message could not be drawn:',e); addNote('Part of this chat can\u2019t be shown.',true);
   } }); } finally { _drawing=false; }
-  endReply(); scrollDown();
+  endReply(); syncAnswered(); scrollDown();
 }
 function setCurrent(cur){
   // Leaving a chat ends its reply on the page as well. It used to go on into the chat that was
