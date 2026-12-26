@@ -772,6 +772,35 @@ def test_a_model_picked_in_a_new_chat_leaves_the_question_of_another_alone(gw, p
     assert "cancelled" not in pg.inner_text("#log")
 
 
+@pytest.mark.parametrize("opens", ["openModels()", "toggleModelMenu(true)"])
+def test_a_second_esc_after_a_window_does_not_stop_the_reply(gw, pg, ollama, opens) -> None:
+    # Closed with a double Esc, or with one more because the window was still fading away: the answer
+    # that somebody had waited for was gone.
+    ollama.script.reply_delay = 2.5
+    pg.fill("#input", "hi there")
+    pg.press("#input", "Enter")
+    until(pg, "state.busy")
+    pg.evaluate(opens)
+
+    pg.keyboard.press("Escape")
+    until(pg, "!_visibleDialog() && !menuOpen()")
+    pg.wait_for_timeout(100)
+    pg.keyboard.press("Escape")
+
+    expect(pg.locator("#log")).to_contain_text("Hello from the fake model.")
+    assert "stopped" not in pg.inner_text("#log")
+
+    # Alone, and a moment later, it does.
+    pg.fill("#input", "once more")
+    pg.press("#input", "Enter")
+    until(pg, "state.busy")
+    pg.evaluate(opens)
+    pg.keyboard.press("Escape")
+    pg.wait_for_timeout(800)
+    pg.keyboard.press("Escape")
+    expect(pg.locator("#log")).to_contain_text("This reply was stopped.")
+
+
 def test_what_is_typed_in_the_open_menu_looks_for_a_model(gw, pg, ollama) -> None:
     # After a click on Unload the keyboard was on that button: the words of a sentence went nowhere,
     # and each space in it pressed the button, which by then said Load, then Cancel, then Load.

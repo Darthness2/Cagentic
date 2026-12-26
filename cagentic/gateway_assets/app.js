@@ -6348,6 +6348,12 @@ function scrollsChat(e){
   if((e.ctrlKey||e.metaKey)&&!input.value&&(e.key==='Home'||e.key==='End')){ if(e.key==='End') scrollDown(true); else log.scrollTo({top:0}); return true; }
   return false;
 }
+// When Esc last found something open. A window takes a moment to fade away, and many press Esc twice:
+// the second one threw away the answer somebody had been waiting for.
+let _escClosed=-1e4;
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&(_visibleDialog()||menuOpen()||findIsOpen()||document.querySelector('#noticePanel:not(.hidden),#ctxPanel:not(.hidden)'))) _escClosed=performance.now();
+},true);
 document.addEventListener('keydown',e=>{
   if(e.isComposing) return;   // Esc drops the word an input method is offering, not the reply
   // Dialogs own the keyboard while open; global chat shortcuts must not
@@ -6393,7 +6399,7 @@ document.addEventListener('keydown',e=>{
     // With nothing open, Escape ends the reading aloud and, mid-reply, means "stop", as it does in
     // the other chat apps, unless the reply is waiting for a yes or a no. Held down, the no must
     // not become a stop.
-    else if(!refuseByKey(e)){ hush(); if(state.busy&&!e.repeat) abortGeneration(); }
+    else if(performance.now()-_escClosed>700&&!refuseByKey(e)){ hush(); if(state.busy&&!e.repeat) abortGeneration(); }
   }
 });
 
