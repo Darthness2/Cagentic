@@ -114,9 +114,10 @@ def test_our_own_edits_do_not_trip_the_guard(ctx, sample):
 
 def test_a_file_we_never_read_is_refused(ctx, sample):
     """`replace_lines` is the sharp version of this — it splices by line number
-    and cannot notice the numbers refer to a file it never opened."""
-    out = t_edit_file(
-        {"path": "sample.py", "old_string": "alpha = 1", "new_string": "alpha = 0"}, ctx
+    and cannot notice the numbers refer to a file it never opened. An edit_file whose
+    text is there word for word is no guess (test_sloppy_calls)."""
+    out = t_replace_lines(
+        {"path": "sample.py", "start_line": 1, "end_line": 1, "new_content": "alpha = 0"}, ctx
     )
     assert out.startswith("ERROR:")
     assert "read sample.py before editing" in out
@@ -155,13 +156,13 @@ def test_every_edit_path_enforces_it(ctx, sample):
     from cagentic.coding_tools import t_multi_edit
 
     assert t_edit_file(
-        {"path": "sample.py", "old_string": "alpha = 1", "new_string": "a"}, ctx
+        {"path": "sample.py", "old_string": "  alpha = 1", "new_string": "a"}, ctx
     ).startswith("ERROR:")
     assert t_replace_lines(
         {"path": "sample.py", "start_line": 1, "end_line": 1, "new_content": "X"}, ctx
     ).startswith("ERROR:")
     assert t_multi_edit(
-        {"path": "sample.py", "edits": [{"old_string": "alpha = 1", "new_string": "a"}]}, ctx
+        {"path": "sample.py", "edits": [{"old_string": "  alpha = 1", "new_string": "a"}]}, ctx
     ).startswith("ERROR:")
     assert t_write_file({"path": "sample.py", "content": "clobber\n"}, ctx).startswith("ERROR:")
 
