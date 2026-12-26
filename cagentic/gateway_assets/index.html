@@ -11,7 +11,7 @@
 <link rel="stylesheet" href="/app.css" />
 </head>
 <body>
-<a class="skip-link" href="#mainContent">Skip to conversation</a>
+<a class="skip-link" href="#log">Skip to conversation</a>
 <!-- Icon sprite. One consistent 24x24 / 1.5px-stroke set replacing the mix of
      HTML entities and emoji (►, ⋮, 🗑, ⚡, ⚙, ☽) that were doing icon duty —
      inconsistent weight and colour is the clearest hobby-project signal, and
@@ -185,7 +185,7 @@
   </header>
   <span id="jSession" hidden></span>
 
-  <main class="main-area" id="mainContent" tabindex="-1">
+  <main class="main-area" id="mainContent">
     <div class="chat-stage">
       <div class="center-stack" id="centerStack">
         <div id="findBar" class="find-bar hidden" role="search" aria-label="Find in this chat">
@@ -195,7 +195,7 @@
           <button id="findNext" class="icon-btn sm" type="button" title="Next match" data-keys="Enter" aria-label="Next match" disabled><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
           <button id="findClose" class="icon-btn sm" type="button" title="Close" data-keys="Esc" aria-label="Close"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>
         </div>
-        <div id="log" class="chat-log" role="region" aria-label="Conversation"></div>
+        <div id="log" class="chat-log" role="region" aria-label="Conversation" tabindex="-1"></div>
         <span id="responseStatus" class="sr-only" role="status" aria-live="polite"></span>
         <button id="jumpBtn" class="jump-btn hidden" type="button" title="Jump to latest" aria-label="Jump to latest message">
           <svg class="ico sm" aria-hidden="true"><use href="#i-arrow-down"/></svg>

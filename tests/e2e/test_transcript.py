@@ -928,6 +928,30 @@ def test_finding_in_a_long_chat_looks_through_all_of_it(page) -> None:
     until(lambda: page.inner_text("#findCount").endswith("of 11"))
 
 
+def test_the_keys_move_the_chat_after_a_click_into_it(page) -> None:
+    """The box around it had the focus. That has nothing to scroll, so the arrows did nothing."""
+    many = [{"role": r, "content": f"{r} {i}"} for i in range(60) for r in ("user", "assistant")]
+    page.evaluate("many => { clearLog(); drawSaved(many); }", many)
+    area = page.locator("#log").bounding_box()
+    page.mouse.click(area["x"] + 6, area["y"] + 200)
+
+    def moves(key):
+        page.evaluate("log.scrollTop = 1000")
+        page.keyboard.press(key)
+        time.sleep(0.4)
+        return page.evaluate("Math.round(log.scrollTop)") - 1000
+
+    assert moves("ArrowDown") > 0 > moves("ArrowUp")
+    assert moves("Space") > 200 and moves("Shift+Space") < -200
+    assert moves("Home") == -1000
+    assert moves("End") > 1000 and view(page)["below"] <= 1
+    # On the way up the view lets go of the end at once, or the next words take it back there.
+    page.evaluate("log.dispatchEvent(new KeyboardEvent('keydown', {key: 'Home', bubbles: true}))")
+    assert page.evaluate("_stick") is False
+    page.keyboard.type("x")
+    assert page.input_value("#input") == "x"
+
+
 def test_a_chat_is_printed_whole_and_black_on_white(page) -> None:
     """Ctrl+P gave one page: the window as it stood, pale grey, with the message box on it."""
     said = [{"role": "user", "content": "My opening question"}]

@@ -2944,9 +2944,10 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
   /* The name of the app is in the sidebar; what this chat is about needs the room. */
   #app:not(.empty-chat) .hdr-left .wordmark { display: none; }
 }
-/* #mainContent takes focus from script (after opening a chat) so the next Tab
-   starts in the conversation. It is not a control, so it draws no ring. */
-.main-area:focus { outline: none; }
+/* The chat takes the focus, from script after one is opened and from a click into it. Then the arrow keys
+   move it, as they do in any window. The box around it had the focus, and that has nothing to scroll.
+   It is not a control, so it draws no ring. */
+.chat-log:focus { outline: none; }
 
 /* -- Composer footer: the key hint. */
 .keyboard-hint.show { display: block; color: var(--text-dim); font-size: var(--fs-xs); }

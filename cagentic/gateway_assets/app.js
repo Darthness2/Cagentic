@@ -603,6 +603,12 @@ log.addEventListener('wheel',e=>{
   for(let n=e.target;n&&n!==log;n=n.parentElement) if(n.scrollTop>0&&/auto|scroll/.test(getComputedStyle(n).overflowY)) return;
   _stick=false; syncJump();
 },{passive:true});
+// The same for the keys: the browser begins slowly, and Home was back at the end with the next words.
+log.addEventListener('keydown',e=>{
+  if(e.defaultPrevented||e.altKey||e.ctrlKey||e.metaKey||inUse(e.target,e.key===' '?CONTROLS:FIELDS)) return;
+  if(e.key==='End'){ e.preventDefault(); scrollDown(true); }
+  else if((['ArrowUp','PageUp','Home'].includes(e.key)||(e.key===' '&&e.shiftKey))&&log.scrollTop>0){ _stick=false; syncJump(); }
+});
 // Opening the thoughts or the tools of a reply is reading, not following: the end must not come
 // up from below and push them out of view.
 log.addEventListener('click',e=>{
@@ -2459,6 +2465,10 @@ function placeToast(t){
       middle=mid-room>=left&&mid+room<=right?mid:(left+right)/2;
     }
   }
+  // On a new chat the message box is in the middle, and in a small window it begins right here: a click
+  // into it closed the notice instead. There is room at the foot of the window then.
+  const box=$('#cmdBox').getBoundingClientRect(), low=window.innerHeight-t.offsetHeight-12;
+  if(!dialog&&top<box.bottom&&top+t.offsetHeight+4>box.top&&low>box.bottom+4) top=low;
   t.style.left=Math.max(from+half,Math.min(to-half,middle))+'px';  // never past the edge
   t.style.top=top+'px';
 }
@@ -2469,6 +2479,7 @@ function keepToastClear(t){
   _toastLine.disconnect();
   const dialog=_visibleDialog(), bar=dialog?dialog.querySelector('.st-head,.mb-head,.modal-head'):$('.hud-header');
   if(bar) [bar,...bar.querySelectorAll('button,h2')].forEach(n=>_toastLine.observe(n));
+  if(!dialog) _toastLine.observe(log);  // the first message moves the box from the middle to the foot
 }
 // Three seconds are enough for "Deleted Gemma 3 4B." and not for why a model couldn't be loaded.
 function toastTime(t,least){
@@ -4704,7 +4715,7 @@ async function newChat(){
 }
 // Opening a chat is mostly done to go on with it. On a touch screen that would push the keyboard over
 // the conversation, so there the conversation gets the focus.
-function focusChat(){ if(!_naming&&!movedOn()) (matchMedia('(hover: hover)').matches?input:$('#mainContent')).focus(); }
+function focusChat(){ if(!_naming&&!movedOn()) (matchMedia('(hover: hover)').matches?input:log).focus(); }
 // A chat takes a moment to arrive. Whoever is in the model menu or in a window by then stays there: the
 // menu closed under the pointer, and the rest of a word went into the message box.
 function movedOn(){ return modelMenuOpen()||!!_visibleDialog(); }
@@ -5507,7 +5518,7 @@ $('#headerMenu').addEventListener('keydown',e=>{
   else if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeHeaderMenu(true); }
   else if(e.key==='Tab'){
     e.preventDefault(); closeHeaderMenu();
-    (e.shiftKey?$('#headerMenuBtn'):$('#mainContent')).focus();
+    (e.shiftKey?$('#headerMenuBtn'):log).focus();
   }
 });
 document.addEventListener('click',e=>{

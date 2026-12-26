@@ -358,6 +358,24 @@ def test_a_notice_stays_for_the_pointer_and_goes_with_a_click(pg):
     assert pg.evaluate("document.activeElement.id") == "input"
 
 
+def test_a_notice_keeps_off_the_message_box_in_a_small_window(pg):
+    """As narrow as the side panel, it lay over the box for eight seconds and took the clicks."""
+
+    def apart():
+        return pg.evaluate(
+            "() => { const [a, b] = ['#appToast.show', '#cmdBox'].map("
+            "s => document.querySelector(s).getBoundingClientRect());"
+            " return a.height > 40 && (a.bottom <= b.top || a.top >= b.bottom); }"
+        )
+
+    pg.set_viewport_size({"width": 420, "height": 500})
+    pg.evaluate("toast('A notice that says at some length what could be done. '.repeat(3), true)")
+    until(apart)
+    send(pg, "hello")  # and the box goes to the foot of the window, where the notice was
+    pg.wait_for_selector(".msg-row.assistant")
+    until(apart)
+
+
 def test_the_mouse_wheel_reaches_every_section_on_a_narrow_window(pg):
     """In the side panel of Chrome the sections are a strip, and only clicking from one to the next
     led to the last ones."""
