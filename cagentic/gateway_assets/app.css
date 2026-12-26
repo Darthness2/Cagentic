@@ -2252,7 +2252,9 @@ kbd {
   .mb-head { flex-wrap: wrap; row-gap: var(--s-2); }
   .mb-head h2 { position: static; flex: 1; width: auto; height: auto; clip-path: none; }
   .mb-tabs { order: 1; flex: 1 0 100%; margin: 0; }
-  .mb-tab { flex: 1 1 auto; justify-content: center; padding-inline: 4px; font-size: var(--fs-xs); }
+  .mb-tab { flex: 1 1 auto; justify-content: center; padding-inline: 2px; font-size: var(--fs-xs); }
+  /* The line above the list says how many there are. Here the number pushed its tab over the edge. */
+  .mb-count { display: none; }
   .mb-head { padding-right: var(--s-3); }
   /* "Ge…" was left of the name beside all the buttons. Unload is behind the dots as well. */
   .mb-installed > .mb-btn.quiet { display: none; }
