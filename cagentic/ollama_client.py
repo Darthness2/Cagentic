@@ -101,6 +101,11 @@ def known_facts(host: str, model: str) -> dict[str, Any]:
     return _FACTS.get((host, model_key(model))) or {"can": None, "context": 0}
 
 
+def has_answered(host: str) -> bool:
+    """Whether the Ollama at *host* has listed a model in this run."""
+    return any(at == host for at, _ in list(_FACTS))
+
+
 def _is_apple_silicon() -> bool:
     """True on Apple Silicon Macs — they have unified memory, so 'size on
     CPU' from /api/ps doesn't mean a model is spilling off the GPU the way

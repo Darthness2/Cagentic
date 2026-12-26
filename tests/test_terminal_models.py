@@ -115,6 +115,7 @@ def ollama(monkeypatch, tmp_path) -> Ollama:
     monkeypatch.setattr(magnitude, "executable", lambda: None)
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
     monkeypatch.setattr(desktop, "_starts", {})
+    monkeypatch.setattr("cagentic.ollama_client._FACTS", {})
     machine = hardware.Hardware(ram=32 * 2**30, vram=16 * 2**30)
     monkeypatch.setattr(hardware, "detect", lambda *_a: machine)
     monkeypatch.setattr(model_choice, "_cloud_models", fake.cloud_models)

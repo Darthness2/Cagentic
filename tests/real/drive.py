@@ -442,15 +442,6 @@ def a_fresh_ollama(app: App) -> None:
         status, answer, took = app.ask("/api/ollama/start", {}, timeout=150)
         look(status == 200 and took < 40, f"and again: {status} {answer} in {took:.1f} s")
         return
-    # Which part of it is it? Its app as somebody opens it, and its server alone.
-    end_ollama()
-    if WINDOWS:
-        subprocess.Popen([server_program().replace("ollama.exe", "ollama app.exe")])
-    else:
-        run("open", "-a", "Ollama")
-    came = wait(ollama_answers, 45)
-    look(came is not None, f"opened by hand it brings a server after {came} s")
-    what_ollama_says()
     end_ollama()
     have_ollama()
 

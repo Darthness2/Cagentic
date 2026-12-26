@@ -480,11 +480,11 @@ def _is_starting(host: str) -> bool:
 
 
 def _cannot_start(host: str) -> str:
-    from .desktop import _can_start, _is_local_host, ollama_launch_command
+    from .desktop import _can_start, ollama_is_missing
 
     if _can_start(host):
         return ""
-    if _is_local_host(host) and ollama_launch_command() is None:
+    if ollama_is_missing(host):
         return "Ollama isn't installed on this computer."
     return _not_running(host)
 
