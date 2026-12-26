@@ -909,7 +909,7 @@ def test_a_click_is_answered_without_waiting_for_ollama(tmp_path, monkeypatch) -
     gw = Gateway(agent, {"gateway": {"port": 19533}}, port=19533)
     monkeypatch.setattr(gw.model_memory, "_client", lambda: fake)
     assert gw.memory_status()["ollama"] == "running"
-    fake.awake.clear()
+    fake.awake.clear(), fake.gate.clear()  # nor is a load over at once, or it has to be freed
     began = time.monotonic()
     freed, _ = gw.unload_model("m")
     loading, _ = gw.load_model("big")
