@@ -44,6 +44,9 @@ publishes a release.
 - **You can see what the model is doing.** A reply that waits for the model to be read from the
   disk says "Loading Qwen4 35B A3B into memory" with how long that usually takes, then "Reading
   your message", and "Thinking" only when it thinks.
+- **A model that thinks in circles is stopped** and asked for its answer, without more thoughts. A
+  small one went through the same paragraph thirty times in six minutes, and would have gone on until
+  its context was full. All there was to see was "Thinking".
 - **The dot beside the model is about the model:** green when it is in memory, hollow when it
   isn't, red when it is gone or its engine is off. It used to be green in all three cases.
 - **One readable name everywhere.** "Qwen4 35B A3B", not "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-

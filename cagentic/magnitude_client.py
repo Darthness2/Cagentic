@@ -335,8 +335,9 @@ class MagnitudeClient(OpenAIClient):
         limit = (options or {}).get("num_predict", self.num_predict)
         if isinstance(limit, int) and limit > 0:
             body["max_tokens"] = limit
-        if self.think is not None and (self.think or model not in _always_think):
-            body["enable_thinking"] = self.think
+        think = (options or {}).get("think", self.think)  # the options are for this one request
+        if think is not None and (think or model not in _always_think):
+            body["enable_thinking"] = think
         return body
 
     def _post(self, body: dict, *, stream: bool) -> requests.Response:

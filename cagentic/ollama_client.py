@@ -667,6 +667,14 @@ def _chain(first, rest):
     yield from rest
 
 
+def _thoughts(options: dict | None, usual: bool | None) -> tuple[dict | None, bool | None]:
+    """The options for Ollama, and whether this request asks for thoughts: `think` among the options
+    is for this one request, whatever the setting says."""
+    if options and "think" in options:
+        return {k: v for k, v in options.items() if k != "think"}, options["think"]
+    return options, usual
+
+
 def _looks_like_think_error(body: str) -> bool:
     lowered = (body or "").lower()
     return "think" in lowered and ("support" in lowered or "does not" in lowered)
@@ -1539,6 +1547,7 @@ class OllamaClient:
 
         `think=False` asks a reasoning model to answer straight away (the chat
         title uses it); None leaves the model's own default."""
+        options, think = _thoughts(options, think)
         payload: dict[str, Any] = {
             "model": model,
             "messages": _name_tool_results(messages),
@@ -1635,6 +1644,7 @@ class OllamaClient:
         think: bool | None = None,
     ) -> Iterator[dict]:
         """Streaming chat. Yields raw chunks (each has a 'message' delta)."""
+        options, wanted = _thoughts(options, self.think)
         payload: dict[str, Any] = {
             "model": model,
             "messages": _name_tool_results(messages),
@@ -1655,7 +1665,7 @@ class OllamaClient:
         # and that one does leave it out.
         wants_thinking = think is not False and model not in self._no_thinking
         if wants_thinking:
-            payload["think"] = self.think is not False
+            payload["think"] = wanted is not False
         self._apply_keep_alive(payload)
         began = answering = False
         try:

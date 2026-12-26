@@ -206,6 +206,9 @@ def _context_overflow(text: str) -> tuple[int, int] | None:
 # For a model that ended its turn without writing anything. Asked once per turn.
 _ANSWER_NUDGE = "You stopped before writing a reply. Write your reply to me now."
 _PLAN_NUDGE = "You wrote the plan and stopped. Carry it out now."
+_CIRCLE_NUDGE = (
+    "You were thinking the same thing over and over. Stop thinking and write your reply to me now."
+)
 _LAST_STEP_NUDGE = (
     "This was your last step, and you get no more tools. Write your answer now with what you have "
     "found, and say what is missing."
@@ -213,6 +216,9 @@ _LAST_STEP_NUDGE = (
 NO_ANSWER = "The model stopped without writing an answer. Try again, or pick another model."
 
 _REPEATING = "the model keeps repeating the same step; asking it to try another way."
+_IN_CIRCLES = (
+    "the model was thinking the same thing over and over, so Cagentic asked it for its answer."
+)
 
 # Why a reply ends where it does, when it didn't come to its own end. Saved on its last message
 # as `ending` and shown under it, so a stopped or failed reply looks the same in front of the
@@ -240,7 +246,9 @@ class _Reply:
     usage: dict
     on_screen: bool = False  # shown piece by piece, so it isn't said again
     thought_ms: int = 0
-    end: str = ""  # "length" when it ran into a limit, "cut" when the connection closed early
+    # "length" when it ran into a limit, "cut" when the connection closed early, "circles" when we
+    # ended it because its thoughts went round and round
+    end: str = ""
 
 
 def _reply_end(stop_reason: Any, truncated: Any) -> str:
@@ -262,7 +270,15 @@ class _PartialReply:
 
     def forget(self) -> None:
         self._thinking = self.answer = ""
+        self._looked = 0
         self._clock = reasoning.Clock()
+
+    def in_circles(self) -> bool:
+        """Whether its thoughts repeat themselves, looked at every hundred characters."""
+        if len(self._thinking) < self._looked + 100:
+            return False
+        self._looked = len(self._thinking)
+        return reasoning.in_circles(self._thinking)
 
     def note(self, event: Message) -> None:
         text = str(event.data.get("text") or "")
@@ -1906,6 +1922,7 @@ class QueryEngine:
         self._turn_open = self._declined = False
         self._plan_shown_this_turn = False
         self._nudge = ""
+        self._think: bool | None = None  # False: the rest of this turn goes without thoughts
         self._usage = dict(_NO_USAGE)
         self._usage_at_turn_start: dict = dict(self._usage)
         self._turn_started = time.monotonic()
@@ -2670,7 +2687,7 @@ class QueryEngine:
         self._refusals = 0
         limit = tuning.read(self.config, "max_steps")
         max_steps = min(limit, self.most_steps or limit)
-        self._nudge = ""
+        self._nudge, self._think = "", None
         nudged = corrected = False
         for step in range(max_steps):
             for note in self.background.drain_notifications(self.session_id or ""):
@@ -2754,6 +2771,8 @@ class QueryEngine:
                 msg["thinking"] = thinking
                 if reply.thought_ms:
                     msg["thinking_ms"] = reply.thought_ms
+            if reply.end == "circles":
+                msg["_sent"] = {"thinking": False}  # read again, they lead to the same place
             msg = _tidy_calls(msg)
             steps, content = _extract_plan(cleaned)
             calls, narration = self._extract_calls(msg, content.strip())
@@ -2801,6 +2820,9 @@ class QueryEngine:
                 # result, and then nothing. The user saw an empty reply and had to ask again.
                 nudged = True
                 self._nudge = _PLAN_NUDGE if steps else _ANSWER_NUDGE
+                if reply.end == "circles":
+                    self._nudge, self._think = _CIRCLE_NUDGE, False
+                    yield Message("warn", {"text": _IN_CIRCLES})
                 continue
 
             if not calls:
@@ -2888,6 +2910,11 @@ class QueryEngine:
                 "how": "length",
                 "text": 'The reply reached its length limit. Say "continue" to get the rest.',
             }
+        if reply.end == "circles":
+            return _failed(
+                "The model kept thinking the same thing over and over, so Cagentic stopped it. Turn "
+                "thinking off in Settings > Tuning, or pick another model."
+            )
         if not answered:
             return _failed(NO_ANSWER)
         return dict(CUT_OFF) if reply.end == "cut" else None
@@ -2957,6 +2984,7 @@ class QueryEngine:
         spinner.start()
         watchdog = ui.SilenceWatchdog()
         first_at = 0.0
+        circles = False
         raw = {"delta": "", "thinking": ""}
         splitter = reasoning.Splitter()
         clock = reasoning.Clock()
@@ -2984,8 +3012,9 @@ class QueryEngine:
                     yield from shown(
                         splitter.reasoned(payload) if kind == "thinking" else splitter.feed(payload)
                     )
-                    if screen.over:
-                        # It wrote its end-of-turn mark as text and is about to answer itself.
+                    circles = self._partial.in_circles()
+                    if circles or screen.over:
+                        # Or it wrote its end-of-turn mark as text and is about to answer itself.
                         final = {"content": raw["delta"], "thinking": raw["thinking"]}
                         final = {"message": {"role": "assistant", **final}}
                         break
@@ -2997,6 +3026,7 @@ class QueryEngine:
             watchdog.stop()
         if final is None:
             raise OllamaError(NO_ANSWER)
+        took = time.monotonic() - first_at if first_at else 0
         return _Reply(
             final["message"],
             {
@@ -3009,13 +3039,16 @@ class QueryEngine:
                 # Time spent writing, without loading the model and reading the
                 # chat. A 28 tokens/s model used to be shown as "3 tok/s" on its
                 # first reply because the wait was counted as writing. Ollama
-                # reports it; for the others it runs from the first piece to the last.
+                # reports it; for the others it runs from the first piece to the last. A reply that
+                # we ended never says how many tokens it was, so its time tells nothing.
                 "write_ms": final.get("eval_duration_ns", 0) // 1_000_000
-                or (int((time.monotonic() - first_at) * 1000) if first_at else 0),
+                or (int(took * 1000) if final.get("eval_count") else 0),
             },
             on_screen=True,
             thought_ms=max(1, clock.stop()),
-            end=_reply_end(final.get("stop_reason"), final.get("truncated")),
+            end="circles"
+            if circles
+            else _reply_end(final.get("stop_reason"), final.get("truncated")),
         )
 
     def _begin(self) -> None:
@@ -3095,6 +3128,8 @@ class QueryEngine:
             # the switch in Settings did nothing.
             options["effort"] = self.state.effort or "medium"
             options["think"] = tuning.read(self.config, "think")
+        if self._think is not None:
+            options["think"] = self._think
         return options
 
     def _request_messages(self) -> list[dict]:

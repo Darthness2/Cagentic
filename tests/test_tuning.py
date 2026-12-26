@@ -232,6 +232,21 @@ def test_thinking_off_is_said_out_loud(sent) -> None:
     assert sent[-1]["think"] is False  # left out, a reasoning model still reasons
 
 
+def test_one_request_can_ask_for_no_thoughts(sent) -> None:
+    """After a model went round in circles it is asked for its answer only. The next message may be
+    thought about again."""
+    client = OllamaClient()
+    once = {"temperature": 0.4, "think": False}
+    list(client.chat_stream("m", [], options=once))
+    client.chat("m", [], options=once)
+    for body in sent:
+        assert body["think"] is False and body["options"]["temperature"] == 0.4
+        assert "think" not in body["options"]  # Ollama has no such option there
+    assert once == {"temperature": 0.4, "think": False}
+    list(client.chat_stream("m", [], options={"temperature": 0.4}))
+    assert sent[-1]["think"] is True
+
+
 def test_thinking_off_survives_a_model_that_refuses_the_field(monkeypatch) -> None:
     bodies: list[dict] = []
 

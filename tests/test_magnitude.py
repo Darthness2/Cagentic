@@ -314,6 +314,15 @@ def test_dials_are_sent_under_magnitudes_names(server):
     assert "num_ctx" not in body and "repeat_penalty" not in body
 
 
+def test_one_request_can_ask_for_no_thoughts(server):
+    message = {"message": {"content": "hi"}}
+    server.reply = (200, json.dumps({"choices": [message]}).encode())
+    client = _client(server)
+    client.chat(MODEL, ASK, options={"think": False})
+    client.chat(MODEL, ASK, options={"temperature": 0.4})
+    assert [body.get("enable_thinking") for body in server.bodies] == [False, None]
+
+
 def _always_thinks(body):
     """LFM2.5: what 0.3.51 says to a request that wants its thoughts left out."""
     if body.get("enable_thinking") is False:
