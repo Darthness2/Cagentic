@@ -1432,6 +1432,22 @@ def test_the_library_is_searched_the_way_people_remember_a_name(typed, first):
     assert [m["name"] for m in model_hub.search_library(typed)][:1] == [first]
 
 
+@pytest.mark.parametrize(
+    "typed, asked",
+    [
+        ("gpt-oss 120b", "120b"),
+        ("gemma 27b", "27b"),
+        ("ollama run llama3.1:8b", "8b"),
+        ("qwen4 35b", "35b-a3b"),
+        ("gpt-oss", ""),
+        ("gpt-oss 7b", ""),
+    ],
+)
+def test_a_library_search_says_which_size_was_asked_for(typed, asked):
+    # The page answered "gpt-oss 120b" with "20B runs well".
+    assert model_hub.search_library(typed)[0]["asked"] == asked
+
+
 def test_a_library_search_puts_names_before_descriptions():
     def names(typed):
         return [m["name"] for m in model_hub.search_library(typed)]
