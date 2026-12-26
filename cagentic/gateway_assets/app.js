@@ -1918,7 +1918,7 @@ function addUser(text,presentation={}){
   log.querySelectorAll('.allowed-note').forEach(n=>n.remove());
   const r=document.createElement('div'); r.className='msg-row user'; r.dataset.idx=idx;
   r._rawMessage=text; r._displayMessage=displayText; r._attachments=parsed.attachments; r._id=presentation.id||'';
-  const message=displayText?'<div class="user-message-text">'+esc(displayText)+'</div>':'';
+  const message=displayText?'<div class="user-message-text" dir="auto">'+esc(displayText)+'</div>':'';
   r.innerHTML='<div class="bubble">'+message+_userAttachmentsHTML(parsed.attachments)+'</div><div class="msg-actions">'+MSG_ACTIONS_HTML+'</div>';
   wireMsgActions(r,idx,text,displayText); showPictures(r);
   getThread().appendChild(r); foldLong(r); trimThread(); if(!_drawing){ syncAnswered(); hush(); arrive(r,presentation.waited); } return r;
@@ -2090,7 +2090,7 @@ async function editMsg(idx,row,origText){
   const originalRaw=row._rawMessage||origText, originalVersions=row._versions;
   const originalAttachments=[...(row._attachments||_splitUserPayload(originalRaw).attachments)];
   let files=originalAttachments;
-  const ta=document.createElement('textarea'); ta.className='edit-area'; ta.value=origText;
+  const ta=document.createElement('textarea'); ta.className='edit-area'; ta.dir='auto'; ta.value=origText;
   // The files that go along, each with a way to leave it out. They went along unseen.
   const chips=document.createElement('div'); chips.className='attach-bar';
   const showFiles=()=>chips.replaceChildren(...files.map(a=>attachChip(a,()=>{ files=files.filter(f=>f!==a); showFiles(); ta.focus(); })));
@@ -2111,7 +2111,7 @@ async function editMsg(idx,row,origText){
     row.classList.remove('editing');
     const newRaw=withMentions(newText,files.filter(a=>a.path));
     row._rawMessage=newRaw; row._displayMessage=newText; row._attachments=files; row._versions=null;
-    bubble.innerHTML=(newText?'<div class="user-message-text">'+esc(newText)+'</div>':'')+_userAttachmentsHTML(files);
+    bubble.innerHTML=(newText?'<div class="user-message-text" dir="auto">'+esc(newText)+'</div>':'')+_userAttachmentsHTML(files);
     actions.innerHTML=MSG_ACTIONS_HTML; wireMsgActions(row,idx,newRaw,newText); showPictures(row);
     const reopen=()=>{
       row.querySelector('[data-act="edit"]').click();
@@ -2736,7 +2736,7 @@ function showPermission(d){
     if(change.size){ const n=document.createElement('span'); n.className='pq-size'; n.textContent=change.size; about.append(n); }
   } else if(d.plan){
     // Drawn like a reply: it is one, and the raw version was a wall of ** and ##.
-    const plan=document.createElement('div'); plan.className='perm-plan msg-body'; plan.tabIndex=0;
+    const plan=document.createElement('div'); plan.className='perm-plan msg-body'; plan.dir='auto'; plan.tabIndex=0;
     plan.innerHTML=md(d.plan); box.appendChild(plan);
   } else if(d.request){
     // The whole of it. The summary is one cut line, and the end of a long command
@@ -2797,7 +2797,7 @@ function showPermission(d){
 // reading again while the work goes on.
 function planCard(text,approved){
   const box=document.createElement('div'); box.className='plan-kept';
-  box.innerHTML='<div class="plan-kept-head"><strong>Plan</strong><span>'+(approved?'Approved':'Not approved')+'</span></div><div class="perm-plan msg-body" tabindex="0">'+md(text)+'</div>';
+  box.innerHTML='<div class="plan-kept-head"><strong>Plan</strong><span>'+(approved?'Approved':'Not approved')+'</span></div><div class="perm-plan msg-body" dir="auto" tabindex="0">'+md(text)+'</div>';
   return box;
 }
 // The way back from a standing yes, until the next message. It sat on the card, which goes as soon
@@ -3017,7 +3017,7 @@ function ensureLiveAssistant(){
   return live.row;
 }
 function ensureLiveBody(){
-  const body=document.createElement('div'); body.className='msg-body';
+  const body=document.createElement('div'); body.className='msg-body'; body.dir='auto';
   addPart(body); live.body=body; live.raw=''; return body;
 }
 // md() parses a whole document, so running it on a half-arrived reply makes the
@@ -3805,7 +3805,7 @@ function startNaming(kind,id,head=false){
   const n={kind,id,head:head&&!!$('#conversationTitle').offsetParent}, it=_named(n); if(!it) return;
   n.was=kind==='chat'?plainTitle(it.title):it.name;
   const field=n.field=document.createElement('input');
-  Object.assign(field,{type:'text',className:'name-field',value:n.was,autocomplete:'off',spellcheck:false});
+  Object.assign(field,{type:'text',dir:'auto',className:'name-field',value:n.was,autocomplete:'off',spellcheck:false});
   field.setAttribute('aria-label',kind==='chat'?'Name of this chat':'Name of this project');
   field.addEventListener('keydown',e=>{
     if(e.isComposing) return;
@@ -4074,7 +4074,7 @@ function renderSessions(){
       const chats=projChats[p.id], isOpen=state._openProjects.has(p.id), name=esc(p.name);
       const pHead=document.createElement('div'); pHead.className='sess-group-head sess-project'+(isOpen?' open':'');
       pHead.dataset.project=p.id; pHead._chats=isOpen?[]:chats;
-      pHead.innerHTML='<button class="sg-disclosure" type="button">'+icon('i-folder','sg-folder')+'<span class="sg-name">'+name+'</span>'+icon('i-chevron-right','sm sg-caret')+'</button>'+
+      pHead.innerHTML='<button class="sg-disclosure" type="button">'+icon('i-folder','sg-folder')+'<span class="sg-name" dir="auto">'+name+'</span>'+icon('i-chevron-right','sm sg-caret')+'</button>'+
         '<button class="sg-new" type="button" title="New chat in this project" aria-label="New chat in '+name+'">'+icon('i-plus','sm')+'</button>'+
         '<button class="sg-menu" type="button" title="Project menu" aria-label="Open menu for '+name+'" aria-haspopup="menu" aria-expanded="false">'+icon('i-more','sm')+'</button>';
       wireDisclosure(pHead.querySelector('.sg-disclosure'),isOpen,p.name,'project-'+p.id,()=>{
@@ -4255,7 +4255,7 @@ function chatWhen(ts){
 function makeChatItem(c){
   const item=document.createElement('div'); item.className='chat-item-j'+(c.id===state.currentId?' active':'');
   item.dataset.id=c.id;
-  item.innerHTML='<button class="ci-title" type="button"'+(c.id===state.currentId?' aria-current="page"':'')+'>'+esc(plainTitle(c.title))+'</button><button class="ci-menu-btn" type="button" title="Chat menu" aria-label="Open menu for '+esc(plainTitle(c.title))+'" aria-haspopup="menu" aria-expanded="false"><svg class="ico sm" aria-hidden="true"><use href="#i-more"/></svg></button>';
+  item.innerHTML='<button class="ci-title" dir="auto" type="button"'+(c.id===state.currentId?' aria-current="page"':'')+'>'+esc(plainTitle(c.title))+'</button><button class="ci-menu-btn" type="button" title="Chat menu" aria-label="Open menu for '+esc(plainTitle(c.title))+'" aria-haspopup="menu" aria-expanded="false"><svg class="ico sm" aria-hidden="true"><use href="#i-more"/></svg></button>';
   // The second click of a double click is for the name (see startNaming).
   item.querySelector('.ci-title').onclick=e=>{ if(e.detail<2) loadChat(c.id); };
   item.querySelector('.ci-menu-btn').onclick=e=>{ e.stopPropagation(); showCtx(e,c.id); };
@@ -7618,7 +7618,7 @@ function stRenderMemory(){
   const mems=q?all.filter(m=>foldText(m.text+' '+stMemMeta(m)).includes(q)):all;
   if(q&&!mems.length){ list.innerHTML='<div class="st-mem-empty">No memories match “'+esc(filt.value.trim())+'”.</div>'; }
   else list.innerHTML=mems.length?mems.map(m=>
-    '<div class="st-mem-row" data-id="'+esc(m.id)+'"><div class="st-mem-text"><span>'+esc(m.text)+'</span><small>'+esc(stMemMeta(m))+'</small></div>'+
+    '<div class="st-mem-row" data-id="'+esc(m.id)+'"><div class="st-mem-text"><span dir="auto">'+esc(m.text)+'</span><small>'+esc(stMemMeta(m))+'</small></div>'+
     '<div class="st-mem-acts"><button class="icon-btn" type="button" data-act="edit" aria-label="Edit this memory" title="Edit"><svg class="ico sm" aria-hidden="true"><use href="#i-edit"/></svg></button>'+
     '<button class="icon-btn" type="button" data-act="forget" aria-label="Forget this memory" title="Forget"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>'
   ).join(''):'<div class="st-mem-empty">'+(on
@@ -7629,7 +7629,7 @@ function stRenderMemory(){
   skills.innerHTML=learned.length?learned.map((k,i)=>
     '<div class="st-mem-row st-skill-row" data-skill="'+esc(k.name)+'"><div class="st-mem-text"><span><code>'+esc(k.name)+'</code></span><small>'+esc(k.description||'')+(k.updated?' · '+esc(k.updated):'')+'</small>'+
     (k.steps?'<button class="st-skill-toggle" type="button" data-act="steps" aria-expanded="false" aria-controls="stSkillSteps'+i+'"><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg><span>Show steps</span></button>'+
-      '<div class="st-skill-steps msg-body" id="stSkillSteps'+i+'" hidden></div>':'')+
+      '<div class="st-skill-steps msg-body" dir="auto" id="stSkillSteps'+i+'" hidden></div>':'')+
     '</div><div class="st-mem-acts"><button class="icon-btn" type="button" data-act="remove" aria-label="Remove skill '+esc(k.name)+'" title="Remove"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>'
   ).join(''):'<div class="st-mem-empty">None yet. When Cagentic works out a job you\'re likely to ask for again, it writes the steps down here so next time goes faster.</div>';
   if(openName){ const r=skills.querySelector('.st-mem-row[data-skill="'+CSS.escape(openName)+'"]'); if(r) stSkillSteps(r,true); }
@@ -7945,7 +7945,7 @@ function paletteRender(){
     const hint=it.when?chatWhen(it.when):it.hint;
     html+='<button class="pal-item'+(i===pal.at?' active':'')+'" type="button" role="option" id="pal-'+i+'" aria-selected="'+(i===pal.at)+'" data-i="'+i+'">'+
       '<svg class="ico sm" aria-hidden="true"><use href="#'+it.icon+'"/></svg>'+
-      '<span class="pal-text"><span class="pal-label">'+_highlightSnippet(it.label,it.mark||q.trim())+'</span>'+
+      '<span class="pal-text"><span class="pal-label" dir="auto">'+_highlightSnippet(it.label,it.mark||q.trim())+'</span>'+
       (it.sub?'<span class="pal-sub">'+_highlightSnippet(it.sub,it.mark||q.trim())+'</span>':'')+'</span>'+
       // The project a chat is in, which may be what was looked for.
       (it.keys?keyCaps(it.keys):hint?'<span class="pal-hint">'+(it.id&&it.words?_highlightSnippet(it.words,it.mark||q.trim())+' \u00b7 ':'')+esc(hint)+'</span>':'')+'</button>';

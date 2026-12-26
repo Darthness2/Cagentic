@@ -535,7 +535,7 @@ body {
 .md-small h3 { font-size: 1em; }
 /* Every level of a list moves in by the same step, wide enough for "10.", and its points have air
    between them: when each ran over two lines they melted into one block. */
-:is(.msg-body, .md-small) :is(ul, ol) { padding-left: 1.625em; }
+:is(.msg-body, .md-small) :is(ul, ol) { padding-left: 0; padding-inline-start: 1.625em; }
 :is(.msg-body, .md-small) li + li, :is(.msg-body, .md-small) li > :is(ul, ol, .codeblock, .md-table-wrap, blockquote) { margin-top: var(--md-point); }
 :is(.msg-body, .md-small) code { color: var(--accent); background: var(--accent-dim); padding: 1px 5px; border-radius: var(--r-control); font: var(--fs-sm) var(--code); }
 .md-small code { font-size: var(--fs-xs); }
@@ -668,15 +668,15 @@ body {
    scrolls sideways. */
 .md-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--r-card); }
 .md-table { border-collapse: collapse; width: 100%; font-size: .9375em; line-height: 1.5; font-variant-numeric: tabular-nums; }
-.md-table th, .md-table td { padding: 7px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+.md-table th, .md-table td { padding: 7px 12px; text-align: start; border-bottom: 1px solid var(--border); }
 .md-table th {
   background: var(--surface); color: var(--text-2); font-size: var(--fs-sm); font-weight: 500; white-space: nowrap;
 }
 .md-table tbody tr:last-child td { border-bottom: 0; }
 .md-table tbody tr:hover { background: var(--surface); }
 :is(.msg-body, .md-small) blockquote {
-  padding: 2px 0 2px 12px;
-  border-left: 2px solid var(--border-h); color: var(--text-2);
+  padding: 2px 0; padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--border-h); color: var(--text-2);
 }
 /* Maths as text. It scrolls by itself: a wide formula must not widen the chat. */
 :is(.msg-body, .md-small) div.tex { overflow-x: auto; text-align: center; font-size: 1.05em; line-height: 1.8; }
@@ -685,7 +685,7 @@ body {
 :is(.msg-body, .md-small) li.task { list-style: none; }
 /* The app's own box, not the browser's: that one is grey, because nobody can click it here. */
 :is(.msg-body, .md-small) li.task > input {
-  appearance: none; display: inline-block; position: relative; width: 14px; height: 14px; margin: 0 8px 0 -22px; vertical-align: -1.5px;
+  appearance: none; display: inline-block; position: relative; width: 14px; height: 14px; margin: 0; margin-inline: -22px 8px; vertical-align: -1.5px;
   border: 1px solid var(--text-dim); border-radius: calc(var(--r-control) - 2px);
 }
 :is(.msg-body, .md-small) li.task > input:checked { background: var(--accent); border-color: var(--accent); }
@@ -3470,6 +3470,13 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
   .seg [role="radio"][aria-checked="true"], .theme-tile[aria-checked="true"] .tt-art { outline: 2px solid Highlight; outline-offset: -2px; }
   :is(.tt-art, .mb-fit, .mb-bar, .track) i, :is(.ctx-gauge, .ctx-bar) *, .ms-dot, .st-dot, .hdr-free-dot, .gateway-status-dot, .chat-mark { forced-color-adjust: none; }
 }
+/* -- Arabic, Hebrew and Persian run from right to left. A message goes by its first letter (dir="auto"), and
+   each paragraph again by its own: a Latin word in an Arabic sentence put its two halves in the wrong order,
+   and the full stop stood at the beginning. Code and drawings stay as they are. */
+:is(.msg-body, .md-small) :is(p, h1, h2, h3, h4, h5, h6, li, td, th), .user-message-text { unicode-bidi: plaintext; text-align: start; }
+:is(.msg-body, .md-small) :is(code, .tex) { direction: ltr; unicode-bidi: isolate; }
+:is(.msg-body, .md-small) :is(.codeblock, .card-slot, div.tex) { direction: ltr; }
+.codeblock :is(pre, code) { text-align: left; }
 /* -- On paper a chat is its messages, all of them. What came out was the window: one page, cut off below,
    pale grey, with the message box on it. The page puts the light colours on for as long as it prints. */
 @media print {
