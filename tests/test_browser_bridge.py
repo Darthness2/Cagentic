@@ -12,12 +12,15 @@ import json
 import socket
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from cagentic import hang_up
 from cagentic.browser import (
+    ELSEWHERE,
     NOT_CONNECTED,
+    OLD_KEY,
     OUTDATED,
     BrowserBridge,
     extension_folder,
@@ -41,6 +44,13 @@ def bridge(tmp_path, monkeypatch):
     bridge.stop()
 
 
+def _soon(so, seconds: float = 5.0) -> bool:
+    until = time.monotonic() + seconds
+    while not so() and time.monotonic() < until:
+        time.sleep(0.02)
+    return so()
+
+
 class _Chrome:
     """An extension that asks for commands and answers each with what `answer` returns."""
 
@@ -52,12 +62,14 @@ class _Chrome:
         self.poll: socket.socket | None = None
         self.worker = threading.Thread(target=self._run, daemon=True)
         self.worker.start()
-        until = time.monotonic() + 5
-        while not bridge._polls.get(name) and time.monotonic() < until:
-            time.sleep(0.01)
+        _soon(lambda: bridge._polls.get(name))
 
-    def ask(self, method: str, path: str, body: object = None) -> dict:
-        connection = http.client.HTTPConnection("127.0.0.1", self.bridge.port, timeout=30)
+    def ports(self) -> list[int]:
+        return [self.bridge.port]
+
+    def ask(self, method: str, path: str, body: object = None, port: int | None = None) -> dict:
+        port = port or self.bridge.port
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
         headers = {"X-Cagentic-Token": self.bridge.token, "X-Cagentic-Browser": self.name}
         try:
             connection.connect()
@@ -70,18 +82,20 @@ class _Chrome:
 
     def _run(self) -> None:
         while not self.closed:
-            try:
-                command = self.ask("GET", "/next")["command"]
-            except (OSError, ValueError, http.client.HTTPException):
-                continue
-            if command:
-                self.ids.append(command["id"])
-                threading.Thread(target=self._do, args=(command,), daemon=True).start()
+            for port in self.ports():
+                try:
+                    command = self.ask("GET", "/next", port=port)["command"]
+                except (OSError, ValueError, http.client.HTTPException):
+                    continue
+                if command:
+                    self.ids.append(command["id"])
+                    threading.Thread(target=self._do, args=(command, port), daemon=True).start()
+                break
 
-    def _do(self, command: dict) -> None:
+    def _do(self, command: dict, port: int) -> None:
         ok, result = self.answer(command)
         if not self.closed:
-            self.ask("POST", "/result", {"id": command["id"], "ok": ok, "result": result})
+            self.ask("POST", "/result", {"id": command["id"], "ok": ok, "result": result}, port)
 
     def close(self) -> None:
         self.closed = True
@@ -217,11 +231,127 @@ def test_a_stopped_bridge_lets_go_of_the_extension(tmp_path, monkeypatch):
         second.stop()
 
 
-def test_the_second_cagentic_says_who_has_the_browser(bridge):
-    """On Windows both got the port, and the extension spoke to one of them."""
-    second = BrowserBridge(port=bridge.port)
-    assert second.start() is False
-    assert "another Cagentic that is running" in second.error
+class _FromTheFolder(_Chrome):
+    """One that was loaded from the folder Cagentic made, and reads there where to go."""
+
+    def ports(self) -> list[int]:
+        told = json.loads((extension_folder() / "connection.json").read_text("utf-8"))
+        return list(dict.fromkeys([told["port"], told["usual"]]))
+
+
+def test_the_app_and_a_terminal_both_have_the_browser(bridge):
+    """The app stays in the tray and had the port, so a terminal opened with a warning, and the
+    browser was out of its reach until the app was closed."""
+    bridge.place_extension()
+    chrome = _FromTheFolder(bridge)
+    terminal = BrowserBridge(port=bridge.port)
+    assert terminal.start() and terminal.error is None
+    try:
+        assert terminal.port != bridge.port
+        # Opening one takes nothing away from the other.
+        assert bridge.is_connected() and not terminal.is_connected()
+        assert terminal.how_to_connect() == {"connected": True, "note": ELSEWHERE, "folder": ""}
+        for cagentic in (terminal, bridge, terminal):
+            begun = time.monotonic()
+            assert cagentic.send("tabs") == {"ok": True, "result": "one did tabs"}
+            assert time.monotonic() - begun < 2
+        assert terminal.connect() and not bridge.is_connected()
+    finally:
+        terminal.stop()
+    # Nobody has to ask for it: the popup, for one, would say that Cagentic isn't running.
+    assert _soon(bridge.is_connected)
+    chrome.close()
+
+
+def test_a_site_blocked_in_the_popup_is_blocked_for_every_cagentic(bridge):
+    """The one that had Chrome at that moment knew the rule, and the others opened the site."""
+    bridge.place_extension()
+    sent: list[dict] = []
+    chrome = _FromTheFolder(bridge, answer=lambda command: (True, sent.append(command["sites"])))
+    terminal = BrowserBridge(port=bridge.port)
+    assert terminal.start()
+    try:
+        assert terminal.send("tabs")["ok"]
+        rules = {"allow": [], "deny": ["bank.example"]}
+        chrome.ask("POST", "/sites", rules, port=terminal.port)
+        assert bridge.send("tabs")["ok"]
+        assert sent == [{"allow": [], "deny": []}, rules]
+        assert "blocked" in bridge.send("open", {"url": "https://bank.example"})["error"]
+        assert bridge.status()["sites"] == rules
+    finally:
+        terminal.stop()
+        chrome.close()
+
+
+def test_a_poll_that_was_on_its_way_goes_to_the_one_who_called(bridge):
+    """It had read where to go just before that changed, and stayed for the 25 seconds of a poll."""
+    bridge.place_extension()
+    terminal = BrowserBridge(port=bridge.port)
+    assert terminal.start()
+    try:
+        terminal.call_chrome()
+        begun = time.monotonic()
+        assert bridge._take_command("one") is None
+        assert time.monotonic() - begun < 1
+    finally:
+        terminal.stop()
+
+
+def test_what_the_browser_is_doing_is_finished_when_another_cagentic_calls(bridge):
+    bridge.place_extension()
+
+    def slow(command):
+        time.sleep(1.0 if command["action"] == "open" else 0)
+        return True, command["action"]
+
+    chrome = _FromTheFolder(bridge, answer=slow)
+    terminal = BrowserBridge(port=bridge.port)
+    assert terminal.start()
+    try:
+        answers: list[dict] = []
+        page = {"url": "https://example.com"}
+        opening = threading.Thread(target=lambda: answers.append(bridge.send("open", page)))
+        opening.start()
+        assert _soon(lambda: bridge._handed)
+        assert terminal.send("tabs") == {"ok": True, "result": "tabs"}
+        assert not answers
+        opening.join(5)
+        assert answers == [{"ok": True, "result": "open"}]
+    finally:
+        terminal.stop()
+        chrome.close()
+
+
+def test_another_program_on_the_port_does_not_shut_the_browser_out(tmp_path, monkeypatch):
+    """Anki's add-on that other programs connect to listens on 8765 as well."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    with socket.socket() as anki:
+        anki.bind(("127.0.0.1", 0))
+        anki.listen()
+        bridge = BrowserBridge(port=anki.getsockname()[1])
+        assert bridge.start(), bridge.error
+        try:
+            bridge.place_extension()
+            chrome = _FromTheFolder(bridge)
+            assert bridge.send("tabs") == {"ok": True, "result": "one did tabs"}
+            chrome.close()
+        finally:
+            bridge.stop()
+
+
+def test_somebody_who_asks_is_told_what_to_do(bridge):
+    """The steps were shown to people whose extension only had an old key, or was an old one."""
+    folder = str(extension_folder())
+    assert bridge.how_to_connect() == {"connected": False, "note": "", "folder": folder}
+    assert (extension_folder() / "manifest.json").is_file()
+    bridge.note_auth_failure()
+    assert bridge.how_to_connect() == {"connected": False, "note": OLD_KEY, "folder": folder}
+    chrome = _Chrome(bridge)
+    assert bridge.how_to_connect() == {"connected": True, "note": "", "folder": ""}
+    chrome.close()
+    old = _Chrome(bridge, "")
+    assert bridge.how_to_connect() == {"connected": False, "note": OUTDATED, "folder": folder}
+    old.close()
 
 
 def test_an_extension_from_before_an_update_is_told_apart(bridge):
@@ -238,6 +368,7 @@ def test_the_extension_is_put_in_place_with_its_key(bridge):
     assert folder == extension_folder()
     assert json.loads((folder / "connection.json").read_text()) == {
         "port": bridge.port,
+        "usual": bridge.port,
         "token": bridge.token,
     }
     manifest = json.loads((folder / "manifest.json").read_text("utf-8"))
@@ -260,3 +391,10 @@ def test_the_extension_is_put_in_place_with_its_key(bridge):
 
 def test_nobody_gets_the_extension_who_did_not_ask_for_it(bridge):
     assert not extension_folder().exists()
+
+
+@pytest.mark.parametrize("system", ["windows", "macos"])
+def test_the_installed_app_has_the_extension(system):
+    """It came without, and nothing said where to get it."""
+    spec = Path(__file__).parent.parent / "packaging" / system / "cagentic.spec"
+    assert '(str(ROOT / "extension"), "extension")' in spec.read_text("utf-8")

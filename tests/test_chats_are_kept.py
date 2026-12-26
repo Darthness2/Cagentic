@@ -530,6 +530,20 @@ def test_search_finds_what_was_said_and_nothing_else(home, library, query, found
         assert results[0]["snippet"]
 
 
+def test_a_chart_is_found_by_its_words_and_not_by_its_json(home):
+    """ "values" and "title" found every chat with a chart, and what was found stood between
+    brackets and quotes."""
+    chart = (
+        '{"panel":"pie","title":"Where it went","labels":["Rent","K\\u00fcche"],"values":[40,35.5]}'
+    )
+    chat_id = seed("where did it go", f"Look.\n\n```hud\n{chart}\n```\n\nMostly rent.")
+    for word in ("values", "labels", "panel", "hud"):
+        assert sessions.search(word) == [], word
+    [found] = make_gateway(home).search_chats("k\u00fcche")["results"]
+    assert found["id"] == chat_id
+    assert found["snippet"] == "Look. Where it went Rent K\u00fcche 40 35.5 Mostly rent."
+
+
 def test_search_notices_what_changed_since_the_last_one(home):
     chat_id = seed("apples", "ok")
     assert [c["id"] for c in sessions.search("apples")] == [chat_id]

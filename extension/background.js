@@ -36,7 +36,7 @@ async function pollLoop() {
       let answer = null;
       if (to.token) {
         try {
-          const res = await ask(to, "/next");
+          const res = await askWhoeverIsThere(to, "/next");
           // A wrong key is answered at once, and only the wait here keeps the loop from asking
           // as fast as the computer can. That is what filled the terminal with warnings.
           if (res.status === 403) {
@@ -394,6 +394,25 @@ async function read(tab) {
   return { title: page.title, url: page.url, kind: page.kind, html: page.html, frames: inside.slice(0, 5) };
 }
 
+async function readForPanel(tabId) {
+  const tab = await loaded(tabId);
+  const [{ result: selection }] = await within(10000, chrome.scripting.executeScript({
+    target: { tabId }, func: () => String(getSelection()), injectImmediately: true,
+  }));
+  const page = await read(tab);
+  if (/pdf/.test(page.kind)) throw new Error("PDF");
+  return { ...page, selection };
+}
+
+// The same for somebody who looks at it, who has no browser_open.
+function whyNot(message) {
+  if (message === "PDF") return "The browser gives no extension the text of a PDF. Download it, and add the file with the paperclip.";
+  if (/cannot access|cannot be scripted|must request permission|activeTab/i.test(message)) {
+    return "The browser lets no extension read this page.";
+  }
+  return "This page could not be read. Try again.";
+}
+
 // Asks every frame, and returns the one that has it. What the page itself has comes first.
 async function find(tab, work, args, missing) {
   const frames = await inFrames(tab.id, work, args);
@@ -655,7 +674,14 @@ chrome.runtime.onInstalled.addListener(() => pollLoop());
 chrome.runtime.onStartup.addListener(() => pollLoop());
 chrome.alarms.create("cagentic-keepalive", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(() => pollLoop());
-// The popup is open, so somebody waits for the connection.
-chrome.runtime.onMessage.addListener((message) => { if (message === "wake") { wake(); pollLoop(); } });
+chrome.runtime.onMessage.addListener((message, _, reply) => {
+  if (message === "wake") { // the popup is open, so somebody waits for the connection
+    wake();
+    pollLoop();
+  } else if (message.read) { // "Add page" in the side panel
+    readForPanel(message.read).then(reply, (e) => reply({ problem: whyNot(String((e && e.message) || e)) }));
+    return true; // the answer comes later
+  }
+});
 chrome.storage.onChanged.addListener((changes) => { if (changes.token || changes.port) wake(); });
 pollLoop();

@@ -17,7 +17,10 @@ import pytest
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
+from cagentic import gateway as gateway_module  # noqa: E402
+from cagentic.agent import Agent  # noqa: E402
 from cagentic.browser import BrowserBridge, extension_folder  # noqa: E402
+from cagentic.gateway import Gateway  # noqa: E402
 from cagentic.state import AppState  # noqa: E402
 from cagentic.tools import ToolContext, dispatch  # noqa: E402
 
@@ -51,12 +54,12 @@ class _Site(http.server.BaseHTTPRequestHandler):
         if path == "/slow":
             time.sleep(1.5)
         if path == "/bill.csv":
-            known = "who=mete" in (self.headers.get("Cookie") or "")
+            known = "who=ada" in (self.headers.get("Cookie") or "")
             kind, body = ("text/csv", "a,b") if known else (kind, "<title>Sign in</title>")
         else:
             body = PAGES.get(path, f"<title>{path[1:]}</title><p>This is {path}</p>")
             body = "<!DOCTYPE html>" + body.replace("{port}", str(self.server.server_address[1]))
-            cookie = "who=mete; Path=/; SameSite=Lax" if path == "/login" else ""
+            cookie = "who=ada; Path=/; SameSite=Lax" if path == "/login" else ""
         data = body.encode()
         self.send_response(200)
         self.send_header("Content-Type", kind)
@@ -251,6 +254,114 @@ def test_the_users_own_tabs_stay_where_they_are(use, chrome):
         ".map((t) => t.groupId)"
     )
     assert groups == [-1]
+
+
+@pytest.fixture
+def popup(chrome):
+    """The popup, over a page of www.bank.test."""
+    page = chrome.new_page()
+    page.add_init_script(
+        "chrome.tabs.query = async () => [{ url: 'https://www.bank.test/accounts' }]"
+    )
+    page.goto(chrome.service_workers[0].url.replace("background.js", "popup.html"))
+    yield page
+    page.close()
+
+
+def test_the_popup_says_that_it_is_connected(chrome, popup):
+    """It asked for a key to be pasted, while the extension had found it by itself."""
+    sync_api.expect(popup.locator("#statusText")).to_have_text("Connected")
+    assert not popup.locator("#pairing").is_visible()
+    chrome.bridge.use("another browser")
+    chrome.bridge._polls["another browser"] = 1
+    try:
+        popup.click("#useHere")
+        sync_api.expect(popup.locator("#statusText")).to_have_text("Connected")
+        assert chrome.bridge.send("tabs")["ok"], "and commands come here again"
+    finally:
+        chrome.bridge._polls["another browser"] = 0
+
+
+def test_a_site_blocked_in_the_popup_stays_closed(use, chrome, popup):
+    """www.bank.test alone was blocked, and login.bank.test wasn't."""
+    popup.click("text=Block this site")
+    sync_api.expect(popup.locator("#sites")).to_contain_text("bank.test")
+    try:
+        assert "is blocked" in use("browser_open", url="https://login.bank.test/")
+        popup.click("text=Unblock this site")
+        sync_api.expect(popup.locator("#sites")).to_have_text("Cagentic can use every site.")
+        popup.click("text=Only allow this site")
+        sync_api.expect(popup.locator("#sites")).to_contain_text("sites with a tick")
+        assert "blocked" in use("browser_open", url="/")
+    finally:
+        chrome.bridge.set_site_rules({})
+
+
+class _Client:
+    def __init__(self) -> None:
+        self.asked = ""
+
+    def list_models(self) -> list[dict]:
+        return [{"name": "test-model"}]
+
+    def chat(self, model=None, messages=(), **_) -> dict:
+        return {"message": {"role": "assistant", "content": "Lindau"}, "content": "Lindau"}
+
+    def chat_stream_assembled(self, model=None, messages=(), **_):
+        self.asked = str(messages[-1].get("content"))
+        yield "delta", "It is about a lion."
+        yield "done", {"message": {"role": "assistant", "content": "It is about a lion."}}
+
+
+def test_the_side_panel_shows_the_chat_and_adds_the_page(chrome, tmp_path, monkeypatch):
+    """The panel stayed empty, because the page of the app let nobody show it, and "Add page" was
+    refused. It also took port 8700 for granted."""
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path))
+    monkeypatch.setenv("OLLAMA_HOST", "http://127.0.0.1:1")
+    client, port = _Client(), _free_port()
+    app = Gateway(Agent(client, "test-model", tmp_path, stream=True), {}, port=port)
+    assert app.start()
+    chrome.bridge.page_is_at(app.port)
+    panel = chrome.new_page()
+    # The panel belongs to the window with the page. As a tab it would be the page in front itself.
+    panel.add_init_script(
+        "const all = chrome.tabs && chrome.tabs.query;"
+        "if (all) chrome.tabs.query = async () => (await all({})).filter((t) => t.title === 'Story')"
+    )
+    try:
+        story = chrome.new_page()
+        story.goto(chrome.site + "/story")
+        panel.goto(chrome.service_workers[0].url.replace("background.js", "sidepanel.html"))
+        chat = panel.frame_locator("#frame")
+        chat.locator("#input").fill("What is this about?")
+        panel.click("#ctxBtn")
+        sync_api.expect(chat.locator(".attach-chip .ac-name")).to_have_text("Story.md")
+        sync_api.expect(chat.locator(".attach-chip")).not_to_contain_text("adding")
+        chat.locator("#input").press("Enter")
+        sync_api.expect(chat.locator("#log")).to_contain_text("It is about a lion.")
+        assert "its lion looks out over the lake" in client.asked
+        assert "Hidden menu" not in client.asked
+    finally:
+        panel.close()
+        app.stop()
+
+
+def test_a_terminal_borrows_the_browser_from_the_app(use, chrome):
+    terminal = BrowserBridge(port=chrome.bridge.port)
+    assert terminal.start(), terminal.error
+    try:
+        begun = time.monotonic()
+        assert terminal.send("tabs")["ok"]
+        assert use("browser_tabs").startswith("Open tabs")
+        assert terminal.send("tabs")["ok"]
+        assert time.monotonic() - begun < 5
+    finally:
+        terminal.stop()
+    until = time.monotonic() + 10
+    while not chrome.bridge.is_connected() and time.monotonic() < until:
+        time.sleep(0.05)
+    assert chrome.bridge.is_connected(), "it goes back by itself"
 
 
 def test_what_cannot_be_reached_says_so(use):

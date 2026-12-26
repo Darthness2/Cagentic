@@ -24,7 +24,7 @@ function sayRestarted(){
 }
 let state = {
   chats: [], currentId: null, settings: {}, busy: false, bootReady: false, creatingChat: false,
-  voiceOut: false, voiceName: '', renderedPanels: new Set(), closedWindows: [],
+  voiceOut: false, voiceName: '', renderedPanels: new Map(), closedWindows: [],
   projects: [], activeProjectId: null,
   userName: '',
   _openProjects: new Set(), _openUnaffiliated: true, _openProjectsRoot: true, startedIn: '',
@@ -111,21 +111,33 @@ function fmtCost(v){
 function safeUrl(u){ u=(u||'').trim(); return /^https?:\/\//i.test(u)?u:'#'; }
 // What is said for a value, whatever a model put there: a year, a list, a whole record.
 function asText(v){ return v&&typeof v==='object'?Object.values(v).filter(x=>x!==null&&typeof x!=='object').join(' \u00b7 '):String(v??''); }
-// "$1,200", "42%" and "3.5M" are numbers to the model that wrote them: a chart of them was drawn full
-// of "NaN". Without `other`, what is no number at all is an error.
+// "$1,200", "42%", "241,30 €" and "3.5M" are numbers to the model that wrote them: a chart of them was
+// drawn full of "NaN", and a price with a decimal comma came out a hundred times too high. Without
+// `other`, what is no number is an error. Nothing at all is not 0, and a date is no number.
+const _FACTOR=[[/^(?:[kK]\b|\s?(?:[Tt]sd|[Tt]housand|bin)\b)/,1e3],[/^(?:M\b|\s?(?:[Mm]io|[Mm]ln|[Mm]n|[Mm]illion(?:s|en)?|[Mm]ilyon)\b)/,1e6],[/^(?:B\b|\s?(?:[Mm]rd|[Bb]n|[Bb]illions?|[Mm]illiarden?|[Mm]ilyar)\b)/,1e9],[/^(?:T\b|\s?[Tt]rillions?\b)/,1e12]];
 function asNumber(v,other){
-  let n=Number(v);
-  if(typeof v==='string'&&!isFinite(n)){
-    const m=/^[^\d.+-]{0,3}([+-]?[\d,]*\.?\d+)([kKMBT]\b)?/.exec(v.trim());
-    n=m?parseFloat(m[1].replace(/,/g,''))*({k:1e3,K:1e3,M:1e6,B:1e9,T:1e12}[m[2]]||1):NaN;
+  let n=typeof v==='number'?v:NaN;
+  if(typeof v==='string'&&(v=v.trim())){
+    n=Number(v);
+    const m=isFinite(n)?null:/^([+\u2212\u2013-]?)\s*(?:[A-Z]{0,3}[$\u20ac\u00a3\u00a5\u20ba\u20b9\u20bd\u20a9\u20bf~\u2248<>\u2264\u2265]|(?:[A-Z]{3}|TL|kr|Rs\.?)(?=\s?\d))?\s*([+\u2212\u2013-]?)(\d{1,3}(?:[ \u00a0\u202f'\u2019]\d{3})+(?:[.,]\d+)?(?!\d)|\d[\d.,]*|[.,]\d+)(.*)$/.exec(v);
+    if(m){
+      let digits=m[3].replace(/[ \u00a0\u202f'\u2019]|[.,]$/g,''); const rest=m[4];
+      const comma=digits.lastIndexOf(','), dot=digits.lastIndexOf('.');
+      if(comma>=0&&dot>=0) digits=comma>dot?digits.replace(/\./g,'').replace(',','.'):digits.replace(/,/g,'');
+      else if(comma>=0) digits=/^[1-9]\d{0,2}(?:,\d{2,3})*,\d{3}$/.test(digits)?digits.replace(/,/g,''):digits.replace(',','.');
+      // "1.200 €": with the sign behind it, the dot is the one of a thousand.
+      else if(/^[1-9]\d{0,2}(?:\.\d{3}){2,}$/.test(digits)||(/^[1-9]\d{0,2}\.\d{3}$/.test(digits)&&/^\s?(?:\u20ac|\u20ba|TL|EUR|TRY|kr)/.test(rest))) digits=digits.replace(/\./g,'');
+      const minutes=/^(?::|\s?h(?:ours?|rs?)?\s?)(\d\d?)(?!\d)/.exec(rest);
+      n=/^\s?[-\u2013\/.]\s?\d/.test(rest)?NaN:(Number(digits)+(minutes?minutes[1]/60:0))*((_FACTOR.find(([word])=>word.test(rest))||[])[1]||1)*(m[1]||m[2]?(/[+]/.test(m[1]+m[2])?1:-1):1);
+    }
   }
-  if(isFinite(n)) return n;
+  if(typeof n==='number'&&isFinite(n)) return n;
   if(other===undefined) throw new Error('not a number: '+asText(v));
   return other;
 }
 // A colour or a kind that a model names goes into a style or a class. Anything else in its place can
 // load an address, which carries off what the model has read, or draw over the app.
-function safeColor(c,other){ c=String(c||'').trim(); return /^(?:#[\da-f]{3,8}|[a-z]+|var\(--[\w-]+\)|(?:rgb|hsl)a?\((?:[\d\s.,%/-]|deg)+\))$/i.test(c)?c:other; }
+function safeColor(c,other){ c=String(c||'').trim(); return /^(?:#[\da-f]{3,8}|[a-z]+|var\(--[\w-]+\)|(?:rgb|hsl)a?\((?:[\d\s.,%/-]|deg)+\))$/i.test(c)&&CSS.supports('color',c)?c:other; }
 function safeWord(w){ return String(w||'').toLowerCase().replace(/[^\w-]/g,''); }
 function safeImgUrl(u){ u=(u||'').trim(); return (/^https?:\/\//i.test(u)||/^data:image\//i.test(u))?u:''; }
 // A remote image in a reply loads only when the person asks for it. Loading it
@@ -279,6 +291,27 @@ function _tex(s){
   swap(new RegExp('([\\^_])(?:'+arg+'|(&\\w+;|[^\\s{}<]))','g'),(m,k,a,b)=>{ const t=k==='^'?'sup':'sub'; return '<'+t+'>'+(a!==undefined?a:b)+'</'+t+'>'; });
   return s.replace(/[{}]/g,'').replace(/\x02/g,'{').replace(/\x03/g,'}').replace(/^(?:\s|<br>)+|(?:\s|<br>)+$/g,'');
 }
+// The full stop, quote or bracket after an address is the sentence's, not the address's: [address, rest].
+function _urlEnd(u){
+  let end=''; for(let t;(t=/(?:[.,;:!?*_~'"\]]|&quot;|&#39;|&gt;|&lt;.*|\))$/.exec(u))&&!(t[0]===')'&&u.split('(').length>=u.split(')').length);){ end=t[0]+end; u=u.slice(0,-t[0].length); }
+  return [u,end];
+}
+// What a number in an answer stands for: "a storm is coming [1]", and below it "[1]: https://…",
+// "[1] Lake News, https://…" or "1. [Lake News](https://…)". Such numbers led nowhere.
+let _refs=new Map();
+function _refsIn(lines){
+  const said=new Map(), listed=new Map();
+  for(let i=0;i<lines.length;i++){
+    if(_FENCE.test(lines[i])){ i=_fenceEnd(lines,i); continue; }
+    const m=/^[\s>]*(?:[-*+•]\s+)?(?:\*\*)?(?:\[\^?([^\[\]\s]{1,20})\](?:\*\*)?:?|(\d{1,3})[.)])\s+(\S.*)$/.exec(lines[i]); if(!m) continue;
+    const at=/\]\(\s*<?(https?:\/\/(?:[^()\s<>]|\([^()\s]*\))+)|<?(https?:\/\/[^\s<>]+)/i.exec(m[3]); if(!at) continue;
+    const url=at[1]||_urlEnd(at[2])[0];
+    // A step of a recipe that holds a link is no source: that is a link, or a title and one.
+    if(m[1]){ if(!said.has(m[1].toLowerCase())) said.set(m[1].toLowerCase(),url); }
+    else if(/^(?:\*\*|["\u201c])?(?:\[|<?https?:)/i.test(m[3])||/^[)>\s.*]*$/.test(m[3].slice(at.index+at[0].length))) listed.set(m[2],url);
+  }
+  return new Map([...listed,...said]);
+}
 // Inline formatting only. Takes escaped text. What must not be read as markup again (code, maths,
 // addresses) is set aside first: `a*b*c` used to lose its stars and go italic inside the code.
 function _inline(s){
@@ -295,18 +328,22 @@ function _inline(s){
   s=s.replace(/&amp;(nbsp|lt|gt|amp|quot|#\d{1,6}|#x[\da-f]{1,6});/gi,'&$1;').replace(/&lt;br\s*\/?&gt;/gi,'<br>');
   // An address may hold a pair of brackets: …/wiki/Lira_(currency)
   const to='\\(\\s*((?:[^()\\s]|\\([^()\\s]*\\))+)(?:\\s+(?:&quot;|&#39;)[\\s\\S]*?(?:&quot;|&#39;))?\\s*\\)';
-  const link=(u,t)=>hold('<a href="'+esc(safeUrl(plainly(u).replace(/&amp;/g,'&')))+'" target="_blank" rel="noopener noreferrer">')+t.replace(/https?:\/\/[^\s<\x01]+/g,m=>hold(m))+hold('</a>');
+  // Where it leads is said on it when its words don't: the app's window has no line at the bottom for that.
+  const link=(u,t)=>{ const to=esc(safeUrl(plainly(u).replace(/&amp;/g,'&'))); return hold('<a href="'+to+'"'+(plainly(t)===to?'':' title="'+to+'"')+' target="_blank" rel="noopener noreferrer">')+t.replace(/https?:\/\/[^\s<\x01]+|[\[\]]/g,m=>hold(m))+hold('</a>'); };
   // Images before links — otherwise the link rule eats the ](…) and leaves a
   // stray "!". safeImgUrl drops anything that isn't http(s) or a data:image.
   s=s.replace(new RegExp('!\\[([^\\]]*)\\]'+to,'g'),(m,alt,u)=>hold(gatedImgHTML(plainly(u).replace(/&amp;/g,'&'),plainly(alt),'md-img')));
   // A link to a file on this computer can't be opened from the page, so its name and place are shown.
   s=s.replace(new RegExp('\\[((?:[^\\[\\]]|\\[[^\\[\\]]*\\])+)\\]'+to,'g'),(m,t,u)=>/^https?:/i.test(u)?link(u,t):(t===u||held[+t.slice(1,-1)]==='<code>'+u+'</code>'?t:t+' ('+hold(u.replace(/^mailto:/i,''))+')'));
   s=s.replace(/&lt;(https?:\/\/[^\s<]+?)&gt;/g,(m,u)=>link(u,hold(u)));
-  // The full stop, quote or bracket after an address is the sentence's, not the address's.
-  s=s.replace(/(^|[^\w\/"=])(https?:\/\/[^\s<\x01]+)/g,(m,p,u)=>{
-    let end=''; for(let t;(t=/(?:[.,;:!?*_~'\]]|&quot;|&#39;|&gt;|&lt;.*|\))$/.exec(u))&&!(t[0]===')'&&u.split('(').length>=u.split(')').length);){ end=t[0]+end; u=u.slice(0,-t[0].length); }
-    return p+link(u,hold(u))+end;
-  });
+  if(_refs.size){
+    const to=n=>_refs.get(n.toLowerCase()), num=n=>to(n)?link(to(n),n):n;
+    // [Lake News][1]. But [1][2] are two numbers, and [1][1] is one said twice.
+    s=s.replace(/\[([^\[\]]+)\]\[\^?([^\[\]\s\x01]+)\]/g,(m,t,n)=>!to(n)||(t!==n&&to(t))?m:t===n?link(to(n),'['+n+']'):link(to(n),t));
+    s=s.replace(/\[(\d+(?:\s*[,;\u2013-]\s*\d+)+)\]/g,(m,all)=>all.match(/\d+/g).every(to)?hold('[')+all.replace(/\d+/g,num)+hold(']'):m);
+    s=s.replace(/(?:\[\^?([^\[\]\s\x01]+)\]|\u3010(\d+)(?:\u2020[^\u3010\u3011]*)?\u3011)(?!:)/g,(m,a,b)=>to(a||b)?link(to(a||b),'['+(a||b)+']'):m);
+  }
+  s=s.replace(/(^|[^\w\/"=])(https?:\/\/[^\s<\x01]+)/g,(m,p,u)=>{ const [at,end]=_urlEnd(u); return p+link(at,hold(at))+end; });
   // A marker opens before a letter and closes after one, so 5 * 3 * 2 keeps its stars, and any
   // script may follow it directly: **kelime**si, **重要**です.
   s=s.replace(/\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/g,'<strong><em>$1</em></strong>');
@@ -319,8 +356,12 @@ function _inline(s){
   return s;
 }
 // Each block is one element, so a reply that grows is repainted from the block that changed.
-function mdBlocks(src){ return _mdBlocks(_lines(src)); }
-function md(src){ return mdBlocks(src).join(''); }
+// `live`: the last line is still being written, and with it an address on it.
+function mdBlocks(src,live){
+  const lines=_lines(src); _refs=_refsIn(live?lines.slice(0,-1):lines);
+  try{ return _mdBlocks(lines); } finally{ _refs=new Map(); }
+}
+function md(src,live){ return mdBlocks(src,live).join(''); }
 const _FENCE=/^(\s*)(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/, _ITEM=/^(\s*)([-*+•]|\d{1,9}[.)])(?:\s+(.*)|)$/;
 const _RULE=/^([-*_])(?:\s*\1){2,}$/;
 // Where the code opened on line i ends: at its closing fence, or with the text. A Markdown file
@@ -436,10 +477,16 @@ function _itemHTML(body){
   if(one) blocks[0]=blocks.length>1&&blocks[1].startsWith('<p>')?blocks[0]:one[1];
   return (task?'<input type="checkbox" disabled'+(task[1]===' '?'':' checked')+'> ':'')+blocks.join('');
 }
-// strip plain text of markdown/HUD for speech
+// strip plain text of markdown/HUD for speech. A table was read with every bar and dash of it, the
+// number of a source as part of the sentence ("rose 1 by 3%"), an address sign by sign, and a list
+// in one breath: the end of a line is a pause.
 function plain(text){
-  return shownText(text).replace(/```[\s\S]*?```/g,' code block ')
-    .replace(/[#*`>_]/g,'').replace(/\[([^\]]+)\]\([^)]+\)/g,'$1').replace(/\s+/g,' ').trim();
+  return shownText(text).replace(/```[\s\S]*?(?:```|$)/g,'\ncode block\n')
+    .replace(/^ {0,3}\[[^\]\n]+\]:\s+\S.*$/gm,'').replace(/\[(?:\d+|\^[^\]\n]+)\](?:\([^)\n]*\))?/g,'')
+    .replace(/!?\[([^\]]*)\]\([^)]+\)/g,'$1').replace(/<(?=https?:)([^\s>]+)>/g,'$1').replace(/https?:\/\/(?:www\.)?([^\s\/?#)]+)[^\s)]*?(?=[.,;:!?]*(?:[\s)]|$))/g,'$1')
+    .replace(/^[ \t|:-]*-[ \t|:-]*$/gm,'').replace(/^[ \t]*\|.*$/gm,row=>row.split('|').map(c=>c.trim()).filter(Boolean).join(', '))
+    .replace(/^\s*(?:#{1,6}|>|[-*+\u2022])\s+(?:\[[ xX]\]\s+)?/gm,'').replace(/\*+(?=\S)|(?<=\S)\*+|[`_]/g,'')
+    .split('\n').map(l=>l.replace(/\s+/g,' ').replace(/ (?=[.,;:!?])/g,'').trim()).filter(Boolean).map(l=>/[.,;:!?\u2026]["')\u201d]?$/.test(l)?l:l+'.').join(' ');
 }
 /* What is in view. A question goes to the top of the window when it is sent, with the space below it
    free for the answer, and nothing moves until the answer has filled that. From there the view
@@ -742,12 +789,13 @@ document.addEventListener('click',e=>{
 },true);
 
 // ---- HUD --------------------------------------------------------------------
-const HUD_RX = /```hud\s*\n?([\s\S]*?)```/g;
+// A reply that was stopped, or a model that forgot the last fence, ends inside a block.
+const HUD_RX = /```hud\s*\n?([\s\S]*?)(```|$)/g;
 // What a reply carries for the app rather than for the reader: a chart's JSON, the plan, step
 // markers, a tool call written out by a model without tool support. The page draws each of them
 // itself. One function for the live text, the saved text and Copy: each used to strip its own
 // share, so the plan was shown twice and raw JSON came back after a reload.
-const DIRECTIVES_RX=/```hud\s*\n?[\s\S]*?```|<plan>[\s\S]*?<\/plan>|<step\s+\d+(?:\s*\/\s*\d+)?\s*>|<tool>[\s\S]*?<\/tool>/gi;
+const DIRECTIVES_RX=/```hud\s*\n?[\s\S]*?(?:```|$)|<plan>[\s\S]*?<\/plan>|<step\s+\d+(?:\s*\/\s*\d+)?\s*>|<tool>[\s\S]*?<\/tool>/gi;
 // The same while it is still being typed, from a whole opening mark down to "<pl" or "```h".
 const OPEN_DIRECTIVE_RX=/(?:```hud|<plan>|<tool>|<step\s|<[\uFF5C|]tool\u2581)[\s\S]*$/i;
 const STARTED_DIRECTIVE_RX=/(?:<(?:p(?:l(?:an?)?)?|t(?:o(?:ol?)?)?|s(?:t(?:ep?)?)?)?|```h(?:ud?)?)$/i;
@@ -765,11 +813,34 @@ function extractHud(text){
   const out=[]; let m;
   HUD_RX.lastIndex=0;
   while((m=HUD_RX.exec(text||''))!==null){
-    const raw=m[1].trim(); let obj=null;
-    try{ obj=JSON.parse(raw); }catch(e){}
-    out.push({raw,obj:obj&&typeof obj==='object'?obj:{}});
+    const raw=m[1].trim(), obj=looseJson(raw), half=!m[2];
+    // Two panels in one block, as a list or one below the other.
+    const all=Array.isArray(obj)?obj:obj&&Array.isArray(obj.panels)?obj.panels:[];
+    if(all.length&&all.every(o=>o&&(o.panel||o.type))) all.forEach((o,i)=>out.push({raw:raw+'#'+i,obj:o,half}));
+    else out.push({raw,obj:obj&&typeof obj==='object'?obj:{},half});
   }
   return out;
+}
+// JSON the way small models write it: a comma too many, a bracket too few, a comment, a name without
+// quotes, Python's True. One such slip and the person got the whole block to read instead of a chart.
+function looseJson(text){
+  try{ return JSON.parse(text); }catch(e){}
+  const word={true:'true',false:'false'}, open=[]; let out='', many=false, m;
+  const part=/"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'|\/\/[^\n]*|\/\*[\s\S]*?\*\/|[{}[\]]|-?\d[\d.eE+-]*(?![\w%])|[^\s,:{}[\]"']+|[,:]/g;
+  while((m=part.exec(text))!==null){
+    const t=m[0], said=m[1]??m[2];
+    if(said!==undefined) out+='"'+said.replace(/\\'/g,"'").replace(m[2]===undefined?/$^/:/"/g,'\\"').replace(/\n/g,'\\n').replace(/\t/g,'\\t')+'"';
+    else if(/^\/[/*]/.test(t)) continue;
+    else if(t==='{'||t==='['){ if(!open.length&&/},?$/.test(out)){ many=true; out=out.replace(/,?$/,','); } open.push(t==='{'?'}':']'); out+=t; }
+    else if(t==='}'||t===']'){
+      out=out.replace(/,$/,''); if(!open.includes(t)) return null;
+      let end; do out+=end=open.pop(); while(end!==t);
+    }
+    else if(/^[,:]$/.test(t)||/^-?\d+(?:\.\d+)?$/.test(t)) out+=t;
+    else out+=/^(?:none|null|nan|undefined)$/i.test(t)?'null':word[t.toLowerCase()]||JSON.stringify(t);
+  }
+  out=out.replace(/[,:]$/,'')+open.reverse().join('');
+  try{ return JSON.parse(many?'['+out+']':out); }catch(e){ return null; }
 }
 // ---- REASONING --------------------------------------------------------------
 /* The gateway sends a model's reasoning in its own events, never inside the
@@ -866,31 +937,19 @@ function renderPanels(text){
   const found=extractHud(text);
   if(!found.length) return;
   // Handle clear directives first
-  found.forEach(({obj})=>{ if(safeWord(obj.panel)==='clear') clearViewport(); });
-  const layer=$('#windowLayer');
-  found.forEach(({raw,obj})=>{
-    const type=safeWord(obj.panel);
+  found.forEach(({obj})=>{ if(panelKind(obj)==='clear') clearViewport(); });
+  found.forEach(({raw,obj,half})=>{
+    const type=panelKind(obj);
     if(type==='clear') return;
     // Interactive panels live inline in the conversation, in the reply that asked.
     if(INTERACTIVE_TYPES.has(type)){
-      addPart(drawnOr(null,()=>buildInteractive(obj))||asWritten(raw)); scrollDown();
-      return;
+      const asked=drawnOr(null,()=>buildInteractive(obj,raw));
+      if(asked||!half) addPart(asked||asWritten(raw)).closest('.msg-row').classList.remove('tool-only');
+      scrollDown(); return;
     }
-    if(state.renderedPanels.has(raw)) return;
-    // Durable visual output belongs in the workspace beside the conversation.
-    const inner=drawnOr('',()=>buildPanelInner(obj)); if(!inner){ addPart(asWritten(raw)); return; }
-    state.renderedPanels.add(raw);
-    const idx=_winCascade++;
-    const win=document.createElement('section'); win.className='hud-window';
-    win.style.setProperty('--i',idx);
-    const title=obj.title||(type.charAt(0).toUpperCase()+type.slice(1));
-    win.setAttribute('aria-label',title);
-    win.innerHTML='<div class="hud-win-head"><span class="hud-win-title">'+esc(title)+'</span>'+
-      '<button class="hud-win-close" type="button" title="Close" aria-label="Close output: '+esc(title)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button></div>'+
-      '<div class="hud-win-body">'+inner+'</div>';
-    win.querySelector('.hud-win-close').addEventListener('click',e=>{e.stopPropagation();_closeWindow(win);});
-    layer.appendChild(win);
-    _syncWorkspacePane();
+    // What is looked at for longer belongs beside the conversation. Half of one that can't be drawn
+    // is nothing to read either.
+    if(!showPanel(obj,raw)&&!half) addPart(asWritten(raw));
   });
 }
 // ---- INTERACTIVE WIDGETS ----------------------------------------------------
@@ -901,947 +960,538 @@ function _sendFromWidget(text){
   if(log.querySelector('.j-empty')) clearLog();
   send(text);
 }
-function _markUsed(wrap, activeEl){
+function _markUsed(wrap,activeEl){
   wrap.classList.add('ix-used');
   if(activeEl) activeEl.classList.add('ix-active');
-  wrap.querySelectorAll('button,input').forEach(el=>{ el.disabled=true; });
+  wrap.querySelectorAll('button,input,select').forEach(el=>{ el.disabled=true; });
+}
+// What was ticked off in a list and which cards were closed. Both were as before as soon as the chat
+// was opened again. The oldest go first.
+const _KEPT_KEY='cagentic_panels';
+function panelKept(raw,value){
+  let kept={}, key=5381; try{ kept=JSON.parse(localStorage.getItem(_KEPT_KEY))||{}; }catch(e){}
+  for(const c of raw) key=(key*33^c.codePointAt(0))>>>0;
+  key=state.currentId+':'+key.toString(36);
+  if(value===undefined) return kept[key];
+  delete kept[key]; if(value) kept[key]=value;
+  Object.keys(kept).slice(0,-300).forEach(k=>delete kept[k]);
+  try{ localStorage.setItem(_KEPT_KEY,JSON.stringify(kept)); }catch(e){}
+}
+/* Whether a question was answered is read from what was sent after it, live and in a chat opened
+   again. There, all its buttons could be pressed once more. The newest question comes first: two
+   can offer the same "Yes". */
+function syncAnswered(){
+  const sent=[...getThread().querySelectorAll('.msg-row.user')], taken=new Set();
+  [...getThread().querySelectorAll('.ix-panel')].reverse().forEach(panel=>{
+    if(!panel._answered) return;
+    const after=sent.filter(r=>panel.compareDocumentPosition(r)&Node.DOCUMENT_POSITION_FOLLOWING);
+    let el=null; const row=after.find((r,i)=>!taken.has(r)&&(el=panel._answered(String(r._rawMessage||'').trim(),i===0)));
+    if(!row&&panel._waiting) return; // pressed, and its message waits for the reply being written
+    taken.add(row); panel._waiting=false;
+    panel.classList.remove('ix-used'); panel.querySelectorAll('.ix-active').forEach(b=>b.classList.remove('ix-active'));
+    panel.querySelectorAll('button,input,select').forEach(b=>{ b.disabled=false; });
+    if(row) _markUsed(panel,el);
+  });
 }
 let _interactiveFieldSeq=0;
-function buildInteractive(p){
-  const type=(p.panel||'').toLowerCase();
-  const wrap=document.createElement('div');
-  wrap.className='ix-panel ix-'+type;
-  const title=p.title?'<div class="ix-title">'+esc(p.title)+'</div>':'';
-  if(type==='actions'){
-    const btns=(p.buttons||p.items||[]);
-    wrap.innerHTML=title+'<div class="ix-actions-row">'+btns.map((b,i)=>{
-      const label=asText(b.label||b.prompt||b);
-      return '<button class="ix-btn" data-i="'+i+'">'+esc(label)+'</button>';
-    }).join('')+'</div>';
-    wrap.querySelectorAll('.ix-btn').forEach(btn=>{ btn.onclick=()=>{
-      const b=btns[+btn.dataset.i];
-      const prompt=asText(b.prompt||b.send||b.label||b);
-      _markUsed(wrap,btn); _sendFromWidget(prompt);
-    }; });
-  } else if(type==='choices'){
-    const opts=(p.options||p.items||[]); const pre=asText(p.prompt||'');
-    wrap.innerHTML=title+'<div class="ix-choices-list">'+opts.map((o,i)=>{
-      const label=asText(o.label||o);
-      return '<button class="ix-choice" data-i="'+i+'"><span class="ix-choice-mark"><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></span>'+esc(label)+'</button>';
-    }).join('')+'</div>';
-    wrap.querySelectorAll('.ix-choice').forEach(btn=>{ btn.onclick=()=>{
-      const o=opts[+btn.dataset.i];
-      const prompt=o.prompt?asText(o.prompt):pre+asText(o.label||o);
-      _markUsed(wrap,btn); _sendFromWidget(prompt);
-    }; });
+const _FIELD_TYPES=/^(?:date|time|datetime-local|month|week|number|email|tel|url)$/;
+function buildInteractive(p,raw){
+  p=_unpacked(p); const type=panelKind(p), wrap=document.createElement('div'); wrap.className='ix-panel ix-'+type;
+  const named=o=>asText(_isMap(o)?_pick(o,'label','text','title','name','value','prompt'):o);
+  const put=(title,inner)=>{ wrap.innerHTML=(title?'<div class="ix-title">'+esc(title)+'</div>':'')+inner; };
+  const say=(text,el)=>{ wrap._waiting=true; _markUsed(wrap,el); _sendFromWidget(text); };
+  let title=asText(p.title);
+  if(type==='actions'||type==='choices'){
+    const given=_list(_pick(p,'buttons','options','choices','actions','items')); if(!given.length) return null;
+    let lead=type==='choices'?asText(p.prompt):'';
+    // "Which one?" is the question, not the start of the answer.
+    if(/\?\s*$/.test(lead)){ title=title||lead; lead=''; } else if(lead&&!/\s$/.test(lead)) lead+=' ';
+    const says=given.map(o=>asText(_isMap(o)&&_pick(o,'prompt','send','message')||lead+named(o)).trim());
+    put(title,type==='actions'?'<div class="ix-actions-row">'+given.map(o=>'<button class="ix-btn" type="button">'+esc(named(o))+'</button>').join('')+'</div>'
+      :'<div class="ix-choices-list">'+given.map(o=>'<button class="ix-choice" type="button"><span class="ix-choice-mark"><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></span>'+esc(named(o))+'</button>').join('')+'</div>');
+    const buttons=[...wrap.querySelectorAll('button')];
+    buttons.forEach((b,i)=>{ b.onclick=()=>say(says[i],b); });
+    wrap._answered=text=>buttons[says.indexOf(text)];
   } else if(type==='form'){
-    const fields=(p.fields||[]); const btnLabel=p.button||'Submit';
-    const formId='ix-form-'+(++_interactiveFieldSeq);
-    wrap.innerHTML=title+'<div class="ix-form-fields">'+fields.map((f,i)=>{
-      const name=f.name||('field'+i);
-      const inputId=formId+'-'+i;
-      const lab=f.label?'<label class="ix-flabel" for="'+inputId+'">'+esc(f.label)+'</label>':'';
-      const accessibleName=f.label?'':' aria-label="'+esc(f.placeholder||name)+'"';
-      return '<div class="ix-field">'+lab+'<input id="'+inputId+'" class="ix-input" data-name="'+esc(name)+'" placeholder="'+esc(f.placeholder||'')+'" value="'+esc(f.value||'')+'"'+accessibleName+'/></div>';
-    }).join('')+'</div><button class="ix-submit" type="button">'+esc(btnLabel)+'</button>';
+    const fields=_list(_pick(p,'fields','inputs','items')).map((f,i)=>({...(_isMap(f)?f:{}),label:named(_isMap(f)?{...f,prompt:undefined}:f),name:asText(_isMap(f)&&f.name||(_isMap(f)?'field'+i:f))}));
+    if(!fields.length) return null;
+    let template=asText(p.submit||p.prompt), button=p.button; const hole=/\{\s*([^{}]+?)\s*\}/g;
+    // Without a place for the answers they went out as bare words, or not at all.
+    if(template.search(hole)<0){ button=button||template; template=fields.length>1?fields.map((f,i)=>(f.label||f.name)+': {'+i+'}').join('\n'):'{0}'; }
+    const at=key=>{ const i=fields.findIndex(f=>[f.name,f.label].some(n=>n.toLowerCase()===key.toLowerCase())); return i<0&&/^\d+$/.test(key)?+key:i; };
+    const id='ix-form-'+(++_interactiveFieldSeq)+'-';
+    put(title,'<div class="ix-form-fields">'+fields.map((f,i)=>{
+      const options=_list(f.options||f.choices).map(o=>asText(_isMap(o)?_pick(o,'label','value','name'):o)), about='id="'+id+i+'" class="ix-input"'+(f.label?'':' aria-label="'+esc(f.placeholder||f.name)+'"');
+      return '<div class="ix-field">'+(f.label?'<label class="ix-flabel" for="'+id+i+'">'+esc(f.label)+'</label>':'')+(options.length?'<select '+about+'>'+options.map(o=>'<option'+(o===asText(f.value)?' selected':'')+'>'+esc(o)+'</option>').join('')+'</select>'
+        :'<input '+about+' type="'+(_FIELD_TYPES.test(f.type)?f.type:'text')+'" placeholder="'+esc(f.placeholder||'')+'" value="'+esc(f.value||'')+'"/>')+'</div>';
+    }).join('')+'</div><button class="ix-submit" type="button">'+esc(button||'Send')+'</button>');
+    const inputs=[...wrap.querySelectorAll('.ix-input')], done=wrap.querySelector('.ix-submit'), asked=[...template.matchAll(hole)].map(m=>at(m[1])).filter(i=>inputs[i]);
     const submit=()=>{
-      const vals={};
-      wrap.querySelectorAll('.ix-input').forEach(inp=>{ vals[inp.dataset.name]=inp.value.trim(); });
-      let out=asText(p.submit||p.prompt||'');
-      if(out) out=out.replace(/\{(\w+)\}/g,(m,k)=>vals[k]!==undefined?vals[k]:m);
-      else out=Object.values(vals).filter(Boolean).join(' ');
-      _markUsed(wrap,wrap.querySelector('.ix-submit')); _sendFromWidget(out);
+      // "What's the weather in ?" was sent when nothing had been typed.
+      const empty=inputs.find((el,i)=>asked.includes(i)&&!el.value.trim()&&fields[i].required!==false&&!fields[i].optional);
+      if(empty){ empty.focus(); return; }
+      say(template.replace(hole,(m,key)=>inputs[at(key)]?inputs[at(key)].value.trim():m),done);
     };
-    wrap.querySelector('.ix-submit').onclick=submit;
-    wrap.querySelectorAll('.ix-input').forEach(inp=>inp.addEventListener('keydown',e=>{
-      if(e.key==='Enter'){ e.preventDefault(); submit(); }
-    }));
+    done.onclick=submit;
+    inputs.forEach(el=>el.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); submit(); } }));
+    const words=template.split(hole).filter((_,i)=>i%2===0), form=new RegExp('^'+words.map(w=>w.trim().replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('\\s*([\\s\\S]*?)\\s*')+'$');
+    wrap._answered=(text,next)=>{
+      const m=(next||words.join('').trim().length>3)&&form.exec(text); if(!m) return null;
+      asked.forEach((i,k)=>{ inputs[i].value=m[k+1]; }); return done;
+    };
   } else if(type==='checklist'){
-    const items=(p.items||[]);
-    wrap.innerHTML=title+'<div class="ix-checklist-list">'+items.map(it=>{
-      const label=asText(it.label||it), done=it.done;
-      return '<label class="ix-check'+(done?' checked':'')+'"><input type="checkbox" '+(done?'checked':'')+'/><span class="ix-box"></span><span class="ix-clabel">'+esc(label)+'</span></label>';
-    }).join('')+'</div>';
-    wrap.querySelectorAll('.ix-check').forEach(c=>{
-      const cb=c.querySelector('input');
-      cb.addEventListener('change',()=>c.classList.toggle('checked',cb.checked));
-    });
-  } else { return null; }
+    const items=_list(_pick(p,'items','steps','tasks','list','options')); if(!items.length) return null;
+    const ticked=panelKept(raw)||items.map((it,i)=>_isMap(it)&&(it.done??it.checked??it.completed)===true?i:-1);
+    put(title,'<div class="ix-checklist-list">'+items.map((it,i)=>{ const on=ticked.includes(i);
+      return '<label class="ix-check'+(on?' checked':'')+'"><input type="checkbox"'+(on?' checked':'')+'/><span class="ix-box"></span><span class="ix-clabel">'+esc(named(it))+'</span></label>';
+    }).join('')+'</div>');
+    const boxes=[...wrap.querySelectorAll('input')];
+    boxes.forEach(box=>box.addEventListener('change',()=>{ box.closest('.ix-check').classList.toggle('checked',box.checked); panelKept(raw,boxes.flatMap((b,i)=>b.checked?[i]:[])); }));
+  } else return null;
   return wrap;
 }
+
+// ---- PANELS: WHAT A MODEL PUT IN THEM ----------------------------------------
+/* What a model is told to write (cagentic/gateway.py, _HUD_INSTRUCTIONS; tools.py, _WIDGET_SHAPES)
+   and what it writes are two things: a chart comes the way Chart.js takes it, the rows of a table as
+   records, "75%" where 75 belongs. All of that was an empty card, or one that said 0. So each kind is
+   read in the ways it is written. What stands beside a bar is the model's own text and not our
+   reading of it, and nothing is on a card that the model didn't put there: it said "NYSE" and
+   "● OPEN" for every share, by the length of its name and the clock of this computer. */
+const _isMap=o=>!!o&&typeof o==='object'&&!Array.isArray(o);
+const _list=v=>Array.isArray(v)?v:[];
+const _pick=(o,...keys)=>{ if(_isMap(o)) for(const k of keys) if(o[k]!==undefined&&o[k]!==null&&o[k]!=='') return o[k]; };
+const _words=v=>_inline(esc(asText(v)));
+const _KINDS={column:'bar',columns:'bar',bars:'bar',barchart:'bar',columnchart:'bar',histogram:'bar',area:'line',lines:'line',linechart:'line',areachart:'line',donut:'pie',doughnut:'pie',piechart:'pie',donutchart:'pie',doughnutchart:'pie',
+  kpi:'metric',gauge:'metric',number:'metric',stat:'stats',stock:'stocks',share:'stocks',shares:'stocks',agenda:'calendar',schedule:'calendar',events:'calendar',links:'web',search:'web',location:'map',notice:'alert',warning:'alert',
+  buttons:'actions',options:'choices',choice:'choices',input:'form',todo:'checklist',todos:'checklist'};
+function panelKind(p){
+  let k=safeWord(p.panel||p.type); if(k==='chart'||k==='graph') k=safeWord(p.chart_type||p.chartType||p.kind||(p.panel&&p.type));
+  k=k.replace(/_/g,''); return Object.hasOwn(_KINDS,k)?_KINDS[k]:k;
+}
+// A number the way a person reads it. A year or a count under 10,000 stays as it is.
+function shownNumber(n,places){
+  if(places===undefined) places=Math.abs(n)>=1?2:Math.min(12,1-Math.floor(Math.log10(Math.abs(n)||1))+1);
+  return n.toLocaleString('en-US',{maximumFractionDigits:places,useGrouping:Math.abs(n)>=1e4||!Number.isInteger(n)});
+}
+const shownValue=v=>typeof v==='number'?shownNumber(v):v===true?'\u2713':v===false?'\u2717':asText(v).trim();
+const _short=n=>new Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:2}).format(n);
+const _known=v=>isFinite(asNumber(v,NaN));
+
+// The names and the numbers of a chart: {names:[…], sets:[{name,color,n:[…],text:[…]}]}. A value that
+// is no number ("n/a") keeps its place and its text, and nothing is drawn for it.
+const _NAMES=['label','name','category','x','title','key','day','date','month','year'];
+const _VALUES=['value','values','data','y'];
+function chartData(p){
+  // {"data":{"data":{...}}}
+  for(let deep=0;deep<3&&_isMap(p.data)&&_pick(p.data,'labels','datasets','series','values','items','data');deep++) p={...p,data:undefined,...p.data};
+  let names=_list(_pick(p,'labels','categories','x','names')), sets=null;
+  for(const v of ['datasets','series','items','data','values','points','bars','slices','segments','rows','y'].map(k=>p[k])){
+    if(_isMap(v)&&Object.values(v).some(_known)){ names=Object.keys(v); sets=[{values:Object.values(v)}]; }
+    else if(!_list(v).length) continue;
+    else if(v.every(o=>Array.isArray(_pick(o,..._VALUES,'points')))){
+      sets=v.map(o=>({name:_pick(o,'label','name','title'),values:_pick(o,..._VALUES,'points'),color:[o.borderColor,o.color,o.backgroundColor].find(c=>typeof c==='string')}));
+      if(!names.length) names=_list(v[0].labels);   // [{"labels":[],"values":[]}]
+    }
+    else if(v.every(_isMap)){
+      const first=v[0], has=Object.keys(first), one=_VALUES.find(k=>k in first);
+      const name=_NAMES.find(k=>k in first)||has.find(k=>k!==one&&!_known(first[k]))||has.find(k=>k!==one&&has.length>1&&(typeof first[k]==='string'||(first[k]>=1900&&first[k]<=2100)));
+      const keys=one?[one]:has.filter(k=>k!==name&&!_NAMES.includes(k)&&v.some(o=>_known(o[k])));
+      if(!keys.length) continue;
+      if(name) names=v.map(o=>o[name]);
+      sets=keys.map(k=>({name:one?undefined:k,values:v.map(o=>o[k])}));
+    }
+    else if(v.every(Array.isArray)&&v[0].length>1){
+      const head=_list(_pick(p,'columns','headers'));
+      if(names.length===v[0].length&&_known(v[0][0])) sets=v.map(values=>({values}));
+      else { names=v.map(r=>r[0]); sets=v[0].slice(1).map((_,i)=>({name:head[i+1],values:v.map(r=>r[i+1])})); }
+    }
+    else if(v.some(_known)) sets=[{name:p.label,values:v}];
+    if(sets) break;
+  }
+  // Points: {"x":"Mon","y":3}
+  (sets||[]).forEach(s=>{ if(!s.values.length||!s.values.every(_isMap)) return; if(!names.length) names=s.values.map(o=>_pick(o,..._NAMES)); s.values=s.values.map(o=>_pick(o,'y',..._VALUES)); });
+  sets=(sets||[]).filter(s=>s.values.some(_known));
+  if(!sets.length) throw new Error('no numbers in this chart');
+  // "unit":"\u20ac" beside bare numbers
+  const unit=asText(_pick(p,'unit','units')).trim(), said=v=>{ const t=shownValue(v); return !unit||unit.length>12||!/^-?[\d.,]+$/.test(t)?t:/^[$\u00a3\u00a5\u20ba\u20b9]$/.test(unit)?unit+t:t+(unit==='%'?'':' ')+unit; };
+  const n=Math.max(names.length,...sets.map(s=>s.values.length)), all=Array.from({length:n},(_,i)=>i);
+  return {names:all.map(i=>names.length?asText(names[i]):String(i+1)), sets:sets.map((s,i)=>({
+    name:s.name===undefined||s.name===null?'':asText(s.name), color:safeColor(s.color||(sets.length===1?p.color:''),'var(--series-'+(i%8+1)+')'),
+    n:all.map(k=>asNumber(s.values[k],NaN)), text:all.map(k=>said(s.values[k]))}))};
+}
+
+// --- Drawing ---
+let _pen=null;
+function _wide(text){ _pen=_pen||document.createElement('canvas').getContext('2d'); _pen.font='12px '+getComputedStyle(document.body).fontFamily; return _pen.measureText(text).width; }
+// Round numbers for the axis: 0, 250, 500 and not 0, 217.5, 435.
+function _ticks(lo,hi){
+  if(hi===lo) hi=lo+(Math.abs(lo)||1);
+  const raw=(hi-lo)/4, ten=10**Math.floor(Math.log10(raw)), step=[1,2,2.5,5,10].find(m=>m*ten>=raw*(1-1e-9))*ten, out=[];
+  for(let v=Math.floor(lo/step+1e-9)*step;out.length<9;v+=step){ out.push(+v.toPrecision(12)); if(v>=hi-step*1e-9) break; }
+  return out;
+}
+function _tickText(ticks){
+  if(Math.max(...ticks.map(Math.abs))>=1e4) return ticks.map(_short);
+  let d=0; while(d<10&&ticks.some(t=>Math.abs(+t.toFixed(d)-t)>1e-9*Math.max(1,Math.abs(t)))) d++;
+  return ticks.map(t=>t.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}));
+}
+const CHART_W=330, _fix=v=>+v.toFixed(2);
+const _svg=(h,inner)=>'<svg class="pn-svg" viewBox="0 0 '+CHART_W+' '+_fix(h)+'" aria-hidden="true">'+inner+'</svg>';
+const _text=(x,y,t,at,cls)=>'<text x="'+_fix(x)+'" y="'+_fix(y)+'" text-anchor="'+(at||'middle')+'"'+(cls?' class="'+cls+'"':'')+'>'+esc(t)+'</text>';
+const _told=(d,i)=>[d.names[i],...d.sets.map(s=>(s.name?s.name+': ':'')+(s.text[i]||'\u2013'))].filter(Boolean).join('\n');
+// The same numbers once more as a table that is not seen: for a screen reader, and for Copy.
+const _asTable=d=>'<table class="sr-only">'+(d.sets.some(s=>s.name)?'<tr><th></th>'+d.sets.map(s=>'<th>'+esc(s.name)+'</th>').join('')+'</tr>':'')+d.names.map((name,i)=>'<tr><th>'+esc(name)+'</th>'+d.sets.map(s=>'<td>'+esc(s.text[i])+'</td>').join('')+'</tr>').join('')+'</table>';
+// Which colour is what. One line or one kind of bar needs none, unless it says what is counted.
+function _legend(d,title){
+  const plain=t=>asText(t).trim().toLowerCase();
+  if(d.sets.length<2&&(!d.sets[0].name||plain(d.sets[0].name)===plain(title))) return '';
+  return '<div class="pn-legend" aria-hidden="true">'+d.sets.map(s=>'<span><i style="background:'+esc(s.color)+'"></i>'+esc(s.name||'Unnamed')+'</span>').join('')+'</div>';
+}
+// The grid, its numbers, and the names below as far as they fit. `at` is where the middle of each is.
+function _frame(ticks,y,left){
+  const said=_tickText(ticks);
+  return ticks.map((t,i)=>'<line x1="'+_fix(left)+'" x2="'+CHART_W+'" y1="'+_fix(y(t))+'" y2="'+_fix(y(t))+'"'+(t===0?' class="zero"':'')+'/>'+_text(left-6,y(t)+3.5,said[i],'end')).join('');
+}
+const _cut=(t,most)=>{ if(_wide(t)<=most) return t; while(t&&_wide(t+'\u2026')>most) t=t.slice(0,-1); return t.trim()+'\u2026'; };
+function _under(names,at,room,y){
+  names=names.map(t=>_cut(t,120));
+  const each=Math.max(1,Math.ceil((Math.max(...names.map(t=>_wide(t)))+8)/room));
+  return names.map((t,i)=>{ if(i%each) return ''; const half=Math.min(_wide(t)/2,CHART_W/2); return _text(Math.max(half,Math.min(CHART_W-half,at(i))),y,t); }).join('');
+}
+function barChart(p){
+  const d=chartData(p), {names,sets}=d, all=sets.flatMap(s=>s.n).filter(isFinite), many=names.length;
+  const lo=Math.min(0,...all), hi=Math.max(0,...all), widest=Math.max(...names.map(t=>_wide(t)));
+  // Long names stand beside lying bars, all of them. Days and months in a row can miss some.
+  const inTime=names.filter(t=>/^(?:\d[\d:.\/\s-]*(?:[ap]m|h|uhr)?$|\d{1,2}\.?\s+\p{L}{3,}|q[1-4]\b|(?:week|day|month|year|hour|kw|woche|tag)\s*\d|(?:mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b)/iu.test(t)).length>=many*.8;
+  if(widest>CHART_W/many-6&&!(inTime&&many>6)) return _legend(d,p.title)+_lyingBars(d,lo,hi)+_asTable(d);
+  const fits=(band,s)=>s.text.every(t=>_wide(t)<=band-2), slot=band=>Math.min(28,band*.74/sets.length);
+  let left=0, band=CHART_W/many, ticks=[lo,hi>lo?hi:1];
+  const said=sets.length===1?fits(band,sets[0]):sets.every(s=>fits(slot(band),s));
+  if(!said){ ticks=_ticks(lo,hi); left=Math.max(..._tickText(ticks).map(t=>_wide(t)))+8; band=(CHART_W-left)/many; }
+  const from=ticks[0], to=ticks[ticks.length-1], top=16, high=130, y=v=>top+(to-v)/(to-from)*high, end=top+high+(from<0&&said?14:0), w=slot(band);
+  const mid=i=>left+band*(i+.5);
+  let out=said?'<line class="zero" x1="0" x2="'+CHART_W+'" y1="'+_fix(y(0))+'" y2="'+_fix(y(0))+'"/>':_frame(ticks,y,left);
+  names.forEach((_,i)=>{
+    sets.forEach((s,k)=>{
+      const v=s.n[i], x=mid(i)+(k-sets.length/2)*w+1, wide=Math.max(1,w-2), a=y(0), b=isFinite(v)?y(v):a, up=b<=a?1:-1, r=Math.min(4,wide/2,Math.abs(a-b));
+      if(a!==b) out+='<path fill="'+esc(s.color)+'" d="M'+_fix(x)+' '+_fix(a)+'V'+_fix(b+up*r)+'Q'+_fix(x)+' '+_fix(b)+' '+_fix(x+r)+' '+_fix(b)+'H'+_fix(x+wide-r)+'Q'+_fix(x+wide)+' '+_fix(b)+' '+_fix(x+wide)+' '+_fix(b+up*r)+'V'+_fix(a)+'Z"/>';
+      if(said) out+=_text(x+wide/2,v<0?b+12:b-5,s.text[i]||'\u2013','middle','v');
+    });
+    out+='<rect class="spot" x="'+_fix(mid(i)-band/2)+'" y="0" width="'+_fix(band)+'" height="'+_fix(end)+'"><title>'+esc(_told(d,i))+'</title></rect>';
+  });
+  return _legend(d,p.title)+_svg(end+20,out+_under(names,mid,band,end+15))+_asTable(d);
+}
+function _lyingBars(d,lo,hi){
+  const at=v=>(v-lo)/((hi-lo)||1)*100;
+  return '<div class="pn-bars" aria-hidden="true">'+d.names.map((name,i)=>d.sets.map((s,k)=>{
+    const v=s.n[i], bar=isFinite(v)?'<i style="left:'+_fix(Math.min(at(0),at(v)))+'%;width:'+_fix(Math.abs(at(v)-at(0)))+'%;background:'+esc(s.color)+'"></i>':'';
+    return '<span class="name'+(k?'':' first')+'" title="'+esc(name)+'">'+(k?'':esc(name))+'</span><span class="track'+(k?'':' first')+'">'+bar+'</span><span class="v'+(k?'':' first')+'">'+esc(s.text[i]||'\u2013')+'</span>';
+  }).join('')).join('')+'</div>';
+}
+function lineChart(p,{d=chartData(p),high=130,quiet=false}={}){
+  const {names,sets}=d, all=sets.flatMap(s=>s.n).filter(isFinite), many=names.length;
+  let lo=Math.min(...all), hi=Math.max(...all);
+  // From zero, unless that makes one flat line of all of it: a weight between 79.5 and 80.2.
+  if(lo>0&&(hi===lo||hi-lo>hi*.25)) lo=0; if(hi<0&&(hi===lo||hi-lo>-lo*.25)) hi=0;
+  const ticks=_ticks(lo,hi), left=Math.max(..._tickText(ticks).map(t=>_wide(t)))+8, from=ticks[0], to=ticks[ticks.length-1];
+  const top=18, right=CHART_W-8, wide=right-left-6, y=v=>top+(to-v)/(to-from)*high, x=i=>left+6+(many>1?i/(many-1)*wide:wide/2), room=wide/Math.max(1,many-1);
+  const one=sets.length===1, said=one&&many<=8&&sets[0].text.every(t=>_wide(t)<=room-4);
+  let out=_frame(ticks,y,left);
+  sets.forEach(s=>{
+    // A day without a number is a gap. It was a fall to zero.
+    const runs=[[]]; s.n.forEach((v,i)=>isFinite(v)?runs[runs.length-1].push(i):runs[runs.length-1].length&&runs.push([]));
+    runs.forEach(run=>{
+      if(run.length>1){
+        const line=run.map(i=>_fix(x(i))+' '+_fix(y(s.n[i]))).join('L');
+        if(one&&from===0) out+='<path d="M'+_fix(x(run[0]))+' '+_fix(y(0))+'L'+line+'L'+_fix(x(run[run.length-1]))+' '+_fix(y(0))+'Z" fill="'+esc(s.color)+'" opacity=".1"/>';
+        out+='<path d="M'+line+'" fill="none" stroke="'+esc(s.color)+'" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
+      }
+      if(many<=24||run.length===1) run.forEach(i=>{ out+='<circle cx="'+_fix(x(i))+'" cy="'+_fix(y(s.n[i]))+'" r="4" fill="'+esc(s.color)+'"/>'; });
+    });
+    const last=s.n.map(isFinite).lastIndexOf(true);
+    if(!quiet) s.n.forEach((v,i)=>{
+      if(!isFinite(v)||!(said||(one&&i===last))) return;
+      // On the side of the point where the line isn't, as long as that is above the names.
+      const beside=[s.n[i-1],s.n[i+1]].filter(isFinite), half=_wide(s.text[i])/2, under=beside.length&&v<beside.reduce((a,b)=>a+b)/beside.length&&y(v)+18<top+high;
+      out+=_text(Math.max(left+half,Math.min(CHART_W-half,x(i))),under||y(v)<18?y(v)+17:y(v)-8,s.text[i],'middle','v on');
+    });
+  });
+  names.forEach((_,i)=>{ out+='<rect class="spot" x="'+_fix(x(i)-room/2)+'" y="0" width="'+_fix(many>1?room:wide)+'" height="'+(top+high)+'"><title>'+esc(_told(d,i))+'</title></rect>'; });
+  const named=names.some(Boolean);
+  return _legend(d,p.title)+_svg(top+high+(named?20:4),out+(named?_under(names,x,room,top+high+17):''))+(named?_asTable(d):'');
+}
+function pieChart(p){
+  const d=chartData(p), s=d.sets[0], total=s.n.reduce((sum,v)=>sum+(v>0?v:0),0);
+  if(!total||s.n.some(v=>v<0)) return barChart(p); // none of it is a part of a whole
+  const inPercent=s.text.every(t=>!t||/%$/.test(t)), whole=Math.abs(total-100)<=1&&s.text.every(t=>/^[\d.]*$/.test(t));
+  const color=i=>i<8?'var(--series-'+(i+1)+')':'var(--text-dim)', gap=s.n.filter(v=>v>0).length>1?.8:0;
+  let at=0, rings='', rows='';
+  s.n.forEach((v,i)=>{
+    const part=v>0?v/total*100:0, share=part<1&&part>0?'<1%':Math.round(part)+'%', text=s.text[i]||'\u2013', named=!isFinite(v)||inPercent?text:whole?text+'%':text+' \u00b7 '+share;
+    if(part) rings+='<circle cx="60" cy="60" r="46" pathLength="100" stroke="'+color(i)+'" stroke-dasharray="'+_fix(Math.max(.4,part-gap))+' 100" stroke-dashoffset="'+_fix(-at)+'"><title>'+esc(d.names[i]+': '+named)+'</title></circle>';
+    at+=part;
+    rows+='<i style="background:'+color(i)+'"></i><span class="name">'+esc(d.names[i])+'</span><span class="v">'+esc(named)+'</span>';
+  });
+  return '<div class="pn-pie" aria-hidden="true"><svg viewBox="0 0 120 120"><g transform="rotate(-90 60 60)">'+rings+'</g></svg><div class="pn-parts">'+rows+'</div></div>'+_asTable(d);
+}
+
+// --- Everything that is no chart ---
+// What a list of figures is given as: records, {"Files":12}, or lines like "Files: 12".
+function _entries(p,...keys){
+  const v=_pick(p,...keys);
+  if(_isMap(v)) return Object.entries(v).map(([label,value])=>({label,value}));
+  return _list(v).map(it=>{ if(_isMap(it)) return it; const m=/^([^:]{1,60}):\s+(.+)$/.exec(asText(it)); return m?{label:m[1],value:m[2]}:{label:asText(it),value:''}; });
+}
+function _itemText(it){
+  if(!_isMap(it)) return asText(it);
+  const main=_pick(it,'text','label','title','name','item','task','content'), done=it.done??it.checked??it.completed;
+  return (done===true?'\u2713 ':'')+[main,...Object.values(it).filter(v=>v!==main&&v!==null&&v!==''&&/^(?:string|number)$/.test(typeof v))].filter(v=>v!==undefined).join(' \u00b7 ');
+}
+function tableData(p){
+  if(_isMap(p.data)) p={...p,...p.data};
+  const cols=_list(_pick(p,'columns','headers','header','cols')), named=c=>_isMap(c)?_pick(c,'label','title','name','header','key','field'):c;
+  let head=cols.map(c=>asText(named(c))), rows=_list(_pick(p,'rows','data','items','values','records'));
+  if(rows.length&&rows.every(_isMap)){
+    const keys=[...new Set(rows.flatMap(Object.keys))], same=(k,h)=>String(k).toLowerCase()===String(h).toLowerCase();
+    const from=cols.map((c,i)=>keys.find(k=>same(k,_isMap(c)?_pick(c,'key','field','accessor','id')??named(c):c))??(cols.length===keys.length?keys[i]:undefined));
+    rows=rows.map(r=>Array.isArray(r.cells)?r.cells:(cols.length?from:keys).map(k=>k===undefined?'':r[k])); if(!cols.length) head=keys;
+  }
+  rows=rows.map(r=>Array.isArray(r)?r:[r]);
+  if(!rows.length&&!head.length) throw new Error('nothing in this table');
+  const wide=Math.max(head.length,...rows.map(r=>r.length));
+  return {head,rows:rows.map(r=>Array.from({length:wide},(_,i)=>shownValue(r[i])))};
+}
+function tableCard(p){
+  const {head,rows}=tableData(p), wide=rows[0]?rows[0].length:head.length;
+  const right=Array.from({length:wide},(_,i)=>rows.length>0&&rows.every(r=>!r[i]||(_known(r[i])&&/^\D{0,3}\d/.test(r[i])))&&rows.some(r=>r[i])), cls=i=>right[i]?' class="n"':'';
+  return '<div class="pn-scroll"><table class="pn-table">'+(head.length?'<thead><tr>'+Array.from({length:wide},(_,i)=>'<th'+cls(i)+'>'+_words(head[i])+'</th>').join('')+'</tr></thead>':'')+
+    '<tbody>'+rows.map(r=>'<tr>'+r.map((c,i)=>'<td'+cls(i)+'>'+_words(c)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+}
+// How far something is: "75%", 0.75, 3 of 4, or done.
+function _progress(it){
+  const parts=/^\s*([\d.,]+)\s*(?:\/|of|von)\s*([\d.,]+)/.exec(asText(_isMap(it)?_pick(it,'pct','percent','progress','value'):it));
+  if(parts&&asNumber(parts[2],0)>0) return {n:asNumber(parts[1],0)/asNumber(parts[2])*100,text:parts[1]+' of '+parts[2]};
+  const v=_isMap(it)?_pick(it,'pct','percent','percentage','progress','value','current','done'):it, most=asNumber(_pick(it,'max','total','goal','target','of'),NaN), n=asNumber(v,NaN);
+  if(typeof v==='boolean') return {n:v?100:0,text:v?'Done':'Not yet'};
+  if(!isFinite(n)) return {n:0,text:shownValue(v)||'\u2013'};
+  if(typeof v==='string'&&/%/.test(v)) return {n,text:v.trim()};
+  if(most>0) return {n:n/most*100,text:shownValue(v)+' of '+shownValue(_pick(it,'max','total','goal','target','of'))};
+  return n>0&&n<1?{n:n*100,text:shownNumber(n*100,0)+'%'}:{n,text:shownValue(v)+'%'};
+}
+function progressCard(p){
+  const items=_entries(p,'items','bars','goals','steps','data');
+  if(!items.length&&_pick(p,'pct','percent','percentage','progress','value','current')===undefined) return '';
+  return (items.length?items:[p]).map(it=>{ const s=_progress(it), label=it===p?'':asText(_pick(it,'label','name','title','task'));
+    return '<div class="pn-progress"><div data-r><span>'+esc(label)+'</span><span>'+esc(s.text)+'</span></div><div class="track"><i style="width:'+_fix(Math.max(0,Math.min(100,s.n)))+'%"></i></div></div>'; }).join('');
+}
+function metricCard(p){
+  const value=_pick(p,'value','number','current','score','amount'), trend=safeWord(_pick(p,'trend','direction')), most=_pick(p,'max','goal','target');
+  if(value===undefined) return '';
+  const way=/^(?:up|ris|incr|grow|higher|positive)/.test(trend)?'up':/^(?:down|fall|decr|drop|lower|negative)/.test(trend)?'down':/^(?:flat|stable|steady|same|unchanged|neutral)/.test(trend)?'flat':'';
+  const about=[most!==undefined?'of '+shownValue(most):'',_pick(p,'sub','subtitle','label','description','note')].filter(Boolean).join(' \u00b7 ');
+  return '<div class="pn-metric" data-r><div class="big">'+esc(shownValue(value))+(p.unit?'<span class="unit">'+esc(p.unit)+'</span>':'')+'</div>'+
+    (way?'<div class="trend '+way+'">'+{up:'\u25b2 Rising',down:'\u25bc Falling',flat:'\u25a0 Steady'}[way]+'</div>':'')+(about?'<div class="sub">'+_words(about)+'</div>':'')+'</div>';
+}
+function webCard(p){
+  return _list(_pick(p,'results','items','links','pages')).map(r=>{
+    const url=safeUrl(asText(_isMap(r)?_pick(r,'url','link','href'):r)), title=asText(_isMap(r)?_pick(r,'title','name','label'):'')||url, about=_pick(r,'snippet','description','summary','text');
+    return '<div class="pn-web" data-r>'+(url==='#'?'<b>'+esc(title)+'</b>':'<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">'+esc(title)+'</a>'+(title===url?'':'<div class="url">'+esc(url)+'</div>'))+(about?'<div class="snip">'+_words(about)+'</div>':'')+'</div>';
+  }).join('');
+}
+function alertCard(p){
+  const said=safeWord(_pick(p,'level','severity','status','variant')), level=/^(?:err|crit|dang|fail|sev|high)/.test(said)?'critical':/^warn/.test(said)?'warn':/^(?:ok|succ|good|done)/.test(said)?'ok':'info';
+  const text=_pick(p,'text','message','body','description','content');
+  const head=p.heading&&p.heading!==p.title?'<b>'+_words(p.heading)+'</b><br>':'';
+  return text===undefined&&!p.title?'':'<div class="pn-alert '+level+'" data-r>'+head+_words(text??p.title)+'</div>';
+}
+// It was a drawing of a grid with a cross in the middle, wherever the place was.
+function mapCard(p){
+  const places=_list(_pick(p,'markers','places','points','locations','items'));
+  return (places.length?places:[p]).map(m=>{
+    const lat=asNumber(_pick(m,'lat','latitude'),NaN), lon=asNumber(_pick(m,'lon','lng','long','longitude'),NaN), here=Math.abs(lat)<=90&&Math.abs(lon)<=180;
+    const name=asText(_isMap(m)?_pick(m,'label','name','address','place','location','title'):m), at=here?lat+', '+lon:'';
+    if(!name&&!at) return '';
+    const url='https://www.openstreetmap.org/'+(here?'?mlat='+lat+'&mlon='+lon+'#map=14/'+lat+'/'+lon:'search?query='+encodeURIComponent(name));
+    return '<div class="pn-place" data-r><div><b>'+esc(name||at)+'</b>'+(name&&at?'<span>'+esc(at)+'</span>':'')+'</div><a class="btn-ghost" href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">Open the map<svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg></a></div>';
+  }).join('');
+}
+const _WEEK=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+// "2026-12-26" -> its day in this computer's calendar. As a time it would be the evening before in America.
+function _dayOf(v){ const m=/^(\d{4})-(\d\d)-(\d\d)/.exec(asText(v)); if(!m) return null; const d=new Date(+m[1],m[2]-1,+m[3]); return isNaN(d)?null:d; }
+const _shortDay=v=>{ const d=_dayOf(v), t=asText(v).trim(); return d?_WEEK[d.getDay()].slice(0,3):_WEEK.some(w=>w.toLowerCase()===t.toLowerCase())?t.slice(0,3):t; };
+const _longDay=v=>{ const d=_dayOf(v); return d?d.toLocaleDateString(UI_LANG,{weekday:'long',day:'numeric',month:'long',...(d.getFullYear()===new Date().getFullYear()?{}:{year:'numeric'})}):asText(v); };
+const _degrees=v=>{ const n=asNumber(v,NaN); return isFinite(n)?Math.round(n)+'\u00b0':''; };
+// The weather, drawn. As characters some were small colour pictures and some plain letters, and on
+// every system others. The words are the ones of the assistant's answer, so not always English.
+const _SKY=(()=>{
+  const cloud='<path d="M7.5 18.5h9.3a3.9 3.9 0 0 0 .5-7.8 5.6 5.6 0 0 0-10.8-.9 4.4 4.4 0 0 0 1 8.7z"/>', above='<path d="M7.5 14.5h9.3a3.9 3.9 0 0 0 .5-7.8 5.6 5.6 0 0 0-10.8-.9 4.4 4.4 0 0 0 1 8.7z"/>';
+  return [
+    [/thunder|storm|gewitter|f\u0131rt\u0131na|orage|tormenta/,above+'<path d="m12.8 15.5-2.3 3.2h3L11.3 22"/>'],
+    [/snow|sleet|hail|blizzard|schnee|hagel|\bkar\b|karl\u0131|neige|nieve/,above+'<path d="M8.5 18v.01M12 17.5v.01M15.5 18v.01M10 21v.01M14 21v.01"/>'],
+    [/rain|shower|drizzle|regen|schauer|ya\u011fmur|ya\u011f\u0131\u015f|pluie|lluvia|piogg/,above+'<path d="m9 17.5-1 3M13 17.5l-1 3M17 17.5l-1 3"/>'],
+    [/fog|mist|haz[ey]|nebel|\bsis|brouillard|niebla/,above+'<path d="M6 18h12M8.5 21h7"/>'],
+    [/part|mostly|scattered|few|broken|intervals|teil|leicht bew|heiter bis|par\u00e7al\u0131|az bulut/,'<path d="M8 4.5V3M3.9 6.4 2.8 5.3M2.5 10.5H1M12.1 6.4l1.1-1.1M5 10.6a3.4 3.4 0 0 1 5.9-3M9.5 19.5h7.7a3.3 3.3 0 0 0 .4-6.6 4.8 4.8 0 0 0-9.2-.7 3.7 3.7 0 0 0 1.1 7.3z"/>'],
+    [/cloud|overcast|wolk|w\u00f6lk|bedeckt|bulut|kapal\u0131|nuag|nub/,cloud],
+    [/wind|breez|gust|r\u00fczgar/,'<path d="M3 9h10.5a2.5 2.5 0 1 0-2.4-3.2M3 13h15a2.5 2.5 0 1 1-2.4 3.2M3 17h7.5a2 2 0 1 1-1.9 2.6"/>'],
+    [/night|nacht|gece/,'<path d="M20 14.2A8 8 0 1 1 9.8 4 6.3 6.3 0 0 0 20 14.2z"/>'],
+    [/sun|clear|fair|hot|sonn|klar|heiter|g\u00fcne\u015f|a\u00e7\u0131k|soleil|sol\b/,'<circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/>'],
+  ];
+})();
+function _sky(s){ s=asText(s).toLowerCase(); const drawn=_SKY.find(([word])=>word.test(s)); return drawn?'<svg viewBox="0 0 24 24" aria-hidden="true">'+drawn[1]+'</svg>':''; }
+function weatherCard(p){
+  const now={...p,...(_isMap(p.current)?p.current:_isMap(p.now)?p.now:{})}, measured=['temp','temperature','temp_c','temp_f'].find(k=>_pick(now,k)!==undefined), temp=now[measured], sky=asText(_pick(now,'condition','conditions','description','summary','icon'));
+  const days=_list(_pick(p,'forecast','daily','days')).filter(_isMap).map(d=>({day:_shortDay(_pick(d,'day','date','name')),sky:asText(_pick(d,'condition','conditions','description','icon')),
+    hi:asNumber(_pick(d,'high','hi','max','temp_max','high_temp','temp','temperature'),NaN),lo:asNumber(_pick(d,'low','lo','min','temp_min','low_temp'),NaN),rain:_pick(d,'precip','precipitation','rain','pop','chance_of_rain')}));
+  if(temp===undefined&&!sky&&!days.length) return '';
+  const units=asText(_pick(now,'unit','units','temp_unit')), unit=(/\u00b0?\s*([CF])\b/.exec(asText(temp))||/^\W?([cf])(?![a-df-z])/i.exec(units)||/_([cf])$/.exec(measured)||[])[1]||{metric:'C',imperial:'F'}[units.toLowerCase()], percent=v=>typeof v==='number'?(v>0&&v<1?Math.round(v*100):shownNumber(v))+'%':asText(v);
+  // A number without a unit stays one: 12 km/h was shown as 12 mph.
+  const plain=(v,u)=>asText(v)+(typeof v==='number'&&u?' '+asText(u):'');
+  const about=[['Feels like',_degrees(_pick(now,'feels','feels_like','feelslike'))],['Humidity',_pick(now,'humidity')===undefined?'':percent(now.humidity)],['Wind',_pick(now,'wind','wind_speed')===undefined?'':plain(_pick(now,'wind','wind_speed'),now.wind_unit)],
+    ['Rain',_pick(now,'precip','precipitation','rain')===undefined?'':percent(_pick(now,'precip','precipitation','rain'))],['UV index',asText(_pick(now,'uv','uv_index'))],['Pressure',plain(_pick(now,'pressure'),now.pressure_unit)],['Visibility',plain(_pick(now,'visibility'),now.visibility_unit)],['Sunrise',asText(_pick(p,'sunrise'))],['Sunset',asText(_pick(p,'sunset'))]].filter(([,v])=>v);
+  const his=days.map(d=>d.hi).filter(isFinite), los=days.map(d=>d.lo).filter(isFinite), all=[...his,...los], least=Math.min(...all), most=Math.max(...all), at=v=>(v-least)/((most-least)||1)*100;
+  const hours=_list(_pick(p,'hourly','hours')).filter(h=>_known(_pick(h,'t','temp','temperature')));
+  const hourly=hours.length>1?lineChart({},{high:80,d:{names:hours.map(h=>_clock(_pick(h,'h','hour','time')).text),sets:[{name:'',color:'var(--series-1)',n:hours.map(h=>asNumber(_pick(h,'t','temp','temperature'))),text:hours.map(h=>_degrees(_pick(h,'t','temp','temperature')))}]}}):'';
+  return '<div class="pn-weather"><div class="now"><div data-r><b>'+esc(asText(_pick(p,'location','city','place')||p.title))+'</b>'+(p.updated?'<span>Updated '+esc(p.updated)+'</span>':'')+
+      (temp===undefined?'':'<div class="temp">'+esc(_degrees(temp)||asText(temp))+(unit&&_degrees(temp)?esc(unit.toUpperCase()):'')+'</div>')+(sky?'<span>'+esc(sky)+'</span>':'')+'</div><div class="sky" aria-hidden="true">'+_sky(sky)+'</div></div>'+
+    (about.length?'<dl class="pn-facts">'+about.map(([k,v])=>'<div data-r><dt>'+k+'</dt><dd>'+esc(v)+'</dd></div>').join('')+'</dl>':'')+hourly+
+    (days.length?'<div class="days">'+days.map(d=>'<div class="row" data-r><span class="day">'+esc(d.day)+'</span><span class="sky" title="'+esc(d.sky)+'">'+_sky(d.sky)+'<span class="sr-only">'+esc(d.sky)+'</span></span><span class="rain">'+(d.rain===undefined?'':esc(percent(d.rain)))+'</span><span class="lo">'+(isFinite(d.lo)?Math.round(d.lo)+'\u00b0':'')+'</span><span class="track">'+
+      (isFinite(d.lo)&&isFinite(d.hi)?'<i style="left:'+_fix(at(d.lo))+'%;width:'+_fix(Math.max(3,at(d.hi)-at(d.lo)))+'%"></i>':'')+'</span><span class="hi">'+(isFinite(d.hi)?Math.round(d.hi)+'\u00b0':'')+'</span></div>').join('')+'</div>':'')+'</div>';
+}
+// A price and what it did, in the words it was given in. A coin can cost 0.0000231.
+const _price=v=>typeof v==='number'?(Math.abs(v)>=1?v.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}):v.toLocaleString('en-US',{maximumSignificantDigits:4})):asText(v);
+function _change(it){
+  let by=_pick(it,'change','change_abs','diff'), pct=_pick(it,'change_pct','change_percent','changePercent','percent_change','pct');
+  if(pct===undefined&&/%/.test(asText(by))){ pct=by; by=undefined; }
+  const way=Math.sign(asNumber(by??pct,0)), sign=(v,end)=>v===undefined?'':typeof v==='number'?(v>0?'+':v<0?'\u2212':'')+_price(Math.abs(v))+end:asText(v)+(end&&!/%/.test(v)?end:'');
+  const text=[sign(by,''),sign(pct,'%')].filter(Boolean).join(' \u00b7 ');
+  return text?'<span class="chg '+(way>0?'ok':way<0?'hot':'')+'">'+(way>0?'\u25b2 ':way<0?'\u25bc ':'')+esc(text)+'</span>':'';
+}
+function marketCard(p,crypto){
+  const list=_list(_pick(p,'items','stocks','coins','watchlist','data')).filter(_isMap), own=_pick(p,'symbol','price','name')!==undefined, it=own?p:list[0]; if(!it) return '';
+  const rest=(own?list:list.slice(1)).filter(x=>!x.symbol||x.symbol!==it.symbol), sym=asText(_pick(it,'symbol','ticker')).toUpperCase(), chart=_isMap(p.chart)?p.chart:{values:p.chart||p.ohlc||p.history||p.prices};
+  const values=_list(_pick(chart,'values','prices','data','points')), state=_isMap(p.market_state)?p.market_state.label:p.market_state, big=v=>typeof v==='number'?_short(v):asText(v), money=it.currency||p.currency;
+  const facts=[['Open',_price(p.open??'')],['High',_price(p.high??'')],['Low',_price(p.low??'')],[crypto?'Volume, 24 h':'Volume',big(p.volume??'')],['Market cap',big(p.market_cap??'')],['P/E',asText(p.pe)],['Dominance',p.dominance===undefined?'':asText(p.dominance).replace(/\s*%?$/,'%')],
+    ['52 weeks',p.low_52w!==undefined&&p.high_52w!==undefined?_price(p.low_52w)+' \u2013 '+_price(p.high_52w):'']].filter(([,v])=>v);
+  let drawn='';
+  if(values.filter(_known).length>1){
+    const n=values.map(v=>asNumber(_isMap(v)?_pick(v,'close','c','y','value','price'):v,NaN)), known=n.filter(isFinite), names=_list(chart.labels).map(asText);
+    drawn='<div class="chart">'+(chart.timeframe?'<span>'+esc(chart.timeframe)+'</span>':'')+lineChart({},{high:110,quiet:true,d:{names:n.map((_,i)=>names[i]||''),sets:[{name:'',color:known[known.length-1]<known[0]?'var(--hot)':'var(--ok)',n,text:n.map(v=>isFinite(v)?_price(v):'')}]}})+'</div>';
+  }
+  return '<div class="pn-market"><div class="head" data-r><div><b>'+esc(sym||it.name||'')+'</b>'+(sym&&it.name?'<span>'+esc(it.name)+'</span>':'')+'<span>'+esc([p.exchange,state].filter(Boolean).map(asText).join(' \u00b7 '))+'</span></div><div class="price"><b>'+esc(_price(it.price??''))+(money&&typeof it.price==='number'?' <small>'+esc(money)+'</small>':'')+'</b>'+_change(it)+'</div></div>'+drawn+
+    (facts.length?'<dl class="pn-facts">'+facts.map(([k,v])=>'<div data-r><dt>'+k+'</dt><dd>'+esc(v)+'</dd></div>').join('')+'</dl>':'')+
+    (rest.length?'<div class="others">'+rest.map(x=>'<div class="row" data-r><div><b>'+esc(asText(_pick(x,'symbol','ticker','name')).toUpperCase())+'</b><span>'+esc(x.symbol?x.name||'':'')+'</span></div><span class="v">'+esc(_price(x.price??''))+'</span>'+(_change(x)||'<span></span>')+'</div>').join('')+'</div>':'')+
+    _list(p.news).filter(_isMap).map(n=>'<div class="pn-web" data-r>'+(safeUrl(asText(n.url))==='#'?'<b>'+esc(n.title||'')+'</b>':'<a href="'+esc(safeUrl(asText(n.url)))+'" target="_blank" rel="noopener noreferrer">'+esc(n.title||n.url)+'</a>')+'<div class="snip">'+esc([n.source,n.time].filter(Boolean).map(asText).join(' \u00b7 '))+'</div></div>').join('')+'</div>';
+}
+function sportsCard(p){
+  const games=_list(_pick(p,'games','matches','items','results','fixtures')).filter(_isMap); if(!games.length) return '';
+  const league=asText(p.league), who=v=>asText(_isMap(v)?_pick(v,'name','team','title','short'):v);
+  return (league&&league!==p.title?'<div class="pn-kicker" data-r>'+esc(league)+'</div>':'')+games.map(g=>{
+    const [a,b]=_list(g.teams).length===2?g.teams:[_pick(g,'home','home_team','team1'),_pick(g,'away','away_team','team2')], both=/^\s*(\d+)\s*[-\u2013:]\s*(\d+)/.exec(asText(_pick(g,'score','result')))||[];
+    const points=[_pick(g,'home_score','score_home','score1')??(_isMap(a)?a.score:undefined)??both[1],_pick(g,'away_score','score_away','score2')??(_isMap(b)?b.score:undefined)??both[2]].map(asText);
+    const said=asText(g.status).trim(), live=/^(?:live|in.?progress|\d+'|half.?time)/i.test(said), over=/^(?:final|finished|ft|full.?time|ended|complete)/i.test(said), planned=/^(?:scheduled|pre|upcoming|not.?started)?$/i.test(said);
+    // When it begins is what a planned game is looked up for, and it said "scheduled".
+    const at=_pick(g,'time','start','kickoff'), when=[_longDay(_dayOf(at)?at:g.date),_clock(at).text].filter(Boolean).join(', '), state=live?(/^(?:live|in.?progress)$/i.test(said)?'Live':said):over?'Final':planned?(when?'':'Planned'):said;
+    const won=points.map(Number), side=(team,i,rec)=>'<div data-r class="team'+(points[0]!==''&&points[1]!==''&&won[i]<won[1-i]?' lost':'')+'"><span>'+esc(who(team))+(rec?'<small>'+esc(rec)+'</small>':'')+'</span><b>'+esc(points[i])+'</b></div>';
+    return '<div class="pn-game"><div class="state" data-r>'+(state?'<span class="'+(live?'live':'')+'">'+esc(state)+'</span>':'')+'<span>'+esc(when)+'</span></div>'+side(a,0,g.home_record)+side(b,1,g.away_record)+(g.note?'<div class="snip">'+_words(g.note)+'</div>':'')+'</div>';
+  }).join('');
+}
+// "9:00", "9 am" or "2026-12-25T09:00:00Z" -> minutes for the order, and what to show.
+function _clock(v){
+  const t=asText(v).trim(), iso=/^\d{4}-\d\d-\d\d[T ](\d\d:\d\d)/.exec(t);
+  if(iso&&/(?:Z|[+-]\d\d:?\d\d)$/.test(t)){ const d=new Date(t); if(!isNaN(d)) return {at:d.getHours()*60+d.getMinutes(),text:d.toTimeString().slice(0,5)}; }
+  const shown=iso?iso[1]:/^\d{4}-\d\d-\d\d$/.test(t)?'':t, m=/^(\d{1,2})(?:[:.](\d\d))?(?::\d\d)?\s*([ap])?\.?m?\.?/i.exec(shown);
+  return {at:m?(+m[1]%(m[3]?12:24)+(/p/i.test(m[3]||'')?12:0))*60+ +(m[2]||0):-1,text:shown};
+}
+function calendarCard(p){
+  const all=_list(_pick(p,'events','items','appointments','entries')).map(e=>{
+    if(!_isMap(e)) return {day:asText(p.date),at:-1,when:'',title:asText(e)};
+    const span=asText(_pick(e,'time','when')).split(/\s*[-\u2013\u2014]\s*(?=\d)/), a=_clock(_pick(e,'start','start_time','from')??span[0]), b=_clock(_pick(e,'end','end_time','to','until')??span[1]), day=asText(_pick(e,'date','day'))||(_dayOf(_pick(e,'start','start_time','from'))?asText(_pick(e,'start','start_time','from')).slice(0,10):'')||asText(p.date);
+    const whole=e.all_day||e.allDay;
+    return {day,at:whole?-1:a.at,when:whole?'All day':[a.text,b.text].filter(Boolean).join(' \u2013 '),title:asText(_pick(e,'title','name','summary','event','text')),about:[_pick(e,'location','where','place'),_pick(e,'note','notes','description')].filter(Boolean).map(asText).join(' \u00b7 '),color:safeColor(e.color,'var(--series-1)')};
+  });
+  if(!all.length) return '';
+  const days=[...new Set(all.map(e=>e.day))].sort((a,b)=>(_dayOf(a)||0)-(_dayOf(b)||0));
+  return days.map(day=>(day||p.day_name?'<div class="pn-kicker" data-r>'+esc(day?_longDay(day):p.day_name)+'</div>':'')+'<div class="pn-events">'+all.filter(e=>e.day===day).map((e,i)=>({e,i})).sort((x,y)=>x.e.at-y.e.at||x.i-y.i).map(({e})=>
+    '<div class="row" data-r><span class="when">'+esc(e.when)+'</span><i style="background:'+esc(e.color||'var(--series-1)')+'"></i><div><b>'+esc(e.title)+'</b>'+(e.about?'<span>'+esc(e.about)+'</span>':'')+'</div></div>').join('')+'</div>').join('');
+}
+// The data may stand in a field of its own, the way the tool show_widget has it.
+const _unpacked=p=>_isMap(p.data)?{...p.data,...p}:p;
 function buildPanelInner(p){
-  if(!p||typeof p!=='object') return null;
-  const title='';
-  let inner='';
-  switch((p.panel||'').toLowerCase()){
-    case 'stats':
-      inner=(p.items||[]).map(it=>'<div class="vp-stat-row"><span class="l">'+esc(asText(it.label))+
-        '</span><span class="v '+safeWord(it.accent)+'">'+esc(asText(it.value))+'</span></div>').join('');
-      break;
-    case 'metric':
-      inner='<div class="vp-metric"><div class="big">'+esc(asText(p.value))+
-        (p.unit?'<span class="unit">'+esc(p.unit)+'</span>':'')+'</div>'+
-        (p.trend?'<div class="trend '+esc(p.trend)+'">'+({up:'▲ RISING',down:'▼ FALLING',flat:'■ STABLE'}[p.trend]||'')+'</div>':'')+
-        (p.sub?'<div class="sub">'+esc(p.sub)+'</div>':'')+'</div>';
-      break;
-    case 'list':
-      inner='<ul class="vp-list">'+(p.items||[]).map(i=>'<li>'+esc(asText(i))+'</li>').join('')+'</ul>';
-      break;
-    case 'table':
-      inner='<table class="vp-table"><thead><tr>'+(p.columns||[]).map(c=>'<th>'+esc(asText(c))+'</th>').join('')+
-        '</tr></thead><tbody>'+(p.rows||[]).map(r=>'<tr>'+r.map(c=>'<td>'+esc(asText(c))+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
-      break;
-    case 'image':
-      inner='<div class="vp-image">'+gatedImgHTML(p.url||'',esc(p.alt||p.caption||p.title||'Generated output'),'vp-img')+
-        (p.caption?'<div class="cap">'+esc(p.caption)+'</div>':'')+'</div>';
-      break;
-    case 'web':
-      inner=(p.results||[]).map(r=>'<div class="vp-web-item">'+
-        '<a href="'+esc(safeUrl(r.url||''))+'" target="_blank" rel="noopener noreferrer">'+esc(r.title||r.url||'')+'</a>'+
-        (r.url?'<div class="url">'+esc(r.url)+'</div>':'')+
-        (r.snippet?'<div class="snip">'+esc(r.snippet)+'</div>':'')+'</div>').join('');
-      break;
-    case 'alert':
-      const lvl=safeWord(p.level)||'info';
-      return '<div class="vp-alert '+lvl+'"><div class="at">'+esc(p.title||lvl.toUpperCase())+
-        '</div><div class="ax">'+esc(p.text||'')+'</div></div>';
-    case 'progress':
-      inner=(p.items||[]).map(it=>{const pct=Math.max(0,Math.min(100,+it.pct||0));
-        return '<div class="vp-prog-row"><div class="pl"><span>'+esc(it.label||'')+'</span><span>'+pct+'%</span></div>'+
-        '<div class="vp-prog-bar"><div class="vp-prog-fill" style="width:'+pct+'%"></div></div></div>';}).join('');
-      break;
-    case 'map':
-      inner='<div class="vp-map"><div class="mgrid"></div><div class="crosshair"></div>'+
-        '<div class="mlabel">'+esc(p.label||((p.lat??'?')+', '+(p.lon??'?')))+'</div></div>';
-      break;
-    case 'bar':{ const vals=(p.values||[]).map(v=>asNumber(v)); const labs=p.labels||vals.map((_,i)=>String(i+1));
-      const maxV=Math.max(...vals,1); const col=safeColor(p.color,'var(--accent)');
-      const W2=320,H2=160,padL=36,padR=10,padT=14,padB=22;
-      const plotW=W2-padL-padR, plotH=H2-padT-padB;
-      const bw=Math.max(10,Math.min(36,Math.floor(plotW/Math.max(vals.length,1)*0.6)));
-      const gap=Math.floor(plotW/Math.max(vals.length,1));
-      // grid lines
-      let grid='';
-      for(let g=0;g<=4;g++){
-        const gy=padT+plotH*(1-g/4);
-        const gv=(maxV*g/4);
-        grid+=`<line x1="${padL}" y1="${gy}" x2="${W2-padR}" y2="${gy}" stroke="var(--border)" stroke-width="1"/>`;
-        grid+=`<text x="${padL-4}" y="${gy+3}" text-anchor="end" font-size="8" fill="var(--text-dim)">${gv%1===0?gv:gv.toFixed(1)}</text>`;
-      }
-      // gradient def
-      const gid='bg'+(_winCascade||0);
-      let bars=grid;
-      bars+=`<defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${esc(col)}" stop-opacity="1"/><stop offset="100%" stop-color="${esc(col)}" stop-opacity="0.45"/></linearGradient></defs>`;
-      vals.forEach((v,i)=>{
-        const bh=Math.round((v/maxV)*plotH); const x=padL+i*gap+(gap-bw)/2; const y=padT+plotH-bh;
-        bars+=`<rect x="${x}" y="${y}" width="${bw}" height="${bh}" fill="url(#${gid})" rx="3" ry="3"/>`;
-        bars+=`<text x="${x+bw/2}" y="${H2-4}" text-anchor="middle" font-size="9" fill="var(--text-2)">${esc(labs[i])}</text>`;
-        bars+=`<text x="${x+bw/2}" y="${y-4}" text-anchor="middle" font-size="8" font-weight="600" fill="${esc(col)}">${esc(String(v))}</text>`;
-      });
-      inner=`<svg viewBox="0 0 ${W2} ${H2}" style="width:100%;height:auto">${bars}</svg>`; break; }
-    case 'line':{ const ds=(p.datasets||[{values:p.values||[],label:'',color:'var(--accent)'}]);
-      const labs=p.labels||[];  const maxAll=Math.max(...ds.flatMap(d=>d.values||[]).map(v=>asNumber(v)),1);
-      const W2=320,H2=160,padL=36,padR=10,padT=14,padB=22;
-      const plotW=W2-padL-padR, plotH=H2-padT-padB;
-      let lines=''; const colors=['var(--accent)','var(--ok)','var(--warn)','#86b6de','var(--hot)'];
-      // grid
-      for(let g=0;g<=4;g++){
-        const gy=padT+plotH*(1-g/4); const gv=(maxAll*g/4);
-        lines+=`<line x1="${padL}" y1="${gy}" x2="${W2-padR}" y2="${gy}" stroke="var(--border)" stroke-width="1"/>`;
-        lines+=`<text x="${padL-4}" y="${gy+3}" text-anchor="end" font-size="8" fill="var(--text-dim)">${gv%1===0?gv:gv.toFixed(1)}</text>`;
-      }
-      ds.forEach((d,di)=>{ const vals=(d.values||[]).map(v=>asNumber(v)); const col=safeColor(d.color,colors[di%colors.length]);
-        if(!vals.length) return;
-        const pts=vals.map((v,i)=>{const x=padL+i*plotW/Math.max(vals.length-1,1); const y=padT+plotH*(1-v/maxAll); return `${x},${y}`;});
-        // area fill
-        const areaPts=[`${padL},${padT+plotH}`,...pts,`${padL+plotW},${padT+plotH}`].join(' ');
-        const aid='la'+(_winCascade||0)+di;
-        lines+=`<defs><linearGradient id="${aid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${esc(col)}" stop-opacity="0.25"/><stop offset="100%" stop-color="${esc(col)}" stop-opacity="0.02"/></linearGradient></defs>`;
-        lines+=`<polygon points="${areaPts}" fill="url(#${aid})"/>`;
-        lines+=`<polyline points="${pts.join(' ')}" fill="none" stroke="${esc(col)}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>`;
-        pts.forEach((pt,i)=>{ const[x,y]=pt.split(',');
-          lines+=`<circle cx="${x}" cy="${y}" r="3.5" fill="var(--stage-bg)" stroke="${esc(col)}" stroke-width="2"/>`; });
-        if(d.label){ const lastPt=pts[pts.length-1].split(',');
-          lines+=`<text x="${+lastPt[0]+6}" y="${+lastPt[1]+3}" font-size="9" font-weight="600" fill="${esc(col)}">${esc(d.label)}</text>`; }
-      });
-      labs.forEach((l,i)=>{ const x=padL+i*plotW/Math.max(labs.length-1,1);
-        lines+=`<text x="${x}" y="${H2-4}" text-anchor="middle" font-size="9" fill="var(--text-2)">${esc(l)}</text>`; });
-      inner=`<svg viewBox="0 0 ${W2} ${H2}" style="width:100%;height:auto">${lines}</svg>`; break; }
-    case 'pie':{ const vals=(p.values||[]).map(v=>asNumber(v)); const labs=p.labels||vals.map((_,i)=>String(i+1));
-      const total=vals.reduce((a,b)=>a+b,0)||1;
-      const colors=['var(--accent)','var(--ok)','var(--warn)','#86b6de','var(--hot)','var(--text-2)','#7fa5d8','#bc8cab'];
-      const cx=100,cy=80,r=62,ri=32; let angle=-Math.PI/2; let slices=''; let legend='';
-      // shadow ring
-      slices+=`<circle cx="${cx+1}" cy="${cy+2}" r="${r+2}" fill="none" stroke="var(--stage-bg)" stroke-width="4" opacity="0.4"/>`;
-      vals.forEach((v,i)=>{ const sweep=2*Math.PI*(v/total); const col=colors[i%colors.length];
-        const mid=angle+sweep/2;
-        const x1=cx+r*Math.cos(angle),y1=cy+r*Math.sin(angle);
-        const x2=cx+r*Math.cos(angle+sweep),y2=cy+r*Math.sin(angle+sweep);
-        const xi1=cx+ri*Math.cos(angle),yi1=cy+ri*Math.sin(angle);
-        const xi2=cx+ri*Math.cos(angle+sweep),yi2=cy+ri*Math.sin(angle+sweep);
-        const lg=sweep>Math.PI?1:0;
-        // slight explode for large slices
-        const ex=sweep>0.3?2*Math.cos(mid):0, ey=sweep>0.3?2*Math.sin(mid):0;
-        slices+=`<path d="M${xi1+ex} ${yi1+ey} L${x1+ex} ${y1+ey} A${r} ${r} 0 ${lg} 1 ${x2+ex} ${y2+ey} L${xi2+ex} ${yi2+ey} A${ri} ${ri} 0 ${lg} 0 ${xi1+ex} ${yi1+ey}" fill="${col}" opacity="0.9" stroke="var(--stage-bg)" stroke-width="1"/>`;
-        // percentage label inside slice
-        if(sweep>0.25){
-          const lr=(r+ri)/2, lx=cx+lr*Math.cos(mid)+ex, ly=cy+lr*Math.sin(mid)+ey;
-          const pct=Math.round(v/total*100);
-          slices+=`<text x="${lx}" y="${ly+3}" text-anchor="middle" font-size="9" font-weight="600" fill="var(--text)">${pct}%</text>`;
-        }
-        const pct=Math.round(v/total*100);
-        legend+=`<rect x="190" y="${8+i*18}" width="10" height="10" rx="2" fill="${col}"/>`;
-        legend+=`<text x="204" y="${17+i*18}" font-size="10" fill="var(--text-2)">${esc(labs[i])} <tspan fill="var(--text-dim)">${pct}%</tspan></text>`;
-        angle+=sweep; });
-      // center label
-      slices+=`<circle cx="${cx}" cy="${cy}" r="${ri-4}" fill="var(--stage-bg)" opacity="0.6"/>`;
-      inner=`<svg viewBox="0 0 320 165" style="width:100%;height:auto">${slices}${legend}</svg>`; break; }
-    case 'stocks':{
-      const inner=buildStocksCard(p);
-      if(!inner) return null;
-      return title+inner;
+  if(!_isMap(p)) return null;
+  p=_unpacked(p);
+  switch(panelKind(p)){
+    case 'bar': return barChart(p);
+    case 'line': return lineChart(p);
+    case 'pie': return pieChart(p);
+    case 'table': return tableCard(p);
+    case 'metric': return metricCard(p);
+    case 'progress': return progressCard(p);
+    case 'alert': return alertCard(p);
+    case 'web': return webCard(p);
+    case 'map': return mapCard(p);
+    case 'weather': return weatherCard(p);
+    case 'stocks': return marketCard(p,false);
+    case 'crypto': return marketCard(p,true);
+    case 'sports': return sportsCard(p);
+    case 'calendar': return calendarCard(p);
+    case 'stats':{
+      const given=_entries(p,'items','stats','rows','data','entries','values');
+      return (given.length?given:_entries({own:Object.fromEntries(Object.entries(p).filter(([k,v])=>!/^(?:panel|type|title)$/.test(k)&&v!==null&&typeof v!=='object'))},'own')).map(it=>'<div class="pn-stat" data-r><span>'+_words(_pick(it,'label','name','title','key'))+'</span><b class="'+safeWord(_pick(it,'accent','status'))+'">'+_words(shownValue(_pick(it,'value','number','count','amount'))+(it.unit?' '+asText(it.unit):''))+'</b></div>').join('');
     }
-    case 'crypto':{
-      const inner=buildCryptoCard(p);
-      if(!inner) return null;
-      return title+inner;
-    }
-    case 'weather':{
-      const inner=buildWeatherCard(p);
-      if(!inner) return null;
-      return title+inner;
-    }
-    case 'sports':{
-      const inner=buildSportsCard(p);
-      if(!inner) return null;
-      return title+inner;
-    }
-    case 'calendar':{
-      const inner=buildCalendarCard(p);
-      if(!inner) return null;
-      return title+inner;
-    }
+    case 'list':{ const items=_list(_pick(p,'items','list','rows','data','values')); return items.length?'<ul class="pn-list">'+items.map(it=>'<li>'+_words(_itemText(it))+'</li>').join('')+'</ul>':''; }
+    case 'image':{ const src=asText(_pick(p,'url','src','image','link')), about=asText(p.caption); return src?'<div class="pn-image">'+gatedImgHTML(src,esc(p.alt||about||p.title||'Picture'),'pn-img')+(about?'<div class="cap">'+esc(about)+'</div>':'')+'</div>':''; }
     default: return null;
   }
-  return title+inner;
 }
 
-// ---- SPECIALTY WIDGETS (stocks, weather, crypto, sports, calendar) --------
-//
-// `show_widget` is the agent-facing tool. It emits an SSE `widget` event with
-// {type, title, data}; the frontend adds it to the output workspace.
-// We share the renderer with the inline `hud` panels (panels also use
-// {panel: 'stocks', ...}) so the model can pick either channel.
-function _fmtNum(n, dp){
-  const x=asNumber(n,NaN); if(!isFinite(x)) return '—';
-  if(dp===undefined){
-    if(Math.abs(x)>=1000) return x.toLocaleString('en-US',{maximumFractionDigits:0});
-    return x.toLocaleString('en-US',{maximumFractionDigits:2});
+/* The card of a panel, beside the conversation, and in the reply a button that brings it into view:
+   nothing told which answer a chart came from, and an answer that was only a chart was an empty line.
+   The same panel asked for again comes back; "here it is" was all that happened when it had been
+   closed, or stood further up. */
+const _CARD_TITLES={bar:'Chart',line:'Chart',pie:'Chart',web:'Links',image:'Picture',metric:'Figure',stats:'Figures',alert:'Notice'};
+function showPanel(p,key,instead){
+  let win=state.renderedPanels.get(key);
+  if(!win){
+    const kind=panelKind(p), inner=drawnOr('',()=>buildPanelInner(p))||instead; if(!inner) return false;
+    const title=asText(p.title)||_CARD_TITLES[kind]||kind.charAt(0).toUpperCase()+kind.slice(1);
+    win=document.createElement('section'); win.className='hud-window'; win.setAttribute('aria-label',title);
+    win.style.setProperty('--i',Math.min(_winCascade++,8));
+    win.innerHTML='<div class="hud-win-head"><span class="hud-win-title">'+esc(title)+'</span>'+
+      '<button class="hud-win-copy" type="button" title="Copy" aria-label="Copy: '+esc(title)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span class="sr-only">Copy</span></button>'+
+      '<button class="hud-win-close" type="button" title="Close" aria-label="Close output: '+esc(title)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button></div>'+
+      '<div class="hud-win-body">'+inner+'</div>';
+    const copy=win.querySelector('.hud-win-copy');
+    if(win.querySelector(_CARD_ROWS)) _wireCopy(copy,()=>cardText(win)); else copy.remove();
+    win.querySelector('.hud-win-close').addEventListener('click',e=>{e.stopPropagation();_closeWindow(win);});
+    state.renderedPanels.set(key,win); win._key=key; win._chips=[];
   }
-  return x.toLocaleString('en-US',{minimumFractionDigits:dp,maximumFractionDigits:dp});
+  const chip=document.createElement('button'); chip.type='button'; chip.className='pn-chip'; chip._card=win;
+  chip.innerHTML='<svg class="ico sm" aria-hidden="true"><use href="#i-chart"/></svg><span>'+esc(win.getAttribute('aria-label'))+'</span>';
+  chip.onclick=()=>openPanel(win);
+  win._chips.push(chip); addPart(chip).closest('.msg-row').classList.remove('tool-only'); openPanel(win,_drawing&&panelKept(key)===1);
+  return true;
 }
-// ============================================================================
-// SPECIALTY WIDGETS — stocks, crypto, weather, sports, calendar
-// ============================================================================
-//
-// `show_widget` is the agent-facing tool. It emits an SSE `widget` event with
-// {type, title, data}; the frontend adds it to the output workspace.
-// We share the renderer with the inline `hud` panels (panels also use
-// {panel: 'stocks', ...}) so the model can pick either channel.
-//
-// The cards here are designed to look like small versions of the real apps:
-//   * stocks / crypto  → Robinhood × Bloomberg-terminal feel
-//   * weather          → Apple-Weather feel with condition-tinted header
-//   * sports           → ESPN scoreboard
-//   * calendar         → Google Calendar × Fantastical timeline
-
-function _fmtVol(n){
-  const x=asNumber(n,NaN); if(!isFinite(x)) return '—';
-  const a=Math.abs(x);
-  if(a>=1e12) return (x/1e12).toFixed(2)+'T';
-  if(a>=1e9)  return (x/1e9).toFixed(2)+'B';
-  if(a>=1e6)  return (x/1e6).toFixed(2)+'M';
-  if(a>=1e3)  return (x/1e3).toFixed(1)+'K';
-  return String(x);
+function openPanel(win,closed){
+  const layer=$('#windowLayer'); if(!win.isConnected) layer.appendChild(win);
+  if(closed){ _closeWindow(win); return; }
+  if(state.closedWindows.includes(win)) _restoreWindow(win); else _syncWorkspacePane();
+  layer.scrollTop=win.offsetTop-layer.offsetTop-12;
 }
-function _fmtBig(n){ // for mkt cap, p/e, etc.
-  const x=asNumber(n,NaN); if(!isFinite(x)) return '—';
-  const a=Math.abs(x);
-  if(a>=1e12) return (x/1e12).toFixed(2)+'T';
-  if(a>=1e9)  return (x/1e9).toFixed(2)+'B';
-  if(a>=1e6)  return (x/1e6).toFixed(1)+'M';
-  return x.toLocaleString('en-US',{maximumFractionDigits:0});
+// What a card says, to paste: a line for each row and a tab between its cells, so that a table is one
+// again in a spreadsheet.
+const _CARD_ROWS='.hud-win-body :is(tr,li,[data-r])';
+function cardText(win){
+  return [...win.querySelectorAll(_CARD_ROWS)].map(r=>{
+    const whole=[...r.childNodes].some(n=>n.nodeType===3&&n.nodeValue.trim())||!r.children.length;
+    const said=[...(r.cells||(whole?[r]:r.children))].map(c=>(c.innerText||c.textContent).trim().replace(/\s*\n\s*/g,' '));
+    return (r.cells?said:said.filter(Boolean)).join('\t');
+  }).join('\n').trim();
 }
-function _fmtPct(n, dp){
-  const x=asNumber(n,NaN); if(!isFinite(x)) return '—';
-  return x.toFixed(dp===undefined?2:dp)+'%';
-}
-function _greetingColor(n){
-  // Color by % change using the shared semantic state tokens.
-  const x=Number(n);
-  if(!isFinite(x)) return 'var(--text-2)';
-  if(x>=1) return 'var(--ok)';
-  if(x<=-1) return 'var(--hot)';
-  return 'var(--text-2)';
-}
-function _marketState(now){
-  // Heuristic US-market state from local hour (server clock, no TZ awareness).
-  const d=new Date(now||Date.now());
-  const day=d.getDay(); if(day===0||day===6) return {open:false,label:'CLOSED · WKND'};
-  const h=d.getHours(), m=d.getMinutes();
-  const t=h*60+m;
-  if(t<4*60)        return {open:false,label:'CLOSED'};
-  if(t<9*60+30)     return {open:false,label:'PRE-MKT'};
-  if(t<16*60)       return {open:true, label:'● OPEN'};
-  if(t<20*60)       return {open:false,label:'AFTER-HRS'};
-  return {open:false,label:'CLOSED'};
-}
-
-// --- SVG chart primitives ---
-function _uid(p){ return (p||'id')+Math.random().toString(36).slice(2,8); }
-
-function _sparkSVG(vals, color, w, h){
-  // Compact gradient-filled line chart, like the existing 'line' panel but
-  // tighter and used as a hero accent for stocks/crypto.
-  const vs=(vals||[]).map(Number).filter(v=>isFinite(v));
-  if(vs.length<2) return '';
-  const W=w||120, H=h||34, padL=2, padR=2, padT=3, padB=3;
-  const min=Math.min(...vs), max=Math.max(...vs);
-  const span=Math.max(max-min, 1e-9);
-  const plotW=W-padL-padR, plotH=H-padT-padB;
-  const xFor=i=>padL+i*plotW/(vs.length-1);
-  const yFor=v=>padT+plotH-(v-min)/span*plotH;
-  const pts=vs.map((v,i)=>xFor(i)+','+yFor(v));
-  const area=[xFor(0)+','+(padT+plotH), ...pts, xFor(vs.length-1)+','+(padT+plotH)].join(' ');
-  const gid=_uid('spk');
-  const last=vs[vs.length-1], first=vs[0];
-  const up=last>=first;
-  const stroke=up?color:'var(--hot)';
-  return '<svg viewBox="0 0 '+W+' '+H+'" class="vp-spark" preserveAspectRatio="none">'+
-    '<defs><linearGradient id="'+gid+'" x1="0" y1="0" x2="0" y2="1">'+
-    '<stop offset="0%" stop-color="'+stroke+'" stop-opacity=".35"/>'+
-    '<stop offset="100%" stop-color="'+stroke+'" stop-opacity="0"/></linearGradient></defs>'+
-    '<polygon points="'+area+'" fill="url(#'+gid+')"/>'+
-    '<polyline points="'+pts.join(' ')+'" fill="none" stroke="'+stroke+'" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>'+
-    '<circle cx="'+xFor(vs.length-1)+'" cy="'+yFor(last)+'" r="2.4" fill="var(--stage-bg)" stroke="'+stroke+'" stroke-width="1.5"/>'+
-    '</svg>';
-}
-
-function _areaChartSVG(vals, opts){
-  // Bigger chart: gridlines, area+line, current-price marker on the right.
-  // opts: {w, h, color, showAxis, padL, padR, padT, padB, gradient}
-  const vs=(vals||[]).map(Number).filter(v=>isFinite(v));
-  if(vs.length<2) return '';
-  const o=opts||{};
-  const W=o.w||480, H=o.h||160;
-  const padL=o.padL||36, padR=o.padR||52, padT=o.padT||10, padB=o.padB||18;
-  const stroke=o.color||'var(--accent)';
-  const min=Math.min(...vs), max=Math.max(...vs);
-  const span=Math.max(max-min, 1e-9);
-  const plotW=W-padL-padR, plotH=H-padT-padB;
-  const xFor=i=>padL+i*plotW/(vs.length-1);
-  const yFor=v=>padT+plotH-(v-min)/span*plotH;
-  const pts=vs.map((v,i)=>[xFor(i),yFor(v)]);
-  const area='M '+xFor(0)+' '+(padT+plotH)+' L '+pts.map(p=>p[0]+' '+p[1]).join(' L ')+' L '+xFor(vs.length-1)+' '+(padT+plotH)+' Z';
-  const line=pts.map((p,i)=>(i?'L':'M')+' '+p[0]+' '+p[1]).join(' ');
-  const gid=_uid('ar');
-  const last=vs[vs.length-1], first=vs[0];
-  const up=last>=first;
-  const lineStroke=up?stroke:'var(--hot)';
-  // gridlines: 4 horizontal, plus min/max labels on the y-axis
-  const grid=[];
-  for(let g=0; g<=4; g++){
-    const y=padT+(g/4)*plotH;
-    const val=max-(g/4)*span;
-    grid.push('<line x1="'+padL+'" y1="'+y+'" x2="'+(W-padR)+'" y2="'+y+'" stroke="rgba(124,196,255,.08)" stroke-width="1" stroke-dasharray="'+(g===0||g===4?'0':'2 3')+'"/>');
-    if(o.showAxis!==false){
-      grid.push('<text x="'+(padL-6)+'" y="'+(y+3)+'" font-size="9" fill="var(--text-dim)" text-anchor="end" font-family="inherit">'+_fmtNum(val, val<10?2:0)+'</text>');
-    }
-  }
-  // current-price marker on the right
-  const lastY=yFor(last);
-  const marker=o.gradient===false ? '' : (
-    '<line x1="'+xFor(vs.length-1)+'" y1="'+padT+'" x2="'+xFor(vs.length-1)+'" y2="'+(padT+plotH)+'" stroke="'+lineStroke+'" stroke-width="1" stroke-dasharray="2 2" opacity=".6"/>'+
-    '<rect x="'+(W-padR+2)+'" y="'+(lastY-9)+'" width="'+(padR-6)+'" height="18" rx="2" fill="'+lineStroke+'" opacity=".95"/>'+
-    '<text x="'+(W-padR/2-2)+'" y="'+(lastY+4)+'" font-size="10" fill="var(--on-accent)" text-anchor="middle" font-weight="700">'+_fmtNum(last,2)+'</text>'
-  );
-  return '<svg viewBox="0 0 '+W+' '+H+'" class="st-chart-svg" preserveAspectRatio="none">'+
-    '<defs><linearGradient id="'+gid+'" x1="0" y1="0" x2="0" y2="1">'+
-    '<stop offset="0%" stop-color="'+lineStroke+'" stop-opacity=".45"/>'+
-    '<stop offset="100%" stop-color="'+lineStroke+'" stop-opacity="0"/></linearGradient></defs>'+
-    grid.join('')+
-    '<path d="'+area+'" fill="url(#'+gid+')"/>'+
-    '<path d="'+line+'" fill="none" stroke="'+lineStroke+'" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'+
-    '<circle cx="'+xFor(vs.length-1)+'" cy="'+lastY+'" r="3" fill="var(--stage-bg)" stroke="'+lineStroke+'" stroke-width="1.8"/>'+
-    marker+
-  '</svg>';
-}
-
-function _candleChartSVG(ohlc, opts){
-  // ohlc: array of {o,h,l,c}. Pure-SVG candlesticks.
-  const vs=(ohlc||[]).filter(c=>c&&isFinite(c.o)&&isFinite(c.h)&&isFinite(c.l)&&isFinite(c.c));
-  if(vs.length<2) return '';
-  const o=opts||{};
-  const W=o.w||480, H=o.h||160;
-  const padL=o.padL||36, padR=o.padR||12, padT=o.padT||8, padB=o.padB||12;
-  const min=Math.min(...vs.map(c=>c.l));
-  const max=Math.max(...vs.map(c=>c.h));
-  const span=Math.max(max-min, 1e-9);
-  const plotW=W-padL-padR, plotH=H-padT-padB;
-  const yFor=v=>padT+plotH-(v-min)/span*plotH;
-  const colW=plotW/vs.length;
-  const bodyW=Math.max(2, colW*0.62);
-  // gridlines
-  const grid=[];
-  for(let g=0; g<=4; g++){
-    const y=padT+(g/4)*plotH;
-    const val=max-(g/4)*span;
-    grid.push('<line x1="'+padL+'" y1="'+y+'" x2="'+(W-padR)+'" y2="'+y+'" stroke="rgba(124,196,255,.08)" stroke-width="1" stroke-dasharray="'+(g===0||g===4?'0':'2 3')+'"/>');
-    grid.push('<text x="'+(padL-6)+'" y="'+(y+3)+'" font-size="9" fill="var(--text-dim)" text-anchor="end" font-family="inherit">'+_fmtNum(val, val<10?2:0)+'</text>');
-  }
-  const candles=vs.map((c,i)=>{
-    const cx=padL+i*colW+colW/2;
-    const up=c.c>=c.o;
-    const color=up?'var(--ok)':'var(--hot)';
-    const yo=yFor(c.o), yc=yFor(c.c), yh=yFor(c.h), yl=yFor(c.l);
-    const top=Math.min(yo,yc), bot=Math.max(yo,yc);
-    return '<line x1="'+cx+'" y1="'+yh+'" x2="'+cx+'" y2="'+yl+'" stroke="'+color+'" stroke-width="1"/>'+
-      '<rect x="'+(cx-bodyW/2)+'" y="'+top+'" width="'+bodyW+'" height="'+Math.max(1,bot-top)+'" fill="'+color+'"/>';
-  }).join('');
-  return '<svg viewBox="0 0 '+W+' '+H+'" class="st-chart-svg" preserveAspectRatio="none">'+
-    grid.join('')+candles+
-  '</svg>';
-}
-
-function _hourlyTempSVG(hourly, opts){
-  // hourly: [{h: '1p'|'13', t: 72, icon?: 'sun'}]. Renders a smooth 24h temp
-  // curve with hour labels and a current-hour highlight band.
-  const hs=(hourly||[]).map(h=>({h:asText(h.h||''), t:asNumber(h.t,NaN), icon:h.icon||''})).filter(h=>isFinite(h.t));
-  if(hs.length<2) return '';
-  const o=opts||{};
-  const W=o.w||480, H=o.h||92;
-  const padL=o.padL||10, padR=o.padR||10, padT=o.padT||16, padB=o.padB||22;
-  const ts=hs.map(h=>h.t);
-  const tmin=Math.min(...ts), tmax=Math.max(...ts);
-  const span=Math.max(tmax-tmin, 1);
-  const plotW=W-padL-padR, plotH=H-padT-padB;
-  const xFor=i=>padL+(i/(hs.length-1))*plotW;
-  const yFor=v=>padT+plotH-(v-tmin)/span*plotH;
-  // smooth path via Catmull-Rom → cubic Bezier
-  const pts=hs.map((h,i)=>[xFor(i),yFor(h.t)]);
-  let path='';
-  if(pts.length>=2){
-    path='M '+pts[0][0]+' '+pts[0][1];
-    for(let i=0; i<pts.length-1; i++){
-      const p0=pts[i-1]||pts[i], p1=pts[i], p2=pts[i+1], p3=pts[i+2]||p2;
-      const t=0.18;
-      const c1x=p1[0]+(p2[0]-p0[0])*t, c1y=p1[1]+(p2[1]-p0[1])*t;
-      const c2x=p2[0]-(p3[0]-p1[0])*t, c2y=p2[1]-(p3[1]-p1[1])*t;
-      path+=' C '+c1x+' '+c1y+', '+c2x+' '+c2y+', '+p2[0]+' '+p2[1];
-    }
-  }
-  const area=path+' L '+pts[pts.length-1][0]+' '+(padT+plotH)+' L '+pts[0][0]+' '+(padT+plotH)+' Z';
-  const gid=_uid('hr');
-  // current-hour band (first item)
-  const currentIdx=0;
-  const bx0=xFor(currentIdx)-plotW/(hs.length-1)/2, bx1=bx0+plotW/(hs.length-1);
-  // hour labels: show every 6th
-  const labels=hs.map((h,i)=>{
-    if(i!==0 && i!==hs.length-1 && i%6!==0) return '';
-    return '<text x="'+xFor(i)+'" y="'+(H-6)+'" font-size="9" fill="var(--text-2)" text-anchor="middle" font-family="inherit">'+esc(h.h)+'</text>';
-  }).join('');
-  // spot dots every 6
-  const dots=hs.map((h,i)=> i%6===0 || i===hs.length-1
-    ? '<circle cx="'+xFor(i)+'" cy="'+yFor(h.t)+'" r="2.4" fill="var(--stage-bg)" stroke="var(--accent)" stroke-width="1.4"/>'
-    : '').join('');
-  return '<svg viewBox="0 0 '+W+' '+H+'" class="ww-hourly-svg" preserveAspectRatio="none">'+
-    '<defs><linearGradient id="'+gid+'" x1="0" y1="0" x2="0" y2="1">'+
-    '<stop offset="0%" stop-color="var(--accent)" stop-opacity=".35"/>'+
-    '<stop offset="100%" stop-color="var(--accent)" stop-opacity="0"/></linearGradient></defs>'+
-    '<rect x="'+bx0+'" y="'+padT+'" width="'+(bx1-bx0)+'" height="'+plotH+'" fill="rgba(124,196,255,.10)"/>'+
-    '<path d="'+area+'" fill="url(#'+gid+')"/>'+
-    '<path d="'+path+'" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'+
-    dots+labels+
-  '</svg>';
-}
-
-function _sunArcSVG(sunrise, sunset, now){
-  // sunrise/sunset: "HH:MM" strings. now: current "HH:MM" or null.
-  if(!sunrise||!sunset) return '';
-  const toMin=s=>{const p=String(s).split(':').map(Number); return p[0]*60+(p[1]||0);};
-  const sr=toMin(sunrise), ss=toMin(sunset);
-  const mid=(sr+ss)/2;
-  const total=ss-sr;
-  const W=240, H=58, padL=18, padR=18, baseline=H-10;
-  const ax0=padL, ax1=W-padR, ay=baseline;
-  const xFor=m=>ax0+((m-sr)/total)*(ax1-ax0);
-  const yFor=m=>{ const t=(m-sr)/total; return ay - Math.sin(t*Math.PI)*40; };
-  // arc + ground line
-  const sx0=xFor(sr), sy0=yFor(sr);
-  const sx1=xFor(ss), sy1=yFor(ss);
-  const mx=xFor(mid), my=yFor(mid);
-  const arc='M '+sx0+' '+sy0+' Q '+mx+' '+(my-12)+', '+sx1+' '+sy1;
-  const gid=_uid('sn');
-  // sun position from `now` (defaults to actual current time of day)
-  const nowMin = now ? toMin(now) : (()=>{const d=new Date(); return d.getHours()*60+d.getMinutes();})();
-  const sunFrac = Math.max(0, Math.min(1, (nowMin-sr)/total));
-  const sunX = ax0 + sunFrac*(ax1-ax0);
-  const sunY = ay - Math.sin(sunFrac*Math.PI)*40;
-  const sunOnArc = nowMin>=sr && nowMin<=ss;
-  const sun = sunOnArc
-    ? '<circle cx="'+sunX+'" cy="'+sunY+'" r="4.2" fill="var(--accent)" stroke="var(--stage-bg)" stroke-width="1.4"/>'
-    : '<circle cx="'+(nowMin<sr?sx0:sx1)+'" cy="'+(ay-3)+'" r="3" fill="var(--text-dim)"/>';
-  return '<svg viewBox="0 0 '+W+' '+H+'" class="ww-sun-svg" preserveAspectRatio="xMidYMid meet">'+
-    '<defs><linearGradient id="'+gid+'" x1="0" y1="0" x2="1" y2="0">'+
-    '<stop offset="0%" stop-color="var(--hot)" stop-opacity=".55"/>'+
-    '<stop offset="50%" stop-color="var(--accent)" stop-opacity=".85"/>'+
-    '<stop offset="100%" stop-color="var(--warn)" stop-opacity=".55"/></linearGradient></defs>'+
-    '<line x1="'+ax0+'" y1="'+ay+'" x2="'+ax1+'" y2="'+ay+'" stroke="rgba(124,196,255,.18)" stroke-dasharray="2 3"/>'+
-    '<path d="'+arc+'" fill="none" stroke="url(#'+gid+')" stroke-width="1.6" stroke-linecap="round"/>'+
-    sun+
-    '<text x="'+sx0+'" y="'+(H-1)+'" font-size="9" fill="var(--text-2)" text-anchor="middle" font-family="inherit">'+esc(sunrise)+'</text>'+
-    '<text x="'+sx1+'" y="'+(H-1)+'" font-size="9" fill="var(--text-2)" text-anchor="middle" font-family="inherit">'+esc(sunset)+'</text>'+
-  '</svg>';
-}
-
-// ============================================================================
-// STOCKS / CRYPTO
-// ============================================================================
-//
-// A Robinhood × Bloomberg-terminal look. The card has:
-//   1. Hero row:  market status pill · exchange chip · symbol · name ·
-//                 price · colored change row
-//   2. Timeframe tab strip:  1D | 1W | 1M | 3M | 1Y | All   (CSS-only)
-//   3. Main chart:           area+line with gridlines + current-price marker,
-//                             or candlesticks if `ohlc` is provided
-//   4. Stats grid:           Open, High, Low, Volume, Mkt Cap, 52W Range
-//   5. Watchlist:            symbol · mini-spark · price · change%
-//   6. News strip (optional)
-
-function _stTimeframeTabs(active){
-  const tabs=['1D','1W','1M','3M','1Y','All'];
-  return '<div class="st-tabs">'+
-    tabs.map(t=>'<div class="st-tab'+(t===active?' st-tab-active':'')+'">'+t+'</div>').join('')+
-  '</div>';
-}
-
-function _stStatsGrid(p, isCrypto){
-  // Open/High/Low/Volume + Mkt Cap + 52W Range with mini position bar
-  const cells=[];
-  if(p.open!==undefined)  cells.push(['Open',  _fmtNum(p.open,2)]);
-  if(p.high!==undefined)  cells.push(['High',  _fmtNum(p.high,2)]);
-  if(p.low!==undefined)   cells.push(['Low',   _fmtNum(p.low,2)]);
-  if(p.volume!==undefined)cells.push([isCrypto?'24h Vol':'Volume', _fmtVol(p.volume)]);
-  if(p.market_cap!==undefined) cells.push(['Mkt Cap', _fmtBig(p.market_cap)]);
-  if(isCrypto && p.dominance!==undefined) cells.push(['Dominance', _fmtPct(p.dominance,1)]);
-  if(!isCrypto && p.pe!==undefined) cells.push(['P/E', _fmtNum(p.pe,2)]);
-  // 52W Range with mini bar
-  if(p.low_52w!==undefined && p.high_52w!==undefined){
-    const lo=Number(p.low_52w), hi=Number(p.high_52w), cur=Number(p.price);
-    const span=Math.max(hi-lo, 1e-9);
-    const pct=isFinite(cur)?Math.max(0,Math.min(100, ((cur-lo)/span)*100)):0;
-    const rangeHtml='<div class="st-stat"><div class="st-stat-l">52W Range</div>'+
-      '<div class="st-stat-r"><div class="st-range">'+
-      '<div class="st-range-track"></div>'+
-      '<div class="st-range-fill" style="width:'+pct.toFixed(1)+'%"></div>'+
-      '<div class="st-range-tick" style="left:'+pct.toFixed(1)+'%"></div>'+
-      '</div>'+
-      '<div class="st-range-vals"><span>'+_fmtNum(lo,2)+'</span><span>'+_fmtNum(hi,2)+'</span></div></div></div>';
-    cells.push(['__raw__', rangeHtml]);
-  }
-  const grid=cells.map(c=>{
-    if(c[0]==='__raw__') return c[1];
-    return '<div class="st-stat"><div class="st-stat-l">'+esc(c[0])+'</div><div class="st-stat-v">'+esc(c[1])+'</div></div>';
-  }).join('');
-  return '<div class="st-stats">'+grid+'</div>';
-}
-
-function _stWatchlist(items){
-  if(!items||!items.length) return '';
-  return '<div class="st-watch">'+
-    items.map(it=>{
-      const u=Number(it.change)>=0;
-      const spk=(it.chart&&it.chart.values)?_sparkSVG(it.chart.values, u?'var(--ok)':'var(--hot)', 56, 18):'';
-      return '<div class="st-watch-row">'+
-        '<div class="st-watch-sym">'+esc(it.symbol||'')+'</div>'+
-        '<div class="st-watch-spk">'+spk+'</div>'+
-        '<div class="st-watch-name">'+esc(it.name||'')+'</div>'+
-        '<div class="st-watch-price">'+_fmtNum(it.price,2)+'</div>'+
-        '<div class="st-watch-chg '+(u?'ok':'hot')+'">'+(u?'+':'')+_fmtNum(it.change_pct,2)+'%</div>'+
-      '</div>';
-    }).join('')+
-  '</div>';
-}
-
-function _stNews(news){
-  if(!news||!news.length) return '';
-  return '<div class="st-news">'+
-    news.map(n=>'<div class="st-news-row">'+
-      '<div class="st-news-dot"></div>'+
-      '<div class="st-news-body">'+
-        '<div class="st-news-title">'+esc(n.title||'')+'</div>'+
-        '<div class="st-news-meta"><span>'+esc(n.source||'')+'</span>'+(n.time?'<span class="st-news-sep">·</span><span>'+esc(n.time)+'</span>':'')+'</div>'+
-      '</div>'+
-    '</div>').join('')+
-  '</div>';
-}
-
-function buildStocksCard(p){
-  // p: {title, symbol, name, price, change, change_pct, exchange, market_state,
-  //     open, high, low, volume, market_cap, pe, low_52w, high_52w,
-  //     chart: {labels, values, timeframe}, ohlc: [...], items: [...], news: [...]}
-  const items=(p.items||[]);
-  const hasTopLevel=(p.price!==undefined||p.change!==undefined||p.change_pct!==undefined||p.symbol);
-  if(!items.length && !p.chart && !p.ohlc && !hasTopLevel) return null;
-
-  // hero
-  const sym=String(p.symbol||(items[0]&&items[0].symbol)||'').toUpperCase();
-  const name=p.name||(items[0]&&items[0].name)||'';
-  const price=(p.price!==undefined)?p.price:(items[0]&&items[0].price);
-  const chg=(p.change!==undefined)?p.change:(items[0]&&items[0].change);
-  const chgPct=(p.change_pct!==undefined)?p.change_pct:(items[0]&&items[0].change_pct);
-  const up=Number(chg)>=0;
-  const arrow=up?'\u25B2':'\u25BC';
-  const chgColorClass = up?'ok':(Number(chg)<0?'hot':'flat');
-
-  const ms = p.market_state || _marketState();
-  const msClass = ms.open ? 'st-ms-open' : 'st-ms-closed';
-  const ex = p.exchange || (sym.endsWith('-USD')?'CRYPTO':(sym.length<=4?'NYSE':'NASDAQ'));
-
-  // chart
-  const tf = (p.chart&&p.chart.timeframe) || '1D';
-  const chart = p.ohlc
-    ? _candleChartSVG(p.ohlc, {w:480,h:160,padL:36,padR:12})
-    : (p.chart&&p.chart.values ? _areaChartSVG(p.chart.values, {w:480,h:160,color:'var(--accent)',padL:36,padR:52}) : '');
-
-  // watchlist — strip the first item if it duplicates the hero
-  const rest = items.length>1 ? items.slice(1) : [];
-
-  return '<div class="sw-card sw-stocks">'+
-    '<div class="st-head">'+
-      '<div class="st-head-l">'+
-        '<div class="st-sym">'+esc(sym)+'</div>'+
-        '<div class="st-name">'+esc(name)+'</div>'+
-        '<div class="st-chips">'+
-          '<span class="st-chip st-ex">'+esc(ex)+'</span>'+
-          '<span class="st-chip '+msClass+'">'+esc(ms.label)+'</span>'+
-        '</div>'+
-      '</div>'+
-      '<div class="st-head-r">'+
-        '<div class="st-price">'+_fmtNum(price,2)+'</div>'+
-        '<div class="st-chg '+chgColorClass+'">'+arrow+' '+(up?'+':'')+_fmtNum(chg,2)+' <span class="st-chg-pct">'+(up?'+':'')+_fmtNum(chgPct,2)+'%</span></div>'+
-      '</div>'+
-    '</div>'+
-    (chart ? ('<div class="st-chart">'+_stTimeframeTabs(tf)+chart+'</div>') : '')+
-    _stStatsGrid(p, false)+
-    _stWatchlist(rest)+
-    _stNews(p.news)+
-  '</div>';
-}
-
-function buildCryptoCard(p){
-  // Mirror stocks with crypto labels. Reuses everything via the same code path
-  // by flipping isCrypto=true for the stats grid and the exchange chip.
-  const items=(p.items||[]);
-  const hasTopLevel=(p.price!==undefined||p.change!==undefined||p.change_pct!==undefined||p.symbol);
-  if(!items.length && !p.chart && !p.ohlc && !hasTopLevel) return null;
-
-  const sym=String(p.symbol||(items[0]&&items[0].symbol)||'').toUpperCase();
-  const name=p.name||(items[0]&&items[0].name)||'';
-  const price=(p.price!==undefined)?p.price:(items[0]&&items[0].price);
-  const chg=(p.change!==undefined)?p.change:(items[0]&&items[0].change);
-  const chgPct=(p.change_pct!==undefined)?p.change_pct:(items[0]&&items[0].change_pct);
-  const up=Number(chg)>=0;
-  const arrow=up?'\u25B2':'\u25BC';
-  const chgColorClass = up?'ok':(Number(chg)<0?'hot':'flat');
-
-  const tf = (p.chart&&p.chart.timeframe) || '24H';
-  const chart = p.ohlc
-    ? _candleChartSVG(p.ohlc, {w:480,h:160,padL:36,padR:12})
-    : (p.chart&&p.chart.values ? _areaChartSVG(p.chart.values, {w:480,h:160,color:'var(--accent)',padL:36,padR:52}) : '');
-  const rest = items.length>1 ? items.slice(1) : [];
-  const ex = p.exchange || (sym.endsWith('-USD')?'GLOBAL':(sym.length<=4?'CEX':'DEX'));
-
-  return '<div class="sw-card sw-stocks sw-crypto">'+
-    '<div class="st-head">'+
-      '<div class="st-head-l">'+
-        '<div class="st-sym">'+esc(sym)+'</div>'+
-        '<div class="st-name">'+esc(name)+'</div>'+
-        '<div class="st-chips">'+
-          '<span class="st-chip st-ex">'+esc(ex)+'</span>'+
-          '<span class="st-chip st-ms-open">● 24H</span>'+
-        '</div>'+
-      '</div>'+
-      '<div class="st-head-r">'+
-        '<div class="st-price">'+_fmtNum(price,2)+'</div>'+
-        '<div class="st-chg '+chgColorClass+'">'+arrow+' '+(up?'+':'')+_fmtNum(chg,2)+' <span class="st-chg-pct">'+(up?'+':'')+_fmtNum(chgPct,2)+'%</span></div>'+
-      '</div>'+
-    '</div>'+
-    (chart ? ('<div class="st-chart">'+_stTimeframeTabs(tf)+chart+'</div>') : '')+
-    _stStatsGrid(p, true)+
-    _stWatchlist(rest)+
-  '</div>';
-}
-
-// ============================================================================
-// WEATHER
-// ============================================================================
-//
-// Apple-Weather feel: condition-tinted header gradient, big temp, 24h hourly
-// curve, 5-day forecast with hi/lo bars + precip, sunrise/sunset arc, 4-up
-// wind/humidity/UV/pressure grid.
-
-function _wxIcon(s){
-  const m={
-    'sunny':'\u2600','clear':'\u2600',
-    'partly':'\u26C5','partly cloudy':'\u26C5','cloudy':'\u2601','overcast':'\u2601',
-    'rain':'\u2602','rainy':'\u2602','showers':'\u2602','drizzle':'\u2602',
-    'thunder':'\u26C8','thunderstorm':'\u26C8',
-    'snow':'\u2744','snowy':'\u2744','sleet':'\u2745',
-    'fog':'\u2601','mist':'\u2601','haze':'\u2601',
-    'wind':'\u2638','windy':'\u2638',
-    'night':'\u263E','clear night':'\u263E',
-    'hot':'\u2600','cold':'\u2744'
-  };
-  return m[String(s||'').toLowerCase()]||'\u2601';
-}
-function _deg(v){ const n=asNumber(v,null); return n===null?'—':Math.round(n); }
-function _wxToneClass(s){
-  const k=String(s||'').toLowerCase();
-  if(k.includes('thunder')||k.includes('rain')||k.includes('shower')||k.includes('drizzle')) return 'ww-tone-rain';
-  if(k.includes('snow')||k.includes('sleet')) return 'ww-tone-snow';
-  if(k.includes('fog')||k.includes('mist')||k.includes('haze')||k.includes('overcast')) return 'ww-tone-fog';
-  if(k.includes('night')||k.includes('clear')&&k.includes('night')) return 'ww-tone-night';
-  if(k.includes('cloud')||k.includes('partly')) return 'ww-tone-cloud';
-  return 'ww-tone-day';
-}
-
-function buildWeatherCard(p){
-  // p: {title, location, updated, current:{temp, condition, icon, feels, humidity, wind, uv, pressure, visibility},
-  //     hourly: [{h, t, icon}], forecast: [{day, high, low, icon, condition, precip}],
-  //     sunrise, sunset}
-  const cur=p.current||{};
-  const fc=p.forecast||[];
-  const hourly=p.hourly||[];
-  const tone=_wxToneClass(cur.icon||cur.condition||'sunny');
-  const tempStr = _deg(cur.temp);
-  const iconStr = _wxIcon(cur.icon||cur.condition||'sunny');
-  const hl=fc.length?{hi:Math.max(...fc.map(d=>asNumber(d.high??d.hi,0))), lo:Math.min(...fc.map(d=>asNumber(d.low??d.lo,0)))}:{hi:0,lo:0};
-  // meta grid (humidity, wind, uv, pressure, visibility, feels)
-  const meta=[];
-  if(cur.humidity!==undefined)    meta.push(['Humidity',   asText(cur.humidity).replace(/\s*%?$/,'%')]);
-  if(cur.wind!==undefined)        meta.push(['Wind',       typeof cur.wind==='number'?cur.wind+' mph':cur.wind]);
-  if(cur.feels!==undefined)       meta.push(['Feels Like', _deg(cur.feels)+'°']);
-  if(cur.uv!==undefined)          meta.push(['UV Index',   cur.uv]);
-  if(cur.pressure!==undefined)    meta.push(['Pressure',   cur.pressure]);
-  if(cur.visibility!==undefined)  meta.push(['Visibility', typeof cur.visibility==='number'?cur.visibility+' mi':cur.visibility]);
-  // forecast with hi/lo bars
-  const fcHtml = fc.length ? (
-    '<div class="ww-fc">'+
-      fc.map(d=>{
-        const hi=asNumber(d.high??d.hi,0), lo=asNumber(d.low??d.lo,0);
-        // bar position within the day's overall hi/lo range
-        const dayMin=Math.min(lo, hl.lo);
-        const dayMax=Math.max(hi, hl.hi);
-        const span=Math.max(dayMax-dayMin, 1e-9);
-        const a=((lo-dayMin)/span)*100, b=((hi-dayMin)/span)*100;
-        return '<div class="ww-fcday">'+
-          '<div class="ww-fcd">'+esc(String(d.day||'').slice(0,3))+'</div>'+
-          '<div class="ww-fci">'+_wxIcon(d.icon||d.condition)+'</div>'+
-          '<div class="ww-fch">'+_deg(d.high??d.hi)+'°</div>'+
-          '<div class="ww-fcbar"><div class="ww-fcbar-fill" style="left:'+a.toFixed(1)+'%;width:'+(b-a).toFixed(1)+'%"></div></div>'+
-          '<div class="ww-fcl">'+_deg(d.low??d.lo)+'°</div>'+
-          (d.precip!==undefined?'<div class="ww-fcp">'+_deg(d.precip)+'%</div>':'')+
-        '</div>';
-      }).join('')+
-    '</div>'
-  ) : '';
-  const hourlySvg = hourly.length ? _hourlyTempSVG(hourly) : '';
-  const sunSvg = _sunArcSVG(p.sunrise, p.sunset, p.now);
-
-  return '<div class="sw-card sw-weather '+tone+'">'+
-    '<div class="ww-hero">'+
-      '<div class="ww-hero-l">'+
-        '<div class="ww-loc">'+esc(p.location||p.title||'Current Location')+'</div>'+
-        (p.updated?'<div class="ww-upd">Updated '+esc(p.updated)+'</div>':'')+
-        '<div class="ww-temp">'+tempStr+'<span class="ww-temp-u">°</span></div>'+
-        '<div class="ww-cond">'+esc(cur.condition||'')+'</div>'+
-        (fc.length?'<div class="ww-hl"><span>H '+Math.round(hl.hi)+'°</span><span class="ww-hl-sep">·</span><span>L '+Math.round(hl.lo)+'°</span></div>':'')+
-      '</div>'+
-      '<div class="ww-ic">'+iconStr+'</div>'+
-    '</div>'+
-    (hourlySvg?'<div class="ww-hourly">'+hourlySvg+'</div>':'')+
-    (meta.length?'<div class="ww-meta">'+meta.map(([l,v])=>
-      '<div class="ww-metacell"><div class="ww-metal">'+esc(l)+'</div><div class="ww-metav">'+esc(v)+'</div></div>'
-    ).join('')+'</div>':'')+
-    fcHtml+
-    (sunSvg?'<div class="ww-sun">'+sunSvg+'</div>':'')+
-  '</div>';
-}
-
-// ============================================================================
-// SPORTS
-// ============================================================================
-//
-// ESPN scoreboard: league chip, status pill with pulsing dot, two team rows
-// with logo-block + record + big score, winner accent-tinted.
-
-function _sxInitials(name){
-  return String(name||'').split(/\s+/).filter(Boolean).slice(0,2).map(w=>w[0].toUpperCase()).join('')||'?';
-}
-function _sxTint(name){
-  // Deterministic hue from team name, 0-360
-  let h=0; for(let i=0; i<name.length; i++) h=(h*31+name.charCodeAt(i))%360;
-  return 'hsl('+h+',55%,52%)';
-}
-
-function buildSportsCard(p){
-  // p: {title, league, games: [{home, away, home_score, away_score, status, time, note, home_record, away_record, home_color, away_color}]}
-  const games=p.games||p.items||[];
-  if(!games.length) return null;
-  const league=p.league||'';
-  return '<div class="sw-card sw-sports">'+
-    (league?'<div class="sx-league">'+esc(league)+'</div>':'')+
-    games.map(g=>{
-      const hs=Number(g.home_score), as=Number(g.away_score);
-      const hasScore=isFinite(hs)&&isFinite(as);
-      const homeWin=hasScore&&hs>as, awayWin=hasScore&&as>hs;
-      const status=String(g.status||'').toLowerCase();
-      const live=status==='live'||status==='in progress'||status==='in_progress';
-      const final=status==='final'||status==='finished';
-      const scheduled=status==='scheduled'||status==='pre'||(!hasScore&&!live&&!final);
-      const homeCol=safeColor(g.home_color,_sxTint(String(g.home||'H')));
-      const awayCol=safeColor(g.away_color,_sxTint(String(g.away||'A')));
-      return '<div class="sx-row">'+
-        '<div class="sx-status-row">'+
-          (live?'<span class="sx-dot"></span><span class="sx-status-lbl sx-live">LIVE</span>':'')+
-          (final?'<span class="sx-status-lbl sx-final">FINAL</span>':'')+
-          (scheduled?'<span class="sx-status-lbl sx-sched">'+esc(g.status||g.time||'SCHEDULED')+'</span>':'')+
-          (g.time&&hasScore?'<span class="sx-time">'+esc(g.time)+'</span>':'')+
-        '</div>'+
-        '<div class="sx-game">'+
-          '<div class="sx-team '+(homeWin?' sx-win':'')+'">'+
-            '<div class="sx-logo" style="background:'+esc(homeCol)+'22;border-color:'+esc(homeCol)+'">'+esc(_sxInitials(g.home))+'</div>'+
-            '<div class="sx-team-info">'+
-              '<div class="sx-name">'+esc(g.home||'')+'</div>'+
-              (g.home_record?'<div class="sx-rec">'+esc(g.home_record)+'</div>':'')+
-            '</div>'+
-            (hasScore?'<div class="sx-score '+(homeWin?' sx-score-win':'')+'">'+hs+'</div>':'')+
-          '</div>'+
-          '<div class="sx-team '+(awayWin?' sx-win':'')+'">'+
-            '<div class="sx-logo" style="background:'+esc(awayCol)+'22;border-color:'+esc(awayCol)+'">'+esc(_sxInitials(g.away))+'</div>'+
-            '<div class="sx-team-info">'+
-              '<div class="sx-name">'+esc(g.away||'')+'</div>'+
-              (g.away_record?'<div class="sx-rec">'+esc(g.away_record)+'</div>':'')+
-            '</div>'+
-            (hasScore?'<div class="sx-score '+(awayWin?' sx-score-win':'')+'">'+as+'</div>':'')+
-          '</div>'+
-        '</div>'+
-        (g.note?'<div class="sx-note">'+esc(g.note)+'</div>':'')+
-      '</div>';
-    }).join('')+
-  '</div>';
-}
-
-// ============================================================================
-// CALENDAR
-// ============================================================================
-//
-// Google-Calendar × Fantastical timeline: date header, all-day events as
-// pill rows, hourly gutter on the left, color-coded events, current-time
-// red horizontal line.
-
-function _cxToMin(s){
-  if(!s) return null;
-  const m=String(s).match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/i);
-  if(!m) return null;
-  let h=parseInt(m[1],10), mm=parseInt(m[2]||'0',10);
-  const ap=(m[3]||'').toLowerCase();
-  if(ap==='pm'&&h<12) h+=12;
-  if(ap==='am'&&h===12) h=0;
-  return h*60+mm;
-}
-function _cxFormatHour(h){
-  const ap=h<12?'a':'p';
-  const v=h%12===0?12:h%12;
-  return v+ap;
-}
-
-function buildCalendarCard(p){
-  // p: {title, date, day_name, now: 'HH:MM', events: [{start:'9:00', end:'10:30', title, location, note, color, all_day}]}
-  const events=p.events||p.items||[];
-  if(!events.length) return null;
-  const allDay = events.filter(e=>e.all_day);
-  const timed  = events.filter(e=>!e.all_day);
-  // collect hour gutter bounds
-  const startMins = timed.map(e=>_cxToMin(e.start)).filter(v=>v!==null);
-  const endMins   = timed.map(e=>_cxToMin(e.end||e.start)).filter(v=>v!==null);
-  let hourStart = startMins.length ? Math.floor(Math.min(...startMins)/60) : 8;
-  let hourEnd   = endMins.length   ? Math.ceil(Math.max(...endMins)/60)   : 18;
-  hourStart = Math.max(0, Math.min(23, hourStart-1));
-  hourEnd   = Math.max(hourStart+4, Math.min(24, hourEnd+1));
-  const spanMins = (hourEnd-hourStart)*60;
-  const nowMin = _cxToMin(p.now);
-  const nowPct = (nowMin!==null) ? ((nowMin-hourStart*60)/spanMins)*100 : null;
-
-  // all-day pills
-  const allDayHtml = allDay.length
-    ? '<div class="cx-allday">'+allDay.map(e=>{
-        const color=safeColor(e.color,'var(--accent)');
-        return '<div class="cx-allday-pill" style="--cx-color:'+esc(color)+'">'+esc(e.title||'')+'</div>';
-      }).join('')+'</div>'
-    : '';
-  // timeline
-  const hourLabels=[];
-  for(let h=hourStart; h<=hourEnd; h++){
-    hourLabels.push('<div class="cx-hour"><div class="cx-hour-lbl">'+_cxFormatHour(h)+'</div><div class="cx-hour-line"></div></div>');
-  }
-  const eventsHtml = timed.map(e=>{
-    const s=_cxToMin(e.start);
-    let en=_cxToMin(e.end||e.start);
-    if(en===null||en<=s) en=s+30;
-    const top=((s-hourStart*60)/spanMins)*100;
-    const height=Math.max(4, ((en-s)/spanMins)*100);
-    const color=safeColor(e.color,'var(--accent)');
-    return '<div class="cx-ev" style="top:'+top.toFixed(2)+'%;height:'+height.toFixed(2)+'%;--cx-color:'+esc(color)+'">'+
-      '<div class="cx-ev-bar"></div>'+
-      '<div class="cx-ev-body">'+
-        '<div class="cx-ev-time">'+esc(asText(e.start)+(e.end?' – '+asText(e.end):''))+'</div>'+
-        '<div class="cx-ev-title">'+esc(e.title||'')+'</div>'+
-        (e.location?'<div class="cx-ev-loc">'+esc(e.location)+'</div>':'')+
-      '</div>'+
-    '</div>';
-  }).join('');
-
-  return '<div class="sw-card sw-cal">'+
-    (p.date||p.day_name?'<div class="cx-date">'+esc(p.day_name||'')+(p.date?'<span class="cx-date-num">'+esc(p.date)+'</span>':'')+'</div>':'')+
-    allDayHtml+
-    '<div class="cx-timeline">'+
-      '<div class="cx-hours">'+hourLabels.join('')+'</div>'+
-      '<div class="cx-track">'+eventsHtml+(nowPct!==null?'<div class="cx-now" style="top:'+nowPct.toFixed(2)+'%"><div class="cx-now-dot"></div><div class="cx-now-line"></div></div>':'')+'</div>'+
-    '</div>'+
-  '</div>';
-}
-
-// Orchestrator: turn a `show_widget` SSE event into a workspace output.
+// The same card by the other way: the tool show_widget.
 function renderWidget(d){
-  const type=(d.type||'').toLowerCase();
-  const title=d.title||((type||'').charAt(0).toUpperCase()+(type||'').slice(1));
-  const data=d.data||{};
-  // Build a synthetic panel payload so buildPanelInner does the work.
-  const p={panel:type, title:title, ...data};
-  const inner=drawnOr('',()=>buildPanelInner(p))||_codeBlockHTML('json',JSON.stringify(data,null,2));
-  const layer=$('#windowLayer');
-  const idx=_winCascade++;
-  const win=document.createElement('section'); win.className='hud-window sw-window sw-'+type;
-  win.style.setProperty('--i',idx);
-  win.setAttribute('aria-label',title);
-  win.innerHTML='<div class="hud-win-head"><span class="hud-win-title">'+esc(title)+'</span>'+
-    '<button class="hud-win-close" type="button" title="Close" aria-label="Close output: '+esc(title)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button></div>'+
-    '<div class="hud-win-body sw-body">'+inner+'</div>';
-  win.querySelector('.hud-win-close').addEventListener('click',e=>{e.stopPropagation();_closeWindow(win);});
-  layer.appendChild(win);
-  _syncWorkspacePane();
+  const data=_isMap(d.data)?d.data:{};
+  showPanel({...data,panel:safeWord(d.type),title:d.title||data.title,heading:data.title},JSON.stringify([d.type,d.title,d.data]),_codeBlockHTML('json',JSON.stringify(data,null,2)));
 }
 
 // ---- OUTPUT WORKSPACE --------------------------------------------------------
@@ -1850,10 +1500,14 @@ const WORKSPACE_OVERLAY_MEDIA=window.matchMedia('(max-width: 767px)');
 let _workspaceReturnFocus=null;
 function _visibleWorkspaceWindows(){
   return [...$('#windowLayer').querySelectorAll('.hud-window')]
-    .filter(win=>win.style.display!=='none');
+    .filter(win=>win.style.display!=='none'&&!win.hidden);
 }
 function _syncWorkspacePane(){
   const pane=$('#workspacePane'); if(!pane) return;
+  // A card goes with the reply it came from: the chart of an answer that was written again stood on
+  // beside the new one.
+  $('#windowLayer').querySelectorAll('.hud-window').forEach(win=>{ win.hidden=!win._chips.some(c=>c.isConnected); });
+  _updateRestorePill();
   const wasOpen=!pane.classList.contains('hidden');
   const visible=_visibleWorkspaceWindows();
   const mobileSheet=WORKSPACE_OVERLAY_MEDIA.matches;
@@ -1878,11 +1532,13 @@ function _syncWorkspacePane(){
     requestAnimationFrame(()=>returnFocus.focus());
   }
 }
+function _putAway(win){
+  win.style.display='none'; panelKept(win._key,1);
+  if(!state.closedWindows.includes(win)) state.closedWindows.push(win);
+}
 function _closeWindow(win){
   const ownedFocus=win.contains(document.activeElement);
-  win.style.display='none';
-  if(!state.closedWindows.includes(win)) state.closedWindows.push(win);
-  _updateRestorePill();
+  _putAway(win);
   _syncWorkspacePane();
   if(ownedFocus){
     const remaining=_visibleWorkspaceWindows();
@@ -1891,9 +1547,8 @@ function _closeWindow(win){
   }
 }
 function _restoreWindow(win){
-  win.style.display='';
+  win.style.display=''; panelKept(win._key,0);
   state.closedWindows=state.closedWindows.filter(w=>w!==win);
-  _updateRestorePill();
   _syncWorkspacePane();
 }
 function clampHudWindows(){
@@ -1903,15 +1558,16 @@ function _updateRestorePill(){
   const pill=$('#restorePill');
   const dd=$('#restoreDropdown');
   if(!pill) return;
-  if(state.closedWindows.length===0){
+  const closed=state.closedWindows.filter(w=>!w.hidden);
+  if(!closed.length){
     pill.style.display='none';
     pill.classList.remove('open');
     $('#restorePillBtn').setAttribute('aria-expanded','false');
     return;
   }
   pill.style.display='';
-  pill.querySelector('.restore-pill-count').textContent=state.closedWindows.length;
-  dd.innerHTML=state.closedWindows.map((w,i)=>{
+  pill.querySelector('.restore-pill-count').textContent=closed.length;
+  dd.innerHTML=closed.map((w,i)=>{
     const t=w.querySelector('.hud-win-title');
     const label=t?t.textContent:('Panel '+(i+1));
     return '<button class="restore-item" type="button" role="menuitem" data-ri="'+i+'">'+
@@ -1919,7 +1575,7 @@ function _updateRestorePill(){
   }).join('');
   dd.querySelectorAll('.restore-item').forEach(el=>{
     el.onclick=()=>{
-      const idx=+el.dataset.ri, win=state.closedWindows[idx]; _restoreWindow(win);
+      const idx=+el.dataset.ri, win=closed[idx]; _restoreWindow(win);
       requestAnimationFrame(()=>{
         const remaining=[...dd.querySelectorAll('.restore-item')];
         if(remaining.length) remaining[Math.min(idx,remaining.length-1)].focus();
@@ -1961,21 +1617,17 @@ document.addEventListener('pointerdown',e=>{
   }
 });
 function clearViewport(){
+  hush();
   state.renderedPanels.clear();
   state.closedWindows=[];
   _winCascade=0;
   const layer=$('#windowLayer');
   if(layer) layer.innerHTML='';
-  _updateRestorePill();
   _syncWorkspacePane();
 }
 
 $('#workspaceCloseBtn').addEventListener('click',()=>{
-  _visibleWorkspaceWindows().forEach(win=>{
-    win.style.display='none';
-    if(!state.closedWindows.includes(win)) state.closedWindows.push(win);
-  });
-  _updateRestorePill();
+  _visibleWorkspaceWindows().forEach(_putAway);
   _syncWorkspacePane();
   if(!WORKSPACE_OVERLAY_MEDIA.matches) requestAnimationFrame(()=>$('#restorePillBtn')?.focus());
 });
@@ -2237,7 +1889,7 @@ function addUser(text,presentation={}){
   const message=displayText?'<div class="user-message-text">'+esc(displayText)+'</div>':'';
   r.innerHTML='<div class="bubble">'+message+_userAttachmentsHTML(parsed.attachments)+'</div><div class="msg-actions">'+MSG_ACTIONS_HTML+'</div>';
   wireMsgActions(r,idx,text,displayText); showPictures(r);
-  getThread().appendChild(r); foldLong(r); trimThread(); if(!_drawing) arrive(r,presentation.waited); return r;
+  getThread().appendChild(r); foldLong(r); trimThread(); if(!_drawing){ syncAnswered(); hush(); arrive(r,presentation.waited); } return r;
 }
 // Only the message you just sent moves into place. A chat you opened slid in from both sides, one
 // row after the other, every time.
@@ -2266,7 +1918,9 @@ function truncateAfter(row, includeSelf){
     if(ch===row){ cutting=true; if(includeSelf) toRemove.push(ch); continue; }
     if(cutting) toRemove.push(ch);
   }
-  toRemove.forEach(ch=>ch.remove());
+  toRemove.forEach(ch=>ch.remove()); hush();
+  // After what is done with them: an edit that came to nothing puts them back.
+  requestAnimationFrame(()=>{ syncAnswered(); _syncWorkspacePane(); });
   // Backend edit/delete endpoints address visible user messages by their
   // current zero-based position. Keep the next locally assigned index aligned
   // after truncating an earlier branch of the conversation.
@@ -2436,7 +2090,10 @@ function wireReplyActions(row){
   _wireCopy(acts.querySelector('[data-act="copy"]'), ()=>replyText(row));
   acts.querySelector('[data-act="regen"]').onclick=()=>regenerate(row);
 }
-function replyText(row){ return (row._rawParts||[]).map(t=>shownText(t)).filter(Boolean).join('\n\n'); }
+function replyText(row){
+  // Of an answer that is only a chart or only a question, what stands there.
+  return (row._rawParts||[]).map(t=>shownText(t)).filter(Boolean).join('\n\n')||[...row.querySelectorAll('.pn-chip,.ix-panel')].map(el=>el._card?cardText(el._card):el.innerText).join('\n\n');
+}
 /* The line over steps that followed one another, where they happened, and it says what they were:
    "Read 2 files, ran a command". It said "Used 3 tools", so the only way to learn what had happened
    was to open it. All steps of a reply stood above its first word, also those between its texts.
@@ -3181,7 +2838,7 @@ function paintLiveBody(final){
   const text=shownText(live.raw,final!==true);
   // Copy and Regenerate belong to text; a reply that has only called tools has none yet.
   if(text.trim()){ live.row.classList.remove('tool-only'); clearThinking(); }
-  paintBlocks(live.body,mdBlocks(completeStreamingMarkdown(text,final===true)));
+  paintBlocks(live.body,mdBlocks(completeStreamingMarkdown(text,final===true),final!==true));
   live.body.classList.add('cursor'); scrollDown();
 }
 // Re-parsing and re-inserting the whole answer at 60fps is both wasteful and
@@ -3531,6 +3188,9 @@ function speak(text){
   next();
 }
 let _speechRun=0;
+// The voice went on with the last reply after the next message was sent, another chat was opened or
+// Esc was pressed. Only switching the whole setting off ended it.
+function hush(){ _speechRun++; window.__jSpeak=false; if(window.speechSynthesis) speechSynthesis.cancel(); }
 function populateVoiceSelect(){
   const sel=$('#setVoice'); if(!sel) return;
   // Every voice, this device's language first. Only the English ones used to be listed, so
@@ -4175,7 +3835,7 @@ function drawSaved(messages){
     // One message that can't be drawn must not keep the whole chat shut.
     console.error('A message could not be drawn:',e); addNote('Part of this chat can\u2019t be shown.',true);
   } }); } finally { _drawing=false; }
-  endReply(); if(_stick) scrollDown(true);
+  endReply(); syncAnswered(); if(_stick) scrollDown(true);
 }
 function setCurrent(cur){
   // Leaving a chat ends its reply on the page as well. It used to go on into the chat that was
@@ -5338,7 +4998,7 @@ function toggleVoiceOut(){
   const vb=$('#voiceOutBtn');
   vb.setAttribute('aria-checked', state.voiceOut?'true':'false');
   const pref=$('#prefVoiceOut'); if(pref) pref.checked=state.voiceOut;
-  if(!state.voiceOut && window.speechSynthesis){ _speechRun++; speechSynthesis.cancel(); window.__jSpeak=false; }
+  if(!state.voiceOut) hush();
   keepLook('cagentic_voiceout',state.voiceOut?'1':'0');
 }
 
@@ -5588,20 +5248,30 @@ async function addFiles(files){
   });
   _attachments.push(...added); renderAttachments();
   for(const entry of added){
-    if(entry.error||entry.removed) continue;
-    try{
-      const data=await _readAsBase64(entry.file);
-      const r=await api('/api/upload',{name:entry.name,data});
-      Object.assign(entry,{name:r.name||entry.name,path:r.path,kind:r.kind||entry.kind,size:r.size,chars:r.chars||0,pending:false});
-      if(_draftKey!==home){ if(!entry.removed) addToDraft(home,entry); continue; }
-      if(r.unseen&&_attachments.includes(entry)) toast('This model can\u2019t see pictures. Choose one with vision before you send it.',true);
-    }catch(e){
-      // The gateway's own words say what is wrong with the file. "upload failed" hid all of them.
-      entry.pending=false; entry.thumb=null; entry.error=e&&e.status?e.message:'This file could not be added. Try again.';
-    }
-    renderAttachments();
+    if(!entry.error&&!entry.removed) await _added(entry,home,async()=>api('/api/upload',{name:entry.name,data:await _readAsBase64(entry.file)}));
   }
 }
+async function _added(entry,home,send){
+  try{
+    const r=await send();
+    Object.assign(entry,{name:r.name||entry.name,path:r.path,kind:r.kind||entry.kind,size:r.size,chars:r.chars||0,pending:false});
+    if(_draftKey!==home){ if(!entry.removed) addToDraft(home,entry); return; }
+    if(r.unseen&&_attachments.includes(entry)) toast('This model can\u2019t see pictures. Choose one with vision before you send it.',true);
+  }catch(e){
+    // The gateway's own words say what is wrong with the file. "upload failed" hid all of them.
+    entry.pending=false; entry.thumb=null; entry.error=e&&e.status?e.message:'This file could not be added. Try again.';
+  }
+  renderAttachments();
+}
+// "Add page" in the Chrome extension's side panel, which shows this page in a frame: the web page
+// beside it goes with the next message, like a file.
+window.addEventListener('message',e=>{
+  if(window.parent===window||e.source!==window.parent||!e.origin.startsWith('chrome-extension://')) return;
+  const page=e.data&&e.data.addPage; if(!page) return;
+  const entry={name:page.title||page.url,size:0,kind:'document',pending:!page.problem,error:page.problem||null,path:null,thumb:null};
+  _attachments.push(entry); renderAttachments(); input.focus({preventScroll:true});
+  if(entry.pending) _added(entry,_draftKey,()=>api('/api/context/page',page));
+});
 // Turn ready attachments into @path mentions appended to the outgoing message.
 function consumeAttachments(text){
   const ready=_attachments.filter(a=>a.path&&!a.error);
@@ -5643,6 +5313,22 @@ window.addEventListener('drop',e=>{
   const folders=[...e.dataTransfer.items].map(i=>i.webkitGetAsEntry&&i.webkitGetAsEntry()).filter(x=>x&&x.isDirectory).map(x=>x.name);
   if(folders.length) toast('Folders can\u2019t be added. Open \u201c'+folders[0]+'\u201d and add the files you need.',true);
   addFiles([...e.dataTransfer.files].filter(f=>!folders.includes(f.name)));
+});
+// A link or a piece of text from another program is part of the message too, wherever on the page it
+// is let go. Beside the box, a link opened in a new tab and text was gone.
+let _ownDrag=false;
+window.addEventListener('dragstart',()=>{ _ownDrag=true; }); window.addEventListener('dragend',()=>{ _ownDrag=false; });
+function _dropsText(e){
+  const kinds=e.dataTransfer?[...e.dataTransfer.types]:[];
+  return !_ownDrag&&!kinds.includes('Files')&&(kinds.includes('text/uri-list')||kinds.includes('text/plain'))&&!_visibleDialog()&&!(e.target.closest&&e.target.closest('input,textarea'));
+}
+window.addEventListener('dragover',e=>{ if(_dropsText(e)){ e.preventDefault(); e.dataTransfer.dropEffect='copy'; } });
+window.addEventListener('drop',e=>{
+  if(!_dropsText(e)) return; e.preventDefault();
+  const link=e.dataTransfer.getData('text/uri-list').split(/\r?\n/).find(l=>l&&!l.startsWith('#')), text=(link||e.dataTransfer.getData('text/plain')).trim();
+  input.focus(); const before=input.value.slice(0,input.selectionStart);
+  // Typed in, so that Ctrl+Z takes it back.
+  if(text) document.execCommand('insertText',false,(before&&!/\s$/.test(before)?' ':'')+text);
 });
 
 // ---- THEME ------------------------------------------------------------------
@@ -5987,9 +5673,10 @@ document.addEventListener('keydown',e=>{
     else if(!$('#modelMenu').classList.contains('hidden')) closeModelMenu();
     else if(!$('#ctxPanel').classList.contains('hidden')) closeContextPanel(true);
     else if($('#sessionsPanel').classList.contains('open')) closeSessions();
-    // With nothing open, Escape mid-reply means "stop", as it does in the other chat apps, unless
-    // the reply is waiting for a yes or a no. Held down, the no must not become a stop.
-    else if(!refuseByKey(e)&&state.busy&&!e.repeat) abortGeneration();
+    // With nothing open, Escape ends the reading aloud and, mid-reply, means "stop", as it does in
+    // the other chat apps, unless the reply is waiting for a yes or a no. Held down, the no must
+    // not become a stop.
+    else if(!refuseByKey(e)){ hush(); if(state.busy&&!e.repeat) abortGeneration(); }
   }
 });
 
@@ -6217,7 +5904,7 @@ const ST_CLOUD={works:'Connected',listed:'Key not tried yet',refused:'Key refuse
 const _stChecking=new Set();
 function stRenderProviders(){
   const info=(state.settings&&state.settings.providers)||{};
-  document.querySelectorAll('.st-provider').forEach(card=>{
+  document.querySelectorAll('.st-provider[data-provider]').forEach(card=>{
     const name=card.dataset.provider, p=info[name]||{};
     const stateEl=card.querySelector('.st-provider-state'), dot=card.querySelector('.st-dot');
     const count=p.models?p.models+' model'+(p.models===1?'':'s'):'';
@@ -6314,16 +6001,14 @@ function stFillNeeds(){
 }
 const stDo=(what,label,cls)=>'<button class="st-btn'+(cls?' '+cls:'')+'" type="button" data-do="'+what+'"><span>'+label+'</span></button>';
 function stNeedsChrome(has){
-  if(has.state==='connected') return '<p class="st-needs-line"><span class="st-dot on" aria-hidden="true"></span>Connected to Chrome.</p>';
-  if(has.state==='closed') return '<p class="st-needs-line">Chrome can\u2019t reach Cagentic: its port is in use by another program.</p>'+stDo('chrome-again','Try again');
-  const code='<li>Click the Cagentic icon in Chrome, paste this code and press Save. '+stDo('copy-code','Copy code')+'</li>';
-  if(has.state==='refused') return '<p class="st-needs-line"><span class="st-dot" aria-hidden="true"></span>Chrome has an old code.</p><ol class="st-steps one">'+code+'</ol>';
-  return '<p class="st-needs-line"><span class="st-dot" aria-hidden="true"></span>Chrome isn\u2019t connected yet. This has to be done once:</p><ol class="st-steps">'+
-    '<li>In Chrome, open <code>chrome://extensions</code> and switch on \u201cDeveloper mode\u201d. '+stDo('copy-page','Copy address')+'</li>'+
-    (has.extension
-      ?'<li>Press \u201cLoad unpacked\u201d and choose this folder. '+stDo('copy-extension','Copy path')+'<code class="st-path">'+esc(has.extension)+'</code></li>'
-      :'<li>Download the <a href="https://github.com/Darthness2/Cagentic/tree/main/extension" target="_blank" rel="noopener noreferrer">extension folder</a>, press \u201cLoad unpacked\u201d and choose it.</li>')+
-    code+'</ol>';
+  const line=text=>'<p class="st-needs-line"><span class="st-dot'+(has.connected?' on':'')+'" aria-hidden="true"></span>'+text+'</p>';
+  const note=text=>text?'<small class="st-provider-note">'+esc(text)+'</small>':'';
+  if(has.connected) return line('Connected to Chrome.')+note(has.note);
+  if(!has.folder) return line('Chrome isn\u2019t connected.')+note(has.note);
+  return line('Chrome isn\u2019t connected yet.')+note(has.note||'It takes an extension, which comes with Cagentic. Add it once, and it connects by itself:')+'<ol class="st-steps">'+
+    '<li>Open <code>chrome://extensions</code> in Chrome, or <code>edge://extensions</code> in Edge. '+stDo('copy-page','Copy address')+'</li>'+
+    '<li>Switch on \u201cDeveloper mode\u201d, and leave it on.</li>'+
+    '<li>Press \u201cLoad unpacked\u201d, '+(IS_MAC?'then \u2318 Shift G, and paste':'paste')+' this folder there, and choose it. '+stDo('copy-extension','Copy path')+'<code class="st-path">'+esc(has.folder)+'</code></li></ol>';
 }
 function stNeedsGithub(has){
   const token='Token'+(has.hint?' ending '+has.hint:'')+(has.from_env?' from an environment variable':'');
@@ -6339,12 +6024,10 @@ function stNeedsGithub(has){
 function stNeedsServers(has){
   return (has.servers||[]).length?'':'<p class="st-needs-line">None is set up yet. <a href="https://github.com/Darthness2/Cagentic#configuring-mcp-servers" target="_blank" rel="noopener noreferrer">How to add one</a></p>';
 }
-// Chrome connects while this page is open, and the page says so by itself.
+// Chrome comes and goes while this page is open, and the page says so by itself.
 let _stChromeTimer=null;
 function stWatchChrome(){
-  const s=state.settings||{}, has=(s.connections||{}).browser||{};
-  const on=(s.tool_groups||[]).some(g=>g.name==='browser'&&g.enabled)&&/^(waiting|refused)$/.test(has.state);
-  const looks=on&&_stPane==='tools'&&!$('#settingsModal').classList.contains('hidden');
+  const looks=stToolsOn('browser')&&_stPane==='tools'&&!$('#settingsModal').classList.contains('hidden');
   clearTimeout(_stChromeTimer); _stChromeTimer=null;
   if(looks) _stChromeTimer=setTimeout(async()=>{
     try{ const now=await api('/api/connections'); if(state.settings) state.settings.connections=now; }catch(e){}
@@ -6357,17 +6040,12 @@ async function stGithub(token,btn){
   btn.disabled=false;
   if(ok) stStatus(!token?'Token removed':has.problem?'':'Token saved');
 }
-$('#stPane-tools').addEventListener('click',async e=>{
+$('#stPane-tools').addEventListener('click',e=>{
   const btn=e.target.closest('button[data-do]'); if(!btn) return;
   const what=btn.dataset.do, has=((state.settings||{}).connections||{}).browser||{};
   const copy=(text,label)=>copyText(text).then(()=>flashBtn(btn,'Copied',label)).catch(()=>flashBtn(btn,'Failed',label));
   if(what==='copy-page') copy('chrome://extensions','Copy address');
-  else if(what==='copy-extension') copy(has.extension,'Copy path');
-  else if(what==='copy-code'){
-    try{ const r=await api('/api/browser/code',{}); if(!r.code) throw new Error('no code'); await copy(r.code,'Copy code'); }
-    catch(err){ stStatus('The code could not be read. Try again.',true); }
-  }
-  else if(what==='chrome-again') saveSetting({tool_groups:{browser:true}});
+  else if(what==='copy-extension') copy(has.folder,'Copy path');
   else if(what==='github-remove') stGithub('',btn);
   else if(what==='github-save'){
     const box=$('#setGithubToken');

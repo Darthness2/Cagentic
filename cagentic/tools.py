@@ -2387,32 +2387,28 @@ def t_mcp_restart(args: dict, ctx: ToolContext) -> str:
 
 
 def _browser(ctx: ToolContext):
-    """Get (lazily creating + starting) the BrowserBridge on the state."""
-    state = getattr(ctx, "state", None)
-    if state is None:
-        return None
-    if getattr(state, "browser", None) is None:
-        from .browser import bridge_from
+    """The connection to Chrome, started if there is none yet. None where there is no state."""
+    from .browser import bridge_of
 
-        engine = getattr(ctx, "engine", None)
-        bridge = bridge_from(engine.config if engine is not None else {})
-        if bridge.start():
-            state.update(browser=bridge)
-        return bridge
-    return state.browser
+    state = getattr(ctx, "state", None)
+    return None if state is None else bridge_of(state, getattr(ctx.engine, "config", None))
 
 
 def _browser_ready(ctx: ToolContext) -> bool:
     """Whether the model has the browser tools and a browser is there for them."""
     bridge = getattr(ctx.state, "browser", None)
     groups = getattr(ctx.state, "tool_groups", None)
-    return "browser" in active_groups(groups) and bridge is not None and bridge.is_connected()
+    return "browser" in active_groups(groups) and bridge is not None and bridge.at_hand()
 
 
 def _browser_help(bridge) -> str:
     """What the model tells somebody whose browser isn't connected."""
-    if bridge.auth_failing():
-        said = "Cagentic's extension is in Chrome, but it has an old key, so it can't connect."
+    from .browser import OLD_KEY, OUTDATED
+
+    if bridge.outdated():
+        said = OUTDATED
+    elif bridge.auth_failing():
+        said = OLD_KEY
     else:
         said = "Chrome isn't connected to Cagentic, so the browser tools can't do anything yet."
     return (
@@ -2434,7 +2430,7 @@ def _browser_tool(tool: Callable[[dict, ToolContext], str]) -> Callable[[dict, T
 
 def _in_browser(ctx: ToolContext, action: str, timeout: float = 30.0, **params: Any) -> dict:
     """Have the browser do something and return what came of it."""
-    from .browser import NOT_CONNECTED
+    from .browser import NOT_CONNECTED, OUTDATED
 
     bridge = _browser(ctx)
     if bridge is None:
@@ -2447,7 +2443,7 @@ def _in_browser(ctx: ToolContext, action: str, timeout: float = 30.0, **params: 
     answer = bridge.send(action, params, timeout=timeout)
     if not answer["ok"]:
         problem = answer["error"]
-        raise ToolError(_browser_help(bridge) if problem == NOT_CONNECTED else problem)
+        raise ToolError(_browser_help(bridge) if problem in (NOT_CONNECTED, OUTDATED) else problem)
     result = answer["result"]
     if not isinstance(result, dict):
         return {"result": result}
@@ -2469,12 +2465,14 @@ def _page_now(result: dict) -> str:
 
 @_browser_tool
 def t_browser_status(args: dict, ctx: ToolContext) -> str:
-    b = _browser(ctx)
-    if b is None:
+    bridge = _browser(ctx)
+    if bridge is None:
         return "ERROR: the browser can't be used here"
-    if b.error:
-        return f"ERROR: {b.error}"
-    return "OK: Chrome is connected." if b.is_connected() else _browser_help(b)
+    if bridge.error:
+        return f"ERROR: {bridge.error}"
+    if not bridge.connect() or bridge.outdated():
+        return _browser_help(bridge)
+    return "OK: Chrome is connected."
 
 
 @_browser_tool
@@ -2596,8 +2594,8 @@ def t_browser_screenshot(args: dict, ctx: ToolContext) -> str:
     if sees is not None and sees() is False:
         # It was told that a picture is attached, and described one it had never seen.
         raise ToolError(
-            "you can't see pictures, so a screenshot is no use to you. browser_read gives the "
-            "text of the page, and browser_links what there is to click and to fill in."
+            "this model can't see pictures. browser_read gives the text of the page, and "
+            "browser_links what there is to click and to fill in."
         )
     shot = _in_browser(ctx, "screenshot", tab_id=args.get("tab_id"))
     picture = shot.get("data")
@@ -3409,25 +3407,103 @@ def t_todo_write(args: dict, ctx: ToolContext) -> str:
     return f"OK: {len(todos)} todo(s):\n{out}"
 
 
-def t_tool_search(args: dict, ctx: ToolContext) -> str:
-    from .coding_tools import CODING_TOOL_SCHEMAS
-    from .git_tools import GIT_TOOL_SCHEMAS
-    from .github import GITHUB_TOOL_SCHEMAS
+# What a request for a tool says besides the thing that it is about.
+_SAID_ANYWAY = frozenset(
+    "all and any are can for from get give how into make need please set show some that the this "
+    "tool tools use using want what which with you".split()
+)
+_TOOLS_AT_ONCE = 6
 
-    q = (args.get("query") or "").lower().strip()
-    # Search every schema — searching only this module made optional coding and
-    # GitHub tools undiscoverable through the very tool meant to find them.
-    out: list[str] = []
-    for s in TOOL_SCHEMAS + CODING_TOOL_SCHEMAS + GIT_TOOL_SCHEMAS + GITHUB_TOOL_SCHEMAS:
-        fn = s.get("function") or {}
-        name = fn.get("name", "")
-        desc = fn.get("description", "")
-        hay = f"{name} {desc}".lower()
-        if not q or q in hay:
-            out.append(f"{name}  —  {desc.splitlines()[0][:140] if desc else ''}")
-    if not out:
-        return f"(no tool matches {q!r}) — call tool_search with no query to list them all"
-    return _truncate("\n".join(out))
+
+def _same_word(a: str, b: str) -> bool:
+    """charts and chart, searching and search. "fun" isn't the start of "function"."""
+    if min(len(a), len(b)) > 3:
+        return a.startswith(b) or b.startswith(a)
+    return a.removesuffix("s") == b.removesuffix("s")
+
+
+def _call_form(fn: dict) -> str:
+    """name(what it needs, what it takes?): enough to call a tool that the model was not shown."""
+    takes = fn.get("parameters") or {}
+    needs = takes.get("required") or []
+    names = [n if n in needs else f"{n}?" for n in takes.get("properties") or {}]
+    return f"{fn.get('name', '')}({', '.join(sorted(names, key=lambda n: n.endswith('?')))})"
+
+
+def t_tool_search(args: dict, ctx: ToolContext) -> str:
+    """Which tool does this? The best few, for words in any order.
+
+    It compared the whole request with the descriptions, so "bar chart with rent 900" found nothing.
+    The way out that it offered was the list of all hundred tools, five thousand tokens of it, and
+    those that are switched off stood among them as if they could be called.
+    """
+    from .engine import _PANEL_TOOLS
+    from .permissions import tool_is_enabled
+    from .tool_labels import GROUP_LABELS
+
+    state: Any = ctx.state
+    # Optional coding and GitHub tools too: this is the tool meant to find them.
+    known = {
+        fn["name"]: fn
+        for fn in (s["function"] for s in all_tool_schemas(set(TOOL_GROUPS), compact=False))
+        if fn["name"] not in _PANEL_TOOLS or getattr(state, "panels_enabled", False)
+    }
+    have = {name for name in known if state is None or tool_is_enabled(name, state)}
+    group_of = {name: group for group, names in TOOL_GROUPS.items() for name in names}
+
+    def label(group: str) -> str:
+        return GROUP_LABELS.get(group, (group,))[0]
+
+    def switched_off(groups: list[str]) -> str:
+        return (
+            "Switched off, so you can't call these. Only the user can switch them on: "
+            f"{', '.join(label(g) for g in groups)} in Settings > Tools, or in the terminal "
+            + ", ".join(f"/groups enable {g}" for g in groups)
+        )
+
+    def words(text: str) -> set[str]:
+        return set(re.findall(r"[^\W\d_]{3,}", text.lower()))
+
+    if not (wanted := words(str(args.get("query") or "")) - _SAID_ANYWAY):
+        off = [g for g, names in TOOL_GROUPS.items() if set(names) & (known.keys() - have)]
+        out = [
+            f"{g}: {', '.join(n for n in names if n in have)}" for g, names in TOOL_GROUPS.items()
+        ]
+        out = [line for line in out if not line.endswith(": ")]
+        return "\n".join(["You have:", *out, *([switched_off(off)] if off else [])])
+
+    hits: dict[str, dict[str, int]] = {}
+    for name, fn in known.items():
+        named = words(name)
+        said = words(f"{fn.get('description')} {label(group_of[name])}")
+        for word in wanted:
+            if any(_same_word(word, w) for w in named):
+                hits.setdefault(name, {})[word] = 2
+            elif any(_same_word(word, w) for w in said):
+                hits.setdefault(name, {})[word] = 1
+    # A word that few tools know says more than one that many do.
+    knows = {word: sum(word in found for found in hits.values()) for word in wanted}
+    score = {name: sum(n / knows[w] for w, n in found.items()) for name, found in hits.items()}
+    best = sorted(score, key=lambda name: -score[name])[:_TOOLS_AT_ONCE]
+    best = [name for name in best if score[name] * 2 >= score[best[0]]]
+    if not best:
+        return (
+            "No tool is described in these words. Try others, in English, or do it with the tools "
+            "you were given."
+        )
+    out = [
+        f"{_call_form(known[name])}: {_in_short(known[name].get('description') or '')}"
+        for name in sorted(best, key=lambda name: name not in have)
+    ]
+    here = sum(name in have for name in best)
+    if here < len(best):
+        off = list(dict.fromkeys(group_of[name] for name in best if name not in have))
+        out.insert(here, switched_off(off) + ":")
+    if here:
+        out.insert(0, "You have these, call them directly:")
+    if len(hits[best[0]]) < len(wanted):
+        out.insert(0, "Not all of these words fit one tool. The nearest there are:")
+    return "\n".join(out)
 
 
 def t_config_get(args: dict, ctx: ToolContext) -> str:
@@ -3738,14 +3814,45 @@ _WIDGET_SHAPES = (
 )
 
 
-def t_show_widget(args: dict, ctx: ToolContext) -> str:
-    widget_type = str(args.get("type") or "").strip().lower()
-    title = str(args.get("title") or "").strip()
+_WIDGET_NAMES = {
+    "column": "bar",
+    "histogram": "bar",
+    "area": "line",
+    "donut": "pie",
+    "doughnut": "pie",
+    "gauge": "metric",
+    "kpi": "metric",
+    "notice": "alert",
+}
+
+
+def widget_call(args: dict) -> tuple[str, str, object]:
+    """What a show_widget call asks for: its kind, its title and its data.
+
+    A small model writes the data as text, or straight beside the title, and calls a pie a donut.
+    Each of these came back as an error, and the person waited for the whole call to be written
+    again. A chat opened again reads its saved calls with this too, so that both show the same.
+    """
+    kind = str(args.get("type") or "").strip().lower()
+    kind = re.sub(r"[\s_-]*(?:chart|graph|plot)$", "", kind) or kind
     data = args.get("data")
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            pass  # told below what belongs there
+    if data is None:
+        data = {k: v for k, v in args.items() if k not in ("type", "title", "data")} or None
+    if isinstance(data, list):
+        data = {"items": data}
+    title = args.get("title") or (data.get("title") if isinstance(data, dict) else "")
+    return _WIDGET_NAMES.get(kind, kind), str(title or "").strip(), data
+
+
+def t_show_widget(args: dict, ctx: ToolContext) -> str:
+    widget_type, title, data = widget_call(args)
     if widget_type not in _WIDGET_TYPES:
         return f"ERROR: widget type must be one of {', '.join(sorted(_WIDGET_TYPES))}"
-    if not title:
-        return "ERROR: show_widget requires 'title'"
     if not isinstance(data, dict):
         return "ERROR: show_widget requires object 'data'"
     emitted = ctx.widget_action(widget_type, title, data) if ctx.widget_action else None
@@ -5159,7 +5266,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "tool_search",
-            "description": "Search the registered tools by keyword.",
+            "description": "Find out whether there is a tool for something that yours can't do, "
+            "also one that is switched off. You don't need it for the tools you were given.",
             "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
         },
     },

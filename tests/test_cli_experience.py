@@ -70,17 +70,12 @@ class _MCPStub:
 
 class _BrowserStub:
     error = None
-    port = 8765
-    token = "stub-token"
 
-    def is_connected(self) -> bool:
+    def connect(self) -> bool:
         return False
 
-    def auth_failing(self, window: float = 90.0) -> bool:
-        return False
-
-    def place_extension(self) -> None:
-        return None
+    def how_to_connect(self) -> dict:
+        return {"connected": False, "note": "", "folder": "/somewhere/extension"}
 
 
 class _ScriptedPrompt:
@@ -1204,6 +1199,38 @@ def test_show_widget_emits_a_widget_event_to_the_web_ui(tmp_path, monkeypatch):
     result = next(event for event in events if event.kind == "tool_result")
     assert result.data["ok"] is True
     assert emitted == [("widget", {"type": "stats", "title": "Build", "data": {"items": []}})]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"type": "pie", "title": "Votes", "data": {"labels": ["Yes", "No"], "values": [3, 1]}},
+        {"type": "donut", "title": "Votes", "data": '{"labels": ["Yes", "No"], "values": [3, 1]}'},
+        {"type": "Pie Chart", "title": "Votes", "labels": ["Yes", "No"], "values": [3, 1]},
+    ],
+)
+def test_a_widget_call_is_taken_the_way_small_models_write_it(tmp_path, monkeypatch, call):
+    """The last two came back as errors, and a slow model had to write the whole call again."""
+    from cagentic.gateway import _tool_details
+
+    gateway = _gateway(tmp_path, monkeypatch)
+    emitted: list[tuple[str, dict]] = []
+    gateway._active_emit = lambda kind, data: emitted.append((kind, data))
+    asked = {"function": {"name": "show_widget", "arguments": call}}
+    result = [
+        event.data
+        for event in gateway.engine.executor._run_one(("show_widget", call, "assistant"))
+        if event.kind == "tool_result"
+    ][0]
+    assert result["ok"] is True
+    shown = {"type": "pie", "title": "Votes", "data": {"labels": ["Yes", "No"], "values": [3, 1]}}
+    assert emitted == [("widget", shown)]
+    # The same card when the chat is opened again.
+    saved = [
+        {"role": "assistant", "content": "", "tool_calls": [asked]},
+        {"role": "tool", "name": "show_widget", "content": "OK: displayed pie widget 'Votes'"},
+    ]
+    assert _tool_details([asked], saved, 1)[0]["widget"] == shown
 
 
 def test_no_phone_tools_remain_in_the_registry():

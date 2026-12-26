@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -404,10 +405,6 @@ def test_acting_without_asking_is_asked_once_and_shown_everywhere(gw, pg):
 
 def test_a_tool_says_what_it_still_needs(gw, pg, monkeypatch):
     # Browser, GitHub and MCP could be switched on, said "Saved", and did nothing.
-    chrome = {"state": "waiting", "extension": "/opt/cagentic/extension"}
-    real = gw.connections
-    monkeypatch.setattr(gw, "connections", lambda: {**real(), "browser": dict(chrome)})
-    monkeypatch.setattr(gw, "_open_browser_bridge", lambda: None)
     monkeypatch.setattr(
         gateway_module,
         "whose_token",
@@ -418,11 +415,23 @@ def test_a_tool_says_what_it_still_needs(gw, pg, monkeypatch):
     pg.evaluate("openSettings('tools')")
     assert not pg.is_visible("#needs-browser") and not pg.is_visible("#needs-github")
     pg.click("label.toggle:has(#tg-browser)")
-    steps = pg.wait_for_selector("#needs-browser ol")
-    assert "chrome://extensions" in steps.inner_text()
-    assert chrome["extension"] in steps.inner_text()
-    chrome["state"] = "connected"  # the page finds out by itself
-    pg.wait_for_selector("#needs-browser:has-text('Connected to Chrome')", timeout=8000)
+    needs = pg.locator("#needs-browser")
+    sync_api.expect(needs).to_contain_text("isn\u2019t connected yet")
+    assert "chrome://extensions" in needs.locator("ol").inner_text()
+    folder = needs.locator(".st-path").inner_text()
+    assert (Path(folder) / "connection.json").is_file(), "there is something to load"
+    bridge = gw.agent.state.browser
+    try:
+        # The page finds out by itself, also when Chrome is closed again.
+        bridge._polls["chrome"], bridge._seen["chrome"] = 1, time.monotonic()
+        sync_api.expect(needs).to_have_text("Connected to Chrome.", timeout=8000)
+        bridge._polls.clear(), bridge._seen.clear()
+        bridge._started = float("-inf")
+        sync_api.expect(needs).to_contain_text("isn\u2019t connected yet", timeout=8000)
+        pg.click("label.toggle:has(#tg-browser)")
+        sync_api.expect(needs).to_be_hidden()
+    finally:
+        bridge.stop()
 
     pg.click("label.toggle:has(#tg-github)")
     box = "#setGithubToken"

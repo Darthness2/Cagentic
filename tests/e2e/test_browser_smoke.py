@@ -377,7 +377,7 @@ def test_a_cloud_key_leads_to_a_model_or_says_what_is_wrong_with_it(page, app, m
         lambda *_a: (
             providers.Cloud("works", models=tuple(listed))
             if listed
-            else providers._refused("OpenAI", "openai")
+            else providers._refused("OpenAI", "openai", "sk-half-a-k")
         ),
     )
     pg.reload()

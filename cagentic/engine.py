@@ -3105,7 +3105,7 @@ class QueryEngine:
         answered = 0
         for ev in self.executor.execute(cleaned_calls):
             if ev.kind == "tool_call":
-                _poke_browser(self.state, activity=f"running {ev.data.get('name', 'a tool')}")
+                _poke_browser(self.state, activity=running_label(ev.data.get("name", "")))
             if ev.kind != "tool_result":
                 yield ev
             else:

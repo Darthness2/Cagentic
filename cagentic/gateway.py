@@ -21,6 +21,7 @@ switched on, and every /api/* request needs the secret token either way.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import errno
 import functools
@@ -66,11 +67,12 @@ from . import (
     sessions,
     storage,
     tuning,
+    web,
     when,
 )
 from . import config as _config
 from . import learn as _learn
-from .browser import bridge_from
+from .browser import bridge_of, extension_origin
 from .fmt import fmt_bytes
 from .github import whose_token
 from .ollama_client import OllamaError, can_chat
@@ -117,7 +119,8 @@ from .services.compact import (
     summarised_turn,
 )
 from .token_count import count_messages
-from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups
+from .tool_labels import FOLDED_GROUPS, GROUP_LABELS
+from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups, widget_call
 from .workspaces import WorkspaceError, WorkspacePolicy, in_words
 
 if TYPE_CHECKING:
@@ -746,7 +749,7 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
         # What these two put on the page besides their row. The stream sends it as an event of
         # its own; a chat opened again has only the call to rebuild it from.
         if name == "show_widget" and ok and first_line.startswith("OK: displayed"):
-            detail["widget"] = {k: args.get(k) for k in ("type", "title", "data")}
+            detail["widget"] = dict(zip(("type", "title", "data"), widget_call(args)))
         elif name == "ask_user_question" and not first_line.startswith("ERROR: no terminal"):
             detail["question"] = {
                 "question": str(args.get("question") or args.get("prompt") or args.get("q") or ""),
@@ -794,8 +797,8 @@ Panel schemas (pick the type that fits; all fields optional except shown):
   {"panel":"alert","level":"info|warn|critical","title":"...","text":"..."}
   {"panel":"progress","title":"...","items":[{"label":"...","pct":75}]}
   {"panel":"map","title":"...","lat":34.05,"lon":-118.24,"label":"..."}
-  {"panel":"bar","title":"...","labels":["Jan","Feb"],"values":[42,87],"color":"#7cc4ff"}
-  {"panel":"line","title":"...","labels":["Mon","Tue"],"datasets":[{"label":"CPU","values":[30,80],"color":"#7cc4ff"}]}
+  {"panel":"bar","title":"...","labels":["Jan","Feb"],"values":[42,87]}
+  {"panel":"line","title":"...","labels":["Mon","Tue"],"datasets":[{"label":"CPU","values":[30,80]}]}
   {"panel":"pie","title":"...","labels":["A","B","C"],"values":[40,35,25]}
   {"panel":"clear"}   ← clears the output workspace when you want a fresh display
 
@@ -810,6 +813,7 @@ Rules:
 - Emit `hud` blocks ONLY for things worth visualizing. Don't wrap every reply.
 - Each block = exactly one JSON object, valid JSON, double quotes.
 - Use charts (bar/line/pie) for numeric comparisons, trends, and distributions.
+  They have their own colors; add "color":"#rrggbb" only if the user asks for one.
 - Use interactive panels when you want the user to pick, confirm, or fill in
   something — clicking a button/choice or submitting a form sends that text
   back to you as their next message, so phrase prompts as the user would reply.
@@ -2193,6 +2197,19 @@ class Gateway:
                 out[-1].setdefault("notes", []).extend(m["_notes"])
         return out
 
+    def add_page(self, page: dict) -> tuple[dict, int]:
+        """Keep the page beside the extension's side panel as a file for the next message.
+
+        One like any other that is added: it stands above the message box, and can be taken out
+        again. "Add page" used to be refused every time. Had it worked, the page would have waited
+        out of sight for the next message, in whichever chat that was.
+        """
+        try:
+            name, text = web.as_file(page)
+        except web.WebError as exc:
+            return {"error": f"{str(exc)[0].upper()}{str(exc)[1:]}"}, 400
+        return self.save_upload(name, base64.b64encode(text.encode("utf-8")).decode("ascii"))
+
     def add_page_context(self, text: str) -> dict:
         """Queue browser page context to ride along with the next message.
 
@@ -2258,8 +2275,6 @@ class Gateway:
         models. Routing uploads through it means one attachment code path
         serves the terminal and the browser instead of two that drift.
         """
-        import base64
-
         from .tools import PathEscapeError, _resolve_contained
 
         safe = _safe_upload_name(name)
@@ -3122,44 +3137,14 @@ class Gateway:
             "data_problem": storage.problem(),
         }
 
-    # Settings > Tools: what each group of tools is called there and what a person gets from it, in
-    # the order of the page. The rest is folded away under "More": it is how Cagentic works, not
-    # what it is for. A group missing here still shows, there and under its own name, so adding
-    # one to TOOL_GROUPS can't hide it.
-    _TOOLS_SHOWN: dict[str, tuple[str, str]] = {
-        "files": ("Files", "Read, search and change files in its folder."),
-        "web": ("Web", "Search the web and read pages."),
-        "shell": ("Commands", ""),  # see _commands_reach
-        "memory": ("Memory", "Remember things about you from one chat to the next."),
-        "notes": ("Notes", "Write notes, and look things up in them and in past chats."),
-        "reminders": ("Reminders", "Remind you at the time you say."),
-        "life": ("Calendar and goals", "Keep your events, goals and inbox, and run routines."),
-        "browser": ("Browser", "Read and use pages in your Chrome."),
-        "github": ("GitHub", "Look through repositories, issues and pull requests."),
-        "widgets": ("Charts and tables", "Draw charts, tables and cards in replies."),
-    }
-    _TOOLS_FOLDED: dict[str, tuple[str, str]] = {
-        "mcp": ("MCP servers", "Use other services, such as Notion or Slack."),
-        "tasks": ("Task list", "Keep track of the steps of a longer job."),
-        "planning": ("Plans", "Show you a plan before starting on a big job."),
-        "interaction": ("Questions", "Ask you when a choice is yours."),
-        "coding": ("Code", "Edit code and notebooks, and check them for mistakes."),
-        "git": ("Git", "See what changed in a project, and commit it."),
-        "workspace": ("Project copies", "Try changes in a copy of a project first."),
-        "subagent": ("Helpers", "Hand parts of a job to a helper."),
-        "teams": ("Teams", "Set up helpers that stay and write to each other."),
-        "system": ("Skills and settings", "Use skills, and look up or change its own settings."),
-    }
-
     def _tool_group_settings(self) -> list[dict]:
         active = active_groups(self.agent.state.tool_groups)
         servers = list(command_utils.mcp_server_config(self.config))
-        known = {**self._TOOLS_SHOWN, **self._TOOLS_FOLDED}
         groups = []
-        for name in dict.fromkeys([*known, *TOOL_GROUPS]):
+        for name in dict.fromkeys([*GROUP_LABELS, *TOOL_GROUPS]):
             if name not in TOOL_GROUPS:
                 continue
-            label, hint = known.get(name, (name.capitalize(), ""))
+            label, hint = GROUP_LABELS.get(name, (name.capitalize(), ""))
             if name == "shell":
                 hint = self._commands_reach()
             elif name == "mcp" and servers:
@@ -3171,7 +3156,8 @@ class Gateway:
                     "hint": hint,
                     "enabled": self.panels_enabled if name == "widgets" else name in active,
                     # One that somebody set up is no longer a detail.
-                    "more": name not in self._TOOLS_SHOWN and not (name == "mcp" and servers),
+                    "more": (name in FOLDED_GROUPS or name not in GROUP_LABELS)
+                    and not (name == "mcp" and servers),
                 }
             )
         return groups
@@ -3188,44 +3174,22 @@ class Gateway:
 
         Browser, GitHub and MCP could be switched on and said "Saved", and nothing told the
         person that each one needs something else as well."""
-        bridge = self.agent.state.browser
-        if bridge is None or not bridge.running:
-            chrome = "closed"
-        elif bridge.is_connected():
-            chrome = "connected"
-        else:
-            chrome = "refused" if bridge.auth_failing() else "waiting"
-        folder = bridge.place_extension() if bridge is not None else None
+        state = self.agent.state
         from_env = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-        token = self.agent.state.github_token or from_env
+        token = state.github_token or from_env
         return {
-            "browser": {"state": chrome, "extension": str(folder) if folder else ""},
+            # While it is off nobody is told, and asking would put the extension's files in place.
+            "browser": bridge_of(state, self.config).how_to_connect()
+            if "browser" in active_groups(state.tool_groups)
+            else {},
             "github": {
                 "token": bool(token),
                 "hint": self._key_hint(token),
-                "from_env": bool(from_env) and not self.agent.state.github_token,
+                "from_env": bool(from_env) and not state.github_token,
                 **self._github_said,
             },
             "mcp": {"servers": list(command_utils.mcp_server_config(self.config))},
         }
-
-    def browser_code(self) -> dict:
-        """The code the Chrome extension has to be given once, for the person to copy."""
-        bridge = self.agent.state.browser
-        return {"code": bridge.token if bridge is not None else ""}
-
-    def _open_browser_bridge(self) -> None:
-        """Let the Chrome extension connect, now that Browser was switched on. The bridge may be
-        off in the settings file, or its port was taken when the app started."""
-        state = self.agent.state
-        _config.set_value(self.config, "browser.enabled", True)
-        if state.browser is None:
-            bridge = bridge_from(self.config)
-            if bridge.start():
-                bridge.set_status(model=self.agent.model, activity="idle")
-                state.update(browser=bridge)
-            else:
-                _log.warning("browser bridge: %s", bridge.error)
 
     def _use_github_token(self, token: str | None) -> None:
         """Save a GitHub access token, and ask GitHub whose it is: one that was only half copied
@@ -4631,7 +4595,8 @@ class Gateway:
         if "widgets" in changes:
             _config.set_value(self.config, "gateway.panels", changes["widgets"])
         if changes.get("browser"):
-            self._open_browser_bridge()
+            # The settings file may say otherwise, and whoever switches it on wants it.
+            _config.set_value(self.config, "browser.enabled", True)
         self._refresh_shared_prompts()
         return None
 
@@ -6340,7 +6305,8 @@ class _Handler(BaseHTTPRequestHandler):
         # These two don't fall back to default-src.
         "base-uri 'none'; "
         "form-action 'none'; "
-        "frame-ancestors 'none'"
+        # Nobody but our own extension, whose side panel shows this page beside a web page.
+        "frame-ancestors " + (extension_origin() or "'none'")
     )
 
     def _gw(self) -> Gateway:
@@ -6736,14 +6702,6 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/pair/open":
             self._json(gw.begin_pairing())
             return
-        if path == "/api/browser/code":
-            # Only for the page on this computer: a paired phone has no Chrome to connect.
-            supplied = self.headers.get("X-Cagentic-Token") or ""
-            if secrets.compare_digest(supplied.encode(), gw.token.encode()):
-                self._json(gw.browser_code())
-            else:
-                self._deny()
-            return
         if path == "/api/pair/cancel":
             gw.cancel_pairing()
             self._json({"ok": True})
@@ -7083,8 +7041,8 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         if path == "/api/context/page":
-            b = self._body()
-            self._json(gw.add_page_context(str(b.get("text") or "")))
+            payload, status = gw.add_page(self._body(self._MAX_UPLOAD_BODY))
+            self._json(payload, status=status)
             return
         if path == "/api/chats/search":
             b = self._body()

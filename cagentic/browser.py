@@ -14,9 +14,15 @@ Wire protocol (JSON, server bound to 127.0.0.1 only):
     GET  /status   live status for the extension popup (model, activity, …)
     POST /sites    the popup's per-site rules
     POST /use      the popup's "Use this browser", for whoever has the extension in two
+    POST /release  another Cagentic on this computer is asked for something in the browser
 
 "Connected" means that a poll is open, or was a moment ago: only then is a command picked up. The
 popup's own requests don't count, because it can ask while the worker behind it is gone.
+
+The app stays in the tray while terminals come and go, and each of them can be asked for something
+in the browser. So each has a bridge, on a port of its own when the usual one is taken, and the one
+that was asked last has Chrome: it writes its port into the file the extension reads before every
+poll, and tells the one before it to end the poll that is open.
 
 Security model: even though the server only binds to 127.0.0.1, any web page
 the user visits can issue requests to localhost and any other local process can
@@ -38,7 +44,9 @@ prompt before it's queued.
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
 import hmac
 import http.client
 import json
@@ -52,11 +60,13 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import hang_up
+from . import config, hang_up
+from .config import _write as _replace_file
 from .config import config_dir
 
 _log = logging.getLogger(__name__)
 
+DEFAULT_PORT = 8765
 # How long /next is held open waiting for a command before returning empty. Chrome ends the
 # extension's worker when an answer takes longer than 30 seconds to begin.
 _LONGPOLL_SECONDS = 25
@@ -71,9 +81,18 @@ _LARGEST_RESULT = 48 * 1024 * 1024
 _LARGEST_OTHER = 64 * 1024
 
 NOT_CONNECTED = "Chrome isn't connected to Cagentic"
+# Neither is helped by the round arrow on chrome://extensions, unless its folder is the right one.
 OUTDATED = (
-    "the Cagentic extension in Chrome is from an older version. Loading it anew helps: open "
-    "chrome://extensions and press the round arrow on Cagentic"
+    "The Cagentic extension in Chrome is from an older version. Remove it there, and add it again."
+)
+OLD_KEY = (
+    "The Cagentic extension in Chrome has an old key and can't connect. Remove it there, and add "
+    "it again."
+)
+ELSEWHERE = "Another Cagentic window is using it. It comes here when you ask for something."
+MISSING = (
+    "The extension's files are missing, or they can't be written into Cagentic's settings folder. "
+    "Installing Cagentic again may help."
 )
 _SERVICE = "cagentic-browser-bridge"
 # Shortest gap between two "invalid token" warnings. A client presenting a bad
@@ -85,9 +104,10 @@ _AUTH_WARN_INTERVAL = 60.0
 # before comparison.
 _ALLOWED_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]", "::1"})
 
-
 # The extension's files, beside the package: in the source tree, and in the installed app as well.
 _SHIPPED = Path(__file__).resolve().parent.parent / "extension"
+# The file in its folder that says where Cagentic is, and with which key.
+_CONNECTION = Path("connection.json")
 
 
 def _token_path() -> str:
@@ -100,12 +120,26 @@ def extension_folder() -> Path:
     return config_dir() / "extension"
 
 
-def _shipped_version() -> str:
-    """The version of the extension that belongs to this Cagentic, or "" when it came without."""
+def _manifest() -> dict:
+    """What the extension that belongs to this Cagentic says of itself, or {} when it came without."""
     try:
-        return str(json.loads((_SHIPPED / "manifest.json").read_text("utf-8"))["version"])
-    except (OSError, ValueError, KeyError):
+        return json.loads((_SHIPPED / "manifest.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _shipped_version() -> str:
+    return str(_manifest().get("version") or "")
+
+
+def extension_origin() -> str:
+    """Who the extension is to a web page, or "" when Cagentic came without. Chrome makes its id
+    from the key in the manifest: 16 bytes of a hash, in the letters a to p."""
+    key = _manifest().get("key")
+    if not key:
         return ""
+    name = hashlib.sha256(base64.b64decode(key)).hexdigest()[:32]
+    return "chrome-extension://" + "".join(chr(ord("a") + int(digit, 16)) for digit in name)
 
 
 def _write_private(path: str | Path, text: str) -> None:
@@ -120,17 +154,6 @@ def _write_private(path: str | Path, text: str) -> None:
         os.chmod(path, 0o600)
     except OSError:
         _log.warning("could not chmod %s", path, exc_info=True)
-
-
-def bridge_from(config: object) -> BrowserBridge:
-    """A bridge with the port and the site rules of the settings, not started yet."""
-    section = config.get("browser") if isinstance(config, dict) else None
-    section = section if isinstance(section, dict) else {}
-    try:
-        port = 0 if isinstance(section.get("port"), bool) else int(section.get("port", 8765))
-    except (TypeError, ValueError):
-        port = 8765
-    return BrowserBridge(port=port if 1 <= port <= 65535 else 8765, site_rules=section.get("sites"))
 
 
 def _version() -> str:
@@ -203,34 +226,44 @@ def _outcome(ok: bool, result: object) -> dict:
     return {"ok": False, "error": str(reason or "the browser couldn't do that")}
 
 
-def _another_cagentic(port: int) -> bool:
-    """Whether a Cagentic that already runs has the port: the app, mostly, when a terminal opens."""
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+def _ask_the_bridge_at(port: int, method: str, path: str, token: str = "") -> bytes:
+    """What the bridge of another Cagentic answers, or nothing when there is none."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3 if token else 1)
     try:
-        connection.request("GET", "/ping")
-        return _SERVICE.encode() in connection.getresponse().read(500)
+        connection.request(method, path, headers={"X-Cagentic-Token": token} if token else {})
+        return connection.getresponse().read(500)
     except (OSError, http.client.HTTPException):
-        return False
+        return b""
     finally:
         connection.close()
+
+
+def _another_cagentic(port: int | None) -> dict:
+    """What the Cagentic says that listens there, or {} when none does."""
+    try:
+        said = json.loads(_ask_the_bridge_at(port, "GET", "/ping")) if port else {}
+    except ValueError:
+        said = {}
+    return said if isinstance(said, dict) and said.get("service") == _SERVICE else {}
 
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     # On Windows this option lets a second program take a port that is in use, without an error:
-    # the app and a terminal both had the browser then, and the extension spoke to one of them.
+    # the app and a terminal both had it then, and the extension spoke to one of them.
     allow_reuse_address = os.name != "nt"
 
-    def __init__(self, bridge: BrowserBridge) -> None:
+    def __init__(self, bridge: BrowserBridge, port: int) -> None:
         self.bridge = bridge
-        super().__init__(("127.0.0.1", bridge.port), _Handler)
+        super().__init__(("127.0.0.1", port), _Handler)
 
 
 class BrowserBridge:
     """Localhost command channel to the Chrome extension."""
 
-    def __init__(self, port: int = 8765, site_rules: dict | None = None) -> None:
-        self.port = port
+    def __init__(self, port: int = DEFAULT_PORT, site_rules: dict | None = None) -> None:
+        self.port = port  # after start(), the one it really has
+        self._usual = port
         # Per-site permissions: {"allow": [host glob, …], "deny": [...]}.
         # Empty allow means "any site not explicitly denied"; a non-empty allow
         # turns the bridge into an allow-list. Deny always wins.
@@ -240,6 +273,7 @@ class BrowserBridge:
         # on the *current* tab — only the extension knows that tab's URL, and
         # asking for it first would cost a round trip on every single call.
         self.site_rules: dict = _clean_site_rules(site_rules)
+        self._rules_read: int | None = None  # which state of the settings file they are from
         # Shared secret required on /next, /result and /status. Generated lazily
         # in start(); the user copies it from the token file into the extension.
         self.token: str = ""
@@ -253,14 +287,17 @@ class BrowserBridge:
         self._pending: set[int] = set()  # command ids still awaited by send()
         # Command id -> when it was handed over, and to which browser.
         self._handed: dict[int, tuple[float, str]] = {}
-        # Never used twice, also not by the next run of the app: the extension remembers the ids
-        # it has seen, and after a restart it left out every command until they were past those.
-        self._next_id = time.time_ns() // 1_000_000
+        # Never used twice, not by the next run of the app and not by one in a terminal: the
+        # extension remembers the ids it has seen, and after a restart it left out every command
+        # until they were past those.
+        self._next_id = time.time_ns() // 1_000
         # The browsers with the extension, by the name each made up for itself: how many polls
         # are open, and when the last one ended (monotonic).
         self._polls: dict[str, int] = {}
         self._seen: dict[str, float] = {}
         self._browser = ""  # the one that commands go to
+        self._called_away = float("-inf")  # when another Cagentic asked for Chrome (monotonic)
+        self._page_port = 0  # where the page is, when this is the app
         # The tab the assistant used last, and the reply it did that for.
         self.last_tab: tuple[object, int | None] = (None, None)
         # Token rejections are throttled — see note_auth_failure().
@@ -281,8 +318,13 @@ class BrowserBridge:
     # -- lifecycle ----------------------------------------------------------
 
     def start(self) -> bool:
-        """Start the localhost HTTP server. Returns False (and sets .error)
-        if the port can't be bound — typically another Cagentic is running."""
+        """Start the localhost HTTP server. Returns False, and says why in `error`, when it can't.
+
+        Another Cagentic has the usual port whenever a terminal is opened beside the app, and so
+        may a program that has nothing to do with it: the add-on of Anki that others connect to
+        listens on the same one. The browser was out of reach then, and the terminal opened with
+        a warning about it every time. Any other port does as well, since the extension is told.
+        """
         if self._server is not None:
             return True
         if (
@@ -294,21 +336,20 @@ class BrowserBridge:
             return False
         self.token = self._load_or_create_token()
         try:
-            server = _Server(self)
+            try:
+                server = _Server(self, self._usual)
+            except OSError:
+                server = _Server(self, 0)
         except OSError as e:
-            self.error = (
-                "Chrome is already connected to another Cagentic that is running, most likely "
-                "the app. Ask it there, or close it first"
-                if _another_cagentic(self.port)
-                else f"could not bind 127.0.0.1:{self.port} ({e})"
-            )
+            self.error = f"this computer gives Cagentic no port for Chrome to connect to ({e})"
             return False
         self.error = None
+        self.port = server.server_address[1]
         self._server = server
         self._started = time.monotonic()
         self._thread = threading.Thread(target=server.serve_forever, daemon=True)
         self._thread.start()
-        if extension_folder().is_dir():
+        if extension_folder().is_dir() and not self._other():
             self.place_extension()  # Cagentic may be newer than it, or have another port
         return True
 
@@ -316,6 +357,8 @@ class BrowserBridge:
         server, self._server = self._server, None
         if server is None:
             return
+        if self.port != self._usual and self._chrome_goes_to() == self.port:
+            self._send_chrome_to(self._usual)
         with self._cv:
             self._cv.notify_all()  # whoever waits here has nothing to wait for any more
         try:
@@ -363,9 +406,9 @@ class BrowserBridge:
         """
         if not self.token or not _shipped_version():
             return None
-        folder, key = extension_folder(), Path("connection.json")
+        folder = extension_folder()
         shipped = {p.relative_to(_SHIPPED): p for p in _SHIPPED.rglob("*") if p.is_file()}
-        shipped.pop(key, None)
+        shipped.pop(_CONNECTION, None)
         try:
             for name, path in shipped.items():
                 target, data = folder / name, path.read_bytes()
@@ -373,13 +416,107 @@ class BrowserBridge:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(data)
             for old in [p for p in folder.rglob("*") if p.is_file()]:
-                if old.relative_to(folder) not in {*shipped, key}:
+                if old.relative_to(folder) not in {*shipped, _CONNECTION}:
                     old.unlink()
-            _write_private(folder / key, json.dumps({"port": self.port, "token": self.token}))
         except OSError:
             _log.warning("could not put the browser extension into %s", folder, exc_info=True)
             return None
-        return folder
+        return folder if self._send_chrome_to(self.port) else None
+
+    # -- one Chrome, and more than one Cagentic ------------------------------
+
+    def _told(self) -> dict:
+        """What the extension reads before every poll, or {} when it isn't in place."""
+        try:
+            said = json.loads((extension_folder() / _CONNECTION).read_text("utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return said if isinstance(said, dict) else {}
+
+    def _tell(self, **news: int) -> bool:
+        file, before = extension_folder() / _CONNECTION, self._told()
+        # The usual port as well: that is where the extension looks when nobody answers on the
+        # other one, as after a terminal that was closed.
+        told = {**before, **news, "usual": self._usual, "token": self.token}
+        try:
+            if told != before:
+                # In one step: the extension reads it every few seconds, and half a file made it
+                # take a break of three seconds, as if there were no Cagentic.
+                _replace_file(file, json.dumps(told))
+        except OSError:
+            _log.warning("could not write %s", file, exc_info=True)
+            return False
+        return True
+
+    def page_is_at(self, port: int) -> None:
+        """The app's page, which the side panel shows, is on this port. It took the usual one for
+        granted, and stayed empty when another program had that, or another was set."""
+        self._page_port = port
+        if self._told():
+            self._tell(page=port)
+
+    def _chrome_goes_to(self) -> int | None:
+        """The port the extension is told to go to, or None when it isn't in place."""
+        port = self._told().get("port")
+        return port if isinstance(port, int) else None
+
+    def _send_chrome_to(self, port: int) -> bool:
+        return self._tell(port=port, **({"page": self._page_port} if self._page_port else {}))
+
+    def _other(self) -> dict:
+        """What the other Cagentic says that Chrome is told to go to, or {} when none runs."""
+        port = self._chrome_goes_to()
+        return {} if port == self.port else _another_cagentic(port)
+
+    def at_hand(self) -> bool:
+        """Whether something can be done in Chrome, here or by calling it back."""
+        return self.is_connected() or bool(self._other().get("browser"))
+
+    def call_chrome(self) -> None:
+        """Have Chrome come here, if it is with another Cagentic."""
+        port = self._chrome_goes_to()
+        if self._server is None or port in (None, self.port):
+            return
+        here = self.is_connected()  # the other one was closed, and it came by itself
+        if self.place_extension() is None or here:
+            return
+        self._started = time.monotonic()  # it needs a moment, as after the start
+        self._called_away = float("-inf")
+        if _another_cagentic(port):
+            _ask_the_bridge_at(port, "POST", "/release", self.token)
+
+    def let_go(self) -> None:
+        """Another Cagentic calls Chrome: end the polls, and the extension goes there."""
+        with self._cv:
+            self._cv.wait_for(lambda: not self._queue, timeout=2)
+            self._called_away = time.monotonic()
+            # What the browser is doing for this one it does to the end, and the answer still
+            # comes here. Without a name nobody takes it for a browser that was closed.
+            self._handed = {command: (at, "") for command, (at, _) in self._handed.items()}
+            self._cv.notify_all()
+
+    def connect(self) -> bool:
+        """Whether Chrome is connected, with a moment for it to come when it may be on its way."""
+        self.call_chrome()
+        with self._cv:
+            return self._cv.wait_for(self.is_connected, _JUST_SEEN if self._may_come() else 0)
+
+    def how_to_connect(self) -> dict:
+        """What to tell somebody who asks about the browser: whether it is connected, a sentence
+        if there is more to say, and the folder to load the extension from if that is to be done.
+        """
+        old = self.outdated()
+        if self.is_connected() and not old:
+            return {"connected": True, "note": "", "folder": ""}
+        if self.error:
+            return {"connected": False, "note": self.error, "folder": ""}
+        if self._other().get("browser"):
+            return {"connected": True, "note": ELSEWHERE, "folder": ""}
+        folder = self.place_extension()
+        if folder is None:
+            return {"connected": False, "note": MISSING, "folder": ""}
+        note = OUTDATED if old else OLD_KEY if self.auth_failing() else ""
+        return {"connected": False, "note": note, "folder": str(folder)}
 
     def note_auth_failure(self) -> None:
         """Log a token rejection, at most once per `_AUTH_WARN_INTERVAL`.
@@ -400,12 +537,11 @@ class BrowserBridge:
             suppressed = self._auth_warn_suppressed
             self._auth_warn_suppressed = 0
             self._auth_warn_at = now + _AUTH_WARN_INTERVAL
-        # Never log the token value — only where the real one lives.
+        # Never the key itself.
         _log.warning(
-            "rejected bridge request with missing/invalid token%s — re-pair the "
-            "Chrome extension with the token in %s",
+            "the Cagentic extension in Chrome has an old key, so it can't connect%s. "
+            "/browser, or Settings > Tools > Browser in the app, says what to do",
             f" ({suppressed} more suppressed)" if suppressed else "",
-            _token_path(),
         )
 
     def verify_token(self, presented: str | None) -> bool:
@@ -498,11 +634,9 @@ class BrowserBridge:
         with self._lock:
             self.site_rules = rules
         try:
-            from . import config as _config
-
-            cfg = _config.load()
-            _config.set_value(cfg, "browser.sites", rules)
-            _config.save(cfg)
+            cfg = config.load()
+            config.set_value(cfg, "browser.sites", rules)
+            config.save(cfg)
         except Exception:
             # A failed save must not lose the in-memory change for this
             # session; the user just has to re-set it next launch.
@@ -510,7 +644,26 @@ class BrowserBridge:
             return {"ok": True, "sites": rules, "persisted": False}
         return {"ok": True, "sites": rules, "persisted": True}
 
+    def _read_site_rules(self) -> None:
+        """Take over the rules that were stored since.
+
+        The popup gives a new one to whichever Cagentic has Chrome at that moment. A site that was
+        blocked while a terminal had it stayed open to the app.
+        """
+        try:
+            state = config.config_path().stat().st_mtime_ns
+        except OSError:
+            return
+        if state == self._rules_read:
+            return
+        stored = config.get_value(config.load(), "browser.sites")
+        with self._lock:
+            self._rules_read = state
+            if isinstance(stored, dict):
+                self.site_rules = _clean_site_rules(stored)
+
     def status(self, browser: str = "") -> dict:
+        self._read_site_rules()
         with self._lock:
             return {
                 "ok": True,
@@ -539,8 +692,10 @@ class BrowserBridge:
         summary = _command_summary(action, params)
         if self._server is None:
             return {"ok": False, "error": self.error or "browser bridge is not running"}
+        self.call_chrome()
         if self.outdated():
             return {"ok": False, "error": OUTDATED}
+        self._read_site_rules()
         if action in URL_ACTIONS:
             ok, why = host_allowed(str(params.get("url") or ""), self.site_rules)
             if not ok:
@@ -605,11 +760,14 @@ class BrowserBridge:
         with self._cv:
             self._polls[browser] = self._polls.get(browser, 0) + 1
             self._seen[browser] = time.monotonic()
-            until = time.monotonic() + _LONGPOLL_SECONDS
-            left_us = False
+            self._cv.notify_all()
+            begun, left_us = time.monotonic(), False
+            until = begun + _LONGPOLL_SECONDS
             try:
                 while self._server is not None:
-                    if left_us := gone():
+                    # A poll that begins just after Chrome was called away belongs there too: the
+                    # extension had read where to go a moment before that changed.
+                    if left_us := gone() or self._called_away > begun - 0.5:
                         break
                     if self._serves(browser) and self._queue:
                         command = self._queue.pop(0)
@@ -622,7 +780,7 @@ class BrowserBridge:
                 return None
             finally:
                 self._polls[browser] -= 1
-                # One that hung up is not between two polls. It is closed.
+                # One that hung up is not between two polls. It is closed, or with another Cagentic.
                 self._seen[browser] = time.monotonic() - (_JUST_SEEN if left_us else 0)
 
     def _give_back(self, command: dict) -> None:
@@ -639,6 +797,21 @@ class BrowserBridge:
                 return
             self._results[cmd_id] = _outcome(ok, result)
             self._cv.notify_all()
+
+
+def bridge_of(state, config: dict | None) -> BrowserBridge:
+    """The bridge of this run, started when there is none yet. See its `error` for whether it runs."""
+    if state.browser is None:
+        settings = (config or {}).get("browser")
+        settings = settings if isinstance(settings, dict) else {}
+        port = settings.get("port")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            port = DEFAULT_PORT
+        bridge = BrowserBridge(port=port, site_rules=settings.get("sites"))
+        if not bridge.start():
+            return bridge
+        state.update(browser=bridge)
+    return state.browser
 
 
 def _command_summary(action: str, params: dict) -> str:
@@ -765,7 +938,8 @@ class _Handler(BaseHTTPRequestHandler):
             if not self._host_ok():
                 self._send_json({"error": "forbidden host"}, status=403)
                 return
-            self._send_json({"ok": True, "service": _SERVICE})
+            there = self._bridge().is_connected()
+            self._send_json({"ok": True, "service": _SERVICE, "browser": there})
             return
         if path not in ("/next", "/status"):
             self._send_json({"error": "not found"}, status=404)
@@ -784,7 +958,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = self.path.split("?")[0]
-        if path not in ("/result", "/sites", "/use"):
+        if path not in ("/result", "/sites", "/use", "/release"):
             self._send_json({"error": "not found"}, status=404)
             return
         if not self._authed():
@@ -810,8 +984,11 @@ class _Handler(BaseHTTPRequestHandler):
             # on restart.
             self._send_json(self._bridge().set_site_rules(data))
             return
-        if path == "/use":
-            self._bridge().use(self._browser())
+        if path in ("/use", "/release"):
+            if path == "/use":
+                self._bridge().use(self._browser())
+            else:
+                self._bridge().let_go()
             self._send_json({"ok": True})
             return
         try:

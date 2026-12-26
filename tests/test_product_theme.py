@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import struct
 from pathlib import Path
 
@@ -21,6 +22,24 @@ def test_gateway_uses_the_black_and_white_palette() -> None:
         ("#ededed", "#0a0a0a"),
     ):
         assert dark in gateway and light in gateway
+
+
+def test_light_is_the_same_chosen_or_taken_from_the_system() -> None:
+    """It is written down twice, and what is added to one of the two is easily left out of the other."""
+    css = (GATEWAY / "app.css").read_text(encoding="utf-8")
+
+    def tokens(start: str) -> dict[str, str]:
+        block = css[css.index(start) :]
+        return dict(re.findall(r"(--[\w-]+):\s*([^;]+);", block[: block.index("}")]))
+
+    dark = tokens(":root {\n")
+    chosen, followed = (
+        tokens('\n:root[data-theme="light"] {\n'),
+        tokens('  :root[data-theme="auto"] {\n'),
+    )
+    assert chosen == followed
+    charts = {f"--series-{n}" for n in range(1, 9)}
+    assert charts <= dark.keys() and charts <= chosen.keys()
 
 
 def test_gateway_and_extension_share_semantic_state_colors() -> None:

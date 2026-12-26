@@ -352,6 +352,27 @@ def list_all() -> list[dict]:
     return out
 
 
+# A chart or a question with buttons, as the model writes it into its answer.
+_PANEL_RX = re.compile(r"```hud\s*(.*?)(?:```|\Z)", re.DOTALL)
+_PANEL_LOOKS_RX = re.compile(r'"(?:panel|type|color|accent|level|trend|url)"\s*:\s*"[^"]*"')
+# The last quote may be missing: a panel that was cut off.
+_PANEL_SAID_RX = re.compile(r'("(?:[^"\\]|\\.)*"?)(\s*:)?|-?\d[\d.]*')
+
+
+def _panel_words(panel: re.Match) -> str:
+    """The words on a card, without the JSON around them. "title" found every chat with a chart, and
+    what was found stood between brackets and quotes."""
+    words = []
+    for said in _PANEL_SAID_RX.finditer(_PANEL_LOOKS_RX.sub("", panel[1])):
+        if said[2]:
+            continue  # the name of a field
+        try:
+            words.append(str(json.loads(said[0], strict=False)))
+        except ValueError:
+            words.append(said[0].strip('"'))
+    return " ".join(words)
+
+
 def spoken(messages: list[dict]) -> list[tuple[str, str]]:
     """What a person sees when they open this chat, as (role, text).
 
@@ -368,7 +389,8 @@ def spoken(messages: list[dict]) -> list[tuple[str, str]]:
         if i in visible:
             text = _display_user_content(m)
         elif m.get("role") == "assistant":
-            text = reasoning.answer_of(str(m.get("content") or "")).strip()
+            text = reasoning.answer_of(str(m.get("content") or ""))
+            text = _PANEL_RX.sub(_panel_words, text).strip()
         else:
             continue
         if text:

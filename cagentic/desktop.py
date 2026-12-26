@@ -50,6 +50,7 @@ from typing import Any, Callable
 from urllib.parse import urlencode, urlparse
 
 from . import __version__, config, desktop_background, desktop_windows, processes, updater
+from .browser import extension_origin
 
 _log = logging.getLogger("cagentic.desktop")
 
@@ -1719,6 +1720,8 @@ def self_test() -> int:
     for name in ("splash.html", "cagentic.png", "cagentic.ico", "menubar.png"):
         if not _asset_path(name).is_file():
             failures.append(f"missing desktop asset {name}")
+    if not extension_origin():
+        failures.append("the Chrome extension is not in the build")
     try:
         import webview  # noqa: F401
     except Exception as exc:
