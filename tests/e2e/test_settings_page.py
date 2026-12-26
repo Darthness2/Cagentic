@@ -809,3 +809,32 @@ def test_the_context_meter_comes_back_with_a_model(gw, pg):
     until(lambda: not meter.is_visible())  # nothing reads this chat now, so there is no share of it
     pg.evaluate("adoptModel('test-model')")
     until(meter.is_visible)
+
+
+def test_a_double_click_on_save_saves_a_key_once(gw, pg, monkeypatch):
+    # Whoever replaced a key with a double click read "Paste the key first." in red: it had been
+    # saved and its box emptied before the second click came. (The first key puts "Remove" under the
+    # pointer, and `_firstPress` keeps that click from it.)
+    from cagentic import providers
+
+    works = providers.Cloud("works", models=("anthropic:claude-opus-5-6",))
+    monkeypatch.setattr(providers, "_CLOUDS", {})
+    monkeypatch.setattr(providers, "_ask_cloud", lambda *_a: works)
+    pg.evaluate("openSettings('models')")
+    status = pg.locator("#settingsStatus")
+    for key in ("sk-ant-0123456789abcdef", "sk-ant-9876543210fedcba"):
+        pg.fill("#setAnthropicKey", key)
+        button = pg.locator("[data-provider=anthropic] [data-act=save-key]")
+        button.scroll_into_view_if_needed()
+        box = button.bounding_box()
+        pg.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        pg.mouse.down()
+        pg.mouse.up()
+        until(lambda k=key: gw.get_settings()["providers"]["anthropic"]["key_hint"] == k[-4:])
+        until(lambda: status.inner_text() == "Key saved")
+        pg.mouse.down(click_count=2)
+        pg.mouse.up(click_count=2)
+        pg.wait_for_timeout(400)
+        assert status.inner_text() == "Key saved"
+        assert gw.get_settings()["providers"]["anthropic"]["key_hint"] == key[-4:]
+        pg.evaluate("stStatus('')")

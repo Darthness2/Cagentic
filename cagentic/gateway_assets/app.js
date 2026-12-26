@@ -6411,7 +6411,7 @@ $('#setSysPrompt').addEventListener('blur',e=>{
   clearTimeout(_stPromptTimer); _stPromptTimer=null; saveSetting({system_prompt:e.target.value});
 });
 $('#stProviders').addEventListener('click',async e=>{
-  const btn=e.target.closest('button[data-act]'); if(!btn) return;
+  const btn=e.target.closest('button[data-act]'); if(!btn||e.detail>1) return; // the rest of a double click finds an empty box
   const card=btn.closest('.st-provider'), provider=card.dataset.provider, act=btn.dataset.act;
   const key=card.querySelector('input[type="password"]'), base=provider==='openai'?$('#setOpenaiBase'):null;
   const now=()=>(state.settings.providers||{})[provider]||{};
