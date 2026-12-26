@@ -1114,32 +1114,30 @@ CODING_TOOL_SCHEMAS = [
         "function": {
             "name": "agent_call",
             "description": (
-                "Fork a sub-agent on a FRESH conversation to handle a focused subtask "
-                "(e.g. 'find every file that imports requests and summarize'). Returns "
-                "its answer plus a short trace of what it actually did. Inherits "
-                "workspace, tokens and every restriction you are under, but its "
-                "messages are isolated so the main context stays clean. Pass `tools` "
-                "to narrow what it may use; several read-only sub-agents issued "
-                "together run in parallel."
+                "Hand a helper a job that means reading a lot, and get its answer. It sees "
+                "nothing of this chat, so `prompt` says everything. It can look things up, but "
+                "not ask the user or change what needs their approval. Several that only use the "
+                "web work side by side."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string"},
-                    "model": {
+                    "prompt": {
                         "type": "string",
-                        "description": "Only when the user names one. Default: same as parent.",
+                        "description": "The whole job, with the paths, names and addresses it needs.",
                     },
-                    "title": {"type": "string"},
+                    "title": {
+                        "type": "string",
+                        "description": "The job in a few words, for the user.",
+                    },
                     "tools": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": (
-                            "Tool groups the sub-agent may use, e.g. ['files','web']. "
-                            "Default: whatever you have. Narrowing to groups whose tools are "
-                            "all read-only (web, interaction, widgets) also lets several run "
-                            "at once, since none of them can change anything."
-                        ),
+                        "description": "Only these kinds of tools, e.g. ['files', 'web'].",
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Only when the user names one.",
                     },
                 },
                 "required": ["prompt"],
@@ -1150,13 +1148,21 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "agent_call_async",
-            "description": "Like agent_call but runs in the background; result is auto-injected on completion. Useful for long research while you keep working.",
+            "description": (
+                "The same as agent_call, in the background: this chat goes on, the user is told "
+                "when it is done, and you get its answer with their next message. For when they "
+                "ask for that."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string"},
-                    "model": {"type": "string"},
+                    "title": {
+                        "type": "string",
+                        "description": "The job in a few words, for the user.",
+                    },
                     "tools": {"type": "array", "items": {"type": "string"}},
+                    "model": {"type": "string"},
                 },
                 "required": ["prompt"],
             },

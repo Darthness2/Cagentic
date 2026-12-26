@@ -36,6 +36,9 @@ if TYPE_CHECKING:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 _STEPS_TOLD = 20
+# A chat may go on for a thousand steps, with somebody who can stop it. A helper that is lost was
+# lost for hours, and a local model answers nobody else meanwhile.
+MOST_STEPS = 50
 # Said about its answer to the chat that sent it. The texts of the engine speak to a person, who
 # can say "continue".
 _ENDED = {
@@ -208,7 +211,9 @@ def _model_for(parent: "QueryEngine", wanted: str | None) -> tuple[Any, str, str
 # Nobody is there to answer a question or to look at a plan or a chart. The task list and the
 # memory are the chat's own, and nobody would read what a command prints after the helper has
 # ended. One that sends helpers itself never comes to an end.
-_NOT_FOR_A_HELPER = frozenset({"bash_async", "config_get", "config_set", "skill_save", "sleep"})
+_NOT_FOR_A_HELPER = frozenset(
+    {"bash_async", "config_get", "config_set", "skill_save", "sleep", "tool_search"}
+)
 _GROUPS_NOT_FOR_A_HELPER = frozenset(
     {"interaction", "planning", "tasks", "teams", "subagent", "memory", "widgets"}
 )
@@ -225,6 +230,8 @@ def _rules(chat: AppState, wanted: set[str] | None) -> dict[str, Any]:
     from .tools import TOOL_GROUPS, active_groups
 
     groups = active_groups(chat.tool_groups) - _GROUPS_NOT_FOR_A_HELPER
+    if chat.mcp is None or not getattr(chat.mcp, "names", lambda: True)():
+        groups.discard("mcp")  # no server is set up, so there is nothing these could list
     if wanted is not None:
         groups &= wanted
     helper = AppState(
@@ -331,6 +338,8 @@ def fork_subagent(
             else takes_tools(spec, parent.config or {})
         ),
         unattended=True,
+        user_name=parent.state.user_name,
+        effort=parent.state.effort,
         # What the chat is connected to. A helper started every MCP server a second time, and
         # found the port of the Chrome extension taken.
         mcp=parent.state.mcp,
@@ -351,16 +360,19 @@ def fork_subagent(
         # is in yolo mode, sub_state.yolo carries that through and approves.)
         permission_resolver=auto_deny_resolver,
         stream=False,
+        sent_from=list(getattr(parent, "messages", None) or []),
     )
     # A helper's transcript is mostly what it read, not what the user said.
     sub.learning = False
-    sub.sent_from = list(getattr(parent, "messages", None) or [])
     sub.stop_asked = stop_asked
+    sub.most_steps = MOST_STEPS
 
-    if role:
-        # Not onto the message itself: the prompt is written again when the helper changes
-        # folder or its model turns out to have no tools, and the role was gone from then on.
-        sub.system_suffix = "=== ROLE ===\n" + role
+    # Not onto the message itself: the prompt is written again when the helper changes
+    # folder or its model turns out to have no tools, and the role was gone from then on.
+    sub.system_suffix = "=== ROLE ===\n" + role if role else ""
+    sub.project_system_prompt = getattr(parent, "project_system_prompt", "")
+    sub.project_context = getattr(parent, "project_context", "")
+    if sub.system_suffix or sub.project_system_prompt or sub.project_context:
         sub.refresh_system_prompt()
 
     # Several helpers at once run on threads of their own, where Stop didn't reach them: the turn

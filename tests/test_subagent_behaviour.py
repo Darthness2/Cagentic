@@ -177,6 +177,19 @@ def test_a_long_list_of_steps_keeps_what_was_not_done(workspace):
     assert "\u2026 and 10 more steps" in told
 
 
+def test_the_end_of_a_helper_is_not_the_end_of_the_reply(workspace, monkeypatch):
+    """A Stop hook, a sound when the reply is there, went off for every helper on the way."""
+    ended = []
+    monkeypatch.setattr("cagentic.engine.hooks.emit", lambda event, *_: ended.append(event))
+    state = AppState(workspace=workspace, home=workspace, permissions={"agent_call": "always"})
+    call = ("agent_call", {"prompt": "look"})
+    client = Scripted([call], "Found it.", "Here it is.")
+    chat = QueryEngine(client, state, "test", config={}, stream=False)
+    list(chat.submit_message("Have a helper look"))
+    assert chat.messages[-1]["content"] == "Here it is."
+    assert ended.count("Stop") == 1
+
+
 def test_the_approval_shows_the_job_and_nothing_else():
     job = {"prompt": "Read a.txt and say\nwhat is wrong.", "title": "Check", "tools": ["files"]}
     for tool in ("agent_call", "agent_call_async"):
