@@ -17,6 +17,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
+from typing import Any
 
 # How long a reader waits for something new before it says that there is nothing. It is when a
 # page that has gone is noticed, so that no thread goes on reading for nobody.
@@ -42,6 +43,7 @@ class Reply:
         self.outcome: dict[str, object] = {}
         self.over = False
         self.ended = 0.0
+        self.pages: list[Any] = []  # that are reading it now
         self._events: list[tuple[float, str, str]] = []
         self._answers: dict[str, str] = {}
         self._news = threading.Condition()

@@ -331,14 +331,18 @@ def test_an_approval_waits_in_its_own_chat(model, window, tmp_path):
     assert (tmp_path / "a.txt").read_text() == "hello"
 
 
-def test_a_message_that_is_sent_and_left_at_once_is_answered(app, model, window):
-    page = window()
-    page.fill("#input", "tale one")
+def send_and_leave(page, text):
+    page.fill("#input", text)
     page.evaluate(
         "() => { document.querySelector('#send').click();"
         " document.querySelector('#sidebarNewChatBtn').click(); }"
     )
     page.wait_for_selector(".j-empty")
+
+
+def test_a_message_that_is_sent_and_left_at_once_is_answered(app, model, window):
+    page = window()
+    send_and_leave(page, "tale one")
     model.go("tale one")
     until(lambda: model.asked, ["tale one"])
     until(app.is_busy, False)
@@ -400,3 +404,77 @@ def test_a_message_waits_for_the_reply_another_window_asked_for(app, model, wind
     model.go("tale two")
     until(app.is_busy, False)
     assert [text for text in saved("tale one") if "First" not in text] == ["tale one", "tale two"]
+
+
+# -- what the list says about the other chats --------------------------------------------------
+
+
+def mark(page, title):
+    """What stands beside a chat in the list, or beside the project it is folded into."""
+    row = page.locator(".chat-item-j, .sess-project").filter(has_text=title)
+    found = row.locator(".chat-mark")
+    return found.get_attribute("title") if found.count() else ""
+
+
+def test_the_list_says_what_goes_on_in_another_chat(app, model, window):
+    page = window()
+    send_and_leave(page, "write it down")
+    until(lambda: mark(page, "write it down"), "Waiting for you")
+    assert page.get_attribute("#logsBtn", "aria-label").endswith(", a chat is waiting for you")
+    page.click("#appToast:has-text('\u201cwrite it down\u201d is waiting for you.') .toast-act")
+    page.wait_for_selector(".perm-box .yes")
+    assert mark(page, "write it down") == ""  # it is the one that is shown
+    new_chat(page)
+    until(lambda: mark(page, "write it down"), "Waiting for you")
+    assert page.locator("#appToast.show").count() == 0  # the card was on the screen
+
+    open_chat(page, "write it down")
+    page.click(".perm-box .yes")
+    until(lambda: reply(page), "First of write it down.")
+    new_chat(page)
+    until(lambda: mark(page, "write it down"), "Writing a reply")
+    row = page.locator(".ci-title", has_text="write it down")
+    assert row.get_attribute("aria-label") == "write it down, writing a reply"
+    model.go("write it down")
+    until(lambda: mark(page, "write it down"), "New reply")
+    page.reload()
+    until(lambda: mark(page, "write it down"), "New reply")
+    open_chat(page, "write it down")
+    until(lambda: mark(page, "write it down"), "")
+    new_chat(page)
+    assert mark(page, "write it down") == ""
+    assert page.get_attribute("#logsBtn", "aria-label") == "Show or hide the sidebar"
+
+
+def test_a_folded_project_says_it_for_the_chats_in_it(app, model, window):
+    page = window()
+    send(page, "tale one")
+    until(lambda: reply(page), "First of tale one.")
+    (chat,) = [c["id"] for c in app.list_chats()]
+    app.add_chat_to_project(app.create_project("Moving house")["project"]["id"], chat)
+    page.reload()
+    until(lambda: reply(page), "First of tale one.")
+    new_chat(page)
+    until(lambda: mark(page, "tale one"), "Writing a reply")
+    assert mark(page, "Moving house") == ""
+    page.click(".sess-project .sg-disclosure")
+    until(lambda: mark(page, "Moving house"), "Writing a reply")
+    model.go("tale one")
+    until(lambda: mark(page, "Moving house"), "New reply")
+
+
+def test_nothing_is_asked_while_nothing_goes_on(app, model, window):
+    page = window()
+    asked = []
+    page.on("request", lambda r: asked.append(r.url) if r.url.endswith("/api/chats/marks") else 0)
+    send(page, "tale one")
+    until(lambda: reply(page), "First of tale one.")
+    time.sleep(2)
+    assert asked == []  # the reply comes by itself
+    new_chat(page)
+    until(lambda: mark(page, "tale one"), "Writing a reply")
+    model.go("tale one")
+    until(lambda: mark(page, "tale one"), "New reply")
+    before = len(asked)
+    time.sleep(2)
+    assert 0 < before == len(asked)

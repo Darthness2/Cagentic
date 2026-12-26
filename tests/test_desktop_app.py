@@ -1981,9 +1981,10 @@ def test_the_computer_stays_awake_while_cagentic_works(tmp_path, monkeypatch):
     assert works()
     download["waiting"] = True  # for the internet, which may be gone until tomorrow
     assert not works()
-    monkeypatch.setattr(gateway, "_answering", lambda: True)
+    marks = {"a chat": "answering"}
+    monkeypatch.setattr(gateway, "chat_marks", lambda: marks)
     assert works()
-    monkeypatch.setattr(gateway, "waiting", lambda: {"p1": {}})  # for the person
+    marks["a chat"] = "waiting"  # for the person
     assert not works()
     download["waiting"] = False
     assert works()

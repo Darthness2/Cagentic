@@ -2799,7 +2799,9 @@ function beginReply(row, joined){
 // is opened again. It used to be stopped, and the chat that was opened had to wait for that.
 function leaveReply(){
   if(!state.busy) return;
+  _waitsKnown[openCard()?'add':'delete'](state.currentId);
   hangUp(); _abortCtrl=null; clearThinking(); setBusy(false); resetLive();
+  _chatLeft=true; watchChats();
 }
 // Not while the message is on its way: hanging up could be faster than the message.
 function hangUp(){ if(_abortCtrl&&!live.sending) _abortCtrl.abort(); }
@@ -3764,6 +3766,7 @@ function renderSessions(){
     const body=document.createElement('div'); body.id=key+'Body'; body.className='sess-group-chats'+(open?' open':'');
     wireDisclosure(head.querySelector('.sg-disclosure'),open,name.toLowerCase(),key+'-root',()=>{ toggle(); renderSessions(); });
     head.querySelector('.sg-disclosure').setAttribute('aria-controls',body.id);
+    head._chats=open?[]:key==='chats'?unaffiliated:Object.values(projChats).flat();
     group.append(head,body); list.appendChild(group);
     return {head,body};
   };
@@ -3782,7 +3785,7 @@ function renderSessions(){
     projects.forEach((p,projectIndex)=>{
       const chats=projChats[p.id], isOpen=state._openProjects.has(p.id), name=esc(p.name);
       const pHead=document.createElement('div'); pHead.className='sess-group-head sess-project'+(isOpen?' open':'');
-      pHead.dataset.project=p.id;
+      pHead.dataset.project=p.id; pHead._chats=isOpen?[]:chats;
       pHead.innerHTML='<button class="sg-disclosure" type="button">'+icon('i-folder','sg-folder')+'<span class="sg-name">'+name+'</span>'+icon('i-chevron-right','sm sg-caret')+'</button>'+
         '<button class="sg-new" type="button" title="New chat in this project" aria-label="New chat in '+name+'">'+icon('i-plus','sm')+'</button>'+
         '<button class="sg-menu" type="button" title="Project menu" aria-label="Open menu for '+name+'" aria-haspopup="menu" aria-expanded="false">'+icon('i-more','sm')+'</button>';
@@ -3819,7 +3822,59 @@ function renderSessions(){
     });
   }
   if(found) list.querySelector('.chat-item-j.active')?.scrollIntoView({block:'nearest'});
-  paintProject(); saveFolds();
+  paintProject(); saveFolds(); paintMarks(); watchChats();
+}
+// ---- THE OTHER CHATS ----------------------------------------------------------
+// A reply goes on when its chat is left. The list says in which chat one is being written, which one
+// waits for the person, and where one has come that nobody has seen yet. Of several chats that are
+// folded away, the row over them says what needs the person most.
+const MARKS={waiting:'Waiting for you',answering:'Writing a reply',new:'New reply'};
+function markOf(chats){ return Object.keys(MARKS).find(m=>chats.some(c=>c.mark===m&&c.id!==state.currentId))||''; }
+function setMark(button,mark){
+  const old=button.parentElement.querySelector(':scope > .chat-mark');
+  if((old?old.dataset.mark:'')===mark) return;
+  if(old) old.remove(); else button._name=button.getAttribute('aria-label')||button.textContent;
+  button.setAttribute('aria-label',button._name+(mark?', '+MARKS[mark].toLowerCase():''));
+  if(!mark) return;
+  const el=document.createElement('span'); el.className='chat-mark '+mark; el.dataset.mark=mark; el.title=MARKS[mark];
+  button.after(el);
+}
+// Said once, and not of a question that was on the screen when its chat was left.
+const _waitsKnown=new Set();
+function tellWaiting(){
+  state.chats.forEach(c=>{
+    if(c.mark!=='waiting'){ _waitsKnown.delete(c.id); return; }
+    if(c.id===state.currentId||_waitsKnown.has(c.id)) return;
+    _waitsKnown.add(c.id);
+    toast('\u201c'+plainTitle(c.title)+'\u201d is waiting for you.',false,{label:'Open',run:()=>loadChat(c.id)});
+  });
+}
+function paintMarks(){
+  const list=$('#sessionList'), known=new Map(state.chats.map(c=>[c.id,c])); tellWaiting();
+  list.querySelectorAll('.chat-item-j[data-id]').forEach(row=>{ const c=known.get(row.dataset.id); if(c) setMark(row.querySelector('.ci-title'),markOf([c])); });
+  list.querySelectorAll('.sess-group-head').forEach(head=>setMark(head.querySelector('.sg-disclosure'),markOf(head._chats)));
+  // With the sidebar away, the button that brings it back says it, where somebody is needed.
+  const mark=markOf(state.chats), show=$('#logsBtn'), news=mark==='waiting'?', a chat is waiting for you':mark==='new'?', there is a new reply':'';
+  show.dataset.mark=news?mark:''; show.setAttribute('aria-label','Show or hide the sidebar'+news);
+}
+// One small request for all of them, and only while something goes on in one that isn't shown.
+let _chatsTimer=0, _chatLeft=false;
+const goesOn=mark=>mark==='waiting'||mark==='answering';
+function watchChats(){
+  clearTimeout(_chatsTimer);
+  if(_chatLeft||goesOn(markOf(state.chats))) _chatsTimer=setTimeout(lookAtChats,document.hidden?10000:1500);
+}
+async function lookAtChats(){
+  _chatLeft=false;
+  let marks; try{ marks=(await api('/api/chats/marks',undefined,8000)).marks; }catch(e){ _chatsTimer=setTimeout(lookAtChats,10000); return; }
+  // One that was left with its first message has just joined the list; one that is done has another
+  // name and another place in it.
+  let changed=Object.keys(marks).some(id=>id!==state.currentId&&goesOn(marks[id])&&!state.chats.some(c=>c.id===id));
+  state.chats.forEach(c=>{
+    const was=c.mark; c.mark=marks[c.id]||'';
+    if(c.id!==state.currentId&&goesOn(was)&&!goesOn(c.mark)) changed=true;
+  });
+  if(changed) await refreshChats(); else { paintMarks(); watchChats(); }
 }
 // What is folded away stays so after a restart.
 let _folds='';

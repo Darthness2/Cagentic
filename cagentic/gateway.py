@@ -544,6 +544,7 @@ _STEP_RX = re.compile(r"<step\s+\d+(?:\s*/\s*\d+)?\s*>", re.IGNORECASE)
 UPLOAD_DIR = ".cagentic/uploads"
 _UPLOAD_FOLDERS = "upload_folders"  # in the store: every folder that has one of those
 _WORKED_IN = "worked_in"  # in the store: the folders Cagentic worked in before this one
+_UNSEEN = "chats_unseen"  # in the store: the chats with a reply that no window has shown yet
 MAX_UPLOAD_BYTES = 16 * 1024 * 1024
 # One page of browser context; a whole article would swamp the turn.
 MAX_PAGE_CONTEXT = 8000
@@ -1168,6 +1169,7 @@ class Gateway:
         self._chats: dict[str, _Chat] = {}
         # The to-dos, the plan mode and the files read of chats that were left, for coming back.
         self._left: dict[str, ChatState] = {}
+        self._unseen = {chat for chat, _ in storage.texts(_UNSEEN)}
         self._open = self._bring_in_chat(
             sessions.make(model_spec), (model_spec, agent.client, agent.model)
         )
@@ -2143,7 +2145,12 @@ class Gateway:
                 _log.exception("a reply failed")
                 reply("error", {"text": _in_plain_words(exc), "code": "other"})
             finally:
+                unseen = all(page.gone() for page in list(reply.pages))
+                if unseen:
+                    self._unseen.add(reply.chat)
                 reply.end()
+                if unseen:
+                    self._keep_unseen(reply.chat)
 
         with self._replies_lock:
             self._names.append(reply.id)
@@ -2157,6 +2164,37 @@ class Gateway:
             threading.Thread(target=write, name="cagentic-reply", daemon=True).start()
         except RuntimeError:  # no thread to be had: the page gets it when it is done
             write()
+
+    def _seen(self, chat_id: str) -> None:
+        """A window shows the reply that had ended while none did."""
+        if chat_id in self._unseen:
+            self._unseen.discard(chat_id)
+            self._keep_unseen(chat_id)
+
+    def _keep_unseen(self, chat_id: str) -> None:
+        """Store the mark of a chat: a night with the computer off would be enough to lose it."""
+        try:
+            if chat_id in self._unseen:
+                storage.put(_UNSEEN, chat_id, True)
+            else:
+                storage.delete(_UNSEEN, chat_id)
+        except Exception:
+            _log.warning("could not keep that chat %s has a new reply", chat_id, exc_info=True)
+
+    def chat_marks(self) -> dict[str, str]:
+        """What the list of chats says beside one: a reply is being written there ("answering"),
+        it waits for the person ("waiting"), or it has come and no window has shown it ("new")."""
+        with self._perm_cv:
+            asking = list(self._perm_pending.values())
+        with self._ask_cv:
+            asking += self._ask_pending.values()
+        with self._replies_lock:  # before `_unseen`: a reply is in there by the time it is over
+            written = [reply.chat for reply in self._replies.values() if not reply.over]
+        marks = dict.fromkeys(list(self._unseen), "new") | dict.fromkeys(written, "answering")
+        for chat in self._all_chats():
+            if any(engine is chat.engine for engine in asking):
+                marks[chat.id] = "waiting"
+        return marks
 
     def is_named(self, reply_id: str) -> bool:
         with self._replies_lock:
@@ -2197,7 +2235,7 @@ class Gateway:
         """
         if any(p["state"] == "running" and not p["waiting"] for p in self.list_pulls()):
             return True
-        return self._answering() and not self.waiting()
+        return self._routine_lock.locked() or "answering" in self.chat_marks().values()
 
     def _answering(self) -> bool:
         return self._routine_lock.locked() or self._replying()
@@ -2272,7 +2310,7 @@ class Gateway:
 
     def list_chats(self) -> list[dict]:
         self._flush()
-        out = []
+        out, marks = [], self.chat_marks()
         for s in sessions.list_all():
             out.append(
                 {
@@ -2282,8 +2320,12 @@ class Gateway:
                     "turns": s["turns"],
                     "project_id": s.get("project_id", ""),
                     "project": s.get("project"),
+                    "mark": marks.pop(s["id"], ""),
                 }
             )
+        for chat_id, mark in marks.items():
+            if mark == "new":  # and deleted, in the terminal
+                self._seen(chat_id)
         return out
 
     def render_messages(self, messages: list[dict], uploads: dict | None = None) -> list[dict]:
@@ -2579,6 +2621,8 @@ class Gateway:
         if reply is not None:
             reply.settled.wait(5)  # an edit is about to take out what it replaces
             reply = None if reply.over else reply
+        if reply is None:
+            self._seen(chat.id)
         messages = list(chat.engine.messages)
         current: dict[str, Any] = {
             "id": chat.id,
@@ -4883,7 +4927,7 @@ class Gateway:
 
     # Namespaces that are credentials, not the person's data: an export is a file
     # people email to themselves and drop into cloud folders.
-    _EXPORT_SKIP = frozenset({paired_devices.NAMESPACE})
+    _EXPORT_SKIP = frozenset({paired_devices.NAMESPACE, _UNSEEN})
 
     def export_everything(self) -> dict:
         """The whole local store as one document (Settings > Data > Export everything).
@@ -6743,6 +6787,8 @@ class _Handler(BaseHTTPRequestHandler):
             if reply is None:
                 raise _Refused(404, REPLY_GONE)
             self._follow(reply, int(after) if re.fullmatch(r"[0-9]{1,9}", after) else 0)
+        elif path == "/api/chats/marks":
+            self._json({"marks": self._gw().chat_marks()})
         elif path == "/api/context":
             self._json(self._gw().context_status(self._gw().shown_chat(*self._chat_asked_for())))
         elif path == "/api/commands":
@@ -7245,16 +7291,22 @@ class _Handler(BaseHTTPRequestHandler):
         self._skip_unread()  # or what is left of the request looks like a page that is there
         page = self._begin_sse()
         quiet = time.monotonic()
-        for event in reply.read(after):
-            if event is not None:
-                page.send(event)
-            elif page.gone():
-                return
-            elif time.monotonic() - quiet < QUIET:
-                continue
-            else:
-                page.ping()
-            quiet = time.monotonic()
+        reply.pages.append(page)
+        try:
+            for event in reply.read(after):
+                if event is not None:
+                    page.send(event)
+                elif page.gone():
+                    return
+                elif time.monotonic() - quiet < QUIET:
+                    continue
+                else:
+                    page.ping()
+                quiet = time.monotonic()
+        finally:
+            reply.pages.remove(page)
+        if not page.gone():  # it can have ended before this page was reading it
+            self._gw()._seen(reply.chat)
 
     def _refuse_message(self, why: str) -> None:
         """Answer a message that begins no reply, the way a reply would."""

@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from cagentic import sessions
+from cagentic import sessions, storage
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.replies import Reply
@@ -503,6 +503,95 @@ def test_stop_and_delete_end_only_the_reply_of_their_chat(gw, model) -> None:
     gw.list_chats()
     assert not sessions.load(chats[1])
     assert ask(gw, "/api/chat", {"message": "hello?", "chat": chats[1]})[0] == 409
+
+
+def marks(gw: Gateway) -> dict[str, str]:
+    """What the list of chats says beside them, told twice: with the list, and alone."""
+    alone = ask(gw, "/api/chats/marks")[1]["marks"]
+    listed = {chat["id"]: chat["mark"] for chat in gw.list_chats() if chat["mark"]}
+    assert listed == alone
+    return alone
+
+
+def test_the_list_says_what_goes_on_in_a_chat_that_was_left(gw, model, monkeypatch) -> None:
+    chat, page = gw.session["id"], send(gw, "write it down")
+    page.first("user")
+    new_chat(gw)
+    page.leave()
+    assert marks(gw) == {chat: "answering"}
+    model.say(write_file("a.txt"))
+    until(lambda: gw.chat_marks() == {chat: "waiting"})
+    assert marks(gw) == {chat: "waiting"}
+    (prompt,) = gw.waiting()
+    ask(gw, "/api/permission", {"id": prompt, "answer": "yes"})
+    until(lambda: gw.chat_marks() == {chat: "answering"})
+
+    # Nothing in between: a window that looked just then would never look again.
+    at_the_end, store = [], gw._save_after_turn
+    monkeypatch.setattr(
+        gw, "_save_after_turn", lambda *a: (at_the_end.append(gw.chat_marks()), store(*a))
+    )
+    model.say("Done.", None)
+    until(lambda: gw.chat_marks() == {chat: "new"})
+    assert at_the_end == [{chat: "answering"}] and marks(gw) == {chat: "new"}
+    open_chat(gw, chat)
+    assert marks(gw) == {}
+
+
+def test_a_reply_that_a_window_has_shown_to_the_end_is_not_new(gw, model) -> None:
+    chat, page = gw.session["id"], send(gw, "tell me a story")
+    model.say("Once ")
+    until(lambda: page.text() == "Once ")
+    page.leave()
+    back = join(gw, chat)
+    until(lambda: back.text() == "Once ")
+    model.say("upon a time.", None)
+    back.ends()
+    until(lambda: not gw.is_busy())
+    assert marks(gw) == {}
+
+
+def test_a_new_reply_is_marked_until_it_is_seen_or_deleted(gw, model, tmp_path) -> None:
+    chats = []
+    for words in ("first", "second"):
+        chats.append(gw.session["id"])
+        model.say("The ", to=words)
+        page = send(gw, f"{words} story")
+        page.first("delta")
+        new_chat(gw)
+        page.leave()
+        model.say("end.", None, to=words)
+    until(lambda: gw.chat_marks() == dict.fromkeys(chats, "new"))
+
+    # The computer was off since: a mark that is gone by then has told nobody.
+    until(lambda: len(storage.texts("chats_unseen")) == 2)
+    later = Gateway(Agent(model, "test", tmp_path / "work"), {}, port=0)
+    assert later.chat_marks() == dict.fromkeys(chats, "new")
+    assert "chats_unseen" not in later.export_everything()["store"]
+    sessions.delete(chats[0])  # in the terminal
+    later.list_chats()
+    assert later.chat_marks() == {chats[1]: "new"}
+    assert [chat for chat, _ in storage.texts("chats_unseen")] == [chats[1]]
+
+
+def test_one_chat_waits_for_somebody_and_the_computer_stays_awake_for_the_other(gw, model) -> None:
+    # Windows would have put it to sleep in the middle of the second reply.
+    first = send(gw, "first, write it down")
+    model.say(write_file("a.txt"), to="first")
+    prompt = first.first("permission")["id"]
+    assert not gw.works_alone()
+    new_chat(gw)
+    model.say("The ", to="second")
+    second = send(gw, "second story")
+    second.first("delta")
+    assert gw.works_alone()
+    model.say("end.", None, to="second")
+    second.ends()
+    until(lambda: not gw.works_alone())
+    ask(gw, "/api/permission", {"id": prompt, "answer": "no"})
+    until(gw.works_alone)
+    model.say("Then not.", None, to="first")
+    first.ends()
 
 
 def test_a_chat_is_put_away_when_nobody_needs_it_and_comes_back_as_it_was(gw, model) -> None:
