@@ -9045,14 +9045,16 @@ function mbPaintPulls(){
   // One that is here and only tried out, minutes with a big one, was "Downloading … 100%", and it
   // lifted the next download to 80% with its first byte.
   const goes=mb.pulls.filter(p=>p.state==='running'), trying=goes.find(p=>p.usable), running=goes.filter(p=>!p.usable);
-  const ready=mb.pulls.find(p=>p.state==='done'&&!p.warning), failed=mb.pulls.find(p=>p.state==='error'||p.warning);
+  const failed=mb.pulls.filter(p=>p.state==='error'), cant=mb.pulls.filter(p=>p.warning), ready=mb.pulls.filter(p=>p.state==='done'&&!p.warning);
   const total=running.reduce((a,p)=>a+p.total,0), pct=total?Math.floor(running.reduce((a,p)=>a+p.completed,0)/total*100)+'%':'';
   const is=p=>modelTitle(p.model);
+  // Two that failed over night were one here, and the other one was a surprise in the window.
+  const ended=(rows,one,more=one)=>rows.length>1?rows.length+' models '+more:rows.length?is(rows[0])+' '+one:'';
   const one=running.length===1?(running[0].waiting?is(running[0])+' waits to go on':'Downloading '+is(running[0])):running.length?'Downloading '+running.length+' models'
-    :failed?is(failed)+(failed.warning?' can’t run here':' wasn’t downloaded'):trying?is(trying)+': '+trying.status:ready?is(ready)+' is ready to use':'';
+    :ended(failed,'wasn’t downloaded','weren’t downloaded')||ended(cant,'can’t run here')||(trying?is(trying)+': '+trying.status:ended(ready,'is ready to use','are ready to use'));
   const text=one&&running.length&&pct?one+' \u00b7 '+pct:one, badge=$('#sidebarPullBadge'), strip=$('#mmPulls');
   // One number for two of them goes backwards, with the second one's start and with the first one's end.
-  const short=running.length>1?running.length+' downloads':running.length?pct||'\u2026':failed?(failed.warning?'Can’t run':'Failed'):trying?'Checking':ready?'Downloaded':'';
+  const short=running.length>1?running.length+' downloads':running.length?pct||'\u2026':failed.length?'Failed':cant.length?'Can’t run':trying?'Checking':ready.length?'Downloaded':'';
   badge.classList.toggle('hidden',!short); if(badge.textContent!==short) badge.textContent=short;
   if(state.settings&&!state.settings.model) paintModelState();
   $('#sidebarModelsBtn').title=text;

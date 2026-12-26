@@ -1583,6 +1583,27 @@ def test_a_model_that_is_only_tried_out_is_no_download_any_more(dialog: Dialog) 
     page.wait_for_selector("#mbDownloads .mb-dl-meta:has-text('0 of 523 MB')")
 
 
+def test_the_menu_counts_the_downloads_that_ended(dialog: Dialog) -> None:
+    """Two failed over night, and "Gemma 3 4B wasn’t downloaded" was all the menu said."""
+    page, strip = dialog.page, sync_api.expect(dialog.page.locator("#mmPulls"))
+    two = ["gemma3:4b", "qwen3:8b"]
+    dialog.says[PULLS] = {"pulls": [pull(name, "error", error="No internet.") for name in two]}
+    page.reload()
+    page.click("#modelSwitch")
+    strip.to_have_text("2 models weren’t downloaded")
+    dialog.says[PULLS] = {"pulls": [pull(name, "done", warning="Too new.") for name in two]}
+    page.evaluate("mbPoll()")
+    strip.to_have_text("2 models can’t run here")
+    dialog.says[PULLS] = {"pulls": [pull(name, "done") for name in two]}
+    page.evaluate("mbPoll()")
+    strip.to_have_text("2 models are ready to use")
+    # One of them is named, and what went wrong comes before what went well.
+    dialog.says[PULLS] = {"pulls": [pull(two[0], "done"), pull(two[1], "error", error="Full.")]}
+    page.evaluate("mbPoll()")
+    strip.to_have_text("Qwen3 8B wasn’t downloaded")
+    assert page.inner_text("#sidebarPullBadge") == "Failed"
+
+
 def test_no_notice_about_a_model_that_the_header_is_at_work_with(dialog: Dialog) -> None:
     """Chosen while it was tried out, the model was "ready" in a notice right beside "Loading 14s".
     And ready is what a model in memory is; this one is downloaded."""
