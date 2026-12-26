@@ -902,6 +902,34 @@ def test_an_engine_that_hangs_at_startup_is_ended(monkeypatch):
     assert process.ended
 
 
+def _refused(*_a, **_k):
+    raise PermissionError(5, "Access is denied")
+
+
+@pytest.mark.parametrize(
+    "installed, start, says",
+    [
+        # The real one, half installed: "not inside a complete Magnitude installation", after 0.4 s.
+        (True, lambda *_a, **_k: _Process(code=1), "closes right after it starts"),
+        (True, _refused, "didn't let it start"),
+        (False, None, "isn't on this computer any more"),
+    ],
+)
+def test_a_magnitude_that_cannot_start_does_not_ask_for_patience(
+    monkeypatch, installed, start, says
+):
+    # "Try again in a minute" stood there each time, for as long as anybody tried.
+    monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude" if installed else None)
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    monkeypatch.setattr(magnitude.subprocess, "Popen", start)
+    assert magnitude.engine.ensure() is False
+    said = magnitude.engine.trouble
+    assert says in said and "in a minute" not in said and "models stay" in said
+    if installed:  # and after an install that brought nothing better
+        with pytest.raises(magnitude.MagnitudeError, match=says):
+            magnitude.engine.install()
+
+
 def test_an_engine_that_was_already_running_is_left_alone(monkeypatch):
     monkeypatch.setattr(magnitude, "alive", lambda _url: True)
     monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: pytest.fail("started"))

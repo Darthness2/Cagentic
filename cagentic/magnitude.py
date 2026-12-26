@@ -257,6 +257,20 @@ def _install_env() -> dict[str, str]:
 # ------------------------------------------------------------- its JSON, made flat ----
 
 
+# Why it doesn't start, where another try in a minute changes nothing. Half installed, as after a
+# full disk or a quit in the middle, the real one ends by itself within a second.
+_CLOSES = (
+    "Magnitude, which runs this model, closes right after it starts. Try once more. If that "
+    "doesn't help, install it again from magnitude.dev; your models stay."
+)
+_REFUSED = (
+    "Magnitude runs this model, and this computer didn't let it start: security software blocks "
+    "it, or a file of it is damaged. Install it again from magnitude.dev; your models stay."
+)
+_GONE = (
+    "Magnitude, which runs this model, isn't on this computer any more. Install it again from "
+    "magnitude.dev (your models stay), or pick another model."
+)
 _UNKNOWN = "Magnitude gave a reason that Cagentic doesn't know. It is in Cagentic's log."
 _NO_ANSWER = (
     "Hugging Face can't be reached. Check your internet connection, and any firewall or VPN."
@@ -497,6 +511,7 @@ class Engine:
             return True
         command = executable()
         if not command:
+            self.trouble = _GONE
             return False
         with self._start_lock:
             if alive(url) or self._answers(url, self.COMES_BACK):
@@ -511,15 +526,17 @@ class Engine:
                 )
             except OSError:
                 _log.warning("could not start Magnitude", exc_info=True)
+                self.trouble = _REFUSED
                 return False
             self._process = process  # before the look at `_over`: `stop` does it in reverse
             if self._answers(url, START_TIMEOUT):
                 self._discard_cut_off()
                 return True
+            code = process.poll()
             if not self._over:
-                _log.warning("Magnitude did not start (exit code %s)", process.poll())
+                _log.warning("Magnitude did not start (exit code %s)", code)
             self._end_process()
-            self.trouble = NOT_RUNNING
+            self.trouble = NOT_RUNNING if code is None else _CLOSES
             if _health(url) is not None and not alive(url):
                 self.trouble = (
                     f"Another program is using the port of Magnitude, which runs this model "
@@ -925,7 +942,7 @@ class Engine:
             if executable() is None:
                 self._install()
         if not self.ensure():
-            raise MagnitudeError("Magnitude is installed but didn't start. Try again in a minute.")
+            raise MagnitudeError(self.trouble)
 
     def _install(self) -> None:
         try:
