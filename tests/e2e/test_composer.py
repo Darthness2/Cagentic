@@ -36,6 +36,7 @@ class EchoClient:
         self.requests: list[list[dict]] = []
         self.down = False
         self.wait = 0.0
+        self.reply: str | None = None  # said instead, whatever was asked
 
     def list_models(self):
         return [{"name": "test-model"}]
@@ -47,7 +48,7 @@ class EchoClient:
         time.sleep(self.wait)
         if self.down or "fail" in asked:
             raise OllamaError("model runner has unexpectedly stopped")
-        return f"re: {asked}"
+        return self.reply or f"re: {asked}"
 
     def chat(self, model=None, messages=(), **_k):
         if "short title" in str(messages[-1]["content"]):
@@ -166,7 +167,6 @@ def test_regenerate_in_a_long_chat_replaces_only_that_reply(page, app):
     say(page, "q200")
     assert len(rows(page)) < 400
     act(page, len(rows(page)) - 3, "regen")
-    page.click("#confirmOk")
     assert until(lambda: rows(page)[-1] == "re: q199" and not busy(page))
     assert until(lambda: len(saved(gw)) == 400)
     assert saved(gw)[-3:] == ["a198", "q199", "re: q199"]
@@ -180,14 +180,13 @@ def test_editing_after_a_failed_turn_changes_the_message_that_was_picked(page, a
     act(page, 1, "edit")
     page.fill(".edit-area", "bravo two")
     page.press(".edit-area", "Enter")
-    page.click("#confirmOk")
     assert until(lambda: rows(page) == ["alpha fail", "bravo two", "re: bravo two"])
     assert until(lambda: saved(gw) == ["alpha fail", "bravo two", "re: bravo two"])
 
 
-def test_a_condensed_message_keeps_its_text_and_so_does_the_edit(page, app):
-    # The page still shows messages that were condensed out of the saved chat. Editing one
-    # ended in "invalid message index 6" and emptied the page down to what was left.
+def test_an_edit_of_a_message_that_is_gone_shows_the_chat_as_it_is(page, app):
+    # Another window took it out, and this one still shows it. It ended in "invalid message index
+    # 6", and later in a note under a message that could never be sent, however often it was tried.
     gw, _workspace = app
     say(page, "one")
     say(page, "two")
@@ -195,11 +194,8 @@ def test_a_condensed_message_keeps_its_text_and_so_does_the_edit(page, app):
     act(page, 0, "edit")
     page.fill(".edit-area", "one again")
     page.press(".edit-area", "Enter")
-    page.click("#confirmOk")
-    assert until(
-        lambda: page.query_selector(".note-row.err:has-text('no longer in the saved chat')")
-    )
-    assert rows(page) == ["one", "re: one", "two", "re: two"]
+    assert until(lambda: page.query_selector(".note-row.err:has-text('changed in another window')"))
+    assert rows(page) == ["two", "re: two"]
     assert page.input_value("#input") == "one again"
 
 
@@ -478,8 +474,6 @@ def test_the_pencil_on_the_question_being_answered_stops_the_answer(page, app):
     page.keyboard.press("Control+a")
     page.keyboard.type("hello")
     page.keyboard.press("Enter")
-    if page.is_visible("#confirmModal"):
-        page.click("#confirmOk")
     assert until(lambda: rows(page) == ["hello", "re: hello"] and not busy(page))
 
 
@@ -513,27 +507,83 @@ def test_a_double_click_on_send_does_not_stop_the_reply(page):
     assert not page.query_selector(".note-row:has-text('Stopped')")
 
 
-# -- the version that was replaced ------------------------------------------------
+# -- every version of a question and its reply --------------------------------------
 
 
-def test_the_replaced_version_is_one_click_away(page, app):
+def versions(pg) -> list[str]:
+    """Which version each row shows, "" for a row that has only one."""
+    return pg.eval_on_selector_all(
+        ".msg-row", "els => els.map(e => e.querySelector('.versions')?.textContent || '')"
+    )
+
+
+def test_every_version_of_a_reply_is_one_click_away(page, app):
     # Regenerate threw the old reply away, and the new one is not always better.
     gw, _workspace = app
     say(page, "one")
-    act(page, 0, "edit")
-    page.fill(".edit-area", "one, better")
-    page.press(".edit-area", "Enter")
-    new, old = ["one, better", "re: one, better"], ["one", "re: one"]
-    assert until(lambda: rows(page) == new and not busy(page))
-    page.click('[data-act="swap"]')
-    assert until(lambda: rows(page) == old)
+    for n in (2, 3):
+        gw.engine.client.reply = f"answer {n}"
+        act(page, 1, "regen")
+        assert until(lambda: versions(page) == ["", f"{n}/{n}"] and not busy(page))
+    assert rows(page) == ["one", "answer 3"]
+    page.click('.versions [aria-label="Earlier reply"]')
+    assert until(lambda: rows(page) == ["one", "answer 2"])
+    # The focus is on the arrow, so the next one is one key away.
+    page.keyboard.press("Enter")
+    assert until(lambda: rows(page) == ["one", "re: one"] and versions(page) == ["", "1/3"])
+    assert page.is_disabled('.versions [aria-label="Earlier reply"]')
     page.reload()
     page.wait_for_selector("#input:enabled")
-    page.click('[data-act="swap"]')
-    assert until(lambda: rows(page) == new)
+    assert until(lambda: versions(page) == ["", "1/3"])
+    # The chat goes on from the one that is shown, and the others stay.
+    gw.engine.client.reply = None
     say(page, "two")
-    assert not page.query_selector('[data-act="swap"]')
-    assert until(lambda: saved(gw) == [*new, "two", "re: two"])
+    assert until(lambda: saved(gw) == ["one", "re: one", "two", "re: two"])
+    page.click('.versions [aria-label="Later reply"]')
+    assert until(lambda: rows(page) == ["one", "answer 2"])
+    page.click('.versions [aria-label="Earlier reply"]')
+    assert until(lambda: rows(page) == ["one", "re: one", "two", "re: two"])
+
+
+def test_editing_an_earlier_question_loses_nothing(page, app):
+    # A window asked whether to remove what came after it, and nothing brought that back.
+    gw, _workspace = app
+    for text in ("one", "two", "three"):
+        say(page, text)
+    before = rows(page)
+    act(page, 2, "edit")
+    page.fill(".edit-area", "two, better")
+    page.press(".edit-area", "Enter")
+    page.wait_for_selector("#appToast.show:has-text('The message after it stays with')")
+    after = ["one", "re: one", "two, better", "re: two, better"]
+    assert until(lambda: rows(page) == after and versions(page) == ["", "", "2/2", ""])
+    page.click('.versions [aria-label="Earlier version of this message"]')
+    assert until(lambda: rows(page) == before)
+    assert page.query_selector("#appToast.show") is None, "it is no news any more"
+    assert until(lambda: saved(gw) == before)
+    page.click('.versions [aria-label="Later version of this message"]')
+    assert until(lambda: rows(page) == after)
+
+
+def test_leafing_through_versions_leaves_the_question_where_it_is(page, app):
+    gw, _workspace = app
+    say(page, "before it")
+    long = "\n\n".join(f"line {n}" for n in range(60))
+    gw.engine.client.reply = long
+    say(page, "one")
+    gw.engine.client.reply = "a short one"
+    act(page, 3, "regen")
+    assert until(lambda: versions(page)[-1:] == ["2/2"] and not busy(page))
+    question = "() => document.querySelectorAll('.msg-row.user')[1].getBoundingClientRect().top"
+    top = page.evaluate(question)
+    page.click('.versions [aria-label="Earlier reply"]')
+    assert until(lambda: "line 59" in rows(page)[-1])
+    assert abs(page.evaluate(question) - top) < 2
+    # From the end of a long one, the other is shown from its beginning.
+    page.evaluate("() => { log.scrollTop = log.scrollHeight; }")
+    page.click('.versions [aria-label="Later reply"]')
+    assert until(lambda: rows(page)[-1] == "a short one")
+    assert abs(page.evaluate(question) - top) < 2
 
 
 def test_regenerate_without_a_new_reply_keeps_the_old_one(page, app):

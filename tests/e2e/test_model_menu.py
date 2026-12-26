@@ -1299,11 +1299,9 @@ COVERED = """() => {
 
 
 @pytest.mark.parametrize("width", [1280, 760])
-def test_a_notice_covers_neither_the_question_nor_a_button(ollama, pg, width) -> None:
+def test_a_notice_covers_neither_the_question_nor_a_button(gw, pg, width) -> None:
     # It stood under the top line, where the question is while it is being answered, and in a
     # dialog across the line below the title.
-    # How many are installed comes a moment after the window and makes its tabs wider.
-    ollama.names += [f"another{i}:4b" for i in range(10)]
     pg.set_viewport_size({"width": width, "height": 600})
     pg.fill("#input", "a question that is long enough to reach across half of the window " * 3)
     pg.press("#input", "Enter")

@@ -261,6 +261,19 @@ class TestOllamaLoadFailure(unittest.TestCase):
         busy = '{"error":"server busy, please try again.  maximum pending requests exceeded"}'
         self.assertIn("too many requests waiting", _explain_http_error(503, busy))
 
+    def test_an_ollama_that_lost_its_runner_says_how_to_get_it_back(self) -> None:
+        # Real words of 0.40.25 with that one file gone, as a virus scanner leaves it.
+        from cagentic.ollama_client import _explain_http_error
+
+        body = (
+            '{"error":"error starting llama-server: llama-server binary not found (checked: '
+            'C:\\\\Users\\\\Ann\\\\AppData\\\\Local\\\\Programs\\\\Ollama\\\\llama-server.exe)"}'
+        )
+        text = _explain_http_error(500, body)
+        self.assertIn("install it over this one", text)
+        self.assertNotIn("another model", text)
+        self.assertNotIn("llama-server", text)
+
     def test_the_chat_keeps_the_reason_after_restoring(self) -> None:
         js = (
             Path(__file__).resolve().parents[1] / "cagentic" / "gateway_assets" / "app.js"

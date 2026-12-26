@@ -265,7 +265,7 @@ def test_a_page_that_comes_later_is_shown_what_the_first_one_saw(gw, model) -> N
     current = ask(gw, "/api/bootstrap")[1]["current"]
     assert [m["content"] for m in current["messages"]] == ["tell me a story"]
     reply = current["reply"]
-    assert reply["age"] >= 0 and not reply["replaces"] and reply["events"] >= 5
+    assert reply["age"] >= 0 and reply["events"] >= 5
     second = join(gw, chat, reply=reply["id"])
     until(lambda: second.text() == "Once upon ")
     model.say("a time.", None)
@@ -364,12 +364,35 @@ def test_while_a_message_is_answered_again_the_old_answer_is_not_shown(gw, model
     page.first("user")
     current = ask(gw, "/api/bootstrap")[1]["current"]
     assert [m["content"] for m in current["messages"]] == ["one again"]
-    assert current["reply"]["replaces"]
+    assert current["reply"] and "versions" not in current["messages"][0]
     # Stopped before a word: the old answers are back, and whoever joined is told to look again.
     ask(gw, "/api/abort", {"chat": chat})
     page.ends()
-    assert page.events[-1]["data"] == {"undone": True}
+    assert page.events[-1]["data"] == {"undone": True} and "versions" not in page.kinds()
     assert saved(chat) == ["one", "re: one", "two", "re: two"]
+
+
+def test_a_page_that_comes_during_a_second_answer_is_told_that_there_are_two(gw, model) -> None:
+    # Which version this is can only be said once it stays. A page that asked for the answer, one
+    # that came while it was written and one that is opened later draw the same arrows.
+    model.say("First.", None)
+    send(gw, "tell me").ends()
+    chat = gw.session["id"]
+    first = ask(gw, "/api/bootstrap")[1]["current"]["messages"][0]
+    asked = Page(gw, "POST", "/api/chat/edit", {"id": first["id"], "message": "tell me"})
+    asked.first("user")
+    came = join(gw, chat)
+    model.say("Second.", None)
+    for page in (asked, came):
+        page.ends()
+    told = asked.first("versions")
+    assert came.first("versions") == told and told["id"] == asked.first("user")["id"]
+    assert told["versions"]["reply"] == {"n": 2, "of": 2, "back": 0, "on": None}
+    shown = ask(gw, "/api/bootstrap")[1]["current"]["messages"]
+    assert (shown[0]["id"], shown[0]["versions"]) == (told["id"], told["versions"])
+    # Going back is for the window that asks, and the other chats have nothing to do with it.
+    status, back = ask(gw, "/api/chat/version", {"id": told["id"], "version": 0, "chat": chat})
+    assert status == 200 and [m["content"] for m in back["messages"]] == ["tell me", "First."]
 
 
 # -- approvals and questions ------------------------------------------------------------------

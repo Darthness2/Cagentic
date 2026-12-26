@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from cagentic import sessions
 from cagentic.browser import URL_ACTIONS, _clean_site_rules, host_allowed
 from cagentic.engine import _IMAGE_SUFFIXES, process_user_input
 
@@ -467,7 +468,7 @@ class TestEditNamesOneMessage(_GatewayCase):
         before = self._shown()
         self.gw.edit_and_resend(0, "one again", self._emit, "an id that is gone")
         self.assertEqual(self._shown(), before)
-        self.assertIn("no longer in the saved chat", self.events[-1][1]["text"])
+        self.assertIn("changed in another window", self.events[-1][1]["text"])
         self.assertIn("error", self.gw.delete_message(0, "an id that is gone"))
         self.assertEqual(self._shown(), before)
 
@@ -497,24 +498,50 @@ class TestEditNamesOneMessage(_GatewayCase):
         self.assertEqual(self.client.users()[0].count("FILE BODY"), 1)
         self.assertEqual(self._shown()[0], "sum up @notes.txt")
 
-    def test_what_an_edit_replaced_can_be_put_back(self) -> None:
-        # Regenerate threw the old reply away, and Edit everything after the message too.
+    def test_every_version_of_a_question_stays_with_the_chat(self) -> None:
+        # Regenerate threw the old reply away, and Edit everything after the message too. Later one
+        # earlier version was kept, and only until the next message was sent.
         self._say("one", "two", "three")
         self._edit("two", "two again")
         after = ["one", "re: one", "two again", "re: two again"]
         self.assertEqual(self._shown(), after)
+        said = [data for kind, data in self.events if kind == "versions"][-1]
+        self.assertEqual(said["id"], self._id("two again"))
+        self.assertEqual(said["versions"], {"question": {"n": 2, "of": 2, "back": 0, "on": None}})
         before = ["one", "re: one", "two", "re: two", "three", "re: three"]
         for _ in range(2):
-            shown = self.gw.swap_version(self._id("two again"))
+            shown = self.gw.show_version(self._id("two again"), 0)
             self.assertEqual([m["content"] for m in shown["messages"]], before)
-            self.assertTrue(shown["messages"][2]["replaced"])
-            self.gw.swap_version(self._id("two"))
+            self.assertEqual(
+                shown["messages"][2]["versions"]["question"],
+                {"n": 1, "of": 2, "back": None, "on": 1},
+            )
+            self.gw.show_version(self._id("two"), 1)
             self.assertEqual(self._shown(), after)
-        # Never sent to the model, and gone once the chat goes on from this version.
+        # Never sent to the model, and still there when the chat has gone on.
         self._say("four")
         self.assertEqual(self.client.users(), ["one", "two again", "four"])
-        self.assertFalse(any(m.get("_replaced") for m in self.gw.engine.messages))
-        self.assertIn("error", self.gw.swap_version(self._id("two again")))
+        self.gw.show_version(self._id("two again"), 0)
+        self.assertEqual(self._shown(), before)
+        self.gw.show_version(self._id("two"), 1)
+        self.assertEqual(self._shown(), [*after, "four", "re: four"])
+        self.assertIn("error", self.gw.show_version(self._id("two again"), 2))
+        self.assertIn("error", self.gw.show_version("nobody", 0))
+
+    def test_versions_are_there_when_the_chat_is_opened_again(self) -> None:
+        self._say("one")
+        for _ in range(2):
+            self._edit("one", "one")
+        chat = self.gw.session["id"]
+        self.gw.new_chat()
+        opened = self.gw.load_chat(chat)
+        self.assertEqual(
+            opened["messages"][0]["versions"], {"reply": {"n": 3, "of": 3, "back": 1, "on": None}}
+        )
+        # To look at another one is not to write in the chat, so it keeps its place in the list.
+        self.gw.session["updated_at"] = 1000.0
+        self.gw.show_version(self._id("one"), 0)
+        self.assertEqual(sessions.load(chat)["updated_at"], 1000.0)
 
     def test_an_edit_that_comes_to_nothing_leaves_the_chat_as_it_was(self) -> None:
         self._say("one", "two")

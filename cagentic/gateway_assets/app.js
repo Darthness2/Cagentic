@@ -1837,10 +1837,6 @@ const _ICO={
 const REPLY_ACTIONS_HTML=
   '<button class="msg-act-btn" type="button" data-act="copy" title="Copy reply" aria-label="Copy reply">'+_ICO.copy+'<span>Copy</span></button>'+
   '<button class="msg-act-btn" type="button" data-act="regen" title="Regenerate this reply" aria-label="Regenerate this reply">'+_ICO.redo+'<span>Regenerate</span></button>';
-// Beside Regenerate, while there is another version to go back to (see offerOtherVersion).
-const OTHER_VERSION_HTML=
-  '<button class="msg-act-btn" type="button" data-act="swap" title="Show the other version" aria-label="Show the other version">'+
-  '<svg class="ico sm" aria-hidden="true"><use href="#i-back"/></svg><span>Other version</span></button>';
 function _wireCopy(btn, getText, getHTML=()=>''){
   btn.onclick=()=>{
     const label=btn.querySelector('span'), icon=btn.querySelector('use');
@@ -1856,6 +1852,7 @@ function wireMsgActions(row, idx, rawText, displayText){
   // The words, not the bubble: that ended in the names of the files, stuck to the last word.
   _wireCopy(row.querySelector('[data-act="copy"]'), ()=>row._displayMessage||'');
   row.querySelector('[data-act="edit"]').onclick=()=>editMsg(idx,row,displayText??rawText);
+  drawVersions(row);
 }
 // Edit and Regenerate of an earlier message wait for the reply that is running.
 function waitForReply(){
@@ -1867,12 +1864,11 @@ async function askAgain(note){
   if(state.busy) await abortGeneration({announce:false});
   regenerate(note.closest('.msg-row')||note);
 }
-// Everything after the message goes with its old answer, and nothing brings it back. With later
-// messages there, say so first.
-function confirmRewind(row,opts,go){
+// What was sent after the message goes out of sight with its old answer. A window asked about that
+// first, while nothing brought it back. Now it only has to be said where it is.
+function sayWhereTheRestIs(row){
   const rows=[...getThread().querySelectorAll('.msg-row.user')], later=rows.length-1-rows.indexOf(row);
-  if(later<1){ go(); return; }
-  showConfirm((later===1?'The message you sent after it, and its reply,':'The '+later+' messages you sent after it, and their replies,')+' will be removed from this chat.',go,opts);
+  if(later>0) toast(later===1?'The message after it stays with the earlier version.':'The '+later+' messages after it stay with the earlier version.');
 }
 // Regenerate: find the user turn this reply answered and re-run it.
 function regenerate(replyRow){
@@ -1887,7 +1883,7 @@ function regenerate(replyRow){
   const rows=[...thread.querySelectorAll('.msg-row.user')];
   const idx=rows.indexOf(userRow);
   const text=userRow._rawMessage||userRow.querySelector('.bubble').textContent||'';
-  confirmRewind(userRow,{title:'Regenerate this reply?',ok:'Regenerate'},()=>streamEdit(idx,text));
+  sayWhereTheRestIs(userRow); streamEdit(idx,text);
 }
 // Edit and Regenerate name a message by the id the gateway gave it. Its place on the page is not
 // its place in the saved chat once a long chat has been trimmed here or condensed there: sending
@@ -2031,20 +2027,47 @@ async function reconcileCurrent(message){
     return false;
   }
 }
-// Regenerate used to throw the old reply away, and the new one is not always better. What Edit or
-// Regenerate replaced stays with the saved chat until the next message is sent; pressing this
-// again switches back.
-function offerOtherVersion(row){
-  getThread().querySelectorAll('[data-act="swap"]').forEach(b=>b.remove());
-  const replies=row&&row._replaced?[...getThread().querySelectorAll('.msg-row.assistant .msg-actions.reply')]:[];
-  const regen=replies.length&&replies[replies.length-1].querySelector('[data-act="regen"]');
-  if(!regen) return;
-  regen.insertAdjacentHTML('afterend',OTHER_VERSION_HTML);
-  regen.nextElementSibling.onclick=async()=>{
-    if(waitForReply()) return;
-    try{ setCurrent(await api('/api/chat/swap',{id:row._id,...shownChat()})); getThread().querySelector('[data-act="swap"]')?.focus({preventScroll:true}); }
-    catch(e){ toast(e.status?e.message:'Couldn’t open the other version. Try again.',true); }
-  };
+// ‹ 2/3 ›: every version of a question, or of its reply, with all that came after it (versions.py).
+// Regenerate used to throw the old reply away, and the best of three is not always the last.
+// row._versions says for each of the two which one this is and where its arrows lead.
+function replyTo(row){
+  let last=null;
+  for(let el=row.nextElementSibling;el&&!el.matches('.msg-row.user');el=el.nextElementSibling) if(el.matches('.msg-row.assistant')) last=el;
+  return last;
+}
+function drawVersions(row){
+  if(!row.isConnected) return;
+  for(const [part,el,what] of [['question',row,'version of this message'],['reply',replyTo(row),'reply']]){
+    const acts=el&&el.querySelector('.msg-actions'), at=(row._versions||{})[part]; if(!acts) continue;
+    acts.querySelector('.versions')?.remove(); el.classList.toggle('versioned',!!at); if(!at) continue;
+    const arrow=(to,name)=>'<button class="msg-act-btn" type="button" title="'+name+' '+what+'" aria-label="'+name+' '+what+'"'+(to===null?' disabled':' data-to="'+to+'"')+'>'+
+      '<svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></button>';
+    const box=document.createElement('span'); box.className='versions';
+    box.innerHTML=arrow(at.back,'Earlier')+'<span>'+at.n+'/'+at.of+'</span>'+arrow(at.on,'Later');
+    box.onclick=e=>{ const b=e.target.closest('button'); if(b) showVersion(row,part,b); };
+    acts.insertBefore(box,acts.querySelector('.done-stats'));
+  }
+}
+async function showVersion(row,part,arrow){
+  if(waitForReply()) return;
+  const thread=getThread(), users='.msg-row.user', trimmed=(thread.querySelector('.thread-trimmed')||{})._rows||[];
+  const at=trimmed.filter(el=>el.matches(users)).length+[...thread.querySelectorAll(users)].indexOf(row);
+  const y=topOf(row)-log.scrollTop, back=!arrow.previousElementSibling;
+  try{ setCurrent(await api('/api/chat/version',{id:row._id,version:+arrow.dataset.to,...shownChat()})); }
+  catch(e){
+    // Refused because another window has changed the chat, or is writing in it.
+    if(e.status) await reconcileCurrent(e.message); else toast('Couldn’t open the other version. Try again.',true);
+    return;
+  }
+  // "The message after it stays with the earlier version" is no news once that is the one on show.
+  const said=$('#appToast.show:not(.err):not(.has-action)'); if(said) said.onclick();
+  // The question stays where it is, and what differs changes below it. From the end of a long reply
+  // the other one is shown from its beginning.
+  const now=getThread().querySelectorAll(users)[at]; if(!now) return;
+  _asked=now; fitRoom(); log.scrollTop=Math.min(topOf(now)-y,_askedTop);
+  _stick=gapBelow()<=END_SLACK; _lastTop=log.scrollTop; syncJump();
+  const next=[...((part==='question'?now:replyTo(now))||now).querySelectorAll('.versions button:enabled')]; if(!back) next.reverse();
+  if(next[0]) next[0].focus({preventScroll:true});
 }
 // Stopped or failed before a word was written, an edit is undone here as it is in the gateway.
 // Gives what is left to do once the turn is over, or null when the new reply stays.
@@ -2068,19 +2091,21 @@ async function streamEdit(idx,text,edit){
       if(taken) ctrl.abort(); else if(edit) await notSent(shown,text,{},why);
       return;
     }
-    if(!taken){   // refused, so the chat is as it was
-      clearThinking(); finishTurn(false,false); if(chosen&&response.status!==403) addNote(why,true); return false;
+    if(!taken){   // refused, so the chat is as it was, or as another window has left it (409)
+      clearThinking(); finishTurn(false,false);
+      if(chosen&&response.status===409) await reconcileCurrent(why); else if(chosen&&response.status!==403) addNote(why,true);
+      return false;
     }
     if(target){
       // The indicator was appended after the turn being regenerated, so the
       // history truncation removes it along with the stale reply. Reattach the
       // same live node (and its running timer) before consuming the new stream.
-      const thinking=live.thinking, was={id:target._id,replaced:target._replaced}, gone=truncateAfter(target,false).filter(el=>el!==thinking);
+      const thinking=live.thinking, was=target._id, gone=truncateAfter(target,false).filter(el=>el!==thinking);
       if(thinking&&!thinking.isConnected) getThread().appendChild(thinking);
       showAsked(target);
       live.undoEdit=()=>{
         truncateAfter(target,false); getThread().append(...gone); _userMsgIdx=getThread().querySelectorAll('.msg-row.user').length;
-        target._id=was.id; target._replaced=was.replaced; if(edit) edit.cancel();
+        target._id=was; if(edit) edit.cancel();
         return {reopen:edit?edit.reopen:()=>{},answer:gone.some(hasAnswer),ending:gone.at(-1)?.ending?gone.at(-1):null};
       };
     }
@@ -2097,7 +2122,6 @@ async function streamEdit(idx,text,edit){
       undone.reopen(); return;
     }
     if(outcome.refused) await reconcileCurrent(outcome.errorText);
-    else if(target){ target._replaced=true; offerOtherVersion(target); }
   }catch(e){
     if(live!==mine&&mine.sending&&edit) await notSent(shown,text,{},e.message||'');
     else await replyLost(ctrl,mine);
@@ -2112,7 +2136,7 @@ async function editMsg(idx,row,origText){
   const bubble=row.querySelector('.bubble');
   const actions=row.querySelector('.msg-actions');
   const originalBubble=bubble.innerHTML;
-  const originalRaw=row._rawMessage||origText;
+  const originalRaw=row._rawMessage||origText, originalVersions=row._versions;
   const originalAttachments=[...(row._attachments||_splitUserPayload(originalRaw).attachments)];
   let files=originalAttachments;
   const ta=document.createElement('textarea'); ta.className='edit-area'; ta.value=origText;
@@ -2129,13 +2153,13 @@ async function editMsg(idx,row,origText){
     '<button class="msg-act-btn edit-save" type="button" title="Send ('+sendKey()+')"><span>Send</span></button>';
   const save=()=>{
     if(!ta.value.trim()&&!files.length){cancel();return;}
-    if(!waitForReply()) confirmRewind(row,{title:'Send the edited message?',ok:'Send'},resend);
+    if(!waitForReply()){ sayWhereTheRestIs(row); resend(); }
   };
   const resend=async()=>{
     const newText=ta.value.trim();
     row.classList.remove('editing');
     const newRaw=withMentions(newText,files.filter(a=>a.path));
-    row._rawMessage=newRaw; row._displayMessage=newText; row._attachments=files;
+    row._rawMessage=newRaw; row._displayMessage=newText; row._attachments=files; row._versions=null;
     bubble.innerHTML=(newText?'<div class="user-message-text">'+esc(newText)+'</div>':'')+_userAttachmentsHTML(files);
     actions.innerHTML=MSG_ACTIONS_HTML; wireMsgActions(row,idx,newRaw,newText); showPictures(row);
     const reopen=()=>{
@@ -2148,7 +2172,7 @@ async function editMsg(idx,row,origText){
   const cancel=()=>{
     row.classList.remove('editing');
     bubble.innerHTML=originalBubble;
-    row._rawMessage=originalRaw; row._displayMessage=origText; row._attachments=originalAttachments;
+    row._rawMessage=originalRaw; row._displayMessage=origText; row._attachments=originalAttachments; row._versions=originalVersions;
     actions.innerHTML=MSG_ACTIONS_HTML;
     wireMsgActions(row,idx,originalRaw,origText);
     actions.querySelector('[data-act="edit"]').focus();
@@ -2452,7 +2476,7 @@ function placeToast(t){
   const dialog=_visibleDialog(), over=(dialog&&dialog.querySelector('.modal-card')||$('#mainContent')).getBoundingClientRect();
   const bar=dialog?dialog.querySelector('.st-head,.mb-head,.modal-head'):$('.hud-header');
   const line=(bar&&bar.offsetHeight?bar:$('.hud-header')).getBoundingClientRect(), half=t.offsetWidth/2+8;
-  // What stands beside it may still grow: how many models are installed comes a moment later.
+  // Enough air that the number on the Installed tab, which comes a moment later, doesn't move it.
   const room=half+16;
   let from=0, to=window.innerWidth, middle=(over.left+over.right)/2, top=line.bottom+8;
   if(bar){
@@ -2960,7 +2984,6 @@ async function joinReply(reply){
     clearThinking();
     if(state.busy) finishTurn(out.ok,!out.undone);
     if(out.undone||out.refused) await reconcileCurrent();
-    else if(reply.replaces&&row){ row._replaced=true; offerOtherVersion(row); }
   }catch(e){ await replyLost(ctrl,mine); }
 }
 // The connection broke and there was no way back to the reply. The chat is drawn as it is saved, and
@@ -3300,6 +3323,9 @@ function handle(ev){
   if(live.retrying&&!['info','warn','error','compact','chat_titled'].includes(k)) dropStep();
   if(k==='user'){
     if(d.id&&live.userRow) live.userRow._id=d.id;
+  } else if(k==='versions'){
+    const row=[...getThread().querySelectorAll('.msg-row.user')].find(el=>el._id===d.id);
+    if(row){ row._versions=d.versions; drawVersions(row); }
   } else if(k==='delta'){
     if(!live.body) ensureLiveBody();
     live.raw+=d.text||'';
@@ -3717,10 +3743,13 @@ async function newChatInProject(projectId){
   }catch(e){ toast(e.message||'Couldn’t add the chat to the project. Try again.',true); }
 }
 $('#sessionList').addEventListener('scroll',e=>$('#sessionsPanel').classList.toggle('scrolled',e.target.scrollTop>0),{passive:true});
-// A name that doesn't fit is shown whole when the pointer rests on it. The others need no label.
+// A name that doesn't fit is shown whole when the pointer rests on it, with what its mark means: that
+// one makes room for the row's buttons just then. The others need no label.
 $('#sessionList').addEventListener('pointerover',e=>{
   const name=e.target.closest('.ci-title,.sg-name'); if(!name) return;
-  if(name.scrollWidth>name.clientWidth) name.title=name.textContent; else name.removeAttribute('title');
+  const mark=name.closest('.chat-item-j,.sess-group-head')?.querySelector('.chat-mark');
+  const says=[name.scrollWidth>name.clientWidth?name.textContent:'',mark?mark.title:''].filter(Boolean).join('\n');
+  if(says) name.title=says; else name.removeAttribute('title');
 },{passive:true});
 // Right-click is what a desktop app's sidebar rows are expected to answer to.
 $('#sessionList').addEventListener('contextmenu',e=>{
@@ -4266,7 +4295,7 @@ function drawSaved(messages){
   try{ messages.forEach(m=>{ try{
     if(m.role==='user'){
       endReply();
-      const row=addUser(m.content,{id:m.id,attachments:m.attachments}); row._replaced=m.replaced;
+      const row=addUser(m.content,{id:m.id,attachments:m.attachments}); row._versions=m.versions;
       if(m.summary_above) markSummary(row);
       if(m.note) addNote(m.note,{once:true});
     } else {
@@ -4293,7 +4322,9 @@ function drawSaved(messages){
     // One message that can't be drawn must not keep the whole chat shut.
     console.error('A message could not be drawn:',e); addNote('Part of this chat can\u2019t be shown.',true);
   } }); } finally { _drawing=false; }
-  endReply(); syncAnswered(); if(_stick) scrollDown(true);
+  endReply(); syncAnswered();
+  getThread().querySelectorAll('.msg-row.user').forEach(row=>{ if(row._versions) drawVersions(row); });
+  if(_stick) scrollDown(true);
 }
 function setCurrent(cur){
   leaveReply(); const other=switchDraft(cur);
@@ -4309,7 +4340,6 @@ function setCurrent(cur){
   compactOrb(true);
   _stick=true;
   drawSaved(cur.messages);
-  if(!cur.reply) offerOtherVersion([...getThread().querySelectorAll('.msg-row.user')].pop());
   scrollDown(true);
   refreshContextMeter();
   if(cur.reply) joinReply(cur.reply); else if(other) goOnWaiting(cur.messages);
@@ -4451,13 +4481,13 @@ function setBootReady(ready){
 // path under Installed, "qwen4:35b-a3b" beside it. And by two sizes, 21.6 GB here and 20.1 GB there,
 // because one screen divided by 1000s and the next by 1024s. Whatever a person reads now goes
 // through modelTitle() and fmtSize(); the exact tag is the tooltip.
-const _MODEL_WORDS={deepseek:'DeepSeek',gpt:'GPT',oss:'OSS',glm:'GLM',vl:'VL',ocr:'OCR',moe:'MoE',qwq:'QwQ',
-  smollm:'SmolLM',smollm2:'SmolLM2',smollm3:'SmolLM3',minicpm:'MiniCPM',codellama:'Code Llama',llava:'LLaVA',
-  olmo:'OLMo',olmo2:'OLMo 2',starcoder:'StarCoder',starcoder2:'StarCoder2',exaone:'EXAONE',tinyllama:'TinyLlama',
+const _MODEL_WORDS={deepseek:'DeepSeek',gpt:'GPT',oss:'OSS',glm:'GLM',lfm:'LFM',bge:'BGE',vl:'VL',ocr:'OCR',moe:'MoE',qwq:'QwQ',
+  smollm:'SmolLM',minicpm:'MiniCPM',codellama:'Code Llama',llava:'LLaVA',olmo:'OLMo',starcoder:'StarCoder',
+  exaone:'EXAONE',tinyllama:'TinyLlama',
   // Every model offered for chat is tuned to follow instructions; Google spells that "-it".
   it:'',latest:'',gguf:'',i1:''};
 // Families written with a space before the version ("Gemma 3"), unlike "Qwen3".
-const _MODEL_SPACED=/^(gemma|llama|mistral|mixtral|ministral|magistral|devstral|codestral|phi|granite|falcon|command|hermes|dolphin|small|nemotron|yi)(\d.*)$/i;
+const _MODEL_SPACED=/^(gemma|llama|mistral|mixtral|ministral|magistral|devstral|codestral|phi|granite|falcon|command|hermes|dolphin|small|nemotron|yi|glm|olmo|exaone)(\d.*)$/i;
 const _MODEL_BUILD=/(?:^|[-_.:])((?:ud-)?(?:i?q\d+(?:_[a-z0-9]+)*|(?:bf|fp?)(?:16|32)|mxfp\d\w*|int[48]|[48]bit))$/i;
 function _modelWord(word){
   const low=word.toLowerCase();
@@ -4466,6 +4496,9 @@ function _modelWord(word){
   if(/^\d+x\d+b$/i.test(word)) return word.slice(0,-1).toLowerCase()+'B';
   const spaced=_MODEL_SPACED.exec(word);
   if(spaced) return _modelWord(spaced[1])+' '+spaced[2];
+  // "lfm2.5" and "smollm3" are LFM2.5 and SmolLM3, with the version right behind the name.
+  const versioned=/^([a-z]+)(\d.*)$/i.exec(word), family=versioned&&_MODEL_WORDS[versioned[1].toLowerCase()];
+  if(family) return family+versioned[2];
   return /[A-Z]/.test(word)||!word?word:word[0].toUpperCase()+word.slice(1);
 }
 function _modelWords(text){ return text.split(/[-_\s]+/).map(_modelWord).filter(Boolean).join(' ').replace(/\bGPT OSS\b/,'GPT-OSS'); }
@@ -4666,10 +4699,13 @@ async function catchUp(){
   try{ b=await api(forChat('/api/bootstrap')); requireCurrent(b); }catch(e){ return; }
   if(state.busy||state.creatingChat||!Array.isArray(b.chats)) return;
   const day=new Date().toDateString(), same=JSON.stringify([b.chats,b.projects])===JSON.stringify([state.chats,state.projects]);
-  if(same&&day===_listDay) return;   // drawing it again could swallow the click that brought them back
-  const turns=list=>(list.find(c=>c.id===state.currentId)||{}).turns, before=turns(state.chats);
+  // A message that was sent, asked again or taken back elsewhere, or another version of it: the last
+  // question here isn't the last one there.
+  const last=list=>[...list].pop(), row=last(getThread().querySelectorAll('.msg-row.user')), asked=last(b.current.messages.filter(m=>m.role==='user'));
+  const changed=b.current.id===state.currentId&&(b.current.reply||!row!==!asked||row&&row._id&&row._id!==asked.id);
+  if(same&&!changed&&day===_listDay) return;   // drawing it again could swallow the click that brought them back
   state.chats=b.chats; state.projects=b.projects||[];
-  if(b.current.id===state.currentId&&(b.current.reply||turns(state.chats)!==before)) setCurrent(b.current);
+  if(changed) setCurrent(b.current);
   setConversationTitle(currentTitle()); renderSessions();
 }
 window.addEventListener('focus',()=>setTimeout(catchUp,300));
@@ -5747,7 +5783,6 @@ async function send(text,presentation={}){
   }
   const shown=shownChat();
   if(log.querySelector('.j-empty')) clearLog();
-  offerOtherVersion(null);
   const optimistic=addUser(text,presentation);
   // The first message gives a chat its id. What is typed from here on is filed under it: under
   // "new" it came back in the next new chat.

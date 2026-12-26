@@ -73,6 +73,7 @@ from . import (
     steps,
     storage,
     tuning,
+    versions,
     web,
     when,
 )
@@ -187,10 +188,10 @@ ROUTINE_PATIENCE = 2 * 3600.0
 
 # What a message gets that waited for a reply, in a chat that was left.
 NOT_ANSWERED = "The reply before this message was stopped or didn't work."
-# What Edit and Regenerate get for a message the page still shows and the chat no longer has.
+# What Edit, Regenerate and the arrows between versions get for a message that the page still shows
+# and the chat no longer has. The page draws the chat again and says this under it.
 NOT_IN_CHAT = (
-    "This message is no longer in the saved chat, so it can't be sent again. "
-    "Write a new message instead."
+    "This chat was changed in another window. This is how it looks now, so try again here."
 )
 
 # Said under a reply that is on the screen and in no file.
@@ -2076,7 +2077,9 @@ class Gateway:
         rest = json.dumps([*setup, messages], default=str)
         return sessions.said(messages), rest
 
-    def _save_current(self, chat: _Chat | None = None, *, allow_empty: bool = False) -> None:
+    def _save_current(
+        self, chat: _Chat | None = None, *, allow_empty: bool = False, touch: bool = True
+    ) -> None:
         """Store a chat if anything in it has changed; the open one when none is named.
 
         Every switch and every refresh of the list comes through here. Writing it each time gave
@@ -2097,7 +2100,7 @@ class Gateway:
                 return
             session["messages"] = messages
             self._note_folder(chat)
-            sessions.save(session, touch=mark[0] != chat.saved_mark[0])
+            sessions.save(session, touch=touch and mark[0] != chat.saved_mark[0])
             if session["messages"] is not messages:
                 _load(engine, session["messages"])  # somebody else added to it
             chat.saved_mark = self._chat_mark(chat)
@@ -2557,8 +2560,8 @@ class Gateway:
                     attachments = _attachments(text, uploads)
                     if m.get("_id"):
                         shown["id"] = m["_id"]
-                    if m.get("_replaced"):
-                        shown["replaced"] = True
+                    if places := versions.places(m, _display_user_content):
+                        shown["versions"] = places
                     if attachments:
                         shown["attachments"] = attachments
                     if summarised is not None and visible_users.index(i) == summarised:
@@ -2850,7 +2853,6 @@ class Gateway:
                 "id": reply.id,
                 "age": int(reply.age * 1000),
                 "events": reply.written,
-                "replaces": reply.replaces,
             }
         if chat.missing_folder and current["messages"]:
             current["messages"][-1].setdefault("notes", []).append(
@@ -5953,13 +5955,13 @@ class Gateway:
         engine.messages = before[:target]
         self._reply_in(chat, message, emit, replaces=(before, target))
 
-    def _settle_edit(self, engine, before: list[dict], target: int) -> bool:
+    def _settle_edit(self, engine, before: list[dict], target: int) -> dict | None:
         """What becomes of the messages that an edit or a regenerate took out of the chat.
 
         With a new answer there, they stay with the message that took their place, one click away
-        (swap_version) until the next message is sent. Stopped or failed before a word was
-        written, the edit is undone: a good reply was gone, with nothing in its place. Returns
-        whether the edit stays.
+        (see versions.py). Returns what the page has to draw for that. Stopped or failed before a
+        word was written, the edit is undone, and None is returned: a good reply was gone, with
+        nothing in its place.
         """
         messages, removed = engine.messages, before[target:]
         known = {m.get("_id") for m in before}
@@ -5970,17 +5972,16 @@ class Gateway:
         if at is not None and any(
             str(m.get("content") or "").strip() or m.get("tool_calls") for m in answer
         ):
-            messages[at]["_replaced"] = [
-                {k: v for k, v in m.items() if k != "_replaced"} for m in removed
-            ]
+            engine.messages = versions.keep(removed, messages, at)
             self._end_started_in(removed)
-            return True
+            new = engine.messages[at]
+            return {"id": new["_id"], "versions": versions.places(new, _display_user_content)}
         why = messages[-1].get("ending") if at is not None else None
         if why and why.get("how") == "failed" and removed[-1].get("ending"):
             # What is put back had failed as well. One line says why there is no reply, the newest.
             removed = [*removed[:-1], {**removed[-1], "ending": why}]
         engine.messages = messages[:at] + removed
-        return False
+        return None
 
     def _end_started_in(self, removed: list[dict]) -> None:
         """End what replies had started that are taken out of the chat. After Regenerate a second
@@ -5988,25 +5989,21 @@ class Gateway:
         said = "\n".join(str(m.get("content")) for m in removed if m.get("role") == "tool")
         self._end_beside(lambda job: job.id in said)
 
-    def swap_version(self, message_id: str, chat: _Chat | None = None) -> dict:
-        """Show what the last Edit or Regenerate replaced, and keep what replaced it instead."""
+    def show_version(self, message_id: str, version: int, chat: _Chat | None = None) -> dict:
+        """Go back to an earlier version of a message, or forward again, with all that followed."""
         chat = self._interrupt_turn(chat)
         if chat is None:
             return {"error": STILL_WORKING}
         try:
+            self._catch_up(chat)
             messages = chat.engine.messages
             target = _find_user_message(messages, -1, message_id) if message_id else None
-            other = messages[target].get("_replaced") if target is not None else None
-            if target is None or not other:
-                return {"error": "The other version is no longer in the saved chat."}
-            shown = [dict(m) for m in messages[target:]]
-            shown[0].pop("_replaced", None)
-            chat.engine.messages = [
-                *messages[:target],
-                {**other[0], "_replaced": shown},
-                *other[1:],
-            ]
-            self._save_current(chat)
+            chosen = None if target is None else versions.show(messages, target, version)
+            if chosen is None:
+                return {"error": NOT_IN_CHAT}
+            chat.engine.messages = chosen
+            # To look at another one is not to write in the chat.
+            self._save_current(chat, touch=False)
             return self.current_chat(chat)
         finally:
             chat.lock.release()
@@ -6020,7 +6017,7 @@ class Gateway:
             self._catch_up(chat)
             target = _find_user_message(chat.engine.messages, index, message_id)
             if target is None:
-                return {"error": "This message is no longer in the saved chat."}
+                return {"error": NOT_IN_CHAT}
             # Truncate everything from this user message onward
             self._end_started_in(chat.engine.messages[target:])
             chat.engine.messages = chat_before(chat.engine.messages, target)
@@ -6077,10 +6074,12 @@ class Gateway:
         finally:
             try:
                 self._end_reply(chat)
-                kept = replaces is None or self._settle_edit(chat.engine, *replaces)
-                if not kept and isinstance(emit, Reply):
+                kept = self._settle_edit(chat.engine, *replaces) if replaces else None
+                if replaces and not kept and isinstance(emit, Reply):
                     emit.outcome = {"undone": True}
                 self._save_after_turn(lambda: self._save_current(chat), emit)
+                if kept:
+                    emit("versions", kept)
             except Exception:
                 # The lock is given back whatever happens: without that, every message was refused
                 # as "still working on the previous message" until the app was started again.
@@ -6314,9 +6313,6 @@ class Gateway:
         of the reply.
         """
         engine = chat.engine
-        # Going on from this version is the choice between the two (see _settle_edit).
-        for earlier in engine.messages:
-            earlier.pop("_replaced", None)
         if isinstance(emit, Reply):
             emit.begin(_last_asked(engine.messages))
         record = _ReplyRecord(engine)
@@ -7117,9 +7113,9 @@ class _Handler(BaseHTTPRequestHandler):
         return data
 
     @staticmethod
-    def _index(body: dict) -> int:
-        """Which message is meant, for a client that doesn't know its id."""
-        index = body.get("index") or 0
+    def _index(body: dict, of: str = "index") -> int:
+        """Which message is meant, for a client that doesn't know its id, or which version."""
+        index = body.get(of) or 0
         if not isinstance(index, int):
             raise _Refused(400, UNREADABLE)
         return index
@@ -7374,9 +7370,10 @@ class _Handler(BaseHTTPRequestHandler):
             message = str(b.get("message", "")).strip()
             self._stream_chat_edit(index, message, chat, message_id, str(b.get("reply") or ""))
             return
-        if path == "/api/chat/swap":
+        if path == "/api/chat/version":
             b = self._body()
-            self._json(gw.swap_version(str(b.get("id") or ""), self._shown_chat(b)))
+            version = self._index(b, "version")
+            self._json(gw.show_version(str(b.get("id") or ""), version, self._shown_chat(b)))
             return
         if path == "/api/chat/delete-msg":
             b = self._body()
@@ -7768,7 +7765,7 @@ class _Handler(BaseHTTPRequestHandler):
             chat.lock.release()
             self._refuse_message(why)
             return
-        reply = Reply(chat.id, message, name, replaces=True)
+        reply = Reply(chat.id, message, name)
         gw._write_reply(
             reply, lambda emit: gw.edit_and_resend(index, message, emit, message_id, chat)
         )
