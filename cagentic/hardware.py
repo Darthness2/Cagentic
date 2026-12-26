@@ -327,14 +327,14 @@ def _wait_for_the_card() -> None:
 # -------------------------------------------------------------------- fit --
 
 # Kinds of model (GGUF architectures, without punctuation) that use a part of themselves at a time.
-# Those whose name ends in "moe" say so.
+# Those whose name ends in "moe" say so, with a number or without.
 _MIXTURES = frozenset(
     {
         *("qwen3next", "qwen4exp", "gptoss", "llama4", "dbrx", "grok", "arctic", "jamba", "olmoe"),
         *("deepseek2", "deepseek32", "deepseek4", "deepseek41", "glmdsa", "glm5next", "ergo"),
         *("inkling2", "inkling2loop", "nemochonk", "mistral4", "mistral5", "mimo2"),
         *("minimaxm2", "minimaxm3"),
-        *("hyv3", "hyv4", "hyv4flash", "hunyuanmoe", "laguna", "flint", "step35", "bailingmoe3"),
+        *("hyv3", "hyv4", "hyv4flash", "hunyuanmoe", "laguna", "flint", "step35"),
         *("kimik2", "kimik3", "kimilinear", "dots1", "cogvlmmoe"),
     }
 )
@@ -373,7 +373,7 @@ def _kind(architecture: str) -> str:
 def is_mixture(name: str, architecture: str) -> bool:
     """Whether this is a mixture of experts, which uses a small part of itself at a time."""
     kind = _kind(architecture)
-    return kind in _MIXTURES or kind.endswith("moe") or bool(_EXPERTS.search(name))
+    return kind in _MIXTURES or bool(re.search(r"moe\d*$", kind) or _EXPERTS.search(name))
 
 
 def at_work(size: float, *, name: str = "", architecture: str = "", **_: Any) -> float:

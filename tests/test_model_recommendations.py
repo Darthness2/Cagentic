@@ -240,7 +240,8 @@ QWEN35 = {"name": "qwen3.5:9b", "architecture": "qwen35"}
 LLAMA = {"name": "bartowski/Llama-3.3-70B-Instruct-GGUF", "architecture": "llama"}
 GPT_OSS = {"name": "gpt-oss:20b", "architecture": "gptoss"}
 DEEPSEEK = {"name": "unsloth/DeepSeek-V4.1-Flash-GGUF", "architecture": "deepseek41"}
-KINDS = (QWEN4, GEMMA_31B, QWEN3, QWEN35, LLAMA, GPT_OSS, DEEPSEEK, {})
+LING = {"name": "inclusionAI/Ling-mini-2.0-GGUF", "architecture": "bailingmoe2"}
+KINDS = (QWEN4, GEMMA_31B, QWEN3, QWEN35, LLAMA, GPT_OSS, DEEPSEEK, LING, {})
 
 
 def _gb(size: float) -> int:
@@ -263,6 +264,8 @@ def _gb(size: float) -> int:
         ("owner", LLAMA, 42.5, "slow"),
         ("owner", LLAMA, 75, "no"),
         ("owner", GPT_OSS, 13.8, "good"),
+        # The number behind "moe" says which of them it is, and only the kind tells here.
+        ("owner", LING, 17.3, "good"),
         ("gaming", QWEN35, 6.6, "good"),
         ("gaming", QWEN3, 9.3, "slow"),
         ("gaming", GPT_OSS, 13.8, "good"),
