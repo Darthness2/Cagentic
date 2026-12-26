@@ -2947,7 +2947,7 @@ function takeEvent(ev){
   // What was there before this page was is put together at once, as a saved chat is.
   const old=ev.n<=live.old;
   live.seen=ev.n||live.seen;
-  _drawing=old; _eventAt=live.began+(ev.at||0);
+  _drawing=old; _eventAt=Math.min(Date.now(),live.began+(ev.at||0));   // `began` is a moment late, by what the answer took to get here
   // One event that can't be drawn must not cost the rest of the reply.
   try{ handle(ev); }catch(e){ console.error('Part of the reply could not be drawn:',e); }
   _drawing=false; _eventAt=0;
