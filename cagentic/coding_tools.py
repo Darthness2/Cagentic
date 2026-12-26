@@ -870,7 +870,9 @@ def t_brief(args: dict, ctx: ToolContext) -> str:
     state = getattr(ctx, "state", None)
     if state is None:
         return "ERROR: state not available"
-    op = args.get("op", "set")
+    # Without a text there is nothing to keep, so it is asked for. That call, and any op it didn't
+    # know ("read"), used to put an empty note in the place of the one that was wanted.
+    op = args.get("op") or ("get" if args.get("content") is None else "set")
     name = args["name"]
     if op == "get":
         return state.briefs.get(name, f"(no brief named '{name}')")
@@ -882,6 +884,8 @@ def t_brief(args: dict, ctx: ToolContext) -> str:
         state.briefs.pop(name, None)
         state.update(briefs=dict(state.briefs))
         return f"OK: deleted brief '{name}'"
+    if op != "set":
+        return f"ERROR: unknown op '{op}' (use set, get, list or delete)"
     text = args.get("content") or ""
     state.briefs[name] = text
     state.update(briefs=dict(state.briefs))

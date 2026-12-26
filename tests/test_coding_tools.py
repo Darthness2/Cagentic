@@ -351,6 +351,8 @@ def test_task_graph_crud_via_tools(ctx):
 def test_brief_set_get_delete(ctx):
     assert t_brief({"name": "s", "content": "hello"}, ctx).startswith("OK")
     assert t_brief({"op": "get", "name": "s"}, ctx) == "hello"
+    assert "unknown op" in t_brief({"op": "read", "name": "s"}, ctx)
+    assert t_brief({"name": "s"}, ctx) == "hello", "asking for it emptied it"
     assert t_brief({"op": "delete", "name": "s"}, ctx).startswith("OK")
     assert "(no brief" in t_brief({"op": "get", "name": "s"}, ctx)
 
