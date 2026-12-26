@@ -952,6 +952,9 @@ def test_a_model_that_couldnt_be_loaded_comes_with_the_step_that_helps(
         raise error
 
     monkeypatch.setattr(ollama, "load", load)
+    # This Ollama goes on listing the model that isn't installed. On a busy machine a list that was
+    # asked for after the load came before the click below, and took "isn't installed" away with it.
+    monkeypatch.setattr(gw.model_memory, "are_here", lambda *_a: None)
     pg.evaluate("m => loadModel(m)", QWEN)
     notice = pg.locator("#appToast.show")
     said = str(error).replace(f'"{QWEN}"', "Qwen3 0.6B")  # by the name it has everywhere
