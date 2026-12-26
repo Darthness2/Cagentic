@@ -24,6 +24,7 @@ from typing import Any, Callable, Generator, Iterator, Literal, NamedTuple
 from . import (
     hang_up,
     hooks,
+    known_folders,
     learn,
     mcp_config,
     permissions,
@@ -33,6 +34,7 @@ from . import (
     tuning,
     ui,
     versions,
+    when,
     written_calls,
 )
 from .background import BackgroundExecutor
@@ -1149,6 +1151,7 @@ def _not_available(groups: set[str], chosen: set[str], window: int, user_name: s
 def _today() -> str:
     """The date for the prompt. Never the time: the prompt would differ in every request, and a
     local model would read all of it again, tool definitions included, for each message."""
+    when.follow_the_zone()
     now = time.localtime()
     return f"{time.strftime('%A, %B', now)} {now.tm_mday}, {time.strftime('%Y (%Y-%m-%d)', now)}"
 
@@ -1229,7 +1232,7 @@ Environment:
 - Computer:       {shell_description(config, "run_bash" in named)}
 - User home dir:  {state.home}
 - Working dir:    {state.workspace}
-- The model behind you is {parse_model(model)[1]}.
+{known_folders.for_the_prompt()}- The model behind you is {parse_model(model)[1]}.
 """
     if named and not state.tools_enabled:
         # Without definitions of their own, so this is all that such a model hears about them.
@@ -1310,7 +1313,7 @@ Environment:
 - Computer:       {shell_description(config, "shell" in groups)}
 - User home dir:  {home}
 - Working dir:    {workspace}
-{f"- The model behind you is {model_name}." + chr(10) if model_name else ""}{chatting}- Address them as "{user_name}" (or "you" — both fine). Use their name lightly,
+{known_folders.for_the_prompt()}{f"- The model behind you is {model_name}." + chr(10) if model_name else ""}{chatting}- Address them as "{user_name}" (or "you" — both fine). Use their name lightly,
   the way a person would — not in every sentence.{here}
 
 Tone & style:
@@ -1413,8 +1416,7 @@ def _resolve_mention(
         p = home / expanded[2:]
     else:
         p = Path(_os.path.expanduser(expanded))
-    if not p.is_absolute():
-        p = workspace / p
+    p = known_folders.really(p if p.is_absolute() else workspace / p, workspace)
     # "Look at @notes.txt." The last dot ends the sentence, and the file was left out for it.
     for file in (p.with_name(p.name.rstrip(".")) if p.name.rstrip(".") else p, p):
         if file.is_file():

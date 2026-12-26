@@ -6,6 +6,7 @@ that a reply wrote, and asks for them here, because a page can't start a program
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -46,8 +47,39 @@ def show_in_folder(path: Path) -> None:
         _start(path.parent)
 
 
+# What a text editor can show when no program is meant for it. The same kinds as in OPENS.
+_TEXT = frozenset(".txt .md .log .csv .tsv .json .xml .yaml .yml .toml .ics".split())
+_NO_PROGRAM = 1155  # Windows' ERROR_NO_ASSOCIATION
+
+
 def _start(path: Path) -> None:
+    """Raises OSError when nothing on this computer opens it."""
     if sys.platform == "win32":
-        os.startfile(str(path))  # type: ignore[attr-defined]
+        try:
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        except OSError as exc:
+            if getattr(exc, "winerror", 0) != _NO_PROGRAM:
+                raise
+            # A fresh Windows has no program for .md, .yaml or .docx. A double click there asks
+            # which one it should be, and so does this.
+            windows = os.environ.get("SystemRoot", r"C:\Windows")
+            subprocess.Popen([os.path.join(windows, "System32", "OpenWith.exe"), str(path)])
+    elif sys.platform == "darwin":
+        try:
+            _hand_over(["open", str(path)])
+        except OSError:
+            if path.suffix.lower() not in _TEXT:
+                raise
+            _hand_over(["open", "-t", str(path)])  # in the text editor
     else:
-        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
+        _hand_over(["xdg-open", str(path)])
+
+
+def _hand_over(command: list[str]) -> None:
+    """Both of them say a moment later that there is no program for a file, and nobody read it: a
+    click on "Open" did nothing at all."""
+    quiet = subprocess.DEVNULL
+    asked = subprocess.Popen(command, stdin=quiet, stdout=quiet, stderr=quiet)
+    with contextlib.suppress(subprocess.TimeoutExpired):  # one that stays with the program it began
+        if code := asked.wait(3):
+            raise OSError(f"{command[0]} ended with {code}")

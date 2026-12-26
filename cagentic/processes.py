@@ -21,14 +21,16 @@ import contextlib
 import glob
 import locale
 import logging
+import math
 import os
 import re
 import signal
+import string
 import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import IO, Any, Callable
 
 _log = logging.getLogger(__name__)
@@ -39,6 +41,10 @@ KEEP_BYTES = 1_000_000
 
 # How long to wait for output that is still arriving once the command itself is done.
 _GRACE = 2.0
+# Seconds between two looks at whether a command only waits for a window to be closed.
+LOOK_FOR_A_WINDOW = 5.0
+# Who waits looks at the clock ten times a second. More than this between two looks: it slept.
+SLEPT = 30.0
 
 NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -50,6 +56,23 @@ _ESCAPES = re.compile(
 
 def timed_out(seconds: float) -> str:
     return f"timed out after {seconds:g} second{'' if seconds == 1 else 's'}"
+
+
+class Patience:
+    """What is left of *seconds*, each time it is asked, without the time the computer slept.
+
+    On Windows the clock goes on then. A build that was running when the lid was closed was ended
+    in the middle as soon as it was opened: "timed out after 600 seconds".
+    """
+
+    def __init__(self, seconds: float) -> None:
+        self._left, self._looked = seconds, time.monotonic()
+
+    def left(self) -> float:
+        before, self._looked = self._looked, time.monotonic()
+        if self._looked - before < SLEPT:
+            self._left -= self._looked - before
+        return self._left
 
 
 class Stopped(Exception):
@@ -188,11 +211,41 @@ def program(name: str) -> str | None:
     Never in the folder we stand in. Windows looks there first, and for the terminal app that is
     the project: a git.exe inside a cloned repository would have run on the first git_status.
     """
+    if os.name == "nt" and "." not in name:
+        name += ".exe"
     for place in path_of_a_new_terminal().split(os.pathsep):
-        found = os.path.join(place, f"{name}.exe" if os.name == "nt" else name)
+        found = os.path.join(place, name)
         if os.path.isabs(place) and os.path.isfile(found) and os.access(found, os.X_OK):
             return found
     return None
+
+
+def _on_the_network(letter: str) -> str:
+    """The shared folder a drive letter of Windows stands for, or ""."""
+    import ctypes
+
+    name, size = ctypes.create_unicode_buffer(1024), ctypes.c_ulong(1024)
+    try:
+        network = ctypes.WinDLL("mpr")  # type: ignore[attr-defined]
+        failed = network.WNetGetConnectionW(f"{letter}:", name, ctypes.byref(size))
+    except (AttributeError, OSError):
+        return ""
+    return "" if failed else name.value
+
+
+def by_its_letter(folder: str) -> str:
+    r"""A folder on the network by its drive letter, if it has one.
+
+    ``Path.resolve()`` makes ``\\nas\papers\Taxes`` of ``Z:\Taxes``, and cmd.exe can't work in a folder
+    with a name like that: it says so and runs the command in C:\Windows.
+    """
+    if folder.startswith("\\\\"):
+        for letter in string.ascii_uppercase:
+            shared = _on_the_network(letter)
+            if shared and PureWindowsPath(folder).is_relative_to(shared):
+                inside = PureWindowsPath(folder).relative_to(shared)
+                return str(PureWindowsPath(f"{letter}:\\", inside))
+    return folder
 
 
 def child_environment() -> dict[str, str]:
@@ -257,6 +310,168 @@ def _born_on_windows(pid: int) -> str:
     return f"{times[0].dwHighDateTime}.{times[0].dwLowDateTime}"
 
 
+# Programs that do little but wait for the one they started.
+_ONLY_WAIT = frozenset("cmd.exe bash.exe sh.exe conhost.exe openconsole.exe py.exe".split())
+_POWERSHELL = frozenset({"powershell.exe", "pwsh.exe"})
+
+
+def _with_a_window() -> dict[int, bool]:
+    """The programs that show a window on this Windows computer, and whether it is more than a
+    question: a message box, or "which file?"."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32")  # type: ignore[attr-defined]
+    found: dict[int, bool] = {}
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+
+    def look(window: int, _: int) -> bool:
+        if user32.IsWindowVisible(window):
+            pid, kind = wintypes.DWORD(), ctypes.create_unicode_buffer(64)
+            user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+            user32.GetClassNameW(window, kind, 64)
+            found[pid.value] = found.get(pid.value, False) or kind.value != "#32770"
+        return True
+
+    called = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)  # type: ignore[attr-defined]
+    user32.EnumWindows(called(look), 0)
+    return found
+
+
+class _Family:
+    """Every program that came out of a command on Windows, also those without a parent.
+
+    `taskkill /T` goes from parent to child. In Git Bash a program takes the place of the shell that
+    started it, and that shell is gone: nothing leads from the command to its dev server. A job
+    object holds them all, whoever started them, and lets them run on when it is closed.
+    """
+
+    def __init__(self, proc: subprocess.Popen) -> None:
+        self._lock = threading.Lock()
+        self._job: Any = None
+        self._kernel32: Any = None
+        if sys.platform != "win32":
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        self._kernel32 = kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+        ]  # fmt: skip
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        ]  # fmt: skip
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ]  # fmt: skip
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._job = kernel32.CreateJobObjectW(None, None)
+
+        class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            _fields_ = [
+                ("times", ctypes.c_int64 * 2),
+                ("flags", wintypes.DWORD),
+                ("working_set", ctypes.c_size_t * 2),
+                ("processes", wintypes.DWORD),
+                ("affinity", ctypes.c_size_t),
+                ("classes", wintypes.DWORD * 2),
+                ("io", ctypes.c_uint64 * 6),
+                ("memory", ctypes.c_size_t * 4),
+            ]
+
+        # A build tool that starts its helper outside of every job would be told "access denied".
+        limits = Limits(flags=0x800)  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        kernel32.SetInformationJobObject(self._job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+        if not kernel32.AssignProcessToJobObject(self._job, int(getattr(proc, "_handle"))):
+            _log.info("no job for a command (Windows error %s)", ctypes.get_last_error())
+            self.close()
+
+    def running(self) -> list[int]:
+        """The command-line programs among them that haven't ended. The others have a window, like
+        the person's browser, which a server opened for its sign-in."""
+        return [pid for pid in self._pids() if self._program(pid)[1]]
+
+    def window(self) -> str:
+        """The program with a window that the command goes on for, if there is nothing else it does.
+
+        cmd.exe and Git Bash wait until the window is closed. "Open it in Notepad" held the chat for
+        two minutes, and then the time-out ended Notepad, with whatever had been typed into it. So
+        did a game written in Python that somebody was playing. An installer that works silently has
+        no window, a server that opened the browser is a program of its own, and a script that asks
+        something in a message box is there for the answer: these are waited for.
+        """
+        shown: dict[int, bool] | None = None
+        by_kind: dict[bool, set[str]] = {True: set(), False: set()}
+        others = set()
+        for pid in self._pids():
+            path, in_the_console = self._program(pid)
+            shown = _with_a_window() if shown is None else shown
+            name = PureWindowsPath(path).name.lower()
+            if name and pid in shown and (shown[pid] or not in_the_console):
+                by_kind[in_the_console].add(name)
+            elif in_the_console and (name not in _ONLY_WAIT or pid in shown):
+                others.add(name)
+        if others & _POWERSHELL and not by_kind[True]:
+            return ""  # It never waits for the other kind, so it is busy itself.
+        found = by_kind[True] | by_kind[False]
+        # In a virtual environment, python.exe only starts the python.exe that has the window.
+        return min(found) if found and others - _POWERSHELL <= found else ""
+
+    def _pids(self) -> list[int]:
+        import ctypes
+        from ctypes import wintypes
+
+        class Ids(ctypes.Structure):
+            _fields_ = [
+                ("assigned", wintypes.DWORD),
+                ("listed", wintypes.DWORD),
+                ("ids", ctypes.c_size_t * 1024),
+            ]
+
+        found = Ids()
+        with self._lock:
+            if self._job is None:
+                return []
+            # Fails when there are more than fit, with those that do.
+            self._kernel32.QueryInformationJobObject(
+                self._job, 3, ctypes.byref(found), ctypes.sizeof(found), None
+            )
+            return list(found.ids[: found.listed])
+
+    def _program(self, pid: int) -> tuple[str, bool]:
+        """Its file, and whether that is a command-line program."""
+        import ctypes
+        from ctypes import wintypes
+
+        process = self._kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+        if not process:
+            return "", False
+        path, length = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
+        try:
+            self._kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(length))
+        finally:
+            self._kernel32.CloseHandle(process)
+        try:
+            with open(path.value, "rb") as program:
+                program.seek(0x3C)  # where an .exe says which kind it is
+                program.seek(int.from_bytes(program.read(4), "little") + 0x5C)
+                return path.value, program.read(2) == b"\x03\x00"
+        except (OSError, ValueError):
+            return path.value, False
+
+    def close(self) -> None:
+        with self._lock:
+            job, self._job = self._job, None
+            if job:
+                self._kernel32.CloseHandle(job)
+
+
 def end_left_behind(pid: int, started: str) -> None:
     """End a command, and everything it started, that ran on when Cagentic was killed. *started* is
     what `born` said of it."""
@@ -306,6 +521,11 @@ def _end_tree(pid: int, look: Callable[[], Any]) -> None:
             pass  # all gone
 
 
+class Ended(subprocess.CompletedProcess):
+    # The program with a window that the command goes on for, and that nobody waits for any more.
+    window = ""
+
+
 class Command:
     """One running command."""
 
@@ -319,16 +539,23 @@ class Command:
         env: "dict[str, str] | None" = None,
     ) -> None:
         self.args = args
+        folder = by_its_letter(str(cwd)) if os.name == "nt" else str(cwd)
+        if folder.startswith("\\\\") and (shell or str(args).startswith("cmd ")):
+            raise OSError(
+                f"cmd.exe can't work in {folder}, a folder on the network without a drive letter. "
+                "Use the powershell tool, or ask the user to connect the folder as a drive"
+            )
         self.proc = subprocess.Popen(
             args,
             shell=shell,
-            cwd=str(cwd),
+            cwd=folder,
             env=child_environment() if env is None else env,
             stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             **own_group(),
         )
+        self._family = _Family(self.proc)
         self._out, self._err = Capture(), Capture()
         self._readers = [
             self._thread(self._read, self.proc.stdout, self._out),
@@ -367,31 +594,49 @@ class Command:
 
     def kill(self) -> None:
         kill_tree(self.proc)
+        for pid in self._family.running():
+            _end_tree(pid, lambda: None)
 
     def wait(
-        self, timeout: float, stop: "Callable[[], bool] | None" = None
-    ) -> subprocess.CompletedProcess:
+        self,
+        timeout: float,
+        stop: "Callable[[], bool] | None" = None,
+        *,
+        leave_windows: bool = False,
+    ) -> "Ended":
         """Until it ends. Raises TimeoutExpired or Stopped, with what it printed, once it
-        and everything it started have been ended."""
-        deadline = time.monotonic() + timeout
-        ended = ""
+        and everything it started have been ended.
+
+        With `leave_windows`, one that only waits for a window to be closed (on Windows) counts as
+        done, and goes on.
+        """
+        patience = Patience(timeout)
+        ended = window = ""
+        look = math.inf
+        if leave_windows and sys.platform == "win32":
+            look = time.monotonic() + LOOK_FOR_A_WINDOW
         try:
-            while self.proc.poll() is None and not ended:
-                left = deadline - time.monotonic()
+            while self.proc.poll() is None and not (ended or window):
+                left = patience.left()
                 if stop is not None and stop():
                     ended = "stopped"
                 elif left <= 0:
                     ended = "timed out"
+                elif look <= time.monotonic():
+                    window = self._family.window()
+                    look = time.monotonic() + LOOK_FOR_A_WINDOW
                 else:
                     try:
                         self.proc.wait(min(left, 0.1))
                     except subprocess.TimeoutExpired:
                         pass
+            if ended:
+                self.kill()
         except BaseException:  # Ctrl-C at the terminal
             self.kill()
             raise
-        if ended:
-            self.kill()
+        finally:
+            self._family.close()
         settled = time.monotonic() + _GRACE
         for reader in self._readers:
             # Still open means something it started is keeping it open; let that be.
@@ -401,7 +646,9 @@ class Command:
             raise Stopped(out, err)
         if ended:
             raise subprocess.TimeoutExpired(self.args, timeout, output=out, stderr=err)
-        return subprocess.CompletedProcess(self.args, self.proc.returncode, out, err)
+        done = Ended(self.args, 0 if window else self.proc.returncode, out, err)
+        done.window = window
+        return done
 
 
 def hide_consoles() -> None:

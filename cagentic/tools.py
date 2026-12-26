@@ -7,6 +7,8 @@ fed back to the model as the tool's output.
 from __future__ import annotations
 
 import base64
+import contextlib
+import errno
 import functools
 import itertools
 import json
@@ -30,6 +32,7 @@ from . import diff as _diff
 from . import documents as _documents
 from . import inbox as _inbox
 from . import integrations as _integrations
+from . import known_folders, text_files, ui, web_text, when
 from . import notes as _notes
 from . import personal_os as _personal_os
 from . import proactive as _proactive
@@ -37,7 +40,6 @@ from . import reminders as _reminders
 from . import routines as _routines
 from . import search as _search
 from . import tasks as _task_store
-from . import text_files, ui, web_text, when
 from . import web as _web
 from .config import config_dir, config_path
 from .fmt import fmt_bytes
@@ -156,12 +158,24 @@ def _contain(p: Path, root: Path) -> Path:
     return target_real
 
 
+def _from_git_bash(path: str) -> str:
+    """``/c/Users/Ada`` as Windows writes it.
+
+    That is what `pwd` and `ls` say in Git Bash, and a model takes it from there to the file tools:
+    "path escapes workspace: C:\\c\\Users\\Ada".
+    """
+    drive = re.match(r"/(?:mnt/|cygdrive/)?([A-Za-z])(?=/|$)", path)
+    if not drive or os.path.isdir(drive[0]):
+        return path
+    return f"{drive[1].upper()}:/{path[drive.end() + 1 :]}"
+
+
 def _resolve(path: str, root: Path) -> Path:
     expanded = os.path.expanduser(os.path.expandvars(path))
-    p = Path(expanded)
+    p = Path(_from_git_bash(expanded) if _WINDOWS else expanded)
     if not p.is_absolute():
         p = root / p
-    return p
+    return known_folders.really(p, root)
 
 
 def _resolve_contained(path: str, root: Path) -> Path:
@@ -312,8 +326,24 @@ def _find_file(path: Any, root: Path) -> Path:
     raise ToolError(_not_found(path, p, root))
 
 
+_ALLOWED_IN = (
+    "The user can allow it in System Settings > Privacy & Security > {}, for Cagentic or for the "
+    "terminal it runs in."
+)
+
+
 def _blocked(path: str, exc: OSError) -> str:
     """Why the system refused, in words that say what to do about it."""
+    with contextlib.suppress(OSError, TypeError, ValueError):
+        if text_files.elsewhere(os.stat(exc.filename)):
+            return (
+                f"{path} is only online (OneDrive or iCloud) and could not be downloaded now. Ask "
+                "the person to check the internet connection, and that OneDrive or iCloud is on."
+            )
+    if sys.platform == "darwin" and exc.errno == errno.EPERM:
+        # Not "access denied" (EACCES), which is about whose file it is. This is the answer when
+        # the person said "Don't Allow" once: macOS never asks again.
+        return f"macOS keeps {path} back. {_ALLOWED_IN.format('Files and Folders')}"
     if isinstance(exc, PermissionError):
         # What Windows answers for a file that Word or Excel has open, as well as for one that
         # is read-only or somebody else's.
@@ -322,6 +352,24 @@ def _blocked(path: str, exc: OSError) -> str:
             "read-only, or belong to another user. Ask the person to check that."
         )
     return f"could not open {path}: {exc.strerror or exc}"
+
+
+def _not_saved(path: str, p: Path, exc: OSError) -> str:
+    """Why a file could not be written. Windows calls two things "not found" that are something
+    else, and a model then looked for a folder that was there all along."""
+    if _WINDOWS and isinstance(exc, FileNotFoundError):
+        if len(str(p)) > 259:
+            return (
+                f"{path} is too long for Windows: {len(str(p))} characters with all its folders, "
+                "and it takes 259. Use shorter names."
+            )
+        if p.parent.is_dir():
+            return (
+                f'Windows did not let {path} be saved. "Controlled folder access" may be on, in '
+                "Windows Security under Ransomware protection. Ask the person to allow Cagentic "
+                "there, or save it outside Documents, Desktop and Pictures."
+            )
+    return _blocked(path, exc)
 
 
 def _numbered(lines: list[str], first: int) -> tuple[str, int]:
@@ -396,6 +444,10 @@ def t_read_file(args: dict, ctx: ToolContext) -> str:
         else:
             lines = text_files.split_lines(text_files.load(p)[0])
     except _documents.DocumentError as exc:
+        # Open in Word or Excel, for instance: only the system's own refusal names the file.
+        why = exc.__cause__
+        if isinstance(why, OSError) and why.filename:
+            return f"ERROR: {_blocked(path, why)}"
         return f"ERROR: {exc}"
     except text_files.NotTextError:
         size = _size(p.stat().st_size)
@@ -1142,6 +1194,33 @@ def change_problem(name: str, args: dict, ctx: ToolContext) -> str:
     return ""
 
 
+def _for_windows_programs(change: Change) -> tuple[text_files.Encoding | None, str]:
+    """How to save a text that has just got its first letters beyond ASCII, and what to say of it.
+
+    Windows PowerShell, Excel and cmd.exe take UTF-8 for the computer's old code page unless they
+    are told. A "–" ends in a quotation mark then, so a script with one in it broke off with
+    "unexpected token", a folder was called "Åžubat" and Excel, where we send every table, showed
+    "MÃ¼ller". The first two read the mark that says UTF-8. A project's tables are for its programs,
+    which stumble over that mark.
+    """
+    kind, text, encoding = change.file.suffix.lower(), change.after, change.encoding
+    if encoding not in (None, text_files.UTF8) or not change.before.isascii() or text.isascii():
+        return encoding, ""
+    if kind in (".ps1", ".psm1", ".psd1") and not text.startswith("#!"):
+        return text_files.MARKED, ""
+    if kind == ".csv" and not any((folder / ".git").exists() for folder in change.file.parents):
+        return text_files.MARKED, (
+            "NOTE: It starts with a byte order mark, for Excel. In Python read it with "
+            "encoding='utf-8-sig'."
+        )
+    if kind in (".bat", ".cmd") and "65001" not in text:
+        return encoding, (
+            "NOTE: Opened with a double click it shows the wrong letters for some of its text. "
+            "The line `chcp 65001 >nul` at the top prevents that."
+        )
+    return encoding, ""
+
+
 def apply_change(name: str, args: dict, ctx: ToolContext) -> str:
     """The body of every tool that changes one text file."""
     try:
@@ -1155,12 +1234,14 @@ def apply_change(name: str, args: dict, ctx: ToolContext) -> str:
         return "ERROR: user denied edit"
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        recoded = _write_text_raw(p, after, change.encoding)
+        encoding, letters = _for_windows_programs(change)
+        recoded = _write_text_raw(p, after, encoding)
     except OSError as exc:
-        return f"ERROR: {_blocked(change.path, exc)}"
+        return f"ERROR: {_not_saved(change.path, p, exc)}"
     _record_edit(ctx, p, before, after, change.op, change.encoding)
     adds, dels = _diff.stats(before, after)
-    notes = "".join(f"\n{note}" for note in (change.note, recoded and f"NOTE: {recoded}") if note)
+    said = (change.note, recoded and f"NOTE: {recoded}", letters)
+    notes = "".join(f"\n{note}" for note in said if note)
     return f"OK: {change.done} +{adds} -{dels}{notes}" + _syntax_note(p, before, after)
 
 
@@ -1364,6 +1445,13 @@ def t_grep(args: dict, ctx: ToolContext) -> str:
         )
     if skipped.big:
         notes.append(f"[Not searched, too big: {', '.join(skipped.big[:5])}]")
+    if skipped.elsewhere:
+        names = ", ".join(skipped.elsewhere[:5])
+        more = len(skipped.elsewhere) - 5
+        notes.append(
+            f"[Not searched, because they are only online (OneDrive, iCloud): {names}"
+            f"{f' and {more:,} more' if more > 0 else ''}. read_file on one downloads it.]"
+        )
     return "\n".join([*(rows or ["(no matches)"]), *notes])
 
 
@@ -3221,8 +3309,14 @@ def windows_posix_shell() -> str | None:
     return None
 
 
-def _shell_run_invocation(cmd: str):
-    """Return (args, shell) for subprocess to execute `cmd` under a shell.
+# Git Bash takes the command line that starts it apart by rules of its own, in which "\\" is one
+# backslash: `sed 's/\\/\//g'` reached it broken. What it finds in a variable it takes as it is.
+_BASH_COMMAND = "CAGENTIC_COMMAND"
+_RUN_IT = f'eval "unset {_BASH_COMMAND}; ${_BASH_COMMAND}"'
+
+
+def _shell_run_invocation(cmd: str) -> "tuple[str | list[str], bool, dict[str, str]]":
+    """Return (args, shell, variables) for subprocess to execute `cmd` under a shell.
 
     On POSIX, shell=True uses /bin/sh. On Windows, shell=True uses cmd.exe,
     which rejects the Unix shell syntax the model often emits (&&, $VAR,
@@ -3238,9 +3332,102 @@ def _shell_run_invocation(cmd: str):
     if os.name == "nt":
         posix_shell = windows_posix_shell()
         if posix_shell:
-            return ([posix_shell, "-c", cmd], False)
-        return (_cmd_line(cmd), False)
-    return (cmd, True)
+            variables = {_BASH_COMMAND: cmd}
+            if _SLASH_OPTIONS.search(cmd) and not re.search(r"\s//[A-Za-z?]", cmd):
+                variables |= {"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"}
+            return [posix_shell, "-c", _RUN_IT], False, variables
+        return _cmd_line(cmd), False, {}
+    return cmd, True, {}
+
+
+# Programs of Windows whose options begin with a slash. Git Bash takes those for paths:
+# `taskkill /F /PID 12` arrived as "taskkill F:/ C:/Program Files/Git/PID 12", and failed. What says
+# "//F" has thought of that.
+_SLASH_OPTIONS = re.compile(
+    r"(?:^|[;&|(\n])\s*(?:attrib|chkdsk|cmd|dism|driverquery|explorer|findstr|getmac|gpresult|gpupdate"
+    r"|icacls|ipconfig|msiexec|net|netsh|powercfg|reg|regedit|robocopy|sc|schtasks|sfc|shutdown"
+    r"|systeminfo|takeown|taskkill|tasklist|tree|where|wmic|xcopy)(?:\.exe|\.com)?"
+    r"\s(?:[^;&|\n]*\s)?/[A-Za-z?]",
+    re.IGNORECASE,
+)
+# Two that don't end with 0 when all went well. The model read "FAIL", said it couldn't, or did it
+# again: Explorer opens the window and ends with 1, whatever happens, and Robocopy counts what it did.
+_EXPLORER = re.compile(r"(?:^|[;&|\n])\s*explorer(?:\.exe)?(?:\s[^;&|\n]*)?$", re.IGNORECASE)
+_ROBOCOPY = re.compile(r"(?:^|[;&|\n])\s*robocopy(?:\.exe)?\s(?:[^;&|\n]|>&)*$", re.IGNORECASE)
+
+# What models write for Windows, and what there is instead. wmic is gone since Windows 11 24H2.
+_START = "On Windows it is `start`, for example `start report.html`."
+_WINGET = (
+    "Windows has winget for programs, for example `winget install -e --id VideoLAN.VLC "
+    "--accept-package-agreements --accept-source-agreements`."
+)
+_INSTEAD = {
+    "wmic": "Windows 11 has no wmic any more. PowerShell answers the same questions, for example "
+    "`Get-CimInstance Win32_Battery`.",
+    "zip": "Windows has no `zip`. PowerShell does it: "
+    "`Compress-Archive -Path folder -DestinationPath folder.zip`.",
+    "sudo": "Windows has no `sudo`. What needs an administrator, the user has to run in a terminal "
+    'that they opened with "Run as administrator".',
+    **dict.fromkeys(("open", "xdg-open"), _START),
+    **dict.fromkeys(("apt", "apt-get", "brew"), _WINGET),
+}
+
+
+def python_here() -> str:
+    """The command that starts Python on this computer, "" when there is none.
+
+    Its installer leaves `python` off the PATH unless asked, and Windows has links of that name to
+    its own Store. So the `python script.py` that every model writes failed on a PC with Python.
+    """
+    from . import processes
+
+    if sys.platform == "darwin" and processes.program("python3") in (None, "/usr/bin/python3"):
+        # Apple's own opens a window that offers the developer tools, as long as they aren't there.
+        its = ("/Library/Developer/CommandLineTools", "/Applications/Xcode.app")
+        return "python3" if any(map(os.path.isdir, its)) else ""
+    if os.name != "nt":
+        return "python3"
+    found = processes.program("python")
+    folder = Path(found).parent if found else None
+    # The Store's own Python has its links there too, and beside them a folder with its name.
+    if folder and (folder.name != "WindowsApps" or any(folder.glob("PythonSoftwareFoundation*"))):
+        return "python"
+    return "py" if processes.program("py") else ""
+
+
+def _where_python_is() -> str:
+    here = python_here()
+    if here:
+        return f"Python is `{here}` here: `{here} script.py`, `{here} -m pip install name`."
+    return (
+        "Python isn't installed on this PC. Do it with PowerShell, or ask the user to install "
+        "Python from python.org."
+    )
+
+
+def end_on_windows(cmd: str, code: int, printed: str) -> tuple[int, list[str]]:
+    """The exit code to believe, and what a person who knows Windows would say about it."""
+    cmd = cmd.strip()
+    if os.name != "nt" or code == 0:
+        return code, []
+    if code == 1 and not printed.strip() and _EXPLORER.search(cmd):
+        return 0, ["NOTE: explorer ended with 1, as it always does. The window should be open."]
+    if 0 < code < 8 and _ROBOCOPY.search(cmd):
+        return 0, [f"NOTE: robocopy ended with {code}. Up to 7 it worked; from 8 on it didn't."]
+    if "about_Execution_Policies" in printed or "PSSecurityException" in printed:
+        return code, [
+            "NOTE: this PC is set to run no script files. This one can be allowed by itself: "
+            "`powershell -ExecutionPolicy Bypass -File script.ps1`."
+        ]
+    python = dict.fromkeys(("python", "python3", "pip", "pip3"), "")
+    for name, instead in {**_INSTEAD, **python}.items():
+        # The system's own sentence about it is in the language of the PC.
+        missing = f"{name}: command not found" in printed or re.search(
+            rf"['\"]{name}['\"]", printed
+        )
+        if missing and re.search(rf"(?:^|[;&|\n(])\s*{name}(?:\s|$)", cmd):
+            return code, [f"NOTE: {instead or _where_python_is()}"]
+    return code, []
 
 
 def _cmd_line(cmd: str) -> str:
@@ -3274,6 +3461,8 @@ def shell_description(config: object = None, commands: bool = True) -> str:
         return system
     if not windows:
         text = f"{system}. run_bash is sh."
+        if not python_here():
+            text += " There is no Python on this Mac."
     elif windows_posix_shell():
         text = "Windows. run_bash is Git Bash: Unix commands, paths like /c/Users."
     else:
@@ -3283,8 +3472,12 @@ def shell_description(config: object = None, commands: bool = True) -> str:
         )
     if windows:
         text += " Every command starts in the working dir, so write `cd folder && ...`."
+        python = python_here()
+        text += f" Python is `{python}`." if python else " There is no Python on this PC."
     if sandbox.unconfined(config):
         text += " Commands are not sandboxed here, and always have the network."
+    elif windows:
+        text += " Commands write only in the working dir, and have no network without network=true."
     return text
 
 
@@ -3334,9 +3527,23 @@ def seconds_argument(args: dict, default: float, most: float = 3600.0) -> float:
 # What a command prints when it asked something and got no answer.
 _WANTED_INPUT = re.compile(
     r"EOFError|EOF when reading|not a (?:tty|terminal)|no tty present|terminal is required|"
-    r"stdin is not|could not read (?:Username|Password)|\[y/n\]|\(y(?:es)?/n(?:o)?\)",
+    r"stdin is not|could not read (?:Username|Password)|\[y/n\]|\(y(?:es)?/n(?:o)?\)|"
+    r"NonInteractive mode|PSInvalidOperationException",  # PowerShell
     re.IGNORECASE,
 )
+
+
+def _refused(network: bool, confined: bool) -> list[str]:
+    """Why the system may have said no to a command. `mkdir` outside the workspace was told on a
+    Mac that it had no network, asked for it, and failed again."""
+    said = ""
+    if confined:
+        said = " A command may only change files inside the workspace"
+        said += "." if network else ", and has no network unless you pass network=true."
+        said += " set_workspace switches to another folder."
+    if sys.platform == "darwin":
+        said += f" macOS also keeps some folders back. {_ALLOWED_IN.format('Files and Folders')}"
+    return [f"NOTE:{said}"] if said else []
 
 
 def command_result(
@@ -3345,12 +3552,14 @@ def command_result(
     *,
     ended: str = "",
     network: bool = True,
+    confined: bool = False,
     notes: "list[str] | None" = None,
 ) -> str:
     """What the model, and the person who opens the row, reads about a command.
 
     `ended` says why it was cut off, if it was. What it printed until then is kept:
     "timed out after 60s" alone told nobody that the server had been up all along.
+    `network` and `confined` say what it was allowed: to connect, and to change files anywhere.
     """
     from . import sandbox as _sandbox
 
@@ -3374,15 +3583,23 @@ def command_result(
                 "command genuinely needs the network, call run_bash again with "
                 "network=true — the user will be shown that it wants network access."
             )
+        elif any(word in printed.lower() for word in _sandbox.REFUSALS):
+            parts.extend(_refused(network, confined))
         if _WANTED_INPUT.search(printed):
             parts.append(
                 "NOTE: nobody can type into a command here. Put the answer in the command "
-                "itself, for example with -y or `echo y | …`."
+                "itself, for example with -y, -Force or `echo y | …`."
             )
-        if "Python was not found" in printed:
+        if sys.platform == "darwin":
+            # The text is in the language of the Mac, the numbers are not.
+            for sign, where in (("(-1743)", "Automation"), ("(-25211)", "Accessibility")):
+                if sign in printed:
+                    parts.append(f"NOTE: macOS doesn't let it. {_ALLOWED_IN.format(where)}")
+        if re.search(r"\bPython\b.{0,200}Microsoft Store", printed, re.DOTALL):
+            # In the language of the PC, too: "Python was not found; run without arguments to …".
             parts.append(
-                "NOTE: Python isn't installed on this PC. This `python` is only Windows' link "
-                "to the Microsoft Store. Try `py`, or ask the user to install it from python.org."
+                "NOTE: this name is only Windows' link to its Microsoft Store. "
+                + _where_python_is()
             )
         hint = _analyze_failure(printed, "")
         if hint:
@@ -3393,8 +3610,8 @@ def command_result(
 
 TIMED_OUT_NOTE = (
     "NOTE: it was ended, with everything it started. Pass a longer timeout if it needs one. "
-    "A server or a watcher never finishes: use bash_async for that. If it was waiting for "
-    "input, it can't get any here."
+    "A server, a watcher or a program with a window never finishes: use bash_async for that. "
+    "If it was waiting for input, it can't get any here."
 )
 
 
@@ -3430,6 +3647,8 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
     if not shell_goes_on(cfg):
         return None
     enabled, network = shell_sandbox_settings(ctx, args)
+    confined = enabled and _sandbox.backend(cfg) != "none"
+    network = network or not confined  # nothing takes it away
     # The sandbox profile is baked into the shell at launch, so a call whose
     # confinement differs from the session's cannot reuse it.
     # A chat has a shell of its own, or one chat's `cd` moved the next one's commands.
@@ -3465,6 +3684,7 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
         [("output", output)],
         ended=ended,
         network=network,
+        confined=confined,
         notes=[*notes, *_confinement_note(ctx)],
     )
 
@@ -3486,8 +3706,10 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         if via_session is not None:
             return via_session
 
-    run_cmd, use_shell = _shell_run_invocation(cmd)
+    run_cmd, use_shell, variables = _shell_run_invocation(cmd)
     enabled, network = shell_sandbox_settings(ctx, args)
+    config = getattr(getattr(ctx, "engine", None), "config", None)
+    confined = enabled and _sandbox.backend(config) != "none"
     try:
         # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
         # bubblewrap) or a launch inside the Windows AppContainer.
@@ -3498,30 +3720,67 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
             timeout=timeout,
             network=network,
             enabled=enabled,
-            config=getattr(getattr(ctx, "engine", None), "config", None),
+            config=config,
             stop=stop_requested(ctx),
+            variables=variables,
+            leave_windows=True,
         )
     except (subprocess.TimeoutExpired, processes.Stopped) as exc:
         return ended_result(exc)
-    except FileNotFoundError as exc:
-        # The sandbox binary vanished between the availability check and the
-        # run. Say so rather than reporting it as the command's own failure.
-        return (
-            f"ERROR: could not start the sandbox ({exc}). Set shell.sandbox=off to run unconfined."
-        )
     except OSError as exc:
-        # The Windows AppContainer couldn't start. Never fall back to running
-        # unconfined behind the user's back: they turned the sandbox on.
+        return not_started(
+            exc, cmd, Path(ctx.root), _sandbox.backend(config) if enabled else "none"
+        )
+    code, said = end_on_windows(cmd, proc.returncode, proc.stdout + proc.stderr)
+    return command_result(
+        code,
+        [("stdout", proc.stdout), ("stderr", proc.stderr)],
+        # Without a sandbox there is a network. A server that wasn't up yet was "the shell sandbox
+        # denies network access" on Windows, and the model asked for what it had.
+        network=network or not confined,
+        confined=confined,
+        notes=[*said, *left_open(proc), *_confinement_note(ctx)],
+    )
+
+
+def left_open(done: subprocess.CompletedProcess) -> list[str]:
+    """What to say when a command wasn't waited for, because it opened a window."""
+    window = getattr(done, "window", "")
+    if not window:
+        return []
+    return [
+        f"NOTE: {window} has a window open, so it wasn't waited for. It goes on until the user "
+        "closes it, or until it is done. Whatever follows it in the command runs after that."
+    ]
+
+
+def not_started(exc: OSError, cmd: str, folder: Path, sandbox: str = "none") -> str:
+    """Why a command never ran. `sandbox` is the one it was to run in.
+
+    Whatever it was, this used to blame the sandbox: with the project's folder renamed, or its
+    drive unplugged, the advice was to let commands out of a sandbox that wasn't even on.
+    """
+    if not folder.is_dir():
+        return (
+            f"ERROR: the working dir {folder} isn't there any more. It was moved, renamed or "
+            "deleted, or its drive isn't connected. Ask the user which folder to use."
+        )
+    if getattr(exc, "winerror", None) == 206:
+        return (
+            f"ERROR: this command is too long for Windows ({len(cmd):,} characters). Write long "
+            "text into a file with write_file first."
+        )
+    # Never fall back to running unconfined behind the user's back: they turned the sandbox on.
+    if sandbox == "appcontainer":
         return (
             f"ERROR: could not start the Windows sandbox ({exc}). Turn off "
             '"Confine commands" in Settings > Tools to run commands unconfined.'
         )
-    return command_result(
-        proc.returncode,
-        [("stdout", proc.stdout), ("stderr", proc.stderr)],
-        network=network,
-        notes=_confinement_note(ctx),
-    )
+    if sandbox != "none":
+        return (
+            f"ERROR: could not start the sandbox ({exc}). Set shell.sandbox=off to run unconfined."
+        )
+    return f"ERROR: the command could not be started ({exc})."
 
 
 def ended_result(exc: Exception) -> str:
@@ -5599,7 +5858,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "bash_async",
-            "description": "Run a shell command in the background: a server, a watcher, anything slow. Returns a job id for task_status (what it printed so far) and task_wait. No network unless you pass network=true. It ends when Cagentic closes. Like run_bash, it writes only inside the workspace.",
+            "description": "Run a shell command in the background: a server, a watcher, a program with a window, anything slow. Returns a job id for task_status (what it printed so far) and task_wait. No network unless you pass network=true. It ends when Cagentic closes. Like run_bash, it writes only inside the workspace.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -6197,6 +6456,61 @@ def active_groups(groups) -> set[str]:
     return set(DEFAULT_GROUPS) if groups is None else resolve_groups(groups)
 
 
+def _shell_on_windows(schema: dict) -> dict:
+    """What the shell tools are there. The definitions tell of one shell for all commands and of a
+    sandbox, and the prompt next to them said that Windows has neither."""
+    function = schema["function"]
+    said = {
+        "run_bash": (
+            "Run a shell command in the workspace folder. The user approves each call. Nobody can "
+            "type into it: pass -y and the like. Every call starts in that folder again."
+        ),
+        "bash_async": (
+            "Run a shell command in the background: a server, a watcher, a program with a window, "
+            "anything slow. Returns a job id for task_status (what it printed so far) and "
+            "task_wait. It ends when Cagentic closes."
+        ),
+        "powershell": "Run a PowerShell command. The user approves each call."
+        # What nearly every PC has, and what models write for the newer one.
+        + ("" if shutil.which("pwsh") else " It is version 5.1: `;` between commands, never `&&`."),
+    }.get(function["name"])
+    if not said:
+        return schema
+    parameters = function["parameters"]
+    kept = {name: spec for name, spec in parameters["properties"].items() if name != "session"}
+    parameters = {**parameters, "properties": kept}
+    return {**schema, "function": {**function, "description": said, "parameters": parameters}}
+
+
+def _signs_of_the_country() -> tuple[str, str]:
+    """What stands between the entries of a list and before the cents, in Windows' settings."""
+    if sys.platform != "win32":
+        return ",", "."
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\International") as key:
+            return tuple(str(winreg.QueryValueEx(key, name)[0]) for name in ("sList", "sDecimal"))
+    except OSError:
+        return ",", "."
+
+
+def _tables_on_windows(schema: dict) -> dict:
+    """Excel reads a .csv by the country set in Windows. With a comma in its numbers it splits at
+    ";", so a table with commas stood in one column, and it made the third of May out of 3.5."""
+    function = schema["function"]
+    if function["name"] != "write_file":
+        return schema
+    between, decimal = _signs_of_the_country()
+    wants = [f"{between} between columns"] if between == ";" else []
+    if decimal == ",":
+        wants.append("12,50 for numbers")
+    if not wants:
+        return schema
+    said = f"{function['description']} In a .csv, Excel here wants {' and '.join(wants)}."
+    return {**schema, "function": {**function, "description": said}}
+
+
 @lru_cache(maxsize=32)
 def _cached_tool_schemas(
     groups: frozenset[str], compact: bool, confined: bool = True, lasting: bool = True
@@ -6212,6 +6526,8 @@ def _cached_tool_schemas(
         for s in schemas
         if s.get("function", {}).get("name") in allowed
     ]
+    if _WINDOWS:
+        filtered = [_tables_on_windows(s if confined else _shell_on_windows(s)) for s in filtered]
     result = [_compact_schema(s) for s in filtered] if compact else filtered
     return tuple(result)
 

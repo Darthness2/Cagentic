@@ -1,9 +1,11 @@
-"""What holds for every test: nothing of the person's is written, and no real engine is asked.
+"""What holds for every test: nothing of the person's is written, no real engine is asked, and
+nothing goes to the internet.
 
 `logs.py` decides where the log goes when it is first used, so one test without a config folder of
 its own was enough for a whole run to write into the real one. And a test left on the default
 address asked whatever Ollama runs on this computer: the suite passed in the cloud, and hung
-beside a real model.
+beside a real model. Another one went on to GitHub, with the access token of whoever ran the tests,
+once the function it had put a stand-in in place of wasn't the one that asks any more.
 """
 
 from __future__ import annotations
@@ -18,6 +20,8 @@ import pytest
 
 os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp(prefix="cagentic-tests-")
 os.environ.pop("OLLAMA_HOST", None)
+for _name in [name for name in os.environ if name.upper().endswith("_PROXY")]:
+    del os.environ[_name]  # through one on this computer, a request to the internet looks local
 
 _ENGINES = (11434, 10100)  # Ollama, Magnitude
 
@@ -29,6 +33,9 @@ def _no_real_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     def refused(self: socket.socket, address) -> None:
         if isinstance(address, tuple) and address[1] in _ENGINES:
             raise ConnectionRefusedError(f"tests don't talk to a real engine: {address}")
+        if isinstance(address, tuple) and self.type == socket.SOCK_STREAM:
+            if not str(address[0]).startswith(("127.", "localhost", "::1")):
+                raise ConnectionRefusedError(f"tests don't talk to the internet: {address}")
         connect(self, address)
 
     monkeypatch.setattr(socket.socket, "connect", refused)

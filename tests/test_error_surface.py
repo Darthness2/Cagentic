@@ -141,6 +141,32 @@ class TestLoggingStaysOffTheTranscript(unittest.TestCase):
         self.assertIn("something went wrong", text)
         self.assertIn("Traceback", text)
 
+    def test_a_full_log_that_another_program_has_open_goes_on(self) -> None:
+        """Windows doesn't rename such a file. With the app beside the clock, every warning in a
+        terminal was a traceback in the chat from the day the log was full."""
+        log = self.logs.log_path()
+        log.parent.mkdir(parents=True)
+        log.write_text("x" * (self.logs.MAX_BYTES - 5) + "\n", encoding="utf-8")
+        older = log.with_name("cagentic.log.1")
+        older.write_text("older", encoding="utf-8")
+        self.logs.setup(debug=False)
+        captured = io.StringIO()
+        with (
+            mock.patch.object(sys, "stderr", captured),
+            mock.patch("os.replace", side_effect=PermissionError(32, "in use")),
+            mock.patch("os.rename", side_effect=PermissionError(32, "in use")),
+        ):
+            for n in range(5):
+                logging.getLogger("cagentic.tools").warning("held %s", n)
+        self.assertEqual(captured.getvalue(), "")
+        self.assertIn("held 4", log.read_text(encoding="utf-8"))
+        self.assertEqual(older.read_text(encoding="utf-8"), "older")
+        self.assertTrue(all(h.stream is None for h in self.logger.handlers), "nobody holds it")
+        logging.getLogger("cagentic.tools").warning("free again")
+        self.assertIn("held 4", older.read_text(encoding="utf-8"))
+        self.assertEqual(log.with_name("cagentic.log.2").read_text(encoding="utf-8"), "older")
+        self.assertLess(log.stat().st_size, 200)
+
     def test_propagation_is_off_so_lastresort_never_fires(self) -> None:
         """lastResort is what wrote to stderr; it only runs when a record
         reaches the root logger with no handlers anywhere."""

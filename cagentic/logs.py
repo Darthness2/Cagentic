@@ -18,6 +18,7 @@ stay dependency-free (it sits below everything except config).
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import logging.handlers
 import os
@@ -36,6 +37,36 @@ def log_path() -> Path:
     this module stays at the very bottom of the import graph."""
     base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     return Path(base) / "cagentic" / "logs" / "cagentic.log"
+
+
+class _SharedLog(logging.handlers.RotatingFileHandler):
+    """The app and every terminal write into this one file, so none of them keeps it open.
+
+    Windows renames no file that another program has open. Once the log was full, with the app
+    beside the clock, every further line was lost, stood as a traceback in the middle of the chat
+    instead, and pushed one of the older files out.
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        super().emit(record)
+        if self.stream:
+            self.stream.close()
+            self.stream = None  # opened again for the next line
+
+    def doRollover(self) -> None:
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+        # The full one goes first. Should that fail, the next line tries again, and the older ones
+        # are still there.
+        with contextlib.suppress(OSError):
+            os.replace(self.baseFilename, f"{self.baseFilename}.0")
+            for n in reversed(range(self.backupCount)):
+                if os.path.exists(f"{self.baseFilename}.{n}"):
+                    os.replace(f"{self.baseFilename}.{n}", f"{self.baseFilename}.{n + 1}")
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        """A full disk is no reason to write into the chat."""
 
 
 def setup(debug: bool = False) -> None:
@@ -58,8 +89,8 @@ def setup(debug: bool = False) -> None:
     try:
         path = log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        handler: logging.Handler = logging.handlers.RotatingFileHandler(
-            path, maxBytes=MAX_BYTES, backupCount=BACKUPS, encoding="utf-8"
+        handler: logging.Handler = _SharedLog(
+            path, maxBytes=MAX_BYTES, backupCount=BACKUPS, encoding="utf-8", delay=True
         )
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
         logger.addHandler(handler)

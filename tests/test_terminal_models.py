@@ -1676,6 +1676,16 @@ def test_the_doctor_looks_at_the_chosen_model(ollama, model, ok, says) -> None:
     assert check["ok"] is ok and says in check["detail"], check
 
 
+@pytest.mark.parametrize("backend", ["none", "bwrap"])
+def test_the_doctor_says_that_the_network_is_kept_only_where_it_is(monkeypatch, backend) -> None:
+    """It read "none; network deny" where commands can go anywhere."""
+    from cagentic import diagnostics, sandbox
+
+    monkeypatch.setattr(sandbox, "backend", lambda config=None: backend)
+    said = {c["name"]: c["detail"] for c in diagnostics.run({})["checks"]}["shell_sandbox"]
+    assert said.endswith("; network deny") == (backend != "none")
+
+
 def test_enter_takes_the_model_that_was_meant(ollama, answers) -> None:
     """After "Did you mean Qwen3-0.6B?" Enter still took the one that is suggested first."""
     ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b")]

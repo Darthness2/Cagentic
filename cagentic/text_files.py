@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import codecs
 import locale
+import os
+import time
 from pathlib import Path
 from typing import Iterator, NamedTuple
 
@@ -33,10 +35,11 @@ class Encoding(NamedTuple):
 
 
 UTF8 = Encoding("utf-8")
+MARKED = Encoding("utf-8", codecs.BOM_UTF8)
 
 # UTF-32 first: its little-endian mark starts with UTF-16's.
 _MARKS = (
-    Encoding("utf-8", codecs.BOM_UTF8),
+    MARKED,
     Encoding("utf-32-le", codecs.BOM_UTF32_LE),
     Encoding("utf-32-be", codecs.BOM_UTF32_BE),
     Encoding("utf-16-le", codecs.BOM_UTF16_LE),
@@ -91,6 +94,16 @@ def decode(data: bytes) -> str:
     if encoding is None:
         return data.decode("utf-8", "replace")
     return printable(data[len(encoding.bom) :].decode(encoding.codec, encoding.errors))
+
+
+def elsewhere(info: os.stat_result) -> bool:
+    """Whether only the file's name is on this computer, so that reading it downloads it.
+
+    OneDrive leaves files like that ("available when online"), and so does iCloud on a Mac.
+    """
+    # FILE_ATTRIBUTE_OFFLINE, _RECALL_ON_OPEN and _RECALL_ON_DATA_ACCESS; SF_DATALESS.
+    on_windows = getattr(info, "st_file_attributes", 0) & 0x00441000
+    return bool(on_windows or getattr(info, "st_flags", 0) & 0x40000000)
 
 
 def printable(text: str) -> str:
@@ -168,6 +181,11 @@ def save(path: Path, text: str, encoding: Encoding | None = None) -> str:
     return note
 
 
+# On Windows another program's open file can't be written. OneDrive and virus scanners open each one
+# that was just saved, for a moment, and that is when a model changes it for the second time.
+_IN_USE = (0.05, 0.15, 0.4) if os.name == "nt" else ()
+
+
 def _put(path: Path, data: bytes, exists: bool) -> None:
     """Write into the file itself, not into a new one that takes its place: that keeps links,
     permissions and what an editor has open.
@@ -175,6 +193,13 @@ def _put(path: Path, data: bytes, exists: bool) -> None:
     Windows refuses "wb" for a hidden file, and on a drive shared by a NAS or a Linux server every
     file whose name starts with a dot (.env, .gitignore) is hidden.
     """
-    with open(path, "r+b" if exists else "wb") as f:
-        f.write(data)
-        f.truncate()
+    for wait in (*_IN_USE, None):
+        try:
+            with open(path, "r+b" if exists else "wb") as f:
+                f.write(data)
+                f.truncate()
+            return
+        except PermissionError:
+            if wait is None:
+                raise
+            time.sleep(wait)

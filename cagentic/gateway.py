@@ -2158,6 +2158,8 @@ class Gateway:
         done in the usual folder, where the file isn't."""
         at = chat.engine.state.workspace
         if at != chat.opened_in:
+            # What it made before that is still in the chat, to be opened from there.
+            storage.put(_WORKED_IN, str(chat.opened_in), str(chat.opened_in))
             chat.opened_in, chat.missing_folder = at, ""
             chat.session["workspace"] = "" if at == self._default_workspace else str(at)
 
@@ -2982,7 +2984,7 @@ class Gateway:
 
         found: Path | None = None
         workspace = (chat or self._open).engine.state.workspace
-        for folder in (workspace, *self._remembered(_WORKED_IN)):
+        for folder in (workspace, self._default_workspace, *self._remembered(_WORKED_IN)):
             try:
                 there = _resolve_contained(path, folder)
                 found = there if found is None or there.exists() else found
@@ -3000,7 +3002,8 @@ class Gateway:
             (open_file.open_file if opens else open_file.show_in_folder)(found)
         except (OSError, ValueError):
             _log.warning("could not open a file", exc_info=True)
-            return {"error": f"{found.name} couldn\u2019t be opened."}, 500
+            instead = " You can still show it in its folder." if how == "open" else ""
+            return {"error": f"{found.name} couldn\u2019t be opened.{instead}"}, 500
         return {"ok": True}, 200
 
     def _note_upload_folder(self, workspace: Path) -> None:
@@ -3443,7 +3446,11 @@ class Gateway:
         return {"project": proj, "projects": self.list_projects()}
 
     def delete_project(self, project_id: str) -> dict:
-        projects.delete(project_id)
+        try:
+            projects.delete(project_id)
+        except OSError:
+            _log.warning("could not delete project %s", project_id, exc_info=True)
+            return {"error": "Another program is using its file. Try again in a moment."}
         self._apply_project_texts()
         return {"projects": self.list_projects()}
 

@@ -23,6 +23,7 @@ wants a Developer ID-signed app and the Mac build ships unsigned for now. It lau
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import plistlib
@@ -378,8 +379,8 @@ class Tray:
     def notify(
         self, message: str, title: str = "Cagentic", clicked: Callable[[], None] | None = None
     ) -> None:
-        """Show a message of the system. A click on it opens the app, or does *clicked*; only on
-        Windows, as nowhere else pystray would hear of it."""
+        """Show a message of the system. A click on it opens the app, or does *clicked*; not on
+        Linux, where pystray doesn't hear of it."""
         with self._holding:
             if self._held is not None:
                 self._held.append((message, title, clicked))
@@ -391,7 +392,13 @@ class Tray:
                     from .desktop_windows import message_fits
 
                     message, title = message_fits(message, 255), message_fits(title, 63)
-                self._icon.notify(message, title)
+                show = functools.partial(self._icon.notify, message, title)
+                if sys.platform == "darwin":
+                    from . import desktop_macos
+
+                    desktop_macos.notify(title, message, self._clicked, show)
+                else:
+                    show()
         except Exception:
             _log.warning("could not show a message at the tray icon", exc_info=True)
 

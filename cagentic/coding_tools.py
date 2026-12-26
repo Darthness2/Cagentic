@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import tempfile
 import textwrap
 import uuid
 from typing import Any, Callable
@@ -26,9 +27,9 @@ from .tools import (
     ToolContext,
     ToolError,
     _as_tag_list,
-    _blocked,
     _find_file,
     _loose_note,
+    _not_saved,
     _note_file_version,
     _plan_edit,
     _read_text_robust,
@@ -59,7 +60,7 @@ _SYNTAX_EXT_LANG = {
     ".js": "javascript",
     ".mjs": "javascript",
     ".cjs": "javascript",
-    ".jsx": "javascript",
+    ".jsx": "jsx",
     ".ts": "typescript",
     ".tsx": "typescript",
     ".sh": "bash",
@@ -119,91 +120,118 @@ def _check_toml(src: str, label: str) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _check_via_cmd(cmd: list[str], src: str | None, label: str) -> tuple[bool, str]:
-    """Run a parser-only external command. If the binary is missing return
-    'skipped' so the tool stays useful on machines without every toolchain."""
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=src if src is not None else None,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-        )
-    except FileNotFoundError:
-        return True, f"skipped ({cmd[0]} not installed)"
-    except subprocess.TimeoutExpired:
-        return False, f"{cmd[0]} timed out checking {label}"
-    if proc.returncode == 0:
-        return True, "ok"
-    err = (proc.stderr or proc.stdout).strip()
-    return False, err or f"{cmd[0]} exit {proc.returncode}"
+_CHECK_SECONDS = 15  # reading a file takes them a second or two
 
 
-def _check_js(src: str, label: str, is_ts: bool) -> tuple[bool, str]:
-    # `node --check` parses without running. For TS there's no built-in
-    # parser; use tsc only when present.
-    if is_ts:
-        import shutil
+def _asked(program: str | None, args: list[str], src: str, name: str = "") -> tuple[int, str]:
+    """What a language's own tool makes of the source: its exit code, and what it said. -1 when it
+    isn't installed or gives no answer, with the reason.
 
-        if shutil.which("tsc"):
-            import tempfile
+    Through `processes`, so without a black window that comes up behind the app at every check. With
+    *name*, it reads a file of that name in a folder without anything else, so no project's
+    settings either.
+    """
+    from . import processes
+    from .mcp_transports import through_cmd
 
-            suffix = ".tsx" if label.endswith(".tsx") else ".ts"
-            with tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False) as f:
+    if program is None:
+        return -1, "not installed"
+    command: str | list[str] = [program, *args]
+    if program.lower().endswith(".cmd"):  # npm's, on Windows
+        command = through_cmd(program, args, os.environ.get("COMSPEC", "cmd.exe"))
+    with tempfile.TemporaryDirectory(
+        prefix="cagentic-check-", ignore_cleanup_errors=True
+    ) as folder:
+        if name:
+            with open(os.path.join(folder, name), "w", encoding="utf-8", newline="") as f:
                 f.write(src)
-                tmp = f.name
-            try:
-                return _check_via_cmd(["tsc", "--noEmit", "--allowJs", tmp], None, label)
-            finally:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-        return True, "skipped (tsc not installed; node --check can't parse TS)"
-    return _check_via_cmd(["node", "--check", "-"], src, label)
+        try:
+            done = processes.Command(command, cwd=folder, input=None if name else src)
+            result = done.wait(_CHECK_SECONDS)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return -1, "didn't answer"
+    return result.returncode, (result.stderr or result.stdout).strip()
+
+
+def _check_js(src: str, label: str) -> tuple[bool, str]:
+    """As a script and as a module, because node takes what it is given for a script: it called
+    every file with an `import` in it broken."""
+    from . import processes
+
+    node, said = processes.program("node"), ""
+    for kind in ("commonjs", "module"):
+        code, words = _asked(node, [f"--input-type={kind}", "--check", "-"], src)
+        if code == 0:
+            return True, "ok"
+        if code == -1:
+            return True, f"skipped (node {words})"
+        if not said or re.search(r"\bmodules?$|'export'$", said):
+            # What follows the sentence is about node's own files.
+            sentence = re.search(r"Error: .*", words)
+            said = words[: sentence.end() if sentence else None].replace("[stdin]", label)
+    if said.endswith("Unexpected token '<'") and not src.lstrip().startswith("<"):
+        return _check_with_tsc(src, label, ".jsx")
+    return False, said
+
+
+def _check_with_tsc(src: str, label: str, kind: str) -> tuple[bool, str]:
+    """TypeScript, and JSX, which node can't read. Only how it is written: whether the types fit and
+    the imports exist can't be told without the project, and said that every file with an import in
+    it was broken."""
+    from . import processes
+
+    name = "source" + kind
+    settings = "--noEmit --noResolve --skipLibCheck --allowJs --jsx preserve"
+    args = [*settings.split(), "--target", "esnext", "--module", "esnext", name]
+    tsc = processes.program("tsc.cmd" if os.name == "nt" else "tsc")
+    code, words = _asked(tsc, args, src, name)
+    if code > 0 and "error TS" not in words:  # it is there, but the node it runs on isn't
+        code, words = -1, "didn't answer"
+    if code == -1:
+        return True, f"skipped (TypeScript's tsc {words})"
+    wrong = re.findall(r"^\S*\((\d+),\d+\): error (TS(?:1|17)\d{3}: .*)", words, re.MULTILINE)
+    if wrong:
+        return False, "\n".join(f"{label}:{line}: {what}" for line, what in wrong[:20])
+    return True, "ok (how it is written; not its types or imports)"
 
 
 def _check_bash(src: str, label: str) -> tuple[bool, str]:
-    # Resolve the shell the same way run_bash does rather than trusting PATH:
-    # on Windows the first `bash` is usually a WSL launcher, which would
-    # report "no installed distributions" as if it were a syntax error.
+    from . import processes
+
+    shell = processes.program("bash")
     if os.name == "nt":
+        # The first `bash` on the PATH is usually WSL's, which reports "no installed
+        # distributions" as if it were a syntax error. run_bash knows a better one.
         from .tools import windows_posix_shell
 
         shell = windows_posix_shell()
-        if not shell:
-            return True, "skipped (no POSIX shell installed)"
-        return _check_via_cmd([shell, "-n"], src, label)
-    return _check_via_cmd(["bash", "-n"], src, label)
+    code, words = _asked(shell, ["-n"], src)
+    if code in (0, -1):
+        return True, "ok" if code == 0 else f"skipped (bash {words})"
+    return False, re.sub(r"^.*?: (?=line \d)", f"{label}: ", words, flags=re.MULTILINE)
 
 
 def _check_go(src: str, label: str) -> tuple[bool, str]:
-    return _check_via_cmd(["gofmt", "-e"], src, label)
+    from . import processes
+
+    code, words = _asked(processes.program("gofmt"), ["-e"], src)
+    if code in (0, -1):
+        return True, "ok" if code == 0 else f"skipped (gofmt {words})"
+    return False, words.replace("<standard input>", label)
 
 
 def _check_rust(src: str, label: str) -> tuple[bool, str]:
-    # No stdin parse mode; write temp and use `rustc --emit=metadata`.
-    import shutil
-    import tempfile
+    """With rustfmt, which only reads. rustc also looks for what the file uses, and there is
+    nothing of the project around it."""
+    from . import processes
 
-    if not shutil.which("rustc"):
-        return True, "skipped (rustc not installed)"
-    with tempfile.NamedTemporaryFile("w", suffix=".rs", delete=False) as f:
-        f.write(src)
-        tmp = f.name
-    try:
-        return _check_via_cmd(
-            ["rustc", "--edition=2021", "--emit=metadata", "-o", os.devnull, tmp],
-            None,
-            label,
-        )
-    finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+    args = ["--edition", "2021", "--emit", "stdout"]
+    code, words = _asked(processes.program("rustfmt"), args, src)
+    if code == 0:
+        return True, "ok"
+    if code == -1 or "--> <stdin>" not in words or words.startswith("error[internal]"):
+        return True, f"skipped (rustfmt {words.splitlines()[0] if words else 'said nothing'})"
+    return False, words.replace("<stdin>", label)
 
 
 def _check_xml_like(src: str, label: str) -> tuple[bool, str]:
@@ -234,14 +262,18 @@ def _check_xml_like(src: str, label: str) -> tuple[bool, str]:
 def _check_css(src: str, label: str) -> tuple[bool, str]:
     # Stdlib has no CSS parser; brace-balance catches the common
     # "model cut the file off mid-rule" case.
-    depth = 0
-    for i, ch in enumerate(src):
+    depth, line = 0, 1
+    # Not the ones in a comment or in quotation marks.
+    apart = r"""/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""
+    for ch in re.sub(apart, lambda m: "\n" * m[0].count("\n"), src, flags=re.DOTALL):
         if ch == "{":
             depth += 1
+        elif ch == "\n":
+            line += 1
         elif ch == "}":
             depth -= 1
             if depth < 0:
-                return False, f"CSS in {label}: stray '}}' at offset {i}"
+                return False, f"CSS in {label}: stray '}}' in line {line}"
     if depth != 0:
         return False, f"CSS in {label}: {depth} unclosed brace(s)"
     return True, "ok (brace-balance only; install a CSS linter for full check)"
@@ -251,8 +283,10 @@ _SYNTAX_CHECKERS = {
     "python": lambda s, l: _check_python(s, l),
     "json": lambda s, l: _check_json(s, l),
     "yaml": lambda s, l: _check_yaml(s, l),
-    "javascript": lambda s, l: _check_js(s, l, is_ts=False),
-    "typescript": lambda s, l: _check_js(s, l, is_ts=True),
+    "javascript": lambda s, l: _check_js(s, l),
+    # As .tsx only what is called that: `<T>value` means a type in the one and a tag in the other.
+    "typescript": lambda s, l: _check_with_tsc(s, l, ".tsx" if l.endswith("x") else ".ts"),
+    "jsx": lambda s, l: _check_with_tsc(s, l, ".jsx"),
     "bash": lambda s, l: _check_bash(s, l),
     "go": lambda s, l: _check_go(s, l),
     "rust": lambda s, l: _check_rust(s, l),
@@ -261,6 +295,11 @@ _SYNTAX_CHECKERS = {
     "xml": lambda s, l: _check_xml_like(s, l),
     "css": lambda s, l: _check_css(s, l),
 }
+
+
+def _verdict(ok: bool, msg: str) -> str:
+    """Not a PASS where nobody looked: the app has no PyYAML, and most computers no tsc."""
+    return "FAIL" if not ok else "SKIP" if msg.startswith("skipped (") else "PASS"
 
 
 def t_check_syntax(args: dict, ctx: ToolContext) -> str:
@@ -277,7 +316,7 @@ def t_check_syntax(args: dict, ctx: ToolContext) -> str:
         if not checker:
             return f"ERROR: unsupported language '{language}'. Known: {', '.join(sorted(_SYNTAX_CHECKERS))}"
         ok, msg = checker(content, f"<inline:{language}>")
-        return f"{'PASS' if ok else 'FAIL'}  <inline:{language}>  {msg}"
+        return f"{_verdict(ok, msg)}  <inline:{language}>  {msg}"
 
     if not paths:
         return "ERROR: provide 'paths' (list of files) or 'content' + 'language'."
@@ -301,14 +340,15 @@ def t_check_syntax(args: dict, ctx: ToolContext) -> str:
             lines.append(f"SKIP  {raw}  no checker for '{lang}'")
             continue
         ok, msg = checker(src, str(p))
-        if ok:
-            lines.append(f"PASS  {raw}  [{lang}]  {msg}")
-        else:
-            any_fail = True
-            lines.append(f"FAIL  {raw}  [{lang}]  {msg}")
+        any_fail = any_fail or not ok
+        lines.append(f"{_verdict(ok, msg)}  {raw}  [{lang}]  {msg}")
 
-    header = "syntax check: " + ("FAILED" if any_fail else "all passed")
-    return _truncate(header + "\n" + "\n".join(lines))
+    found = "FAILED" if any_fail else "all passed"
+    if not any_fail and (skipped := sum(line.startswith("SKIP") for line in lines)):
+        found = "nothing was checked"
+        if len(lines) > skipped:
+            found = f"{len(lines) - skipped} passed, {skipped} not checked"
+    return _truncate(f"syntax check: {found}\n" + "\n".join(lines))
 
 
 # ============================================================================
@@ -529,7 +569,7 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
     try:
         _write_text_raw(p, rendered)
     except OSError as exc:
-        return f"ERROR: {_blocked(path, exc)}"
+        return f"ERROR: {_not_saved(path, p, exc)}"
     _record_edit(ctx, p, raw, rendered, "edit" if existed else "create")
     return f"OK: {op} on {path} (now {len(cells)} cells)"
 
@@ -580,10 +620,54 @@ def t_pop_workspace(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def t_powershell(args: dict, ctx: ToolContext) -> str:
-    import shutil as _shutil
+# What is set before a command. UTF-8, or Turkish letters arrive in the console's old code page. No
+# progress bars, because with nobody to draw them for they come out as pages of XML. And room: a
+# table is made to fit the window that nobody sees, 120 letters, so a list of files came with half
+# of each path and "…", or without its last columns. The PowerShell that every PC has divides the
+# room evenly among the columns, so it has to be a lot of it.
+_BEFORE = (
+    "try{[Console]::OutputEncoding=[Text.Encoding]::UTF8}catch{};"
+    "$ProgressPreference='SilentlyContinue';"
+    "&{try{$s=$Host.UI.RawUI.BufferSize;$s.Width=1000;$s.Height=300;"
+    "$Host.UI.RawUI.BufferSize=$s}catch{}}"
+)
+# And after it. PowerShell ends with 1 whatever a program ended with.
+_AFTER = "if(!$? -and $LASTEXITCODE){exit $LASTEXITCODE}"
+# Where a script has these, they have to come first, with nothing but comments before them.
+_COMMENTS = r"(?:\s|#[^\n]*(?:\n|$)|<#.*?#>)*"
+_USING = re.compile(
+    rf"(?:{_COMMENTS}using\s+(?:namespace|module|assembly)\s[^\n;]+(?:[;\n]|$))+", re.I | re.S
+)
+_PARAM = re.compile(rf"{_COMMENTS}(?:\[CmdletBinding\b|param\s*\()", re.I | re.S)
 
-    pwsh = _shutil.which("pwsh") or _shutil.which("powershell")
+
+def _whole_script(cmd: str, version_5: bool = True) -> str:
+    """The command with what goes before it.
+
+    On a line of its own, because an error shows the line it is in. PowerShell 7 shows none for a
+    script of one line. `using` and `param` are only allowed at the start, so with ours in front of
+    them a correct script failed, with an error about words the model had never written.
+    """
+    using = _USING.match(cmd)
+    begins = using.end() if using else 0
+    rest = cmd[begins:]
+    if _PARAM.match(rest):
+        rest = f"& {{\n{rest}\n}}"
+    between = "\n" if version_5 or "\n" in rest.strip() else ";"
+    return f"{cmd[:begins]}\n{_BEFORE}{between}{rest}{between}{_AFTER}".lstrip("\n")
+
+
+def _without_the_room(text: str) -> str:
+    """A table without the empty space that a window of that width leaves in it."""
+    return re.sub(
+        r" +$", "", re.sub(r"(?<=\S) {30,}|^ {60,}", "    ", text, flags=re.M), flags=re.M
+    )
+
+
+def t_powershell(args: dict, ctx: ToolContext) -> str:
+    from . import processes
+
+    pwsh = processes.program("pwsh") or processes.program("powershell")
     if not pwsh:
         return "ERROR: PowerShell not installed (pwsh / powershell.exe not on PATH)"
     cmd = args["command"]
@@ -591,11 +675,13 @@ def t_powershell(args: dict, ctx: ToolContext) -> str:
         return "ERROR: user denied command"
     from pathlib import Path
 
-    from . import processes
     from . import sandbox as _sandbox
     from .tools import (
         command_result,
+        end_on_windows,
         ended_result,
+        left_open,
+        not_started,
         seconds_argument,
         shell_sandbox_settings,
         stop_requested,
@@ -604,12 +690,8 @@ def t_powershell(args: dict, ctx: ToolContext) -> str:
     timeout = seconds_argument(args, 120)
     cfg = getattr(getattr(ctx, "engine", None), "config", None)
     enabled, network = shell_sandbox_settings(ctx, args)
-    # UTF-8, or Turkish letters arrive in the console's old code page. No progress
-    # bars, because with nobody to draw them for they come out as pages of XML.
-    script = (
-        "try{[Console]::OutputEncoding=[Text.Encoding]::UTF8}catch{};"
-        f"$ProgressPreference='SilentlyContinue';{cmd}"
-    )
+    enabled = enabled and _sandbox.backend(cfg) == "appcontainer"
+    script = _whole_script(cmd, version_5=Path(pwsh).stem.lower() != "pwsh")
     try:
         # Confined like run_bash when the Windows sandbox is on; otherwise a
         # PowerShell call would be the way around it. Elsewhere PowerShell has
@@ -621,18 +703,21 @@ def t_powershell(args: dict, ctx: ToolContext) -> str:
             cwd=Path(ctx.root),
             timeout=timeout,
             network=network,
-            enabled=enabled and _sandbox.backend(cfg) == "appcontainer",
+            enabled=enabled,
             config=cfg,
             stop=stop_requested(ctx),
+            leave_windows=True,
         )
     except (subprocess.TimeoutExpired, processes.Stopped) as exc:
         return ended_result(exc)
     except OSError as exc:
-        return (
-            f"ERROR: could not start the Windows sandbox ({exc}). Turn off "
-            '"Confine commands" in Settings > Tools to run commands unconfined.'
-        )
-    return command_result(proc.returncode, [("stdout", proc.stdout), ("stderr", proc.stderr)])
+        return not_started(exc, cmd, Path(ctx.root), "appcontainer" if enabled else "none")
+    code, said = end_on_windows(cmd, proc.returncode, proc.stdout + proc.stderr)
+    return command_result(
+        code,
+        [("stdout", _without_the_room(proc.stdout)), ("stderr", proc.stderr)],
+        notes=[*said, *left_open(proc)],
+    )
 
 
 # ============================================================================

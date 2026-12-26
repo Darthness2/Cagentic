@@ -867,6 +867,27 @@ def test_dictation_follows_the_browser_language_and_ends_with_the_message(app):
         browser.close()
 
 
+def test_voice_input_that_fails_in_the_windows_app_shows_another_way(app):
+    # "Voice input couldn't reach the speech service." came with every click there.
+    exe = os.environ.get("CAGENTIC_E2E_CHROMIUM") or None
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch(executable_path=exe)
+        page = browser.new_page()
+        page.add_init_script(
+            "Object.defineProperty(navigator, 'platform', {get: () => 'Win32'});"
+            "window.webkitSpeechRecognition = window.SpeechRecognition = class {"
+            " start() { this.onstart(); this.onerror({error: 'network'}); this.onend(); } };"
+        )
+        for shell, words in (("desktop", "the Windows key and H"), ("", "couldn’t reach")):
+            page.goto(f"http://127.0.0.1:{app[0].port}/?shell={shell}")
+            page.wait_for_selector("#input:enabled")
+            page.click("#micBtn")
+            sync_api.expect(page.locator("#appToast.show")).to_contain_text(words)
+            if shell:  # that writes where the cursor is
+                assert page.evaluate("document.activeElement.id") == "input"
+        browser.close()
+
+
 # -- when something is slow or gone -------------------------------------------------
 
 

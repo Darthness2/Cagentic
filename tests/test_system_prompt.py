@@ -14,6 +14,7 @@ for a tool whose main job is editing files.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -408,7 +409,8 @@ def test_no_tool_is_described_with_half_a_sentence():
         assert said and whole[name].startswith(said), name
         rest = whole[name][len(said) :]
         assert not rest or (said[-1] in ".!?)" and rest[0] == " "), f"{name}: {said[-40:]}"
-    assert "network=true" in short["run_bash"] and "network=true" in short["bash_async"]
+    for name in ("run_bash", "bash_async"):  # on Windows a command always has the network
+        assert ("network=true" in short[name]) == (os.name != "nt" or "network=" in whole[name])
     for kind in _WIDGET_TYPES:
         assert kind in short["show_widget"], kind
     # An abbreviation is not the end of a sentence, and one long sentence stays whole.

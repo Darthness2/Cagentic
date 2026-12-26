@@ -10,9 +10,11 @@ from __future__ import annotations
 import importlib.util
 import os
 import plistlib
+import queue
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -220,6 +222,41 @@ def test_the_cli_link_starts_the_cli_not_the_window(tmp_path):
     assert entry.is_cli(r"C:\Program Files\Cagentic\cagentic.com")
 
 
+def test_a_new_mac_has_no_python(monkeypatch):
+    """Its python3 opens a window that offers Apple's developer tools, for every script tried."""
+    from cagentic import processes, tools
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    apples, folders = "/usr/bin/python3", set()
+    monkeypatch.setattr(tools.os.path, "isdir", lambda path: path in folders)
+    monkeypatch.setattr(processes, "program", lambda name: apples)
+    assert tools.python_here() == ""
+    assert "no Python on this Mac" in tools.shell_description()
+    folders.add("/Library/Developer/CommandLineTools")
+    assert tools.python_here() == "python3"
+    assert "Python" not in tools.shell_description()
+    folders.clear()
+    monkeypatch.setattr(processes, "program", lambda name: "/opt/homebrew/bin/python3")
+    assert tools.python_here() == "python3"
+
+
+def test_what_macos_keeps_back_is_said_with_where_to_allow_it(tmp_path, monkeypatch):
+    """After one "Don't Allow" macOS never asks again, and the app spoke of a file open in Word."""
+    from cagentic import tools
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    refused = PermissionError(1, "Operation not permitted", str(tmp_path))
+    assert "Privacy & Security > Files and Folders" in tools._blocked("~/Documents", refused)
+    theirs = PermissionError(13, "Permission denied", str(tmp_path))
+    assert "another user" in tools._blocked("~/Documents", theirs)
+    said = "execution error: Not authorised to send Apple events to Reminders. (-1743)"
+    assert "> Automation" in tools.command_result(1, [("stderr", said)])
+    said = "System Events hat einen Fehler erhalten: … (-25211)"
+    assert "> Accessibility" in tools.command_result(1, [("stderr", said)])
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert "NOTE" not in tools.command_result(1, [("stderr", "(-1743)")])
+
+
 # ------------------------------------------------------------------------ the bundle -------
 
 
@@ -232,6 +269,7 @@ def test_the_bundle_keeps_its_dock_icon_and_asks_before_listening():
     assert plist["CFBundleShortVersionString"] == "0.6.0"
     assert plist["NSMicrophoneUsageDescription"]
     assert plist["NSSpeechRecognitionUsageDescription"]
+    assert "reminders" in plist["NSAppleEventsUsageDescription"], "else macOS refuses, unasked"
     assert build.artifact_name("0.6.0", "dmg", "arm64") == "Cagentic-0.6.0-mac-apple-silicon.dmg"
     assert build.artifact_name("0.6.0", "zip", "x86_64") == "Cagentic-0.6.0-mac-intel.zip"
 
@@ -329,6 +367,190 @@ def test_a_logout_is_not_held_up_and_cmd_q_still_quits_in_order(monkeypatch):
 def test_the_app_hooks_install_on_a_real_mac():
     pytest.importorskip("webview")
     assert desktop_macos.install_app_hooks(on_quit=lambda: None, on_reopen=lambda: None)
+    assert desktop_macos.install_menus()
+
+
+class _Item:
+    def __init__(self, title="", action=None, key="", name=None, line=False) -> None:
+        self.title, self.does, self.key, self.name, self.line = title, action, key, name, line
+        self.below: _Menu | None = None
+
+    separatorItem = classmethod(lambda cls: cls(line=True))
+    keyEquivalent = lambda self: self.key  # noqa: E731
+    identifier = lambda self: self.name  # noqa: E731
+    isSeparatorItem = lambda self: self.line  # noqa: E731
+    submenu = lambda self: self.below  # noqa: E731
+
+    def setSubmenu_(self, menu: _Menu) -> None:
+        self.below = menu
+
+
+class _Menu:
+    """The part of AppKit's NSMenu that the app uses."""
+
+    def __init__(self, title: str = "", *items: _Item) -> None:
+        self.title, self.items = title, list(items)
+
+    alloc = classmethod(lambda cls: cls())
+    numberOfItems = lambda self: len(self.items)  # noqa: E731
+    itemAtIndex_ = lambda self, i: self.items[i]  # noqa: E731
+    removeAllItems = lambda self: self.items.clear()  # noqa: E731
+
+    def initWithTitle_(self, title: str) -> _Menu:
+        self.title = title
+        return self
+
+    def insertItem_atIndex_(self, item: _Item, at: int) -> None:
+        self.items.insert(at, item)
+
+    def insertItemWithTitle_action_keyEquivalent_atIndex_(self, title, action, key, at) -> _Item:
+        self.items.insert(at, item := _Item(title, action, key))
+        return item
+
+    def addItemWithTitle_action_keyEquivalent_(self, title, action, key) -> _Item:
+        return self.insertItemWithTitle_action_keyEquivalent_atIndex_(
+            title, action, key, len(self.items)
+        )
+
+    def removeItemAtIndex_(self, at: int) -> None:
+        del self.items[at]
+
+    def says(self) -> list[tuple[str, str]]:
+        return [("-", "") if i.line else (i.title, i.key) for i in self.items]
+
+
+@pytest.fixture
+def cocoa(monkeypatch):
+    """pywebview's Mac side, as far as its menus go."""
+
+    class WebKitHost:
+        def willOpenMenu_withEvent_(self, menu, event) -> None:
+            menu.removeAllItems()
+
+    class BrowserView:
+        app = SimpleNamespace(setWindowsMenu_=lambda menu: None)
+        instances: dict = {}
+
+        def _recreate_menus(self, user_menu):
+            main = _Menu()
+            for title, *entries in (
+                ("", ("Quit", "terminate:", "q")),
+                ("Edit", ("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v")),
+                ("View", ("Enter Fullscreen", "toggleFullScreen:", "f")),
+            ):
+                item = main.addItemWithTitle_action_keyEquivalent_(title, None, "")
+                item.setSubmenu_(_Menu(title, *(_Item(*entry) for entry in entries)))
+            return main
+
+    BrowserView.WebKitHost = WebKitHost
+    fake = SimpleNamespace(BrowserView=BrowserView, _state={"debug": False})
+    objc = type(sys)("objc")
+    objc.typedSelector = lambda signature: lambda method: method
+    objc.classAddMethods = lambda cls, methods: [setattr(cls, m.__name__, m) for m in methods]
+    appkit = type(sys)("AppKit")
+    appkit.NSMenu, appkit.NSMenuItem = _Menu, _Item
+    platforms = type(sys)("webview.platforms")
+    platforms.cocoa = fake
+    for name, module in (
+        ("objc", objc),
+        ("AppKit", appkit),
+        ("webview", type(sys)("webview")),
+        ("webview.platforms", platforms),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(desktop_macos, "_menus", False)
+    monkeypatch.setattr(desktop_macos, "on_main_thread", lambda do, *args: do(*args))
+    return fake
+
+
+def test_the_menus_have_what_every_mac_app_has(cocoa):
+    """No Undo and no Redo in Edit, and no Window menu: Cmd+M did nothing."""
+    windows: list[_Menu] = []
+    cocoa.BrowserView.app.setWindowsMenu_ = windows.append
+    assert (
+        desktop_macos.install_menus() and desktop_macos.install_menus()
+    )  # the second does nothing
+    main = cocoa.BrowserView()._recreate_menus([])
+    _, edit, view, window = (item.submenu() for item in main.items)
+    assert edit.says() == [
+        ("Undo", "z"),
+        ("Redo", "Z"),
+        ("-", ""),
+        ("Cut", "x"),
+        ("Copy", "c"),
+        ("Paste", "v"),
+    ]
+    assert view.says() == [("Enter Fullscreen", "f")]
+    assert window.says() == [("Minimize", "m"), ("Zoom", ""), ("Close Window", "w")]
+    assert windows == [window]
+
+
+def test_menus_that_cannot_be_changed_stay_as_they_are(cocoa, monkeypatch):
+    monkeypatch.setattr(_Menu, "initWithTitle_", None)
+    assert desktop_macos.install_menus()
+    main = cocoa.BrowserView()._recreate_menus([])
+    assert [item.title for item in main.items] == ["", "Edit", "View"]
+    monkeypatch.setattr(desktop_macos, "_menus", False)
+    del cocoa.BrowserView.WebKitHost  # another pywebview
+    assert not desktop_macos.install_menus()
+
+
+def test_a_right_click_offers_what_fits_the_window(cocoa):
+    """It opened nothing at all: no Copy, no Paste, no word spelled better."""
+
+    def menu(*names: str) -> _Menu:
+        return _Menu(
+            "",
+            *(
+                _Item(line=True)
+                if name == "-"
+                else _Item(name, name=None if name[0].islower() else f"WKMenuItemIdentifier{name}")
+                for name in names
+            ),
+        )
+
+    assert desktop_macos.install_menus()
+    page = cocoa.BrowserView.WebKitHost()
+    for offered, stays in (
+        (["Reload"], []),
+        (["GoBack", "Reload", "-", "InspectElement"], []),
+        (["LookUp", "-", "SearchWeb", "-", "Copy", "-", "ShareMenu"], None),
+        (["better", "-", "cut", "Copy", "Paste", "-", "SpeechMenu"], None),
+        (["OpenLink", "OpenLinkInNewWindow", "DownloadLinkedFile", "-", "CopyLink"], ["CopyLink"]),
+        (["OpenImageInNewWindow", "DownloadImage", "CopyImage", "-", "Reload"], ["CopyImage"]),
+    ):
+        shown = menu(*offered)
+        page.willOpenMenu_withEvent_(shown, None)
+        assert [i.title or "-" for i in shown.items] == (offered if stays is None else stays)
+    shown = menu("Copy")
+    shown.itemAtIndex_ = None
+    page.willOpenMenu_withEvent_(shown, None)
+    assert not shown.items, "rather none than one that leads away from the app"
+    cocoa._state["debug"] = True
+    shown = menu("Reload", "InspectElement")
+    page.willOpenMenu_withEvent_(shown, None)
+    assert len(shown.items) == 2
+
+
+def test_the_size_of_the_page_changes_on_a_mac_too(cocoa, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    sizes: list[float] = []
+    everywhere: list[bool] = []  # where Tab goes: only to what can be written in, or everywhere
+    preferences = SimpleNamespace(setTabFocusesLinks_=everywhere.append)
+    app = desktop.DesktopApp(Path("app.log"))
+    app._set_up_page()
+    assert app.zoom(1) is None, "there is no window yet"
+    page = SimpleNamespace(
+        setPageZoom_=sizes.append,
+        configuration=lambda: SimpleNamespace(preferences=lambda: preferences),
+    )
+    cocoa.BrowserView.instances["master"] = SimpleNamespace(webview=page)
+    app._set_up_page()
+    assert (sizes, everywhere) == ([], [True]), "as large as it is"
+    assert [app.zoom(1), app.zoom(1), app.zoom(-1)] == [110, 125, 110]
+    page.configuration = None
+    app._set_up_page()  # the next start, with a web view that has no such setting
+    assert sizes == [1.1, 1.25, 1.1, 1.1]
 
 
 # ------------------------------------------------- the page's script policy on the Mac -----
@@ -401,3 +623,140 @@ def test_the_gateway_relaxes_its_policy_only_for_the_desktop_window(tmp_path, mo
         assert "object-src 'none'" in policy("/?shell=desktop")
     finally:
         gateway.stop()
+
+
+def test_the_mac_hears_that_it_should_stay_awake(monkeypatch):
+    """Told once, however often it is asked, and what was told is what is taken back."""
+    told: list[tuple] = []
+    process = SimpleNamespace(
+        beginActivityWithOptions_reason_=lambda kind, why: told.append((kind, why)) or "token",
+        endActivity_=lambda token: told.append((token,)),
+    )
+    foundation = SimpleNamespace(
+        NSActivityUserInitiated=0xFFFFFF,
+        NSProcessInfo=SimpleNamespace(processInfo=lambda: process),
+    )
+    monkeypatch.setitem(sys.modules, "Foundation", foundation)
+    monkeypatch.setattr(desktop_macos, "_work", None)
+    desktop_macos.stay_awake(False)
+    assert told == []
+    for _ in range(2):
+        desktop_macos.stay_awake(True)
+        desktop_macos.stay_awake(True)
+        assert told.pop() == (0xFFFFFF, "Cagentic is working") and not told
+        desktop_macos.stay_awake(False)
+        desktop_macos.stay_awake(False)
+        assert told.pop() == ("token",) and not told
+
+
+# ---------------------------------------------------------------------- its messages ----
+
+
+class MessageCentre:
+    """macOS' side of a message, as far as the app talks to it."""
+
+    def __init__(self, takes: bool) -> None:
+        self.takes, self.shown, self.listener = takes, [], None
+
+    def setDelegate_(self, listener) -> None:
+        self.listener = listener
+
+    def deliverNotification_(self, message) -> None:
+        assert self.listener.userNotificationCenter_shouldPresentNotification_(self, message)
+        if self.takes:
+            self.shown.append(message)
+            self.listener.userNotificationCenter_didDeliverNotification_(self, message)
+
+    def click(self) -> None:
+        message = self.shown.pop()
+        self.listener.userNotificationCenter_didActivateNotification_(self, message)
+
+
+@pytest.fixture
+def message_centre(monkeypatch):
+    class Thing:
+        @classmethod
+        def alloc(cls):
+            return cls()
+
+        def init(self):
+            return self
+
+    class Message(Thing):
+        def __getattr__(self, name: str):
+            if name.startswith("set"):
+                return lambda value: self.__dict__.__setitem__(name[3:-1], value)
+            raise AttributeError(name)
+
+        def identifier(self) -> str:
+            return self.__dict__["Identifier"]
+
+    centre = MessageCentre(takes=True)
+    foundation = SimpleNamespace(
+        NSObject=Thing,
+        NSUserNotification=Message,
+        NSUserNotificationCenter=SimpleNamespace(defaultUserNotificationCenter=lambda: centre),
+    )
+    monkeypatch.setitem(sys.modules, "Foundation", foundation)
+    monkeypatch.setitem(
+        sys.modules, "objc", SimpleNamespace(typedSelector=lambda signature: lambda method: method)
+    )
+    monkeypatch.setattr(desktop_macos, "on_main_thread", lambda do: do())
+    monkeypatch.setattr(desktop_macos, "TAKEN_WITHIN", 0.05)
+    monkeypatch.setattr(desktop_macos, "_listener", None)
+    monkeypatch.setattr(desktop_macos, "_clicks", {})
+    monkeypatch.setattr(desktop_macos, "_taken", set())
+    monkeypatch.setattr(desktop_macos, "_hooks", {})
+    return centre
+
+
+def test_a_message_comes_from_cagentic_and_a_click_does_what_it_is_about(message_centre):
+    """It came from "Script Editor", and a click on it opened that."""
+    done: queue.Queue[str] = queue.Queue()
+    ways = (lambda: done.put("clicked"), lambda: done.put("the other way"))
+    desktop_macos.notify("Call mum", "Reminder for 17:00.", *ways)
+    assert vars(message_centre.shown[0])["Title"] == "Call mum"
+    with pytest.raises(queue.Empty):
+        done.get(timeout=0.3)
+    message_centre.click()
+    assert done.get(timeout=5) == "clicked"
+    # One that stayed there from before the last start.
+    desktop_macos._hooks["reopen"] = lambda: done.put("opened")
+    desktop_macos.notify("Call mum", "Reminder for 17:00.", *ways)
+    desktop_macos._clicks.clear()
+    message_centre.click()
+    assert done.get(timeout=5) == "opened"
+
+
+@pytest.mark.parametrize("trouble", ["not taken", "no centre", "no such thing"])
+def test_a_message_that_macos_does_not_take_goes_the_other_way(
+    message_centre, monkeypatch, trouble
+):
+    """A lost reminder is worse than one with a strange name on it."""
+    message_centre.takes = False
+    if trouble == "no centre":  # started from a source checkout
+        sys.modules["Foundation"].NSUserNotificationCenter = SimpleNamespace(
+            defaultUserNotificationCenter=lambda: None
+        )
+    elif trouble == "no such thing":  # in a macOS to come
+        del sys.modules["Foundation"].NSUserNotificationCenter
+    done: queue.Queue[str] = queue.Queue()
+    ways = (lambda: done.put("clicked"), lambda: done.put("the other way"))
+    desktop_macos.notify("Call mum", "Reminder for 17:00.", *ways)
+    assert done.get(timeout=5) == "the other way"
+    with pytest.raises(queue.Empty):
+        done.get(timeout=0.2)
+
+
+def test_what_the_app_says_on_a_mac_goes_through_its_own_messages(tmp_path, monkeypatch):
+    sent = []
+    monkeypatch.setattr(desktop.sys, "platform", "darwin")
+    monkeypatch.setattr(desktop_macos, "notify", lambda *said: sent.append(said))
+    app = desktop.DesktopApp(tmp_path / "log")
+    app.announce([{"title": "Call mum", "body": "Reminder for 17:00.", "kind": "reminder"}])
+    title, body, clicked, _ = sent.pop()
+    assert (title, body, clicked) == ("Call mum", "Reminder for 17:00.", app.open_notices)
+    tray = bg.Tray(tmp_path / "icon.png", on_open=lambda: None, on_quit=lambda: None)
+    tray._icon, tray._held = SimpleNamespace(notify=lambda *said: None), None
+    tray.notify("Open it to update.", "Cagentic 1.2 is available")
+    assert sent.pop()[:2] == ("Cagentic 1.2 is available", "Open it to update.")

@@ -46,7 +46,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
-from . import processes
+from . import known_folders, processes
 from .state import AppState
 
 _log = logging.getLogger(__name__)
@@ -408,11 +408,13 @@ def _path_subjects(path: str, workspace: Path) -> tuple[list[str], list[str]]:
         leads_to += [inside, str(root / inside)]
     except ValueError:
         pass
-    spellings = [*leads_to, path, str(written)]
-    try:
-        spellings.append(written.relative_to(root).as_posix())
-    except ValueError:
-        pass
+    spellings = [*leads_to, path]
+    for spelling in (written, known_folders.usual(written), known_folders.usual(real)):
+        spellings.append(str(spelling))
+        try:
+            spellings.append(spelling.relative_to(root).as_posix())
+        except ValueError:
+            pass
     return leads_to, spellings
 
 
@@ -1358,10 +1360,10 @@ def rule_title(rule: str) -> str:
     if tool in SHELL_TOOLS:
         return f"{pattern[:-2]} …" if pattern.endswith(" *") else pattern
     place = pattern[:-2] if pattern.endswith("/*") else pattern
-    if tool in EDIT_TOOLS:
-        return f"changes to files in {place}"
-    if tool == "read_file":
-        return f"reading files in {place}"
+    if tool in EDIT_TOOLS or tool == "read_file":
+        what = "reading" if tool == "read_file" else "changes to"
+        folder = place.replace("/", os.sep)  # as the rest of the card writes it on Windows
+        return f"{what} files in {folder}"
     if tool in FETCH_TOOLS:
         return f"pages on {place.split('://')[-1]}"
     if tool == "mcp_call":
