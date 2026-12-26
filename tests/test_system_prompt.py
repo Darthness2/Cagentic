@@ -173,7 +173,10 @@ def test_what_is_switched_off_is_said_instead_of_promised():
     assert "Settings > Tools" in text and "Never say you did it" in text
     without = prompt_for(set(DEFAULT_GROUPS) - {"reminders"})
     assert "Switched off right now: keeping notes, setting reminders" in without
-    everything = prompt_for(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS))
+    # "What are my open pull requests?" with GitHub off, as it is at first, got made up ones.
+    without = prompt_for(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS))
+    assert "Switched off right now: reading and opening issues" in without
+    everything = prompt_for(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS) | {"github"})
     assert "Switched off right now" not in everything
     assert "setting reminders" in everything
 

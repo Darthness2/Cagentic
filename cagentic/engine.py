@@ -978,6 +978,7 @@ _ABILITIES: tuple[tuple[str, str], ...] = (
     ("shell", "opening apps and running commands"),
     ("browser", "using their Chrome browser"),
     ("git", "working with Git"),
+    ("github", "reading and opening issues, pull requests and files on GitHub"),
     ("mcp", "reaching other services (Notion, Google Drive, Slack, …) through MCP"),
 )
 
