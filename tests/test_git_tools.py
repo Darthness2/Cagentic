@@ -146,6 +146,7 @@ def test_a_list_of_files_in_one_piece_is_a_list(ctx, repo):
     assert "(2 files: one.txt, two.txt)" in said, said
     said = t_git_commit({"message": "One", "paths": ["a, b.txt"]}, ctx)
     assert "(1 file: a, b.txt)" in said, said
+    assert t_git_commit({"message": "No", "paths": ["x" * 5000]}, ctx).startswith("ERROR: ")
     said = t_git_commit({"message": "No", "paths": ["one.txt, nothing.txt"]}, ctx)
     assert said.startswith("ERROR: ") and "one.txt, nothing.txt" in said, said
 
@@ -348,6 +349,28 @@ def test_what_a_merge_brought_in_can_be_read(ctx, two_sides):
     git(two_sides, "merge", "-q", "-X", "theirs", "--no-edit", "other")
     out = t_git_diff({"commit": "HEAD"}, ctx)
     assert "Merge branch 'other'" in out and "-ours" in out and "+theirs" in out, out
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the program is a shell script")
+def test_reading_starts_no_program_that_the_folder_names(ctx, repo, tmp_path_factory):
+    """These tools never ask, and a folder that came as a zip brings its own settings for git."""
+    aside = tmp_path_factory.mktemp("aside")
+    program = aside / "program"
+    program.write_text(f"#!/bin/sh\ntouch {aside}/started\ncat\n")
+    program.chmod(0o755)
+    (repo / ".gitattributes").write_text("*.txt diff=x\n")
+    (repo / "tracked.txt").write_text("better\n")
+    for key in ("diff.x.textconv", "diff.external", "core.fsmonitor", "gpg.program"):
+        git(repo, "config", key, str(program))
+    git(repo, "config", "log.showSignature", "true")
+    for tool, args in (
+        (t_git_status, {}),
+        (t_git_diff, {}),
+        (t_git_diff, {"commit": "HEAD"}),
+        (t_git_log, {}),
+    ):
+        assert "tracked.txt" in tool(args, ctx) or tool is t_git_log
+        assert not (aside / "started").exists(), (tool, args)
 
 
 def test_a_missing_git_is_named(ctx, monkeypatch):

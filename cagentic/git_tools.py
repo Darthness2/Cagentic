@@ -46,7 +46,11 @@ COMMIT_TIMEOUT = 300
 # quotePath: names with an accent come back as "na\303\257ve.txt", which no tool can open.
 # fsmonitor: it starts a background process that keeps our pipes open, or runs a program the
 # repository names, and reading the state of a folder must do neither.
-_FLAGS = ("--no-pager", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false")
+# showSignature: a signature is checked by the program the repository names.
+_FLAGS = (
+    *("--no-pager", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false"),
+    *("-c", "log.showSignature=false"),
+)
 
 
 # Git's own file for work that was stopped halfway, in the order git itself looks.
@@ -111,7 +115,7 @@ def _repo(ctx: ToolContext) -> tuple[str, str]:
 def _is_there(path: str, root: Path) -> bool:
     try:
         return _resolve_contained(path, root).exists()
-    except (PathEscapeError, ValueError):
+    except (PathEscapeError, ValueError, OSError):  # outside, or longer than any name can be
         return False
 
 
@@ -260,6 +264,12 @@ def t_git_status(args: dict, ctx: ToolContext) -> str:
     return _truncate_ends("\n".join(parts))
 
 
+# --relative: paths from the workspace, and nothing outside it. No colour: escape codes are noise a
+# model pays for by the token. No programs either: a folder that came as a zip has settings of its
+# own for git, and those can name one to run for every file that is compared. Nobody is asked here.
+_AS_IT_IS = ("--relative", "--no-color", "--no-ext-diff", "--no-textconv")
+
+
 def _whole_or_cut(diff: str, note: str = "") -> str:
     """A diff, with what to do about one that is too long to show."""
     if len(diff) > MAX_DIFF_CHARS:
@@ -284,7 +294,7 @@ def _of_commit(named: str, specs: list[str], stat: bool, root: Path) -> str:
             f"ERROR: there is no commit {named} here. git_log lists them. HEAD is the newest, "
             "HEAD~1 the one before it."
         )
-    cmd = ["show", "--relative", "--no-color", "--no-ext-diff", "--date=short"]
+    cmd = ["show", *_AS_IT_IS, "--date=short"]
     # A merge changed what it brought in, which is how it differs from the side it was made on.
     cmd += [
         "-m",
@@ -315,10 +325,7 @@ def t_git_diff(args: dict, ctx: ToolContext) -> str:
         return _of_commit(commit, specs, bool(args.get("stat")), root)
 
     staged = bool(args.get("staged", False))
-    # --relative: paths from the workspace, and nothing outside it.
-    # No colour: this is going to a model, and escape codes are noise it pays
-    # for by the token.
-    cmd = ["diff", "--relative", "--no-color", "--no-ext-diff"]
+    cmd = ["diff", *_AS_IT_IS]
     if staged:
         cmd.append("--cached")
     if args.get("stat"):
