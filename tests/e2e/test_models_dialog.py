@@ -1339,7 +1339,9 @@ def test_a_model_that_the_library_does_not_list_is_said_to_be_missing(dialog: Di
     the list is a selection was only said when nothing at all was found."""
     page, expect = dialog.page, sync_api.expect
     dialog.says[LIBRARY] = lambda q: {
-        "results": [{**FAMILIES[0], "only_close": q["q"].startswith("mistral")}]
+        "results": [
+            {**FAMILIES[0], "only_close": q["q"].startswith("mistral"), "slip": q["q"] == "qwem3"}
+        ]
     }
     dialog.open("Lib")
     note, direct = page.locator("#mbList .mb-callout"), page.locator("#mbList .mb-direct code")
@@ -1350,6 +1352,10 @@ def test_a_model_that_the_library_does_not_list_is_said_to_be_missing(dialog: Di
     expect(note).to_contain_text("“mistral small” isn’t in this list")
     expect(note).to_contain_text("type that")
     assert direct.count() == 0 and dialog.rows() == ["Qwen3"]
+    # A slip of the finger gets the word, too, but no model of that name to download.
+    page.fill("#mbSearch", "qwem3")
+    expect(note).to_contain_text("“qwem3” isn’t in this list")
+    assert direct.count() == 0
     # As Ollama writes it, it can be downloaded right here.
     page.fill("#mbSearch", "mistral-small3.2")
     expect(direct).to_have_text("mistral-small3.2")

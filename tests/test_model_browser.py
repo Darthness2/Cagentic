@@ -1484,6 +1484,11 @@ def test_library_search_matches_name_and_description():
         ("deepsek r1", "deepseek-r1"),
         ("qwem3", "qwen3"),
         ("gemma 2", "gemma4"),
+        # What it is for, around the name. "for" stands in some descriptions and not in others.
+        ("qwen3 8b for coding", "qwen3"),
+        ("llama 3.1 8b for writing", "llama3.1"),
+        ("the best model for coding", "qwen3-coder"),
+        ("qwem3 for coding", "qwen3"),
     ],
 )
 def test_the_library_is_searched_the_way_people_remember_a_name(typed, first):
@@ -1516,8 +1521,19 @@ def test_a_library_search_says_which_size_was_asked_for(typed, asked):
         ("mistral", True),
         ("gemma 27b", True),
         ("gpt-oss:20b", True),
+        # These were taken for slips of the finger: SmolLM2, which can't see, came without a word.
+        ("smolvlm2", False),
+        ("gemma3n", False),
+        ("gemma 3n", False),
+        ("mixtral", False),
+        ("magistral", False),
         ("qwem3", True),  # a slip of the finger
-        # What a model can do is no name that could be missing.
+        # What a model can do is no name that could be missing, nor are the words around it.
+        ("qwen3 8b for coding", True),
+        ("llama 3.1 8b for writing", True),
+        ("qwen4 8b for coding", False),
+        ("mistral small for coding", False),
+        ("the best model for coding", True),
         ("coding", True),
         ("qwen vision", True),
         ("", True),
@@ -1525,6 +1541,13 @@ def test_a_library_search_says_which_size_was_asked_for(typed, asked):
 )
 def test_a_library_search_says_when_the_model_that_was_named_is_not_listed(typed, listed):
     assert {row["only_close"] for row in model_hub.search_library(typed)} == {not listed}
+
+
+@pytest.mark.parametrize(
+    "typed, slip", [("qwem3", True), ("deapseek", True), ("qwen3", False), ("smolvlm2", False)]
+)
+def test_a_library_search_says_when_it_took_the_text_for_a_slip(typed, slip):
+    assert {row["slip"] for row in model_hub.search_library(typed)} == {slip}
 
 
 def test_a_library_search_puts_names_before_descriptions():
