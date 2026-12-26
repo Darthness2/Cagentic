@@ -59,6 +59,16 @@ def really(path: Path, root: Path) -> Path:
     return path
 
 
+def usual(path: Path) -> Path:
+    """The other way round: `path` by the name everybody knows. Who forbids ``~/Documents/*`` means
+    the documents, wherever OneDrive has put them."""
+    for name, at in moved().items():
+        for there in (at, at.resolve()):
+            if path.is_relative_to(there):
+                return Path.home() / name / path.relative_to(there)
+    return path
+
+
 def for_the_prompt() -> str:
     """A line for the system prompt, or "" where the folders are where a model expects them."""
     told = ", ".join(f"{name} is {at}" for name, at in moved().items())

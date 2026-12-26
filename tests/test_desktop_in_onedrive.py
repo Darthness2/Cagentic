@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from cagentic import known_folders
+from cagentic import known_folders, permissions
 from cagentic.engine import fetch_system_prompt_parts
 from cagentic.state import AppState
 from cagentic.tools import ToolContext, t_list_dir, t_read_file, t_set_workspace, t_write_file
@@ -51,6 +51,25 @@ def test_what_is_left_at_the_old_place_can_still_be_used(home) -> None:
     # Somebody who works in there means that one.
     assert t_write_file({"path": "new.txt", "content": "x"}, at(old)).startswith("OK")
     assert (old / "new.txt").is_file()
+
+
+def test_what_is_forbidden_on_the_desktop_stays_forbidden(home) -> None:
+    """The person writes the rule for ~/Desktop, and the file is in OneDrive: whatever the two are
+    called, it is the same folder."""
+    real = home / "OneDrive" / "Masaüstü"
+    names = ["~/Desktop", "Desktop", f"{home}/Desktop", str(real), "OneDrive/Masaüstü"]
+    for forbidden in names:
+        for asked in names:
+            covered = permissions._deny_rule_covers(
+                f"read_file({forbidden}/*)", "read_file", {"path": f"{asked}/a.txt"}, home
+            )
+            assert covered, (forbidden, asked)
+    elsewhere = {"path": "OneDrive/a.txt"}
+    assert not permissions._deny_rule_covers("read_file(~/Desktop/*)", "read_file", elsewhere, home)
+    # What is allowed is allowed for the folder the file really is in.
+    args = {"path": "Desktop/a.txt", "content": ""}
+    assert permissions._allow_rule_covers(f"write_file({real}/*)", "write_file", args, home)
+    assert not permissions._allow_rule_covers("write_file(~/Desktop/*)", "write_file", args, home)
 
 
 def test_the_model_hears_where_the_folders_are(home, monkeypatch) -> None:

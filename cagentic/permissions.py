@@ -46,7 +46,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
-from . import processes
+from . import known_folders, processes
 from .state import AppState
 
 _log = logging.getLogger(__name__)
@@ -397,11 +397,13 @@ def _path_subjects(path: str, workspace: Path) -> tuple[list[str], list[str]]:
         leads_to += [inside, str(root / inside)]
     except ValueError:
         pass
-    spellings = [*leads_to, path, str(written)]
-    try:
-        spellings.append(written.relative_to(root).as_posix())
-    except ValueError:
-        pass
+    spellings = [*leads_to, path]
+    for spelling in (written, known_folders.usual(written), known_folders.usual(real)):
+        spellings.append(str(spelling))
+        try:
+            spellings.append(spelling.relative_to(root).as_posix())
+        except ValueError:
+            pass
     return leads_to, spellings
 
 
