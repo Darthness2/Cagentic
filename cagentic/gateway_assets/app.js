@@ -8269,7 +8269,7 @@ function mbPull(name){ return mb.pulls.find(p=>mbKey(p.model)===mbKey(name)); }
 // What a model can do, as words in the line under its name. ("Vision", "Tools" and "Reasoning" stood
 // there as chips, three to a row, and said the same on nearly every one.)
 function mbCaps(caps){
-  const say={vision:'Sees pictures',tools:'Uses tools',thinking:'Reasons first',embedding:'For searching, not for chat',gated:'Has a licence to accept'};
+  const say={vision:'Sees pictures',tools:'Uses tools',thinking:'Thinks first',embedding:'For searching, not for chat',gated:'Has a licence to accept'};
   return (caps||[]).map(c=>say[c]||c);
 }
 function mbLine(parts){ return parts.filter(Boolean).map(esc).join(' \u00b7 '); }
@@ -8421,7 +8421,7 @@ function mbRenderRecommended(){
   const best=mbInstalledSet().has(mbKey(r.best_installed))?r.best_installed:'', mine=best&&mbInstalledRow(best);
   const cards=(best?'<div class="mb-pick lead" data-row="'+esc(best)+'"><div class="mb-pick-head"><span class="mb-eyebrow">'+role.best+'</span></div>'+
       '<h4 title="'+esc(best)+'">'+esc(modelTitle(best))+'</h4><p>You already have the model that suits this computer best.</p>'+
-      '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([mine&&mine.size?fmtSize(mine.size):''])+'</span>'+mbUseButton(best,'Use',true)+'</div></div>':'')+picks.map((p,i)=>{
+      '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([mine&&mine.size?fmtSize(mine.size):''])+'</span>'+mbUseButton(best,true)+'</div></div>':'')+picks.map((p,i)=>{
     // Two cards under one heading left it open what tells them apart.
     const says=!had.has(p.role)?role[p.role]||'':p.role==='big'?'Another big one':'Another choice'; had.add(p.role);
     // For the others the heading has said it: "For writing code. Trained for writing and fixing code."
@@ -8654,14 +8654,14 @@ function mbActionButton(model,opts={}){
   return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(name)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+' aria-label="Download '+esc(name)+'"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
 }
 // For a model that is on this computer: Use, or why there is nothing to press.
-function mbUseButton(model,text='Use',primary=false){
+function mbUseButton(model,primary=false){
   const row=mbInstalledRow(model);
   if(mb.deleting.has(mbKey(model))) return '<span class="mb-state-pill">Deleting…</span>';
   if(mbKey(state.settings.model)===mbKey(model)) return '<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>';
   if(row&&row.unsupported) return mbCantRun(row.unsupported);
   if(row&&row.can_chat===false) return '<span class="mb-state-pill" title="It is made for searching texts and can’t chat.">Not for chat</span>';
   if(!mb.ollamaUp&&!isBig(model)) return '<span class="mb-state-pill" title="Ollama isn’t running, so this model can’t be used right now.">Installed</span>';
-  return '<button class="mb-btn'+(primary?' primary':'')+'" type="button" data-use="'+esc(model)+'" aria-label="'+esc(text==='Use'?'Use '+modelTitle(model):text)+'">'+esc(text)+'</button>';
+  return '<button class="mb-btn'+(primary?' primary':'')+'" type="button" data-use="'+esc(model)+'" aria-label="'+esc('Use '+modelTitle(model))+'">Use</button>';
 }
 // A press is answered at once, before the gateway has: the button says what it is doing and takes no
 // second press. aria-disabled, because a disabled button loses the keyboard focus it was pressed with.
@@ -9102,7 +9102,7 @@ async function mbEnded(p){
   // Chosen while it was tried out: "is ready" stood beside "Loading 14s" in the header.
   const inUse=/^(?:loading|loaded)$/.test(modelState(state.settings.model).kind);
   if(mbKey(state.settings.model)===mbKey(p.model)){ if((!waited||mbIsOpen())&&!inUse) mbToast(name+' is downloaded.'); }
-  else if(!mbIsOpen()) toast(name+' is downloaded.',false,{label:'Use it',run:()=>takeModel(mbOwnName(p.model))});
+  else if(!mbIsOpen()) toast(name+' is downloaded.',false,{label:'Use',run:()=>takeModel(mbOwnName(p.model))});
 }
 function mbPercent(p){ return p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0; }
 function mbLeft(seconds){
@@ -9195,7 +9195,7 @@ function mbDownloadRow(p){
   // with a big model, it is installed: too late to cancel, and good to use.
   // One that waits for Ollama needs that, and goes on by itself then: "Try now" could do nothing.
   const wait=p.ollama==='stopped'?ollamaAway(p.problem).button('mb-btn primary'):button('pull','Try now');
-  const action=running?(p.stopping?'':p.usable?mbUseButton(p.model,'Use now',true):(p.waiting?wait:'')+button('cancel','Cancel',' quiet')):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
+  const action=running?(p.stopping?'':p.usable?mbUseButton(p.model,true):(p.waiting?wait:'')+button('cancel','Cancel',' quiet')):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,true))
     :p.state==='cancelled'?(mbInstalledRow(p.model)?button('delete','Delete'):''):p.blocked?button('pull','Download anyway'):p.can_retry===false?button('find','Pick another','','Pick another instead of'):button('pull','Try again');
   return '<div class="mb-dl mb-dl-'+esc(p.state)+(p.warning?' mb-dl-warn':'')+'" data-row="'+esc(p.model)+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
     '<span class="mb-dl-meta">'+(running?esc(mbProgress(p)):mbReason(p.state==='error'?(p.error||p.status):(p.warning||p.status),p.model))+'</span>'+

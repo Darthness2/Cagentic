@@ -553,6 +553,14 @@ def test_the_clock_of_a_load_starts_when_the_load_does() -> None:
     assert header({**loading, "waits_for": "reply"}, waiting=told) == "Loading 21s"
 
 
+def test_thinking_and_taking_a_model_have_one_name_each() -> None:
+    """A model "Reasons first" on its page, was to "Think before answering" in Tuning, and was
+    "Thinking" in the chat. And one button had four texts: Use, Use it, Use now, Start using it."""
+    assert "thinking:'Thinks first'" in JS and '<label for="tn-think">Thinking</label>' in HTML
+    for other in ("Reasons first", "Think before", "Use it'", "Use now", "Start using it"):
+        assert other not in JS + HTML, other
+
+
 def test_the_corner_only_speaks_up_when_something_is_wrong() -> None:
     states = JS[JS.index("function setConnectionState") : JS.index("function showBootState")]
     assert "online:{label:'',title:''}" in states

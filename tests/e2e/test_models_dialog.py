@@ -874,7 +874,7 @@ def test_a_finished_download_whose_model_is_gone_again_is_not_offered(dialog: Di
     dialog.open("Installed")
     row = dialog.page.locator("#mbDownloads .mb-dl")
     row.wait_for()
-    assert row.get_by_role("button", name="Start using it").count() == 1
+    assert row.get_by_role("button", name="Use Llama 3.2 3B").count() == 1
     dialog.says["/api/models/delete"] = dialog.says[INSTALLED] = {"available": True, "models": []}
     dialog.delete()
     row.wait_for(state="detached")
@@ -1697,13 +1697,13 @@ def test_a_model_that_is_still_being_tried_out_can_be_used_already(dialog: Dialo
     dialog.says[INSTALLED] = {"available": True, "reason": "", "models": both}
     tried = {**busy, "status": "Downloaded. Making sure it runs…", "usable": True}
     dialog.says[PULLS] = {"pulls": [tried]}
-    sync_api.expect(row.get_by_role("button")).to_have_text(["Use now"])
+    sync_api.expect(row.get_by_role("button")).to_have_text(["Use"])
     sync_api.expect(file_row.get_by_role("button", name="Use")).to_be_visible()
     sync_api.expect(page.locator("#mbTabInstalled")).to_contain_text("2")
     dialog.says[USE] = lambda asked: {"model": asked["model"]}
     dialog.says[LOAD] = {"models": []}
     dialog.says[CATALOG] = {"active": name, "groups": []}  # what the page asks for after a choice
-    row.get_by_role("button", name="Use now").click()
+    row.get_by_role("button", name="Use Tiny").click()
     # At the click, before anything has answered.
     assert page.inner_text("#msName") == "Tiny"
     page.wait_for_selector("#modelsModal", state="hidden")
@@ -1859,7 +1859,7 @@ def test_no_notice_about_a_model_that_the_header_is_at_work_with(dialog: Dialog)
     assert note.count() == 0
     dialog.says[PULLS] = {"pulls": [pull(other, "done")]}
     sync_api.expect(note).to_contain_text("Qwen3 8B is downloaded.")
-    assert note.get_by_role("button", name="Use it").is_visible()
+    assert note.get_by_role("button", name="Use").is_visible()
 
 
 def test_a_download_that_cagentic_was_closed_on_is_told_when_it_opens(dialog: Dialog) -> None:
