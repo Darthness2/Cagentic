@@ -25,6 +25,7 @@ from cagentic import (
     sessions,
     terminal_background,
     terminal_models,
+    versions,
 )
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent, _RenderState, render_event, show_ended
@@ -994,6 +995,30 @@ def test_what_runs_ends_with_what_asked_for_it(terminal, ollama, monkeypatch, co
         lines = ["/new", "/sessions", "/delete 1"]
     typed(terminal, monkeypatch, "In the background", *lines)
     assert background.running() == []
+
+
+def test_a_chat_left_in_the_terminal_gets_it_where_it_was_asked_for(
+    terminal, ollama, monkeypatch
+) -> None:
+    """Its reply was written anew in the app meanwhile, and nobody had asked for it there."""
+    monkeypatch.setattr(terminal_background, "above_the_prompt", lambda show: show() or True)
+
+    def stored() -> dict:
+        return sessions.load(sessions.list_all()[0]["id"])
+
+    def written_anew() -> None:
+        chat = stored()
+        anew = [{**chat["messages"][0], "_id": "2"}, {"role": "assistant", "content": "No."}]
+        chat["messages"] = versions.keep(chat["messages"], anew, 0)
+        sessions.save(chat)
+        its_end(ollama)
+        _until(lambda: "All done." in str(stored()["messages"]))
+
+    one_helper(ollama)
+    typed(terminal, monkeypatch, "In the background", "/new", written_anew)
+    messages = stored()["messages"]
+    [left] = messages[0]["_versions"]["others"]
+    assert (titles(messages), titles(left)) == ([], [("Read it all", "done")])
 
 
 def test_a_retry_that_gets_no_reply_ends_nothing(terminal, ollama, monkeypatch, capsys) -> None:

@@ -116,7 +116,8 @@ class Beside:
             self._agent.messages.extend(ended)
             self._save()
         elif not self._agent.state.dry_run and (left := sessions.load(chat)) is not None:
-            left["messages"] += ended
+            for message in ended:
+                background.tell(left["messages"], message)
             sessions.save(left)
             for message in ended:
                 step = reported(message)
