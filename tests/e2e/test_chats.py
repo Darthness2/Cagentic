@@ -306,21 +306,21 @@ def test_an_answer_that_comes_in_late_does_not_bring_back_an_old_list(app, windo
     page.reload()
     answers_late(page, "/api/projects/add_chat", 0.4)
     page.click("[aria-label='New chat in Trips']")
-    say(page, "Lisbon")
+    say(page, "a weekend in Lisbon")
     time.sleep(0.8)
-    assert listed(page) == ["About Lisbon"]
+    assert listed(page) == ["About a weekend in Lisbon"]
     assert page.evaluate("state.chats.map(c => c.project_id)") == [project]
     # Nor does it take a new name back: a double click opens the chat too.
     page.click("#sidebarNewChatBtn")
-    say(page, "pears")
+    say(page, "pears for a cake")
     answers_late(page, "/api/chats/load", 0.6)
-    page.locator(".ci-title", has_text="About Lisbon").dblclick()
+    page.locator(".ci-title", has_text="About a weekend in Lisbon").dblclick()
     page.wait_for_selector("#sessionList .name-field:focus")
     page.keyboard.type("Portugal")
     page.keyboard.press("Enter")
     until(lambda: page.inner_text("#conversationTitle"), "Portugal")
     time.sleep(1.2)
-    assert sorted(listed(page)) == ["About pears", "Portugal"]
+    assert sorted(listed(page)) == ["About pears for a cake", "Portugal"]
     assert page.inner_text("#conversationTitle") == "Portugal"
 
 
@@ -347,16 +347,16 @@ def test_a_chat_is_renamed_where_its_name_stands(app, window):
     """It took a window over the whole app. A double click opened the chat a second time, and the
     name that was typed after it went out as a message."""
     page = window()
-    say(page, "apples")
-    until(lambda: listed(page), ["About apples"])
+    say(page, "apples for a pie")
+    until(lambda: listed(page), ["About apples for a pie"])
     page.click("#sidebarNewChatBtn")
-    say(page, "pears")
-    until(lambda: listed(page), ["About pears", "About apples"])
+    say(page, "pears for a cake")
+    until(lambda: listed(page), ["About pears for a cake", "About apples for a pie"])
     field = page.locator(".name-field")
 
-    page.locator(".ci-title", has_text="About apples").dblclick()
+    page.locator(".ci-title", has_text="About apples for a pie").dblclick()
     page.wait_for_selector("#sessionList .name-field:focus")
-    assert page.evaluate("getSelection().toString()") == "About apples"
+    assert page.evaluate("getSelection().toString()") == "About apples for a pie"
     page.keyboard.type("Fruit")
     # The list is drawn again while a reply comes in or a title is found. The field stays.
     page.evaluate("() => { _listedChat = ''; state.chats[0].title += '!'; renderSessions(); }")
@@ -365,11 +365,17 @@ def test_a_chat_is_renamed_where_its_name_stands(app, window):
     page.keyboard.press("Enter")
     until(lambda: page.inner_text("#conversationTitle"), "Fruit and nuts")
     until(
-        lambda: sorted(c["title"] for c in sessions.list_all()), ["About pears", "Fruit and nuts"]
+        lambda: sorted(c["title"] for c in sessions.list_all()),
+        ["About pears for a cake", "Fruit and nuts"],
     )
     assert field.count() == 0
     said = [m["content"] for c in sessions.list_all() for m in sessions.load(c["id"])["messages"]]
-    assert sorted(said) == ["apples", "pears", "re: apples", "re: pears"]
+    assert sorted(said) == [
+        "apples for a pie",
+        "pears for a cake",
+        "re: apples for a pie",
+        "re: pears for a cake",
+    ]
 
     # The open chat, from the message box: its title at the top turns into the field.
     page.click("#input")
@@ -388,21 +394,23 @@ def test_a_chat_is_renamed_where_its_name_stands(app, window):
     page.keyboard.press("Delete")
     page.keyboard.press("Enter")
     assert page.inner_text("#conversationTitle") == "Nuts"
-    until(lambda: sorted(c["title"] for c in sessions.list_all()), ["About pears", "Nuts"])
+    until(
+        lambda: sorted(c["title"] for c in sessions.list_all()), ["About pears for a cake", "Nuts"]
+    )
 
 
 def test_a_name_that_cannot_be_saved_goes_back_and_says_so(app, window):
     page = window()
-    say(page, "apples")
-    until(lambda: listed(page), ["About apples"])
+    say(page, "apples for a pie")
+    until(lambda: listed(page), ["About apples for a pie"])
     page.route("**/api/chats/rename", lambda route: route.abort())
     page.locator(".ci-title").dblclick()
     page.wait_for_selector(".name-field:focus")
     page.keyboard.type("Fruit")
     page.keyboard.press("Enter")
     page.wait_for_selector("#appToast.show:has-text('The new name could not be saved. Try again.')")
-    assert listed(page) == ["About apples"]
-    assert page.inner_text("#conversationTitle") == "About apples"
+    assert listed(page) == ["About apples for a pie"]
+    assert page.inner_text("#conversationTitle") == "About apples for a pie"
 
 
 def test_a_project_is_renamed_where_its_name_stands(app, window):
@@ -416,3 +424,37 @@ def test_a_project_is_renamed_where_its_name_stands(app, window):
     page.keyboard.press("Enter")
     until(lambda: page.inner_text(".sess-project .sg-name"), "Lisbon trip")
     until(lambda: [p["name"] for p in projects.list_all()], ["Lisbon trip"])
+
+
+def test_a_project_name_that_is_taken_is_said_in_the_window(app, window):
+    page = window()
+    app.create_project("Trips")
+    time.sleep(1.1)  # the time is kept in seconds
+    app.create_project("Thesis")
+    page.reload()
+    page.click("[aria-label='New chat in Trips']")
+    say(page, "a weekend in Lisbon")
+    page.click("#headerMenuBtn")
+    page.click("#hmProject")
+    # The one used last is on top, as in the sidebar, and the arrow keys go through them.
+    row = lambda: page.evaluate("document.activeElement.querySelector('.proj-name').textContent")  # noqa: E731
+    page.wait_for_selector(".proj-item-j:focus")
+    went = [row()]
+    for key in ("ArrowDown", "ArrowDown", "ArrowUp"):
+        page.keyboard.press(key)
+        went.append(row())
+    assert went == ["Trips", "Thesis", "Trips", "Thesis"]
+
+    # The window closed first, and what had been typed was gone with it.
+    page.click("#projectModalNewBtn")
+    page.wait_for_selector("#newProjectInput:focus")
+    page.keyboard.type("thesis")
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#newProjectWrong:has-text('already a project called “Thesis”')")
+    assert page.evaluate("getSelection().toString()") == "thesis"
+    page.keyboard.type("Garden")
+    assert not page.is_visible("#newProjectWrong")
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#newProjectModal", state="hidden")
+    until(lambda: page.inner_text("#conversationProject"), "Garden")
+    assert sorted(p["name"] for p in projects.list_all()) == ["Garden", "Thesis", "Trips"]

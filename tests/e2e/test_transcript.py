@@ -328,11 +328,15 @@ def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> No
     until(lambda: "Reading them" in page.inner_text(".j-thread"))
     page.click("#stopBtn")
     page.wait_for_selector(".note-row")
-    assert page.inner_text(".note-row") == "This reply was stopped."
+    assert page.inner_text(".assistant-content > .note-row") == "This reply was stopped."
     until(lambda: not app[0].is_busy())
     after = reloaded(page)
     assert "Reading them" in after and "This reply was stopped." in after
     assert "Looked in" in after
+    # It ends the words above it. It stood under their Copy and Regenerate.
+    assert page.evaluate(
+        "document.querySelector('.assistant-content > .note-row.ending').nextElementSibling.className"
+    ).startswith("msg-actions")
 
 
 @pytest.mark.parametrize("case", ["approve", "alias"])

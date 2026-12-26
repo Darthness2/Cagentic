@@ -224,13 +224,14 @@
       <button id="micBtn" class="icon-action" type="button" title="Voice input" data-keys="Mod M" aria-label="Voice input">
         <svg class="ico" aria-hidden="true"><use href="#i-mic"/></svg>
       </button>
+      <!-- Before Send, which keeps its place when both are there: while you type during a reply. -->
+      <button id="stopBtn" class="exec-btn stop-btn hidden" type="button" title="Stop (Esc)" aria-label="Stop">
+        <svg class="ico" aria-hidden="true"><use href="#i-stop"/></svg>
+        <span class="exec-label">Stop</span>
+      </button>
       <button id="send" class="exec-btn" type="button" title="Send (Enter)" aria-label="Send message">
         <svg class="ico" aria-hidden="true"><use href="#i-send"/></svg>
         <span class="exec-label">Send</span>
-      </button>
-      <button id="stopBtn" class="exec-btn stop-btn hidden" type="button" title="Stop generating (Esc)" aria-label="Stop generating">
-        <svg class="ico" aria-hidden="true"><use href="#i-stop"/></svg>
-        <span class="exec-label">Stop</span>
       </button>
     </div>
     <div id="starterPrompts" class="starter-prompts hidden" role="group" aria-labelledby="starterPromptsTitle">
@@ -825,7 +826,6 @@
               <svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg>
             </a>
           </div>
-          <p class="st-note">Set in Geist and Geist Mono, used under the SIL Open Font License.</p>
         </section>
 
       </div>
@@ -923,8 +923,9 @@
     </div>
     <div class="modal-body">
       <label class="sr-only" for="newProjectInput">Project name</label>
-      <input id="newProjectInput" type="text" placeholder="Project name" class="modal-input" autocomplete="off" aria-describedby="newProjectWhat" />
+      <input id="newProjectInput" type="text" placeholder="Project name" class="modal-input" autocomplete="off" aria-describedby="newProjectWhat newProjectWrong" />
       <p id="newProjectWhat" class="field-hint">Keeps chats on one subject together. In its settings you can give all of them the same instructions and background.</p>
+      <p id="newProjectWrong" class="field-hint bad" role="alert" hidden></p>
     </div>
     <div class="modal-foot">
       <button id="newProjectCancel" class="btn-ghost" type="button">Cancel</button>

@@ -2546,7 +2546,13 @@ function addEnding(e){
   const failed=e.how==='failed', n=document.createElement('div');
   n.className='note-row ending'+(failed?' err':''); n.setAttribute('role',failed?'alert':'status'); n.ending=e;
   n.innerHTML=(failed?'<svg class="ico" aria-hidden="true"><use href="#i-warning"/></svg>':'')+'<div class="note-text"></div><div class="note-acts"></div>';
-  getThread().appendChild(n); paintEnding(n); scrollDown();
+  getThread().appendChild(n);
+  // One sentence with nothing to press ends the words above it. It stood under their Copy and Regenerate.
+  if(e.how==='stopped'&&!waysOut(e,n).length){
+    const words=n.previousElementSibling.querySelector('.assistant-content');
+    words.insertBefore(n,words.querySelector(':scope > .msg-actions'));
+  }
+  paintEnding(n); scrollDown();
   // Until it has looked again, the page still believes what this failure just disproved. One that
   // breaks off in the middle has no code for it: Ollama being gone is the likeliest reason.
   const look=e.code==='not_installed'?loadModelCatalog():e.code==='not_running'||failed&&state.busy&&!isCloudModel(wait.spec)?memBroke():null;
@@ -2581,7 +2587,7 @@ function waysOut({how,code,text},note){
   const tune=(label,dial)=>[label,()=>openSettings('tuning',{focus:'#tn-'+dial})];
   const setup=(label,at)=>[label,()=>openSettings('models',{focus:at})];
   // Words that did arrive have Copy and Regenerate under them. A thought alone, or nothing, does not.
-  if(how==='stopped') return note.previousElementSibling?.matches('.msg-row.assistant:not(.tool-only)')?[]:[again];
+  if(how==='stopped') return note.parentElement?.matches('.assistant-content')||note.previousElementSibling?.matches('.msg-row.assistant:not(.tool-only)')?[]:[again];
   if(says('raise the limit in')) return [go,tune('Raise the limit','max_steps')];
   if(says('Say "continue"')) return how==='failed'?[go,again]:[go];
   if(code==='not_running'&&/^Ollama isn/.test(text)) return note.looked&&mem.available?[again,other]
@@ -3415,10 +3421,11 @@ function showCtx(e,chatId){
 let _newProjectForChat=null;
 function showNewProjectModal(forChat=null){
   _newProjectForChat=forChat||null;
-  $('#newProjectInput').value=''; $('#newProjectOk').disabled=true;
+  $('#newProjectInput').value=''; $('#newProjectOk').disabled=true; newProjectSays('');
   openDialog('#newProjectModal','#newProjectInput');
 }
 function closeNewProjectModal(){ closeDialog('#newProjectModal'); }
+function newProjectSays(wrong){ const p=$('#newProjectWrong'); p.textContent=wrong; p.hidden=!wrong; $('#newProjectWhat').hidden=!!wrong; }
 
 function showProjectCtx(e,projectId){
   if(_ctxToggles(e)) return;
@@ -3583,7 +3590,7 @@ function nameByKey(){
   else if(project) startNaming('project',project.dataset.project);
   else if(state.chats.some(c=>c.id===state.currentId)) startNaming('chat',state.currentId,true);
 }
-$('#newProjectInput').addEventListener('input',e=>{ $('#newProjectOk').disabled=!e.target.value.trim(); });
+$('#newProjectInput').addEventListener('input',e=>{ $('#newProjectOk').disabled=!e.target.value.trim(); newProjectSays(''); });
 $('#newProjectModal').addEventListener('click',e=>{ if(e.target.id==='newProjectModal') closeNewProjectModal(); });
 
 // ---- PROJECT PICKER MODAL ---------------------------------------------------
@@ -3596,7 +3603,7 @@ async function showProjectPicker(chatId){
   if(!state.projects.length){
      body.innerHTML='<div class="empty-hint md">No projects yet. Create one below.</div>';
   } else {
-    state.projects.forEach(p=>{
+    projectsInOrder().forEach(p=>{
       const d=document.createElement('button');
       d.type='button';
       d.className='proj-item-j';
@@ -3624,6 +3631,10 @@ function closeProjectPicker(){ closeDialog('#projectModal'); _projPickChatId=nul
 $('#projectModalClose').onclick=closeProjectPicker;
 $('#projectModalCancel').onclick=closeProjectPicker;
 $('#projectModal').addEventListener('click',e=>{ if(e.target.id==='projectModal') closeProjectPicker(); });
+$('#projectModalBody').addEventListener('keydown',e=>{
+  const step={ArrowDown:1,ArrowUp:-1}[e.key], rows=[...e.currentTarget.querySelectorAll('.proj-item-j')], at=rows.indexOf(e.target);
+  if(step&&at>=0){ e.preventDefault(); rows[(at+step+rows.length)%rows.length].focus(); }
+});
 $('#projectModalNewBtn').onclick=()=>{
   const chatId=_projPickChatId;
   closeProjectPicker();
@@ -3662,7 +3673,8 @@ function saveProjectConfig(){
       const r=await api('/api/projects/config',{id,...now});
       state.projects=r.projects; if(_projUnsaved.get(id)===now) _projUnsaved.delete(id);
       renderSessions(); if(log.querySelector('.j-empty')) showEmpty();
-      if(open()&&!_projUnsaved.has(id)) projStatus('Saved');
+      if(r.name_taken){ if(open()) projStatus(r.name_taken,true); else toast(r.name_taken+' The other changes are saved.',true); }
+      else if(open()&&!_projUnsaved.has(id)) projStatus('Saved');
     }catch(e){
       const why=(e&&e.message)||'Try again.';
       if(open()) projStatus('Not saved. '+why,true);
@@ -3679,6 +3691,13 @@ $('#projConfigName').addEventListener('blur',e=>{ const p=state.projects.find(p=
 $('#projConfigName').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); $('#projConfigPrompt').focus(); } });
 
 // ---- SESSIONS ---------------------------------------------------------------
+// By the last message in one of their chats, as the chats themselves. A project went up when it was
+// renamed or a chat was moved, and stayed where it was when it was used.
+function projectsInOrder(){
+  const last={}; state.chats.forEach(c=>{ last[c.project_id]=Math.max(last[c.project_id]||0,c.updated_at||0); });
+  const at=p=>Math.max(p.created_at||0,last[p.id]||0);
+  return [...state.projects].sort((a,b)=>at(b)-at(a));
+}
 function plainTitle(t){ return String(t||'').replace(/[*_`#]+/g,'').replace(/\s+/g,' ').trim(); }
 function currentTitle(){ const c=state.chats.find(c=>c.id===state.currentId); return c?c.title:'New Chat'; }
 function setConversationTitle(value){
@@ -3752,10 +3771,7 @@ function renderSessions(){
   // A chat whose project was deleted still carries that id; it belongs under
   // Chats again rather than nowhere.
   const unaffiliated=state.chats.filter(c=>!c.project_id||!projChats[c.project_id]);
-  // By the last message in one of their chats, as the chats themselves. A project went up when it was
-  // renamed or a chat was moved, and stayed where it was when it was used.
-  const last=p=>Math.max(p.created_at||0,...projChats[p.id].map(c=>c.updated_at||0));
-  const projects=[...state.projects].sort((a,b)=>last(b)-last(a)), started=here?null:projectHere();
+  const projects=projectsInOrder(), started=here?null:projectHere();
   const icon=(name,cls)=>'<svg class="ico '+cls+'" aria-hidden="true"><use href="#'+name+'"/></svg>';
   const section=(name,key,open,toggle,extra)=>{
     const group=document.createElement('div'); group.className='sess-group';
@@ -4717,6 +4733,7 @@ function modelMenuFilter(catalog,query){
 }
 // The line under a name says what the model asks of this computer, in words. The codes (35B, Q4_K_M)
 // stood beside the name and pushed it out of sight ("unsloth/Qwen4-35B-A3…"); they are in the tooltip.
+// So is who packed it ("bartowski"), which the name says itself where two would read the same.
 const FIT={good:['Runs well','Fits this computer with room to spare.'],
   slow:['Runs slowly','It loads, but part of it runs from ordinary memory, so replies are slow.'],
   no:['Too big','It needs more memory than this computer has.'],
@@ -4726,7 +4743,7 @@ function modelFacts(m){
   if(mb.deleting.has(mbKey(m.spec))) return 'Deleting…';
   if(m.missing) return 'Not installed';
   if(m.unsupported&&mm.why===m.spec) return m.unsupported;
-  return [m.remote?'':fmtSize(m.size),m.unsupported?'Can’t run':fitWords(m.fit),m.sees&&(!m.remote||mm.sees)?'Sees pictures':'',m.owner].filter(Boolean).join(' · ');
+  return [m.remote?'':fmtSize(m.size),m.unsupported?'Can’t run':fitWords(m.fit),m.sees&&(!m.remote||mm.sees)?'Sees pictures':''].filter(Boolean).join(' · ');
 }
 function fitWords(fit){ return fit==='no'?'Too big for this computer':(FIT[fit]||[''])[0]; }
 // Every model that can be chosen: one list for the menu, the settings and the command palette.
@@ -5354,7 +5371,7 @@ async function send(text,presentation={}){
 const MAX_ATTACH_BYTES=16*1024*1024;
 let _attachments=[];
 function fmtBytes(n){
-  if(n<1024) return n+' B';
+  if(n<1024) return '';   // "340 B" helps nobody
   if(n<1024*1024) return (n/1024).toFixed(0)+' KB';
   return (n/(1024*1024)).toFixed(1)+' MB';
 }
@@ -5557,8 +5574,13 @@ if(THEME_MEDIA.addEventListener){
 // ---- COMPOSER + WIRING ------------------------------------------------------
 // Up to two fifths of the window: at five lines the box began to scroll, so a longer message or a
 // pasted one was written through a slot.
+// One line stands beside the buttons. More than that has the width of the box, and the buttons a row
+// of their own under it. Always measured beside them: in the wider box the same text could fit on one
+// line again, and it would jump to and fro.
 function autoGrow(){
-  input.style.height='auto';
+  const box=$('#cmdBox'), look=getComputedStyle(input);
+  box.classList.remove('tall'); input.style.height='auto';
+  box.classList.toggle('tall',!!input.value&&input.scrollHeight>parseFloat(look.lineHeight)*1.6+parseFloat(look.paddingTop)+parseFloat(look.paddingBottom));
   input.style.height=Math.min(input.scrollHeight,Math.max(130,Math.round(window.innerHeight*.4)))+'px';
   scrollDown();
 }
@@ -5750,11 +5772,15 @@ $('#sidebarSettingsBtn').onclick=()=>openSettings();
 $('#newProjectModalClose').onclick=closeNewProjectModal;
 $('#newProjectCancel').onclick=closeNewProjectModal;
 $('#newProjectOk').onclick=async()=>{
-  const name=$('#newProjectInput').value.trim(); if(!name) return;
+  const ok=$('#newProjectOk'), name=$('#newProjectInput').value.trim(); if(!name||ok.disabled) return;
+  ok.disabled=true;
+  let r;
+  // The window waits for the answer: closed at once, it took the name along when that was refused.
+  try{ r=await api('/api/projects/create',{name}); }
+  catch(e){ ok.disabled=false; newProjectSays(e.message||'The project could not be created.'); $('#newProjectInput').select(); return; }
   const forChat=_newProjectForChat; _newProjectForChat=null;
   closeNewProjectModal();
   try{
-    const r=await api('/api/projects/create',{name});
     state.projects=r.projects; state._openProjectsRoot=true;
     // The new project by its id: the list is newest-first, so its last entry was
     // the oldest project, which is the one that used to be opened.
@@ -6708,7 +6734,7 @@ function stRenderPlanned(){
     reminder:stToolsOn('reminders')?'No reminders. Ask for one in a chat, like \u201cremind me tomorrow at 9 to call the dentist\u201d.'
       :'No reminders. To let Cagentic set them, turn on \u201cReminders\u201d under Tools.',
     routine:stToolsOn('life')?'No routines. Ask for one in a chat, like \u201cevery weekday at 8, give me the news about space\u201d.'
-      :'No routines. To let Cagentic make them, turn on \u201cGoals and calendar\u201d under Tools.',
+      :'No routines. To let Cagentic make them, turn on \u201cCalendar and goals\u201d under Tools.',
   };
   for(const kind in lists){
     const items=d&&d[kind+'s'], list=lists[kind];
@@ -6765,7 +6791,8 @@ async function tellNoticed(){
 }
 window.addEventListener('focus',tellNoticed); document.addEventListener('visibilitychange',tellNoticed); tellNoticed();
 function stMemMeta(m){
-  const parts=[m.kind_label||'Memory', m.source==='noticed'?'Noticed in a chat':'You told it'];
+  // "About you, You told it" stood under nearly every one. Only what is out of the ordinary is said.
+  const parts=m.source==='noticed'?['Noticed in a chat']:[];
   if(m.folder) parts.push('Only in '+m.folder.split(/[\\/]/).filter(Boolean).pop());
   return parts.join(' · ');
 }
@@ -7028,7 +7055,7 @@ function paletteCompute(q,found){
     return [{...first,group:''},...chats.slice(0,6).map(c=>({...row(c),group:'Recent chats'})),...rest.slice(0,3)];
   }
   const all=[
-    ...state.projects.map(p=>{
+    ...projectsInOrder().map(p=>{
       const n=chats.filter(c=>c.project_id===p.id).length;
       return {group:'Projects',icon:'i-folder',label:p.name,hint:n===1?'1 chat':(n||'No')+' chats',run:()=>showProject(p.id)};
     }),
@@ -8025,7 +8052,7 @@ function mbRenderInstalled(){
         '<span class="mb-row-main"><span class="mb-row-title" title="'+esc(m.name)+'">'+esc(name)+'</span>'+
         (m.unsupported?'<span class="mb-row-sub is-bad">'+esc(m.unsupported)+'</span>'
           :(m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
-           '<span class="mb-row-sub mm-facts">'+mbLine([owner,m.remote||m.can_chat===false?'':fitWords(m.fit),m.source==='found'?'from another app':'',m.modified?'added '+mbAgo(m.modified):''])+'</span>')+'</span>'+
+           '<span class="mb-row-sub mm-facts">'+mbLine([m.remote||m.can_chat===false?'':fitWords(m.fit),m.modified?'Added '+mbAgo(m.modified):'',m.source==='found'?'From another app':'',owner])+'</span>')+'</span>'+
         (m.remote||m.unsupported||going?'':'<button class="mb-btn quiet hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+
         '<span class="mb-row-size">'+esc(m.remote?'Cloud':fmtSize(m.size))+'</span>'+
         '<span class="mb-row-actions">'+mbUseButton(m.name)+(going?'</span></div>':

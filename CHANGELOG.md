@@ -38,7 +38,8 @@ publishes a release.
 - **The dot beside the model is about the model:** green when it is in memory, hollow when it
   isn't, red when it is gone or its engine is off. It used to be green in all three cases.
 - **One readable name everywhere.** "Qwen4 35B A3B", not "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-
-  Q4_K_M" on one screen and "Qwen4-35B-A3B" on another. The exact tag is in the tooltip.
+  Q4_K_M" on one screen and "Qwen4-35B-A3B" on another. The exact tag is in the tooltip. Who packed
+  it ("bartowski") is only said where two would read the same.
 - **The speed under a reply is the model's.** It divided by loading and reading too, so a model
   that writes 28 tokens a second showed 3. The line also names the model that wrote the reply, and
   it is still there when a chat is opened again.
@@ -211,6 +212,8 @@ publishes a release.
 - **In code, words like `def` and `return` stand out,** and so do numbers like `0x8769`. They looked
   like everything else, and names of functions were gray. Output without a language has no empty bar
   over it any more, and ticked lists have the app's own boxes.
+- "This reply was stopped" stands under the last words, not under Copy and Regenerate. If it had only
+  been thinking, there is "Try again".
 - In a chat of more than 320 messages, sending one made the page go far back and race down again.
   What went from the top is behind "Show earlier messages", and is found by Ctrl F as well.
 
@@ -246,9 +249,11 @@ publishes a release.
 
 - **Several messages can wait for a reply**, each with Edit and Don't send. The second used to
   replace the first without a word. They can have files too.
-- **Send stays available while a reply is written:** it appears beside Stop as soon as you type.
+- **Send stays available while a reply is written:** it appears beside Stop as soon as you type, in
+  its usual place. Stop stood there, so a click on Send ended the reply.
 - Stop puts a waiting message back into the box, and leaving the chat keeps it as a draft.
-- The message box grows to two fifths of the window, and a long message you sent folds.
+- The message box grows to two fifths of the window, and a long message you sent folds. **Several
+  lines have the whole width of the box,** with the buttons under them.
 - Opening a chat puts the cursor in the message box. Esc in the two "⋮" menus closes the menu
   without also stopping the reply. Enter waits for a file that is still uploading.
 - The first screen suggests things anybody would ask.
@@ -302,6 +307,8 @@ publishes a release.
   their last message. They changed places when one was renamed, and not when it was used.
 - A new chat in a project could vanish from the list, and a new name turn back into the old one,
   when an answer came in late.
+- **No two projects have the same name.** The window says so and keeps what you typed. "Add to
+  project" lists them in the order of the sidebar, and the arrow keys go through them.
 - **Names in the sidebar have the whole row.** Room was kept for buttons that only show under the
   pointer. A name that is still cut off is shown whole when the pointer rests on it.
 - In a long list of chats the month stays at the top while you scroll, and the open chat no longer
@@ -323,6 +330,7 @@ publishes a release.
   reminders and routines, and backups were kept for the last seven days you opened the app, which
   can be months. Now they go after 7 days, and a deleted chat is taken out of the file as well.
 - Every change says "Saved". Appearance, the voice and the send key changed without a word.
+- About says how an update is going in a sentence. The version stood there twice.
 - Notifications has a button that switches Reminders on when it is off, instead of a sentence about
   it. Devices is there when there is one.
 - **Every section is in reach in a small window.** The list became a row that was cut off after

@@ -222,6 +222,34 @@ def attached(pg) -> str:
     return " ".join(pg.locator(".attach-chip").all_inner_texts())
 
 
+def test_several_lines_have_the_width_of_the_box(page, app):
+    """They ran in a column between the paper clip and the microphone. And Stop stood where Send had
+    been, so a click on Send during a reply was a Stop."""
+
+    def sides(selector: str) -> list[float]:
+        return page.evaluate(
+            "s => { const r = document.querySelector(s).getBoundingClientRect(); return [r.left, r.right]; }",
+            selector,
+        )
+
+    page.fill("#input", "one line")
+    beside, send, box = sides("#input"), sides("#send"), sides("#cmdBox")
+    page.fill("#input", "a good deal more than one line " * 6)
+    wide = sides("#input")
+    assert wide[0] - box[0] < 20 and box[1] - wide[1] < 20
+    assert wide[0] < beside[0] and beside[1] < wide[1]
+    assert sides("#send") == send
+    page.fill("#input", "one line")
+    assert sides("#input") == beside
+
+    start(page, "slow")
+    page.fill("#input", "next")
+    assert sides("#send") == send and sides("#stopBtn")[1] <= send[0]
+    page.fill("#input", "")
+    page.click("#stopBtn")
+    assert until(lambda: not busy(page))
+
+
 def test_everything_written_during_a_reply_is_sent(page, app):
     # A second message replaced the first one, and a file attached meanwhile was left behind.
     gw, _workspace = app

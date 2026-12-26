@@ -657,3 +657,21 @@ def test_a_body_that_is_not_a_json_object_makes_no_project(tmp_path, monkeypatch
         assert request(gw, "/api/projects") == (200, [])
     finally:
         gw.stop()
+
+
+def test_no_two_projects_have_the_same_name(tmp_path, monkeypatch):
+    """They read the same in the sidebar, the search and "Add to project"."""
+    gw = make_gateway(tmp_path, monkeypatch, 19009)
+    said = "There is already a project called “House move”."
+    move = gw.create_project("House move")["project"]["id"]
+    thesis = gw.create_project("Thesis")["project"]["id"]
+    assert gw.create_project(" house  MOVE ") == {"error": said}
+    assert gw.rename_project(thesis, "House move") == {"error": said}
+    # What was written in the settings is kept, only the name isn't.
+    kept = gw.update_project_config(thesis, "Short answers.", "", "House move")
+    assert (kept["name_taken"], kept["project"]["name"]) == (said, "Thesis")
+    assert kept["project"]["system_prompt"] == "Short answers."
+    # Its own name, written another way, is no other project's.
+    assert gw.rename_project(move, "House Move")["project"]["name"] == "House Move"
+    assert gw.update_project_config(thesis, "Short.", "", "Thesis")["name_taken"] == ""
+    assert sorted(p["name"] for p in gw.list_projects()) == ["House Move", "Thesis"]

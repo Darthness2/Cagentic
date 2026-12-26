@@ -143,6 +143,23 @@ def test_a_model_has_one_size() -> None:
     assert "function mbBytes" not in JS and "function mmSize" not in JS
 
 
+@needs_node
+def test_the_line_under_a_name_helps_to_choose() -> None:
+    """ "bartowski" stood under nearly every one. The name says it where two would read the same."""
+    models = [
+        {"spec": "a", "size": 7.3e9, "fit": "good", "owner": "bartowski", "sees": True},
+        {"spec": "b", "size": 226e9, "fit": "no", "owner": "unsloth"},
+        {"spec": "c", "remote": True, "sees": True},
+    ]
+    names = ("modelFacts", "fitWords", "fmtSize", "FIT", "mbKey")
+    known = "const mm={sees:false,why:''};"
+    assert page(f"{json.dumps(models)}.map(modelFacts)", *names, before=known) == [
+        "7.3 GB · Runs well · Sees pictures",
+        "226 GB · Too big for this computer",
+        "",
+    ]
+
+
 # ------------------------------------------------------------ how fast it was --
 
 

@@ -708,6 +708,7 @@ body {
 .attach-chip .ac-thumb { width: 22px; height: 22px; object-fit: cover; border-radius: var(--r-control); flex-shrink: 0; }
 .attach-chip .ac-name { color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attach-chip .ac-meta { color: var(--text-dim); font-size: var(--fs-xs); flex-shrink: 0; }
+.attach-chip .ac-meta:empty { display: none; }
 .attach-chip.pending { opacity: .7; }
 .attach-chip.pending .ac-meta { color: var(--accent); }
 .attach-chip.failed { border-color: rgba(255,90,95,.5); }
@@ -1206,6 +1207,8 @@ body {
 .settings-divider { border: none; border-top: 1px solid var(--border); margin: 4px 0; }
 .section-label { font-size: var(--fs-xs); color: var(--accent); font-weight: 600; }
 .field-hint { font-size: var(--fs-xs); color: var(--text-dim); line-height: 1.4; }
+.field-hint.bad { color: var(--hot); }
+#newProjectWrong { min-height: 2.8em; } /* as tall as the two lines it stands in for */
 .field input[type=number] { background: var(--elev-3); border: 1px solid var(--border); color: var(--text); padding: 8px 11px; font: var(--fs-sm) var(--mono); width: 100%; }
 .field input[type=number]:focus { outline: 0; border-color: var(--accent); }
 .field select, .field input[type=text] { background: var(--elev-3); border: 1px solid var(--border); color: var(--text); padding: 8px 11px; font: var(--fs-sm) var(--mono); }
@@ -2394,7 +2397,7 @@ kbd {
 .st-path { display: block; margin-top: 2px; color: var(--text-2); font: var(--fs-xs)/1.5 var(--code); overflow-wrap: anywhere; user-select: all; }
 .st-value { font: var(--fs-xs) var(--code); color: var(--text-2); max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #stLanAddress { user-select: all; }
-.st-note { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.5; padding: 0 var(--s-1); }
+.st-note { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.5; }
 .st-note-act { display: flex; align-items: center; gap: var(--s-3); }
 .st-note-act[hidden] { display: none; }
 .st-note-act .st-btn { flex: none; }
@@ -2415,14 +2418,14 @@ kbd {
 .st-note-row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s-4); }
 .st-note-row .st-btn { flex: none; }
 /* A part of a pane that stays closed until someone wants it. */
-.st-fold > summary { display: flex; align-items: center; gap: var(--s-2); width: fit-content; min-height: 32px; padding: 0 var(--s-3) 0 var(--s-1); border-radius: var(--r-control); color: var(--text); font-size: var(--fs-sm); font-weight: 600; list-style: none; cursor: pointer; }
+.st-fold > summary { display: flex; align-items: center; gap: var(--s-2); width: fit-content; min-height: 32px; margin-left: calc(-1 * var(--s-1)); padding: 0 var(--s-3) 0 var(--s-1); border-radius: var(--r-control); color: var(--text); font-size: var(--fs-sm); font-weight: 600; list-style: none; cursor: pointer; }
 .st-fold > summary::-webkit-details-marker { display: none; }
 .st-fold > summary:hover { background: var(--surface); }
 .st-fold > summary .ico { color: var(--text-dim); transition: transform var(--t-fast) var(--ease); }
 .st-fold[open] > summary .ico { transform: rotate(90deg); }
 .st-fold-note { color: var(--text-dim); font-size: var(--fs-xs); font-weight: 400; }
 .st-fold-in { display: flex; flex-direction: column; gap: var(--s-4); padding-top: var(--s-2); }
-.st-section-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); margin-top: var(--s-2); padding: 0 var(--s-1); }
+.st-section-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); margin-top: var(--s-2); }
 .st-section-head h4 { font-size: var(--fs-sm); font-weight: 600; color: var(--text); }
 /* Memory and learned skills: one row per item, edited in place. */
 .st-mem-row { display: flex; align-items: flex-start; gap: var(--s-3); padding: var(--s-3) var(--s-4); }
@@ -2488,8 +2491,8 @@ kbd {
 .toast-act:hover { background: var(--surface); }
 @media (prefers-reduced-motion: reduce) { .st-mem-row.leaving, .st-mem-acts, .st-skill-toggle .ico { transition: none; } .st-skill-steps { animation: none; } }
 .st-block { display: flex; flex-direction: column; gap: var(--s-2); }
-.st-block-label { font-size: var(--fs-sm); font-weight: 500; color: var(--text); padding: 0 var(--s-1); }
-.st-block-hint { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.5; padding: 0 var(--s-1); }
+.st-block-label { font-size: var(--fs-sm); font-weight: 500; color: var(--text); }
+.st-block-hint { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.5; }
 .st-block-foot { display: flex; justify-content: flex-end; min-height: 16px; }
 .st-count { color: var(--text-dim); font: var(--fs-xs) var(--code); }
 
@@ -2723,6 +2726,10 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 
 /* "/" commands, anchored to the top edge of the composer. */
 .cmd-box { position: relative; overflow: visible; }
+/* More than one line: the text ran in a column between two empty strips. */
+.cmd-box.tall { flex-wrap: wrap; }
+.cmd-box.tall textarea { order: -1; flex: 1 0 100%; padding-inline: 10px; }
+.cmd-box.tall #micBtn { margin-left: auto; }
 .slash-menu {
   position: absolute; left: -1px; right: -1px; bottom: calc(100% + var(--s-2)); z-index: 40;
   max-height: 264px; overflow-y: auto; padding: var(--s-1);
@@ -2763,11 +2770,11 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .mm-search:focus-within { color: var(--text); }
 .mm-list { flex: 1; min-height: 0; overflow-y: auto; padding: var(--s-1); }
 .mm-group {
-  padding: var(--s-2) var(--s-3) var(--s-1); font-size: var(--fs-xs); color: var(--text-dim);
+  padding: var(--s-2) var(--s-2) var(--s-1); font-size: var(--fs-xs); color: var(--text-dim);
 }
 .mm-group:not(:first-child) { margin-top: var(--s-1); border-top: 1px solid var(--border); padding-top: var(--s-3); }
 .model-menu .mm-item {
-  width: 100%; min-height: 36px; padding: var(--s-2) var(--s-3); gap: var(--s-2);
+  width: 100%; min-height: 36px; padding: var(--s-2); gap: var(--s-2);
   background: transparent; border: 0; text-align: left; font-family: var(--ui);
   font-size: var(--fs-sm); color: var(--text-2); white-space: nowrap;
 }
@@ -2775,7 +2782,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .model-menu .mm-item.is-marked { color: var(--text); }
 /* The row is the highlight, not the button in it, so Load / Unload sits inside it. */
 .mm-row { display: flex; align-items: center; border-radius: var(--r-control); }
-.mm-row.is-marked { background: var(--surface-2); }
+.mm-row.is-marked { background: var(--row-hover); }
 .mm-row .mm-item { flex: 1; min-width: 0; }
 .mm-mem {
   flex: none; min-height: 28px; margin-right: var(--s-2); padding: 0 var(--s-2);
@@ -2822,17 +2829,18 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .mm-effort-label { font-size: var(--fs-sm); color: var(--text-2); }
 .mm-effort .seg { flex: none; }
 .mm-foot {
-  flex: none; display: flex; gap: var(--s-1); padding: var(--s-1);
+  flex: none; display: flex; justify-content: space-between; gap: var(--s-1); padding: var(--s-1);
   border-top: 1px solid var(--border);
 }
 .mm-link {
-  flex: auto; display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center; white-space: nowrap;
   min-height: 32px; padding: var(--s-1) var(--s-2); background: transparent; border: 0;
   border-radius: var(--r-control); color: var(--text-2); font: inherit; font-size: var(--fs-xs); cursor: pointer;
 }
 .mm-link:hover { background: var(--surface-2); color: var(--text); }
 .mm-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-@media (max-width: 760px) {
+/* Only where it doesn't fit as it is. In the app's smallest window it was stretched over all of it. */
+@media (max-width: 500px) {
   .model-menu { position: fixed; left: var(--s-3); right: var(--s-3); top: 52px; width: auto; max-width: none; }
 }
 
@@ -3009,6 +3017,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .proj-item-j:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .proj-item-j .proj-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .proj-item-j .proj-here { color: var(--text-2); }
+#projectModalBody { gap: 0; } /* a list, not one box after the other */
 
 /* -- Settings: an error sits under the field it is about; the workspace path
    can be copied; and on a narrow window the tab strip shows it scrolls. */
@@ -3334,13 +3343,10 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
   .sess-date::after { content: ""; position: absolute; left: 0; right: 0; top: 100%; height: 12px; pointer-events: none; background: linear-gradient(var(--bg), transparent); }
 }
 .chat-item-j { scroll-margin: 36px 0 var(--s-5); }
-/* The list ends softly, like the chat, not in the middle of a line. */
-.session-list { padding-bottom: var(--s-5); }
-.sidebar-foot { position: relative; border: 0; }
-.sidebar-foot::before {
-  content: ""; position: absolute; left: 0; right: 0; bottom: 100%; height: 20px; pointer-events: none;
-  background: linear-gradient(to top, var(--bg), transparent);
-}
+/* The list ends softly, like the chat, not in the middle of a line. A mask, because what stands under
+   it can be the update card as well as the buttons. */
+.session-list { padding-bottom: var(--s-5); -webkit-mask-image: linear-gradient(to top, transparent, #000 20px); mask-image: linear-gradient(to top, transparent, #000 20px); }
+.sidebar-foot { border: 0; }
 #sessionList .empty-hint { padding: var(--s-2); font-size: var(--fs-sm); }
 #sessionList .sess-in-project .empty-hint { padding-left: var(--row-in); }
 .gateway-status { padding-inline: var(--s-2); }
@@ -3404,6 +3410,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .msg-row.assistant.tool-only:has(+ .note-row.ending) .msg-actions { display: none; }
 /* They act on the last message, so an older reply that failed only says so. */
 .note-row.ending:not(:last-child) .note-acts { display: none; }
+.assistant-content > .note-row.ending { display: block; padding: 0; margin-top: var(--s-2); }
 @media (max-width: 600px) { .note-row.ending { grid-template-columns: 28px minmax(0, 1fr); gap: 0 var(--s-2); } }
 
 /* ===== While a reply is written ===========================================
@@ -3444,5 +3451,5 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 @media (max-width: 600px) { .find-bar { right: var(--s-3); } }
 /* -- Rows. "This one is open" and "you are pointing at it" were #121212 and #0b0b0b in the dark look, the
    same black to most eyes. */
-:is(.chat-item-j, .sess-project, .sidebar-new-chat, .sidebar-utility, .mm-item, .mb-row, .st-tab, .proj-item-j):hover { background: var(--row-hover); }
+:is(.chat-item-j, .sess-project, .sidebar-new-chat, .sidebar-utility, .mb-row, .st-tab, .proj-item-j):hover { background: var(--row-hover); }
 :is(.chat-item-j, .mb-row, .st-tab, .pal-item, .slash-item).active { background: var(--row-on); }

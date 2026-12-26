@@ -2802,7 +2802,17 @@ class Gateway:
     def list_projects(self) -> list[dict]:
         return projects.list_all()
 
+    def _name_taken(self, name: str, besides: str = "") -> str:
+        """Two projects of one name looked the same everywhere, and which was which was a guess."""
+        wanted = " ".join(name.split()).casefold()
+        for other in projects.list_all():
+            if other["id"] != besides and " ".join(other["name"].split()).casefold() == wanted:
+                return f"There is already a project called “{other['name']}”."
+        return ""
+
     def create_project(self, name: str, color: str | None = None) -> dict:
+        if taken := self._name_taken(name):
+            return {"error": taken}
         proj = projects.create(name, color)
         return {"project": proj, "projects": self.list_projects()}
 
@@ -2812,6 +2822,8 @@ class Gateway:
         return {"projects": self.list_projects()}
 
     def rename_project(self, project_id: str, name: str) -> dict:
+        if taken := self._name_taken(name, besides=project_id):
+            return {"error": taken}
         proj = projects.rename(project_id, name)
         return {"project": proj, "projects": self.list_projects()}
 
@@ -2866,11 +2878,13 @@ class Gateway:
     def update_project_config(
         self, project_id: str, system_prompt: str, context: str, name: str = ""
     ) -> dict:
-        proj = projects.update_config(project_id, system_prompt, context, name)
+        # The rest is kept even when the name can't be: it is what took the writing.
+        taken = self._name_taken(name, besides=project_id)
+        proj = projects.update_config(project_id, system_prompt, context, "" if taken else name)
         if proj is None:
             return {"error": "That project no longer exists."}
         self._apply_project_text(self.engine, self.session)
-        return {"project": proj, "projects": self.list_projects()}
+        return {"project": proj, "projects": self.list_projects(), "name_taken": taken}
 
     # -- personal OS --------------------------------------------------------
 
