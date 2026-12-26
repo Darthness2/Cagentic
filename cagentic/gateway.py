@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import errno
 import functools
 import hashlib
@@ -150,7 +151,14 @@ from .services.compact import (
 from .state import ChatState
 from .token_count import count_messages
 from .tool_labels import FOLDED_GROUPS, GROUP_LABELS
-from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups, revert_edits, widget_call
+from .tools import (
+    DEFAULT_GROUPS,
+    TOOL_GROUPS,
+    active_groups,
+    resolve_groups,
+    revert_edits,
+    widget_call,
+)
 from .workspaces import WorkspaceError, WorkspacePolicy, in_words
 
 if TYPE_CHECKING:
@@ -1830,6 +1838,32 @@ class Gateway:
         if not enabled:
             self.config["yolo"] = False
 
+    def _follow_settings_file(self) -> None:
+        """Take over what a terminal has set since: the name, the tools, whether to learn.
+
+        The app read the file when it started, and it stays in the tray for weeks. "Learning from
+        chats is off", said a terminal, and the app went on learning.
+        """
+        keys = ("user_name", "tool_groups", "memory", "system_prompt", "response_style")
+        before = {key: copy.deepcopy(self.config.get(key)) for key in keys}
+        _config.reread(self.config, *keys)
+        new = {key: self.config.get(key) for key in keys if self.config.get(key) != before[key]}
+        if not new:
+            return
+        if "user_name" in new:
+            self._apply_shared_runtime_setting("user_name", new["user_name"])
+        if "tool_groups" in new:
+            groups = new["tool_groups"]
+            named = [g for g in groups if isinstance(g, str)] if isinstance(groups, list) else []
+            known = resolve_groups(named) & set(TOOL_GROUPS)
+            if known or not groups:  # none by a known name: a slip in a file edited by hand
+                self._apply_shared_runtime_setting("tool_groups", None if groups is None else known)
+        if "system_prompt" in new:
+            self._user_system_prompt = str(new["system_prompt"] or "").strip()
+        if new.get("response_style") in RESPONSE_STYLES:
+            self._response_style = str(new["response_style"])
+        self._refresh_shared_prompts()
+
     def _persist_command_config(self) -> str | None:
         """Save the settings. Returns what to tell the person when that fails."""
         try:
@@ -2821,12 +2855,12 @@ class Gateway:
                 found = sessions.search_close(query, limit=limit)
         except Exception:
             _log.warning("chat search failed", exc_info=True)
-            return {"query": query, "results": [], "close": False}
+            return {"error": "Your chats couldn't be searched. Try again."}
         names = {p["id"]: p["name"] for p in projects.list_all()} if found else {}
         results = []
         for data, words in found:
             known = f"{data['title']} {names.get(data.get('project_id'), '')}"
-            around = sessions.snippets(data["messages"], words, title=known)
+            around = sessions.snippets(data["said"], words, title=known)
             results.append(
                 {
                     "id": data["id"],
@@ -3375,7 +3409,8 @@ class Gateway:
         return session["title"] != given
 
     def rename_chat(self, chat_id: str, title: str) -> dict:
-        self._note_in_chat(chat_id, title=(title or "").strip() or "New chat")
+        if self._note_in_chat(chat_id, title=(title or "").strip() or "New chat") is None:
+            return {"error": _CHAT_GONE}
         return {"chats": self.list_chats()}
 
     def _note_in_chat(self, chat_id: str, **fields: Any) -> dict | None:
@@ -3423,6 +3458,8 @@ class Gateway:
         return {"project": proj, "projects": self.list_projects()}
 
     def add_chat_to_project(self, project_id: str, chat_id: str) -> dict:
+        if self._known(chat_id) is None and sessions.load(chat_id) is None:
+            return {"error": _CHAT_GONE}  # "Moved to Garden", it said, and nothing was there
         proj = projects.add_chat(project_id, chat_id)
         if proj is None:
             # Filing into a project that is gone used to stamp the chat with its id anyway,
@@ -3601,6 +3638,8 @@ class Gateway:
         # Also with the notifications off. The page doesn't ask for `chat_marks` all day because of
         # a server, and the list of chats said nothing of its end until the page was loaded again.
         board["chats"] = list(self._unseen)
+        # Turned on in another window, the browser's side panel said nothing of it.
+        board["free"] = bool(self.agent.state.yolo)
         return board
 
     def answer_notice(self, data: dict) -> dict:
@@ -3690,6 +3729,7 @@ class Gateway:
     # -- settings -----------------------------------------------------------
 
     def get_settings(self) -> dict:
+        self._follow_settings_file()
         # Collect models from all configured providers, flattened to one list.
         all_provider_models = _all_models(self.config, cached_only=True)
         models: list[str] = []
@@ -5570,6 +5610,7 @@ class Gateway:
         from . import integrations as _integrations
         from . import memory as _memory
         from . import notes as _notes
+        from . import skills as _skills
         from . import storage as _storage
 
         self._flush()
@@ -5610,6 +5651,7 @@ class Gateway:
             "exported_at": int(time.time()),
             "store": store,
             "notes": {note.name: note.body for note in _notes.list_all()},
+            "skills": _skills.texts(),  # files too, so the store above has none of them
             "settings": scrub(self.config, settings=True),
         }
 
@@ -5992,7 +6034,9 @@ class Gateway:
         window. That may lie anywhere, unlike a path that comes in over HTTP (`set_workspace`).
         """
         if not self._turn_lock.acquire(blocking=False):
-            return {"error": "Cagentic is still working on a reply. Change the folder after it."}
+            return {
+                "error": "Cagentic is still working on a reply. Change the folder when it is done."
+            }
         try:
             try:
                 folder = self.workspace_policy.allow(path)
@@ -6676,6 +6720,7 @@ class Gateway:
             engine.get_ready = get_ready
             place = 0  # in the line, when the model was last asked
             try:
+                self._follow_settings_file()
                 # Refresh the user's live goals/calendar context before every turn.
                 self._rebuild_suffix(chat)
                 with self._chat_settings_applied(chat, panels=panels):

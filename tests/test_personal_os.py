@@ -5,7 +5,7 @@ import socket
 import time
 
 from cagentic import gateway as gateway_module
-from cagentic import personal_os, plans, storage
+from cagentic import personal_os, plans, reminders, storage
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient
@@ -127,6 +127,37 @@ def test_a_port_that_is_refused_never_keeps_the_app_from_opening(tmp_path, monke
         assert (shown["gateway_port"], shown["gateway_port_active"]) == (80, gateway.port)
     finally:
         gateway.stop()
+
+
+def test_an_entry_that_cant_be_read_never_keeps_the_app_from_opening(tmp_path, monkeypatch):
+    """The instructions name what is coming up, and are written while the app opens. A date typed
+    into reminders.json, or an entry of another version, ended the start with a TypeError."""
+    _isolated_config(tmp_path, monkeypatch)
+    reminders.add("Water the plants")
+    by_hand = {"id": "r2", "text": "Call the bank", "created_at": 1.0, "status": "pending"}
+    storage.put(
+        "reminders", "all", [*storage.get("reminders", "all"), by_hand | {"due_at": "soon"}]
+    )
+    storage.put("os_events", "e1", {"id": "e1", "title": "Dentist", "start_at": [1], "end_at": "x"})
+    storage.put("os_routines", "o1", {"id": "o1", "name": "Plan", "days": 3, "schedule_time": 9})
+
+    agent = Agent(OllamaClient("http://127.0.0.1:1"), "test", tmp_path)
+    gateway = Gateway(agent, {}, port=0)
+
+    assert {r["text"] for r in gateway.planned()["reminders"]} == {
+        "Water the plants",
+        "Call the bank",
+    }
+
+
+def test_a_date_typed_into_the_file_is_read_as_a_date(tmp_path, monkeypatch):
+    _isolated_config(tmp_path, monkeypatch)
+    kept = {"id": "r1", "text": "Call the bank", "created_at": 1.0, "status": "pending"}
+    for typed, read in (("2031-03-05 09:00", (2031, 3, 5, 9)), ("in May", None), (1e18, None)):
+        storage.put("reminders", "all", [kept | {"due_at": typed}])
+        [one] = reminders.list_all()
+        at = one.due_at and time.localtime(one.due_at)[:4]
+        assert (at or None) == read
 
 
 def test_gateway_no_longer_serves_the_personal_os_dashboard(tmp_path, monkeypatch):

@@ -107,10 +107,25 @@ def _read(raw: object) -> list[Reminder]:
         try:
             # Without what a newer version added: the whole reminder used to be left out, and
             # the next change wrote the list back without it.
-            out.append(Reminder(**{k: v for k, v in item.items() if k in known}))
+            one = Reminder(**{k: v for k, v in item.items() if k in known})
         except (TypeError, AttributeError):
             continue
+        one.due_at = _moment(one.due_at)
+        out.append(one)
     return out
+
+
+def _moment(value: object) -> float | None:
+    """A time as it stands in the file, or None. People edit that file, and "2026-03-05 09:00" where
+    a number belongs kept the app from opening."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.strip()).timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    return float(value) if 0 < value < 4e9 else None  # 4e9: the year 2096
 
 
 def _stored_file() -> object:

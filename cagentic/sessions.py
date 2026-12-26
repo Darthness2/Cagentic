@@ -13,6 +13,7 @@ with what this copy was read from, and joins the two when somebody else has writ
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -412,6 +413,7 @@ def _entry(session_id: str, stored: str) -> dict | None:
         "workspace": str(data.get("workspace") or ""),
         "updated_at": data["updated_at"],
         "turns": sum(1 for m in data["messages"] if m.get("role") == "user"),
+        "stamp": hashlib.blake2b(stored.encode(), digest_size=8).hexdigest(),  # for the search
     }
 
 
@@ -421,10 +423,17 @@ _ENTRY_SHAPE = ",".join(_entry("", "{}") or ())
 
 def list_all() -> list[dict]:
     """Every chat with its name and its dates, newest first. What is said in them isn't read."""
-    storage.migrate_json_files("sessions", sessions_dir().glob("*.json"))
-    out = [entry for _, entry in storage.summaries("sessions", _ENTRY_SHAPE, _entry) if entry]
+    out = [entry for _, entry in _entries()]
+    for entry in out:
+        del entry["stamp"]
     out.sort(key=lambda s: s["updated_at"], reverse=True)
     return out
+
+
+def _entries() -> list[tuple[str, dict]]:
+    storage.migrate_json_files("sessions", sessions_dir().glob("*.json"))
+    rows = storage.summaries("sessions", _ENTRY_SHAPE, _entry)
+    return [(key, entry) for key, entry in rows if entry]
 
 
 # A chart or a question with buttons, as the model writes it into its answer.
@@ -485,41 +494,45 @@ def fold(text: str) -> str:
     return _MARKS_RX.sub("", flat)
 
 
-class _Folded(NamedTuple):
-    mark: int  # the hash of the stored text this was read from
-    title: str
-    said: str
-    project: str  # its id; the name can change without the chat
+class _Chat(NamedTuple):
+    entry: dict  # as the list has it, with the stamp of the stored text this was read from
+    said: list[tuple[str, str]]  # what `spoken` gives, for the excerpt
+    title: str  # the rest is folded
+    text: str
 
 
-# What each chat says, folded. Folding 500 chats takes half a second and the page searches at every
-# keystroke, so only what changed since the last search is read again.
-_FOLDED: dict[str, _Folded] = {}
+# What each chat says. Every key that is pressed is a search, and each one read all the chats again:
+# with pictures in sixty of three hundred that was 300 MB, half a second, and as much memory. Now
+# only what changed since the last search is read, one chat after the other.
+_KNOWN: dict[str, _Chat] = {}
+_KNOWING = threading.Lock()  # the next key's search goes on from what this one's has read
 
 
-def _library() -> list[tuple[str, str, _Folded, str]]:
-    """Every chat, newest first: (id, stored text, what it says, the folded name of its project)."""
-    storage.migrate_json_files("sessions", sessions_dir().glob("*.json"))
+def _library() -> list[tuple[str, _Chat, str]]:
+    """Every chat, newest first: (id, what it says, the folded name of its project)."""
     names = {p["id"]: " ".join(fold(p["name"]).split()) for p in projects.list_all()}
-    rows = storage.texts("sessions")
     out = []
-    for key, stored in rows:
-        chat, mark = _FOLDED.get(key), hash(stored)
-        if chat is None or chat.mark != mark:
-            data = _read(key, stored) or {"title": "", "messages": []}
-            title = " ".join(fold(data["title"]).split())
-            said_there = " ".join(fold(" ".join(t for _, t in spoken(data["messages"]))).split())
-            chat = _Folded(mark, title, said_there, str(data.get("project_id") or ""))
-            _FOLDED[key] = chat
-        out.append((key, stored, chat, names.get(chat.project, "")))
-    for gone in set(list(_FOLDED)) - {key for key, _ in rows}:
-        _FOLDED.pop(gone, None)
+    with _KNOWING:
+        rows = _entries()
+        for key, entry in rows:
+            chat = _KNOWN.get(key)
+            if chat is None or chat.entry["stamp"] != entry["stamp"]:
+                data = _read(key, storage.text("sessions", key) or "")
+                said = spoken(data["messages"]) if data else []
+                text = " ".join(fold(" ".join(t for _, t in said)).split())
+                chat = _KNOWN[key] = _Chat(
+                    entry, said, " ".join(fold(entry["title"]).split()), text
+                )
+            out.append((key, chat, names.get(str(entry.get("project_id") or ""), "")))
+        for gone in _KNOWN.keys() - {key for key, _ in rows}:
+            del _KNOWN[gone]
     return out
 
 
 def search(query: str, limit: int = 50) -> list[dict]:
     """The chats that have every word of *query* in their title, in what was said or in the name
-    of their project, those with the words together first, then the newest.
+    of their project, those with the words together first, then the newest. Each as `list_all` has
+    it, with `said` for `snippets`.
 
     It used to look for the query in the stored record. So "user" or "content" found every chat,
     a chat was found by what the model had only thought, and a quote or two lines found nothing.
@@ -528,18 +541,18 @@ def search(query: str, limit: int = 50) -> list[dict]:
     if not phrase:
         return []
     found = []
-    for at, (key, stored, chat, project) in enumerate(_library()):
-        if all(w in chat.title or w in chat.said or w in project for w in phrase.split()):
-            rank = 0 if phrase in chat.title else 1 if phrase in chat.said else 2
-            found.append((rank, at, key, stored))
-    chats = [_read(key, stored) for _, _, key, stored in sorted(found)[: max(1, limit)]]
-    return [chat for chat in chats if chat is not None]
+    for at, (_, chat, project) in enumerate(_library()):
+        if all(w in chat.title or w in chat.text or w in project for w in phrase.split()):
+            rank = 0 if phrase in chat.title else 1 if phrase in chat.text else 2
+            found.append((rank, at, chat))
+    found.sort(key=lambda hit: hit[:2])
+    return [{**chat.entry, "said": chat.said} for _, _, chat in found[: max(1, limit)]]
 
 
 # Every word the chats have, for finding one that was typed with a slip. It only grows, and the
 # texts themselves decide what is found, so a word that is gone does no harm.
 _WORDS: set[str] = set()
-_WORDS_OF: dict[str, int] = {}
+_WORDS_OF: dict[str, str] = {}
 _LETTERS_RX = re.compile(r"[^\W\d_]+")
 
 
@@ -548,10 +561,10 @@ def search_close(query: str, limit: int = 50) -> list[tuple[dict, str]]:
     has). For when `search` finds nothing: "landlrd" found nothing at all."""
     typed = fold(query).split()
     library = _library()
-    for key, _, chat, project in library:
-        if _WORDS_OF.get(key) != chat.mark:
-            _WORDS.update(_LETTERS_RX.findall(f"{chat.title} {chat.said} {project}"))
-            _WORDS_OF[key] = chat.mark
+    for key, chat, project in library:
+        if _WORDS_OF.get(key) != chat.entry["stamp"]:
+            _WORDS.update(_LETTERS_RX.findall(f"{chat.title} {chat.text} {project}"))
+            _WORDS_OF[key] = chat.entry["stamp"]
     words = list(_WORDS)
     options = []
     for word in typed:
@@ -560,15 +573,14 @@ def search_close(query: str, limit: int = 50) -> list[tuple[dict, str]]:
         close.sort(key=lambda w: (-len(os.path.commonprefix([word, w])), w))
         options.append([word, *close])
     found = []
-    for key, stored, chat, project in library:
-        texts = (chat.title, chat.said, project)
+    for _, chat, project in library:
+        texts = (chat.title, chat.text, project)
         meant = [next((w for w in some if any(w in t for t in texts)), "") for some in options]
         if meant and all(meant):
-            found.append((key, stored, " ".join(meant)))
+            found.append(({**chat.entry, "said": chat.said}, " ".join(meant)))
         if len(found) >= max(1, limit):
             break
-    chats = [(_read(key, stored), meant) for key, stored, meant in found]
-    return [(chat, words) for chat, words in chats if chat is not None]
+    return found
 
 
 def one_slip(typed: str, word: str) -> bool:
@@ -595,15 +607,15 @@ def one_slip(typed: str, word: str) -> bool:
 
 
 def snippets(
-    messages: list[dict],
+    said: list[tuple[str, str]],
     query: str,
     before: int = 30,
     after: int = 60,
     most: int = 1,
     title: str = "",
 ) -> list[tuple[str, str]]:
-    """Where *query* is said: up to *most* pairs of (role, the words around it). Empty when only
-    the title has it.
+    """Where *query* is said in what `spoken` gave: up to *most* pairs of (role, the words around
+    it). Empty when only the title has it.
 
     From the first message that has all the words, or else from the one with most of them. The
     longest word used to decide alone: "garden week 12" led to week 1, the first to say "garden",
@@ -611,7 +623,7 @@ def snippets(
     """
     words = fold(query).split()
     known = fold(title)
-    said_here = [(role, " ".join(text.split())) for role, text in spoken(messages)]
+    said_here = [(role, " ".join(text.split())) for role, text in said]
     fits = [_fit(fold(text), words, known) for _, text in said_here]
     best = max(fits, default=())
     return [

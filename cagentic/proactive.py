@@ -169,7 +169,15 @@ def _still_true(item: dict, now: float) -> str | None:
 def list_notifications(*, include_dismissed: bool = False, limit: int = 50) -> list[dict]:
     now = time.time()
     items = [item for item in storage.list_values(_NS) if isinstance(item, dict)]
-    items.sort(key=lambda item: float(item.get("created_at") or 0), reverse=True)
+    # All that came due while the app was closed is noticed in one moment. The nearest to now stands
+    # first then: an appointment in ten minutes was anywhere among last week's reminders.
+    items.sort(
+        key=lambda item: (
+            float(item.get("created_at") or 0),
+            -abs(float(item.get("at") or 0) - now),
+        ),
+        reverse=True,
+    )
     if include_dismissed:
         return items[: max(1, min(200, int(limit)))]
     current: list[dict] = []

@@ -10,6 +10,7 @@ Skipped unless Playwright is installed, like test_browser_smoke.py.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import threading
 import time
 
 import pytest
+from pypdf import PdfReader
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
@@ -1091,6 +1093,97 @@ def test_finding_in_a_long_chat_looks_through_all_of_it(page) -> None:
     page.keyboard.type("assistant 3")
     # 3, 30 to 39
     until(lambda: page.inner_text("#findCount").endswith("of 11"))
+
+
+def test_a_language_from_right_to_left_reads_that_way(page) -> None:
+    """A Latin word in an Arabic sentence put its two halves in the wrong order, and the question
+    mark of a Hebrew one stood at its beginning."""
+    page.evaluate(
+        "said => { clearLog(); drawSaved(said); }",
+        [
+            {"role": "user", "content": "\u05de\u05d4 \u05e9\u05dc\u05d5\u05de\u05da?"},
+            {
+                "role": "assistant",
+                "content": "\u0645\u0631\u062d\u0628\u0627.\n\n"
+                "- \u0627\u0644\u063a\u062f\u0627\u0621 Roma \u0627\u0644\u0646\u0647\u0631\n\n"
+                "```\nprint(1)\n```\n\nIn English.",
+            },
+        ],
+    )
+    # Where a piece of the text stands, from the left.
+    left = """([css, text]) => {
+        const words = document.createTreeWalker(document.querySelector(css), NodeFilter.SHOW_TEXT);
+        for (let node; (node = words.nextNode()); ) {
+            const at = node.data.indexOf(text);
+            if (at < 0) continue;
+            const part = document.createRange();
+            part.setStart(node, at);
+            part.setEnd(node, at + text.length);
+            return part.getBoundingClientRect().left;
+        }
+    }"""
+
+    def stands(css, text):
+        return page.evaluate(left, [css, text])
+
+    assert stands(".user-message-text", "?") < stands(".user-message-text", "\u05de\u05d4")
+    first, latin, last = (
+        stands(".msg-body li", w)
+        for w in ("\u0627\u0644\u063a\u062f\u0627\u0621", "Roma", "\u0627\u0644\u0646\u0647\u0631")
+    )
+    assert last < latin < first
+    body = page.locator(".msg-body").bounding_box()
+    assert first > body["x"] + body["width"] / 2  # at the right edge, beside its marker
+    assert stands(".codeblock pre", "print") < body["x"] + 40
+    assert stands(".msg-body > p:last-child", "In English") < body["x"] + 4
+
+
+def test_the_keys_move_the_chat_after_a_click_into_it(page) -> None:
+    """The box around it had the focus. That has nothing to scroll, so the arrows did nothing."""
+    many = [{"role": r, "content": f"{r} {i}"} for i in range(60) for r in ("user", "assistant")]
+    page.evaluate("many => { clearLog(); drawSaved(many); }", many)
+    area = page.locator("#log").bounding_box()
+    page.mouse.click(area["x"] + 6, area["y"] + 200)
+
+    def moves(key):
+        page.evaluate("log.scrollTop = 1000")
+        page.keyboard.press(key)
+        time.sleep(0.4)
+        return page.evaluate("Math.round(log.scrollTop)") - 1000
+
+    assert moves("ArrowDown") > 0 > moves("ArrowUp")
+    assert moves("Space") > 200 and moves("Shift+Space") < -200
+    assert moves("Home") == -1000
+    assert moves("End") > 1000 and view(page)["below"] <= 1
+    # On the way up the view lets go of the end at once, or the next words take it back there.
+    page.evaluate("log.dispatchEvent(new KeyboardEvent('keydown', {key: 'Home', bubbles: true}))")
+    assert page.evaluate("_stick") is False
+    page.keyboard.type("x")
+    assert page.input_value("#input") == "x"
+
+
+def test_a_chat_is_printed_whole_and_black_on_white(page) -> None:
+    """Ctrl+P gave one page: the window as it stood, pale grey, with the message box on it."""
+    said = [{"role": "user", "content": "My opening question"}]
+    for n in range(30):
+        said.append({"role": "assistant", "content": f"Answer {n}. " + "Some more words. " * 60})
+    wide = "|" + "|".join(f"c{n}" for n in range(12)) + "|\n|" + "---|" * 12
+    said.append({"role": "assistant", "content": f"{wide}\n|" + "value|" * 11 + "lastcell|"})
+    page.evaluate("said => { clearLog(); drawSaved(said); applyTheme('dark'); }", said)
+    page.evaluate(
+        "() => addEventListener('beforeprint', () => { window._ink = getComputedStyle("
+        "document.querySelector('.msg-row.assistant')).color; })"
+    )
+    page.fill("#input", "not sent yet")
+
+    pages = [p.extract_text() for p in PdfReader(io.BytesIO(page.pdf(format="A4"))).pages]
+
+    text = "\n".join(pages)
+    assert len(pages) > 5
+    assert "My opening question" in pages[0] and "Answer 29." in text and "lastcell" in text
+    assert "not sent yet" not in text and "New chat" not in text
+    assert page.evaluate("window._ink") == "rgb(10, 10, 10)"
+    assert page.get_attribute("html", "data-theme") == "dark"  # as it was before
 
 
 def test_a_long_chat_opens_whole(page) -> None:

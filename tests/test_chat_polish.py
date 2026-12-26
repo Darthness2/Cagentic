@@ -33,8 +33,8 @@ def test_the_sidebar_groups_chats_by_when_they_were_used() -> None:
 
 def test_the_palette_opens_on_ctrl_k_and_new_chat_keeps_a_shortcut() -> None:
     assert 'id="paletteModal"' in _HTML and 'role="combobox"' in _HTML
-    assert "e.key.toLowerCase()==='k'){ e.preventDefault(); openPalette();" in _JS
-    assert "e.shiftKey&&e.key.toLowerCase()==='o'){ e.preventDefault(); newChat();" in _JS
+    assert "if(mod&&key==='k'){ e.preventDefault(); openPalette();" in _JS
+    assert "if(mod&&e.shiftKey&&key==='o'){ e.preventDefault(); newChat();" in _JS
     # Escape has to close it like every other dialog.
     assert "closePalette();" in _JS[_JS.index("if(e.key==='Escape'){") :]
 
@@ -99,6 +99,17 @@ def test_titles_lose_their_markdown() -> None:
     assert _as_title('"**Binary search**"') == "Binary search"
     assert _as_title("\n# Trip to Rome.\nwhy I chose it") == "Trip to Rome"
     assert _as_title('**"Best" laptop** under 500') == '"Best" laptop under 500'
+    assert _as_title("_Trip to Rome_") == "Trip to Rome"
+    assert _as_title("**C# vs. Java**") == "C# vs. Java"
+    # A name isn't markup because it has one of the signs in it.
+    for name in (
+        "C# basics",
+        "Fix parse_args in cli.py",
+        "What __init__ does",
+        "5 * 3 * 2 by hand",
+    ):
+        assert _as_title(name) == name
+    assert _as_title("`parse_args` explained") == "parse_args explained"
 
 
 # What is called what. "fix my_file_name.py" stood in the sidebar as "fix myfilename.py".

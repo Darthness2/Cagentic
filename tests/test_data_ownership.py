@@ -23,6 +23,7 @@ from cagentic import (
     paired_devices,
     personal_os,
     sessions,
+    skills,
     storage,
 )
 from cagentic import gateway as gateway_module
@@ -157,6 +158,8 @@ def test_export_everything_has_more_than_chats_and_no_secrets(tmp_path, monkeypa
     gw = _gateway(tmp_path, monkeypatch)
     memory.remember("Mete prefers tea")
     notes.write("groceries", "oat milk")
+    steps = "1. Ferns first, with a full can.\n2. Then the rest, half a can each.\n3. Empty the saucers."
+    skills.save_skill("Water the plants", "How the plants in the living room are watered", steps)
     personal_os.create_goal("ship 0.6")
     storage.put(
         "os_calendar_connections",
@@ -192,6 +195,7 @@ def test_export_everything_has_more_than_chats_and_no_secrets(tmp_path, monkeypa
 
     assert "Mete prefers tea" in text
     assert out["notes"]["groceries"].strip() == "oat milk"
+    assert "Ferns first" in out["skills"]["water-the-plants"]  # "everything" had no skills in it
     assert "ship 0.6" in text
     # Not even a masked piece of a key: the page says they are left out.
     for secret in ("hunter", "5f3a9c", "sk-l", "3210", "ghp_"):

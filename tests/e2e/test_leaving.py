@@ -376,6 +376,30 @@ def test_a_message_from_another_window_is_seen_before_one_from_here(model, windo
     )
 
 
+def test_a_chat_that_was_deleted_elsewhere_is_left_for_a_new_one(app, model, window):
+    """Its messages stood there all the same, and every Enter said once more that it is gone."""
+    said = ".note-row:has-text('deleted in another window. This is a new one')"
+    here, box = window(), "#input"
+    for how in ("sent", "looked at"):
+        send(here, f"a tale {how}")
+        model.go(f"a tale {how}")
+        until(lambda: answering(here), False)
+        until(lambda: here.evaluate("state.chats.some(c => c.id === state.currentId)"), True)
+        here.fill(box, "and tomorrow?")
+        app.delete_chat(here.evaluate("state.currentId"))
+        if how == "sent":
+            here.press(box, "Enter")
+        else:
+            to_front(here)
+        here.wait_for_selector(said)
+        assert here.input_value(box) == "and tomorrow?" and here.locator(".msg-row").count() == 0
+    # And that is a chat like any other.
+    model.go("and tomorrow?")
+    here.press(box, "Enter")
+    until(lambda: reply(here), "First of and tomorrow?. And the rest.")
+    assert here.locator(said).count() == 0
+
+
 def test_a_question_waits_for_the_next_window(model, window):
     page = window()
     send(page, "ask me")

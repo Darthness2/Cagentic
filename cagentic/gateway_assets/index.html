@@ -11,7 +11,7 @@
 <link rel="stylesheet" href="/app.css" />
 </head>
 <body>
-<a class="skip-link" href="#mainContent">Skip to conversation</a>
+<a class="skip-link" href="#log">Skip to conversation</a>
 <!-- Icon sprite. One consistent 24x24 / 1.5px-stroke set replacing the mix of
      HTML entities and emoji (►, ⋮, 🗑, ⚡, ⚙, ☽) that were doing icon duty —
      inconsistent weight and colour is the clearest hobby-project signal, and
@@ -151,7 +151,7 @@
     </div>
     <div class="conversation-heading">
       <button id="conversationProject" class="hdr-project" type="button" hidden><span></span></button>
-      <h1 id="conversationTitle" title="Rename this chat">New chat</h1>
+      <h1 id="conversationTitle" dir="auto" title="Rename this chat">New chat</h1>
     </div>
     <div class="hdr-right">
       <div class="notice-wrap" id="noticeWrap" hidden>
@@ -185,17 +185,17 @@
   </header>
   <span id="jSession" hidden></span>
 
-  <main class="main-area" id="mainContent" tabindex="-1">
+  <main class="main-area" id="mainContent">
     <div class="chat-stage">
       <div class="center-stack" id="centerStack">
         <div id="findBar" class="find-bar hidden" role="search" aria-label="Find in this chat">
-          <input id="findInput" type="text" placeholder="Find in this chat" aria-label="Find in this chat" autocomplete="off" spellcheck="false">
+          <input id="findInput" dir="auto" type="text" placeholder="Find in this chat" aria-label="Find in this chat" autocomplete="off" spellcheck="false">
           <span id="findCount" class="find-count" role="status"></span>
           <button id="findPrev" class="icon-btn sm" type="button" title="Previous match" data-keys="Shift Enter" aria-label="Previous match" disabled><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
           <button id="findNext" class="icon-btn sm" type="button" title="Next match" data-keys="Enter" aria-label="Next match" disabled><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
           <button id="findClose" class="icon-btn sm" type="button" title="Close" data-keys="Esc" aria-label="Close"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>
         </div>
-        <div id="log" class="chat-log" role="region" aria-label="Conversation"></div>
+        <div id="log" class="chat-log" role="region" aria-label="Conversation" tabindex="-1"></div>
         <span id="responseStatus" class="sr-only" role="status" aria-live="polite"></span>
         <button id="jumpBtn" class="jump-btn hidden" type="button" title="Jump to latest" aria-label="Jump to latest message">
           <svg class="ico sm" aria-hidden="true"><use href="#i-arrow-down"/></svg>
@@ -216,15 +216,16 @@
     </div>
     <div id="attachBar" class="attach-bar hidden"></div>
     <p id="attachNote" class="attach-note hidden" role="status"><span></span> <button type="button" class="j-link">Choose one that can</button></p>
+    <p id="cloudNote" class="attach-note hidden" role="status"><span></span> <button type="button" class="j-link"></button></p>
     <div class="cmd-box" id="cmdBox">
       <div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="Commands"></div>
-      <button id="attachBtn" class="icon-action" type="button" title="Attach files (or drag & drop / paste)" aria-label="Attach files">
+      <button id="attachBtn" class="icon-action" type="button" title="Attach files. You can drop or paste them too." aria-label="Attach files">
         <svg class="ico" aria-hidden="true"><use href="#i-attach"/></svg>
       </button>
       <input id="fileInput" type="file" multiple hidden />
       <label class="sr-only" for="input">Message Cagentic</label>
-      <textarea id="input" rows="1" placeholder="Ask Cagentic&#8230;" aria-controls="slashMenu" aria-autocomplete="list"></textarea>
-      <button id="micBtn" class="icon-action" type="button" title="Voice input" data-keys="Mod M" aria-label="Voice input">
+      <textarea id="input" dir="auto" rows="1" placeholder="Ask Cagentic&#8230;" aria-controls="slashMenu" aria-autocomplete="list"></textarea>
+      <button id="micBtn" class="icon-action" type="button" title="Voice input" data-keys="Ctrl M" aria-label="Voice input">
         <svg class="ico" aria-hidden="true"><use href="#i-mic"/></svg>
       </button>
       <!-- Before Send, which keeps its place when both are there: while you type during a reply. -->
@@ -307,7 +308,7 @@
           <div class="st-group">
             <div class="st-row">
               <div class="st-label"><label for="setName">Your name</label><small>How Cagentic greets and addresses you.</small></div>
-              <input id="setName" class="st-input" type="text" placeholder="Your name" autocomplete="off" data-setting="user_name" />
+              <input id="setName" dir="auto" class="st-input" type="text" placeholder="Your name" autocomplete="off" spellcheck="false" data-setting="user_name" />
             </div>
             <div class="st-row">
               <div class="st-label"><span id="lblSendKey">Send messages with</span><small id="stSendHint"></small></div>
@@ -323,7 +324,7 @@
           </div>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><span id="stFolderTitle">Folder</span><small>Where Cagentic reads and changes files.</small><code class="st-path" id="stWorkspace"></code></div>
+              <div class="st-label"><span id="stFolderTitle">Folder</span><small>Where Cagentic reads and changes files.<span id="stFolderElsewhere" hidden> To choose another one, open Settings in the app’s own window.</span></small><code class="st-path" id="stWorkspace"></code></div>
               <span class="st-btns">
                 <button id="stWorkspaceCopy" class="st-btn" type="button" hidden><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy path</span></button>
                 <button id="stWorkspaceOpen" class="st-btn" type="button" aria-describedby="stFolderTitle" hidden>Open</button>
@@ -414,7 +415,7 @@
           <div class="st-block">
             <label class="st-block-label" for="setSysPrompt">Custom instructions</label>
             <p class="st-block-hint">Anything Cagentic should know or do in every chat: what you work on, how you like answers, what to avoid.</p>
-            <textarea id="setSysPrompt" class="st-textarea" rows="4" maxlength="8000" placeholder="For example: I'm a student learning Python. Explain things step by step and show short examples." data-setting="system_prompt"></textarea>
+            <textarea id="setSysPrompt" dir="auto" class="st-textarea" rows="4" maxlength="8000" placeholder="For example: I'm a student learning Python. Explain things step by step and show short examples." data-setting="system_prompt"></textarea>
             <div class="st-block-foot"><span class="st-note">A project can add its own on top of these, from its menu in the sidebar.</span><span id="sysPromptCount" class="st-count"></span></div>
           </div>
 
@@ -525,7 +526,7 @@
               </div>
             </div>
           </div>
-          <p class="st-note">Keys are stored in Cagentic's config file on this computer and are never shown again after saving.</p>
+          <p class="st-note">Keys are kept on this computer and never shown again once they are saved.</p>
         </section>
 
         <section class="st-pane" id="stPane-tuning" role="tabpanel" aria-labelledby="stTab-tuning" data-pane="tuning" hidden>
@@ -675,7 +676,7 @@
               <label class="toggle"><input id="prefVoiceOut" type="checkbox" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setVoice">Voice</label><small>Voices come from this device.</small></div>
+              <div class="st-label"><label for="setVoice">Voice</label><small>Auto uses a voice of this computer that speaks the language of the reply. <span id="stVoiceOnline" hidden>An online voice sends what it reads to the company that makes it.</span></small></div>
               <select id="setVoice" class="st-select"></select>
             </div>
             <div class="st-row">
@@ -691,7 +692,7 @@
               <button id="stVoiceTest" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-volume"/></svg>Play sample</button>
             </div>
           </div>
-          <p class="st-note">Voice input uses the microphone button in the message box. What you say is always shown for review before it is sent.</p>
+          <p class="st-note">Voice input uses the microphone button in the message box. What you say is always shown for review before it is sent. Turning it into text is done by the browser or the system, which may use the internet for it.</p>
         </section>
 
         <section class="st-pane" id="stPane-notifications" role="tabpanel" aria-labelledby="stTab-notifications" data-pane="notifications" hidden>
@@ -765,7 +766,7 @@
               <button id="stExport" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-download"/></svg>Export</button>
             </div>
             <div class="st-row">
-              <div class="st-label"><span>Export everything</span><small>Chats, memories, notes, goals, calendar, inbox and tasks in one JSON file, without passwords and keys. Cagentic can’t read it back in.</small></div>
+              <div class="st-label"><span>Export everything</span><small>Chats, projects, memories, skills, notes, calendar and all the rest in one JSON file, without passwords and keys. Cagentic can’t read it back in.</small></div>
               <button id="stExportAll" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-download"/></svg>Export</button>
             </div>
             <div class="st-row desktop-only">
@@ -787,7 +788,7 @@
               <button id="stEraseAll" class="st-btn danger" type="button">Erase all</button>
             </div>
           </div>
-          <p class="st-note">Everything stays on this computer. A message leaves it only when you use a cloud model, and a search or a page Cagentic opens goes to that site.</p>
+          <p class="st-note">Everything is kept on this computer. What leaves it is what you send to a cloud model, the searches and pages Cagentic opens for you, and what it asks a service you connected.</p>
         </section>
 
         <section class="st-pane" id="stPane-about" role="tabpanel" aria-labelledby="stTab-about" data-pane="about" hidden>
@@ -863,7 +864,7 @@
     <div class="pal-search">
       <svg class="ico" aria-hidden="true"><use href="#i-search"/></svg>
       <label class="sr-only" for="paletteInput">Search chats, projects and settings</label>
-      <input id="paletteInput" type="text" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" placeholder="Search chats, projects and settings" autocomplete="off" spellcheck="false" />
+      <input id="paletteInput" dir="auto" type="text" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" placeholder="Search chats, projects and settings" autocomplete="off" spellcheck="false" />
       <kbd>Esc</kbd>
     </div>
     <div id="paletteList" class="pal-list" role="listbox" aria-label="Results"></div>
@@ -903,7 +904,7 @@
     </div>
     <div class="modal-body">
       <label class="sr-only" for="newProjectInput">Project name</label>
-      <input id="newProjectInput" type="text" placeholder="Project name" class="modal-input" autocomplete="off" aria-describedby="newProjectWhat newProjectWrong" />
+      <input id="newProjectInput" dir="auto" type="text" placeholder="Project name" class="modal-input" autocomplete="off" spellcheck="false" aria-describedby="newProjectWhat newProjectWrong" />
       <p id="newProjectWhat" class="field-hint">Keeps chats on one subject together. In its settings you can give all of them the same instructions and background.</p>
       <p id="newProjectWrong" class="field-hint bad" role="alert" hidden></p>
     </div>
@@ -934,7 +935,7 @@
 <div id="projConfigModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Project settings">
   <div class="modal-card lg">
     <div class="modal-head">
-      <input id="projConfigName" class="pc-name" type="text" maxlength="120" aria-label="Name of the project" title="Rename the project" autocomplete="off" spellcheck="false" />
+      <input id="projConfigName" dir="auto" class="pc-name" type="text" maxlength="120" aria-label="Name of the project" title="Rename the project" autocomplete="off" spellcheck="false" />
       <span id="projConfigStatus" class="settings-status" role="status" aria-live="polite"></span>
       <button id="projConfigClose" class="icon-btn" type="button" aria-label="Close project settings"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
@@ -942,11 +943,11 @@
       <p class="field-hint">Every chat in this project gets these, on top of your own custom instructions.</p>
       <div class="field">
         <label class="field-label" for="projConfigPrompt">Instructions</label>
-        <textarea id="projConfigPrompt" rows="6" class="modal-textarea" placeholder="How Cagentic should work here. For example: Answer in German, and keep every plan under one page."></textarea>
+        <textarea id="projConfigPrompt" dir="auto" rows="6" class="modal-textarea" placeholder="How Cagentic should work here. For example: Answer in German, and keep every plan under one page."></textarea>
       </div>
       <div class="field">
         <label class="field-label" for="projConfigContext">Background</label>
-        <textarea id="projConfigContext" rows="6" class="modal-textarea" placeholder="What it should always know: who is involved, dates, links, how things are done."></textarea>
+        <textarea id="projConfigContext" dir="auto" rows="6" class="modal-textarea" placeholder="What it should always know: who is involved, dates, links, how things are done."></textarea>
       </div>
     </div>
   </div>

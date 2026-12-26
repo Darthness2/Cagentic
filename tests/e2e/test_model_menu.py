@@ -391,6 +391,50 @@ def test_a_message_sent_right_after_a_choice_is_for_the_model_just_chosen(
     assert not pg.locator("#appToast.show").count()
 
 
+def test_a_chat_says_before_it_leaves_this_computer(gw, pg, ollama, monkeypatch) -> None:
+    # Every message goes with all those before it, so the first one to a cloud model sends the whole
+    # chat away. "Cloud" beside the new name was all there was to tell.
+    build = gateway_module._build_client
+    monkeypatch.setattr(
+        gateway_module,
+        "_build_client",
+        lambda cfg, provider: ollama.script if provider == "anthropic" else build(cfg, provider),
+    )
+    note, claude = pg.locator("#cloudNote"), "switchModel('anthropic:claude-opus-4-8')"
+    says = "With your next message, all of this chat goes to Anthropic. Stay with Qwen3 0.6B"
+
+    def say(text: str, replies: int) -> None:
+        pg.fill("#input", text)
+        pg.keyboard.press("Enter")
+        expect(note).to_be_hidden()  # it was said, and is on its way now
+        expect(pg.locator(".msg-row.assistant .done-stats")).to_have_count(replies)
+
+    say("Something private", 1)
+    pg.evaluate(claude)
+    expect(note).to_have_text(says)
+    pg.click("#cloudNote button")
+    expect(pg.locator("#msName")).to_have_text("Qwen3 0.6B")
+    expect(note).to_be_hidden()
+
+    pg.evaluate(claude)
+    expect(note).to_have_text(says)
+    pg.reload()  # nothing has been sent yet
+    expect(note).to_have_text(says)
+    say("Go on", 2)
+    expect(note).to_be_hidden()
+    pg.reload()
+    expect(pg.locator(".msg-row.assistant")).to_have_count(2)
+    expect(note).to_be_hidden()  # Anthropic has it, so there is nothing left to say
+
+    pg.evaluate(f"switchModel('{QWEN}')")
+    say("Between us", 3)
+    pg.evaluate(claude)
+    expect(note).to_have_text(says)
+    pg.click("#sidebarNewChatBtn")
+    expect(pg.locator(".j-empty")).to_be_visible()
+    expect(note).to_be_hidden()
+
+
 def test_a_message_for_a_model_that_cant_be_had_goes_to_no_other(
     gw, pg, ollama, monkeypatch
 ) -> None:
@@ -1371,7 +1415,7 @@ def test_an_app_that_is_gone_says_nothing_about_the_model(gw, pg, ollama) -> Non
     pg.route("**/api/models/unload", lambda route: route.abort())
     button.click()
     # Not even asked, so it is still there and can be pressed again.
-    expect(pg.locator("#appToast.show")).to_contain_text("isn\u2019t answering")
+    expect(pg.locator("#appToast.show")).to_contain_text("isn\u2019t responding")
     expect(button).to_have_text("Unload")
 
     pg.route("**/api/**", lambda route: route.abort())
