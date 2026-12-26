@@ -362,8 +362,8 @@ def test_a_week_that_is_asked_about_has_all_its_days():
     for said, days in (("next week", 7), ("nächste Woche", 7), ("weekend", 2), ("tomorrow", 1)):
         assert _days(start=said) == _days(start=said, end=said) == days, said
     assert _days(start="today", end="next week") == 14 - noon.weekday()
-    assert _days(start="next month") == when.lasts("next month") in (28, 29, 30, 31)
-    assert when.lasts("next month", datetime(2027, 1, 31, 12).timestamp()) == 28
+    assert _days(start="next month") == when.period("next month")[1] in (28, 29, 30, 31)
+    assert when.period("next month", datetime(2027, 1, 31, 12).timestamp())[1] == 28
     # To set something to next week is still to set it to one day.
     assert "Monday" in _call("calendar_event_add", title="Dentist", start="next week")
     assert "Those days weren't understood" in _call("calendar_event_list", start="last week")

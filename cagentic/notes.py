@@ -55,7 +55,7 @@ def _files() -> list[Path]:
 def _find(name: str) -> Path | None:
     """The file of a note, however its name is written: somebody may have put a "Shopping
     List.md" there themselves, and a small model leaves the accents out."""
-    wanted = slugify(name)
+    wanted = slugify(re.sub(r"\.md$", "", str(name).strip(), flags=re.I))
     exact = notes_dir(create=False) / f"{wanted}.md"
     if exact.is_file():
         return exact
