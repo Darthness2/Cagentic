@@ -26,7 +26,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import hang_up
-from .permissions import NOBODY_TO_ASK, auto_deny_resolver, session_rules
+from .permissions import NOBODY_TO_ASK, auto_deny_resolver, runs_unasked, session_rules
 from .state import AppState
 from .steps import HELPER_DID, STOPPED
 
@@ -205,6 +205,88 @@ def _model_for(parent: "QueryEngine", wanted: str | None) -> tuple[Any, str, str
     return own_client(parent), parent.model, own, f"{wanted} wasn't used: {why}. This is {own}."
 
 
+# Nobody is there to answer a question or to look at a plan or a chart. The task list and the
+# memory are the chat's own, and nobody would read what a command prints after the helper has
+# ended. One that sends helpers itself never comes to an end.
+_NOT_FOR_A_HELPER = frozenset({"bash_async", "config_get", "config_set", "skill_save", "sleep"})
+_GROUPS_NOT_FOR_A_HELPER = frozenset(
+    {"interaction", "planning", "tasks", "teams", "subagent", "memory", "widgets"}
+)
+
+
+def _rules(chat: AppState, wanted: set[str] | None) -> dict[str, Any]:
+    """What a helper of this *chat* may do: what the chat may without asking, and never more.
+
+    `yolo` was once the only one of these that was copied, so a helper of a `--dry-run` or a
+    plan-mode chat could write files, and a project's deny rule did not hold inside one. Later a
+    helper that was given `tools=["web"]` had the web also where the person had switched it off,
+    and one of a chat that acts without asking ran the commands they had said never to.
+    """
+    from .tools import TOOL_GROUPS, active_groups
+
+    groups = active_groups(chat.tool_groups) - _GROUPS_NOT_FOR_A_HELPER
+    if wanted is not None:
+        groups &= wanted
+    helper = AppState(
+        workspace=chat.workspace,
+        home=chat.home,
+        tool_groups=groups,
+        tool_allowlist=chat.tool_allowlist,
+        yolo=chat.yolo,
+        # Documented as a gate that yolo cannot open.
+        dry_run=chat.dry_run,
+        plan_mode=chat.plan_mode,
+        approval_mode=chat.approval_mode,
+        ask_all=chat.ask_all,
+        permission_rules={
+            **chat.permission_rules,
+            # The narrow ones the person approved at a prompt ("git status \u2026")
+            # hold for a helper too: it has nobody to ask, so without them it is
+            # refused what was already allowed.
+            "allow": [*(chat.permission_rules.get("allow") or []), *session_rules(chat)],
+        },
+        # A yes that was given in the chat ("always allow any command") was given with the person
+        # looking on, so it isn't handed on. A never is.
+        permissions={name: said for name, said in chat.permissions.items() if said == "never"},
+    )
+    helper.tool_allowlist = frozenset(
+        name
+        for group in groups
+        for name in TOOL_GROUPS[group]
+        if name not in _NOT_FOR_A_HELPER and runs_unasked(name, helper)
+    )
+    return {name: getattr(helper, name) for name in _RULES}
+
+
+_RULES = (
+    "tool_groups",
+    "tool_allowlist",
+    "yolo",
+    "dry_run",
+    "plan_mode",
+    "approval_mode",
+    "ask_all",
+    "permission_rules",
+    "permissions",
+)
+
+
+def why_no_helper(chat: AppState, wanted: set[str] | None) -> str:
+    """Why a helper of this *chat* could do nothing at all, or "". It could still write, so a
+    small model made its report up."""
+    if _rules(chat, wanted)["tool_allowlist"]:
+        return ""
+    if chat.ask_all:
+        return (
+            "the user wants to be asked about every step, and a helper can't ask. Do this "
+            "yourself, step by step."
+        )
+    return (
+        "a helper can't use any of these tools: they are switched off, or the user has to approve "
+        "each call, and a helper can't ask. Do this yourself."
+    )
+
+
 def fork_subagent(
     parent: "QueryEngine",
     prompt: str,
@@ -230,6 +312,7 @@ def fork_subagent(
     """
     from .engine import QueryEngine  # local import — avoids circular at module load
     from .providers import takes_tools
+    from .tools import MAX_EDIT_HISTORY
 
     client, name, spec, instead = _model_for(parent, model)
     sub_state = AppState(
@@ -238,7 +321,6 @@ def fork_subagent(
         github_token=parent.state.github_token,
         default_repository=parent.state.default_repository,
         workspace_boundary=parent.state.workspace_boundary,
-        yolo=parent.state.yolo,
         insecure_ssl=parent.state.insecure_ssl,
         # Without its spec the child took every model for one of Ollama's, and shortened what it
         # had read to fit a window that wasn't its own.
@@ -248,40 +330,15 @@ def fork_subagent(
             if name == parent.model
             else takes_tools(spec, parent.config or {})
         ),
-        # Every restriction the parent is under has to come across too. This
-        # used to copy `yolo` and nothing else, so the one permissive flag
-        # propagated while `dry_run`, the deny rules, plan mode and the enabled
-        # tool groups all silently reset to their permissive defaults — a
-        # sub-agent forked from a `--dry-run` or plan-mode session could write
-        # files, and a project `deny` rule did not apply inside one. dry_run in
-        # particular is documented as a gate that yolo cannot open.
-        dry_run=parent.state.dry_run,
-        plan_mode=parent.state.plan_mode,
-        approval_mode=parent.state.approval_mode,
-        ask_all=parent.state.ask_all,
-        permission_rules={
-            **parent.state.permission_rules,
-            # The narrow ones the person approved at a prompt ("git status …")
-            # hold for a helper too: it has nobody to ask, so without them it is
-            # refused what was already allowed.
-            "allow": [
-                *(parent.state.permission_rules.get("allow") or []),
-                *session_rules(parent.state),
-            ],
-        },
-        tool_groups=(
-            set(tool_groups)
-            if tool_groups
-            else (None if parent.state.tool_groups is None else set(parent.state.tool_groups))
-        ),
-        tool_allowlist=parent.state.tool_allowlist,
         unattended=True,
-        # Fresh permission cache — a black-box sub-agent must not inherit or
-        # mutate the parent's approvals. Unlike the fields above this one is a
-        # record of answers already given, not a restriction, so starting empty
-        # is the conservative choice.
-        permissions={},
+        # What the chat is connected to. A helper started every MCP server a second time, and
+        # found the port of the Chrome extension taken.
+        mcp=parent.state.mcp,
+        browser=parent.state.browser,
+        # The number its one turn gets: /rewind takes back what it changed with the chat's own turn.
+        turn_index=parent.state.turn_index - 1,
     )
+    sub_state.update(**_rules(parent.state, tool_groups))
     sub = QueryEngine(
         client=client,
         state=sub_state,
@@ -297,6 +354,7 @@ def fork_subagent(
     )
     # A helper's transcript is mostly what it read, not what the user said.
     sub.learning = False
+    sub.sent_from = list(getattr(parent, "messages", None) or [])
     sub.stop_asked = stop_asked
 
     if role:
@@ -310,6 +368,13 @@ def fork_subagent(
     call = hang_up.current() or hang_up.turns.get(parent)
     if call is not None:
         hang_up.turns[sub] = call
+
+    def follow(chat: AppState, changed: str, _value: Any) -> None:
+        # "Act without asking" switched off, or Web, also stops what is under way.
+        if changed in _RULES:
+            sub_state.update(**_rules(chat, tool_groups))
+
+    unfollow = parent.state.subscribe(follow)
     final = failed = cut = ""
     try:
         with hang_up.on(call):
@@ -333,6 +398,12 @@ def fork_subagent(
         # the caller only handles a returned string.
         logger.warning("sub-agent '%s' crashed", title, exc_info=True)
         failed = f"{type(e).__name__}: {e}"
+    finally:
+        unfollow()
+        if sub_state.edit_history:
+            # /undo and /rewind knew nothing of the files a helper had changed.
+            edits = [*parent.state.edit_history, *sub_state.edit_history]
+            parent.state.update(edit_history=edits[-MAX_EDIT_HISTORY:])
     if failed or not final:
         # Without "ERROR:" it read as an answer, and the model told the person that all was well.
         if not failed and (call is not None and call.ended or stop_asked and stop_asked()):

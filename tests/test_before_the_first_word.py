@@ -912,7 +912,7 @@ def test_stop_also_ends_helpers_that_work_side_by_side(gw, ollama) -> None:
         {
             "function": {
                 "name": "agent_call",
-                "arguments": {"prompt": f"ERRAND {n}", "tools": ["interaction"]},
+                "arguments": {"prompt": f"ERRAND {n}", "tools": ["web"]},
             }
         }
         for n in range(2)

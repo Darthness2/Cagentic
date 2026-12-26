@@ -667,7 +667,7 @@ def t_agent_call(args: dict, ctx: ToolContext) -> str:
     engine = getattr(ctx, "engine", None)
     if engine is None:
         return "ERROR: engine not available for sub-agent"
-    from .subagent import Trace, fork_subagent
+    from .subagent import Trace, fork_subagent, why_no_helper
 
     prompt = args["prompt"]
     model = args.get("model")
@@ -675,6 +675,9 @@ def t_agent_call(args: dict, ctx: ToolContext) -> str:
         groups = _requested_groups(args)
     except UnknownToolGroup as exc:
         return f"ERROR: {exc}"
+
+    if why := why_no_helper(engine.state, groups):
+        return f"ERROR: {why}"
 
     # What the child did, not just what it concluded. A sub-agent used to report
     # a paragraph of prose with no way to tell whether it had read the right
@@ -702,7 +705,7 @@ def t_agent_call_async(args: dict, ctx: ToolContext) -> str:
     bg = getattr(ctx, "background", None)
     if engine is None or bg is None:
         return "ERROR: engine/background not available"
-    from .subagent import fork_subagent
+    from .subagent import fork_subagent, why_no_helper
 
     prompt = args["prompt"]
     model = args.get("model")
@@ -710,6 +713,8 @@ def t_agent_call_async(args: dict, ctx: ToolContext) -> str:
         groups = _requested_groups(args)
     except UnknownToolGroup as exc:
         return f"ERROR: {exc}"
+    if why := why_no_helper(engine.state, groups):
+        return f"ERROR: {why}"
 
     def _run(p):
         return fork_subagent(engine, p, model=model, tool_groups=groups)

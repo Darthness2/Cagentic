@@ -69,6 +69,7 @@ _NOT_RUN: tuple[tuple[str, str], ...] = (
     (r"user denied|denied by the user|the user did not approve", "You said no"),
     (r"not approved, because nobody answered", "Nobody answered in time"),
     (r"not approved, because nobody can be asked", "Nobody could be asked for a yes"),
+    (r"this is not one of the tools you were given", "It wasn\u2019t given this tool"),
     (r"(?:not finished, because )?the reply was stopped", "Stopped"),
     (r"plan mode is on", "Plan mode is on"),
     (r"dry run is on", "Dry run is on"),

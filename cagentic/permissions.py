@@ -41,6 +41,7 @@ import re
 import shutil
 import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
@@ -866,6 +867,10 @@ def can_use_tool(
     # A group the caller does not have is not a thing to approve or deny, it is
     # a thing that does not exist for them.
     if not tool_is_enabled(name, state):
+        if state.unattended:
+            # It isn't switched off, as the line for a chat says: this agent just hasn't got it.
+            there = tool_is_enabled(name, replace(state, tool_allowlist=None))
+            return False, NOBODY_TO_ASK if there else NOT_GIVEN
         return False, f"tool '{name}' is not in an enabled tool group"
 
     # Dry-run is stronger than every cached/session permission and cannot be
@@ -883,7 +888,7 @@ def can_use_tool(
             return False, f"denied by rule {rule}"
 
     cached = state.permissions.get(name)
-    if cached == "never" or (name == "bash_async" and state.permissions.get("run_bash") == "never"):
+    if _never(name, state):
         return False, NEVER_ALLOWED
 
     # Plan-mode gate: only read-only tools are allowed. Above every kind of
@@ -903,10 +908,7 @@ def can_use_tool(
         if cached == "always":
             return True, "permission cache: always"
         for rule in session_rules(state):
-            # "Changes to files in src" is what the button said, whichever of
-            # the editing tools makes the next one.
-            tool = _split_rule(rule)[0]
-            same = tool if tool in EDIT_TOOLS and name in EDIT_TOOLS else name
+            same = _split_rule(rule)[0] if _same_tool(rule, name) else name
             if _allow_rule_covers(rule, same, args, workspace):
                 return True, f"approved earlier: {rule}"
 
@@ -970,12 +972,56 @@ def can_use_tool(
     return False, USER_DENIED
 
 
+def runs_unasked(name: str, state: AppState) -> bool:
+    """Whether a call of this tool can go through `can_use_tool` with nobody to ask. Some of them,
+    at least: a rule can name one command or one folder.
+
+    A helper is only given these. It used to be shown every tool of the chat, and a small model
+    spent its steps on calls that could not be approved.
+    """
+    rules = effective_rules(state)
+    if not tool_is_enabled(name, state) or _never(name, state):
+        return False
+    if any(_deny_rule_covers(rule, name, {}, state.workspace) for rule in rules["deny"]):
+        return False
+    if state.dry_run or state.plan_mode:
+        return name in READ_ONLY and not state.ask_all
+    if state.permissions.get(name) == "always":
+        return True
+    if any(_same_tool(rule, name) for rule in session_rules(state)):
+        return True
+    if state.ask_all:
+        return False
+    return (
+        name in READ_ONLY
+        or name in OWN_BOOKKEEPING
+        or state.yolo
+        or any(_split_rule(rule)[0] == name for rule in rules["allow"])
+        or (state.approval_mode == "accept_edits" and name in EDIT_TOOLS)
+    )
+
+
+def _never(name: str, state: AppState) -> bool:
+    answers = state.permissions
+    return answers.get(name) == "never" or (
+        name == "bash_async" and answers.get("run_bash") == "never"
+    )
+
+
+def _same_tool(rule: str, name: str) -> bool:
+    """ "Changes to files in src" is what the button said, whichever of the editing tools makes the
+    next one."""
+    tool = _split_rule(rule)[0]
+    return tool == name or (tool in EDIT_TOOLS and name in EDIT_TOOLS)
+
+
 # Reasons people see, in a tool row or after "permission denied:".
 USER_DENIED = "denied by the user"
 NEVER_ALLOWED = "denied by the user, who said never"
 ALREADY_DENIED = "denied by the user a moment ago"
 NOT_ANSWERED = "not approved, because nobody answered"
 NOBODY_TO_ASK = "not approved, because nobody can be asked here"
+NOT_GIVEN = "this is not one of the tools you were given"
 PLAN_MODE = "plan mode is on, so nothing can be changed yet"
 DRY_RUN = "dry run is on, so nothing is changed"
 
@@ -1000,7 +1046,7 @@ def denial_text(reason: str, tool: str = "") -> str:
         advice = (
             "Do not try this again now. Say what you wanted to do and why, and let the user decide."
         )
-    elif reason == NOBODY_TO_ASK:
+    elif reason in (NOBODY_TO_ASK, NOT_GIVEN):
         advice = "Do not try it another way. Go on without it, and say in your answer what is left."
     elif reason == PLAN_MODE:
         advice = (

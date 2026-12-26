@@ -1446,6 +1446,12 @@ class StreamingToolExecutor:
         self._refused: set[tuple[str, str]] = set()
         self._refused_turn = -1
 
+    def _history(self) -> list[dict] | None:
+        engine = self.engine
+        if isinstance(engine, QueryEngine):
+            return engine.history()
+        return getattr(engine, "messages", None)
+
     def _waiting(self, ask: Callable[..., str]) -> Callable[..., str]:
         """`ask`, with the time until its answer kept apart from the time the model worked."""
 
@@ -1473,7 +1479,7 @@ class StreamingToolExecutor:
         while i < n:
             if stopping():
                 return  # the rest of the batch was asked for, and is off
-            history = getattr(self.engine, "messages", None)
+            history = self._history()
             ask_all = bool(getattr(self.state, "ask_all", False))
             if _call_is_concurrent_safe(calls[i], history, ask_all):
                 # Gather the maximal adjacent run of concurrent-safe calls.
@@ -1587,7 +1593,7 @@ class StreamingToolExecutor:
                 self.state,
                 # The gate treats the one that never asks differently, so it goes in as itself.
                 self.resolver if self.resolver is auto_deny_resolver else ask,
-                messages=getattr(self.engine, "messages", None),
+                messages=self._history(),
             )
         if impossible:
             yield failed(impossible[0])
@@ -1727,6 +1733,8 @@ class QueryEngine:
         # what a helper read on the user's behalf is not something the user said.
         self.learning: bool = True
         self.learner = learn.Learner()
+        # For a helper: what had been said and read in the chat when that sent it off.
+        self.sent_from: list[dict] | None = None
         # What each model taught us about its window; see `context_window` and `_learn_size`.
         # Before the first prompt, which is written for the window.
         self._own_window: dict[str, tuple[int, float]] = {}
@@ -1780,6 +1788,21 @@ class QueryEngine:
         self._told_cut: list[str] = []
         self._said_in_part = False
         self._sight: dict[tuple[str, str], bool] = {}  # see sees_pictures
+
+    def history(self) -> list[dict]:
+        """What the model has been told and by whom, for the permission gate.
+
+        A helper's job is written by the model of its chat, not by the person. An address in it
+        counted as one they had typed, so a page could have a helper open what the chat itself
+        would have had to ask about.
+        """
+        if self.sent_from is None:
+            return self.messages
+        said = [
+            {**m, "role": "assistant"} if m.get("role") == "user" and not is_result(m) else m
+            for m in self.messages
+        ]
+        return [*self.sent_from, *said]
 
     def turn_usage(self) -> dict:
         """Tokens spent by the CURRENT turn alone.
@@ -2282,7 +2305,9 @@ class QueryEngine:
             if ending is not None and self._turn_open:
                 self._settle(ending)
             _poke_browser(self.state, activity="idle")
-            hooks.emit("Stop", self._hook_payload(event="Stop"), self.config)
+            if self.sent_from is None:
+                # The end of a helper isn't the end of the reply, which this is for: a sound, say.
+                hooks.emit("Stop", self._hook_payload(event="Stop"), self.config)
             learn.passes.reply_ended()
             self._note_for_learning(self.messages[start:])
             self.maybe_learn()
