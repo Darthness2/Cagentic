@@ -4869,7 +4869,15 @@ function mmModels(){ return (mm.catalog||fallbackCatalog()).groups.flatMap(g=>g.
 // Those of them that can answer. The menu has the others too, with the reason.
 function canAnswer(m){ return !m.unsupported&&!m.missing; }
 function readyModels(){ return mmModels().filter(canAnswer); }
-function renderModelMenu(){
+// A list that draws itself again leaves the rows where they are while the pointer is in it, and what is
+// new comes last. A download that ended put its model second here and first in the Models window, and
+// the click meant for the one that had stood there chose that, or unloaded it.
+function inPlace(box,rows,nameOf){
+  const was=box.matches(':hover')?[...box.querySelectorAll('[data-m],[data-row]')].map(r=>r.dataset.m||r.dataset.row):[];
+  const at=r=>{ const i=was.indexOf(nameOf(r)); return i<0?was.length:i; };
+  return rows.sort((a,b)=>at(a)-at(b));
+}
+function renderModelMenu(again){
   const list=$('#mmList'); if(!list) return;
   const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value.trim();
   const groups=modelMenuFilter(catalog,query);
@@ -4877,7 +4885,8 @@ function renderModelMenu(){
   groups.forEach(g=>{
     html+='<div class="mm-group" role="presentation">'+esc(g.label)+'</div>';
     // The one in use leads its group: it is what most visits here are about.
-    [...g.models].sort((a,b)=>(b.spec===active)-(a.spec===active)).forEach(m=>{
+    const rows=[...g.models].sort((a,b)=>(b.spec===active)-(a.spec===active));
+    (again===true?inPlace(list,rows,m=>m.spec):rows).forEach(m=>{
       const on=m.spec===active, local=g.id==='local'&&!m.remote, facts=modelFacts(m);
       const tip=[m.spec.replace(/^ollama:/,''),m.params?m.params+' parameters':'',m.quant,m.unsupported||m.fit_note].filter(Boolean).join('\n');
       html+='<div class="mm-row" role="presentation"><button class="mm-item'+(on?' active':'')+(m.unsupported?' cant':'')+'" type="button" role="option" tabindex="-1" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(tip)+'">'+
@@ -4921,7 +4930,7 @@ function modelMenuMark(i,scroll){
 function refreshModelMenu(){
   if(!modelMenuOpen()) return;
   const at=mm.rows[mm.at], kept=at&&at.getAttribute('aria-selected')!=='true'?at.dataset.m:'', top=$('#mmList').scrollTop;
-  renderModelMenu();
+  renderModelMenu(true);
   const row=kept?mm.rows.findIndex(it=>it.dataset.m===kept):-1;
   if(row>=0) modelMenuMark(row,false);
   $('#mmList').scrollTop=top; // also for whoever scrolled by touch or with the bar, which moves no mark
@@ -7617,13 +7626,13 @@ function mbMatches(m,text){
   const at=mbRead(text), row=[m.name,modelTitle(m.name),m.family,m.params,m.quant,m.source==='huggingface'?'hugging face':''].join(' ').toLowerCase();
   return (at.hub||at.name||at.words).toLowerCase().split(/\s+/).every(w=>row.includes(w));
 }
-function mbShowInstalled(){
-  if(mb.known){ mbRenderInstalled(); return; }
+function mbShowInstalled(again){
+  if(mb.known){ mbRenderInstalled(again); return; }
   $('#mbDetail').innerHTML='';
   if(mb.listError) mbFail($('#mbList'),'Your models couldn’t be listed',mb.listError,()=>{ mb.listError=''; mbShowInstalled(); mbRefreshInstalled(); });
   else $('#mbList').innerHTML=ollamaSilent()?mbEmpty('Ollama isn’t answering','It lists the models on this computer, and they appear here as soon as it does. If it stays like this, quit Ollama and start it again.'):mbSkeleton(4);
 }
-function mbRenderInstalled(){
+function mbRenderInstalled(again){
   const list=$('#mbList'), q=mb.query.installed.trim(), none=!mb.installed.length, typing=document.activeElement===$('#mbSearch');
   $('#mbDetail').innerHTML='';
   // Nothing to filter or sort yet: the one thing to do gets the page, and the keyboard.
@@ -7643,6 +7652,7 @@ function mbRenderInstalled(){
   // The gateway sends the newest first.
   if(mb.order==='size') rows.sort((a,b)=>(b.size||0)-(a.size||0));
   if(mb.order==='name') rows.sort((a,b)=>modelTitle(a.name).localeCompare(modelTitle(b.name)));
+  if(again===true) inPlace(list,rows,m=>m.name);
   const here=mb.installed.filter(m=>!m.remote), total=here.reduce((a,m)=>a+(m.size||0),0); // Ollama's cloud models take no room
   mbDraw(list,'<div class="mb-installed-summary"><span>'+here.length+' model'+(here.length===1?'':'s')+(total?' \u00b7 '+esc(fmtSize(total)):'')+' on this computer</span>'+
     '<div class="mem-total hidden" data-mem-total><span></span><button class="mm-mem is-in" type="button" data-mem-all>Unload all</button></div></div>'+
@@ -7687,7 +7697,7 @@ function showModelCtx(e,name){
 }
 function mbRerender(){
   if(!mbIsOpen()) return;
-  if(mb.tab==='installed'){ mbShowInstalled(); return; }
+  if(mb.tab==='installed'){ mbShowInstalled(true); return; }
   if(mb.tab==='recommended'){ mbRenderRecommended(); return; }
   if(mb.loading) return;
   if(mb.tab==='hf'){ if(!mb.error&&mb.results.length) mbRenderHfList(); if(mb.selected) mbShowFiles(mb.selected); }

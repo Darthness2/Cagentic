@@ -483,6 +483,28 @@ def test_the_list_arriving_late_leaves_the_marked_row_alone(gw, pg, ollama) -> N
     assert gw._model_spec == before
 
 
+def test_a_model_that_arrives_pushes_no_row_from_under_the_pointer(gw, pg, ollama) -> None:
+    # The newest comes right after the one in use. A download that ended while the menu was open moved
+    # all the others down, and the click meant for the first of them chose the new one.
+    pg.click("#modelSwitch")
+    pg.hover(f'#mmList [data-m="{LLAMA}"]')
+    pg.evaluate(
+        "window.at = document.querySelector('#mmList .mm-item:hover').getBoundingClientRect().y"
+    )
+    ollama.names.insert(0, "mistral:7b")
+    pg.evaluate("loadModelCatalog()")
+    until(pg, "!!document.querySelector('#mmList [data-m=\"mistral:7b\"]')")
+    assert pg.evaluate("document.querySelector('#mmList .mm-item:hover').dataset.m") == LLAMA
+    assert pg.evaluate(
+        "document.querySelector('#mmList .mm-item:hover').getBoundingClientRect().y === at"
+    )
+    # Opened again, it is where it belongs.
+    pg.keyboard.press("Escape")
+    pg.click("#modelSwitch")
+    names = pg.eval_on_selector_all("#mmList .mm-item", "rows => rows.map(r => r.dataset.m)")
+    assert names == [QWEN, "mistral:7b", LLAMA, GEMMA]
+
+
 def test_a_double_click_does_only_what_one_click_does(gw, pg, ollama) -> None:
     # On Load the second click hit "Cancel", the button's next word: loading stopped again at once.
     ollama.loading = 0.4
