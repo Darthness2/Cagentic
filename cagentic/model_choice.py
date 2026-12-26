@@ -508,7 +508,10 @@ def _names(models: list[Model], lead: str, limit: int = 6) -> str:
 
 def _not_installed(typed: str, models: list[Model]) -> Unusable:
     provider, name = parse_model(clean_model_name(typed))
-    message = f"{name if provider == 'ollama' else display_name(typed)} isn't installed."
+    here = [m.spec for m in models]
+    # As it is typed; a file of Hugging Face, which has 80 letters, as the lists call it.
+    short = provider == "ollama" and "/" not in name
+    message = f"{name if short else display_name(typed, here)} isn't installed."
     # By what it is called and by what is typed for it: "Phi 4 14B" and "phi4:14b".
     names = {
         _spaced(said): m for m in models if not m.cant for said in (m.name, parse_model(m.spec)[1])
@@ -517,7 +520,7 @@ def _not_installed(typed: str, models: list[Model]) -> Unusable:
     near = difflib.get_close_matches(_spaced(name), names, n=1, cutoff=0.85)
     meant = names[near[0]] if near else None
     if meant:
-        message += f" Did you mean {meant.name}?"
+        message += f" Did you mean {display_name(meant.spec, [typed, *here])}?"
     # A single word is somebody looking for an installed model, unless it names one of Ollama's.
     known = any(name.casefold() == entry["name"] for entry in model_hub.OLLAMA_LIBRARY)
     full = known or ":" in name or "/" in name

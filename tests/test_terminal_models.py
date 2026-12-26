@@ -968,6 +968,22 @@ def test_a_size_can_be_the_answer(chat, hub, ollama, answers) -> None:
     assert not any("gemma3" in m["name"] for m in ollama.models)
 
 
+def test_a_model_that_is_gone_has_the_name_of_the_lists(ollama) -> None:
+    """ "! hf.co/unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M isn't installed. It's the one in your
+    settings." was the first line of a terminal, for "SmolLM2 135M Instruct"."""
+    spec = "hf.co/unsloth/Qwen3-14B-GGUF:Q4_K_M"
+    with pytest.raises(model_choice.Unusable) as gone:
+        model_choice.resolve(spec, {}, exact=True)
+    assert str(gone.value) == "Qwen3 14B isn't installed."
+    assert gone.value.outside == f"download it with: ollama pull {spec}"
+
+    ollama.models.append(tag("hf.co/unsloth/Qwen3-14B-GGUF:Q8_0"))
+    with pytest.raises(model_choice.Unusable) as gone:
+        model_choice.resolve(spec, {}, exact=True)
+    other = "Did you mean Qwen3 14B (Q8_0)?"
+    assert str(gone.value) == f"Qwen3 14B (Q4_K_M) isn't installed. {other}"
+
+
 def test_a_suggested_download_is_not_missing(ollama, hub, registry, answers, capsys) -> None:
     """ "! qwen3.5:4b isn't installed." was the answer to picking it from what can be downloaded."""
     answers("1")
