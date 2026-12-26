@@ -34,7 +34,7 @@ let state = {
 // One way to write a shortcut, wherever it stands: "Ctrl Shift O", and "⌘ ⇧ O" on a Mac. The
 // sidebar said "Ctrl Shift O", its tooltip "Ctrl+Shift+O", and a menu on a Mac had a third order.
 const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
-const KEY_NAMES=IS_MAC?{Mod:'\u2318',Shift:'\u21e7',Alt:'\u2325'}:{Mod:'Ctrl'};
+const KEY_NAMES=IS_MAC?{Mod:'\u2318',Shift:'\u21e7',Alt:'\u2325',Ctrl:'\u2303'}:{Mod:'Ctrl'};
 function keyList(combo){ return combo.split(' ').map(k=>KEY_NAMES[k]||k); }
 function keyText(combo){ return keyList(combo).join(' '); }
 function keyCaps(combo){ return '<span class="st-combo">'+keyList(combo).map(k=>'<kbd>'+esc(k)+'</kbd>').join('')+'</span>'; }
@@ -42,6 +42,17 @@ function sendKey(){ return keyText(prefs.sendKey==='mod'?'Mod Enter':'Enter'); }
 // What a button does and the keys for it: "Hide the sidebar (Ctrl B)".
 function keyTitle(el,what){ el.title=what+' ('+keyText(el.dataset.keys)+')'; }
 document.querySelectorAll('[data-keys]').forEach(el=>{ if(el.title) keyTitle(el,el.title); else el.textContent=keyText(el.dataset.keys); });
+
+// Cmd on a Mac and Ctrl elsewhere, never the other one: on a Mac Ctrl+K, Ctrl+F and Ctrl+B edit the
+// line you are writing, and they opened the search or hid the sidebar in the middle of it.
+function withMod(e){ return IS_MAC?e.metaKey&&!e.ctrlKey:e.ctrlKey&&!e.metaKey; }
+// The letter of a shortcut. With a Russian, Greek or Arabic keyboard Ctrl+K arrives as "\u043b",
+// and not one of them did anything.
+function shortcutKey(e){
+  const letter=e.key||'';   // a browser that fills in a form sends keys without one
+  const place=!e.altKey&&/[^\0-\u024f]/.test(letter)&&/^(?:Key([A-Z])|(Comma))$/.exec(e.code||'');
+  return (place?place[1]||',':letter).toLowerCase();
+}
 
 // ---- PREFERENCES (this device) ------------------------------------------------
 // How the app looks and feels on this screen: text size, width, density, the
@@ -6404,7 +6415,7 @@ $('#settingsModal').addEventListener('click',e=>{if(e.target.id==='settingsModal
 function typesText(e){
   // A letter with AltGr counts as Ctrl+Alt on Windows; Option writes letters on a Mac.
   const writes=e.getModifierState&&e.getModifierState('AltGraph')||(!e.ctrlKey&&!e.metaKey&&(!e.altKey||IS_MAC));
-  if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&e.key.toLowerCase()==='v') return true;
+  if(withMod(e)&&!e.altKey&&!e.shiftKey&&shortcutKey(e)==='v') return true;
   // Space presses the button it is on, and turns the page while there is nothing to go on with.
   return writes&&e.key.length===1&&(e.key!==' '||!!input.value&&!inUse(e.target));
 }
@@ -6427,20 +6438,23 @@ document.addEventListener('keydown',e=>{
   // Dialogs own the keyboard while open; global chat shortcuts must not
   // create a conversation or open another surface behind the modal.
   if(_visibleDialog()&&e.key!=='Escape') return;
-  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); openPalette(); return; }
-  if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='o'){ e.preventDefault(); newChat(); return; }
+  const mod=withMod(e), key=shortcutKey(e);
+  if(mod&&key==='k'){ e.preventDefault(); openPalette(); return; }
+  if(mod&&e.shiftKey&&key==='o'){ e.preventDefault(); newChat(); return; }
   // By Shift, not by the case of the letter: with Caps Lock on, the one opened the other.
-  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='m'){ e.preventDefault(); if(!e.shiftKey) toggleMic(); else if(!_visibleDialog()) toggleModelMenu(); return; }
+  if(mod&&e.shiftKey&&key==='m'){ e.preventDefault(); if(!_visibleDialog()) toggleModelMenu(); return; }
+  // Ctrl on a Mac too, where Cmd+M puts a window away into the Dock.
+  if(e.ctrlKey&&!e.metaKey&&!e.shiftKey&&key==='m'){ e.preventDefault(); toggleMic(); return; }
   // Ctrl+S used to open Settings too; it means "save" everywhere else, and
   // Ctrl+, is the settings key people already know.
-  if((e.ctrlKey||e.metaKey)&&e.key===','){ e.preventDefault(); openSettings(); return; }
+  if(mod&&key===','){ e.preventDefault(); openSettings(); return; }
   // In this chat, or over everything while there is no chat to look in.
-  if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='f'){ e.preventDefault(); if(getThread().querySelector('.msg-row')) findOpen(); else openPalette(); return; }
+  if(mod&&!e.shiftKey&&key==='f'){ e.preventDefault(); if(getThread().querySelector('.msg-row')) findOpen(); else openPalette(); return; }
   if(e.key==='F2'&&!_visibleDialog()&&!menuOpen()){ e.preventDefault(); nameByKey(); return; }
   // F3 and Ctrl/Cmd+G go on from match to match, as they do in a browser.
-  if(findIsOpen()&&(e.key==='F3'||(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='g')){ e.preventDefault(); findGo(e.shiftKey?-1:1); return; }
-  if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='b'){ e.preventDefault(); toggleSessions(); return; }
-  if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='c'){ e.preventDefault(); copyLastReply(); return; }
+  if(findIsOpen()&&(e.key==='F3'||mod&&key==='g')){ e.preventDefault(); findGo(e.shiftKey?-1:1); return; }
+  if(mod&&!e.shiftKey&&key==='b'){ e.preventDefault(); toggleSessions(); return; }
+  if(mod&&e.shiftKey&&key==='c'){ e.preventDefault(); copyLastReply(); return; }
   if(!_visibleDialog()&&!menuOpen()&&!inUse(e.target,FIELDS)){
     if(sendsMessage(e)&&!inUse(e.target)&&approveByKey(e)){ e.preventDefault(); return; }
     if(typesText(e)) return cursorForTyping();
@@ -6999,7 +7013,7 @@ function stRenderKeys(){
     ['Rename the chat','F2'],
     ['Copy the last reply','Mod Shift C'],
     ['Open settings','Mod ,'],
-    ...(SR?[['Voice input','Mod M']]:[]),   // some windows have none
+    ...(SR?[['Voice input','Ctrl M']]:[]),   // some windows have none
     ['Close a dialog or menu','Esc'],
   ];
   $('#stKeys').innerHTML=keys.map(([what,combo])=>'<div class="st-row"><div class="st-label"><span>'+esc(what)+'</span></div>'+keyCaps(combo)+'</div>').join('');
@@ -7991,7 +8005,7 @@ $('#paletteInput').addEventListener('keydown',e=>{
     pal.at=(pal.at+(e.key==='ArrowDown'?1:-1)+pal.items.length)%pal.items.length; paletteRender();
   } else if(e.key==='Enter'){ e.preventDefault(); if(pal.items.length) paletteRun(pal.at); else pal.go=pal.looking; }
   else if(e.key==='Tab'){ e.preventDefault(); }
-  else if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); e.stopPropagation(); closePalette(); }
+  else if(withMod(e)&&shortcutKey(e)==='k'){ e.preventDefault(); e.stopPropagation(); closePalette(); }
 });
 $('#paletteList').addEventListener('click',e=>{ const b=e.target.closest('.pal-item'); if(b) paletteRun(+b.dataset.i); });
 $('#paletteList').addEventListener('mousemove',e=>{

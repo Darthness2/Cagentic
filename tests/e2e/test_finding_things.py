@@ -230,6 +230,41 @@ def test_without_a_chat_the_same_keys_search_everything(window) -> None:
     expect(page.locator("#paletteInput")).to_be_focused()
 
 
+def test_the_shortcuts_work_with_every_keyboard_and_leave_a_macs_own_alone(window) -> None:
+    """A Russian keyboard sends "л" for Ctrl+K, and none of the shortcuts did anything. On a Mac
+    Ctrl+K, Ctrl+F and Ctrl+B edit the line being written, and Cmd+M is for the window."""
+    page = window()
+    press = """([key, code, more]) => document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
+      {key, code, bubbles: true, cancelable: true, ...more}))"""
+    search, sidebar = page.locator("#paletteInput"), page.locator("#sessionsPanel")
+    page.evaluate(press, ["л", "KeyK", {"ctrlKey": True}])
+    expect(search).to_be_focused()
+    page.evaluate(press, ["λ", "KeyK", {"ctrlKey": True}])
+    expect(search).to_be_hidden()
+    page.evaluate(press, ["б", "Comma", {"ctrlKey": True}])
+    expect(page.locator("#settingsModal")).to_be_visible()
+    page.keyboard.press("Escape")
+    # What AltGr writes on such a keyboard is a letter, not a shortcut.
+    page.evaluate(press, ["−", "KeyK", {"ctrlKey": True, "altKey": True}])
+    expect(search).to_be_hidden()
+
+    page.context.add_init_script(
+        "Object.defineProperty(navigator, 'platform', {get: () => 'MacIntel'})"
+    )
+    page.reload()
+    expect(page.locator("#micBtn")).to_have_attribute("title", "Voice input (⌃ M)")
+    page.fill("#input", "a line")
+    for key in ("k", "f", "b"):
+        page.keyboard.press(f"Control+{key}")
+        expect(page.locator("#input")).to_be_focused()
+    assert page.evaluate(press, ["m", "KeyM", {"metaKey": True}]), "Cmd+M was taken from the window"
+    expect(sidebar).not_to_have_attribute("inert", "")
+    page.keyboard.press("Meta+b")
+    expect(sidebar).to_have_attribute("inert", "")
+    page.keyboard.press("Meta+k")
+    expect(search).to_be_focused()
+
+
 # -- the search over everything --------------------------------------------------------------------
 def look_for(page, words: str) -> dict[str, list[str]]:
     """What the search has once the messages are searched too, group by group in their order."""
