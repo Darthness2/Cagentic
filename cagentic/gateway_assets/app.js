@@ -5179,8 +5179,9 @@ function renderModelMenu(again){
   const list=$('#mmList'); if(!list) return;
   const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value.trim();
   let groups=modelMenuFilter(catalog,query);
-  // Opened from a picture: only those that see it, and those nobody knows it of.
-  if(mm.sees) groups=groups.map(g=>({...g,models:g.models.filter(m=>m.sees!==false&&canAnswer(m))})).filter(g=>g.models.length);
+  // Opened from a picture: only those that see it, and those nobody knows it of. The upload can know
+  // more than the list: "LFM2.5 can't see pictures. Choose one that can" had LFM2.5 on top.
+  if(mm.sees) groups=groups.map(g=>({...g,models:g.models.filter(m=>m.sees!==false&&!_attachments.some(a=>a.unseenBy===m.spec)&&canAnswer(m))})).filter(g=>g.models.length);
   let html='', n=0;
   groups.forEach(g=>{
     html+='<div class="mm-group" role="presentation">'+esc(g.label)+'</div>';

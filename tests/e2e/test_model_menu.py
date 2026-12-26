@@ -1402,6 +1402,17 @@ def offered(pg) -> list[str]:
     return pg.eval_on_selector_all("#mmList [data-m]", "rows => rows.map(r => r.dataset.m)")
 
 
+def test_a_model_that_was_said_not_to_see_a_picture_isnt_offered_for_it(gw, pg) -> None:
+    # Its row in the list didn't say either way; only the answer to the upload did.
+    pg.set_input_files("#fileInput", files=[PHOTO])
+    until(pg, "_attachments.length === 1 && !_attachments[0].pending")
+    pg.evaluate("_attachments[0].unseenBy = state.settings.model; renderAttachments()")
+    note = pg.locator("#attachNote")
+    expect(note).to_contain_text("Qwen3 0.6B can’t see pictures.")
+    note.get_by_role("button").click()
+    assert sorted(offered(pg)) == sorted([LLAMA, GEMMA])
+
+
 def test_a_picture_for_a_model_that_cant_see_it_says_so_before_it_is_sent(gw, pg, ollama) -> None:
     # It went out, and the reply was about a picture the model had never seen.
     ollama.sees = {GEMMA}
