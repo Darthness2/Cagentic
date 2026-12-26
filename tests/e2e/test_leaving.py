@@ -604,6 +604,36 @@ def test_a_chat_says_which_reply_it_waits_for(app, model, window, monkeypatch):
     until(lambda: answering(page), False)
 
 
+def test_its_turn_does_not_mean_that_the_model_is_in_memory(app, model, window, monkeypatch):
+    # The end of the line and the end of a load are told with the same word. The page took the first
+    # for the second: a green dot, and "Loaded" in the menu, over a model that was about to load.
+    loaded, second = threading.Event(), []
+
+    def bring_in(engine, *_a):
+        if engine.model == "other-model":
+            second.append(engine)
+            loaded.wait(10)
+        return 0
+
+    monkeypatch.setattr(app, "_runs_here", lambda _engine: True)
+    monkeypatch.setattr(app, "_in_memory", lambda _spec: ({}, True))
+    monkeypatch.setattr(app, "_bring_in_model", bring_in)
+    page = window()
+    send_and_leave(page, "a tale of two cities")
+    page.evaluate("chooseModel('other-model')")
+    send(page, "the weather in the alps")
+    line, dot = page.locator(".thinking-label"), page.locator("#msDot")
+    until(lambda: line.inner_text().startswith("Waiting for the reply in"), True)
+    model.go("a tale of two cities")
+    until(lambda: line.inner_text(), "Reading your message")
+    assert second and "ready" not in dot.get_attribute("class").split()
+    loaded.set()
+    until(lambda: reply(page), "First of the weather in the alps.")
+    until(lambda: "ready" in dot.get_attribute("class").split(), True)
+    model.go("the weather in the alps")
+    until(lambda: answering(page), False)
+
+
 # -- what the list says about the other chats --------------------------------------------------
 
 

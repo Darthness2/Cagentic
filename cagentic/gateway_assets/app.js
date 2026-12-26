@@ -3234,7 +3234,8 @@ function waitForModel(d){
   if(!live.thinking) return;
   if(wait.spec!==d.model) wait.since=clock(); // another one was chosen, and its load begins now
   wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||0; wait.chat={id:d.chat,title:d.title};
-  if(d.state==='ready') memHeard();
+  // At the end of the line it says that it is this chat's turn, and nothing about its model.
+  if(d.state==='ready'&&wait.phase!=='line') memHeard();
   setWaitPhase(d.state==='queued'?'line':d.state!=='ready'?'loading':wait.again?'thinking':'reading'); paintWait(); paintModelState();
 }
 // A service that takes no more for the moment is asked again by itself, and this line counts down
