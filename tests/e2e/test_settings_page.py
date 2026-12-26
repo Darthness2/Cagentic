@@ -483,6 +483,16 @@ def test_acting_without_asking_is_asked_once_and_shown_everywhere(gw, pg):
     # The command does the same, so it shows the same.
     send(pg, "/yolo on")
     pg.wait_for_selector("#freeBadge", state="visible", timeout=5000)
+    # So does another window, such as the side panel in Chrome, as soon as somebody turns to it.
+    other = pg.context.browser.new_page()
+    other.goto(pg.url)
+    until(lambda: other.evaluate("state.bootReady"))
+    sync_api.expect(other.locator("#freeBadge")).to_be_visible()
+    pg.click("#freeBadge")
+    until(lambda: not on())
+    other.evaluate("dispatchEvent(new Event('focus'))")
+    sync_api.expect(other.locator("#freeBadge")).to_be_hidden()
+    other.close()
 
 
 def test_a_tool_says_what_it_still_needs(gw, pg, monkeypatch):

@@ -5505,6 +5505,7 @@ async function lookAtNotices(){
   clearTimeout(notices.timer); const seq=++notices.seq; let next=30;
   try{
     const r=await api('/api/notices'); if(seq!==notices.seq) return; paintNotices(r); next=r.next+1;
+    if(state.settings&&!!state.settings.yolo!==r.free&&!_stSaving){ state.settings.yolo=r.free; paintFree(); }   // changed in another window
     // There is news in another chat, and the list doesn't say so yet.
     if(state.chats.some(c=>!c.mark&&c.id!==state.currentId&&r.chats.includes(c.id))) lookAtChats();
   }
@@ -5569,6 +5570,7 @@ $('#noticeList').addEventListener('click',e=>{
 });
 document.addEventListener('click',e=>{ if(!e.target.closest('#noticeWrap,#appToast')) closeNotices(); });
 document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&state.bootReady) lookAtNotices(); });
+window.addEventListener('focus',()=>{ if(state.bootReady) lookAtNotices(); });
 
 // ---- IN THE BACKGROUND ------------------------------------------------------
 /* What this chat has running beside the conversation: a helper, or a command such as a server. It was

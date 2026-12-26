@@ -3514,6 +3514,8 @@ class Gateway:
         # Also with the notifications off. The page doesn't ask for `chat_marks` all day because of
         # a server, and the list of chats said nothing of its end until the page was loaded again.
         board["chats"] = list(self._unseen)
+        # Turned on in another window, the browser's side panel said nothing of it.
+        board["free"] = bool(self.agent.state.yolo)
         return board
 
     def answer_notice(self, data: dict) -> dict:
