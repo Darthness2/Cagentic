@@ -62,6 +62,7 @@ from .services.compact import (
     forget_small_window,
     is_result,
     is_summary,
+    is_turn_start,
     manage_context,
     sent_images,
     sent_text,
@@ -253,7 +254,11 @@ _IN_CIRCLES = (
 # as `ending` and shown under it, so a stopped or failed reply looks the same in front of the
 # person and after they come back to it. Never sent to the model.
 STOPPED = {"how": "stopped", "text": "This reply was stopped."}
-CLOSED = {"how": "stopped", "text": "Cagentic was closed before this reply was finished."}
+CLOSED_AT_ONCE = {"how": "stopped", "text": "Cagentic was closed before it answered."}
+CLOSED = {
+    "how": "cut",
+    "text": 'Cagentic was closed before this reply was finished. Say "continue" to get the rest.',
+}
 CUT_OFF = {
     "how": "cut",
     "text": 'The connection closed before the reply was finished. Say "continue" to get the rest.',
@@ -2583,7 +2588,7 @@ class QueryEngine:
 
     def settle_cut_off(self) -> None:
         """Leave a chat in order whose reply ended with the program that wrote it."""
-        self._settle(CLOSED)
+        self._settle(CLOSED_AT_ONCE if is_turn_start(self.messages[-1]) else CLOSED)
 
     def _edited_at(self, before: list[dict]) -> int | None:
         """Where the message is that took the place of one of *before*."""

@@ -24,6 +24,7 @@ import pytest
 from cagentic import cli, processes, sessions, storage
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
+from cagentic.engine import CLOSED, CLOSED_AT_ONCE
 from cagentic.gateway import Gateway
 
 
@@ -398,7 +399,8 @@ def test_a_long_turn_is_stored_step_by_step(home):
 
 @pytest.mark.parametrize("steps", [0, 1])
 def test_a_reply_that_ended_with_the_app_says_so(home, monkeypatch, steps):
-    """After a crash, or with the power gone, the question stood there without a word below it."""
+    """After a crash, or with the power gone, the question stood there without a word below it, or a
+    job that looked done after its first step."""
     left: list[str] = []  # what is on the disk while the model is asked
 
     class Looks(ScriptedClient):
@@ -419,15 +421,16 @@ def test_a_reply_that_ended_with_the_app_says_so(home, monkeypatch, steps):
     assert "answering" not in sessions.load(chat_id)
     storage.edit("sessions", chat_id, lambda _now: [(chat_id, left[-1], 1.0)])
 
-    def ending(gw: Gateway) -> str:
-        return gw.load_chat(chat_id)["messages"][-1].get("ending", {}).get("text", "")
+    def ending(gw: Gateway) -> dict:
+        return gw.load_chat(chat_id)["messages"][-1].get("ending", {})
 
     # Another program is still at it, the terminal for instance.
     assert not ending(make_gateway(home))
 
     gone.communicate("\n")
     gw = make_gateway(home)
-    assert ending(gw) == "Cagentic was closed before this reply was finished."
+    # What has begun can go on, with "Continue". Without a word of it, it is asked again.
+    assert ending(gw) == (CLOSED if steps else CLOSED_AT_ONCE)
     say(gw, "go on", chat_id)
     roles = [m["role"] for m in sessions.load(chat_id)["messages"]]
     step = ["assistant", "tool"] * steps
