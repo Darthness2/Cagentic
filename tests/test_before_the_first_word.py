@@ -1076,6 +1076,26 @@ def test_the_request_after_stop_is_answered(gw, path, body, token) -> None:
         gw.stop()
 
 
+def test_an_answer_is_not_kept_back_until_the_page_confirms_its_beginning(gw) -> None:
+    # Head and body of an answer are two packets, and the system held the second one until the
+    # first was confirmed. So everything the page asked took 40 ms, and a click asks several times.
+    assert gw.start()
+    page = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=10)
+    took = []
+    try:
+        for _ in range(30):
+            asked = time.perf_counter()
+            page.request("GET", "/api/models/pulls", headers={"X-Cagentic-Token": gw.token})
+            page.getresponse().read()
+            took.append(time.perf_counter() - asked)
+    finally:
+        page.close()
+        gw.stop()
+    # The first ones are confirmed at once whatever is done. One of the others being quick is
+    # enough: a computer that is busy with something else makes some of them wait.
+    assert min(took[15:]) < 0.025
+
+
 def test_a_message_says_why_ollama_cannot_be_started(gw, monkeypatch) -> None:
     monkeypatch.setattr(desktop, "_starts", {})
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)

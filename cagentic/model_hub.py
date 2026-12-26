@@ -2938,9 +2938,12 @@ class PullManager:
         try:
             if not run.anyway and self._blocked(run):
                 return
-            self._records.begin(run.key, run.model, self._look_up(run).get("label") or run.model)
-            if run.cancel.is_set() and not run.cut_off:
-                self._records.end(run.key)
+            with self._files:  # so that a new start of it writes its record after this one
+                if self._owns(run):
+                    label = self._look_up(run).get("label") or run.model
+                    self._records.begin(run.key, run.model, label)
+                    if run.cancel.is_set() and not run.cut_off:
+                        self._records.end(run.key)
             self._end(run, *self._download(run))
         finally:
             run.over = True
@@ -3209,8 +3212,12 @@ class PullManager:
     def _forget(self, run: _Run) -> None:
         """The files belong to an installed model now, or are gone with it."""
         tracked = self._tracked.pop(run.key, None)
-        if tracked is not None:
+        if tracked is None:
+            return
+        try:
             tracked.finished()
+        except Exception:  # its disk may be full now. The next start finds out whose they are.
+            _log.warning("could not clear the notes of %s", run.model, exc_info=True)
 
     def _owns(self, run: _Run) -> bool:
         with self._lock:

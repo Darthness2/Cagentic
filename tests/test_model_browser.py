@@ -2974,6 +2974,35 @@ def test_after_a_delete_the_most_useful_model_answers(gateway, installed, monkey
     assert status == 200 and result["model"] == gateway.default_model == "gemma4:12b"
 
 
+def test_a_look_at_the_installed_models_does_not_read_every_chat(gateway, installed, monkeypatch):
+    # They were all read for the model of the last one, every 20 seconds and with the tab waiting:
+    # with fifty long chats a second and a half each time.
+    from cagentic import storage
+
+    read: list[str] = []
+    one, every = storage.text, storage.texts
+
+    def text(namespace, key):
+        read.extend([key] if namespace == "sessions" else [])
+        return one(namespace, key)
+
+    def texts(namespace):
+        read.extend(key for key, _ in every(namespace) if namespace == "sessions")
+        return every(namespace)
+
+    monkeypatch.setattr(storage, "text", text)
+    monkeypatch.setattr(storage, "texts", texts)
+    installed.names = ["llama3.2:3b", "qwen3:8b", "gemma4:12b"]
+    for date, model in ((300.0, "openai:gpt-5"), (200.0, "gemma4:12b"), (100.0, "qwen3:8b")):
+        _said_with(model, date)
+    assert gateway.installed_models()["after_delete"] == "gemma4:12b"
+    assert len(read) == 2, "the last chat first, and none beyond the one that will do"
+    assert gateway.installed_models()["after_delete"] == "gemma4:12b"
+    assert len(read) == 2, "and none of them twice"
+    _said_with("qwen3:8b", 400.0)
+    assert gateway.installed_models()["after_delete"] == "qwen3:8b"
+
+
 def test_a_delete_keeps_to_the_model_the_question_named(gateway, installed):
     installed.names = ["llama3.2:3b", "qwen3:8b", "gemma4:12b"]
     named = gateway.installed_models()["after_delete"]

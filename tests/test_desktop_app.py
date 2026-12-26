@@ -393,22 +393,23 @@ def test_localhost_is_looked_for_where_ollama_listens(monkeypatch):
 
     there = {("127.0.0.1", 11434), ("::1", 5000), ("192.168.1.20", 11434)}
     tried = []
+    a_connection = SimpleNamespace(settimeout=lambda seconds: None)
 
     def connect(address, *a, **k):
         tried.append(address)
         if address not in there:
             raise ConnectionRefusedError(address)
-        return "a connection"
+        return a_connection
 
     monkeypatch.setattr(loopback, "_create_connection", connect)
     monkeypatch.setattr(loopback, "_answers_at", {})
     for _ in range(2):
-        assert loopback.create_connection(("localhost", 11434), 5) == "a connection"
+        assert loopback.create_connection(("localhost", 11434), 5) is a_connection
     assert tried == [("127.0.0.1", 11434)] * 2
 
     tried.clear()  # a server in WSL can be at ::1 only, and is found there from then on
     for _ in range(2):
-        assert loopback.create_connection(("localhost", 5000), 5) == "a connection"
+        assert loopback.create_connection(("localhost", 5000), 5) is a_connection
     assert tried == [("127.0.0.1", 5000), ("::1", 5000), ("::1", 5000)]
 
     tried.clear()
@@ -416,6 +417,17 @@ def test_localhost_is_looked_for_where_ollama_listens(monkeypatch):
     with pytest.raises(ConnectionRefusedError):
         loopback.create_connection(("localhost", 1), 5)
     assert tried == [("192.168.1.20", 11434), ("127.0.0.1", 1), ("::1", 1)]
+
+
+def test_only_connecting_to_this_computer_has_half_a_second(listening):
+    """That short limit stayed on the connection. On Windows an Ollama that didn't take what it was
+    sent for half a second, because its disk was busy, lost it: a big model on its way into its
+    store, or a message with pictures."""
+    from cagentic import loopback
+
+    for asked, stays in ((7, 7), (0.2, 0.2), (None, None), (object(), socket.getdefaulttimeout())):
+        with loopback.create_connection(("localhost", listening), asked) as connection:
+            assert connection.gettimeout() == stays
 
 
 def test_ollama_behind_a_proxy_is_not_ours_to_start(monkeypatch):
