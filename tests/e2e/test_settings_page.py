@@ -212,7 +212,9 @@ def test_what_a_switch_says_is_what_happens(gw, pg):
     until(lambda: pg.is_disabled("#setDesktopNotifications"))
     # No voices on the device: the sample said nothing and gave no reason.
     pg.click("#stTab-voice")
-    pg.evaluate("voices=[]; loadVoices=()=>{}")
+    # The browser tells of its voices when it has got round to them, in the middle of this on a slow
+    # computer, and the page then takes its list (an empty one here) for the one below.
+    pg.evaluate("voices=[]; speechSynthesis.onvoiceschanged=null; loadVoices=()=>{}")
     pg.click("#stVoiceTest")
     pg.wait_for_selector("#settingsStatus.error:has-text('no voices')", timeout=5000)
     # Every voice can be picked, not only the English ones.

@@ -254,6 +254,112 @@ def test_the_new_name_never_stands_beside_the_old_models_state(gw, pg, ollama) -
     assert LLAMA in ollama.inside
 
 
+def test_the_header_keeps_the_new_name_while_the_list_arrives(gw, pg) -> None:
+    # The menu asks for its list as it opens. With a slow Ollama that came while the gateway was still
+    # taking the choice, and the header named the model before it again for that long.
+    slowly(pg, "**/api/model", 0.8)
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    assert pg.evaluate("loadModelCatalog().then(() => [mm.switching, msName.textContent])") == [
+        True,
+        "Llama 3.2 3B",
+    ]
+    until(pg, "!mm.switching")
+    assert pg.inner_text("#msName") == "Llama 3.2 3B"
+
+
+def test_typing_right_after_a_choice_leaves_the_model_before_it_out_of_memory(
+    gw, pg, ollama
+) -> None:
+    # The first letter loads the model that answers. While the gateway took the choice, that was still
+    # the one before: 36 GB came in from the disk, and the model just chosen waited for them.
+    asked: list[str] = []
+    pg.on("request", lambda r: asked.append(r.post_data) if r.url.endswith("/load") else None)
+    slowly(pg, "**/api/model", 0.6)
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    pg.keyboard.type("Hello there", delay=20)
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+    assert pg.input_value("#input") == "Hello there"
+    assert QWEN not in ollama.inside and LLAMA in ollama.inside
+    assert len(asked) == 1 and LLAMA in asked[0]
+
+
+def answering(monkeypatch, ollama) -> list[str]:
+    """The models that are asked for a reply, in order."""
+    asked: list[str] = []
+    reply = ollama.script.chat_stream_assembled
+
+    def stream(model, *a, **k):
+        asked.append(model)
+        return reply(model, *a, **k)
+
+    monkeypatch.setattr(ollama.script, "chat_stream_assembled", stream)
+    return asked
+
+
+def test_a_message_sent_right_after_a_choice_is_for_the_model_just_chosen(
+    gw, pg, ollama, monkeypatch
+) -> None:
+    # The text was there already: a click on the model, and Enter. The gateway hadn't taken the choice
+    # yet, so the model before it answered, and a notice said the new one would "next".
+    asked, taken, look = answering(monkeypatch, ollama), threading.Event(), gw._why_not
+    monkeypatch.setattr(gw, "_why_not", lambda spec: taken.wait(10) and look(spec))
+    ollama.load(QWEN)
+    pg.evaluate("memPoll()")
+    pg.fill("#input", "Who are you?")
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    pg.keyboard.press("Enter")
+    expect(pg.locator(".msg-row.user")).to_contain_text("Who are you?")  # shown at once
+    pg.wait_for_timeout(200)
+    assert asked == []
+    taken.set()
+    expect(pg.locator(".msg-body").last).to_contain_text("Hello from the fake model")
+    assert asked == [LLAMA]
+    assert not pg.locator("#appToast.show").count()
+
+
+def test_a_message_for_a_model_that_cant_be_had_goes_to_no_other(
+    gw, pg, ollama, monkeypatch
+) -> None:
+    # Whoever goes from a company's model to one of their own has a reason, so what they wrote doesn't
+    # go to the first one because the second is gone.
+    asked, taken = answering(monkeypatch, ollama), threading.Event()
+    monkeypatch.setattr(gw, "_why_not", lambda _spec: taken.wait(10) and "It isn't there any more.")
+    pg.fill("#input", "This is private")
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    pg.keyboard.press("Enter")
+    expect(pg.locator(".msg-row.user")).to_have_count(1)
+    taken.set()
+    expect(pg.locator("#appToast.show")).to_contain_text("isn't there any more")
+    expect(pg.locator("#input")).to_have_value("This is private")
+    expect(pg.locator(".msg-row.user")).to_have_count(0)
+    expect(pg.locator("#msName")).to_have_text("Qwen3 0.6B")
+    assert asked == []
+
+
+def test_another_model_chosen_while_a_message_waits_answers_that_message(
+    gw, pg, ollama, monkeypatch
+) -> None:
+    # "Llama 3.2 will answer your next message" stood over the message it was about to answer.
+    asked, load = answering(monkeypatch, ollama), ollama.load
+    ready = {QWEN: threading.Event(), LLAMA: threading.Event()}
+    monkeypatch.setattr(ollama, "load", lambda m, *a, **k: ready[m].wait(10) and load(m, *a, **k))
+    pg.fill("#input", "hi")
+    pg.press("#input", "Enter")
+    expect(pg.locator(".thinking-label")).to_contain_text("Loading Qwen3")
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    expect(pg.locator(".thinking-label")).to_contain_text("Loading Llama 3.2")
+    assert not pg.locator("#appToast.show").count()
+    ready[LLAMA].set()
+    expect(pg.locator(".msg-body").last).to_contain_text("Hello from the fake model")
+    ready[QWEN].set()
+    assert asked == [LLAMA]
+
+
 def test_the_header_and_the_chat_count_the_same_seconds(gw, pg, ollama) -> None:
     # One load, two clocks: "Loading 7s" at the top and "8s" beside the message that waited for it.
     ollama.loading = 3.5
@@ -396,6 +502,45 @@ def test_the_list_arriving_late_leaves_the_marked_row_alone(gw, pg, ollama) -> N
     pg.keyboard.press("Enter")
     until(pg, "!mm.switching && document.querySelector('#modelMenu').classList.contains('hidden')")
     assert gw._model_spec == before
+
+
+def test_a_model_that_arrives_pushes_no_row_from_under_the_pointer(gw, pg, ollama) -> None:
+    # The newest comes right after the one in use. A download that ended while the menu was open moved
+    # all the others down, and the click meant for the first of them chose the new one.
+    pg.click("#modelSwitch")
+    pg.hover(f'#mmList [data-m="{LLAMA}"]')
+    # Where it is in the list: the menu itself still slides into place for a moment.
+    here = """(() => { const row = document.querySelector('#mmList .mm-item:hover'), y = el => el.getBoundingClientRect().y;
+      return [row.dataset.m, Math.round(y(row) - y(mmList))]; })()"""
+    before = pg.evaluate(here)
+    ollama.names.insert(0, "mistral:7b")
+    pg.evaluate("loadModelCatalog()")
+    until(pg, "!!document.querySelector('#mmList [data-m=\"mistral:7b\"]')")
+    assert before[0] == LLAMA and pg.evaluate(here) == before
+    # Opened again, it is where it belongs.
+    pg.keyboard.press("Escape")
+    pg.click("#modelSwitch")
+    names = pg.eval_on_selector_all("#mmList .mm-item", "rows => rows.map(r => r.dataset.m)")
+    assert names == [QWEN, "mistral:7b", LLAMA, GEMMA]
+
+
+def test_a_long_menu_goes_by_the_page(gw, pg, ollama) -> None:
+    # Page Down did nothing, with forty models of which nine are on screen.
+    ollama.names = [QWEN, *(f"mistral:{n}b" for n in range(1, 31))]
+    pg.evaluate("loadModelCatalog()")
+    pg.click("#modelSwitch")
+    until(pg, "document.querySelectorAll('#mmList .mm-item').length === 31")
+
+    def at(key: str) -> str:
+        pg.keyboard.press(key)
+        return marked(pg)
+
+    assert at("PageDown") == "mistral:7b"
+    assert at("PageDown") == "mistral:14b"
+    assert at("PageUp") == "mistral:7b"
+    assert at("End") == "mistral:30b"
+    assert at("PageDown") == "mistral:30b"
+    assert at("Home") == QWEN
 
 
 def test_a_double_click_does_only_what_one_click_does(gw, pg, ollama) -> None:
@@ -663,6 +808,32 @@ def test_a_model_that_couldnt_be_loaded_comes_with_the_step_that_helps(
         button.click()
         expect(pg.locator("#stPane-tuning")).to_be_visible()
         expect(pg.locator("#tn-num_ctx")).to_be_focused()
+
+
+def test_a_second_try_to_load_takes_back_what_was_said_of_the_first(
+    gw, pg, ollama, monkeypatch
+) -> None:
+    # "Couldn't load" in the header and in a notice, over a message that said "Loading Qwen3".
+    tries, ready = [], threading.Event()
+
+    def load(model, *_a, **_k):
+        tries.append(model)
+        if len(tries) == 1:
+            raise ModelMemoryError("This model ran out of memory.")
+        ready.wait(10)
+        ollama.inside[model] = {"name": model, "size": 1, "size_vram": 1}
+
+    monkeypatch.setattr(ollama, "load", load)
+    pg.evaluate("m => loadModel(m)", QWEN)
+    expect(pg.locator("#appToast.show")).to_contain_text("couldn\u2019t be loaded")
+    expect(pg.locator("#msState")).to_have_text("Couldn\u2019t load")
+    pg.fill("#input", "hi")
+    pg.press("#input", "Enter")
+    expect(pg.locator(".thinking-label")).to_contain_text("Loading Qwen3")
+    assert "Loading" in pg.inner_text("#msState")
+    expect(pg.locator("#appToast.show")).to_have_count(0)  # by itself it would stay for 8 s
+    ready.set()
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
 
 
 def test_a_model_that_doesnt_fit_beside_the_others_can_have_the_room(

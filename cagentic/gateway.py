@@ -5592,8 +5592,10 @@ class Gateway:
                         self._use_chosen_model()
                 chosen = self._spec_of(engine)
                 if chosen != spec:
-                    if began:
-                        self._stop_loading(began)
+                    # Also one that the choice before this had begun: nobody waits for it any
+                    # more, and the new model would stand in line behind it.
+                    if began or waiting:
+                        self._stop_loading(spec)
                     spec, waiting, began = chosen, "", ""
                     if not spec:
                         raise _NoReply(NO_MODEL)

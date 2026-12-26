@@ -2352,7 +2352,8 @@ function toast(text,isErr,action){
   t.setAttribute('role',isErr?'alert':'status');
   t.textContent=text||''; t.classList.toggle('err',!!isErr);
   t.classList.toggle('has-action',!!action);
-  const away=()=>{ clearTimeout(t._h); t.classList.remove('show'); t.inert=true; };
+  const away=()=>{ clearTimeout(t._h); t.classList.remove('show'); t.inert=true; t._about=''; };
+  t._about='';
   if(action){
     const b=document.createElement('button'); b.type='button'; b.className='toast-act'; b.textContent=action.label;
     // Not on to the notice behind it: what the button does may have put up the next one.
@@ -2975,7 +2976,7 @@ function paintWait(){
 }
 function setWaitPhase(phase,since){
   if(wait.phase===phase) return;
-  if(wait.phase==='loading') noteLoadTime(wait.spec,(Date.now()-wait.since)/1000);
+  if(wait.phase==='loading'&&phase) noteLoadTime(wait.spec,(Date.now()-wait.since)/1000); // '': stopped, or it failed
   wait.phase=phase; wait.since=since||Date.now();
   paintWait(); paintModelState();
 }
@@ -2990,6 +2991,7 @@ function syncWait(){
 // what the last look at the engines says: it knows of a load that waits for something else.
 function waitForModel(d){
   if(!live.thinking) return;
+  if(wait.spec!==d.model) wait.since=Date.now(); // another one was chosen, and its load begins now
   wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||0;
   if(d.state==='ready') memHeard();
   setWaitPhase(d.state!=='ready'?'loading':wait.again?'thinking':'reading'); paintWait(); paintModelState();
@@ -3016,7 +3018,7 @@ function showStatus(phase){ statusLine(); wait.again=true; setWaitPhase(phase); 
 function showThinking(again){
   statusLine(); scrollDown();
   if(!live.turnStart) live.turnStart=Date.now();
-  const spec=state.settings.model, row=memRow(spec);
+  const spec=modelNamed(), row=memRow(spec);
   wait.spec=spec; wait.again=!!again; wait.told=false; wait.waitsFor=''; wait.size=0;
   const local=spec&&!isCloudModel(spec)&&(!isBig(spec)||!mem.known||mem.big);
   if(local&&!isBig(spec)&&(ollamaOff()||mem.ollama==='starting')) wait.waitsFor='engine';
@@ -4079,8 +4081,8 @@ function _knownModels(){
 }
 function modelTitle(spec){
   if(!spec) return '';
-  const me=modelParts(spec), bare=mbKey(spec.replace(/^ollama:/,''));
-  const twins=_knownModels().filter(s=>mbKey(s.replace(/^ollama:/,''))!==bare&&modelParts(s).title===me.title&&modelParts(s).provider===me.provider);
+  const me=modelParts(spec), bare=mbKey(spec);
+  const twins=_knownModels().filter(s=>mbKey(s)!==bare&&modelParts(s).title===me.title&&modelParts(s).provider===me.provider);
   if(!twins.length) return me.title;
   const sameBuild=twins.some(s=>modelParts(s).build===me.build);
   const apart=[me.build,sameBuild?me.owner:''].filter(Boolean).join(', ');
@@ -4094,7 +4096,7 @@ function fmtSize(n){
   if(n>=1e6) return Math.round(n/1e6)+' MB';
   return n>0?Math.max(1,Math.round(n/1e3))+' KB':'';
 }
-function setModelBadge(m){
+function setModelBadge(m=modelNamed()){
   const n=$('#msName'); if(!n) return;
   n.textContent=m?modelTitle(m):'Choose a model'; paintModelState();
   syncModelNeed();
@@ -4234,7 +4236,7 @@ window.addEventListener('focus',()=>setTimeout(catchUp,300));
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,wish:'',effort:'',why:''};
+const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,settled:null,wish:'',effort:'',why:''};
 const MM_GROUPS=['local','openai','anthropic'];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -4260,7 +4262,7 @@ async function loadModelCatalog(){
     if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
     c.groups=cloudApart(c.groups); mm.catalog=c;
     if(since===mm.changes) state.settings.effort=c.effort||state.settings.effort;
-    adoptModel(c.active,since); setModelBadge(state.settings.model); refreshModelMenu(); stFillModels(); drawFirstModel();
+    adoptModel(c.active,since); setModelBadge(); refreshModelMenu(); stFillModels(); drawFirstModel();
     // Another window gave OpenAI's place to somebody else, and who reads a message is in the settings.
     const there=c.groups.find(g=>g.id==='openai'), at=_stNewest;
     if(there&&there.label!==providerName('openai:')) api('/api/settings').then(s=>{ if(at===_stNewest) adoptSettings(s,since); }).catch(()=>{});
@@ -4296,12 +4298,13 @@ function modelState(spec){
   if(!spec) return {kind:'none'};
   if(isCloudModel(spec)) return {kind:'cloud'};
   if((catalogRow(spec)||{}).missing) return {kind:'missing'};
-  const row=memRow(spec);
+  const row=memRow(spec), waited=wait.phase==='loading'&&wait.spec===spec;
   // What was in memory when it last answered is no news any more once it has been silent for a while.
-  const silent=ollamaSilent()&&!isBig(spec)&&!state.busy;
-  if(row&&/^(loading|unloading|loaded|error)$/.test(row.state)&&!(silent&&row.state==='loaded')) return {kind:row.state,row,since:loadSince(spec)};
+  // Nor is a failure while a message has it tried again: "Couldn't load" stood over "Loading".
+  const silent=ollamaSilent()&&!isBig(spec)&&!state.busy, old=row&&(row.state==='loaded'?silent:row.state==='error'&&waited);
+  if(row&&!old&&/^(loading|unloading|loaded|error)$/.test(row.state)) return {kind:row.state,row,since:loadSince(spec)};
   // A message loads its model too, and Ollama says nothing about that until it is done.
-  if(wait.phase==='loading'&&wait.spec===spec) return {kind:'loading',row:{waits_for:wait.waitsFor},since:loadSince(spec)};
+  if(waited) return {kind:'loading',row:{waits_for:wait.waitsFor},since:loadSince(spec)};
   if(mem.ollama==='starting'&&!isBig(spec)) return {kind:'starting'};
   if(silent) return {kind:'silent'};
   if(mem.known&&!memCan(spec)) return {kind:'off'};
@@ -4335,7 +4338,7 @@ function describeModel(spec){
 }
 function paintModelState(){
   const sw=$('#modelSwitch'), dot=$('#msDot'), text=$('#msState'); if(!sw||!dot||!text||!state.settings) return;
-  const spec=mm.switching?mm.wish:state.settings.model; // the one it names, not the one before it
+  const spec=modelNamed();
   const now=appGone()?{dot:'bad',text:'',tip:'Cagentic isn’t responding'}:describeModel(spec);
   dot.className='ms-dot '+now.dot; dot.classList.toggle('hidden',!now.dot);
   if(text.textContent!==now.text) text.textContent=now.text;
@@ -4372,7 +4375,7 @@ function memApply(r){
     const now=mem.rows.get(key);
     if(was.state==='loading'&&now&&now.state==='loaded') toast(modelTitle(was.name)+' is ready');
     else if(was.state==='loading'&&now&&now.state==='error'){
-      const fix=loadFix(now); toast(modelTitle(was.name)+' couldn’t be loaded. '+(now.error||'Try again.'),true,fix?{label:fix[0],run:fix[1]}:null);
+      const fix=loadFix(now); toast(modelTitle(was.name)+' couldn’t be loaded. '+(now.error||'Try again.'),true,fix?{label:fix[0],run:fix[1]}:null); $('#appToast')._about=key;
     }
     else if(was.state==='unloading'&&now&&now.state==='loaded'&&now.error) toast(modelTitle(was.name)+' is still in memory. '+now.error,true);
     else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is out of memory now');
@@ -4470,6 +4473,8 @@ function memPaint(){
   });
   paintOllamaStrip();
   if(tnOpen()) tnPaintStatus();
+  // "Couldn't be loaded" goes when it is loaded again, or gone.
+  const said=$('#appToast'); if(said&&said._about&&(mem.rows.get(said._about)||{}).state!=='error') said.onclick();
 }
 // -- Ollama itself --
 // "Some models may be missing" said nothing about why or what to do. One line, one button, and it
@@ -4637,7 +4642,15 @@ function mmModels(){ return (mm.catalog||fallbackCatalog()).groups.flatMap(g=>g.
 // Those of them that can answer. The menu has the others too, with the reason.
 function canAnswer(m){ return !m.unsupported&&!m.missing; }
 function readyModels(){ return mmModels().filter(canAnswer); }
-function renderModelMenu(){
+// A list that draws itself again leaves the rows where they are while the pointer is in it, and what is
+// new comes last. A download that ended put its model second here and first in the Models window, and
+// the click meant for the one that had stood there chose that, or unloaded it.
+function inPlace(box,rows,nameOf){
+  const was=box.matches(':hover')?[...box.querySelectorAll('[data-m],[data-row]')].map(r=>r.dataset.m||r.dataset.row):[];
+  const at=r=>{ const i=was.indexOf(nameOf(r)); return i<0?was.length:i; };
+  return rows.sort((a,b)=>at(a)-at(b));
+}
+function renderModelMenu(again){
   const list=$('#mmList'); if(!list) return;
   const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value.trim();
   const groups=modelMenuFilter(catalog,query);
@@ -4645,7 +4658,8 @@ function renderModelMenu(){
   groups.forEach(g=>{
     html+='<div class="mm-group" role="presentation">'+esc(g.label)+'</div>';
     // The one in use leads its group: it is what most visits here are about.
-    [...g.models].sort((a,b)=>(b.spec===active)-(a.spec===active)).forEach(m=>{
+    const rows=[...g.models].sort((a,b)=>(b.spec===active)-(a.spec===active));
+    (again===true?inPlace(list,rows,m=>m.spec):rows).forEach(m=>{
       const on=m.spec===active, local=g.id==='local'&&!m.remote, facts=modelFacts(m);
       // Ollama counts all that is in the file, a table of n-grams too: "56B" under Qwen4 35B.
       const size=m.params&&!/\d[BM]\b/.test(modelTitle(m.spec))?m.params+' parameters':'';
@@ -4691,7 +4705,7 @@ function modelMenuMark(i,scroll){
 function refreshModelMenu(){
   if(!modelMenuOpen()) return;
   const at=mm.rows[mm.at], kept=at&&at.getAttribute('aria-selected')!=='true'?at.dataset.m:'', top=$('#mmList').scrollTop;
-  renderModelMenu();
+  renderModelMenu(true);
   const row=kept?mm.rows.findIndex(it=>it.dataset.m===kept):-1;
   if(row>=0) modelMenuMark(row,false);
   $('#mmList').scrollTop=top; // also for whoever scrolled by touch or with the bar, which moves no mark
@@ -4702,35 +4716,44 @@ function refreshModelMenu(){
 async function chooseModel(spec){
   const under=mm.switching; mm.wish=spec; mm.switching=true; setModelBadge(spec);
   if(under) return null;
-  let sent, model, error;
+  let sent, model, error, later, done; mm.settled=new Promise(r=>{ done=r; });
   do{
     sent=mm.wish; error=null;
     // What somebody chooses is also what their new chats begin with.
-    try{ model=state.settings.default_model=(await api('/api/model',{model:sent})).model; setConnectionState('online'); }
+    try{ const r=await api('/api/model',{model:sent}); model=state.settings.default_model=r.model; later=!!r.after_reply; setConnectionState('online'); }
     catch(e){ error=e; if(e.isNetworkError) setConnectionState('offline'); }
   }while(mm.wish!==sent);
   if(error) try{ model=(await api('/api/settings')).model; }catch(e){}
   mm.switching=false; mm.changes++;
   adoptModel(model===undefined?state.settings.model:model);
-  return {error};
+  done(!error);
+  return {error,later};
 }
+// The model the header names: the one just chosen, also while the gateway is still taking the choice.
+function modelNamed(){ return mm.switching?mm.wish:state.settings.model; }
+// A message sent right after a choice is for the model just chosen, so the gateway learns of that first.
+// False when it can't be had: the one before it may be another company's, and it wasn't asked.
+async function choiceTaken(){ return !mm.switching||mm.settled; }
 // Reading a model from the disk is the longest wait there is, and it only began when a message was
 // sent. It begins with the first words typed now, so much of it is over by then. Once per model and
 // message: someone who cancels or unloads it while writing doesn't get it back at the next key.
 let _warmed='';
 function warmModel(){
   const spec=state.settings.model, text=input.value.trim();
-  if(!spec||!text||text.startsWith('/')||state.busy||_warmed===spec||!/^(idle|starting)$/.test(modelState(spec).kind)||!mem.known) return;
+  // Not while another one is being chosen: whoever typed right after the click loaded the model they had
+  // just left, and the one they wanted had to wait until that was in memory.
+  if(mm.switching||!spec||!text||text.startsWith('/')||state.busy||_warmed===spec||!/^(idle|starting)$/.test(modelState(spec).kind)||!mem.known) return;
   _warmed=spec; loadModel(spec);
 }
 // Choosing a model means wanting to use it, so it goes into memory at once and the first message
 // doesn't wait for it. (It took two clicks, Use and then Load, and the difference was a riddle.)
 // Null when another choice came after this one, else {error} with what went wrong, if anything did.
 async function takeModel(m){
-  const before=state.settings.model;
-  if(m!==before||mm.switching){ const r=await chooseModel(m); if(!r||r.error) return r; }
-  // Two models at once would fight over the memory in the middle of a reply.
-  if(state.busy){ if(m!==before) toast(modelTitle(state.settings.model)+' will answer your next message'); return {}; }
+  const before=state.settings.model; let later=false;
+  if(m!==before||mm.switching){ const r=await chooseModel(m); if(!r||r.error) return r; later=r.later; }
+  // Two models at once would fight over the memory in the middle of a reply. A message that still waits
+  // for its model gets this one, and the gateway loads it.
+  if(state.busy){ if(later) toast(modelTitle(state.settings.model)+' will answer your next message'); return {}; }
   if(m!==before&&modelState(before).kind==='loading') await memAct('/api/models/unload',{model:before.replace(/^ollama:/,'')});
   loadModel(state.settings.model);
   return {};
@@ -4837,8 +4860,8 @@ $('#mmSearch').addEventListener('input',renderModelMenu);
 $('#mmSearch').addEventListener('keydown',e=>{
   if(e.isComposing) return;
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){ e.preventDefault(); modelMenuMark(mm.at+(e.key==='ArrowDown'?1:-1),true); }
-  else if(e.key==='Home'&&!e.currentTarget.value){ e.preventDefault(); modelMenuMark(0,true); }
-  else if(e.key==='End'&&!e.currentTarget.value){ e.preventDefault(); modelMenuMark(mm.rows.length-1,true); }
+  // Home and End belong to the words, when there are any.
+  else if(LIST_KEYS[e.key]&&(/^Page/.test(e.key)||!e.currentTarget.value)){ e.preventDefault(); modelMenuMark(Math.max(0,Math.min(mm.rows.length-1,mm.at+LIST_KEYS[e.key])),true); }
   else if(e.key==='Enter'){
     e.preventDefault();
     const it=mm.rows[mm.at]||$('#mmList .mm-empty button'); if(it) it.click();
@@ -5206,9 +5229,12 @@ async function send(text,presentation={}){
   if(_draftKey==='new') _draftKey=state.currentId;
   resetLive(); live.userRow=optimistic;
   showThinking(); setBusy(true); compactOrb(true);
-  _abortCtrl=new AbortController(); _unsent=[text,presentation];
+  const {signal}=_abortCtrl=new AbortController(); _unsent=[text,presentation];
+  if(!await choiceTaken()&&!signal.aborted){
+    _unsent=null; clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); finishTurn(false); return;
+  }
   let res;
-  try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,...shown}),signal:_abortCtrl.signal}); }
+  try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,...shown}),signal}); }
   catch(e){
     _unsent=null;
     if(e.name==='AbortError') return;   // Stop and leaving the chat tidy up themselves
@@ -7027,7 +7053,12 @@ function mbAgo(iso){
   return days<365?of(Math.floor(days/30.5),'month'):of(Math.floor(days/365),'year');
 }
 // One key per model. Ollama itself takes these spellings for the same one.
-function mbKey(name){ return (name||'').toLowerCase().replace(/^ollama:/,'').replace(/^huggingface\.co\//,'hf.co/').replace(/:latest$/,''); }
+// Every row asks for it once per model there is, so each name is only taken apart once.
+function mbKey(name){
+  const seen=mbKey.seen||(mbKey.seen=new Map()); let key=seen.get(name);
+  if(key===undefined) seen.set(name,key=(name||'').toLowerCase().replace(/^ollama:/,'').replace(/^huggingface\.co\//,'hf.co/').replace(/:latest$/,''));
+  return key;
+}
 // Until the list of installed models has been answered once, the menu's names stand in for it:
 // guessing "nothing" offered an installed model for download.
 // Ollama being off uninstalls nothing either, so the names it last gave still count then.
@@ -7601,13 +7632,13 @@ function mbMatches(m,text){
   const at=mbRead(text), row=[m.name,modelTitle(m.name),m.family,m.params,m.quant,m.source==='huggingface'?'hugging face':''].join(' ').toLowerCase();
   return (at.hub||at.name||at.words).toLowerCase().split(/\s+/).every(w=>row.includes(w));
 }
-function mbShowInstalled(){
-  if(mb.known){ mbRenderInstalled(); return; }
+function mbShowInstalled(again){
+  if(mb.known){ mbRenderInstalled(again); return; }
   $('#mbDetail').innerHTML='';
   if(mb.listError) mbFail($('#mbList'),'Your models couldn’t be listed',mb.listError,()=>{ mb.listError=''; mbShowInstalled(); mbRefreshInstalled(); });
   else $('#mbList').innerHTML=ollamaSilent()?mbEmpty('Ollama isn’t answering','It lists the models on this computer, and they appear here as soon as it does. If it stays like this, quit Ollama and start it again.'):mbSkeleton(4);
 }
-function mbRenderInstalled(){
+function mbRenderInstalled(again){
   const list=$('#mbList'), q=mb.query.installed.trim(), none=!mb.installed.length, typing=document.activeElement===$('#mbSearch');
   $('#mbDetail').innerHTML='';
   // Nothing to filter or sort yet: the one thing to do gets the page, and the keyboard.
@@ -7627,6 +7658,7 @@ function mbRenderInstalled(){
   // The gateway sends the newest first.
   if(mb.order==='size') rows.sort((a,b)=>(b.size||0)-(a.size||0));
   if(mb.order==='name') rows.sort((a,b)=>modelTitle(a.name).localeCompare(modelTitle(b.name)));
+  if(again===true) inPlace(list,rows,m=>m.name);
   const here=mb.installed.filter(m=>!m.remote), total=here.reduce((a,m)=>a+(m.size||0),0); // Ollama's cloud models take no room
   mbDraw(list,'<div class="mb-installed-summary"><span>'+here.length+' model'+(here.length===1?'':'s')+(total?' \u00b7 '+esc(fmtSize(total)):'')+' on this computer</span>'+
     '<div class="mem-total hidden" data-mem-total><span></span><button class="mm-mem is-in" type="button" data-mem-all>Unload all</button></div></div>'+
@@ -7671,7 +7703,7 @@ function showModelCtx(e,name){
 }
 function mbRerender(){
   if(!mbIsOpen()) return;
-  if(mb.tab==='installed'){ mbShowInstalled(); return; }
+  if(mb.tab==='installed'){ mbShowInstalled(true); return; }
   if(mb.tab==='recommended'){ mbRenderRecommended(); return; }
   if(mb.loading) return;
   if(mb.tab==='hf'){ if(!mb.error&&mb.results.length) mbRenderHfList(); if(mb.selected) mbShowFiles(mb.selected); }
@@ -7978,18 +8010,21 @@ $('#modelsModal').addEventListener('keydown',e=>{
 $('#mbSearch').addEventListener('keydown',e=>{
   if(e.key==='Escape') e.preventDefault(); // the browser would empty the box on the way out
   if(e.key==='Enter'&&!e.isComposing&&(mb.tab==='hf'||mb.tab==='library')){ e.preventDefault(); mbSearchNow('enter'); return; }
-  if(e.key==='ArrowDown'){ const first=$('#mbList .mb-row, #mbList button'); if(first){ e.preventDefault(); first.focus(); } }
+  // Installed has a hidden button above its rows, and rows that aren't buttons: neither takes the focus.
+  if(e.key==='ArrowDown'){ const row=$('#mbList [data-row]'), other=$('#mbList .mb-empty button'); if(row||other) e.preventDefault(); if(row) mbIntoRow(row); else if(other) other.focus(); }
 });
+function mbIntoRow(row,dots){
+  ((dots&&row.querySelector('.mb-dots'))||(row.tagName!=='BUTTON'&&row.querySelector('button:not(.hidden)'))||row).focus();
+}
+// How far a key goes in a list of models.
+const LIST_KEYS={ArrowDown:1,ArrowUp:-1,PageDown:7,PageUp:-7,End:1e6,Home:-1e6};
 // Up and down move from row to row. In a row of buttons they stay on the same one.
 $('#mbList').addEventListener('keydown',e=>{
-  if(e.key!=='ArrowDown'&&e.key!=='ArrowUp') return;
+  const by=LIST_KEYS[e.key]; if(!by) return;
   const rows=[...$('#mbList').querySelectorAll('[data-row]')], row=document.activeElement.closest('[data-row]'), at=rows.indexOf(row);
   if(at<0) return; e.preventDefault();
   if(e.key==='ArrowUp'&&at===0){ $('#mbSearch').focus(); return; }
-  const next=rows[Math.min(rows.length-1,at+(e.key==='ArrowDown'?1:-1))], buttons=r=>[...r.querySelectorAll('button:not(.hidden)')];
-  if(next.tagName==='BUTTON'){ next.focus(); return; }
-  const cls=document.activeElement.classList.contains('mb-dots')?next.querySelector('.mb-dots'):null;
-  (cls||buttons(next)[0]||next).focus();
+  mbIntoRow(rows[Math.max(0,Math.min(rows.length-1,at+by))],document.activeElement.classList.contains('mb-dots'));
 });
 $('#mbSort').addEventListener('change',e=>{ mb.sort=e.target.value; mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail'); mbSearchHf(); });
 $('#mbOrder').addEventListener('change',e=>{ mb.order=e.target.value; mbShowInstalled(); });

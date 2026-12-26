@@ -233,6 +233,23 @@ def test_the_line_under_a_reply_says_who_wrote_it_and_how_fast() -> None:
 
 # ------------------------------------------------------- waiting for the model --
 
+
+@needs_node
+def test_two_hundred_models_are_named_without_reading_forty_thousand_names() -> None:
+    """Every title is compared with that of every other model, and the names were taken apart anew each
+    time: with 200 models each letter typed into the list of installed ones stood still for 0.2 s, and
+    for a second on a slow computer."""
+    specs = [f"hf.co/someone/Model-{n}B-GGUF:Q4_K_M" for n in range(200)]
+    before = f"const state={{settings:{{models:{json.dumps(specs)}}}}}, mm={{catalog:null}};"
+    count = """(() => { let read=0; const lower=String.prototype.toLowerCase;
+      String.prototype.toLowerCase=function(){ read++; return lower.call(this); };
+      const names=state.settings.models.map(modelTitle);
+      String.prototype.toLowerCase=lower; return [names[7], read]; })()"""
+    name, read = page(count, *_NAMING, before=before)
+    assert name == "Model 7B"
+    assert read < 20 * len(specs)
+
+
 _WAIT = r"""
 const state={settings:{models:[]}}, mm={catalog:null}, live={thinking:null};
 const wait={phase:'loading',spec:'gemma3:12b',since:0,again:false};
@@ -261,6 +278,29 @@ def test_a_model_that_is_loading_is_not_called_thinking() -> None:
     # After a step it goes on thinking, also while it reads what came back: one word, one clock.
     assert at("reading", 2, again=True)[0] == "Thinking"
     assert at("thinking", 2)[0] == "Thinking"
+
+
+@needs_node
+def test_the_usual_time_is_that_of_loads_that_ended() -> None:
+    """ "Loading 2s of about 3s" stood over two minutes of loading, because somebody had once pressed
+    Stop after 3; and a model chosen in the middle of a wait began with the seconds of the first."""
+    setup = r"""
+    const kept={}, wait={phase:'loading',spec:'gemma3:12b',since:Date.now()-5000,again:false};
+    const LOAD_TIMES_KEY='k', localStorage={getItem:()=>kept.k||'{}',setItem:(k,v)=>{ kept.k=v; }};
+    const live={thinking:{}}, mbKey=n=>n, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{};
+    """
+    names = ("loadTimes", "noteLoadTime", "setWaitPhase", "waitForModel")
+
+    def learned(*steps: str) -> dict:
+        said = f"({', '.join(steps)}, [loadTimes(), Math.round((Date.now()-wait.since)/1000)])"
+        return page(said, *names, before=setup)
+
+    ready = "waitForModel({model:'gemma3:12b',state:'ready'})"
+    other = "waitForModel({model:'llama3.2:3b',state:'loading'})"
+    assert learned("setWaitPhase('')")[0] == {}
+    assert learned(ready)[0] == {"gemma3:12b": 5}
+    assert learned(other) == [{}, 0]
+    assert learned(other, other.replace("loading", "ready"))[0] == {}
 
 
 _STATE = r"""
@@ -326,16 +366,19 @@ const state={settings:{model:'gemma3:12b',models:[]},bootReady:true,busy:BUSY};
 const mm={catalog:null,changes:0,switching:false,wish:'',chosenAt:0}, wait={phase:'',spec:'',since:0};
 const mem={known:true,available:true,big:false,rows:new Map(ROWS),since:new Map()};
 let _warmed='';
-const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model}; };
+const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model,after_reply:LATER}; };
 const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
 const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, refreshModelMenu=()=>{},
   refreshContextMeter=()=>{}, setConnectionState=()=>{}, tnOpen=()=>false;
 """
 
 
-def _choosing(expr: str, *, typed: str = "", busy: bool = False, rows=()) -> dict:
+def _choosing(
+    expr: str, *, typed: str = "", busy: bool = False, waits: bool = False, rows=()
+) -> dict:
     setup = (
         _CHOOSE.replace("TYPED", json.dumps(typed))
+        .replace("LATER", json.dumps(busy and not waits))
         .replace("BUSY", json.dumps(busy))
         .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
     )
@@ -374,6 +417,9 @@ def test_choosing_a_model_during_a_reply_waits_for_the_next_message() -> None:
     chosen = _choosing("await switchModel('llama3.2:latest')", busy=True)
     assert chosen["asked"] == ["model llama3.2:latest"]
     assert chosen["said"] == ["Llama 3.2 will answer your next message"]
+    # One that still waits for its model isn't a reply yet: this message is the one that gets it.
+    waiting = _choosing("await switchModel('llama3.2:latest')", busy=True, waits=True)
+    assert waiting["asked"] == ["model llama3.2:latest"] and waiting["said"] == []
 
 
 @needs_node
