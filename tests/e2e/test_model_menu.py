@@ -1224,6 +1224,31 @@ def test_a_reply_that_breaks_off_shows_in_the_header_at_once(gw, pg, ollama, mon
     expect(pg.locator("#msState")).to_have_text("Ollama is off", timeout=3000)
 
 
+def test_the_header_knows_soon_that_ollama_is_back(gw, pg, ollama) -> None:
+    """Somebody who reads "Ollama is off" starts it, and it went on saying so for 20 seconds."""
+    ollama.up = False
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#msState")).to_have_text("Ollama is off")
+    ollama.up = True
+    expect(pg.locator("#msState")).to_have_text("", timeout=6000)
+    # A cloud model doesn't need Ollama, so nothing is asked every few seconds for it.
+    pg.evaluate("mem.ollama='stopped'; mem.available=false; state.settings.model='openai:gpt-5'")
+    assert pg.evaluate("memEvery()") == 20000
+
+
+def test_a_model_that_ollama_was_not_there_for_is_not_called_broken(gw, pg, ollama) -> None:
+    """The header said "Ollama is off", and after the next message "Couldn't load", in red beside
+    the model's name, as if something were wrong with the model."""
+    ollama.up = False
+    pg.fill("#input", "hello")
+    pg.press("#input", "Enter")
+    expect(pg.locator(".ending .note-text")).to_contain_text("Ollama isn")
+    expect(pg.locator("#msState")).to_have_text("Ollama is off")
+    assert pg.evaluate(f"memRow('{QWEN}').state") == "error"
+    ollama.up = True
+    expect(pg.locator("#msState")).to_have_text("", timeout=6000)
+
+
 def test_a_model_whose_time_is_up_is_gone_from_the_header_at_once(gw, pg, ollama) -> None:
     """It was "in memory and ready", with a green dot, for up to 20 seconds after it had gone."""
     ollama.load(QWEN)

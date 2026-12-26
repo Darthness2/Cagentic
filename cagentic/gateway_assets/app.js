@@ -4837,6 +4837,8 @@ function modelState(spec){
   // What was in memory when it last answered is no news any more once it has been silent for a while.
   // Nor is a failure while a message has it tried again: "Couldn't load" stood over "Loading".
   const silent=ollamaSilent()&&!isBig(spec)&&!state.busy, old=row&&(row.state==='loaded'?silent:row.state==='error'&&waited);
+  // Nothing is wrong with a model that Ollama wasn't there to load.
+  if(row&&!old&&row.code==='not_running'&&ollamaOff()&&!isBig(spec)) return {kind:'off'};
   if(row&&!old&&/^(loading|unloading|loaded|error)$/.test(row.state)) return {kind:row.state,row,since:loadSince(spec)};
   // A message loads its model too, and Ollama says nothing about that until it is done.
   if(waited) return {kind:'loading',row:{waits_for:wait.waitsFor},since:loadSince(spec)};
@@ -5126,7 +5128,9 @@ function memEvery(){
   if(document.hidden) return 120000;  // coming back asks at once, see lookAtModels
   // When a model's time is up it goes by itself, and it was "in memory and ready" for 20 s more.
   const goes=[...mem.rows.values()].filter(r=>r.state==='loaded'&&r.expires_in>0).map(r=>r.expires_in*1000+1500);
-  return Math.min(mem.ollama==='slow'?3000:memWatched()||!mem.known?4000:20000,...goes);
+  // Whoever reads "Ollama is off" is about to start it, and it stood there for 20 s more.
+  const back=ollamaOff()&&/^(off|none)$/.test(modelState(modelNamed()).kind);
+  return Math.min(mem.ollama==='slow'||back?3000:memWatched()||!mem.known?4000:20000,...goes);
 }
 // Back from another window, from the tray or from sleep: models may have come and gone meanwhile.
 let _modelsSeen=-1e9, _lookedAt=-1e9;
