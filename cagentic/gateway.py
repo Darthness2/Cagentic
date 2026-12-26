@@ -4017,8 +4017,16 @@ class Gateway:
                 hw, size, name=name, architecture=architecture, context=context, longest=longest
             )
 
+        # What was downloaded for Magnitude is a mixture of experts, though not every name says so
+        # (Inkling 2 Mini, "Runs well" in the search and slow once it was here). Magnitude doesn't
+        # say what kind it is. A file of another program's it only found can be of any kind.
         models = [
-            {**m, "also": [], "can_chat": can_chat(m), **fits(m["size"], m["title"])}
+            {
+                **m,
+                "also": [],
+                "can_chat": can_chat(m),
+                **fits(m["size"], m["title"], "" if m["external"] else "moe"),
+            }
             for m in found.magnitude
         ]
         host = self._ollama_client().host

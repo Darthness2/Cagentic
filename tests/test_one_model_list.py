@@ -603,6 +603,24 @@ def test_a_chosen_big_model_is_called_gone_only_on_an_answer(gateway, engine, mo
     assert missing() == [True]
 
 
+def test_what_magnitude_runs_is_judged_as_what_it_was_downloaded_for(gateway, engine, roomy):
+    # Inkling 2 Mini is a mixture of experts and its name doesn't say so. The search called it
+    # "Runs well" and gave it to Magnitude; once it was here, every list called it slow.
+    repo = "unsloth/Inkling-2-Mini-GGUF"
+    ours, theirs = f"hf:{repo}/Inkling-2-Mini-UD-Q8_K_XL.gguf", "local:mine:cd34"
+    engine.shown = [
+        row(ours, name="Inkling 2 Mini", size=28 * GB, params=0),
+        # A file of another program's can be of any kind, so only its name tells.
+        row(theirs, name="mine", size=28 * GB, params=0, external=True, found_in="LMStudio"),
+    ]
+    computer = hardware.detect()
+    searched = hardware.verdict(computer, 28 * GB, name=repo, architecture="inkling2_loop")
+    listed = {m["name"]: m["fit"] for m in gateway.installed_models()["models"]}
+    offered = {m["spec"]: m["fit"] for m in gateway.model_catalog()["groups"][0]["models"]}
+    assert listed[f"magnitude:{ours}"] == offered[f"magnitude:{ours}"] == searched["fit"] == "good"
+    assert listed[f"magnitude:{theirs}"] == offered[f"magnitude:{theirs}"] == "slow"
+
+
 def test_the_size_of_a_model_comes_from_its_name_when_magnitude_does_not_say(engine):
     engine.shown = [row("hf:LiquidAI/LFM2.5-8B-A1B-GGUF/x-Q4_0.gguf", params=0)]
     assert local_models.installed(set())[0]["params"] == "8B"
