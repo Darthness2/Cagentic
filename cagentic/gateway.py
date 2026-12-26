@@ -696,14 +696,15 @@ class _ReplyRecord:
     def note(self, kind: str, data: dict) -> None:
         """Take one event of the turn, before the page gets it."""
         if kind in ("info", "warn"):
-            if data["text"] == SENT_IN_PART or data.get("topic") or data.get("wait"):
+            if data["text"] == SENT_IN_PART or data.get("topic") == "attached" or data.get("wait"):
                 # The message itself shows it: read in part, or the files it came with. Or it is
                 # about the moment: a pause that is over by the time anybody reads this.
                 return
+            note = {key: data[key] for key in ("text", "topic") if data.get(key)}
             if self._arriving and not data.get("restart"):
-                self._held.append({"text": data["text"]})  # it belongs below what is arriving
+                self._held.append(note)  # it belongs below what is arriving
             else:
-                self._keep({"text": data["text"]})
+                self._keep(note)
         elif kind in ("user", "delta") or (kind == "thinking" and data.get("delta")):
             self._arriving = True
         else:

@@ -23,6 +23,7 @@ sync_api = pytest.importorskip("playwright.sync_api")
 from cagentic import gateway as gateway_module  # noqa: E402
 from cagentic import sessions  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
+from cagentic.engine import QueryEngine  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 from cagentic.ollama_client import OllamaError  # noqa: E402
 
@@ -404,7 +405,8 @@ PIXEL = base64.b64decode(
 )
 
 
-def test_a_sent_picture_is_shown_now_and_after_a_reload(page):
+def test_a_sent_picture_is_shown_now_and_after_a_reload(page, monkeypatch):
+    monkeypatch.setattr(QueryEngine, "sees_pictures", lambda *_: False)
     page.set_input_files(
         "#fileInput",
         files=[{"name": "tatil fotoğrafı.png", "mimeType": "image/png", "buffer": PIXEL}],
@@ -413,9 +415,17 @@ def test_a_sent_picture_is_shown_now_and_after_a_reload(page):
     say(page, "look")
     shown = ".user-picture img[alt='tatil fotoğrafı.png']"
     assert until(lambda: page.query_selector(shown))
+    # That the model didn't see it, and the way out, were gone when the chat was opened again.
+    why = "() => [...document.querySelectorAll('.note-row')].map(n => n.innerText.split('\\n'))"
+    page.wait_for_selector(".note-row")
+    told = page.evaluate(why)
+    assert "can't see pictures" in told[0][0] and told[0][-1] == "Choose one that can"
+    page.wait_for_selector("#stopBtn", state="hidden")
     page.reload()
     page.wait_for_selector("#input:enabled")
-    assert until(lambda: page.query_selector(shown))
+    assert until(lambda: page.query_selector(shown)) and page.evaluate(why) == told
+    page.click(".note-act")
+    page.wait_for_selector("#modelMenu:not(.hidden)")
 
 
 def add_pictures(pg, **files: bytes) -> list[dict]:

@@ -2522,6 +2522,12 @@ function noteLines(p,text){
     });
   });
 }
+// What a turn has to say about itself, live and in a chat that is opened again.
+function addTurnNote(d){
+  const see=[{label:'Choose one that can',keep:true,run:()=>toggleModelMenuSoon(0,()=>askAgain(note),true)}];
+  const note=addNote(d.text,{once:true,actions:d.topic==='unseen'?see:[]});
+  return note;
+}
 // A line about the chat itself. `how` is true for a problem, or {bad, actions:[{label, run}]}:
 // a problem with a known way out carries the button for it, so nobody has to go looking.
 function addNote(text, how){
@@ -3397,8 +3403,7 @@ function handle(ev){
     if(d.restart){ live.retrying=true; finishThinking(); if(!live.thinking) showThinking(!!live.row); }
     else { live.retrying=false; settleLiveBody(); }
     if(d.wait){ waitForService(d); return scrollDown(); }
-    const see=[{label:'Choose one that can',keep:true,run:()=>toggleModelMenuSoon(0,()=>askAgain(note),true)}];
-    const note=addNote(d.text,{once:true,actions:d.topic==='unseen'?see:[]});
+    const note=addTurnNote(d);
     if(note&&d.restart&&live.body) live.body.before(note);
     keepThinkingLast();
   } else if(k==='error'){
@@ -4350,7 +4355,7 @@ function drawSaved(messages){
       });
       if(m.apart){ if(m.content) showAnswer(m.content); live.row.classList.add('apart'); endReply(); }
     }
-    (m.notes||[]).forEach(n=>addNote(n.text,{once:true}));
+    (m.notes||[]).forEach(addTurnNote);
     addEnding(m.ending);
     const stats=m.stats&&statsRow(m.stats); if(stats) placeStats(live.row,stats);
   }catch(e){
