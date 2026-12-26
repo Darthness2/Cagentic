@@ -2612,10 +2612,10 @@ class QueryEngine:
         """
         messages, removed = self.messages, before[target:]
         at = self._edited_at(before)
-        if (kept := self.edit_so_far(before, target)) is not None:
-            self.background.leave(removed, self.session_id or "")
-            self.messages = kept
-            return kept[at or 0]
+        if at is not None and self.edit_so_far(before, target) is not None:
+            self.background.leave(removed, self.session_id or "")  # adds to it what came of that
+            self.messages = versions.keep(removed, messages, at)
+            return self.messages[at]
         why = messages[-1].get("ending") if at is not None else None
         if why and why.get("how") == "failed" and removed[-1].get("ending"):
             # What is put back had failed as well. One line says why there is no reply, the newest.
