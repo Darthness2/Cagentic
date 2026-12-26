@@ -20,13 +20,15 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+from cloud_services import KEY, CloudServices, say
 
-from cagentic import desktop, hang_up, learn, sessions, storage
+from cagentic import anthropic_client, desktop, hang_up, learn, sessions, storage
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.engine import STOPPED
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
+from cagentic.providers import estimate_cost
 from cagentic.replies import Reply
 from cagentic.tuning import in_seconds
 
@@ -749,6 +751,57 @@ def test_an_attachment_is_in_the_name_without_its_path(gw, ollama) -> None:
     assert Turn(gw, asked).ends_within(5)
     [ask] = [b for _, b in ollama.asked if "short title" in str(b.get("messages"))]
     assert "What is cat.png and dog.png?" in ask["messages"][-1]["content"]
+
+
+@pytest.fixture
+def cloud(gw, monkeypatch):
+    """The same chat on a cloud model, which can be asked two things at once."""
+    monkeypatch.setattr(anthropic_client, "_API_URL", "")  # the stand-in's; put back afterwards
+    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    with CloudServices() as services:
+        services.anthropic()
+        gw.set_model("anthropic:claude-opus-5-6")
+        yield services
+
+
+def _names_it_when(gate: threading.Event):
+    def reply(body: dict) -> list[tuple]:
+        if "short title" not in str(body["messages"]):
+            return [say("A ball of ice.")]
+        gate.wait(5)
+        return [say("About comets")]
+
+    return reply
+
+
+def test_a_cloud_model_answers_while_it_thinks_of_a_name(gw, cloud) -> None:
+    """Each of the current ones thinks about any question, and the first reply of every chat waited
+    for that, up to five seconds, for a line in the sidebar."""
+    thought = threading.Event()
+    cloud.otherwise = _names_it_when(thought)
+    turn = Turn(gw, "What is a comet?")
+    _until(lambda: turn.text("delta") == "A ball of ice.")
+    assert gw.session["title"] == "What is a comet?"
+    thought.set()
+    assert turn.ends_within(5)
+    assert [d["title"] for k, d in turn.events if k == "chat_titled"][-1] == "About comets"
+    assert sessions.load(gw.session["id"])["title"] == "About comets"
+    # Both were paid for, and only the reply was on the bill.
+    one = estimate_cost({"input": 1200, "output": 34}, "anthropic:claude-opus-5-6", {})
+    assert gw.engine.cost_report()["spent"] == pytest.approx(2 * one)
+
+
+def test_a_name_that_takes_long_does_not_hold_the_end_of_the_reply_up(
+    gw, cloud, monkeypatch
+) -> None:
+    monkeypatch.setattr(gateway_module, "TITLE_PATIENCE", 0.3)
+    thought = threading.Event()
+    cloud.otherwise = _names_it_when(thought)
+    began = time.monotonic()
+    turn = Turn(gw, "What is a comet?")
+    assert turn.ends_within(3) and time.monotonic() - began < 2
+    thought.set()
+    assert gw.session["title"] == "What is a comet?"
 
 
 # -- what the model learns from a chat ---------------------------------------------------------
