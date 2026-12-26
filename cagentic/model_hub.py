@@ -2515,6 +2515,8 @@ MOVING = "moving"  # its bytes come in
 WAITING = "waiting"  # for the next try
 BUSY = "busy"  # with something that needs no line: its status is what was written there
 
+OUT_OF_REACH = "Cancelled. Ollama keeps what had arrived, in a folder that Cagentic can't change."
+
 
 class _Run:
     """One download from the click to its end: what its worker knows and the page doesn't need.
@@ -3171,6 +3173,8 @@ class PullManager:
         elif self._records.elsewhere(run.key):
             other = "Another Cagentic, such as one in a terminal, is still downloading it."
             self._say(run, f"Cancelled here. {other}")
+        elif run.here and getattr(tracked, "out_of_reach", False):
+            self._say(run, OUT_OF_REACH)
         else:
             self._say(run, "Cancelled. Nothing was kept." if gone else "Cancelled")
 

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import re
 import shutil
 import sys
@@ -46,18 +47,31 @@ _PATIENCE = 5  # times that long, for files that keep changing
 _MANIFEST_LIMIT = 4 * 1024 * 1024
 
 
-def _blob_folders(client: Any) -> tuple[Path | None, list[Path]]:
-    """The folder Ollama says it keeps its files in, and every one it may be."""
+def _is_here(client: Any) -> bool:
     from .desktop import _is_local_host
 
     host = getattr(client, "host", None)
-    if not host or not _is_local_host(str(host)):
+    return bool(host) and _is_local_host(str(host))
+
+
+def _blob_folders(client: Any) -> tuple[Path | None, list[Path]]:
+    """The folder Ollama says it keeps its files in, and those that may be deleted from.
+
+    What it says counts alone. The usual folder is another Ollama's then: the one from before the
+    models were moved, or this account's while a container, WSL or a service answers. A file of
+    that one passed for a file of the download, and "Nothing was kept" was said about it.
+    """
+    if not _is_here(client):
         return None, []
-    # Asked first: on Windows a folder chosen in Ollama's settings is in no variable we see.
+    # On Windows a folder chosen in Ollama's own settings is in no variable we see.
     asked = client.models_folder() if hasattr(client, "models_folder") else None
-    models = [*([asked] if asked else []), *pull_repair._model_dirs()]
-    folders = list(dict.fromkeys(m / "blobs" for m in models if (m / "blobs").is_dir()))
-    return (asked / "blobs" if asked and asked / "blobs" in folders else None), folders
+    if asked:
+        home = asked / "blobs"
+        if not os.path.isdir(home):  # `Path.is_dir` raises for one in another account's home
+            return None, []
+        return home, [home] if os.access(home, os.W_OK) else []
+    usual = dict.fromkeys(m / "blobs" for m in pull_repair._model_dirs())
+    return None, [folder for folder in usual if os.path.isdir(folder)]
 
 
 class Unfinished:
@@ -71,6 +85,7 @@ class Unfinished:
         self.home: Path | None = None  # where Ollama itself says the files go
         self.touched = False  # whether there was anything to look for
         self.removed = False  # and whether some of it was there
+        self.out_of_reach = False  # its files are where nothing can be deleted from here
         self._quiet: dict[Path, int] = {}
         record = storage.get(_NAMESPACE, model)
         record = record if isinstance(record, dict) else {}
@@ -87,6 +102,7 @@ class Unfinished:
         """
         self.home, folders = _blob_folders(self._client)
         self.folders = list(dict.fromkeys([*self.folders, *folders]))
+        self.out_of_reach = not self.folders and _is_here(self._client)
         names = [p.name for folder in self.folders if folder.is_dir() for p in folder.iterdir()]
         return {m[1] for n in names if (m := _DIGEST_RX.match(n))}
 

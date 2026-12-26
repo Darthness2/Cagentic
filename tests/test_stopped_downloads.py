@@ -10,6 +10,7 @@ import socket
 import sqlite3
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -799,6 +800,60 @@ def test_an_ollama_on_another_computer_is_left_alone(blobs):
     time.sleep(0.2)
     assert manager.list()[0]["status"] == "Cancelled"  # no claim about its files
     assert len(_names(blobs)) == 3
+
+
+@pytest.mark.parametrize("where", ["in a container", "of a service"])
+def test_what_stays_in_a_folder_out_of_reach_is_not_called_gone(
+    blobs, monkeypatch, tmp_path, where
+):
+    # In Docker or WSL, Ollama answers at localhost all the same. The folder in the person's own
+    # home was looked through instead, another Ollama's, and "Nothing was kept" said about that.
+    # A Linux service's can be read and not changed: "removes them later", and it never could.
+    folder = tmp_path / "far away" / "blobs"
+    folder.mkdir(parents=True)
+    ollama = _Ollama(folder)
+    monkeypatch.setattr(pull_cleanup.pull_repair, "_model_dirs", lambda: [blobs.parent])
+    if where == "of a service":
+        allowed = os.access
+        monkeypatch.setattr(os, "access", lambda p, *a: Path(p) != folder and allowed(p, *a))
+    else:
+        monkeypatch.setattr(ollama, "models_folder", lambda: tmp_path / "root" / "models")
+    _half(folder, NEW)
+
+    def pull_stream(_model):
+        while True:
+            yield {"status": "pulling", "digest": f"sha256:{NEW}", "total": 9, "completed": 4}
+            time.sleep(0.005)
+
+    monkeypatch.setattr(ollama, "pull_stream", pull_stream)
+    manager = _manager(ollama)
+    manager.start(MODEL)
+    _until(lambda: manager.list()[0]["completed"] == 4)
+    manager.cancel(MODEL)
+    _until(lambda: manager.over(MODEL))
+    assert manager.list()[0]["status"] == (
+        "Cancelled. Ollama keeps what had arrived, in a folder that Cagentic can't change."
+    )
+    assert _names(blobs) == ["b"] and storage.list_values("unfinished_downloads") == []
+
+
+def test_a_model_that_is_whole_in_the_folder_from_before_can_be_cancelled(
+    blobs, monkeypatch, tmp_path
+):
+    # The models were moved to another drive and the old folder is still there. The model in it
+    # passed for one that Ollama has, so its half files on the new drive belonged to nobody.
+    old = tmp_path / "before" / "blobs"
+    old.mkdir(parents=True)
+    (old / f"sha256-{NEW}").write_bytes(b"whole")
+    monkeypatch.setattr(pull_cleanup.pull_repair, "_model_dirs", lambda: [old.parent])
+    ollama = _Ollama(blobs)
+    manager = _manager(ollama)
+    manager.start(MODEL)
+    assert ollama.started.wait(5)
+    manager.cancel(MODEL)
+    _until(lambda: manager.over(MODEL))
+    assert manager.list()[0]["status"] == "Cancelled. Nothing was kept."
+    assert _names(blobs) == ["b"] and (old / f"sha256-{NEW}").exists()
 
 
 def test_the_models_folder_is_known_before_the_first_model_is_installed(monkeypatch):
