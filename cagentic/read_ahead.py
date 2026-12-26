@@ -2,14 +2,15 @@
 
 Before its first word a model reads all that it is sent: its instructions, the tools and the chat so
 far. That is 7,500 tokens before anything was said, some seconds for a graphics card and most of a
-minute for a processor (55 s with Qwen3 0.6B, Dec 2026), and it only began with Send. Ollama keeps
-what a model has read. So the next request is sent early, with a stand-in for the message, and then
-the message is all that is left to read.
+minute for a processor (55 s with Qwen3 0.6B, Dec 2026), and it only began with Send. Both engines
+keep what a model has read. So the next request is sent early, with a stand-in for the message, and
+then the message is all that is left to read.
 
 Nobody asked for this, so it is never in anybody's way. It loads no model and leaves alone how long
 one stays in memory, it says nothing on any screen, and whatever needs the model or the memory hangs
-up on it with `stop`. Nothing is lost by that: Ollama goes on from where it was (tried with 0.40.25,
-also with a model that can't take back what it has read, like Qwen3.5).
+up on it with `stop`. Nothing is lost by that: they go on from where they were (tried with Ollama
+0.40.25 and Magnitude 0.3.51, also with models that can't take back what they have read, like
+Qwen3.5 and LFM2.5).
 """
 
 from __future__ import annotations

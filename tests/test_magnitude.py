@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 from cagentic import (
     config,
@@ -430,6 +431,26 @@ def test_a_message_starts_the_engine_once_and_says_so_when_it_cannot():
     with pytest.raises(OllamaUnreachableError, match="Magnitude, which runs this model"):
         client.chat(MODEL, ASK)
     assert starts == [1]
+
+
+def test_what_comes_with_the_next_message_is_read_ahead(server):
+    """Magnitude 0.3.51 keeps what a model has read, also of a request that was hung up on."""
+    server.reply = _stream(_delta(content="Hi"))
+    begun = []
+    client = _client(server, ensure=lambda: begun.append("start"), prepare=begun.append)
+    messages = [{"role": "system", "content": "Be kind."}, *ASK]
+    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
+    client.read_ahead(MODEL, messages, tools=tools, options={"temperature": 0.5, "think": False})
+    list(client.chat_stream_assembled(MODEL, messages, tools, {"temperature": 0.5, "think": False}))
+    ahead, asked = server.bodies
+    assert ahead.pop("max_tokens") == 1 and "max_tokens" not in asked
+    asked.pop("stream_options")
+    assert ahead == asked and begun == [MODEL]  # by the message, not by this
+    # Closed meanwhile: nobody asked for it to be started again.
+    gone = MagnitudeClient("http://127.0.0.1:9", ensure=lambda: begun.append("start"))
+    with pytest.raises(requests.ConnectionError):
+        gone.read_ahead(MODEL, messages, None, None)
+    assert "start" not in begun
 
 
 # -- its command line -------------------------------------------------------

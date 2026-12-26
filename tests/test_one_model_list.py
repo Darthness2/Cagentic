@@ -26,6 +26,7 @@ from cagentic import (
 )
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
+from cagentic.magnitude_client import MagnitudeClient
 from cagentic.model_memory import Answer, Latest
 from cagentic.ollama_client import ModelMissingError, OllamaClient
 
@@ -824,6 +825,24 @@ def test_load_and_unload_are_the_same_buttons(gateway, engine, monkeypatch):
     assert (loaded["size"], loaded["cpu_percent"]) == (20 * GB, 25)
     assert gateway.unload_model("", everything=True)[1] == 200
     until(lambda: engine.asked[-1] == ("stop", BIG_ID))
+
+
+def test_a_big_model_reads_ahead_once_it_is_in_memory(gateway, engine, monkeypatch):
+    read = []
+    monkeypatch.setattr(MagnitudeClient, "read_ahead", lambda _s, **request: read.append(request))
+    engine.shown = [row()]
+    assert "error" not in gateway.set_model(BIG)
+
+    def ahead() -> int:
+        gateway.read_ahead(gateway._open)
+        until(lambda: gateway._ahead._call is None)
+        return len(read)
+
+    assert ahead() == 0 and not engine.asked  # nothing is loaded for it
+    engine.shown = [row(state="loaded", memory=20 * GB)]
+    assert ahead() == 1
+    assert read[0]["model"] == BIG_ID
+    assert [m["role"] for m in read[0]["messages"]] == ["system", "user"]
 
 
 class Slow:
