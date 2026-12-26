@@ -11,8 +11,11 @@ or rewrite history, so a mistaken call cannot lose committed work.
 
 from __future__ import annotations
 
+import os
 import subprocess
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -138,8 +141,17 @@ def test_commit_can_stage_named_paths(ctx, repo):
 
 def test_commit_with_nothing_staged_says_so(ctx):
     out = t_git_commit({"message": "empty"}, ctx)
-    assert out.startswith("ERROR:")
-    assert "nothing staged" in out
+    assert out == "ERROR: nothing to commit, no file has changed."
+    (ctx.root / "tracked.txt").write_text("v2\n")
+    out = t_git_commit({"message": "empty"}, ctx)
+    assert out.startswith("ERROR: nothing staged to commit")
+    # "Pass all=true" was the answer to all=true as well.
+    git(ctx.root, "checkout", "-q", "tracked.txt")
+    (ctx.root / "new.txt").write_text("n\n")
+    out = t_git_commit({"message": "empty", "all": True}, ctx)
+    assert out.startswith("ERROR: nothing to commit but new files") and out.endswith(": new.txt")
+    out = t_git_commit({"message": "same", "paths": ["tracked.txt"]}, ctx)
+    assert out == "ERROR: nothing to commit, no change since the last commit in: tracked.txt"
 
 
 def test_commit_requires_a_message(ctx, repo):
@@ -306,13 +318,196 @@ def test_a_commit_on_a_detached_head_says_it_is_on_no_branch(ctx, repo):
 
 
 def test_approval_shows_what_would_be_committed(ctx, repo):
-    from cagentic.git_tools import commit_preview
+    """The card said "message: m, all: true", and nothing about the files."""
+    from cagentic.permissions import describe_request
+
+    def asked(**args) -> str:
+        return describe_request("git_commit", {"message": "Say more", **args}, ctx.state)
 
     (repo / "tracked.txt").write_text("v2\n")
     (repo / "new.txt").write_text("n\n")
-    assert commit_preview({"message": "m"}, repo) == ""
-    assert "M  tracked.txt" in commit_preview({"message": "m", "all": True}, repo)
-    preview = commit_preview({"message": "m", "paths": ["new.txt"]}, repo)
-    assert "1 file" in preview and "A  new.txt" in preview
+    assert asked(all=True) == "Say more\n\n1 file:\n  tracked.txt"
+    assert asked(paths=["new.txt"]) == "Say more\n\n1 file:\n  new.txt (new)"
     # Looking must not stage anything.
     assert "untracked (1)" in t_git_status({}, ctx)
+    # What was staged before goes along, wherever it is.
+    git(repo, "add", "new.txt")
+    (repo / "tracked.txt").unlink()
+    assert asked(paths=["tracked.txt"]).endswith(
+        "2 files:\n  new.txt (new)\n  tracked.txt (deleted)"
+    )
+    (repo / "sub").mkdir()
+    (repo / "sub" / "deep.txt").write_text("d\n")
+    inside = AppState(workspace=repo / "sub", home=repo)
+    shown = describe_request("git_commit", {"message": "m", "paths": ["deep.txt"]}, inside)
+    assert shown == "m\n\n2 files:\n  ../new.txt (new)\n  deep.txt (new)"
+
+
+def test_nobody_is_asked_about_a_commit_that_cannot_be_made(ctx, repo, tmp_path_factory):
+    from cagentic.tools import call_problem
+
+    assert "no file has changed" in call_problem("git_commit", {"message": "m"}, ctx)
+    (repo / "tracked.txt").write_text("v2\n")
+    assert call_problem("git_commit", {"message": "m", "all": True}, ctx) == ""
+    elsewhere = tmp_path_factory.mktemp("plain")
+    plain = ToolContext(root=elsewhere, state=AppState(workspace=elsewhere, home=elsewhere))
+    assert "not inside a git repository" in call_problem("git_commit", {"message": "m"}, plain)
+
+
+# -- a merge, a rebase ---------------------------------------------------------
+
+
+@pytest.fixture()
+def two_sides(repo) -> Path:
+    """`main` and `other` have both changed tracked.txt."""
+    for branch, text in (("other", "theirs\n"), ("main", "ours\n")):
+        git(repo, "checkout", "-q", *([] if branch == "main" else ["-b"]), branch)
+        (repo / "tracked.txt").write_text(text)
+        git(repo, "commit", "-qam", branch)
+    return repo
+
+
+def conflict(repo: Path, *args: str) -> None:
+    done = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True)
+    assert "CONFLICT" in done.stdout, done
+
+
+@pytest.mark.parametrize("how", [{"all": True}, {"paths": ["tracked.txt"]}, {}])
+def test_the_marks_of_a_conflict_are_never_committed(ctx, two_sides, how):
+    """`git add` takes the file for solved: the merge was over, with both versions in the file."""
+    conflict(two_sides, "merge", "other")
+    status = t_git_status({}, ctx)
+    assert "halfway through a git merge" in status and "in conflict (1)" in status
+
+    out = t_git_commit({"message": "Merge", **how}, ctx)
+    assert out.startswith("ERROR: the marks of a conflict") and "tracked.txt" in out
+    assert (two_sides / ".git" / "MERGE_HEAD").exists()
+
+    # Solved. A heading that is underlined is not a mark.
+    (two_sides / "tracked.txt").write_text("Contact\n=======\nboth\n")
+    out = t_git_commit({"message": "Merge", **how}, ctx)
+    if how:
+        assert out.startswith("OK: committed")
+        assert not (two_sides / ".git" / "MERGE_HEAD").exists()
+    else:
+        assert out.startswith("ERROR: still in conflict: tracked.txt")
+
+
+def test_a_merge_that_keeps_our_side_can_be_committed(ctx, two_sides):
+    """Nothing is different from the last commit then, and the merge is still to be recorded."""
+    conflict(two_sides, "merge", "other")
+    (two_sides / "tracked.txt").write_text("ours\n")
+    out = t_git_commit({"message": "Keep ours", "all": True}, ctx)
+    assert out.startswith("OK: committed") and "halfway" not in t_git_status({}, ctx)
+
+
+def test_a_commit_in_the_middle_of_a_rebase_is_not_called_lost(ctx, two_sides):
+    conflict(two_sides, "rebase", "other")
+    assert "`git rebase --continue` goes on" in t_git_status({}, ctx)
+    (two_sides / "tracked.txt").write_text("both\n")
+    out = t_git_commit({"message": "Both", "all": True}, ctx)
+    assert out.startswith("OK: committed")
+    assert "`git rebase --continue` goes on" in out and "on no branch" not in out
+
+
+# -- what stops a commit ---------------------------------------------------------
+
+
+def hook(repo: Path, name: str, *lines: str) -> None:
+    path = repo / ".git" / "hooks" / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes("\n".join(["#!/bin/sh", *lines, ""]).encode())
+    path.chmod(0o755)
+
+
+def test_a_hook_that_says_no_is_told_from_git(ctx, repo):
+    hook(repo, "pre-commit", "echo 'tracked.txt: 3 mistakes' >&2", "exit 1")
+    (repo / "tracked.txt").write_text("v2\n")
+    out = t_git_commit({"message": "m", "all": True}, ctx)
+    assert out.startswith("ERROR: a check before the commit (a git hook) said no")
+    assert "tracked.txt: 3 mistakes" in out
+
+
+def test_a_hook_that_asks_gets_no_answer(ctx, repo):
+    hook(repo, "pre-commit", "read answer || { echo 'nobody there'; exit 1; }")
+    (repo / "tracked.txt").write_text("v2\n")
+    assert "nobody there" in t_git_commit({"message": "m", "all": True}, ctx)
+
+
+def ended(ctx, args: dict, seconds: float) -> tuple[str, float]:
+    """A commit, with Stop pressed after *seconds*."""
+    begun = time.monotonic()
+    ctx.engine = SimpleNamespace(stopping=lambda: time.monotonic() - begun > seconds)
+    return t_git_commit(args, ctx), time.monotonic() - begun
+
+
+def test_stop_ends_a_commit_and_the_check_it_waits_for(ctx, repo):
+    """It sat through the whole test run of a pre-commit hook, and then made the commit."""
+    hook(repo, "pre-commit", "echo testing", "sleep 30", "touch ran-to-the-end")
+    (repo / "tracked.txt").write_text("v2\n")
+    out, took = ended(ctx, {"message": "m", "all": True}, 1)
+    assert took < 15
+    assert out == "ERROR: stopped by the user, so nothing was committed.\ntesting"
+    assert "m" not in t_git_log({}, ctx).split()
+
+    # Nothing it left behind is in the way of the next one.
+    hook(repo, "pre-commit", "exit 0")
+    ctx.engine = None
+    assert t_git_commit({"message": "m", "all": True}, ctx).startswith("OK: committed")
+
+
+def test_a_commit_that_was_made_counts_whatever_ends_after_it(ctx, repo):
+    hook(repo, "post-commit", "sleep 30")
+    (repo / "tracked.txt").write_text("v2\n")
+    out, took = ended(ctx, {"message": "made", "all": True}, 1.5)
+    assert out.startswith("OK: committed") and took < 15
+    assert "made" in t_git_log({}, ctx)
+
+
+def test_a_commit_that_takes_too_long_says_that_nothing_was_committed(ctx, repo, monkeypatch):
+    monkeypatch.setattr("cagentic.git_tools.COMMIT_TIMEOUT", 1)
+    hook(repo, "pre-commit", "sleep 30")
+    (repo / "tracked.txt").write_text("v2\n")
+    out = t_git_commit({"message": "m", "all": True}, ctx)
+    assert out == "ERROR: timed out after 1 second, so nothing was committed."
+
+
+def test_a_commit_without_a_name_says_what_is_missing(ctx, repo, monkeypatch):
+    for name in (
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(repo / "none"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    git(repo, "config", "--unset", "user.name")
+    git(repo, "config", "--unset", "user.email")
+    git(repo, "config", "user.useConfigOnly", "true")  # or git makes one up from the computer's
+    (repo / "tracked.txt").write_text("v2\n")
+    out = t_git_commit({"message": "m", "all": True}, ctx)
+    assert out.startswith("ERROR: git doesn't know whose name goes on a commit")
+    assert "Ask the user" in out
+
+
+def test_a_lock_that_was_left_behind_is_named(ctx, repo):
+    lock = repo / ".git" / "index.lock"
+    lock.write_text("")
+    (repo / "tracked.txt").write_text("v2\n")
+    out = t_git_commit({"message": "m", "all": True}, ctx)
+    assert "left its lock behind" in out and str(lock) in out
+    assert lock.exists()  # it can be that of a git that is running
+
+
+def test_no_program_is_taken_from_the_folder_we_stand_in(tmp_path, monkeypatch):
+    """Windows looks there first, and a cloned repository can bring a git.exe along."""
+    from cagentic import processes
+
+    planted = tmp_path / ("git.exe" if os.name == "nt" else "git")
+    planted.write_text("#!/bin/sh\necho planted\n")
+    planted.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", "", os.environ["PATH"]]))
+    found = processes.program("git")
+    assert found and Path(found) != planted and os.path.isabs(found)

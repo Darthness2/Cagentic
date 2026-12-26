@@ -2467,6 +2467,10 @@ def call_problem(name: str, args: dict, ctx: ToolContext) -> str:
         from . import github
 
         return github.problem(name, args, ctx)
+    if name == "git_commit":
+        from .git_tools import commit_problem
+
+        return commit_problem(args, ctx)
     if name != "mcp_call":
         return change_problem(name, args, ctx)
 
@@ -3038,7 +3042,9 @@ def windows_posix_shell() -> str | None:
     none. Cached — this stats the disk and runs before every shell command."""
     for name in ("bash", "sh"):
         found = shutil.which(name)
-        if found and not _is_wsl_launcher(found):
+        # Not one in the folder we stand in, where Windows looks first: at the terminal that is
+        # the project, and it would get to run every command.
+        if found and os.path.isabs(found) and not _is_wsl_launcher(found):
             return found
     # Git for Windows ships bash but frequently isn't on PATH under that name
     # (only <install>\cmd is added, which holds git.exe but not bash.exe).
