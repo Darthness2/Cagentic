@@ -3290,8 +3290,8 @@ function handle(ev){
   } else if(k==='tool_progress'){
     // "Asking a helper" stood there for minutes, and nothing said whether it got anywhere.
     const row=live.toolRows.get(d.id); if(row){ row._at=d.text; if(live.thinking) paintWait(); }
-  } else if(k==='permission'){ if('answer' in d) addPart(planCard(d.plan,d.answer==='yes')); else showPermission(d);
-  } else if(k==='question'){ showQuestion(d,'answer' in d);
+  } else if(k==='permission'){ if('answer' in d) addPart(planCard(d.plan,d.answer==='yes')); else{ showPermission(d); lookBeside(); }
+  } else if(k==='question'){ showQuestion(d,'answer' in d); lookBeside();
   } else if(k==='context'){
     // Used to arrive as an `info` message reading "sending ~N tokens to <model>", which this
     // had to recognise by its wording to keep out of the transcript. It is a number now.
@@ -5448,6 +5448,8 @@ document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&state.bo
    nowhere to be seen, so nobody knew why the computer was busy, or could end it. And what a helper had
    found was only there after the next message. */
 const beside={timer:0,seq:0,chat:'',busy:false,jobs:'',told:new Set()};
+// It is also how the gateway knows that somebody looks at this chat, and the system needn't say that a
+// reply is done or waits for them. In a frame it is Chrome's side panel, in view beside a web page.
 async function lookBeside(answer){
   clearTimeout(beside.timer); const seq=++beside.seq, chat=state.currentId;
   if(chat!==beside.chat){
@@ -5455,7 +5457,7 @@ async function lookBeside(answer){
     if(beside.busy) lookAtNotices();
     beside.chat=chat; beside.busy=false; paintBeside([]);
   }
-  const looking=!document.hidden&&document.hasFocus(); let r;
+  const looking=!document.hidden&&(document.hasFocus()||window.top!==window); let r;
   try{ r=await (answer||api('/api/background?chat='+encodeURIComponent(chat)+(looking?'&looking=1':''))); }
   catch(e){ if(answer) toast(e.message||'That didn\u2019t work. Try again.',true); r=null; }
   if(seq!==beside.seq||chat!==state.currentId) return;
@@ -5602,7 +5604,7 @@ function finishTurn(announce=true, refresh=true){
   settleStaleTurnUI(); _warmed='';
   // What is said from here on is not part of this reply.
   setBusy(false); resetLive(); refreshContextMeter();
-  if(beside.busy) lookBeside();
+  lookBeside();
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
   else if(status) status.textContent='';
@@ -6397,7 +6399,6 @@ function stFill(){
   stFillApprovals(s.approvals||[]);
   check('setProactive',s.proactive_enabled!==false);
   check('setDesktopNotifications',s.desktop_notifications!==false);
-  $('#setDesktopNotifications').disabled=s.proactive_enabled===false;  // nothing looks, so nothing is sent
   $('#stNotifyNote').hidden=s.proactive_enabled===false||(s.tool_groups||[]).some(g=>g.enabled&&(g.name==='reminders'||g.name==='life'));
   check('setMemory',s.memory_enabled!==false); check('setMemoryLearn',s.memory_learn!==false);
   set('setGwPort',s.gateway_port||8700);

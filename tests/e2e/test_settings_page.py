@@ -209,9 +209,11 @@ def test_what_a_switch_says_is_what_happens(gw, pg):
     gw.update_settings({"tool_groups": {"reminders": True}})
     pg.evaluate("openSettings('notifications')")
     until(lambda: "Ask for one in a chat" in pg.inner_text("#stReminders"))
-    # Nothing looks at the schedule, so there is nothing to notify about.
+    # Without the schedule there is still a long reply that is done, or waits for an answer.
     pg.eval_on_selector("#setProactive", "e=>e.click()")
-    until(lambda: pg.is_disabled("#setDesktopNotifications"))
+    until(lambda: gw.get_settings()["proactive_enabled"] is False)
+    until(lambda: pg.evaluate("state.settings.proactive_enabled===false"))
+    assert pg.is_enabled("#setDesktopNotifications")
     # No voices on the device: the sample said nothing and gave no reason.
     pg.click("#stTab-voice")
     # The browser tells of its voices when it has got round to them, in the middle of this on a slow

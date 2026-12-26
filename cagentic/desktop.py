@@ -61,7 +61,7 @@ WEBVIEW2_DOWNLOAD_URL = (
     "https://developer.microsoft.com/microsoft-edge/webview2#download-the-webview2-runtime"
 )
 
-PROMPT_LOOK = 1.0  # seconds between looks for a question that nobody has seen
+PROMPT_LOOK = 1.0  # seconds between looks for a question or a reply that nobody has seen
 AWAKE_LOOK = 10.0  # and between those whether the computer may fall asleep
 LOG_BYTES = 2 * 1024 * 1024
 
@@ -1607,7 +1607,7 @@ class DesktopApp:
         gateway.proactive_monitor.in_front = self.in_front
         gateway.proactive_monitor.announce = self.announce
         threading.Thread(
-            target=self._watch_prompts, args=(gateway,), name="cagentic-prompts", daemon=True
+            target=self._watch_replies, args=(gateway,), name="cagentic-replies", daemon=True
         ).start()
         if sys.platform == "win32":
             threading.Thread(
@@ -1703,20 +1703,26 @@ class DesktopApp:
         self.bring_forward()
         self._run_js(f"loadChat({json.dumps(chat_id)})")
 
-    def _watch_prompts(self, gateway: Any) -> None:
-        """Say it when an approval or a question waits in a window that nobody is looking at.
+    def _watch_replies(self, gateway: Any) -> None:
+        """Say it when an approval or a question waits in a window that nobody is looking at, or
+        a long reply is done there.
 
         A task stood still at its first command for as long as the person did something else
-        meanwhile, trusting that Cagentic was working.
+        meanwhile, trusting that Cagentic was working. And whoever left a slow model to work on
+        an answer had to come back again and again to see whether it was there.
         """
-        known: set[str] = set()
+        said: set[str] = set()
+        before: set[str] = set()
         while not self._stop.wait(PROMPT_LOOK):
-            waiting = gateway.waiting()
-            new = [waiting[prompt] for prompt in waiting if prompt not in known]
-            known = set(waiting)
+            news = gateway.unnoticed()
+            # At the second look: a page in a browser first has to say that somebody sees it there.
+            new = [key for key in news if key in before and key not in said]
+            before = set(news)
+            said.update(new)
             if new and gateway.proactive_monitor.desktop_notifications and not self.in_front():
-                # The window can show another chat than the one that waits.
-                self.announce(new[:1], clicked=functools.partial(self.open_chat, new[0]["chat"]))
+                # The window can show another chat than the one it is about.
+                item = news[new[0]]
+                self.announce([item], clicked=functools.partial(self.open_chat, item["chat"]))
 
     def _keep_awake(self, gateway: Any) -> None:
         """Keep Windows from sending the computer to sleep while Cagentic works.

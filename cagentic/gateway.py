@@ -172,6 +172,8 @@ STILL_WORKING = "Cagentic is still working on the previous message."
 REPLY_KEPT = 60.0
 # How many chats that were left still have their to-dos when they are opened again.
 LEFT_KEPT = 30
+# After how many seconds nobody is expected to sit and wait for a reply any more.
+LONG_REPLY = 30.0
 # How often a page that hears nothing for a while is sent a sign of life, in seconds.
 QUIET = 15.0
 # A routine leaves a model on this computer alone until nothing was said for so many seconds.
@@ -1126,6 +1128,8 @@ class Gateway:
         # while the one that is done, because a page can have asked for it just before.
         self._replies: dict[str, Reply] = {}
         self._replies_lock = threading.Lock()
+        # What a page has shown to a person: finished replies and cards that wait, by their ids.
+        self._noticed: set[str] = set()
         # Replies that were stopped before their message got here, see `abort_generation`.
         self._stopped: deque[str] = deque(maxlen=50)
         self._names: deque[str] = deque(maxlen=500)  # of the replies that were begun
@@ -2250,11 +2254,15 @@ class Gateway:
                 reply.end()
                 if unseen:
                     self._keep_unseen(reply.chat)
+                reply.notice = self._reply_notice(reply)
 
         with self._replies_lock:
             self._names.append(reply.id)
             reply.stop_asked = reply.id in self._stopped
             now = time.monotonic()
+            last = self._replies.get(reply.chat)
+            if last is not None and last.over and now - last.ended < 2:
+                reply.since = last.since
             for chat, done in list(self._replies.items()):
                 if done.over and now - done.ended > REPLY_KEPT:
                     del self._replies[chat]
@@ -2338,6 +2346,46 @@ class Gateway:
                 "chat": chat.id,
             }
         return waits
+
+    def _reply_notice(self, reply: Reply) -> dict | None:
+        """What to tell somebody who did something else while a long reply was written; None about
+        a short one, and one that they stopped."""
+        if time.monotonic() - reply.since < LONG_REPLY:
+            return None
+        try:
+            known = self._known(reply.chat)
+            session = known.session if known else sessions.load(reply.chat)
+            messages = known.engine.messages if known else (session or {}).get("messages")
+            if not session or not messages:  # it was deleted
+                return None
+            ending, problem = messages[-1].get("ending") or {}, reply.problem
+            if not problem and ending.get("how") == "failed":
+                problem = ending["text"]
+            # An edit that was stopped is "undone": the chat is as it was before.
+            if not problem and (ending.get("how") == "stopped" or reply.outcome.get("undone")):
+                return None
+            last = self.render_messages(messages[-1:])
+            text = "".join(m["content"] for m in last if m["role"] == "assistant")
+            return proactive.reply_done(reply.chat, _shown_title(session), text, problem)
+        except Exception:
+            _log.warning("could not say that a reply is done", exc_info=True)
+            return None
+
+    def unnoticed(self) -> dict[str, dict]:
+        """What somebody who does something else should hear, by ids: what waits for them, and
+        each long reply that is done. Not what a page has shown them: the app's window isn't the
+        only one, there are the browser and its side panel, and a page says so (see `beside`)."""
+        news = self.waiting()
+        with self._replies_lock:
+            news |= {r.id: r.notice for r in self._replies.values() if r.notice}
+        return {key: item for key, item in news.items() if key not in self._noticed}
+
+    def _notice(self, chat_id: str) -> None:
+        """A person has this chat before them."""
+        self._noticed.update(key for key, p in self.waiting().items() if p["chat"] == chat_id)
+        reply = self.reply_in(chat_id) if chat_id else None
+        if reply is not None and reply.over:
+            self._noticed.add(reply.id)
 
     def works_alone(self) -> bool:
         """Is something going on that needs nobody, only a computer that stays awake?
@@ -2478,6 +2526,8 @@ class Gateway:
     def beside(self, chat: str, looking: bool = False) -> dict:
         """What goes on in the background of a chat, and what has ended there since the person's
         last message, for the page that shows it. *looking*: the person has it before them."""
+        if looking:
+            self._notice(chat)
         with self._chat_lock:
             now, jobs = time.time(), background.jobs_of(chat)
             running = [

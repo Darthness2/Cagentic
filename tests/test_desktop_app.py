@@ -2005,7 +2005,7 @@ def test_a_reminder_comes_from_cagentic_and_a_click_opens_the_bell(tmp_path, mon
 
     monkeypatch.setattr(proactive, "_desktop_notify", lambda item: pytest.fail("PowerShell"))
     monitor = proactive.ProactiveMonitor({})
-    gateway = SimpleNamespace(proactive_monitor=monitor, waiting=dict)
+    gateway = SimpleNamespace(proactive_monitor=monitor, unnoticed=dict)
     app, opened = app_in_the_corner(tmp_path, monkeypatch, gateway)
     try:
         reminders.add("Call the dentist", due_at=time.time() - 1)
@@ -2137,6 +2137,54 @@ def test_a_question_in_a_window_behind_others_is_said(tmp_path, monkeypatch):
         gateway.proactive_monitor.desktop_notifications = False
         ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"])
         assert len(app.tray.notes) == 2
+    finally:
+        app._stop.set()
+
+
+def test_a_long_reply_in_a_window_behind_others_is_said_once(tmp_path, monkeypatch):
+    """Whoever left a slow model to work on an answer came back again and again to look."""
+    from cagentic import gateway as gateway_module
+    from cagentic.agent import Agent
+    from cagentic.ollama_client import OllamaClient
+    from cagentic.replies import Reply
+
+    monkeypatch.setattr(desktop, "PROMPT_LOOK", 0.02)
+    monkeypatch.setattr(gateway_module, "LONG_REPLY", 0.1)
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path))
+    agent = Agent(OllamaClient("http://127.0.0.1:1"), "test", tmp_path)
+    gateway = gateway_module.Gateway(agent, {}, port=0)
+    app, opened = app_in_the_corner(tmp_path, monkeypatch, gateway)
+    chat = gateway._open
+    chat.session["title"] = "Paint"
+
+    def reply(text: str, takes: float = 0.12) -> None:
+        def turn(emit: Reply) -> None:
+            time.sleep(takes)
+            chat.engine.messages.append({"role": "assistant", "content": text})
+
+        written = Reply(chat.id)
+        gateway._write_reply(written, turn)
+        deadline = time.monotonic() + 5
+        while not written.over and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.2)  # several looks
+
+    try:
+        reply("Matt paint, in *two* coats.")
+        assert app.tray.titles == ["\u201cPaint\u201d is answered"], "once"
+        assert app.tray.notes == ["Matt paint, in two coats."]
+        app.tray.clicked()
+        assert opened == ["window"] and app.window.scripts[-1] == f'loadChat("{chat.id}")'
+        gateway._replies.clear()  # so that the next one isn't the message that waited for it
+        reply("Two days.", takes=0)
+        assert len(app.tray.notes) == 1, "nobody goes away for a short one"
+        gateway._replies.clear()
+        app.window.focused = True
+        reply("Three days.")
+        app.window.focused = False
+        gateway.proactive_monitor.desktop_notifications = False
+        reply("Four days.")
+        assert len(app.tray.notes) == 1
     finally:
         app._stop.set()
 
