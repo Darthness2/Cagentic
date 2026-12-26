@@ -2008,6 +2008,30 @@ def test_a_download_without_data_says_so(monkeypatch):
     assert _wait(manager, "phi4", "done")["stalled"] == 0
 
 
+def test_what_came_before_the_download_is_no_silence_of_its_server(monkeypatch):
+    # "The download server isn't answering. Still trying…" and "Try now", right after Cagentic had
+    # waited half a minute for a busy Ollama. Nobody had asked that server anything yet.
+    gate, clock = threading.Event(), SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(
+        model_hub.pull_progress, "Meter", lambda real=pull_progress.Meter: real(lambda: clock.now)
+    )
+
+    def check(_name):
+        clock.now += 25
+        return ""
+
+    client = _FakeClient([{"status": "pulling manifest"}, _some(40), {"status": "success"}], gate)
+    manager = model_hub.PullManager(lambda: client, check=check)
+    manager.start("phi4")
+    _until(lambda: "Checking" not in manager.list()[0]["status"] and clock.now > 1000)
+    row = manager.list()[0]
+    assert (row["status"], row["waiting"]) == ("Looking up its files…", False)
+    clock.now += 20
+    assert "isn't answering" in manager.list()[0]["status"]  # now it is its own
+    gate.set()
+    _wait(manager, "phi4", "done")
+
+
 def test_the_last_byte_is_a_hundred_percent_and_what_follows_has_a_name():
     # "99%" and "100 MB of 101 MB" for the half minute that Ollama checked the files.
     gate = threading.Event()

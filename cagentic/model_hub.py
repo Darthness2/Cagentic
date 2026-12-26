@@ -3543,6 +3543,8 @@ class PullManager:
             run.call = call = hang_up.Call()
             run.finishing = False  # it was, and one of the files turned out to be damaged
         run.meter.fresh()
+        if run.at == BUSY:  # with Ollama, for half a minute while that was loading a model
+            run.meter.begin()
         run.at = LOOKING
         # Nobody but the registry ends this wait, and it may be waiting on a dead line itself.
         silence = threading.Timer(self.SILENCE, call.hang_up)

@@ -61,6 +61,11 @@ class Meter:
             while now - self._marks[0][0] > _LONG:
                 self._marks.popleft()
 
+    def begin(self) -> None:
+        """From here on the line is needed. What was done before that is no silence of it."""
+        with self._lock:
+            self._last = self._clock()
+
     def fresh(self) -> None:
         """After a wait or a new connection: its first number is a new starting point."""
         with self._lock:
