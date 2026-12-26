@@ -21,7 +21,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Generator, Iterator, Literal, NamedTuple
 
-from . import hang_up, hooks, learn, mcp_config, permissions, reasoning, text_files, tuning, ui
+from . import (
+    hang_up,
+    hooks,
+    learn,
+    mcp_config,
+    permissions,
+    reasoning,
+    text_files,
+    tuning,
+    ui,
+    versions,
+)
 from .background import BackgroundExecutor
 from .background import message as background_message
 from .config import set_model_capability
@@ -2417,6 +2428,33 @@ class QueryEngine:
         self.messages = [_tidy_calls(_separate_reasoning(m)) for m in messages]
         self._warned_window = 0
         self.learner.restart()
+
+    def settle_edit(self, before: list[dict], target: int) -> dict | None:
+        """What becomes of the messages that an edit, a regenerate or /retry took out of the chat:
+        those of *before* from *target* on.
+
+        With a new answer there, they stay with the message that took their place (see
+        versions.py), and that message is returned. Stopped or failed before a word was written,
+        the edit is undone, and None is returned: a good reply was gone, with nothing in its place.
+        """
+        messages, removed = self.messages, before[target:]
+        known = {m.get("_id") for m in before}
+        at = next(
+            (i for i, m in enumerate(messages) if m.get("_id") and m["_id"] not in known), None
+        )
+        answer = messages[at + 1 :] if at is not None else []
+        if at is not None and any(
+            str(m.get("content") or "").strip() or m.get("tool_calls") for m in answer
+        ):
+            self.background.leave(removed, self.session_id or "")
+            self.messages = versions.keep(removed, messages, at)
+            return self.messages[at]
+        why = messages[-1].get("ending") if at is not None else None
+        if why and why.get("how") == "failed" and removed[-1].get("ending"):
+            # What is put back had failed as well. One line says why there is no reply, the newest.
+            removed = [*removed[:-1], {**removed[-1], "ending": why}]
+        self.messages = messages[:at] + removed
+        return None
 
     def refresh_system_prompt(self) -> None:
         prompt = self._system_content()

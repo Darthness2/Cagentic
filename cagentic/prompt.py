@@ -38,7 +38,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
             ("/rename", "<new title>", "rename the current conversation"),
             ("/delete", "<id|number>", "delete a saved conversation"),
             ("/clear", "", "delete what was said in this chat (/new keeps it)"),
-            ("/retry", "", "regenerate the most recent reply"),
+            ("/retry", "", "write the last reply anew (the app keeps both)"),
             ("/background", "[stop <n>|all]", "what is still at work, and end it"),
         ],
     ),

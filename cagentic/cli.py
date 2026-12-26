@@ -620,19 +620,10 @@ def _report_cost(agent: Agent) -> None:
         ui.meta(f"{fmt_tokens(total_tokens)} tokens billed across the session")
 
 
-def _retry_snapshot(agent: Agent) -> list[dict]:
-    """Copy conversation state without freezing the live system prompt."""
-    messages = agent.messages
-    start = 1 if messages and messages[0].get("role") == "system" else 0
-    return copy.deepcopy(messages[start:])
-
-
-def _last_question(agent: Agent) -> tuple[str, list[dict] | None]:
-    """What was asked last in this chat, and the chat before it: /retry after /resume."""
+def _last_question(agent: Agent) -> tuple[str, int]:
+    """What was asked last in this chat, and how many questions stand before it."""
     asked = _user_message_indices(agent.messages)
-    if not asked:
-        return "", None
-    return _typed(agent.messages[asked[-1]]), copy.deepcopy(agent.messages[: asked[-1]])
+    return (_typed(agent.messages[asked[-1]]), len(asked) - 1) if asked else ("", 0)
 
 
 def _apply_to_agent(agent: Agent, cfg: dict) -> None:
@@ -738,19 +729,20 @@ def _autosave(session: dict, agent: Agent) -> None:
         agent.load_messages(session["messages"])  # the app had added to this chat
 
 
-def _catch_up(session: dict, agent: Agent) -> None:
-    """Take in what was said in this chat in the app since the last turn here.
+def _catch_up(session: dict, agent: Agent) -> bool:
+    """Take in what was said in this chat in the app since the last turn here, if there is any.
 
     Both can have one chat open. Without this the model answered an older conversation, as if
     the messages written in the app had never been."""
     newer = None if agent.state.dry_run else sessions.newer(session)
     if newer is None:
-        return
+        return False
     session.clear()
     session.update(newer)
     agent.load_messages(newer["messages"])
     agent.state.update(todos=sessions.checklist_of(newer))
     ui.meta("this chat was continued in the app; what was said there is included")
+    return True
 
 
 def _print_sessions(active_id: str | None = None) -> list[dict]:
@@ -1179,6 +1171,10 @@ def repl(
         asked = _user_message_indices(a.messages)
         if asked and a.state.turn_index not in turn_of.values():
             turn_of[str(a.messages[asked[-1]].get("_id") or "")] = a.state.turn_index
+        if replaced and a.engine.settle_edit(*replaced) is None:
+            before, at = replaced
+            if any(m.get("role") == "assistant" and m.get("content") for m in before[at:]):
+                ui.meta("there is no new reply, so the earlier one stays")
         terminal_models.engines(cfg).reply_over()
         if a.state.dry_run:
             return
@@ -1191,6 +1187,8 @@ def repl(
     def _on_step(a):
         """Store the chat while it is being answered, as the app does. Windows ends a program at once
         when its window is closed, and with it went the question and all the work so far."""
+        if replaced:  # until there is another reply, the chat as it was is the one to keep
+            return
         try:
             if not a.state.dry_run and sessions.newer(session) is None:
                 _autosave(session, a)
@@ -1246,7 +1244,9 @@ def repl(
         ui.warn("dry run is ON — mutating tools and persistent slash commands are blocked")
 
     last_user_input = ""
-    retry_messages: list[dict] | None = None
+    asked_before = 0  # how many questions stand before that one in the chat
+    # For a turn of /retry: the chat before it, and where in it the question was.
+    replaced: tuple[list[dict], int] | None = None
     # The chats, from /sessions, /resume or /search. Counted in a new list, "/delete 2" took
     # whatever had become the second since, because the app or a save had changed the order.
     shown_chats: list[dict] | None = None
@@ -1284,6 +1284,7 @@ def repl(
     # kept right after a look.
     told = set(_learn.noticed())
     while True:
+        replaced = None
         if queued is not None:
             # Submitted mid-turn via type-ahead — run it straight away rather
             # than throwing away what the user already typed and re-prompting.
@@ -2400,7 +2401,6 @@ def repl(
                 if not _persist_session():
                     continue
                 last_user_input = ""
-                retry_messages = None
                 ui.info("this chat is empty now")
                 continue
             if cmd == "diff":
@@ -2494,7 +2494,6 @@ def repl(
                 agent.on_turn_complete = _on_turn
                 agent.engine.session_id = session["id"]
                 last_user_input = ""
-                retry_messages = None
                 ui.info("fresh start — clean slate. (Notes and reminders are still with me.)")
                 continue
             if cmd == "resume":
@@ -2525,7 +2524,6 @@ def repl(
                 agent.on_turn_complete = _on_turn
                 agent.engine.session_id = session["id"]
                 last_user_input = ""
-                retry_messages = None
                 ui.info(f"resumed {session['id']} — {session.get('title', '')}")
                 if folder := _chat_folder(agent, session):
                     _change_folder(agent, cfg, folder)
@@ -2656,18 +2654,16 @@ def repl(
                 ui.info(f"yolo: {'ON' if yolo_enabled else 'OFF'} (saved)")
                 continue
             if cmd == "retry":
-                if not last_user_input or retry_messages is None:
-                    last_user_input, retry_messages = _last_question(agent)
-                if not last_user_input or retry_messages is None:
+                if _catch_up(session, agent) or not last_user_input:
+                    last_user_input, asked_before = _last_question(agent)
+                if not last_user_input:
                     ui.warn("nothing to retry yet")
                     continue
                 ui.info(f"retrying: {last_user_input[:80]}")
-                kept = {m.get("_id") for m in retry_messages}
-                for index in _user_message_indices(agent.messages):
-                    if agent.messages[index].get("_id") not in kept:
-                        background.end_quietly(background.started_in(agent.messages[index:]))
-                        break
-                agent.load_messages(copy.deepcopy(retry_messages))
+                # Not there when a hook had refused it.
+                if asked := _user_message_indices(agent.messages)[asked_before:]:
+                    replaced = agent.messages, asked[0]
+                    agent.engine.messages = agent.messages[: asked[0]]
                 line = last_user_input
             else:
                 import difflib
@@ -2680,9 +2676,9 @@ def repl(
                 ui.warn(f"unknown command: /{cmd}.{hint}")
                 continue
 
-        if not (line.startswith("/") and line.split(maxsplit=1)[0].lower() == "/retry"):
+        if not replaced:
             _catch_up(session, agent)
-            retry_messages = _retry_snapshot(agent)
+            asked_before = len(_user_message_indices(agent.messages))
         last_user_input = line
         try:
             agent.turn(line, typeahead=typeahead)

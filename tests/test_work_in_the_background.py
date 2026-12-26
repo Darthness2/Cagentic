@@ -996,6 +996,24 @@ def test_what_runs_ends_with_what_asked_for_it(terminal, ollama, monkeypatch, co
     assert background.running() == []
 
 
+def test_a_retry_that_gets_no_reply_ends_nothing(terminal, ollama, monkeypatch, capsys) -> None:
+    """The reply that had sent the helper off stays, so what it finds out is still wanted."""
+    one_helper(ollama)
+    model = ollama.models["big"]
+    at_work = []
+
+    def is_back() -> None:
+        at_work.extend(background.running())
+        ollama.models["big"] = model
+        its_end(ollama)
+
+    lines = ("In the background", lambda: ollama.models.pop("big"), "/retry", is_back, "")
+    typed(terminal, monkeypatch, *lines)
+    out = capsys.readouterr().out
+    assert len(at_work) == 1 and "the earlier one stays" in out
+    assert "✓ A helper finished  Read it all" in out
+
+
 @pytest.mark.parametrize("tool", ["agent_call_async", "bash_async"])
 def test_where_cagentic_ends_with_its_answer_nothing_goes_on(
     ollama, tmp_path, tool, capsys

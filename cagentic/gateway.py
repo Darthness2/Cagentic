@@ -5974,34 +5974,6 @@ class Gateway:
         engine.messages = before[:target]
         self._reply_in(chat, message, emit, replaces=(before, target))
 
-    def _settle_edit(self, engine, before: list[dict], target: int) -> dict | None:
-        """What becomes of the messages that an edit or a regenerate took out of the chat.
-
-        With a new answer there, they stay with the message that took their place, one click away
-        (see versions.py). Returns what the page has to draw for that. Stopped or failed before a
-        word was written, the edit is undone, and None is returned: a good reply was gone, with
-        nothing in its place.
-        """
-        messages, removed = engine.messages, before[target:]
-        known = {m.get("_id") for m in before}
-        at = next(
-            (i for i, m in enumerate(messages) if m.get("_id") and m["_id"] not in known), None
-        )
-        answer = messages[at + 1 :] if at is not None else []
-        if at is not None and any(
-            str(m.get("content") or "").strip() or m.get("tool_calls") for m in answer
-        ):
-            engine.background.leave(removed, engine.session_id or "")
-            engine.messages = versions.keep(removed, messages, at)
-            new = engine.messages[at]
-            return {"id": new["_id"], "versions": versions.places(new, _display_user_content)}
-        why = messages[-1].get("ending") if at is not None else None
-        if why and why.get("how") == "failed" and removed[-1].get("ending"):
-            # What is put back had failed as well. One line says why there is no reply, the newest.
-            removed = [*removed[:-1], {**removed[-1], "ending": why}]
-        engine.messages = messages[:at] + removed
-        return None
-
     def show_version(self, message_id: str, version: int, chat: _Chat | None = None) -> dict:
         """Go back to an earlier version of a message, or forward again, with all that followed."""
         chat = self._interrupt_turn(chat)
@@ -6088,7 +6060,10 @@ class Gateway:
         finally:
             try:
                 self._end_reply(chat)
-                kept = self._settle_edit(chat.engine, *replaces) if replaces else None
+                kept: dict | None = None  # what the page has to draw for the other versions
+                if replaces and (new := chat.engine.settle_edit(*replaces)):
+                    places = versions.places(new, _display_user_content)
+                    kept = {"id": new["_id"], "versions": places}
                 if replaces and not kept and isinstance(emit, Reply):
                     emit.outcome = {"undone": True}
                 self._save_after_turn(lambda: self._save_current(chat), emit)
