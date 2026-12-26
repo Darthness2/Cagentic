@@ -6791,6 +6791,15 @@ $('.st-tabs').addEventListener('keydown',e=>{
   if(next<0) return;
   e.preventDefault(); stSelectPane(tabs[next].dataset.pane,{focus:true});
 });
+// On a narrow window the sections are a strip to scroll, and a mouse wheel did nothing over it.
+$('.st-tabs').addEventListener('scroll',e=>{
+  const strip=e.target, left=strip.scrollLeft;
+  strip.classList.toggle('scrolled',left>4); strip.classList.toggle('at-end',left+strip.clientWidth>strip.scrollWidth-4);
+},{passive:true});
+$('.st-tabs').addEventListener('wheel',e=>{
+  const strip=e.currentTarget; if(e.deltaX||strip.scrollWidth<=strip.clientWidth) return;
+  e.preventDefault(); strip.scrollLeft+=e.deltaY;
+},{passive:false});
 // Segmented controls and the theme tiles are radio groups: click or arrow keys.
 function stPickRadio(group,value){
   stSetRadio(group,value);

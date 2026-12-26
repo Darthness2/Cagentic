@@ -278,6 +278,23 @@ def test_a_notice_stays_for_the_pointer_and_goes_with_a_click(pg):
     assert pg.evaluate("document.activeElement.id") == "input"
 
 
+def test_the_mouse_wheel_reaches_every_section_on_a_narrow_window(pg):
+    """In the side panel of Chrome the sections are a strip, and only clicking from one to the next
+    led to the last ones."""
+    pg.set_viewport_size({"width": 420, "height": 700})
+    pg.evaluate("openSettings('general')")
+    pg.hover(".st-tab.active")
+    strip = pg.locator(".st-tabs")
+    assert "at-end" not in strip.get_attribute("class")
+    pg.mouse.wheel(0, 2000)
+    sync_api.expect(strip).to_have_class("st-tabs scrolled at-end")
+    pg.locator(".st-tab", has_text="About").click(timeout=2000)
+    sync_api.expect(pg.locator("#stPaneTitle")).to_have_text("About")
+    pg.hover(".st-tab.active")
+    pg.mouse.wheel(0, -2000)
+    sync_api.expect(strip).to_have_class("st-tabs")
+
+
 def test_the_title_and_the_model_share_the_header_at_every_width(pg):
     pg.emulate_media(reduced_motion="reduce")  # the sidebar slides away below 900
     pg.evaluate("setCurrent({id:'x',title:'t',messages:[{role:'user',content:'hi'}]})")

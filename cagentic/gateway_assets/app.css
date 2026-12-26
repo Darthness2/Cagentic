@@ -2956,7 +2956,13 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .st-value-row .st-btn { flex: none; display: inline-flex; align-items: center; gap: var(--s-1); }
 .st-value-row .st-btn[hidden] { display: none; }
 @media (max-width: 640px) {
-  .st-tabs { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent); padding-right: var(--s-5); }
+  /* It fades where it goes on. On the left it was cut off hard, and read "fications". */
+  .st-tabs {
+    --before: 0px; --after: 32px; --fade: linear-gradient(to right, transparent, #000 var(--before), #000 calc(100% - var(--after)), transparent);
+    -webkit-mask-image: var(--fade); mask-image: var(--fade); padding-right: var(--s-5);
+  }
+  .st-tabs.scrolled { --before: 32px; }
+  .st-tabs.at-end { --after: 0px; }
 }
 
 /* -- Chat activity: reasoning, tools and the live indicator (Dec 20 review).
