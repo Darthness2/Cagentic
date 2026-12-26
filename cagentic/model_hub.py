@@ -2469,8 +2469,23 @@ def is_published(name: str) -> bool:
     return "/" in name or name.partition(":")[0] in {entry["name"] for entry in OLLAMA_LIBRARY}
 
 
-def _library_matches(query: str) -> list[dict]:
-    """The library families that somebody can mean by *query*, the likeliest first.
+def _in_name(word: str, name: str) -> bool:
+    """Whether *word*, as somebody types it, is in the name of a library family."""
+    parts = re.findall(r"[a-z]+|\d+", name)
+    # "llama31", "31", "1": how the name goes on from the beginning of each word.
+    rest = ["".join(parts[i:]) for i in range(len(parts))]
+    inside = len(word) > 2 and any(word in part for part in parts)
+    stem = _ENDING_RX.sub("", word)
+    return (
+        inside
+        or any(r.startswith(word) for r in rest)
+        or any(w.startswith(stem) for w in _stems(name))
+    )
+
+
+def _library_matches(query: str) -> tuple[list[dict], bool]:
+    """The library families that somebody can mean by *query*, the likeliest first, and whether the
+    model that it names is one of them, if it names one.
 
     People remember "gpt oss", "Deep Seek R1" or "llama 3.1 8b" and paste commands and addresses,
     and each of those found nothing while the text had to stand in a name as it was typed.
@@ -2481,27 +2496,22 @@ def _library_matches(query: str) -> list[dict]:
     if not words and not size:  # words like "chat" and "google" say nothing about which it is
         words = _words(text)
         if text and not words:  # in letters that no model's name has
-            return []
+            return [], False
     typed = "".join(words)
 
     def rank(entry: dict) -> int | None:
         """How well *entry* fits, 0 for the very name; None when it doesn't."""
-        parts = re.findall(r"[a-z]+|\d+", entry["name"])
-        # "llama31", "31", "1": how the name goes on from the beginning of each word.
-        rest = ["".join(parts[i:]) for i in range(len(parts))]
-        own, about = _stems(entry["name"]), _stems(" ".join([entry["desc"], *entry["caps"]]))
+        name = re.sub(r"[^a-z0-9]", "", entry["name"])
+        about = _stems(" ".join([entry["desc"], *entry["caps"]]))
 
-        def begins(word: str, among: list[str]) -> bool:
+        def described(word: str) -> bool:
             stem = _ENDING_RX.sub("", word)
-            return any(other.startswith(stem) for other in among)
+            return any(other.startswith(stem) for other in about)
 
-        def named(word: str) -> bool:
-            inside = len(word) > 2 and any(word in part for part in parts)
-            return inside or any(r.startswith(word) for r in rest) or begins(word, own)
-
-        if words and all(map(named, words)):
-            return 0 if rest[0] == typed else 1 if rest[0].startswith(typed) else 2
-        return 3 if all(named(word) or begins(word, about) for word in words) else None
+        if words and all(_in_name(word, entry["name"]) for word in words):
+            return 0 if name == typed else 1 if name.startswith(typed) else 2
+        fits = all(_in_name(word, entry["name"]) or described(word) for word in words)
+        return 3 if fits else None
 
     def other_size(entry: dict) -> bool:
         sizes = [identity(_library_name(entry, s))[1] for s in entry["sizes"]]
@@ -2513,11 +2523,17 @@ def _library_matches(query: str) -> list[dict]:
     if not found and words:  # a version that there isn't: "llama 4"
         family = re.match(r"[a-z]{3,}", words[0])
         found = [e for e in OLLAMA_LIBRARY if family and e["name"].startswith(family[0])]
+    # "mistral small" was answered with two others, whose descriptions have both words, as if there
+    # were no Mistral Small at all.
+    says = [word for word in words if _names_a_model(word)]
+    named = [e for e in found if all(_in_name(w, e["name"]) for w in says) and not other_size(e)]
+    listed = bool(named) or not says and not size
     if not found:  # a slip of the finger: "qwem3"
         names = {re.sub(r"[^a-z0-9]", "", e["name"]): e for e in OLLAMA_LIBRARY}
         found = [names[n] for n in difflib.get_close_matches(typed, names, n=3, cutoff=0.75)]
+        listed = bool(found)
     # Nobody can chat with an embedding model: they are for who asks for nothing else.
-    return [entry for entry in found if "embedding" not in entry["caps"]] or found
+    return [entry for entry in found if "embedding" not in entry["caps"]] or found, listed
 
 
 def search_library(
@@ -2529,12 +2545,14 @@ def search_library(
 
     `about` (bytes), `fits` and `fit_notes` have an answer for every size, under "" for a family
     without named ones, `best` is the largest model that runs well, and `asked` the size that
-    *query* names.
+    *query* names. `only_close` says that *query* names a model which isn't in the list, and that
+    these come closest.
     """
     at = read_pasted(query)
     size = _name_parts(at.get("name") or at.get("words") or "")[1]
     out = []
-    for entry in _library_matches(query):
+    found, listed = _library_matches(query)
+    for entry in found:
         verdicts = {
             s: library_verdict(entry, s, hw or hardware.Hardware(), context) for s in entry["sizes"]
         }
@@ -2553,6 +2571,7 @@ def search_library(
                 )
                 if size
                 else "",
+                "only_close": not listed,
                 "url": f"https://ollama.com/library/{entry['name']}",
             }
         )

@@ -1455,6 +1455,27 @@ def test_a_library_search_says_which_size_was_asked_for(typed, asked):
     assert model_hub.search_library(typed)[0]["asked"] == asked
 
 
+@pytest.mark.parametrize(
+    "typed, listed",
+    [
+        ("mistral small", False),  # answered with Ministral 3 and Devstral Small 2
+        ("mistral-small3.2:24b", False),
+        ("llama 4", False),
+        ("qwen4 8b", False),
+        ("mistral", True),
+        ("gemma 27b", True),
+        ("gpt-oss:20b", True),
+        ("qwem3", True),  # a slip of the finger
+        # What a model can do is no name that could be missing.
+        ("coding", True),
+        ("qwen vision", True),
+        ("", True),
+    ],
+)
+def test_a_library_search_says_when_the_model_that_was_named_is_not_listed(typed, listed):
+    assert {row["only_close"] for row in model_hub.search_library(typed)} == {not listed}
+
+
 def test_a_library_search_puts_names_before_descriptions():
     def names(typed):
         return [m["name"] for m in model_hub.search_library(typed)]

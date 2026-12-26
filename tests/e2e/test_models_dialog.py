@@ -1278,6 +1278,33 @@ def test_a_row_of_the_library_answers_for_the_size_that_was_typed(dialog: Dialog
     assert dialog.errors == []
 
 
+def test_a_model_that_the_library_does_not_list_is_said_to_be_missing(dialog: Dialog) -> None:
+    """ "mistral small" was answered with two other models, as if there were no Mistral Small. That
+    the list is a selection was only said when nothing at all was found."""
+    page, expect = dialog.page, sync_api.expect
+    dialog.says[LIBRARY] = lambda q: {
+        "results": [{**FAMILIES[0], "only_close": q["q"].startswith("mistral")}]
+    }
+    dialog.open("Lib")
+    note, direct = page.locator("#mbList .mb-callout"), page.locator("#mbList .mb-direct code")
+    page.fill("#mbSearch", "qwen")
+    dialog.until(lambda: (LIBRARY, {"q": "qwen"}) in dialog.asked, "the search")
+    expect(note).to_have_count(0)
+    page.fill("#mbSearch", "mistral small")
+    expect(note).to_contain_text("“mistral small” isn’t in this list")
+    expect(note).to_contain_text("type that")
+    assert direct.count() == 0 and dialog.rows() == ["Qwen3"]
+    # As Ollama writes it, it can be downloaded right here.
+    page.fill("#mbSearch", "mistral-small3.2")
+    expect(direct).to_have_text("mistral-small3.2")
+    expect(note).not_to_contain_text("type that")
+    note.get_by_role("button", name="Search Hugging Face").click()
+    dialog.until(
+        lambda: any(p == SEARCH and "mistral-small3.2" in q["q"] for p, q in dialog.asked),
+        "the same search there",
+    )
+
+
 def test_the_installed_filter_takes_words_in_any_order_and_links(dialog: Dialog) -> None:
     """ "gemma 4b" found nothing with gemma3:4b in the list, though the model menu finds it."""
     here = [model("gemma3:4b", params="4.3B"), model("hf.co/acme/Tiny-GGUF:Q8_0", quant="Q8_0")]
