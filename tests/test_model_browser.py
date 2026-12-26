@@ -112,7 +112,7 @@ def test_hugging_faces_limit_says_how_long_it_lasts(monkeypatch, headers, wait):
     refusal = requests.Response()
     refusal.status_code = 429
     refusal.headers.update(headers)
-    monkeypatch.setattr(model_hub.requests, "get", lambda *a, **k: refusal)
+    monkeypatch.setattr(model_hub.hang_up, "get", lambda *a, **k: refusal)
     model_hub.clear_cache()
     with pytest.raises(model_hub.HubError) as told:
         model_hub.find("qwen")
@@ -128,7 +128,7 @@ def test_a_name_that_does_not_exist_is_no_question_of_a_licence(monkeypatch, sta
     # account, and the app said that the repository was gated.
     refusal = requests.Response()
     refusal.status_code = status
-    monkeypatch.setattr(model_hub.requests, "get", lambda *a, **k: refusal)
+    monkeypatch.setattr(model_hub.hang_up, "get", lambda *a, **k: refusal)
     model_hub.clear_cache()
     with pytest.raises(model_hub.NoSuchRepo, match="no such repository .*, or it is private"):
         model_hub.repository("unsloth/Qwen3-0.6-GGUF")
@@ -614,7 +614,7 @@ def _pages(monkeypatch, pages):
         body = pages[at]
         return SimpleNamespace(status_code=200, links=links, json=lambda: body, headers={})
 
-    monkeypatch.setattr(model_hub.requests, "get", get)
+    monkeypatch.setattr(model_hub.hang_up, "get", get)
     model_hub.clear_cache()
     return asked
 

@@ -9,13 +9,16 @@ the stand-ins in them took anything. The one here (cloud_services.py) is as stri
 from __future__ import annotations
 
 import base64
+import io
 import json
 import re
+import socket
 import time
 import traceback
 from types import SimpleNamespace
 
 import pytest
+import requests
 from cloud_services import (
     CLAUDE,
     GPT,
@@ -29,12 +32,14 @@ from cloud_services import (
     stop,
     think,
     vanish,
+    wait,
 )
 
 from cagentic import anthropic_client, hang_up
 from cagentic.engine import QueryEngine
 from cagentic.ollama_client import OllamaError
-from cagentic.openai_client import OpenAIError
+from cagentic.openai_client import OpenAIClient, OpenAIError
+from cagentic.providers import ask_briefly, estimate_cost
 from cagentic.state import AppState
 
 READ_FILE = {
@@ -153,10 +158,45 @@ def test_a_model_picks_up_its_reasoning_where_it_left_off(cloud):
     chat.ask("And in b.txt?")
     kinds = [item.get("type", item.get("role")) for item in cloud.asked[-1]["input"]]
     step = ["reasoning", "message", "function_call", "function_call_output"]
-    assert kinds == ["user", *step, "reasoning", "message", "user"]
+    assert kinds == ["developer", "user", *step, "reasoning", "message", "user"]
     # What the service sealed is nobody else's business: not the chat's, nor a file's on the disk.
     assert "sealed" not in json.dumps(chat.messages)
     assert chat.text("thinking") == "I should read it.It says one."
+
+
+def _as_it_is_read(body: dict) -> list:
+    """A request as the pieces that a service's cache compares, in the order the model reads them."""
+    if "input" in body:
+        # Models since GPT-6.2 read `instructions` behind the input, so no cache holds them.
+        late = [body["instructions"]] if "instructions" in body else []
+        return [body.get("reasoning"), body["tools"], *body["input"], *late]
+    blocks = [[m["role"], b] for m in body["messages"] for b in m["content"]]
+    pieces = [body.get("thinking"), body.get("output_config"), body["tools"], body["system"]]
+    return json.loads(json.dumps([*pieces, *blocks]), object_hook=_unmarked)
+
+
+def _unmarked(piece: dict) -> dict:
+    return {key: value for key, value in piece.items() if key != "cache_control"}
+
+
+@pytest.mark.parametrize("model", [*CLAUDE, *GPT])
+def test_every_step_begins_with_all_of_the_step_before(cloud, agent, model) -> None:
+    """What a request shares with the one before costs a tenth or less. Cagentic's instructions
+    were behind the chat for GPT-6.2 and later: a third of the price of a job of forty steps."""
+    look = [think("Let me look."), say("One moment."), call("read_file", path="a.txt")]
+    cloud.replies = [
+        look,
+        [call("glob", pattern="*")],
+        [say("It says one.")],
+        [say("You're welcome.")],
+    ]
+    engine = agent(model)
+    ask(engine)
+    ask(engine, "Thanks!")
+    assert not cloud.refusals and len(cloud.asked) == 4
+    requests = [_as_it_is_read(body) for body in cloud.asked]
+    for before, after in zip(requests, requests[1:]):
+        assert after[: len(before)] == before and len(after) > len(before)
 
 
 def test_reasoning_that_went_with_other_instructions_stays_out(cloud):
@@ -220,6 +260,32 @@ def test_what_a_reply_cost_is_counted(cloud):
         "cache_read_count": 3000,
         "cache_write_count": 400,
     }
+
+
+def test_what_a_helper_cost_is_part_of_the_reply(cloud, agent):
+    """A cent stood under a reply whose helpers had cost a dollar."""
+    cloud.replies = [[call("agent_call", prompt="Read a.txt")], [say("one")], [say("It says one.")]]
+    engine = agent("claude-opus-5-6")
+    engine.state.update(yolo=True, active_model_spec="anthropic:claude-opus-5-6")
+    done = next(e.data for e in engine.submit_message("Have a helper look") if e.kind == "done")
+    assert len(cloud.asked) == 3 and done["text"] == "It says one."
+    one = estimate_cost(cloud.usage, "anthropic:claude-opus-5-6", {})
+    cost = done["stats"]["cost"]
+    assert cost["spent"] == pytest.approx(3 * one) and cost["helpers"] == pytest.approx(one)
+
+
+def test_what_openrouter_charged_is_what_is_said(cloud, agent, monkeypatch):
+    # Its models have no price here, so nothing was said, though every answer has it in it.
+    monkeypatch.setattr(OpenAIClient, "_service", "openrouter.ai")
+    engine = agent("gpt-5.4")
+    engine.client = cloud.compatible()
+    cloud.usage |= {"cost": 0.0123}
+    cloud.replies = [list(reply) for reply in ROUND_TRIP]
+    done = [e.data for e in engine.submit_message("What is in a.txt?") if e.kind == "done"]
+    assert done[-1]["stats"]["cost"]["spent"] == pytest.approx(0.0246)
+    # With a key of one's own at the company behind it, the two bill apart.
+    both = {"cost": 0.001, "is_byok": True, "cost_details": {"upstream_inference_cost": 0.02}}
+    assert engine.client._used(both)["charged"] == pytest.approx(0.021)
 
 
 def test_an_answer_in_one_piece_is_the_same_answer(cloud):
@@ -385,7 +451,9 @@ def test_a_gpt_that_cannot_stop_thinking_keeps_it_short(cloud, agent):
 @pytest.mark.parametrize("model", [*GPT, *CLAUDE])
 def test_the_name_of_a_chat_is_not_thought_about(cloud, model):
     client = cloud.openai() if model in GPT else cloud.anthropic()
-    assert client.short_answer(model, "Name this chat.") == "Hello."
+    used: list[dict] = []
+    assert ask_briefly(client, model, "Name this chat.", count=used.append) == "Hello."
+    assert used[0]["output"] == 34  # it is on the bill, too
     body = cloud.asked[-1]
     if effort := (body.get("output_config") or body.get("reasoning") or {}).get("effort"):
         assert effort in ("none", "low")
@@ -906,6 +974,41 @@ def test_a_network_that_swallows_everything_is_not_waited_for(cloud, model, monk
     cloud.replies = [[say("Hello.")]]
     client.chat(model, [{"role": "user", "content": "Hi"}])
     assert given == [(15.0, 600.0)]
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "gpt-6.2-sol"])
+def test_a_long_answer_is_not_lost_where_nobody_reads_along(cloud, model):
+    """A helper's, or any with /stream off. Nothing arrived until all of it was written, so one
+    that took longer than the wait for a sign of life was thrown away, and paid for."""
+    client = cloud.openai() if model in GPT else cloud.anthropic()
+    client.timeout = 1.0
+    cloud.replies = [[say("One"), wait(0.6), say(" two"), wait(0.6), say(" three")]]
+    message = client.chat(model, [{"role": "user", "content": "Count"}])
+    assert message["content"].split() == ["One", "two", "three"]
+    assert message["usage"]["output"] == 34
+    # A router forgets a connection that is quiet for minutes, as one is while a model thinks.
+    for turn in (None, hang_up.Call()):
+        with hang_up.on(turn), client._session.get(f"{cloud.url}/v1/models", stream=True) as r:
+            assert r.raw.connection.sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+
+
+@pytest.mark.parametrize("answer", ['{"status": "ok"}', "<html><body>Please sign in</body></html>"])
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "gpt-6.2-sol"])
+def test_what_is_not_the_service_is_not_taken_for_an_empty_reply(
+    cloud, agent, monkeypatch, model, answer
+):
+    engine = agent(model)
+
+    def page(*_: object, **__: object) -> requests.Response:
+        response = requests.Response()
+        response.status_code, response.raw = 200, io.BytesIO(answer.encode())
+        return response
+
+    monkeypatch.setattr(engine.client._session, "post", page)
+    error = ask(engine, "Hello")["error"]
+    assert error.startswith(
+        ("Something else answered instead of Anthropic", "What answered at http")
+    )
 
 
 @pytest.mark.parametrize("model", ["claude-opus-5-6", "gpt-6.2-sol"])

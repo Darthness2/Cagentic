@@ -32,6 +32,7 @@ from . import (
     config,
     mcp_config,
     model_choice,
+    providers,
     sessions,
     storage,
     terminal_models,
@@ -436,6 +437,30 @@ def _set_live_provider_key(agent: Agent, service: str, secret: str | None) -> bo
     return True
 
 
+def _put_credential(cfg: dict, service: str, pasted: str, login: str) -> list[str]:
+    """Put a key in the settings as somebody pasted it. Returns the settings that this changed.
+
+    Raises ValueError with a sentence when it can't be one, or belongs to another service, which
+    *login* would save it for. The app looked at what was pasted and the terminal didn't: a whole
+    line of a .env file was saved, or a key of another company, which was then sent to OpenAI.
+    """
+    if service == "github":
+        token = providers.pasted_key(pasted)
+        if not providers.looks_like_a_key(token):
+            raise ValueError(
+                "That doesn't look like an access token. Copy it again and paste only the token."
+            )
+        config.set_value(cfg, "github.token", token)
+        return ["github.token"]
+    try:
+        new = providers.new_key(cfg, service, pasted)
+    except providers.WrongKeyError as exc:
+        there = f" Save it with: {login} {exc.goes_to}" if exc.goes_to else ""
+        raise ValueError(f"{exc}{there}") from None
+    providers.save_cloud(cfg, new)
+    return ["providers.openai.key_for", *(f"providers.{place}" for place in new)]
+
+
 _CREDENTIAL_KEYS = {
     "github": "github.token",
     "openai": "providers.openai.api_key",
@@ -482,9 +507,17 @@ def _credential_mode(
         return 1
 
     working = copy.deepcopy(cfg)
-    config.set_value(
-        working, _CREDENTIAL_KEYS[service], secret.strip() if login and secret else None
-    )
+    if login and secret and not dry_run:
+        try:
+            _put_credential(working, service, secret, "cagentic --login")
+        except ValueError as exc:
+            if as_json:
+                print(json.dumps({"ok": False, "error": str(exc)}))
+            else:
+                ui.error(f"{exc}\nNo settings were changed.")
+            return 1
+    else:
+        config.set_value(working, _CREDENTIAL_KEYS[service], None)
     action = "save" if login else "remove"
     environment = _credential_environment(service)
     payload: dict[str, Any] = {
@@ -593,7 +626,7 @@ def _report_cost(agent: Agent) -> None:
         ui.info("no model calls yet this session")
         return
 
-    report = agent.engine.cost_report(usage)
+    report = agent.engine.cost_report()
     spec = report.get("model") or agent.model
     ui.info(f"session usage · {spec}")
     ui.list_item("input", detail=f"{int(usage.get('input', 0)):,} tokens")
@@ -611,11 +644,17 @@ def _report_cost(agent: Agent) -> None:
         ui.list_item("cost", detail="no published rate for this model")
         ui.meta(f"add one with:  /set models.{spec}.pricing <in_per_1M>,<out_per_1M>")
         return
-    ui.list_item("cost", detail=fmt_cost(spent))
+    # A chat can go from one model to another, and only some of them have a known price.
+    more = " and what the replies of models without a published rate cost"
+    ui.list_item("cost", detail=fmt_cost(spent) + (more if report["unpriced"] else ""))
+    if report["helpers"] > 0:
+        ui.list_item("helpers", detail=f"{fmt_cost(report['helpers'])} of it")
     saved = report.get("saved") or 0.0
     if saved >= 0.005:
         ui.list_item("saved by caching", detail=fmt_cost(saved))
-    total_tokens = sum(int(usage.get(k, 0) or 0) for k in ("input", "output", "cache_read"))
+    total_tokens = sum(
+        int(usage.get(k, 0) or 0) for k in ("input", "output", "cache_read", "cache_write")
+    )
     if total_tokens:
         ui.meta(f"{fmt_tokens(total_tokens)} tokens billed across the session")
 
@@ -1075,6 +1114,29 @@ def repl(
         from .tools import active_groups
 
         return bool(active_groups(agent.state.tool_groups))
+
+    def _use_new_access(provider: str) -> None:
+        """Give the model in use the key and address that were just saved, and ask what they are
+        good for: "saved" was also said of a key that every message then failed with."""
+        if _client_provider(agent.client) == provider:
+            with contextlib.suppress(RuntimeError):  # no key for this address
+                _activate_live_model(_active_spec())
+        name = providers.service_name(cfg, provider)
+        try:
+            with terminal_models.busy(f"asking {name}"):
+                known = providers.check_cloud(cfg, provider)
+        except RuntimeError as exc:
+            ui.warn(providers.cloud_status(cfg, provider).problem or str(exc))
+            return
+        if known.address:  # "/v1" was left out
+            config.set_value(cfg, "providers.openai.base_url", known.address)
+            _persist_config("providers.openai.base_url")
+        if known.problem:
+            ui.warn(known.problem)
+        if known.models:
+            count = f"{len(known.models)} model{'s' if len(known.models) != 1 else ''}"
+            ui.info(f"{name} is connected, with {count}.")
+            ui.meta("/models lists them")
 
     def _pick_model(typed: str) -> model_choice.Model | None:
         """The model `/model` asks for, its engine running. None after saying why there is none."""
@@ -2268,6 +2330,23 @@ def repl(
                 if value_error:
                     ui.warn(value_error)
                     continue
+                if arg1 in providers.ACCESS:
+                    try:
+                        if arg1.endswith("base_url"):
+                            providers.save_cloud(
+                                cfg, {"openai.base_url": providers.cloud_address(str(v or ""))}
+                            )
+                            written = [arg1, "providers.openai.key_for"]
+                        else:
+                            written = _put_credential(
+                                cfg, arg1.split(".")[1], str(v or ""), "/login"
+                            )
+                    except ValueError as exc:
+                        ui.warn(str(exc))
+                        continue
+                    if _persist_config(*written):
+                        _use_new_access(arg1.split(".")[1])
+                    continue
                 if arg1 == "tool_groups" and v is not None:
                     from .tools import TOOL_GROUPS
 
@@ -2318,32 +2397,18 @@ def repl(
                 if not secret:
                     ui.warn("login cancelled: key was empty")
                     continue
+                try:
+                    written = _put_credential(cfg, svc, secret, "/login")
+                except ValueError as exc:
+                    ui.warn(str(exc))
+                    continue
+                if not _persist_config(*written):
+                    continue
                 if svc == "github":
-                    config.set_value(cfg, "github.token", secret)
-                    if not _persist_config("github.token"):
-                        continue
                     _apply_to_agent(agent, cfg)
                     ui.info("GitHub token saved.")
-                elif svc == "openai":
-                    config.set_value(cfg, "providers.openai.api_key", secret)
-                    if not _persist_config("providers.openai.api_key"):
-                        continue
-                    live = _set_live_provider_key(agent, svc, secret)
-                    ui.info(
-                        "OpenAI API key saved"
-                        + (" and applied to the current model." if live else ".")
-                        + " /models lists its models."
-                    )
                 else:
-                    config.set_value(cfg, "providers.anthropic.api_key", secret)
-                    if not _persist_config("providers.anthropic.api_key"):
-                        continue
-                    live = _set_live_provider_key(agent, svc, secret)
-                    ui.info(
-                        "Anthropic API key saved"
-                        + (" and applied to the current model." if live else ".")
-                        + " /models lists its models."
-                    )
+                    _use_new_access(svc)
                 _warn_credential_environment(svc, login=True)
                 continue
             if cmd == "logout":

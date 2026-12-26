@@ -91,16 +91,24 @@ from .ollama_client import (
 )
 from .project_scope import command_summaries
 from .providers import (
+    ACCESS,
     CLOUD,
     OPENAI_URL,
     MissingKeyError,
+    WrongKeyError,
+    ask_briefly,
     check_cloud,
+    cloud_address,
     cloud_key,
     cloud_status,
     connected,
     env_key,
+    is_paid,
     is_public,
     look_again,
+    looks_like_a_key,
+    new_key,
+    pasted_key,
     save_cloud,
     service_name,
     takes_tools,
@@ -334,31 +342,6 @@ def ollama_address(typed: str) -> str:
     return OllamaClient(f"{parts.scheme}://{netloc}{path}").host
 
 
-def cloud_address(typed: str) -> str:
-    """The address of OpenAI, or of a service that speaks its language, from what somebody typed.
-
-    Raises ValueError for one nothing can connect to. A page of the service, copied from its
-    documentation (".../v1/chat/completions"), stands for the service.
-    """
-    text = typed.strip().strip("\"'").strip()
-    if not text:
-        return OPENAI_URL
-    if "://" not in text:
-        text = f"{'https' if is_public(f'https://{text}') else 'http'}://{text}"
-    parts = urlparse(text)
-    if parts.scheme not in ("http", "https") or not parts.hostname or re.search(r"\s", text):
-        raise ValueError(text)
-    _ = parts.port  # which raises for one above 65535
-    path = re.sub(
-        r"/(?:chat/completions|completions|responses|models|embeddings)$",
-        "",
-        parts.path.rstrip("/"),
-    )
-    if parts.hostname.endswith("openai.com"):  # whose key must never travel unencrypted
-        return f"https://{parts.netloc}{path or '/v1'}"
-    return f"{parts.scheme}://{parts.netloc}{path}"
-
-
 _CHAT_GONE = "This chat isn't there any more. Was it deleted in another window?"
 # For what needs every reply in its way to be over, when one doesn't end at once.
 _NOT_STOPPED = "A reply is still being written and has not stopped yet. Try again in a moment."
@@ -494,15 +477,34 @@ class _Chat:
         self.behind: _Chat | None = None
         self.held_up = 0.0
         self.free = 0.0  # since when a step of its reply is at work, 0 while its model is needed
-        self.saved_mark: tuple[list[str], str] = ([], "")  # how it was when it was last stored
+        self.saved_mark: tuple[list[str], str, str] = ([], "", "")  # as it was last stored
         # Where it began, to see that it was moved, and the folder it should have.
         self.opened_in: Path = engine.state.workspace
         self.missing_folder = ""
         self.deleted = False
+        self.naming: _Naming | None = None  # beside its reply
 
     @property
     def id(self) -> str:
         return str(self.session.get("id") or "")
+
+
+class _Naming(threading.Thread):
+    """A model on its way to a name for a new chat. *give* is handed it as soon as it is there."""
+
+    def __init__(self, ask: Callable[[], str], give: Callable[[str], None] | None = None) -> None:
+        super().__init__(name="cagentic-chat-title", daemon=True)
+        self._ask, self._give = ask, give
+        self.title = ""
+        self.call = hang_up.Call()
+        self.until = time.monotonic() + TITLE_PATIENCE
+        self.start()
+
+    def run(self) -> None:
+        with hang_up.on(self.call):
+            self.title = self._ask()
+        if self._give is not None:
+            self._give(self.title)
 
 
 class _Stream:
@@ -933,22 +935,6 @@ Rules:
 _SKILL_STEPS_CHARS = 6000
 
 
-_KEY_WRAPPER = re.compile(
-    r"^(?:export\s+|setx?\s+|\$env:)?[A-Z][A-Z0-9_]*(?:KEY|TOKEN)(?:\s*[=:]\s*|\s+)(?=[^=\s])"
-    r"|^(?:Authorization:\s*)?Bearer\s+|^x-api-key:\s*",
-)
-
-
-def _pasted_key(text: str) -> str:
-    """The key itself, out of what people paste.
-
-    A line of a .env file, quotes from a chat or an invisible character from a web page were
-    stored along with the key, and all the person got was a provider that refused it.
-    """
-    seen = "".join(ch for ch in text if ch not in "\u200b\u200c\u200d\u2060\ufeff").strip()
-    return _KEY_WRAPPER.sub("", seen, count=1).strip(" \t\r\n;,\"'`\u201c\u201d\u2018\u2019")
-
-
 _URL_SIGN_IN = re.compile(r"://[^/\s@]+@")
 
 
@@ -974,20 +960,6 @@ def _changed_at(path: Path) -> float:
         return path.stat().st_mtime
     except OSError:
         return 0.0
-
-
-def _looks_like_a_key(key: str) -> bool:
-    return len(key) <= 512 and key.isascii() and not any(ch.isspace() for ch in key)
-
-
-def _wrong_company(key: str, provider: str, openai_url: str) -> str:
-    """Why *key* isn't one of *provider*'s, as far as it shows. Finding out by asking would hand
-    the key of one company to another."""
-    if provider == "anthropic" and key.startswith("sk-") and not key.startswith("sk-ant-"):
-        return "Anthropic's keys begin with sk-ant-, so this one is from another service."
-    if provider == "openai" and key.startswith("sk-ant-") and "openai.com" in openai_url:
-        return "This is a key from Anthropic. Paste it under Anthropic, below."
-    return ""
 
 
 def _skill_steps(path: object) -> str:
@@ -2071,13 +2043,16 @@ class Gateway:
         finally:
             chat.lock.release()
 
-    def _chat_mark(self, chat: _Chat) -> tuple[list[str], str]:
-        """What was said in a chat, and everything else that is stored with it."""
+    def _chat_mark(self, chat: _Chat) -> tuple[list[str], str, str]:
+        """What was said in a chat, all there is to those messages, and what is stored beside them."""
         messages = self._stored_messages(chat.engine)
+        whole = json.dumps(messages, default=str)
+        return sessions.said(messages), whole, self._setup_mark(chat.session)
+
+    @staticmethod
+    def _setup_mark(session: dict) -> str:
         kept = ("model", "title", "project_id", "project", "chat_config", "uploads", "todos")
-        setup = [chat.session.get(key) for key in kept]
-        rest = json.dumps([*setup, messages], default=str)
-        return sessions.said(messages), rest
+        return json.dumps([session.get(key) for key in kept], default=str)
 
     def _save_current(
         self, chat: _Chat | None = None, *, allow_empty: bool = False, touch: bool = True
@@ -2094,11 +2069,14 @@ class Gateway:
         chat = chat or self._open
         session, engine = chat.session, chat.engine
         with self._chat_lock:
+            sessions.keep_checklist(session, engine.state.todos)
+            # Before it is stored, and before the list is taken that will be. A chat can be named by
+            # another thread while its reply is written: what that reply added in those milliseconds
+            # counted as stored, and never was.
+            mark = self._chat_mark(chat)
             messages = self._stored_messages(engine)
             if not messages and not allow_empty:
                 return  # don't persist empty chats
-            sessions.keep_checklist(session, engine.state.todos)
-            mark = self._chat_mark(chat)
             if mark == chat.saved_mark or (chat.emit is not None and sessions.newer(session)):
                 return
             session["messages"] = messages
@@ -2106,7 +2084,9 @@ class Gateway:
             sessions.save(session, touch=touch and mark[0] != chat.saved_mark[0])
             if session["messages"] is not messages:
                 _load(engine, session["messages"])  # somebody else added to it
-            chat.saved_mark = self._chat_mark(chat)
+                mark = self._chat_mark(chat)
+            # The rest as it is now: a chat without a name has just been given one.
+            chat.saved_mark = (*mark[:2], self._setup_mark(session))
 
     def _note_folder(self, chat: _Chat) -> None:
         """Keep where a chat was moved to ("use my site folder"), for when it is opened again.
@@ -3105,19 +3085,15 @@ class Gateway:
         return not any(m.get("role") == "user" for m in messages)
 
     @staticmethod
-    def _ask_title(client, model: str, msgs: list[dict]) -> str:
-        """Ask *model* for a 3-6 word title; "" when it can't give one."""
+    def _ask_title(client, model: str, msgs: list[dict], count=None) -> str:
+        """Ask *model* for a 3-6 word title; "" when it can't give one. *count* hears what that
+        used."""
         convo = "\n".join(f"{m['role']}: {_clean(m.get('content') or '')[:300]}" for m in msgs[:4])
         prompt = f"{_NAME_IT}\n\n{convo}"
         try:
             # A new chat is named before its first reply starts, so this call is time the user
             # waits through: a local model is asked not to reason about five words first.
-            if hasattr(client, "short_answer"):
-                reply = client.short_answer(model, prompt)
-            else:
-                ask = [{"role": "user", "content": prompt}]
-                reply = client.chat(model, ask, options={"temperature": 0.2}).get("content")
-            title = _as_title(_clean(reply or ""))
+            title = _as_title(_clean(ask_briefly(client, model, prompt, count=count)))
         except Exception:
             if not hang_up.stopped():
                 _log.warning("autotitle: model call failed, falling back", exc_info=True)
@@ -3169,37 +3145,57 @@ class Gateway:
         TITLE_PATIENCE is hung up on, and its chats are named by their first words from then on.
         Not every client's request can be hung up on, so it runs on its own thread while
         this waits for Stop: New chat still answers at once.
+
+        A cloud model can do both at once, so there the reply doesn't wait at all.
+        Most of them think about any question, and every new chat began a few seconds late.
         """
-        engine, session = chat.engine, chat.session
-        client, model, spec = engine.client, engine.model, self._spec_of(engine)
+        from . import subagent
+
+        engine, client, spec = chat.engine, chat.engine.client, self._spec_of(chat.engine)
+        model = engine.model
         if spec in self._slow_to_name:
             return
-        result: dict[str, str] = {}
         # An attachment by its name. Its whole path ended up in the sidebar.
         said = [
             {"role": role, "content": sessions.plain_words(text)}
             for role, text in sessions.spoken(engine.messages)[-4:]
         ]
-        asking = hang_up.Call()
 
-        def work() -> None:
-            with hang_up.on(asking):
-                result["title"] = self._ask_title(client, model, said)
+        def ask() -> str:
+            return self._ask_title(client, model, said, engine.count_cost)
 
-        worker = threading.Thread(target=work, name="cagentic-chat-title", daemon=True)
-        worker.start()
-        patience = time.monotonic() + TITLE_PATIENCE
-        while worker.is_alive() and not call.ended:
+        def give(title: str) -> None:
+            with self._chat_lock:
+                if not title or self._named_by_hand(chat.session, words):
+                    return
+                chat.session["title"] = title
+            self._show_title(chat.session, emit, save)
+
+        if is_paid(spec, engine.config or {}) or re.search(r"[:-]cloud$", model):
+            # From its own thread: a model can think for a minute before the reply has its next event.
+            # The reply stores its chat with every step, and the name with it.
+            client, save = subagent.own_client(engine), lambda: None
+            chat.naming = _Naming(ask, give)
+            return
+        naming = _Naming(ask)
+        while naming.is_alive() and not call.ended:
             if chat.behind is not None:  # it isn't slow, it answers another chat first
-                patience = time.monotonic() + TITLE_PATIENCE
-            elif time.monotonic() > patience:
+                naming.until = time.monotonic() + TITLE_PATIENCE
+            elif time.monotonic() > naming.until:
                 self._slow_to_name.add(spec)
                 break
-            worker.join(0.1)
-        asking.hang_up()
-        if not call.ended and result.get("title") and not self._named_by_hand(session, words):
-            session["title"] = result["title"]
-            self._show_title(session, emit, save)
+            naming.join(0.1)
+        naming.call.hang_up()
+        if not call.ended:
+            give(naming.title)
+
+    @staticmethod
+    def _wait_for_name(chat: _Chat, call) -> None:
+        """The reply is over, and a name was being thought of beside it: that has what is left of
+        its time, unless Stop is pressed."""
+        naming = chat.naming
+        while naming and naming.is_alive() and not call.ended and time.monotonic() < naming.until:
+            naming.join(0.1)
 
     @staticmethod
     def _named_by_hand(session: dict, given: str) -> bool:
@@ -3214,8 +3210,9 @@ class Gateway:
         title = (title or "").strip()
         chat = self._known(chat_id)
         if chat is not None:
-            chat.session["title"] = title or "New chat"
-            self._save_current(chat)
+            with self._chat_lock:  # a step of its reply can be on its way to the disk
+                chat.session["title"] = title or "New chat"
+                self._save_current(chat)
         else:
             data = sessions.load(chat_id)
             if data:
@@ -3400,7 +3397,7 @@ class Gateway:
             run.text = _clean(run.text)
             said = run.render()
             if routines.get_routine(self._routine_id):  # or it was deleted meanwhile
-                chat = routine_agent.keep(routine, said, spec or self._model_spec)
+                chat = routine_agent.keep(routine, said, spec or self._model_spec, run.stats)
                 routines.keep_chat(self._routine_id, chat)
             return said
         finally:
@@ -4896,8 +4893,8 @@ class Gateway:
         if "openai_base_url" in data:
             try:
                 cloud["openai.base_url"] = cloud_address(str(data.get("openai_base_url") or ""))
-            except ValueError:
-                errors.append(f"That address can't be used. It should look like {OPENAI_URL}")
+            except ValueError as exc:
+                errors.append(str(exc))
         for provider in CLOUD:
             field = f"{provider}_api_key"
             if field not in data:
@@ -4907,18 +4904,12 @@ class Gateway:
                 errors.append(f"{field} must be text")
                 continue
             # Empty removes the saved key. The key is stored and never sent back.
-            pasted = _pasted_key(raw_key or "")
-            if pasted and not _looks_like_a_key(pasted):
-                errors.append(
-                    "That doesn't look like an API key. Copy it again and paste only the key."
-                )
-                continue
-            saved_at = _config.get_value(cfg, "providers.openai.base_url") or OPENAI_URL
-            wrong = _wrong_company(pasted, provider, cloud.get("openai.base_url") or str(saved_at))
-            if wrong:
-                errors.append(wrong)
-                continue
-            cloud[f"{provider}.api_key"] = pasted or None
+            try:
+                cloud |= new_key(cfg, provider, raw_key or "", cloud.get("openai.base_url"))
+            except WrongKeyError as exc:
+                there = {"openai": "OpenAI, above", "anthropic": "Anthropic, below"}
+                where = f" Paste it under {there[exc.goes_to]}." if exc.goes_to else ""
+                errors.append(f"{exc}{where}")
         if len(errors) > before:
             cloud.clear()  # one without the other would send a key to a company it isn't for
         if cloud:
@@ -4929,8 +4920,8 @@ class Gateway:
                 self._check_key(provider)
             self._use_new_key()
         if "github_token" in data:
-            token = _pasted_key(str(data["github_token"] or "")) or None
-            if token and not _looks_like_a_key(token):
+            token = pasted_key(str(data["github_token"] or "")) or None
+            if token and not looks_like_a_key(token):
                 errors.append(
                     "That doesn't look like an access token. Copy it again and paste only the token."
                 )
@@ -6345,6 +6336,7 @@ class Gateway:
                             self._line_up(chat)
                         elif ev.kind not in _WHILE_ASKED:
                             self._step_out(chat)
+                    self._wait_for_name(chat, call)
             except Exception as e:
                 # The emit callback may discard this (a headless caller, a test
                 # stub), so log the traceback too. Flattening every failure into
@@ -6354,6 +6346,9 @@ class Gateway:
                 emit("error", {"text": f"{type(e).__name__}: {e}", "code": "other"})
             finally:
                 engine.get_ready = None
+                if chat.naming is not None:
+                    chat.naming.call.hang_up()
+                    chat.naming = None
                 record.close()
                 self._step_out(chat)
                 if call.ended:  # Stop is for everything the model does
@@ -6790,6 +6785,11 @@ class Gateway:
                 unknown = sorted(set(value) - set(TOOL_GROUPS))
                 if unknown:
                     return {"ok": False, "text": f"unknown tool group(s): {', '.join(unknown)}"}
+            if arg1 in ACCESS:
+                said = self.update_settings({"_".join(arg1.split(".")[1:]): str(value or "")})
+                row = said["providers"][arg1.split(".")[1]]
+                problem = said.get("error") or row["problem"]
+                return {"ok": not said.get("error"), "text": problem or f"{row['name']}: saved"}
             _cfg.set_value(cfg, arg1, value)
             save_error = self._persist_command_config()
             if save_error:

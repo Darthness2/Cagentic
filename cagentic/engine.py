@@ -102,6 +102,9 @@ _NO_USAGE = {
     "load_ms": 0,
     "write_ms": 0,
 }
+# What the requests came to in dollars, how much of it was for helpers, and how many went to a
+# model whose price isn't known.
+_NO_BILL = {"spent": 0.0, "saved": 0.0, "helpers": 0.0, "unpriced": 0}
 
 # How many identical tool-call/result repeats to tolerate before steering
 # the model. Was 2 — far too eager: any innocent duplicate tripped a steer.
@@ -122,6 +125,11 @@ COMPACT_FRACTION = tuning.BY_NAME["compact_at"].default / 100
 # for the reply, and the conversation gets at least CHAT_SHARE of it.
 REPLY_SHARE = 0.25
 CHAT_SHARE = 0.2
+# Where every message is paid for by its length, a chat is condensed as if its model read no more
+# than this at once. At 60% of a million tokens, a "thanks" to Claude Opus would cost three dollars
+# before anything got condensed. This makes it 150,000, where Anthropic's own condensing starts,
+# too, and keeps a chat below the length from which OpenAI charges double.
+PAID_WINDOW = 250_000
 # What a long file or the model's own last answer may not use up: a reasoning model needs a few
 # thousand tokens before it writes the first word.
 LONG_REPLY_SHARE = 0.2
@@ -138,6 +146,14 @@ SENT_IN_PART = (
     "the end. To have all of it read, send it in parts, raise the context length, or pick a model "
     "that can read more."
 )
+# LM Studio's usual length is 4,096, and everybody who had left it at that had an assistant that
+# can't open a file, without a word about why.
+NO_ROOM_FOR_TOOLS = (
+    "This model was loaded with only {window:,} tokens of context, too few for Cagentic's tools. It "
+    "can chat, but not open files, search the web or run anything. In the program that runs it, "
+    "load it again with a context length of 16,000 or more."
+)
+_told_no_tools: set[tuple[str, int]] = set()  # which model and length, once while Cagentic runs
 TOO_LONG = (
     "This chat is too long for this model, even with the older messages summed up. Give the model "
     "a longer context length, or start a new chat."
@@ -1952,6 +1968,8 @@ class QueryEngine:
         self._think: bool | None = None  # False: the rest of this turn goes without thoughts
         self._usage = dict(_NO_USAGE)
         self._usage_at_turn_start: dict = dict(self._usage)
+        self._bill: dict[str, float] = dict(_NO_BILL)
+        self._bill_at_turn_start: dict[str, float] = dict(self._bill)
         self._turn_started = time.monotonic()
         self._read_cache: dict = {}
         self._request_tokens = 0
@@ -1997,7 +2015,7 @@ class QueryEngine:
             "model": self.state.active_model_spec or self.model,
             "seconds": round(max(0.0, took), 1),
             **{k: v for k, v in usage.items() if v},
-            "cost": self.cost_report(usage),
+            "cost": self.cost_report(turn=True),
         }
 
     @property
@@ -2007,18 +2025,34 @@ class QueryEngine:
     def context_window(self, *, ask: bool = True) -> int:
         """The active model's input window, in tokens. With `ask` off, from what is known
         already: building the prompt must not wait for an Ollama that isn't running."""
-        from .providers import context_window_for
-
-        configured = context_window_for(self._spec, self.config or {})
-        known = self._own_window.get(self._spec, (0, 0.0))[0]
-        windows = [configured, self._model_maximum() if ask else known]
-        refused, configured_then = self._refused_window.get(self._spec, (0, 0))
-        if configured_then == configured:
-            windows.append(refused)
+        known = self._model_maximum() if ask else self._own_window.get(self._spec, (0, 0.0))[0]
+        told = self._window_told()
+        refused, told_then = self._refused_window.get(self._spec, (0, 0))
+        windows = [told, known, refused if told_then == told else 0]
         return min((w for w in windows if w > 0), default=0)
 
+    def _window_told(self) -> int:
+        """The window by the settings and what is known of the model's name, or by the program of
+        one's own that has loaded it."""
+        from .providers import context_window_for, window_by_hand
+
+        cfg = self.config or {}
+        known = self._own_window.get(self._spec, (0, 0.0))[0]
+        if known and self.own_server() and not window_by_hand(self._spec, cfg):
+            return known
+        return context_window_for(self._spec, cfg)
+
+    def own_server(self) -> bool:
+        """Whether the model runs in a program of one's own on this computer or in the house: LM
+        Studio, or llama.cpp's server. They load a model with a length that is set there."""
+        from .providers import is_public, own_service, parse_model
+
+        own = own_service(self.config or {}) if parse_model(self._spec)[0] == "openai" else ""
+        return bool(own) and not is_public(own)
+
     def _model_maximum(self) -> int:
-        """The longest window an Ollama model was made for, or 0 when that isn't known.
+        """The longest window an Ollama model was made for, or what a program of one's own has
+        loaded this one with. 0 when that isn't known.
 
         Ollama lowers a longer context length to this without a word. Going by the setting alone,
         an 8k model on the default 32k had its meter at 25% when it was full, and lost the
@@ -2026,40 +2060,80 @@ class QueryEngine:
         """
         from .providers import parse_model
 
-        spec = self._spec
+        spec, own = self._spec, self.own_server()
         ask = getattr(self.client, "model_limits", None)
-        if parse_model(spec)[0] != "ollama" or not callable(ask):
+        if not own and parse_model(spec)[0] != "ollama" or not callable(ask):
+            # OpenRouter has models by the same names as LM Studio, whose address stood here before.
+            self._own_window.pop(spec, None)
             return 0
         known, retry_at = self._own_window.get(spec, (0, 0.0))
-        if known or time.monotonic() < retry_at:
+        if known and not own or time.monotonic() < retry_at:
             return known
         try:
             limits = ask(self.model)
             found = limits.get("context") if isinstance(limits, dict) else 0
         except Exception:
             found = 0
-        known = found if isinstance(found, int) and found > 0 else 0
-        # An Ollama that isn't running is asked again in a while, not for every message.
-        self._own_window[spec] = (known, time.monotonic() + 60)
+        # Somebody who isn't running is asked again in a while, not for every message. A model that
+        # is loaded anew over there can have another length, and that is what people are advised.
+        again = 60
+        if isinstance(found, int) and found > 0:
+            known, again = found, 10
+        self._own_window[spec] = (known, time.monotonic() + again)
         return known
 
-    def cost_report(self, usage: dict | None = None) -> dict:
-        """Dollar figures for a usage record — computed here rather than in a
-        renderer so the terminal, the gateway and `/cost` all agree.
+    def _count(self, usage: dict) -> None:
+        """Adds what one request of a reply used, and what it cost."""
+        for key in _NO_USAGE:
+            self._usage[key] += usage.get(key, 0)
+        self.count_cost(usage)
 
-        `spent` is None (not 0.0) when the model has no known rate, so a
-        renderer can say "unknown" instead of implying the turn was free.
-        `saved` is what prompt caching took off the bill.
+    def count_cost(self, usage: dict, spec: str = "") -> None:
+        """Adds what one request cost: of a reply, or for something beside it (the chat's name, a
+        summary, learning), which was paid for and in no number anywhere.
+
+        Priced here, by the model that was asked and the length of this request. All tokens of a
+        chat used to be priced as the model's it was on at the end: a chat begun on this computer
+        and continued with Claude was billed as Claude's from the first word.
         """
         from .providers import cost_without_cache, estimate_cost
 
-        u = self._usage if usage is None else usage
-        spec = self.state.active_model_spec or self.model
-        cfg = self.config or {}
-        spent = estimate_cost(u, spec, cfg)
-        full = cost_without_cache(u, spec, cfg)
-        saved = None if (spent is None or full is None) else max(0.0, full - spent)
-        return {"spent": spent, "saved": saved, "model": spec}
+        cfg, spec = self.config or {}, spec or self._spec
+        spent = estimate_cost(usage, spec, cfg)
+        if spent is None:
+            self._bill["unpriced"] += 1
+            return
+        full = cost_without_cache(usage, spec, cfg)
+        self._bill["spent"] += spent
+        self._bill["saved"] += max(0.0, (full or 0.0) - spent)
+
+    def count_helper(self, helper: QueryEngine) -> None:
+        """Adds what a helper cost to the chat that sent it. "$0.01" stood under a reply whose
+        helpers had cost fifty times as much."""
+        bill = helper._bill
+        for key in ("spent", "saved", "unpriced"):
+            self._bill[key] += bill[key]
+        self._bill["helpers"] += bill["spent"]
+
+    def cost_report(self, *, turn: bool = False) -> dict:
+        """What the chat cost since it was opened, or with *turn* its current turn — computed here
+        rather than in a renderer so the terminal, the gateway and `/cost` all agree.
+
+        `spent` is None (not 0.0) when the model has no known rate, so a
+        renderer can say "unknown" instead of implying the turn was free.
+        `saved` is what prompt caching took off the bill, and `helpers` the part of `spent` that
+        helpers cost. `unpriced` says that some of the requests aren't in it.
+        """
+        base = self._bill_at_turn_start if turn else _NO_BILL
+        bill = {key: value - base[key] for key, value in self._bill.items()}
+        known = bill["spent"] > 0 or not bill["unpriced"]
+        return {
+            "spent": bill["spent"] if known else None,
+            "saved": bill["saved"] if known else None,
+            "helpers": bill["helpers"],
+            "unpriced": bill["unpriced"] > 0,
+            "model": self._spec,
+        }
 
     def tool_groups(self) -> set[str]:
         """The tool groups the model is given: the chosen ones, as far as its window has room."""
@@ -2136,13 +2210,11 @@ class QueryEngine:
         An Ollama model reads as much as the setting says, up to what it was made for. A server
         of one's own, such as LM Studio, loads a model with a length that is set there.
         """
-        from .providers import is_public, own_service, parse_model
+        from .providers import parse_model
 
-        provider = parse_model(self._spec)[0]
-        if provider == "ollama":
+        if parse_model(self._spec)[0] == "ollama":
             return self._model_maximum() == self.context_window()
-        own = own_service(self.config or {}) if provider == "openai" else ""
-        return not own or is_public(own)
+        return not self.own_server()
 
     def _more_room(self) -> str:
         """What to do about a window that is too small, as the end of a sentence."""
@@ -2162,9 +2234,14 @@ class QueryEngine:
         model and a 200k cloud model moves the threshold with it — mid-session,
         since `/model` changes `active_model_spec` and this is read per request.
         """
+        from .providers import is_paid, window_by_hand
+
         window = self.context_window()
         if window <= 0:
             return COMPACT_TOKENS
+        cfg = self.config or {}
+        if is_paid(self._spec, cfg) and not window_by_hand(self._spec, cfg):
+            window = min(window, PAID_WINDOW)
         chosen = int(window * tuning.read(self.config, "compact_at") / 100)
         scale = self._token_scale.get(self._spec, 1.0)
         fixed = estimate_tokens(self.messages[:1]) + self._tool_schema_tokens()
@@ -2183,8 +2260,14 @@ class QueryEngine:
 
     def _warn_if_hopeless(self) -> Iterator[Message]:
         """Say so once when the instructions alone nearly fill the window: every reply would
-        fail or make no sense, for a reason no amount of shortening the chat can fix."""
+        fail or make no sense, for a reason no amount of shortening the chat can fix. And when
+        there is room for no tool at all, where it is only a number in another program."""
         window = self.context_window()
+        if 0 < window < TINY_WINDOW and self.own_server() and self.state.tools_enabled:
+            if (self._spec, window) not in _told_no_tools:
+                _told_no_tools.add((self._spec, window))
+                yield Message("warn", {"text": NO_ROOM_FOR_TOOLS.format(window=window)})
+            return
         scale = self._token_scale.get(self._spec, 1.0)
         fixed = (estimate_tokens(self.messages[:1]) + self._tool_schema_tokens()) * scale
         if window <= 0 or fixed <= window * (1 - CHAT_SHARE) or self._warned_window == window:
@@ -2292,8 +2375,6 @@ class QueryEngine:
         """
         if self._refusals >= MAX_REFUSALS:
             return False
-        from .providers import context_window_for
-
         self._refusals += 1
         # LM Studio and OpenAI's newer API don't say by how much. A good part shorter, then, and
         # shorter again if that wasn't enough.
@@ -2301,10 +2382,7 @@ class QueryEngine:
         guess = sent, int(min(sent, self.context_window() or sent) * 0.7)
         counted, limit = _context_overflow(str(error)) or guess
         self._learn_size(counted)
-        self._refused_window[self._spec] = (
-            limit,
-            context_window_for(self._spec, self.config or {}),
-        )
+        self._refused_window[self._spec] = (limit, self._window_told())
         return True
 
     def _as_the_chat_began(self, what: str, items: dict[str, str], text: str) -> str:
@@ -2427,6 +2505,7 @@ class QueryEngine:
         self._warned_window = 0
         self.learner.restart()
         self._usage = dict(_NO_USAGE)
+        self._bill = dict(_NO_BILL)
 
     def _record_transcript(self, role: str, content: Any, **extra: Any) -> None:
         if not self.state.dry_run:
@@ -2661,6 +2740,7 @@ class QueryEngine:
         # to be a delta against this snapshot. Without it the "tokens ... in"
         # line reported the running total while reading like a per-turn cost.
         self._usage_at_turn_start = dict(self._usage)
+        self._bill_at_turn_start = dict(self._bill)
         self._turn_started = time.monotonic()
         self.executor.waited = 0.0
         self._plan_shown_this_turn = False
@@ -2692,7 +2772,7 @@ class QueryEngine:
                     "text": "",
                     "usage": dict(self._usage),
                     "turn_usage": self.turn_usage(),
-                    "cost": self.cost_report(self.turn_usage()),
+                    "cost": self.cost_report(turn=True),
                     "session_id": self.session_id,
                 },
             )
@@ -2814,8 +2894,7 @@ class QueryEngine:
             self._refusals = 0
             self._learn_size(sum(int(usage.get(k) or 0) for k in _PROMPT_COUNTS))
             self._nudge = ""
-            for key in _NO_USAGE:
-                self._usage[key] += usage.get(key, 0)
+            self._count(usage)
 
             had_fakes, cleaned = _strip_fakes(msg.get("content") or "")
             thinking, cleaned = reasoning.split(cleaned, msg.pop("thinking", None) or "")
@@ -3089,6 +3168,7 @@ class QueryEngine:
                 "ms": final.get("total_duration_ns", 0) // 1_000_000,
                 "cache_read": final.get("cache_read_count", 0),
                 "cache_write": final.get("cache_write_count", 0),
+                "charged": final.get("charged"),
                 "load_ms": final.get("load_duration_ns", 0) // 1_000_000,
                 # Time spent writing, without loading the model and reading the
                 # chat. A 28 tokens/s model used to be shown as "3 tok/s" on its
@@ -3271,6 +3351,7 @@ class QueryEngine:
                     reply = self.client.chat(
                         model=self.model, messages=ask, tools=None, options=options, **extra
                     )
+                self.count_cost(reply.get("usage") or {})
                 result["text"] = reasoning.answer_of(str(reply.get("content") or ""))
             except Exception:
                 if not self.stopping():

@@ -737,10 +737,12 @@ function renderContextPanel(){
     +'<li><span class="ctx-dot" aria-hidden="true"></span><span>Free</span><span class="ctx-num">'+ctxTokens(Math.max(0,d.limit-d.used),d.limit)+'</span></li>';
   const fixed=(+parts.instructions||0)+(+parts.tools||0);
   // Shortening only touches the chat, so when the fixed part is the problem say that instead.
+  // LM Studio and its like load a model with a length that is set there, 4,096 if nobody did.
+  const there=atHome(state.settings.model)&&' in the program that runs it';
   $('#ctxNote').textContent=d.fewer_tools
-    ?'This model reads only '+ctxTokens(d.limit,d.limit)+' tokens at once, so Cagentic gives it fewer tools. '+(d.adjustable?'A longer context length or another model':'Another model')+' brings them back.'
+    ?'This model reads only '+ctxTokens(d.limit,d.limit)+' tokens at once, so Cagentic gives it '+(parts.tools?'fewer':'no')+' tools. '+(there?'To bring them back, load it with a longer context length'+there+', or choose another model.':(d.adjustable?'A longer context length or another model':'Another model')+' brings them back.')
     :fixed>=d.limit*0.5
-    ?'Instructions and tools fill most of this model\u2019s context before you type. '+(d.adjustable?'A longer context or fewer tools':'Turning off tools you don\u2019t need')+' leaves more room for the chat.'
+    ?'Instructions and tools fill most of this model\u2019s context before you type. '+(there?'A longer context length'+there+', or fewer tools,':d.adjustable?'A longer context or fewer tools':'Turning off tools you don\u2019t need')+' leaves more room for the chat.'
     :(d.shorten_at?'At about '+ctxPercent(d.shorten_at,d.limit):'When the chat gets long')+', the model gets a summary of the oldest messages. You still see all of them.';
   $('#ctxLength').hidden=!d.adjustable;
 }
@@ -3308,9 +3310,10 @@ function statsRow(s){
   /* spent is null when the model has no known rate — show nothing rather than implying the
      turn was free. */
   if(s.cost&&s.cost.spent>0) parts.push(fmtCost(s.cost.spent)+(s.cost.saved>=0.005?' (saved '+fmtCost(s.cost.saved)+')':''));
-  const read=(+s.input||0)+(+s.cache_read||0);
+  const read=(+s.input||0)+(+s.cache_read||0)+(+s.cache_write||0);
   if(read) facts.push('Read '+read.toLocaleString(UI_LANG)+' tokens'+(s.cache_read?', '+(+s.cache_read).toLocaleString(UI_LANG)+' of them from the cache':''));
   if(out) facts.push('Wrote '+out.toLocaleString(UI_LANG)+' tokens'+(writing>=.2?' in '+writing.toFixed(1)+' s':''));
+  if(s.cost&&s.cost.helpers>0) facts.push('Helpers cost '+fmtCost(s.cost.helpers)+' of it');
   if(s.load_ms>=1000) facts.push('Loading the model took '+fmtSeconds(s.load_ms));
   if(s.model) facts.push(s.model.replace(/^ollama:/,''));
   if(!parts.length) return null;
@@ -4539,7 +4542,7 @@ function modelParts(spec){
     parts.title=/^claude-/i.test(own)
       // claude-haiku-4-5 is Claude Haiku 4.5, and claude-3-5-sonnet is Claude 3.5 Sonnet.
       ?id.replace(/(\d)-(\d)(?!\d)/g,'$1.$2').split('-').map(w=>w?w[0].toUpperCase()+w.slice(1):w).join(' ')
-      :id.replace(/^(chat)?gpt-/i,(m,chat)=>chat?'ChatGPT-':'GPT-').replace(/^(\S*?\d\w*(?:\.\d+)?)-(.*)$/,(m,head,rest)=>head+' '+rest.replace(/-/g,' '));
+      :id.replace(/^(chat)?gpt-/i,(m,chat)=>chat?'ChatGPT-':'GPT-').replace(/^(\S*?\d\w*(?:\.\d+)?)-(.*)$/,(m,head,rest)=>head+' '+rest.split('-').map(w=>/^(?:mini|nano)$/.test(w)?w:_modelWord(w)).join(' '));
   } else {
     let name=cloud?own:spec.replace(/^ollama:/,''), tag='';
     const big=/^magnitude:hf:([^/]+)\/([^/]+)(?:\/(.*))?$/i.exec(name), found=/^magnitude:local:(.+):[^:]*$/i.exec(name);
@@ -7154,7 +7157,7 @@ function tnPaintStatus(){
     (row.reload?' Your next message loads it again, with the settings you have now.':'');
   const text=st.kind==='none'?'No model is chosen yet.'
     :isBig(spec)?'Magnitude runs this one and manages its memory itself, so the context length and most of Memory and speed don\u2019t apply to it.'
-    :st.kind==='cloud'?(atHome(spec)?'This one runs at '+providerName(spec)+', which has settings of its own.':'This is a cloud model.')+' Only temperature, steps and how the chat is shortened affect it.'
+    :st.kind==='cloud'?(atHome(spec)?'This one runs at '+providerName(spec)+', which has settings of its own.':'This is a cloud model.')+' Only thinking, steps, how the chat is shortened and, if it takes one, temperature affect it.'
     :appGone()?'Cagentic isn\u2019t responding, so how it is loaded isn\u2019t known.'
     :!mem.known?(mem.ollama==='slow'?'Ollama isn\u2019t answering right now, so how it is loaded isn\u2019t known.':'Checking how it is loaded\u2026')
     :st.kind==='loaded'?loaded()

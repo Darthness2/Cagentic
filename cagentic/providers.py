@@ -14,12 +14,14 @@ import os
 import re
 import threading
 import time
-from typing import Any, Callable, NamedTuple
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, NamedTuple
 from urllib.parse import urlparse
 
 import requests
 
 from . import config as _config
+from . import hang_up
 from .model_memory import Latest
 
 _log = logging.getLogger(__name__)
@@ -76,16 +78,25 @@ def parse_model(model_str: str) -> tuple[str, str]:
 # EVERY provider, so a 200k Claude model was told it had 8k and compacted away
 # context it never needed to lose, while the compaction threshold itself was a
 # flat 32000 that an 8k local model could never reach before overflowing.
+#
+# A service that says how much its models read at once is believed first (`_window_in`). OpenAI
+# doesn't. As documented on 26 December 2026.
 _CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
-    # Anthropic
-    ("claude-opus-4", 200_000),
-    ("claude-sonnet-4", 200_000),
-    ("claude-haiku-4", 200_000),
-    ("claude-3-5", 200_000),
-    ("claude-3-7", 200_000),
+    # Anthropic: a million since 4.6, and for whatever comes next.
+    ("claude", 1_000_000),
     ("claude-3", 200_000),
-    ("claude", 200_000),
+    ("claude-opus-4-5", 200_000),
+    ("claude-sonnet-4-5", 200_000),
+    ("claude-haiku-4", 200_000),
     # OpenAI
+    ("gpt-6", 1_050_000),
+    ("gpt-5", 400_000),
+    ("gpt-5.4", 1_050_000),
+    ("gpt-5.4-mini", 400_000),
+    ("gpt-5.4-nano", 400_000),
+    ("gpt-5.5", 1_050_000),
+    ("gpt-5.6", 1_050_000),
+    ("chat-latest", 400_000),
     ("gpt-4.1", 1_047_576),
     ("gpt-4o", 128_000),
     ("gpt-4-turbo", 128_000),
@@ -98,27 +109,21 @@ _CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
 
 # Used when a cloud model isn't in the table — better to assume a modern
 # window than to inherit Ollama's 8k and silently over-compact.
-_PROVIDER_FALLBACK_WINDOW = {"anthropic": 200_000, "openai": 128_000}
+_PROVIDER_FALLBACK_WINDOW = {"anthropic": 1_000_000, "openai": 128_000}
 
 
 def context_window_for(model_spec: str, cfg: dict, default: int = 8192) -> int:
     """Input context window, in tokens, for a 'provider:model' spec.
 
-    Resolution order: explicit per-model config override → known-model table →
-    provider fallback → for Ollama tags, `ollama.num_ctx` (the only place the
-    number is genuinely a local runtime setting rather than a model property).
+    Resolution order: explicit per-model config override → what its service lists →
+    known-model table → provider fallback → for Ollama tags, `ollama.num_ctx` (the only place
+    the number is genuinely a local runtime setting rather than a model property).
     """
     if not isinstance(model_spec, str) or not model_spec.strip():
         return default
 
-    override = _config.get_model_capability(cfg, model_spec, "context_window")
-    try:
-        if override is not None and not isinstance(override, bool):
-            value = int(override)
-            if value > 0:
-                return value
-    except (TypeError, ValueError):
-        _log.warning("ignoring invalid context_window override for %s: %r", model_spec, override)
+    if by_hand := window_by_hand(model_spec, cfg):
+        return by_hand
 
     provider, name = parse_model(model_spec)
 
@@ -138,6 +143,8 @@ def context_window_for(model_spec: str, cfg: dict, default: int = 8192) -> int:
 
         return known_context(name)
 
+    if listed := cloud_status(cfg, provider).windows.get(name):
+        return listed
     lowered = name.lower()
     best: tuple[int, int] | None = None  # (prefix length, window)
     for prefix, window in _CONTEXT_WINDOWS:
@@ -148,31 +155,96 @@ def context_window_for(model_spec: str, cfg: dict, default: int = 8192) -> int:
     return _PROVIDER_FALLBACK_WINDOW.get(provider, default)
 
 
-# Price per MILLION tokens as (input, output), longest matching prefix wins —
-# same resolution shape as _CONTEXT_WINDOWS above.
-#
-# Anthropic rates are transcribed from Anthropic's published model table
-# (checked 2026-08-13). Deliberately NOT filled in from memory for other cloud
-# providers: a confidently wrong price is worse than no price, so an unlisted
-# model reports its token counts with no dollar figure and points the user at
-# the config override. Add rates with:
-#     /set pricing.openai:gpt-4o 2.50,10.00
-_PRICES: tuple[tuple[str, float, float], ...] = (
-    ("claude-fable-5", 10.00, 50.00),
-    ("claude-mythos-5", 10.00, 50.00),
-    ("claude-opus-5", 5.00, 25.00),
-    ("claude-opus-4", 5.00, 25.00),
-    ("claude-sonnet-5", 3.00, 15.00),
-    ("claude-sonnet-4", 3.00, 15.00),
-    ("claude-haiku-4", 1.00, 5.00),
-)
+def window_by_hand(model_spec: str, cfg: dict) -> int:
+    """How much this model is to read as somebody wrote it in the settings, 0 when nobody did."""
+    override = _config.get_model_capability(cfg, model_spec, "context_window")
+    try:
+        if override is not None and not isinstance(override, bool):
+            return max(0, int(override))
+    except (TypeError, ValueError):
+        _log.warning("ignoring invalid context_window override for %s: %r", model_spec, override)
+    return 0
 
-# Anthropic's cache economics: a read bills at ~10% of the base input rate, and
-# a write at 1.25x for the 5-minute TTL. Cagentic's cache_control blocks use the
-# default (5-minute) TTL — see anthropic_client._build_body — so 1.25 is the
-# right multiplier here; a 1h TTL would be 2.0.
+
+class _Price(NamedTuple):
+    """USD per million tokens."""
+
+    input: float
+    output: float
+    cached: float  # what is read once more from the service's cache
+    # A request longer than this costs more, all of it: how many times as much, read and written.
+    long: int = 0
+    long_input: float = 1.0
+    long_output: float = 1.0
+
+
+# What is read from the cache costs a tenth of the input rate, unless the table says otherwise. A
+# write is 1.25x for the 5-minute TTL. Cagentic's cache_control blocks use the default (5-minute)
+# TTL — see anthropic_client._build_body — so 1.25 is the right multiplier here; a 1h TTL would be
+# 2.0. OpenAI's models since GPT-5.6 cost the same for one, and the earlier ones report none.
 CACHE_READ_RATE = 0.10
 CACHE_WRITE_RATE = 1.25
+
+_LONG_AT_OPENAI = (272_000, 2.0, 1.5)
+
+# From the two services' price lists, on 26 December 2026. By the whole name, never by how it
+# begins: Opus 5.6 was priced like Opus 5, a quarter too high, and the next one would be, too. A
+# confidently wrong price is worse than no price, so a model that isn't here reports its token
+# counts with no dollar figure and points the user at the config override. Add rates with:
+#     /set models.openai:gpt-4o.pricing 2.50,10.00
+_PRICES: dict[str, _Price] = {
+    "claude-fable-5-2": _Price(8.00, 40.00, 0.20),
+    "claude-mythos-5-2": _Price(8.00, 40.00, 0.20),
+    "claude-fable-5-1": _Price(10.00, 50.00, 0.25),
+    "claude-mythos-5-1": _Price(10.00, 50.00, 0.25),
+    "claude-fable-5": _Price(10.00, 50.00, 1.00),
+    "claude-mythos-5": _Price(10.00, 50.00, 1.00),
+    "claude-opus-5-6": _Price(4.00, 20.00, 0.20),
+    "claude-opus-5-5": _Price(4.00, 20.00, 0.20),
+    "claude-opus-5": _Price(5.00, 25.00, 0.50),
+    "claude-opus-4-8": _Price(5.00, 25.00, 0.50),
+    "claude-opus-4-7": _Price(5.00, 25.00, 0.50),
+    "claude-opus-4-6": _Price(5.00, 25.00, 0.50),
+    "claude-opus-4-5": _Price(5.00, 25.00, 0.50),
+    "claude-sonnet-5-6": _Price(2.00, 10.00, 0.10),
+    "claude-sonnet-5-5": _Price(2.00, 10.00, 0.10),
+    "claude-sonnet-5": _Price(2.00, 10.00, 0.20),
+    "claude-sonnet-4-6": _Price(3.00, 15.00, 0.30),
+    "claude-haiku-5-5": _Price(0.10, 0.50, 0.01, 100_000, 5.0, 5.0),
+    "claude-haiku-4-5": _Price(1.00, 5.00, 0.10),
+    "gpt-6.3-astra": _Price(8.00, 40.00, 0.40, *_LONG_AT_OPENAI),
+    "gpt-6.2-astra": _Price(8.00, 40.00, 0.40, *_LONG_AT_OPENAI),
+    "gpt-6-astra": _Price(10.00, 50.00, 1.00, *_LONG_AT_OPENAI),
+    "gpt-6.2-sol": _Price(2.00, 10.00, 0.10, *_LONG_AT_OPENAI),
+    "gpt-6.1-sol": _Price(2.00, 10.00, 0.10, *_LONG_AT_OPENAI),
+    "gpt-6-sol": _Price(2.00, 10.00, 0.20, *_LONG_AT_OPENAI),
+    "gpt-6.1-terra": _Price(1.00, 5.00, 0.05, *_LONG_AT_OPENAI),
+    "gpt-6-luna": _Price(0.10, 0.50, 0.01, *_LONG_AT_OPENAI),
+    "gpt-5.6": _Price(5.00, 30.00, 0.50, *_LONG_AT_OPENAI),
+    "gpt-5.6-sol": _Price(5.00, 30.00, 0.50, *_LONG_AT_OPENAI),
+    "gpt-5.6-terra": _Price(2.00, 12.00, 0.20, *_LONG_AT_OPENAI),
+    "gpt-5.6-luna": _Price(0.20, 1.20, 0.02, *_LONG_AT_OPENAI),
+    "gpt-5.5": _Price(5.00, 30.00, 0.50, *_LONG_AT_OPENAI),
+    "gpt-5.4": _Price(2.50, 15.00, 0.25, *_LONG_AT_OPENAI),
+    "gpt-5.4-mini": _Price(0.75, 4.50, 0.075),
+    "gpt-5.4-nano": _Price(0.20, 1.25, 0.02),
+    "gpt-5.2": _Price(1.75, 14.00, 0.175),
+    "gpt-5.1": _Price(1.25, 10.00, 0.125),
+    "chat-latest": _Price(5.00, 30.00, 0.50),
+    "gpt-4.1": _Price(2.00, 8.00, 0.50),
+    "gpt-4.1-mini": _Price(0.40, 1.60, 0.10),
+    "gpt-4o": _Price(2.50, 10.00, 1.25),
+    "gpt-4o-mini": _Price(0.15, 0.60, 0.075),
+}
+# "claude-haiku-4-5-20251001", "gpt-5.4-2026-03-05": the same model at the same price.
+_SNAPSHOT = re.compile(r"-(?:\d{8}|\d{4}-\d\d-\d\d)$")
+
+
+def is_paid(model_spec: str, cfg: dict) -> bool:
+    """Whether each message to this model costs money, by its length."""
+    provider = parse_model(model_spec)[0]
+    own = own_service(cfg) if provider == "openai" else ""
+    return provider in CLOUD and (not own or is_public(own))
 
 
 def price_for(model_spec: str, cfg: dict) -> tuple[float, float] | None:
@@ -181,6 +253,11 @@ def price_for(model_spec: str, cfg: dict) -> tuple[float, float] | None:
     Ollama and Magnitude are local and therefore free — an explicit (0, 0) rather than None,
     so `/cost` can say "$0.00" instead of "unknown" for a local model.
     """
+    price = _price(model_spec, cfg)
+    return None if price is None else (price.input, price.output)
+
+
+def _price(model_spec: str, cfg: dict) -> _Price | None:
     if not isinstance(model_spec, str) or not model_spec.strip():
         return None
 
@@ -196,56 +273,77 @@ def price_for(model_spec: str, cfg: dict) -> tuple[float, float] | None:
             _log.warning("ignoring invalid pricing override for %s: %r", model_spec, override)
         else:
             if rates[0] >= 0 and rates[1] >= 0:
-                return rates
+                return _Price(*rates, rates[0] * CACHE_READ_RATE)
             _log.warning("ignoring negative pricing override for %s: %r", model_spec, override)
     elif override is not None:
         _log.warning("ignoring malformed pricing override for %s: %r", model_spec, override)
 
     provider, name = parse_model(model_spec)
-    if provider in ("ollama", "magnitude"):
-        return (0.0, 0.0)
+    if provider in ("ollama", "magnitude") or not is_paid(model_spec, cfg):
+        return _Price(0.0, 0.0, 0.0)
+    if provider == "openai" and own_service(cfg):
+        return None  # another service, which has prices of its own
+    return _PRICES.get(_SNAPSHOT.sub("", name.lower()))
 
-    lowered = name.lower()
-    best: tuple[int, float, float] | None = None
-    for prefix, inp, out in _PRICES:
-        if lowered.startswith(prefix) and (best is None or len(prefix) > best[0]):
-            best = (len(prefix), inp, out)
-    return (best[1], best[2]) if best else None
+
+def ask_briefly(
+    client: Any,
+    model: str,
+    prompt: str,
+    *,
+    limit: int = 0,
+    count: Callable[[dict], None] | None = None,
+) -> str:
+    """Something short for the app itself, such as a chat's name, without paying for thoughts about
+    it. *limit* is for the engines on this computer, which have a way of their own: with a cloud
+    model what little it does think would count towards it. *count* hears what that used."""
+    if hasattr(client, "short_answer"):
+        longest = {"limit": limit} if limit else {}
+        return str(client.short_answer(model, prompt, **longest) or "")
+    ask = [{"role": "user", "content": prompt}]
+    options = {"temperature": 0.2, "effort": "low", "think": False}
+    reply = client.chat(model, ask, options=options) or {}
+    if count is not None:
+        count(reply.get("usage") or {})
+    return str(reply.get("content") or "")
 
 
 def estimate_cost(usage: dict, model_spec: str, cfg: dict) -> float | None:
-    """USD for one usage record, or None when the model has no known rate.
+    """USD for one request, or None when the model has no known rate.
 
     `input` from the providers is the *uncached* remainder, so cached tokens are
     billed separately rather than double-counted — that separation is the whole
     point of the Phase-1a caching work being measurable.
+
+    A service that says what it charged is believed: OpenRouter does, in dollars.
     """
-    rate = price_for(model_spec, cfg)
-    if rate is None:
-        return None
-    inp, out = rate
-    per_token = 1_000_000.0
-    return (
-        int(usage.get("input", 0) or 0) * inp
-        + int(usage.get("output", 0) or 0) * out
-        + int(usage.get("cache_read", 0) or 0) * inp * CACHE_READ_RATE
-        + int(usage.get("cache_write", 0) or 0) * inp * CACHE_WRITE_RATE
-    ) / per_token
+    charged = usage.get("charged")
+    if isinstance(charged, (int, float)) and not isinstance(charged, bool):
+        return float(charged)
+    return _cost(usage, _price(model_spec, cfg), cached=True)
 
 
 def cost_without_cache(usage: dict, model_spec: str, cfg: dict) -> float | None:
-    """What the same turn would have cost with no prompt caching — the
+    """What the same request would have cost with no prompt caching — the
     counterfactual that makes the caching saving a number rather than a claim."""
-    rate = price_for(model_spec, cfg)
-    if rate is None:
+    return _cost(usage, _price(model_spec, cfg), cached=False)
+
+
+def _cost(usage: dict, price: _Price | None, *, cached: bool) -> float | None:
+    if price is None:
         return None
-    inp, out = rate
-    uncached = (
-        int(usage.get("input", 0) or 0)
-        + int(usage.get("cache_read", 0) or 0)
-        + int(usage.get("cache_write", 0) or 0)
+    new, again, kept, written = (
+        int(usage.get(key, 0) or 0) for key in ("input", "cache_read", "cache_write", "output")
     )
-    return (uncached * inp + int(usage.get("output", 0) or 0) * out) / 1_000_000.0
+    dear = bool(price.long) and new + again + kept > price.long
+    if cached:
+        read = new * price.input + again * price.cached + kept * price.input * CACHE_WRITE_RATE
+    else:
+        read = (new + again + kept) * price.input
+    return (
+        read * (price.long_input if dear else 1.0)
+        + written * price.output * (price.long_output if dear else 1.0)
+    ) / 1_000_000.0
 
 
 def abilities(model_spec: str, cfg: dict, *, ask: bool = True) -> list[str] | None:
@@ -498,8 +596,8 @@ def sent_to(model_spec: str) -> str:
 # those that only its Responses API answers with (under these names; a service that passes them on
 # as "openai/gpt-5-codex" has a way of its own).
 _NOT_FOR_CHAT = re.compile(
-    r"embed|rerank|whisper|\btts\b|transcribe|realtime|gpt-(?:[\w.]+-)?(?:audio|image)|dall-e|^sora"
-    r"|moderation|^(?:babbage|davinci)-|^gpt-3\.5-turbo-instruct|^chatgpt-image"
+    r"embed|rerank|whisper|\btts\b|transcribe|realtime|gpt-(?:[\w.]+-)?(?:audio|image|live)|dall-e"
+    r"|^sora|moderation|^(?:babbage|davinci)-|^gpt-3\.5-turbo-instruct|^chatgpt-image"
     r"|^(?:o\d|gpt-\d[\d.]*)-pro\b|^gpt-\d[\d.]*-codex|^codex-|^o\d[\w-]*-deep-research|^computer-use",
     re.IGNORECASE,
 )
@@ -510,6 +608,9 @@ _DATED = re.compile(r"-(?:\d{4}-\d\d-\d\d|\d{4})$")
 # The providers that need a key, with their name and the variable that can hold one.
 CLOUD = {"openai": ("OpenAI", "OPENAI_API_KEY"), "anthropic": ("Anthropic", "ANTHROPIC_API_KEY")}
 OPENAI_URL = "https://api.openai.com/v1"
+# The settings that say who is asked, and with which key: `save_cloud` writes them, never one
+# without the other.
+ACCESS = ("providers.openai.base_url", "providers.openai.api_key", "providers.anthropic.api_key")
 
 
 class Cloud(NamedTuple):
@@ -522,6 +623,7 @@ class Cloud(NamedTuple):
     field: str = ""  # which box in Settings that is about: "key", "address" or neither
     models: tuple[str, ...] = ()  # what the provider listed itself, as far as one can chat with it
     address: str = ""  # where the list really was, when "/v1" was left out
+    windows: Mapping[str, int] = MappingProxyType({})  # how much a model reads, where it says so
 
 
 # By provider, key and address, so that what one key came to is never said of another.
@@ -571,6 +673,109 @@ def _given_for(cfg: dict, key: str) -> str:
 
 def _mark_of(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()[:8]
+
+
+class WrongKeyError(ValueError):
+    """What was pasted can't be the key it was pasted as. *goes_to* is the provider whose key it
+    is, where that can be told."""
+
+    def __init__(self, problem: str, goes_to: str = "") -> None:
+        super().__init__(problem)
+        self.goes_to = goes_to
+
+
+_KEY_WRAPPER = re.compile(
+    r"^(?:export\s+|setx?\s+|\$env:)?[A-Z][A-Z0-9_]*(?:KEY|TOKEN)(?:\s*[=:]\s*|\s+)(?=[^=\s])"
+    r"|^(?:Authorization:\s*)?Bearer\s+|^x-api-key:\s*",
+)
+
+
+def pasted_key(text: str) -> str:
+    """The key itself, out of what people paste.
+
+    A line of a .env file, quotes from a chat or an invisible character from a web page were
+    stored along with the key, and all the person got was a provider that refused it.
+    """
+    seen = "".join(ch for ch in text if ch not in "\u200b\u200c\u200d\u2060\ufeff").strip()
+    return _KEY_WRAPPER.sub("", seen, count=1).strip(" \t\r\n;,\"'`\u201c\u201d\u2018\u2019")
+
+
+def looks_like_a_key(key: str) -> bool:
+    return len(key) <= 512 and key.isascii() and not any(ch.isspace() for ch in key)
+
+
+# Whose key it is, by how it begins, and where that company's models answer.
+_KEYS_OF = (
+    ("sk-ant-", "Anthropic", ""),
+    ("sk-proj-", "OpenAI", OPENAI_URL),
+    ("sk-or-", "OpenRouter", "https://openrouter.ai/api/v1"),
+    ("gsk_", "Groq", "https://api.groq.com/openai/v1"),
+    ("hf_", "Hugging Face", "https://router.huggingface.co/v1"),
+)
+
+
+def new_key(
+    cfg: dict, provider: str, pasted: str, address: str | None = None
+) -> dict[str, str | None]:
+    """What `save_cloud` is to save for a key as somebody pasted it. *address* is a new one that
+    is saved with it. Raises WrongKeyError when the key can't be *provider*'s: finding out by
+    asking would hand the key of one company to another.
+
+    The address comes along for a service that can be told by its key. Pasted in the only place
+    there is for it, a key from OpenRouter went to OpenAI, which said to copy it again (Dec 2026).
+    """
+    key = pasted_key(pasted)
+    if not key:
+        return {f"{provider}.api_key": None}
+    if not looks_like_a_key(key):
+        raise WrongKeyError(
+            "That doesn't look like an API key. Copy it again and paste only the key."
+        )
+    _, whose, home = next((one for one in _KEYS_OF if key.startswith(one[0])), ("", "", ""))
+    if provider == "anthropic":
+        if whose and whose != "Anthropic":
+            raise WrongKeyError(f"This is a key from {whose}.", "openai")
+        if key.startswith("sk-") and not whose:
+            raise WrongKeyError(
+                "Anthropic's keys begin with sk-ant-, so this one is from another service."
+            )
+        return {"anthropic.api_key": key}
+    there = address or own_service(cfg) or OPENAI_URL
+    if there not in [url for _, _, url in _KEYS_OF]:
+        return {"openai.api_key": key}  # a service in between can take the keys of others
+    if whose == "Anthropic":
+        raise WrongKeyError("This is a key from Anthropic.", "anthropic")
+    moves = {"openai.base_url": home} if home and address is None and there != home else {}
+    return {**moves, "openai.api_key": key}
+
+
+def cloud_address(typed: str) -> str:
+    """The address of OpenAI, or of a service that speaks its language, from what somebody typed.
+
+    Raises ValueError for one nothing can connect to, with a sentence about it. A page of the
+    service, copied from its documentation (".../v1/chat/completions"), stands for the service.
+    """
+    text = typed.strip().strip("\"'").strip()
+    if not text:
+        return OPENAI_URL
+    try:
+        if "://" not in text:
+            text = f"{'https' if is_public(f'https://{text}') else 'http'}://{text}"
+        parts = urlparse(text)
+        _ = parts.port  # which raises for one above 65535
+        usable = parts.scheme in ("http", "https") and parts.hostname and not re.search(r"\s", text)
+    except ValueError:
+        usable = False
+    if not usable or not parts.hostname:
+        raise ValueError(f"That address can't be used. It should look like {OPENAI_URL}")
+    path = re.sub(
+        r"/(?:chat/completions|completions|responses|models|embeddings)$",
+        "",
+        parts.path.rstrip("/"),
+    )
+    if parts.hostname.endswith("openai.com"):  # whose key must never travel unencrypted
+        return f"https://{parts.netloc}{path or '/v1'}"
+    return f"{parts.scheme}://{parts.netloc}{path}"
 
 
 def save_cloud(cfg: dict, new: dict[str, str | None]) -> None:
@@ -654,7 +859,7 @@ def check_cloud(cfg: dict, provider: str) -> Cloud:
         # Without credit the list still comes. Only an answer to a message shows that there is some.
         found = _no_credit(_service(client, provider), found.models)
     elif found.status == "unreachable":
-        found = found._replace(models=known.models)
+        found = found._replace(models=known.models, windows=known.windows)
     _CLOUDS[mark] = found
     if found.address:
         _CLOUDS[(provider, mark[1], found.address)] = found._replace(address="")
@@ -677,7 +882,7 @@ def _ask_cloud(client: Any, provider: str, base: str) -> Cloud:
             base = f"{base}/v1"
     if found.status == "works" and is_public(base) and base != OPENAI_URL:
         try:
-            anybody = requests.get(f"{base}/models", timeout=(5.0, 10.0)).ok
+            anybody = hang_up.get(f"{base}/models", timeout=(5.0, 10.0)).ok
         except requests.RequestException:
             anybody = False
         if anybody:
@@ -722,9 +927,10 @@ def _read_list(client: Any, service: str, provider: str, base: str, more: str = 
         listed = r.json() if r.ok else None
         if isinstance(listed, dict):  # a few services send the bare list
             listed = listed["data"]
-        names = [str(m["id"]) for m in listed or [] if isinstance(m, dict) and m.get("id")]
+        rows = [m for m in listed or [] if isinstance(m, dict) and m.get("id")]
     except (ValueError, KeyError, TypeError):
-        listed, names = None, []
+        listed, rows = None, []
+    names = [str(m["id"]) for m in rows]
     if not isinstance(listed, list):
         return Cloud("unsuitable", *_wrong_address(service))
     if provider == "openai":
@@ -734,7 +940,27 @@ def _read_list(client: Any, service: str, provider: str, base: str, more: str = 
     able = tuple(f"{provider}:{name}" for name in names if not _NOT_FOR_CHAT.search(name))
     if not able:
         return Cloud("unsuitable", f"{service} lists no model that can chat.", "address")
-    return Cloud("works", models=able)
+    windows = {str(m["id"]): window for m in rows if (window := _window_in(m))}
+    return Cloud("works", models=able, windows=windows)
+
+
+# How a list of models says how much one reads at once: Anthropic; OpenRouter and Together; Groq;
+# Mistral; vLLM.
+_WINDOW_FIELDS = (
+    "max_input_tokens",
+    "context_length",
+    "context_window",
+    "max_context_length",
+    "max_model_len",
+)
+
+
+def _window_in(listed: dict) -> int:
+    for field in _WINDOW_FIELDS:
+        window = listed.get(field)
+        if isinstance(window, int) and window > 0:
+            return window
+    return 0
 
 
 def _service(client: Any, provider: str) -> str:
@@ -752,9 +978,12 @@ def _refused(service: str, provider: str, key: str) -> Cloud:
             "this computer, so it has to be changed there.",
             "key",
         )
+    # Many services have theirs begin like OpenAI's, or like nobody's.
+    other = " If it is from another service, that one's address has to be saved, too."
     return Cloud(
         "refused",
-        f"{service} refused this key. Copy it again, all of it, or make a new one there.",
+        f"{service} refused this key. Copy it again, all of it, or make a new one there."
+        + (other if service == "OpenAI" else ""),
         "key",
     )
 

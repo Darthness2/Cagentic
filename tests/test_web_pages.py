@@ -23,8 +23,9 @@ from types import SimpleNamespace
 
 import pytest
 import requests
+from requests.adapters import HTTPAdapter
 
-from cagentic import hang_up, web, web_text
+from cagentic import hang_up, model_hub, providers, updater, web, web_text
 from cagentic.tools import ToolContext, t_web_fetch
 
 PROSE = (
@@ -606,3 +607,37 @@ def test_a_certificate_that_the_computer_trusts_is_trusted(tmp_path: Path, monke
         assert hang_up.trusted().verify_mode.name == "CERT_REQUIRED"
     finally:
         hang_up.trusted.cache_clear()
+
+
+def test_updates_and_the_model_search_trust_what_the_computer_trusts(tmp_path: Path, monkeypatch):
+    """The same schools and antivirus programs: cloud models and pages got through by then, but
+    no model was ever found and no update came."""
+    used = {}
+
+    def answer(adapter, request, **_kw):
+        used[request.url.partition("?")[0]] = adapter.poolmanager.connection_pool_kw
+        told = requests.Response()
+        told.status_code, told.url, told.request = 200, request.url, request
+        told.raw = io.BytesIO(b'{"data": [{"id": "llama-4"}]}')
+        return told
+
+    monkeypatch.setattr(HTTPAdapter, "send", answer)
+    monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
+    release = f"{updater.RELEASE_DOWNLOAD_PREFIX}v9/Cagentic-Setup-9.exe"
+    with pytest.raises(updater.UpdateError):
+        updater.check(key=b"")
+    with pytest.raises(updater.UpdateError):
+        updater.download(updater.Update("9", release, "", 99, ""), lambda *_: None)
+    model_hub._hf_get("/models/a/b-GGUF")
+    model_hub._file_head("a/b-GGUF", "b.gguf")
+    # Whether a service gives its list to anybody: it looked as if the key had been checked.
+    office = {"providers": {"openai": {"base_url": "https://ai.office.test/v1", "api_key": "k"}}}
+    assert providers.check_cloud(office, "openai").status == "listed"
+    assert set(used) == {
+        updater.MANIFEST_URL,
+        release,
+        f"{model_hub.HF_API}/models/a/b-GGUF",
+        "https://huggingface.co/a/b-GGUF/resolve/main/b.gguf",
+        "https://ai.office.test/v1/models",
+    }
+    assert all(pool.get("ssl_context") is hang_up.trusted() for pool in used.values())

@@ -449,7 +449,7 @@
               <label class="toggle"><input id="setMemory" type="checkbox" data-setting="memory_enabled" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setMemoryLearn">Learn from chats</label><small>When you have been away for a while, Cagentic notes useful facts from your chats, and the steps of a job that went well so it can repeat them. Both are listed below.</small></div>
+              <div class="st-label"><label for="setMemoryLearn">Learn from chats</label><small>When you have been away for a while, Cagentic notes useful facts from your chats, and the steps of a job that went well so it can repeat them. Both are listed below. After a chat with a cloud model that is one more request, which costs a little.</small></div>
               <label class="toggle"><input id="setMemoryLearn" type="checkbox" data-setting="memory_learn" /><span></span></label>
             </div>
           </div>
@@ -527,7 +527,7 @@
                   <input id="setOpenaiBase" class="st-input mono" type="text" spellcheck="false" autocomplete="off" placeholder="https://api.openai.com/v1" />
                   <button class="st-btn" type="button" data-act="save-base">Save</button>
                 </div>
-                <small class="st-provider-note"><a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">Get a key from OpenAI</a>. It is paid by use, apart from a ChatGPT subscription. LM Studio and other programs of your own work here too, by their address alone (<code>http://localhost:1234/v1</code>), and services such as Hugging Face's router (<code>https://router.huggingface.co/v1</code>) with their own key.</small>
+                <small class="st-provider-note"><a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">Get a key from OpenAI</a>. It is paid by use, apart from a ChatGPT subscription. LM Studio and other programs of your own work here too, by their address alone (<code>http://localhost:1234/v1</code>), and OpenRouter, Groq and Hugging Face by their key alone. Other services need both.</small>
               </div>
             </div>
             <div class="st-provider" data-provider="anthropic">
@@ -575,7 +575,7 @@
               <select id="tn-keep_alive" class="st-select short" data-tune="keep_alive"><option value="0">Unload right away</option><option value="5m">5 minutes</option><option value="30m">30 minutes</option><option value="1h">1 hour</option><option value="4h">4 hours</option><option value="-1">Until Ollama quits</option></select>
             </div>
           </div>
-          <p class="st-note">These apply to every model that runs with Ollama. A new context length loads the model again with your next message, so that reply starts later.</p>
+          <p class="st-note">Thinking and temperature also reach cloud models that take them. The other two are for models that run with Ollama: a new context length loads the model again with your next message, so that reply starts later.</p>
           <!-- What few people need, closed until asked for: 25 rows were too many to find four in. -->
           <details class="st-fold" id="tnMore">
             <summary><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg>Advanced<span class="st-fold-note" id="tnChanged"></span></summary>
@@ -584,7 +584,7 @@
               <div class="st-section-head"><h4>Long chats</h4></div>
               <div class="st-group">
                 <div class="st-row">
-                  <div class="st-label"><label for="tn-compact_at">Shorten older messages at</label><small>How full the context gets before the model gets a summary of the oldest messages. You still see all of them. Also applies to cloud models.</small></div>
+                  <div class="st-label"><label for="tn-compact_at">Shorten older messages at</label><small>How full the context gets before the model gets a summary of the oldest messages. You still see all of them. Cloud models count as reading 250,000 tokens at most, because each message is paid for by its length.</small></div>
                   <div class="st-range"><input id="tn-compact_at" type="range" min="20" max="95" step="5" data-tune="compact_at" /><output id="tnCompactVal" for="tn-compact_at">60%</output></div>
                 </div>
                 <div class="st-row">

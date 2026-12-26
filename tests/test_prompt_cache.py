@@ -10,7 +10,11 @@ regression that nothing else in the suite would catch.
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
+from cloud_services import CloudServices, say
+
+from cagentic import anthropic_client
 from cagentic.anthropic_client import _MAX_CACHE_BREAKPOINTS, AnthropicClient
 
 
@@ -156,18 +160,14 @@ class TestCacheBreakpoints(unittest.TestCase):
 
 
 class TestCacheUsageReporting(unittest.TestCase):
-    def test_parse_response_surfaces_cache_tokens(self) -> None:
-        msg = AnthropicClient._parse_response(
-            {
-                "content": [{"type": "text", "text": "hi"}],
-                "usage": {
-                    "input_tokens": 10,
-                    "output_tokens": 5,
-                    "cache_read_input_tokens": 4000,
-                    "cache_creation_input_tokens": 0,
-                },
-            }
-        )
+    def test_an_answer_in_one_piece_says_what_came_from_the_cache(self) -> None:
+        with CloudServices() as cloud:
+            cloud.otherwise = lambda _body: [say("hi")]
+            cloud.usage = {"input": 10, "output": 5, "read": 4000, "written": 0}
+            with mock.patch.object(anthropic_client, "_API_URL", ""):
+                msg = cloud.anthropic().chat(
+                    "claude-sonnet-4-6", [{"role": "user", "content": "hello"}]
+                )
         self.assertEqual(msg["usage"]["cache_read"], 4000)
         self.assertEqual(msg["usage"]["cache_write"], 0)
         self.assertEqual(msg["usage"]["input"], 10)

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import click
 import pytest
 
-from cagentic import cli, command_utils, github, notes
+from cagentic import cli, command_utils, config, github, notes, providers
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.browser import BrowserBridge
@@ -870,6 +870,7 @@ def test_login_uses_hidden_prompt_and_rejects_inline_secrets(tmp_path, monkeypat
     monkeypatch.setattr(cli.config, "save", lambda data: saved.append(dict(data)))
     monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/login openai", "/quit"))
     monkeypatch.setattr("getpass.getpass", lambda _prompt: "sk-hidden")
+    monkeypatch.setattr(providers, "_ask_cloud", lambda *_a: providers.Cloud("works"))
     assert cli.repl(agent, cfg) == 0
     assert cfg["providers"]["openai"]["api_key"] == "sk-hidden"
     assert saved
@@ -882,6 +883,98 @@ def test_login_uses_hidden_prompt_and_rejects_inline_secrets(tmp_path, monkeypat
     )
     assert cli.repl(agent, cfg) == 0
     assert not saved
+
+
+@pytest.fixture
+def keys(tmp_path, monkeypatch):
+    """What `/login` and `/set` do with something pasted: (what was said, who was asked with which
+    key, what is saved). The services take any key that ends in "good"."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    agent, cfg = _agent(tmp_path, monkeypatch), {}
+    asked, said = [], []
+
+    def answer(client, provider, base):
+        asked.append((base, client.api_key))
+        if client.api_key.endswith("good") or "localhost" in base:
+            return providers.Cloud("works", models=(f"{provider}:one", f"{provider}:two"))
+        return providers._refused(providers._service(client, provider), provider, client.api_key)
+
+    monkeypatch.setattr(providers, "_ask_cloud", answer)
+    for tone in ("info", "warn", "meta"):
+        monkeypatch.setattr(cli.ui, tone, lambda text, **_kw: said.append(str(text)))
+
+    def type_(command: str, pasted: str = "") -> str:
+        asked.clear(), said.clear()
+        monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt(command, "/quit"))
+        monkeypatch.setattr("getpass.getpass", lambda _prompt: pasted)
+        assert cli.repl(agent, cfg) == 0
+        return "\n".join(said)
+
+    return type_, asked, cfg, agent
+
+
+def test_the_terminal_reads_a_pasted_key_as_the_app_does(keys):
+    # It saved the whole line, said "saved", and the first message failed.
+    type_, asked, cfg, _agent = keys
+    assert "OpenAI is connected, with 2 models" in type_(
+        "/login openai", 'export OPENAI_API_KEY="sk-good"'
+    )
+    assert config.get_value(cfg, "providers.openai.api_key") == "sk-good"
+    assert asked == [("https://api.openai.com/v1", "sk-good")]
+    assert "paste only the key" in type_("/login openai", "my key is sk-good")
+    assert config.get_value(cfg, "providers.openai.api_key") == "sk-good"
+    assert "refused this key" in type_("/login anthropic", "sk-ant-mistyped")
+    assert "paste only the token" in type_("/login github", "two words")
+
+
+def test_a_key_is_not_handed_to_another_company(keys):
+    # OpenRouter's went to OpenAI, which said to copy it again.
+    type_, asked, cfg, _agent = keys
+    for key, address in (
+        ("sk-or-v1-good", "https://openrouter.ai/api/v1"),
+        ("gsk_good", "https://api.groq.com/openai/v1"),
+        ("sk-proj-good", "https://api.openai.com/v1"),
+        ("hf_good", "https://router.huggingface.co/v1"),
+    ):
+        assert "is connected" in type_("/login openai", key)
+        assert asked == [(address, key)]
+        assert config.get_value(cfg, "providers.openai.base_url") == address
+    said = type_("/login openai", "sk-ant-good")
+    assert "from Anthropic" in said and "/login anthropic" in said and asked == []
+    said = type_("/login anthropic", "gsk_good")
+    assert "from Groq" in said and "/login openai" in said and asked == []
+    # A service in between is told apart from those, and can take anybody's.
+    type_("/set providers.openai.base_url https://gateway.example/v1")
+    type_("/login openai", "sk-proj-good")
+    assert asked == [("https://gateway.example/v1", "sk-proj-good")]
+
+
+def test_an_address_typed_in_the_terminal_is_one_that_can_be_asked(keys):
+    # "localhost:1234" was saved as it is, which is no address, and OpenAI was asked instead.
+    type_, asked, cfg, agent = keys
+    said = type_("/set providers.openai.base_url localhost:1234/v1/models")
+    assert "localhost:1234 is connected, with 2 models" in said
+    assert asked == [("http://localhost:1234/v1", "")]
+    assert config.get_value(cfg, "providers.openai.base_url") == "http://localhost:1234/v1"
+    assert "address can't be used" in type_("/set providers.openai.base_url http://my server/")
+    assert config.get_value(cfg, "providers.openai.base_url") == "http://localhost:1234/v1"
+    # The model in use goes on at the new one.
+    cli._activate_model(agent, cfg, "openai:one")
+    type_("/set providers.openai.base_url localhost:8080/v1")
+    assert agent.client.base_url == "http://localhost:8080/v1"
+
+
+def test_a_key_from_a_pipe_is_looked_at_too(monkeypatch, capsys):
+    saved: list[dict] = []
+    monkeypatch.setattr(cli.config, "load", dict)
+    monkeypatch.setattr(cli.config, "save", saved.append)
+    monkeypatch.setattr("getpass.getpass", lambda _prompt: "OPENAI_API_KEY=sk-or-v1-good\n")
+    assert cli.main(["--login", "openai"]) == 0
+    ours = saved.pop()["providers"]["openai"]
+    assert (ours["api_key"], ours["base_url"]) == ("sk-or-v1-good", "https://openrouter.ai/api/v1")
+    assert cli.main(["--login", "anthropic"]) == 1
+    assert saved == [] and "cagentic --login openai" in capsys.readouterr().err
 
 
 def test_logout_clears_the_active_cloud_clients_credential(tmp_path, monkeypatch):

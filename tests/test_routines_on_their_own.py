@@ -251,6 +251,8 @@ def test_a_result_is_kept_in_a_chat_of_its_own(gateway):
     assert [m["role"] for m in chat["messages"]] == ["user", "assistant"]
     assert chat["messages"][0]["content"].startswith("Plan my day\n\n(This ran by itself on ")
     assert chat["messages"][1]["content"] == "Here is the **result**."
+    # The line under a reply: with a cloud model each run is paid for, and nothing said so.
+    assert chat["messages"][1]["stats"]["model"] and "cost" in chat["messages"][1]["stats"]
     (notice,) = proactive.board()["items"]
     assert notice["chat"] == chat["id"] and notice["detail"] == "Here is the result."
 
