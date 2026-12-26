@@ -1238,6 +1238,17 @@ def test_only_a_missing_webview2_is_blamed_on_webview2(launch):
     assert "Python.Runtime.Loader" in said[0] and "desktop.log" in said[0]
 
 
+def test_what_the_app_starts_doesnt_run_in_its_install_folder(launch, monkeypatch):
+    """Or in Windows' own, at sign-in: a hook and an MCP server looked for their files there."""
+    moved: list = []
+    monkeypatch.setattr(desktop.os, "chdir", moved.append)
+    launch(PyWebview())
+    assert moved == [], "from source it stays where it was started"
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    launch(PyWebview())
+    assert moved == [Path.home()]
+
+
 # ------------------------------------------------------- a disk that is full or protected --
 
 

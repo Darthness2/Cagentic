@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -803,12 +804,51 @@ def test_the_cli_ships_in_the_app_folder_on_path():
     assert "RemoveAppFromPath;" in iss.split("procedure CurUninstallStepChanged")[1]
 
 
-def test_the_entry_script_picks_cli_or_window_by_its_own_name():
+def load_entry():
     path = ROOT / "packaging" / "windows" / "entry.py"
     module_spec = importlib.util.spec_from_file_location("cagentic_entry", path)
     entry = importlib.util.module_from_spec(module_spec)
     assert module_spec.loader is not None
     module_spec.loader.exec_module(entry)
+    return entry
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' own search for libraries")
+def test_programs_started_from_the_app_dont_look_for_libraries_in_it(tmp_path, monkeypatch):
+    """PyInstaller's launcher sets the folder, and what it starts inherits it: a program that goes
+    on when Cagentic closes could keep a file in use that an update has to replace."""
+    import ctypes
+
+    from cagentic import desktop_windows
+
+    set_folder = ctypes.WinDLL("kernel32").SetDllDirectoryW
+    assert set_folder(ctypes.c_wchar_p(str(tmp_path)))
+    try:
+        assert desktop_windows.library_folder() == str(tmp_path)
+        monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+        load_entry().keep_our_libraries()
+        assert desktop_windows.library_folder() == ""
+    finally:
+        set_folder(None)
+
+
+def test_the_app_still_finds_its_own_libraries(monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "_MEIPASS", "C:/app/_internal", raising=False)
+    monkeypatch.setattr(os, "add_dll_directory", lambda d: calls.append(d), raising=False)
+    kernel32 = SimpleNamespace(SetDllDirectoryW=lambda d: calls.append(d))
+    monkeypatch.setattr("ctypes.windll", SimpleNamespace(kernel32=kernel32), raising=False)
+    entry = load_entry()
+    entry.keep_our_libraries()
+    assert calls == ["C:/app/_internal", None], "named for this process before it is taken back"
+    monkeypatch.delattr(sys, "_MEIPASS")
+    entry.keep_our_libraries()
+    assert len(calls) == 2, "a run from source has nothing to take back"
+
+
+def test_the_entry_script_picks_cli_or_window_by_its_own_name():
+    entry = load_entry()
     assert entry.is_cli(r"C:\Users\m\AppData\Local\Programs\Cagentic\cagentic.com")
     assert entry.is_cli("/tmp/dist/Cagentic/cagentic-cli")
     assert not entry.is_cli(r"C:\Users\m\AppData\Local\Programs\Cagentic\Cagentic.exe")

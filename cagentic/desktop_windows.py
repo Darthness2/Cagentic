@@ -37,6 +37,13 @@ def _dll(name: str) -> Any:
     return ctypes.WinDLL(name, use_last_error=True)  # type: ignore[attr-defined]
 
 
+def library_folder() -> str:
+    """The folder that programs started from here would look for their libraries in, or ""."""
+    folder = ctypes.create_unicode_buffer(1024)
+    _dll("kernel32").GetDllDirectoryW(len(folder), folder)
+    return folder.value
+
+
 # ---------------------------------------------------------------------------- the window ----
 
 

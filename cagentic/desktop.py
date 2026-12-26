@@ -30,6 +30,7 @@ gateway, routines and the extension keep running; quitting stops the gateway wit
 from __future__ import annotations
 
 import atexit
+import contextlib
 import errno
 import io
 import json
@@ -1704,8 +1705,11 @@ def self_test() -> int:
             from webview.platforms import edgechromium, winforms  # noqa: F401
         except Exception as exc:
             failures.append(f"pywebview's Windows backend unavailable: {exc}")
-        if getattr(sys, "frozen", False) and not Path(f"{sys.executable}.config").is_file():
-            failures.append("Cagentic.exe.config is missing, which the portable zip needs")
+        if getattr(sys, "frozen", False):
+            if not Path(f"{sys.executable}.config").is_file():
+                failures.append("Cagentic.exe.config is missing, which the portable zip needs")
+            if handed_on := desktop_windows.library_folder():
+                failures.append(f"what the app starts looks for libraries in {handed_on}")
 
     tmp = Path(tempfile.mkdtemp(prefix="cagentic-selftest-"))
     os.environ["XDG_CONFIG_HOME"] = str(tmp / "config")
@@ -1773,6 +1777,12 @@ def _leave(app: DesktopApp) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     log_path = setup_logging()
+    if getattr(sys, "frozen", False):
+        # What the app starts runs where the app runs, if nobody says otherwise: hooks, MCP
+        # servers, Ollama. Windows starts it in its own folder from the Start menu, and in
+        # Windows' folder at sign-in.
+        with contextlib.suppress(OSError):
+            os.chdir(Path.home())
     processes.hide_consoles()
     desktop_windows.be_dpi_aware()
     if "--self-test" in args:
