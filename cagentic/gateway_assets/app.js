@@ -4121,12 +4121,12 @@ async function api(path,body,patience=0,stop=patience?new AbortController():null
     error.isNetworkError=true;
     throw error;
   }finally{ clearTimeout(timer); }
-  if(unreadable){
+  if(unreadable||!data){
     // Every start of the app hands out a new key, so a browser tab from before a restart (an update,
     // say) is refused from then on. "Unreadable response" gave no hint that a reload is all it takes.
     const error=new Error(r.status===403
       ?'This page isn\'t connected to Cagentic any more, most likely because the app was restarted. Reload the page.'
-      :'The gateway returned an unreadable response.');
+      :'Cagentic\u2019s answer couldn\u2019t be read. If this stays, quit Cagentic and open it again.');
     error.status=r.status; throw error;
   }
   if(!r.ok||(data&&data.error)){

@@ -407,6 +407,21 @@ def test_a_request_that_failed_says_so_and_offers_to_ask_again(dialog: Dialog) -
     dialog.until(lambda: dialog.rows() == ["Tiny", "Big"], "the search's rows")
 
 
+def test_an_answer_with_nothing_in_it_is_no_answer(dialog: Dialog) -> None:
+    """Grey bars for ever in two tabs, "Cannot read properties of null" in the other two."""
+    page = dialog.page
+    page.route(
+        "**/api/models/**",
+        lambda route: route.fulfill(body="null", content_type="application/json"),
+    )
+    dialog.open()
+    for tab in ("Rec", "Hf", "Lib", "Installed"):
+        page.click(f"#mbTab{tab}")
+        page.wait_for_selector("#modelsModal .mb-empty button:has-text('Try again')")
+        assert "answer couldn’t be read" in page.inner_text("#modelsModal .mb-empty")
+        assert page.locator("#modelsModal .mb-skel").count() == 0
+
+
 def test_suggestions_stay_when_a_later_request_for_them_fails(dialog: Dialog) -> None:
     dialog.open()
     dialog.page.wait_for_selector(".mb-pick")
