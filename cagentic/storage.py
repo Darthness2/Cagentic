@@ -537,7 +537,7 @@ def backup_now(now: float | None = None) -> Path | None:
             raise _Damaged("its copy did not pass the check")
         with contextlib.suppress(OSError):
             os.chmod(part, stat.S_IRUSR | stat.S_IWUSR)
-        os.replace(part, target)
+        _patiently(lambda: os.replace(part, target))
     finally:
         with contextlib.suppress(OSError):
             part.unlink(missing_ok=True)
