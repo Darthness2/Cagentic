@@ -139,6 +139,17 @@ def test_commit_can_stage_named_paths(ctx, repo):
     assert "b.txt" not in listing
 
 
+def test_a_list_of_files_in_one_piece_is_a_list(ctx, repo):
+    for name in ("one.txt", "two.txt", "a, b.txt"):
+        (repo / name).write_text("x\n")
+    said = t_git_commit({"message": "Both", "paths": ["one.txt, two.txt"]}, ctx)
+    assert "(2 files: one.txt, two.txt)" in said, said
+    said = t_git_commit({"message": "One", "paths": ["a, b.txt"]}, ctx)
+    assert "(1 file: a, b.txt)" in said, said
+    said = t_git_commit({"message": "No", "paths": ["one.txt, nothing.txt"]}, ctx)
+    assert said.startswith("ERROR: ") and "one.txt, nothing.txt" in said, said
+
+
 def test_commit_with_nothing_staged_says_so(ctx):
     out = t_git_commit({"message": "empty"}, ctx)
     assert out == "ERROR: nothing to commit, no file has changed."
@@ -385,6 +396,7 @@ def test_nobody_is_asked_about_a_commit_that_cannot_be_made(ctx, repo, tmp_path_
     assert "no file has changed" in call_problem("git_commit", {"message": "m"}, ctx)
     (repo / "tracked.txt").write_text("v2\n")
     assert call_problem("git_commit", {"message": "m", "all": True}, ctx) == ""
+    assert "missing argument 'message'" in call_problem("git_commit", {"all": True}, ctx)
     elsewhere = tmp_path_factory.mktemp("plain")
     plain = ToolContext(root=elsewhere, state=AppState(workspace=elsewhere, home=elsewhere))
     assert "not inside a git repository" in call_problem("git_commit", {"message": "m"}, plain)

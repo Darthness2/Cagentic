@@ -108,6 +108,13 @@ def _repo(ctx: ToolContext) -> tuple[str, str]:
     return (lines[1] if len(lines) > 1 else ""), ""
 
 
+def _is_there(path: str, root: Path) -> bool:
+    try:
+        return _resolve_contained(path, root).exists()
+    except (PathEscapeError, ValueError):
+        return False
+
+
 def _pathspecs(args: dict, ctx: ToolContext) -> tuple[list[str], str]:
     """The `paths` argument as pathspecs, or an error.
 
@@ -118,6 +125,10 @@ def _pathspecs(args: dict, ctx: ToolContext) -> tuple[list[str], str]:
     if isinstance(raw, str):
         raw = [raw]
     root = Path(ctx.root).resolve()
+    if len(raw) == 1 and not _is_there(str(raw[0]), root):
+        # "a.py, b.py" in one piece, which is how small models write a list.
+        parts = [part.strip() for part in str(raw[0]).split(",")]
+        raw = parts if all(part and _is_there(part, root) for part in parts) else raw
     specs: list[str] = []
     for item in raw:
         try:
@@ -450,6 +461,8 @@ def _to_commit(args: dict, ctx: ToolContext) -> tuple[dict[str, str], str]:
 
 def commit_problem(args: dict, ctx: ToolContext) -> str:
     """What a git_commit would come back with whatever the person answers, or ""."""
+    if not str(args.get("message") or "").strip():
+        return "ERROR: missing argument 'message'"
     return _to_commit(args, ctx)[1]
 
 
@@ -519,11 +532,9 @@ def _commit(message: str, ctx: ToolContext) -> str:
 def t_git_commit(args: dict, ctx: ToolContext) -> str:
     """Commit staged changes, or `paths`, or everything already tracked."""
     root = Path(ctx.root)
-    message = str(args.get("message") or "").strip()
-    if not message:
-        return "ERROR: missing argument 'message'"
     if problem := commit_problem(args, ctx):
         return problem
+    message = str(args["message"]).strip()
 
     # -u, not -A: stage changes to files git already tracks. Sweeping up every untracked file is
     # how build output and stray scratch files end up in history, and the model cannot see what is

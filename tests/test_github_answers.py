@@ -414,6 +414,8 @@ def test_nobody_is_asked_about_what_can_not_work(tmp_path):
     write = {"method": "POST", "path": "/repos/octo/tool/issues"}
     assert "needs a GitHub access token" in tools.call_problem("github_api", write, ctx)
     assert tools.call_problem("github_api", {"path": "/repos/octo/tool"}, ctx) == ""
+    untitled = {"repo": "octo/tool", "body": "It crashes"}
+    assert "missing argument 'title'" in tools.call_problem("gh_create_issue", untitled, ctx)
 
 
 def test_the_token_goes_to_github_alone(hub, tmp_path):

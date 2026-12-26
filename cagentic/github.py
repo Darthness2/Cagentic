@@ -525,14 +525,17 @@ def t_gh_list_issues(args: dict, ctx: ToolContext) -> str:
     return _truncate("\n".join(rows) if issues else "\n".join(["(no issues)", *rows]))
 
 
+def _title(args: dict) -> str:
+    if title := str(args.get("title") or "").strip():
+        return title
+    raise ToolError("missing argument 'title': what the issue is called")
+
+
 def t_gh_create_issue(args: dict, ctx: ToolContext) -> str:
     err = _need_token(ctx)
     if err:
         return err
-    title = str(args.get("title") or "").strip()
-    if not title:
-        return "ERROR: missing argument 'title': what the issue is called"
-    repo = repository(args, ctx)
+    title, repo = _title(args), repository(args, ctx)
     new = {"title": title, "body": args.get("body") or "", "labels": args.get("labels") or []}
     if not ctx.confirm("create GitHub issue", f"{repo}: {title!r}"):
         return "ERROR: user denied"
@@ -741,6 +744,7 @@ def problem(name: str, args: dict, ctx: ToolContext) -> str:
     """Why a call can't work whatever the person answers, or "". Asked before they are."""
     try:
         if name == "gh_create_issue":
+            _title(args)
             repository(args, ctx)
         else:
             call = _call(args)
