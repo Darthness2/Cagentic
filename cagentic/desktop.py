@@ -30,7 +30,9 @@ gateway, routines and the extension keep running; quitting stops the gateway wit
 from __future__ import annotations
 
 import atexit
+import contextlib
 import errno
+import io
 import json
 import logging
 import os
@@ -39,6 +41,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -46,13 +49,20 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlencode, urlparse
 
-from . import __version__, config, desktop_background, processes, updater
+from . import __version__, config, desktop_background, desktop_windows, processes, updater
+from .browser import extension_origin
 
 _log = logging.getLogger("cagentic.desktop")
 
 APP_ID = "Cagentic.Desktop"
 OLLAMA_DOWNLOAD_URL = "https://ollama.com/download"
-WEBVIEW2_DOWNLOAD_URL = "https://developer.microsoft.com/microsoft-edge/webview2/"
+WEBVIEW2_DOWNLOAD_URL = (
+    "https://developer.microsoft.com/microsoft-edge/webview2#download-the-webview2-runtime"
+)
+
+PROMPT_LOOK = 1.0  # seconds between looks for a question that nobody has seen
+AWAKE_LOOK = 10.0  # and between those whether the computer may fall asleep
+LOG_BYTES = 2 * 1024 * 1024
 
 # The page's two backgrounds, so neither the native window nor the title bar flashes a colour the
 # app never uses while the first paint is on its way. Same values as app.css --bg.
@@ -62,6 +72,7 @@ BACKGROUND = {"dark": "#000000", "light": "#ffffff"}
 # What the start screen says about an error nobody foresaw. Its own words go to the log: "Port out
 # of range 0-65535" helps nobody who only opened an app.
 UNEXPECTED = "Something went wrong that Cagentic didn't expect. The log has the details."
+OPEN_AGAIN = "Quit Cagentic with a right click on its icon next to the clock, then open it again."
 
 
 # --------------------------------------------------------------------------- the first model --
@@ -177,6 +188,18 @@ def ollama_launch_command() -> list[str] | None:
     return [binary, "serve"] if binary else None
 
 
+def ollama_is_missing(host: str) -> bool:
+    """Whether this computer has no Ollama for *host*, as far as Cagentic can tell.
+
+    One from Docker or the zip is not where an installer puts it, so what it listed in this run
+    counts too: the moment it stopped, it "wasn't installed" for people it had just answered.
+    """
+    from .ollama_client import has_answered
+
+    here = _is_local_host(host) and not _is_a_service(host)
+    return here and ollama_launch_command() is None and not has_answered(host)
+
+
 def start_ollama(command: list[str], host: str = "") -> Any:
     """Start Ollama detached from this process, so closing Cagentic leaves it running.
 
@@ -187,6 +210,12 @@ def start_ollama(command: list[str], host: str = "") -> Any:
     at = urlparse(host)
     if at.port not in (None, 11434) and not env.get("OLLAMA_HOST"):
         env["OLLAMA_HOST"] = at.netloc
+    if sys.platform == "win32":
+        # Its app looks for `ollama.exe` on the PATH and says nothing when it isn't there. A
+        # Cagentic that was open when Ollama was installed hands on the PATH from before, so the
+        # app came up in the tray without a server. Ollama's installer starts it like this, too.
+        folder = str(Path(command[0]).parent)
+        env["PATH"] = os.pathsep.join(filter(None, (folder, env.get("PATH"))))
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -263,9 +292,9 @@ def _bring_up(client: Any) -> str:
     state = ollama_state(client)
     if state == "running":
         return ""
-    command, service = ollama_launch_command(), _is_a_service(client.host)
-    if state == "stopped" and _is_local_host(client.host) and command is None and not service:
+    if state == "stopped" and ollama_is_missing(client.host):
         return "Ollama isn't installed on this computer."
+    command, service = ollama_launch_command(), _is_a_service(client.host)
     process, patience = None, OLLAMA_PATIENCE
     if state == "stopped" and service:
         patience = OLLAMA_SERVICE_PATIENCE
@@ -329,12 +358,16 @@ def load_prefs() -> dict:
         return {}
 
 
+_saving_prefs = threading.Lock()  # the page, the updates and the window each have their threads
+
+
 def save_prefs(prefs: dict) -> None:
     try:
-        path = _desktop_dir() / "window.json"
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        with _saving_prefs:
+            path = _desktop_dir() / "window.json"
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(prefs.copy(), indent=2), encoding="utf-8")
+            os.replace(tmp, path)
     except OSError:
         _log.debug("could not save window preferences", exc_info=True)
 
@@ -343,24 +376,52 @@ def save_prefs(prefs: dict) -> None:
 MIN_SIZE = (760, 520)
 
 
+# How far a window's frame may reach over the edge of the screen. A window that Windows itself put
+# beside another one does so by the invisible part of its frame, and it would open a bit further
+# in every time.
+FRAME = 10
+
+
 def window_box(prefs: dict) -> dict[str, int | None]:
     """Where the window opens: where it was last, as far as the file still makes sense.
 
-    A saved position is only reused when it names somewhere on a screen; a monitor that was
-    unplugged would otherwise open the window out of reach. And nothing that got into the file may
-    keep the app from opening.
+    On Windows it is asked which screens there are. Without that, the window was out of reach once
+    the monitor it had been on was unplugged, a place on a monitor to the left of the main one was
+    forgotten at every start, and on a laptop at 150 % the first window was taller than the
+    screen, with the message box below its edge. Elsewhere the system sees to it. And nothing that
+    got into the file may keep the app from opening.
     """
 
     def number(name: str, above: int, below: int) -> int | None:
         value: Any = prefs.get(name)
         return int(value) if type(value) in (int, float) and above < value < below else None
 
-    x, y = number("x", -50, 10_000), number("y", -50, 10_000)
+    # A monitor to the left of the main one, or above it, has negative places.
+    lowest = -20_000 if sys.platform == "win32" else -50
+    x, y = number("x", lowest, 20_000), number("y", lowest, 20_000)
+    if x is None or y is None:
+        x = y = None
+    width = max(number("width", 0, 20_000) or 1280, MIN_SIZE[0])
+    height = max(number("height", 0, 20_000) or 840, MIN_SIZE[1])
+    if area := desktop_windows.work_area(x, y, width):
+        return _in_full_view(area, width, height, x, y)
+    return {"width": width, "height": height, "x": x, "y": y}
+
+
+def _in_full_view(
+    area: tuple[int, int, int, int], width: int, height: int, x: int | None, y: int | None
+) -> dict[str, int | None]:
+    """A window as it fits *area*, the screen it was on or, when that is gone, the main one."""
+    left, top, right, bottom = area
+    width = max(min(width, right - left), MIN_SIZE[0])
+    height = max(min(height, bottom - top), MIN_SIZE[1])
+    if x is None or y is None or not (left - width < x < right and top - FRAME <= y < bottom):
+        return {"width": width, "height": height, "x": None, "y": None}  # in the middle
     return {
-        "width": max(number("width", 0, 20_000) or 1280, MIN_SIZE[0]),
-        "height": max(number("height", 0, 20_000) or 840, MIN_SIZE[1]),
-        "x": None if y is None else x,
-        "y": None if x is None else y,
+        "width": width,
+        "height": height,
+        "x": max(min(x, right + FRAME - width), left - FRAME),
+        "y": max(min(y, bottom + FRAME - height), top),
     }
 
 
@@ -441,6 +502,8 @@ def windows_is_ending() -> bool:
 
 
 RUNNING_MUTEX = "CagenticDesktopRunning"
+# Has the Cagentic that is running quit, without a question: uninstalling was the answer to it.
+QUIT_FLAG = "--quit"
 # Seconds a quit waits for the runtime's clean-up before the process ends regardless. The clean-up
 # has a limit of its own (`cli.SHUTDOWN_PATIENCE`), so this is for one that never came to it.
 SHUTDOWN_GRACE = 12.0
@@ -478,8 +541,14 @@ class SingleInstance:
     beside it had its model taken away and its usual port in use.
     """
 
-    def __init__(self, on_show: Callable[[], None], ending: Callable[[], str] = lambda: "") -> None:
+    def __init__(
+        self,
+        on_show: Callable[[], None] = lambda: None,
+        ending: Callable[[], str] = lambda: "",
+        on_quit: Callable[[], None] = lambda: None,
+    ) -> None:
         self._on_show = on_show
+        self._on_quit = on_quit
         self._ending = ending  # why this one doesn't come forward any more, or ""
         self._path = _desktop_dir() / "instance.json"
         self._server: socket.socket | None = None
@@ -492,6 +561,8 @@ class SingleInstance:
         *quietly* is for a launch at sign-in, which nobody asked to see a window of.
         """
         deadline = time.monotonic() + 5
+        if not quietly:
+            desktop_windows.hand_over_focus()
         while True:
             answer = self._ask("ping" if quietly else "show")
             if answer in ("ok", "updating"):  # an update opens the new version by itself
@@ -505,6 +576,20 @@ class SingleInstance:
     def alone(self) -> bool:
         """Whether no other Cagentic is left, not even one that is quitting."""
         return self._lock()
+
+    def end_the_other(self, patience: float) -> bool:
+        """Have the running Cagentic quit, and wait until it has. The uninstaller asks for this.
+
+        On Windows that is when its mutex is gone: its files are in use until the very end.
+        """
+        deadline = time.monotonic() + patience
+        self._ask("quit")
+        while not self.alone() or updater._mutex_exists(RUNNING_MUTEX):
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.1)
+        self.release()
+        return True
 
     def _ask(self, verb: str) -> str:
         """What a running Cagentic says: "ok", "quitting", "updating"; "" when there is none."""
@@ -572,14 +657,16 @@ class SingleInstance:
                 try:
                     conn.settimeout(2.0)
                     line = conn.recv(128).decode("utf-8", "replace").strip()
-                    if line not in (f"{self._key} ping", f"{self._key} show"):
+                    key, _, verb = line.partition(" ")
+                    if key != self._key or verb not in ("ping", "show", "quit"):
                         continue
                     ending = self._ending()
                     conn.sendall(f"{ending or 'ok'}\n".encode())
-                    if line.endswith("show") and not ending:
+                    if verb != "ping" and not ending:
                         # On a thread of its own: a window that is only just coming up holds it for
                         # seconds, and the next launch would take that silence for nobody.
-                        threading.Thread(target=self._on_show, daemon=True).start()
+                        then = self._on_show if verb == "show" else self._on_quit
+                        threading.Thread(target=then, daemon=True).start()
                 except OSError:
                     pass
 
@@ -604,21 +691,55 @@ class SingleInstance:
 # ------------------------------------------------------------------------------ logging -----
 
 
+class LogFile(io.TextIOBase):
+    """desktop.log, for the logging module and for every `print` in the app.
+
+    Nothing that goes wrong with it reaches whoever writes. With a full disk the first `print` of
+    the start ended the start: "Cagentic couldn't start. The log has the details", over a log that
+    said nothing, and no way into the app to delete a model. It also starts over by itself when it
+    has grown long, and keeps the one before: in the tray the app runs for weeks.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        # One that lets the same thread in again: Python cleans up in the middle of anything, and
+        # what that has to say lands here too. It would have waited for itself, for ever.
+        self._lock = threading.RLock()
+        self._file: io.FileIO | None = None
+        self._open()
+
+    def _open(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._file = io.FileIO(self._path, "a")
+        except OSError:
+            self._file = None
+
+    def write(self, text: str) -> int:
+        with self._lock:
+            try:
+                if self._file is not None:
+                    self._file.write(text.replace("\n", os.linesep).encode("utf-8", "replace"))
+                    if self._file.tell() > LOG_BYTES:
+                        full, self._file = self._file, None
+                        try:
+                            full.close()  # or Windows doesn't let it be renamed
+                            os.replace(self._path, self._path.with_suffix(".log.1"))
+                        finally:
+                            self._open()
+            except OSError:
+                pass
+        return len(text)
+
+
 def setup_logging() -> Path:
     """Send everything to a log file; a windowed build has no console to print to.
 
     stdout and stderr are pointed at it too when they are missing (pythonw, a frozen windowed
     exe) — the runtime's terminal messages would otherwise raise on the first write.
     """
-    log_dir = config.config_dir() / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    path = log_dir / "desktop.log"
-    try:
-        if path.exists() and path.stat().st_size > 2 * 1024 * 1024:
-            os.replace(path, path.with_suffix(".log.1"))
-    except OSError:
-        pass
-    stream = open(path, "a", encoding="utf-8", errors="replace", buffering=1)  # noqa: SIM115
+    path = config.config_dir() / "logs" / "desktop.log"
+    stream: Any = LogFile(path)
     if sys.stdout is None or not getattr(sys.stdout, "isatty", lambda: False)():
         sys.stdout = stream
     if sys.stderr is None or not getattr(sys.stderr, "isatty", lambda: False)():
@@ -630,6 +751,16 @@ def setup_logging() -> Path:
     root.setLevel(logging.INFO)
     _log.info("Cagentic desktop %s starting (python %s)", __version__, sys.version.split()[0])
     return path
+
+
+def _cant_write() -> str:
+    """Why Cagentic can't write to its own folder, or "". A full disk is no reason not to open:
+    this is where models can be deleted."""
+    try:
+        with tempfile.TemporaryFile(dir=_desktop_dir()):
+            return ""
+    except OSError as exc:
+        return "" if exc.errno == errno.ENOSPC else str(exc)
 
 
 def _asset_path(name: str) -> Path:
@@ -708,6 +839,9 @@ class DesktopApi:
     def dismiss_update(self) -> None:
         self._app.updates.dismiss()
 
+    def cancel_update(self) -> None:
+        self._app.updates.cancel()
+
     def answer_quit(self, yes: bool) -> None:
         self._app.answer_quit(yes is True)
 
@@ -733,6 +867,8 @@ class DesktopApi:
 
         if desktop_background.autostart_supported():
             desktop_background.set_autostart(bool(enabled))
+            if self._app.tray is not None:
+                self._app.tray.refresh()  # it has the same switch
         return self.autostart()
 
     def open_data_folder(self) -> None:
@@ -748,6 +884,10 @@ class DesktopApi:
     def choose_workspace(self) -> dict:
         """Settings > General > Change…: pick another one. Answers when the window is closed."""
         return self._app.choose_workspace()
+
+    def zoom(self, step: int) -> int | None:
+        """Ctrl with + (1), - (-1) or 0: the size in percent, where the window can do it."""
+        return self._app.zoom(step) if step in (-1, 0, 1) else None
 
     def theme_changed(self, theme: str) -> None:
         """The app reports its resolved theme so the title bar (and next launch) can follow."""
@@ -781,11 +921,20 @@ class DesktopApp:
         self._answered = threading.Event()
         self._agreed = False
         self._window_hidden = False
+        self.no_webview2 = False
+        self._blank = ""  # why the window shows nothing, once it does
+        self._saying = threading.Lock()  # held while that is on the screen
         self.updates = updater.UpdateManager(
             on_change=self._push_update_state,
             on_restart=self._restart_for_update,
             at_work=self._restart_cuts_off,
+            later=self.prefs.get("update_later"),
+            on_later=lambda later: self._keep(update_later=later),
         )
+
+    def _keep(self, **prefs: Any) -> None:
+        self.prefs.update(prefs)
+        save_prefs(self.prefs)
 
     # -- the page ----------------------------------------------------------
 
@@ -854,8 +1003,7 @@ class DesktopApp:
         if theme == self.theme and self.prefs.get("theme") == theme:
             return
         self.theme = theme
-        self.prefs["theme"] = theme
-        save_prefs(self.prefs)
+        self._keep(theme=theme)
         self._apply_chrome()
 
     def choose_workspace(self) -> dict:
@@ -892,6 +1040,70 @@ class DesktopApp:
         self._apply_chrome()
         if sys.platform == "win32":
             self._let_windows_end()
+            # pywebview gives the title bar Windows' own theme again whenever something is changed
+            # in Windows' settings, a new wallpaper for one.
+            if (native := getattr(self.window, "native", None)) is not None:
+                native.update_title_bar_theme = self._apply_chrome
+
+    def _set_up_page(self) -> None:
+        """Before the app's page is opened."""
+        native = getattr(self.window, "native", None)
+        if sys.platform == "win32" and native is not None:
+            desktop_windows.set_up_page(native, self._zoom(), self._page_lost)
+
+    def on_engine(self, renderer: str) -> bool:
+        """Whether to open the window with what pywebview found to show it with.
+
+        Without WebView2 it takes the engine of Internet Explorer, whatever it was asked for, and
+        that shows nothing of the app: a white window, and not a word about why.
+        """
+        self.no_webview2 = sys.platform == "win32" and renderer != "edgechromium"
+        if self.no_webview2:
+            _log.error("WebView2 is missing; all there is to show the window with is %s", renderer)
+        return not self.no_webview2
+
+    def on_before_show(self) -> None:
+        if sys.platform == "win32":
+            desktop_windows.watch_browser(self.window.native, self._no_browser)
+
+    def _no_browser(self, reason: str) -> None:
+        self._page_lost(f"Cagentic's window couldn't start. {OPEN_AGAIN}\n\n({reason})")
+
+    def _page_lost(self, said: str = "") -> None:
+        """Nothing shows in the window any more, and only another start changes that.
+
+        It is said when somebody looks at the window. A box out of nowhere would be the first
+        thing they see of a Cagentic that sits in the tray.
+        """
+        if self._stop.is_set():
+            return
+        self._blank = said or f"Cagentic's window has stopped working. {OPEN_AGAIN}"
+        _log.error("%s", self._blank)
+        if not self._window_hidden:
+            self._say_blank()
+
+    def _say_blank(self) -> None:
+        def say() -> None:
+            if self._saying.acquire(blocking=False):
+                try:
+                    _show_fatal(self._blank)
+                finally:
+                    self._saying.release()
+
+        threading.Thread(target=say, name="cagentic-blank", daemon=True).start()
+
+    def _zoom(self) -> float:
+        zoom = self.prefs.get("zoom")
+        return zoom if zoom in desktop_windows.ZOOMS else 1.0
+
+    def zoom(self, step: int) -> int | None:
+        if sys.platform != "win32":
+            return None
+        zoom = desktop_windows.next_zoom(self._zoom(), step)
+        if not desktop_windows.set_zoom(self.window.native, zoom):
+            return None
+        self._keep(zoom=zoom)
+        return round(zoom * 100)
 
     def _let_windows_end(self) -> None:
         """Don't hold up a shutdown, a restart or a sign-out of Windows, or a setup program.
@@ -899,11 +1111,12 @@ class DesktopApp:
         Windows asks every window whether it may end, and pywebview passes that on as one more
         click on the close button. "No, hidden instead" stopped the shutdown, with "This app is
         preventing you from shutting down" on the screen. This runs after pywebview's own handler.
+        The tray icon's window is asked as well (`desktop_windows.teach_tray_icon`). It is only a
+        question: when another program says no, Cagentic goes on, and closing it still hides it.
         """
 
         def on_form_closing(sender: Any, args: Any) -> None:
             if str(args.CloseReason) == "WindowsShutDown":
-                self._quitting = True
                 args.Cancel = False
 
         try:
@@ -922,6 +1135,9 @@ class DesktopApp:
     # -- updates -----------------------------------------------------------
 
     def _inject_cards(self) -> None:
+        native = getattr(self.window, "native", None)
+        if sys.platform == "win32" and native is not None:
+            desktop_windows.forget_the_start(native)
         try:
             script = _asset_path("update.js").read_text(encoding="utf-8")
         except OSError:
@@ -945,8 +1161,13 @@ class DesktopApp:
             f"window.cagenticUpdate && cagenticUpdate.render({json.dumps(state)})",
             failed="could not update the update card",
         )
-        if state.get("step") == "available" and self._window_hidden and self.tray is not None:
-            self.tray.notify(f"Cagentic {state.get('version')} is available. Open it to update.")
+        version = state.get("version")
+        if state.get("step") != "available" or state.get("later"):
+            return
+        # Once: it came with every check, so four times a day, until it was installed.
+        if self._window_hidden and self.tray and self.prefs.get("update_told") != version:
+            self._keep(update_told=version)
+            self.tray.notify(f"Cagentic {version} is available. Open it to update.")
 
     def check_updates_from_tray(self) -> None:
         self.bring_forward()
@@ -979,14 +1200,28 @@ class DesktopApp:
         if self._agrees("Restart Cagentic?", "Restart anyway"):
             self.updates.do_not_wait()
 
+    # -- its place on the screen -------------------------------------------
+
+    def _shape(self) -> str:
+        """Whether the window is "normal", "maximized" or "minimized"; "" where nobody can say."""
+        if sys.platform == "win32":
+            return desktop_windows.shape(self._hwnd())
+        native: Any = getattr(self.window, "native", None)
+        if sys.platform == "darwin" or not hasattr(native, "isMinimized"):
+            return ""  # only Qt's window has these two
+        if native.isMinimized():
+            return "minimized"
+        return "maximized" if native.isMaximized() else "normal"
+
     # Windows reports a minimised window as well: 160 by 28 pixels, 32000 to the left of the screen.
-    # Quit from the tray in that state, and the next start had forgotten the window's size.
+    # Quit from the tray in that state, and the next start had forgotten the window's size. A
+    # maximised one is reported as large as the screen, and came back as a normal window that big.
     def on_resized(self, width: int, height: int) -> None:
-        if width >= MIN_SIZE[0] and height >= MIN_SIZE[1]:
+        if width >= MIN_SIZE[0] and height >= MIN_SIZE[1] and self._shape() in ("normal", ""):
             self._geometry.update(width=int(width), height=int(height))
 
     def on_moved(self, x: int, y: int) -> None:
-        if x > -10_000 and y > -10_000:
+        if x > -10_000 and y > -10_000 and self._shape() in ("normal", ""):
             self._geometry.update(x=int(x), y=int(y))
 
     def on_closing(self) -> bool:
@@ -995,6 +1230,7 @@ class DesktopApp:
         Returning False cancels the close. The hide itself runs on another thread because
         this handler runs inside WinForms' own closing event.
         """
+        self._remember_geometry()
         if self._quitting or windows_is_ending():
             return True
         if self.tray is None or not self.tray.running:
@@ -1003,7 +1239,6 @@ class DesktopApp:
             # Asked on another thread too, for as long as the person takes to answer.
             threading.Thread(target=self.quit, name="cagentic-quit", daemon=True).start()
             return False
-        self._remember_geometry()
         threading.Thread(
             target=self._hide, args=(self._asking.locked(),), name="cagentic-hide", daemon=True
         ).start()
@@ -1011,10 +1246,13 @@ class DesktopApp:
             # Once, the first time: a window that vanishes without a word reads as a crash.
             self.prefs["tray_hint_shown"] = True
             save_prefs(self.prefs)
-            where = "menu bar" if sys.platform == "darwin" else "tray"
+            where = "in the menu bar" if sys.platform == "darwin" else "next to the clock"
+            # Windows 11 puts a new icon behind the arrow, where nobody looks for it.
+            hidden = ". If you don't see it, click the ^ there" if sys.platform == "win32" else ""
             self.tray.notify(
-                "Cagentic is still running, so routines and the browser extension keep "
-                f"working. Open or quit it from the {where} icon."
+                "Reminders, routines and the browser extension keep working. Open or quit it with "
+                f"its icon {where}{hidden}.",
+                "Cagentic is still running",
             )
         return False
 
@@ -1101,6 +1339,7 @@ class DesktopApp:
 
     def _quit_now(self) -> None:
         self._quitting = True
+        self._remember_geometry()
         # Before the window goes, which can take a while when it is only just opening.
         self._end()
         self.updates.stop()
@@ -1113,21 +1352,24 @@ class DesktopApp:
             self.on_closed()
 
     def end_with_the_session(self) -> None:
-        """macOS ends the process as soon as this returns. Nobody can be asked any more, so what a
-        download had is removed at the next start, which says that it didn't finish."""
+        """The computer shuts down, or the person signs out: the system ends the process as soon as
+        this returns. Nobody can be asked any more, so what a download had is removed at the next
+        start, which says that it didn't finish."""
         self._quitting = True
         self._remember_geometry()
         self._end()
         if self._runtime is not None:
-            self._runtime.join(5)  # a logout waits for this
+            self._runtime.join(4)  # saving the replies and the rest; Windows waits for 5 s
 
     def _remember_geometry(self) -> None:
-        if self._geometry:
-            self.prefs.update(self._geometry)
+        """While there still is a window: once it is gone, nobody knows whether it filled the
+        screen."""
+        self.prefs.update(self._geometry)
+        if (shape := self._shape()) in ("normal", "maximized"):
+            self.prefs["maximized"] = shape == "maximized"
         save_prefs(self.prefs)
 
     def on_closed(self) -> None:
-        self._remember_geometry()
         if self.tray is not None:
             self.tray.stop()
         self._end()
@@ -1149,13 +1391,23 @@ class DesktopApp:
         if window is None:
             return
         self._window_hidden = False
+        if self._blank:
+            self._say_blank()
+            return
         if sys.platform == "darwin":
             from . import desktop_macos
 
             desktop_macos.set_dock_visible(True)
         try:
+            if sys.platform == "win32":
+                desktop_windows.bring_into_view(self._hwnd())
             window.show()
-            window.restore()
+            # Only from the taskbar: "restore" also gives a window that fills the screen its small
+            # size back, and that is what each click on the tray icon did.
+            if (shape := self._shape()) == "minimized" and sys.platform == "win32":
+                desktop_windows.unminimise(self._hwnd())
+            elif shape in ("minimized", ""):
+                window.restore()
             # Toggling on-top is the portable way to take focus from the window that has it.
             window.on_top = True
             window.on_top = False
@@ -1301,6 +1553,7 @@ class DesktopApp:
             # The home folder, as a launched app should: the working directory of a Start-menu
             # shortcut is the install folder, which would make the app's own files the workspace.
             cwd=Path.home(),
+            before_gateway=self._before_gateway,
             on_gateway=self._on_gateway,
             stop_event=self._stop,
             result={},
@@ -1315,6 +1568,17 @@ class DesktopApp:
         if self.gateway is None and not self._stop.is_set():
             self.splash("error", detail=(options.result or {}).get("error") or UNEXPECTED)
 
+    def _before_gateway(self, gateway: Any) -> None:
+        gateway.proactive_monitor.in_front = self.in_front
+        gateway.proactive_monitor.announce = self.announce
+        threading.Thread(
+            target=self._watch_prompts, args=(gateway,), name="cagentic-prompts", daemon=True
+        ).start()
+        if sys.platform == "win32":
+            threading.Thread(
+                target=self._keep_awake, args=(gateway,), name="cagentic-awake", daemon=True
+            ).start()
+
     def _on_gateway(self, gateway: Any) -> None:
         # 127.0.0.1 rather than the gateway's own localhost URL: on Windows "localhost" can try
         # ::1 first, and the gateway binds IPv4 — a second of nothing on every launch.
@@ -1324,17 +1588,20 @@ class DesktopApp:
         self._wait(self._loaded, 15.0)
         self._run_js("window.cagenticSplash && cagenticSplash.leave()", wait=1.0)
         time.sleep(0.28)  # the splash's fade-out
-        # WKWebView holds the scripts pywebview runs to the page's Content-Security-Policy, and
-        # pywebview needs eval: evaluate_js wraps every script in eval(), and window.pywebview.api
-        # is built with new Function. Under the gateway's plain "script-src 'self'" the Mac app
-        # never got its update card or Settings > Updates row (0.5.0 never offered 0.6.0), and
-        # every Settings button that calls back into the app was dead. WebView2 lets the
-        # embedder's eval through, so Windows keeps the strict policy.
-        if sys.platform == "darwin":
+        # WKWebView, WebKitGTK and Qt hold the scripts pywebview runs to the page's
+        # Content-Security-Policy, and pywebview needs eval: evaluate_js wraps every script in
+        # eval(), and window.pywebview.api is built with new Function. Under the gateway's plain
+        # "script-src 'self'" the Mac app never got its update card or Settings > Updates row
+        # (0.5.0 never offered 0.6.0), and every Settings button that calls back into the app was
+        # dead; on Linux the same, and quitting asked nothing. WebView2 lets the embedder's eval
+        # through, so Windows keeps the strict policy.
+        if sys.platform != "win32":
             gateway.desktop_shell_eval = True
         self.gateway = gateway
         _log.info("gateway ready on port %s", gateway.port)
-        self.window.load_url(url)
+        if not self._blank:
+            self._set_up_page()
+            self.window.load_url(url)
         self.updates.start()
         threading.Thread(
             target=self._catch_up, args=(gateway,), name="cagentic-catch-up", daemon=True
@@ -1368,6 +1635,59 @@ class DesktopApp:
                 self._have_page_look()
             return
 
+    # -- what the person should hear about ---------------------------------
+
+    def in_front(self) -> bool:
+        """Whether the person is looking at the window. Then the page itself says what comes up."""
+        return not self._window_hidden and self._run_js("document.hasFocus()", wait=1.0) is True
+
+    def announce(self, created: list[dict], clicked: Callable[[], None] | None = None) -> None:
+        """Show it in the corner of the screen. A click opens the bell, which has it as well.
+
+        At the tray icon on Windows: the way without one (`proactive._desktop_notify`) is a message
+        from "Windows PowerShell", and a click on that did nothing.
+        """
+        from . import proactive
+
+        if sys.platform != "win32" or self.tray is None or not self.tray.running:
+            proactive.announce(created)
+            return
+        item = created[0] if len(created) == 1 else proactive.together(created)
+        title, body = proactive.on_screen(item)
+        if not body:  # then Windows shows nothing at all
+            title, body = "Cagentic", title
+        self.tray.notify(body, title=title, clicked=clicked or self.open_notices)
+
+    def open_notices(self) -> None:
+        self.bring_forward()
+        self._run_js("lookAtNotices().then(openNotices)")
+
+    def _watch_prompts(self, gateway: Any) -> None:
+        """Say it when an approval or a question waits in a window that nobody is looking at.
+
+        A task stood still at its first command for as long as the person did something else
+        meanwhile, trusting that Cagentic was working.
+        """
+        known: set[str] = set()
+        while not self._stop.wait(PROMPT_LOOK):
+            waiting = gateway.waiting()
+            new = [waiting[prompt] for prompt in waiting if prompt not in known]
+            known = set(waiting)
+            if new and gateway.proactive_monitor.desktop_notifications and not self.in_front():
+                self.announce(new[:1], clicked=self.bring_forward)
+
+    def _keep_awake(self, gateway: Any) -> None:
+        """Keep Windows from sending the computer to sleep while Cagentic works.
+
+        It does that when nobody has touched it for a while, whatever is going on: a model of
+        30 GB, left to download overnight, stood at a tenth in the morning.
+        """
+        awake = False
+        while not self._stop.wait(AWAKE_LOOK):
+            if gateway.works_alone() != awake:
+                awake = not awake
+                desktop_windows.stay_awake(awake)
+
     def _have_page_look(self) -> None:
         """Have the page ask again which models there are, and whether Ollama is on.
 
@@ -1378,18 +1698,32 @@ class DesktopApp:
             self._run_js(f"typeof {ask} === 'function' && void {ask}()", wait=1.0)
 
 
-def _show_fatal(message: str) -> None:
-    """A last-resort message when there is no window to show it in."""
+def _show_fatal(message: str, question: bool = False) -> bool:
+    """A last-resort message when there is no window to show it in; True for a "yes"."""
     _log.error(message)
     if sys.platform == "win32":
         try:
             import ctypes
 
-            ctypes.windll.user32.MessageBoxW(None, message, "Cagentic", 0x10)  # type: ignore[attr-defined]
-            return
+            # An error with OK, or a warning with Yes and No; in front of the other windows.
+            look = (0x34 if question else 0x10) | 0x10000
+            box = ctypes.windll.user32.MessageBoxW  # type: ignore[attr-defined]
+            return box(None, message, "Cagentic", look) == 6
         except Exception:
             pass
     print(message, file=sys.__stderr__ or sys.stderr)
+    return False
+
+
+def _get_webview2() -> None:
+    """Windows 11 comes with it. Some tools that slim Windows down remove it together with Edge."""
+    if _show_fatal(
+        "Cagentic needs WebView2 to show its window, and this PC doesn't have it. It is free and "
+        'comes from Microsoft.\n\nOpen the download page? Get the "Evergreen Bootstrapper" '
+        "there, run it, then open Cagentic again.",
+        question=True,
+    ):
+        webbrowser.open(WEBVIEW2_DOWNLOAD_URL)
 
 
 def self_test() -> int:
@@ -1398,13 +1732,14 @@ def self_test() -> int:
     What the Windows build job runs against the frozen exe — the failures a packager introduces
     (a data file left out, a module not collected) all show up here, and none need a display.
     """
-    import tempfile
     import urllib.request
 
     failures = []
     for name in ("splash.html", "cagentic.png", "cagentic.ico", "menubar.png"):
         if not _asset_path(name).is_file():
             failures.append(f"missing desktop asset {name}")
+    if not extension_origin():
+        failures.append("the Chrome extension is not in the build")
     try:
         import webview  # noqa: F401
     except Exception as exc:
@@ -1420,9 +1755,9 @@ def self_test() -> int:
             pass
         else:
             failures.append("Pillow's ImageMath is in the build")
-        from .browser import extension_folder
+        from .browser import _shipped_version
 
-        if extension_folder() is None:
+        if not _shipped_version():
             failures.append("the Chrome extension is not in the build")
 
     if sys.platform == "darwin":
@@ -1459,6 +1794,15 @@ def self_test() -> int:
             Icon(str(_asset_path(window_icon_name()))).Dispose()
         except Exception as exc:
             failures.append(f"window icon unusable by System.Drawing: {exc}")
+        try:
+            from webview.platforms import edgechromium, winforms  # noqa: F401
+        except Exception as exc:
+            failures.append(f"pywebview's Windows backend unavailable: {exc}")
+        if getattr(sys, "frozen", False):
+            if not Path(f"{sys.executable}.config").is_file():
+                failures.append("Cagentic.exe.config is missing, which the portable zip needs")
+            if handed_on := desktop_windows.library_folder():
+                failures.append(f"what the app starts looks for libraries in {handed_on}")
 
     tmp = Path(tempfile.mkdtemp(prefix="cagentic-selftest-"))
     os.environ["XDG_CONFIG_HOME"] = str(tmp / "config")
@@ -1526,9 +1870,18 @@ def _leave(app: DesktopApp) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     log_path = setup_logging()
+    if getattr(sys, "frozen", False):
+        # What the app starts runs where the app runs, if nobody says otherwise: hooks, MCP
+        # servers, Ollama. Windows starts it in its own folder from the Start menu, and in
+        # Windows' folder at sign-in.
+        with contextlib.suppress(OSError):
+            os.chdir(Path.home())
     processes.hide_consoles()
+    desktop_windows.be_dpi_aware()
     if "--self-test" in args:
         return self_test()
+    if QUIT_FLAG in args:
+        return 0 if SingleInstance().end_the_other(SHUTDOWN_GRACE + 3) else 1
     debug = "--debug" in args
     background = desktop_background.BACKGROUND_FLAG in args
 
@@ -1551,9 +1904,18 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
 
+    if reason := _cant_write():
+        if not background:  # else nobody asked for a window
+            _show_fatal(
+                "Cagentic can't write to its own folder, and it can't open without that:\n\n"
+                f"{config.config_dir()}\n\n({reason})\n\nCheck whether the folder or its drive is "
+                "write-protected, then open Cagentic again."
+            )
+        return 1
+
     app = DesktopApp(log_path)
     app._window_hidden = background and desktop_background.tray_supported()
-    app.instance = instance = SingleInstance(on_show=app.bring_forward, ending=app.ending)
+    app.instance = instance = SingleInstance(app.bring_forward, app.ending, app._quit_now)
     if not instance.stays(quietly=background):
         _log.info("Cagentic is already running; this launch ends")
         return 0
@@ -1570,6 +1932,7 @@ def main(argv: list[str] | None = None) -> int:
         js_api=DesktopApi(app),
         **window_box(app.prefs),
         min_size=MIN_SIZE,
+        maximized=app.prefs.get("maximized") is True,
         background_color=BACKGROUND[app.theme],
         text_select=True,
         # A sign-in launch starts the gateway with no window; the tray or a second launch
@@ -1580,6 +1943,8 @@ def main(argv: list[str] | None = None) -> int:
         _show_fatal("Cagentic couldn't create its window.")
         return 1
     app.window = window
+    window.events.initialized += app.on_engine
+    window.events.before_show += app.on_before_show
     window.events.shown += app.on_shown
     window.events.loaded += app.on_loaded
     window.events.resized += app.on_resized
@@ -1598,6 +1963,7 @@ def main(argv: list[str] | None = None) -> int:
             on_install_cli=app.install_terminal_command
             if mac_app and getattr(sys, "frozen", False)
             else None,
+            on_session_end=app.end_with_the_session,
         )
         if tray.start():
             app.tray = tray
@@ -1612,9 +1978,8 @@ def main(argv: list[str] | None = None) -> int:
             desktop_macos.set_dock_visible(False)
 
     storage = _desktop_dir() / "webview"
-    # Named outright on Windows so a machine without WebView2 fails loudly below rather than
-    # quietly rendering the app in a legacy engine it was never built for.
     gui: Any = "edgechromium" if sys.platform == "win32" else None
+    problem = ""
     try:
         webview.start(
             app.boot,
@@ -1630,19 +1995,18 @@ def main(argv: list[str] | None = None) -> int:
         )
     except Exception as exc:
         _log.exception("the window could not open")
-        if sys.platform == "win32":
-            _show_fatal(
-                "Cagentic couldn't open its window. It needs the Microsoft Edge WebView2 "
-                "Runtime, which comes with Windows 11 and most Windows 10 updates.\n\n"
-                f"Install it from {WEBVIEW2_DOWNLOAD_URL} and try again.\n\n({exc})"
-            )
-        else:
-            _show_fatal(f"Cagentic couldn't open its window: {exc}")
-        return 1
+        problem = str(exc) or type(exc).__name__
     finally:
         app.on_closed()
+        if app.no_webview2 and not background:
+            _get_webview2()
+        elif problem:
+            _show_fatal(
+                "Cagentic couldn't open its window. Restart the computer and try again. If that "
+                f"doesn't help, install Cagentic again.\n\n({problem})\n\nMore is in {log_path}"
+            )
         _leave(app)
-    return 0
+    return 1 if problem or app.no_webview2 else 0
 
 
 if __name__ == "__main__":

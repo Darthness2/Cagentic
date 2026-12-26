@@ -11,6 +11,47 @@ Phrases are past tense: by the time one is rendered the tool has run.
 
 from __future__ import annotations
 
+# Settings > Tools: what each group of tools is called there and what a person gets from it, in the
+# order of the page. The model is told the same name for one that is off. A group missing here still
+# shows, folded away and under its own name, so adding one to TOOL_GROUPS can't hide it.
+GROUP_LABELS: dict[str, tuple[str, str]] = {
+    "files": ("Files", "Read, search and change files in its folder."),
+    "web": ("Web", "Search the web and read pages."),
+    "shell": ("Commands", ""),  # see Gateway._commands_reach
+    "memory": ("Memory", "Remember things about you from one chat to the next."),
+    "notes": ("Notes", "Write notes, and look things up in them and in past chats."),
+    "reminders": ("Reminders", "Remind you at the time you say."),
+    "life": ("Calendar and goals", "Keep your events, goals and inbox, and run routines."),
+    "browser": ("Browser", "Read and use pages in your Chrome, signed in as you are there."),
+    "github": ("GitHub", "Look through repositories, issues and pull requests."),
+    "widgets": ("Charts and tables", "Draw charts, tables and cards in replies."),
+    "mcp": ("MCP servers", "Use other services, such as Notion or Slack."),
+    "tasks": ("Task list", "Keep track of the steps of a longer job."),
+    "planning": ("Plans", "Show you a plan before starting on a big job."),
+    "interaction": ("Questions", "Ask you when a choice is yours."),
+    "coding": ("Code", "Edit code and notebooks, and check them for mistakes."),
+    "git": ("Git", "See what changed in a project, and commit it."),
+    "workspace": ("Project copies", "Try changes in a copy of a project first."),
+    "subagent": ("Helpers", "Hand parts of a job to a helper."),
+    "teams": ("Teams", "Set up helpers that stay and write to each other."),
+    "system": ("Skills and settings", "Use skills, and look up or change its own settings."),
+}
+# Under "More" on that page: how Cagentic works, not what it is for.
+FOLDED_GROUPS = frozenset(
+    (
+        "mcp",
+        "tasks",
+        "planning",
+        "interaction",
+        "coding",
+        "git",
+        "workspace",
+        "subagent",
+        "teams",
+        "system",
+    )
+)
+
 # name -> (one, many). `many` carries a `{n}` slot for the collapsed form.
 _LABELS: dict[str, tuple[str, str]] = {
     # -- files and code ----------------------------------------------------
@@ -129,9 +170,10 @@ _LABELS: dict[str, tuple[str, str]] = {
     "ask_user_question": ("Asked you a question", "Asked you {n} questions"),
     "skill": ("Used a skill", "Used {n} skills"),
     "skill_save": ("Saved a skill", "Saved {n} skills"),
-    "memory": ("Updated memory", "Updated memory {n} times"),
+    # What it changes is shown as a line of its own; this is for looking something up.
+    "memory": ("Used memory", "Used memory {n} times"),
     "tool_search": ("Looked for a tool", "Looked for tools {n} times"),
-    "show_widget": ("Showed a chart", "Showed {n} charts"),
+    "show_widget": ("Showed a card", "Showed {n} cards"),  # a chart, a table, the weather
     "sleep": ("Waited", "Waited {n} times"),
 }
 

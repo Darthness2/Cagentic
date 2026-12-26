@@ -1,110 +1,40 @@
-// Cagentic side panel.
+// Cagentic's side panel: the app's own page beside a web page, and a button that adds that web page
+// to the message being written there.
 //
-// Hosts the gateway's own chat UI in an iframe rather than reimplementing it:
-// the panel and the desktop app's window (which runs the gateway) drive the
-// same engine, so a second chat implementation here would be a second thing to
-// keep in step for no benefit.
-//
-// The panel's own job is the two things the iframe can't do: find the gateway,
-// and push the current page's context into the conversation.
-
-const DEFAULT_GATEWAY_PORT = 8700;
+// The chat in it is the one of the app, in a frame, and not a second one that would have to be
+// kept in step. Cagentic lets this extension, and nobody else, show its page.
 
 const $ = (id) => document.getElementById(id);
+let app = "";  // where that page is, while it is shown
 
-async function gatewayPort() {
-  const { gateway_port: p } = await chrome.storage.local.get("gateway_port");
-  return p || DEFAULT_GATEWAY_PORT;
-}
-
-// The gateway serves its page only to same-host requests and hands the page a
-// per-session token, so we just point the frame at it and let the page
-// bootstrap itself exactly as it does in a normal tab.
 async function connect() {
-  const port = await gatewayPort();
-  const url = `http://127.0.0.1:${port}/`;
-  let reachable = false;
-  try {
-    // A HEAD would be cheaper, but the gateway only implements GET for "/".
-    const res = await fetch(url, { method: "GET", cache: "no-store" });
-    reachable = res.ok;
-  } catch (e) {
-    reachable = false;
-  }
-  if (!reachable) {
-    $("frame").style.display = "none";
-    $("fallback").style.display = "flex";
-    $("fbTitle").textContent = "Cagentic isn’t running";
-    $("fbBody").innerHTML =
-      "Open the Cagentic desktop app (it can stay in the tray), then try again.";
-    return;
-  }
-  $("fallback").style.display = "none";
-  $("frame").style.display = "block";
-  if ($("frame").src !== url) $("frame").src = url;
+  const { page } = await connection();
+  const url = `http://127.0.0.1:${page || 8700}/`;
+  const runs = await fetch(url, { cache: "no-store" }).then((res) => res.ok, () => false);
+  $("frame").style.display = runs ? "block" : "none";
+  $("fallback").style.display = runs ? "none" : "flex";
+  $("ctxBtn").disabled = !runs;
+  if (runs && app !== url) $("frame").src = app = url;
+  if (!runs) setTimeout(connect, 2000);
 }
 
-// ---- page context ----------------------------------------------------------
-// "Add page" is the one thing a side panel gives you that a browser tab can't:
-// the page you're looking at, handed to the assistant without copy-paste.
-async function addPageContext() {
-  const btn = $("ctxBtn");
-  const label = btn.querySelector("span");
+// What is selected on the page, or else all of it.
+async function pageInFront() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !tab.url) return;
-  btn.disabled = true;
-  label.textContent = "Adding…";
-
-  let selection = "";
+  const page = { title: tab.title || "", url: tab.url || "" };
   try {
-    const [{ result }] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: () => String(window.getSelection ? window.getSelection() : ""),
-    });
-    selection = (result || "").trim();
+    const answer = await chrome.runtime.sendMessage({ read: tab.id });
+    return answer.problem ? { ...page, problem: answer.problem } : { ...page, ...answer };
   } catch (e) {
-    // Restricted pages (chrome://, the Web Store) refuse injection. The URL and
-    // title are still worth sending, so carry on without the selection.
-    selection = "";
-  }
-
-  const parts = [
-    "Context from the page I'm looking at:",
-    `- Title: ${tab.title || "(untitled)"}`,
-    `- URL: ${tab.url}`,
-  ];
-  if (selection) {
-    // Cap it: a full-article selection would swamp the turn's context.
-    const clipped = selection.length > 4000 ? selection.slice(0, 4000) + "\n…(truncated)" : selection;
-    parts.push("", "Selected text:", clipped);
-  }
-
-  const port = await gatewayPort();
-  try {
-    // postMessage into the frame would need the page to opt in; going straight
-    // to the API keeps the frame a plain, unmodified copy of the web UI.
-    const res = await fetch(`http://127.0.0.1:${port}/api/context/page`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: parts.join("\n") }),
-    });
-    if (!res.ok) throw new Error(String(res.status));
-    btn.classList.add("done");
-    label.textContent = "Added";
-    setTimeout(() => {
-      btn.classList.remove("done");
-      btn.disabled = false;
-      label.textContent = "Add page";
-    }, 1600);
-  } catch (e) {
-    label.textContent = "Failed";
-    setTimeout(() => {
-      btn.disabled = false;
-      label.textContent = "Add page";
-    }, 1600);
+    return { ...page, problem: "This page could not be read. Try again." };
   }
 }
 
-$("ctxBtn").addEventListener("click", addPageContext);
-$("retry").addEventListener("click", connect);
+$("ctxBtn").onclick = async () => {
+  $("ctxBtn").disabled = true;
+  // The page in the frame shows it above its message box, or says there why it can't be added.
+  $("frame").contentWindow.postMessage({ addPage: await pageInFront() }, new URL(app).origin);
+  $("ctxBtn").disabled = false;
+};
+
 connect();

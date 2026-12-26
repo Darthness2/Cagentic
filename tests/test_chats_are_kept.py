@@ -315,7 +315,7 @@ def test_a_name_given_while_the_title_is_written_stays(home, where, which):
         gateway_module._build_client = lambda _cfg, _provider: client
     else:
         chat_id = gw.session["id"]
-    turn = threading.Thread(target=say, args=(gw, "first words", chat_id))
+    turn = threading.Thread(target=say, args=(gw, "the first words of a chat", chat_id))
     turn.start()
     assert client.asked_for_title.wait(5)
 
@@ -329,7 +329,7 @@ def test_a_name_given_while_the_title_is_written_stays(home, where, which):
     turn.join(5)
 
     assert {c["id"]: c["title"] for c in gw.list_chats()}[chat_id] == "My name for it"
-    assert said(chat_id) == ["first words", "re: first words"]
+    assert said(chat_id) == ["the first words of a chat", "re: the first words of a chat"]
 
 
 def test_a_long_turn_is_stored_step_by_step(home):
@@ -528,6 +528,20 @@ def test_search_finds_what_was_said_and_nothing_else(home, library, query, found
     assert [r["id"] for r in results] == ([library[found]] if found else [])
     if found and found != "title":
         assert results[0]["snippet"]
+
+
+def test_a_chart_is_found_by_its_words_and_not_by_its_json(home):
+    """ "values" and "title" found every chat with a chart, and what was found stood between
+    brackets and quotes."""
+    chart = (
+        '{"panel":"pie","title":"Where it went","labels":["Rent","K\\u00fcche"],"values":[40,35.5]}'
+    )
+    chat_id = seed("where did it go", f"Look.\n\n```hud\n{chart}\n```\n\nMostly rent.")
+    for word in ("values", "labels", "panel", "hud"):
+        assert sessions.search(word) == [], word
+    [found] = make_gateway(home).search_chats("k\u00fcche")["results"]
+    assert found["id"] == chat_id
+    assert found["snippet"] == "Look. Where it went Rent K\u00fcche 40 35.5 Mostly rent."
 
 
 def test_search_notices_what_changed_since_the_last_one(home):

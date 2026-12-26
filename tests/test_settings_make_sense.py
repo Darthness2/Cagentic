@@ -15,8 +15,6 @@ import sqlite3
 import sys
 import time
 import types
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 import pytest
@@ -27,7 +25,6 @@ from cagentic import (
     config,
     desktop,
     github,
-    paired_devices,
     sessions,
     storage,
     workspaces,
@@ -437,65 +434,35 @@ def test_tools_are_listed_by_what_a_person_gets_and_the_insides_are_folded(make_
     assert not mcp["more"] and "notion, slack" in mcp["hint"]
 
 
-def test_browser_says_whether_chrome_is_there(make_gateway, monkeypatch):
+def test_browser_says_whether_chrome_is_there(make_gateway):
     gw = make_gateway({"browser": {"enabled": False, "port": 0}})
-    assert gw.connections()["browser"]["state"] == "closed"
-    assert gw.browser_code() == {"code": ""}
+    assert gw.connections()["browser"] == {} and gw.agent.state.browser is None, "it is off"
 
-    opened: list[browser.BrowserBridge] = []
-
-    def start(self) -> bool:
-        self.token, self._server = "a-code", object()
-        opened.append(self)
-        return True
-
-    monkeypatch.setattr(browser.BrowserBridge, "start", start)
     # Switching it on is what somebody does who wants it, whatever the settings file said.
-    state = gw.update_settings({"tool_groups": {"browser": True}})["connections"]["browser"]
-    assert state["state"] == "waiting" and gw.config["browser"]["enabled"] is True
-    assert gw.browser_code() == {"code": "a-code"}
-    gw.update_settings({"tool_groups": {"browser": True}})
-    assert len(opened) == 1
+    says = gw.update_settings({"tool_groups": {"browser": True}})["connections"]["browser"]
+    bridge = gw.agent.state.browser
+    try:
+        assert not says["connected"] and not says["note"]
+        assert (Path(says["folder"]) / "manifest.json").is_file(), "there is something to load"
+        assert gw.config["browser"]["enabled"] is True
+        gw.update_settings({"tool_groups": {"browser": True}})
+        assert gw.agent.state.browser is bridge
 
-    opened[0].note_auth_failure()
-    assert gw.connections()["browser"]["state"] == "refused", "it has another code"
-    opened[0]._heartbeat()
-    assert gw.connections()["browser"]["state"] == "connected"
-    assert "a-code" not in json.dumps(gw.get_settings())
+        bridge.note_auth_failure()
+        assert gw.connections()["browser"]["note"] == browser.OLD_KEY
+        bridge._seen["chrome"] = time.monotonic()
+        assert gw.connections()["browser"] == {"connected": True, "note": "", "folder": ""}
+        assert bridge.token not in json.dumps(gw.get_settings()), "the key lies in the folder"
+    finally:
+        bridge.stop()
 
 
 def test_the_extension_comes_with_the_app():
-    folder = browser.extension_folder()
-    assert folder is not None and json.loads((folder / "manifest.json").read_text())["name"]
+    assert browser._shipped_version()
     root = Path(__file__).resolve().parent.parent
     for spec in ("windows", "macos"):
         text = (root / "packaging" / spec / "cagentic.spec").read_text(encoding="utf-8")
         assert '(str(ROOT / "extension"), "extension")' in text
-
-
-def test_only_this_computers_page_gets_the_code_for_chrome(make_gateway, monkeypatch):
-    gw = make_gateway({"gateway": {"auto_port": True}})
-    monkeypatch.setattr(gw, "browser_code", lambda: {"code": "a-code"})
-    phone, _device = paired_devices.pair("phone")
-    assert gw.start()
-    try:
-
-        def ask(token: str) -> tuple[int, str]:
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{gw.port}/api/browser/code",
-                data=b"{}",
-                headers={"X-Cagentic-Token": token},
-            )
-            try:
-                with urllib.request.urlopen(request, timeout=10) as answer:
-                    return answer.status, answer.read().decode()
-            except urllib.error.HTTPError as refused:
-                return refused.code, ""
-
-        assert ask(gw.token) == (200, json.dumps({"code": "a-code"}))
-        assert ask(phone) == (403, "")
-    finally:
-        gw.stop()
 
 
 class _GitHub:

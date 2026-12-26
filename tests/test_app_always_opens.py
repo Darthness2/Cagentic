@@ -59,6 +59,7 @@ def a_computer_of_its_own(tmp_path, monkeypatch):
 
     monkeypatch.setattr(requests.Session, "send", off)
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    monkeypatch.setattr("cagentic.ollama_client._FACTS", {})
     monkeypatch.setattr("cagentic.openai_client.OpenAIClient.list_models", lambda self: ["gpt-5.2"])
     return tmp_path
 

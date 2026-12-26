@@ -21,6 +21,7 @@ switched on, and every /api/* request needs the secret token either way.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import errno
 import functools
@@ -50,7 +51,6 @@ from . import (
     documents,
     hang_up,
     hardware,
-    inbox,
     local_models,
     magnitude,
     model_hub,
@@ -58,21 +58,25 @@ from . import (
     ollama_support,
     paired_devices,
     permissions,
-    personal_os,
+    plans,
     proactive,
     projects,
     reasoning,
+    reminders,
     routines,
     sessions,
     storage,
     tuning,
+    web,
+    when,
 )
 from . import config as _config
 from . import learn as _learn
-from .browser import bridge_from, extension_folder
+from .browser import bridge_of, extension_origin
 from .fmt import fmt_bytes
 from .github import whose_token
 from .ollama_client import OllamaError, can_chat, sees_pictures
+from .project_scope import command_summaries
 from .providers import (
     CLOUD,
     OPENAI_URL,
@@ -115,7 +119,8 @@ from .services.compact import (
     summarised_turn,
 )
 from .token_count import count_messages
-from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups
+from .tool_labels import FOLDED_GROUPS, GROUP_LABELS
+from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups, widget_call
 from .workspaces import WorkspaceError, WorkspacePolicy, in_words
 
 if TYPE_CHECKING:
@@ -141,6 +146,8 @@ LAN_PAUSED = (
 # The events that show that a reply has begun: from then on others get their turn, too.
 _FIRST_WORDS = {"delta", "thinking", "tool_call", "assistant", "done", "error"}
 STILL_WORKING = "Cagentic is still working on the previous message."
+# A routine leaves a model on this computer alone until nothing was said for so many seconds.
+ROUTINE_QUIET = 180.0
 # What a message gets after the last model on this computer was deleted.
 NO_MODEL = "No model is selected. Choose or download one first."
 # How many seconds a new chat's first reply waits for the chat's name.
@@ -159,6 +166,11 @@ NOT_SAVED = (
     "This chat can't be saved right now, so closing Cagentic would lose it. Check that your disk "
     "isn't full, and copy what you want to keep."
 )
+
+# What a request gets that isn't carried out. The page shows these as they are.
+UNREADABLE = "This didn't arrive complete, so nothing was changed. Try again."
+TOO_LONG = "This text is too long to send. Put it in a file and add that instead."
+NO_SUCH_ROUTE = "This version of Cagentic can't do that."
 
 # Hostnames we treat as the loopback interface for Host/Origin checks.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", ""})
@@ -215,7 +227,7 @@ GATEWAY_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("groups", "[enable|disable <name>]", "Turn groups of tools on or off"),
     ("plan", "[on|off]", "Plan first, without changing anything"),
     ("yolo", "[on|off]", "Act without asking you first"),
-    ("notes", "", "List saved notes"),
+    ("notes", "[name]", "List your notes, or show one"),
     ("mcp", "[server]", "List connected MCP servers and their tools"),
     ("name", "[name]", "Show or set your name"),
     ("host", "[url]", "Show or change the Ollama address"),
@@ -314,6 +326,7 @@ _CHAT_GONE = "This chat isn't there any more. Was it deleted in another window?"
 _CHAT_BUSY = (
     "It is still being answered in another window. Stop it there, or wait until it is done."
 )
+_SOME_CHAT_BUSY = _CHAT_BUSY.replace("It", "A chat", 1)  # for what is done to all of them
 RESPONSE_STYLES = ("default", "concise", "detailed")
 _RESPONSE_STYLE_PROMPTS = {
     "concise": (
@@ -330,12 +343,12 @@ GATEWAY_COMMAND_NAMES = frozenset(name for name, _args, _hint in GATEWAY_COMMAND
 _GATEWAY_ARGUMENTS = {name: args for name, args, _hint in GATEWAY_COMMANDS}
 
 
-def _gateway_help_text() -> str:
-    usages = [f"/{name}{f' {args}' if args else ''}" for name, args, _ in GATEWAY_COMMANDS]
+def _gateway_help_text(commands: list[dict]) -> str:
+    usages = [f"/{c['name']} {c['args']}".rstrip() for c in commands]
     width = max(len(usage) for usage in usages) + 2
     lines = ["Commands:"]
-    for usage, (_name, _args, hint) in zip(usages, GATEWAY_COMMANDS):
-        lines.append(f"  {usage:<{width}}{hint}")
+    for usage, command in zip(usages, commands):
+        lines.append(f"  {usage:<{width}}{command['hint']}")
     return "\n".join(lines)
 
 
@@ -385,6 +398,9 @@ class _GatewayHTTPServer(ThreadingHTTPServer):
     # that, and the option means something else there: two programs may listen on the same port,
     # and which of them answers the window is left to chance.
     allow_reuse_address = os.name != "nt"
+    # Connections that may wait to be answered. It was five: with two windows opening at once some
+    # waited a whole second, and Windows turns away what doesn't fit.
+    request_queue_size = 128
 
     def server_bind(self) -> None:
         if (exclusive := getattr(socket, "SO_EXCLUSIVEADDRUSE", None)) is not None:  # Windows
@@ -430,6 +446,10 @@ class _Stream:
             return False
 
 
+def _sentence(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
 class _ClientGone(Exception):
     """Raised when the browser hangs up mid-stream."""
 
@@ -440,6 +460,26 @@ class _NoReply(OllamaError):
     def __init__(self, text: str, code: str = "other") -> None:
         super().__init__(text, retry=False)
         self.code = code
+
+
+class _Refused(Exception):
+    """A request that isn't carried out. The text is what the person reads."""
+
+    def __init__(self, status: int, text: str) -> None:
+        super().__init__(text)
+        self.status = status
+
+
+def _in_plain_words(exc: Exception) -> str:
+    """What the person reads when something failed that nobody had foreseen."""
+    if cannot_save := storage.cannot_save():
+        return cannot_save
+    if isinstance(exc, storage.InUse):
+        return str(exc)
+    return (
+        "Something went wrong in Cagentic. Try again. If it keeps happening, close Cagentic and "
+        "open it again."
+    )
 
 
 from .engine import (
@@ -509,6 +549,28 @@ def _upload_kind(path: Path) -> str:
     if documents.is_document(path):
         return "document"
     return "text"
+
+
+_NAME_IT = (
+    "Give this conversation a short title: 3-6 plain words, no quotes, no trailing punctuation. "
+    "Reply with the title only, in the same language as the conversation."
+)
+# A chat that begins with "hi" is named by a later message, up to about the sixth.
+_STILL_NEW = 12
+
+
+def _says_little(message: str) -> bool:
+    """Whether a message is too short to name a chat after: "hi", "you there?", only a file."""
+    without_files = sessions.MENTION_RX.sub("", message).strip()
+    # Chinese and Japanese put no spaces between their words.
+    signs = len(re.findall(r"[\u3040-\u30ff\u3400-\u9fff]", message))
+    return not without_files or (
+        len(message.split()) <= 3 and len(without_files) <= 24 and signs <= 5
+    )
+
+
+def _first_words(message: str) -> str:
+    return sessions.derive_title([{"role": "user", "content": message}])
 
 
 def _as_title(text: str) -> str:
@@ -630,16 +692,18 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
     from .engine import _summarize_args
     from .tools import canonical_name
 
-    results: list[tuple[str, str, bool]] = []  # tool name, result text, whether it ran
+    # Tool name, result text, whether it ran, and what it did to a memory or a skill.
+    results: list[tuple[str, str, bool, dict | None]] = []
     for m in messages[start : start + len(tool_calls) * 2]:
         role = m.get("role")
         content = m.get("content") or ""
         ran = not m.get("_unrun")
         if role == "tool":
-            results.append((m.get("name", "?"), content, ran))
+            results.append((m.get("name", "?"), content, ran, m.get("_undo")))
         elif role == "user" and content.startswith("Tool result for "):
             header, _, rest = content.partition("\n")
-            results.append((header[len("Tool result for ") :].rstrip(":"), rest, ran))
+            called = header[len("Tool result for ") :].rstrip(":")
+            results.append((called, rest, ran, m.get("_undo")))
         elif role == "system":
             continue  # loop-steering notes interleave with results
         else:
@@ -657,13 +721,15 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
                 args = {}
         ok = None
         first_line = result = ""
-        ran = True
-        for j, (rname, result, ran) in enumerate(results):
+        ran, undo = True, None
+        for j, (rname, result, ran, undo) in enumerate(results):
             if rname == name:
                 ok = not result.startswith("ERROR")
                 first_line = result.splitlines()[0][:300] if result else ""
                 results.pop(j)
                 break
+        else:
+            undo = None
         if ok is not None and not ran:
             continue
         tool = canonical_name(name)  # the live row says "Ran command" for a call to `bash` too
@@ -677,10 +743,13 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
         }
         if ok is not None:
             detail |= steps.told(tool, args, result, about)
+        if undo:
+            # False once the memory or the skill has been changed again since.
+            detail["undo"] = undo if _learn.kept_by(undo).still_holds(undo) else False
         # What these two put on the page besides their row. The stream sends it as an event of
         # its own; a chat opened again has only the call to rebuild it from.
         if name == "show_widget" and ok and first_line.startswith("OK: displayed"):
-            detail["widget"] = {k: args.get(k) for k in ("type", "title", "data")}
+            detail["widget"] = dict(zip(("type", "title", "data"), widget_call(args)))
         elif name == "ask_user_question" and not first_line.startswith("ERROR: no terminal"):
             detail["question"] = {
                 "question": str(args.get("question") or args.get("prompt") or args.get("q") or ""),
@@ -728,8 +797,8 @@ Panel schemas (pick the type that fits; all fields optional except shown):
   {"panel":"alert","level":"info|warn|critical","title":"...","text":"..."}
   {"panel":"progress","title":"...","items":[{"label":"...","pct":75}]}
   {"panel":"map","title":"...","lat":34.05,"lon":-118.24,"label":"..."}
-  {"panel":"bar","title":"...","labels":["Jan","Feb"],"values":[42,87],"color":"#7cc4ff"}
-  {"panel":"line","title":"...","labels":["Mon","Tue"],"datasets":[{"label":"CPU","values":[30,80],"color":"#7cc4ff"}]}
+  {"panel":"bar","title":"...","labels":["Jan","Feb"],"values":[42,87]}
+  {"panel":"line","title":"...","labels":["Mon","Tue"],"datasets":[{"label":"CPU","values":[30,80]}]}
   {"panel":"pie","title":"...","labels":["A","B","C"],"values":[40,35,25]}
   {"panel":"clear"}   ← clears the output workspace when you want a fresh display
 
@@ -744,6 +813,7 @@ Rules:
 - Emit `hud` blocks ONLY for things worth visualizing. Don't wrap every reply.
 - Each block = exactly one JSON object, valid JSON, double quotes.
 - Use charts (bar/line/pie) for numeric comparisons, trends, and distributions.
+  They have their own colors; add "color":"#rrggbb" only if the user asks for one.
 - Use interactive panels when you want the user to pick, confirm, or fill in
   something — clicking a button/choice or submitting a form sends that text
   back to you as their next message, so phrase prompts as the user would reply.
@@ -776,6 +846,33 @@ def _pasted_key(text: str) -> str:
     """
     seen = "".join(ch for ch in text if ch not in "\u200b\u200c\u200d\u2060\ufeff").strip()
     return _KEY_WRAPPER.sub("", seen, count=1).strip(" \t\r\n;,\"'`\u201c\u201d\u2018\u2019")
+
+
+_URL_SIGN_IN = re.compile(r"://[^/\s@]+@")
+
+
+def _without_keys(value: object, kind: str) -> object:
+    """An MCP server's or a hook's command or address, for a file that promises to hold no keys.
+
+    A key can be any argument or any part of an address, so only the program and the host are
+    named.
+    """
+    if kind == "url":
+        try:
+            return urlparse(str(value)).hostname or "(left out)"
+        except ValueError:  # not an address: written by hand
+            return "(left out)"
+    words = value if isinstance(value, list) else str(value or "").split()
+    if kind == "args" or not words:
+        return "(left out)" if words else value
+    return str(words[0]) + (" (the rest is left out)" if len(words) > 1 else "")
+
+
+def _changed_at(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def _looks_like_a_key(key: str) -> bool:
@@ -866,7 +963,8 @@ class Gateway:
         raw_token = gw_cfg.get("token")
         pinned = raw_token.strip() if isinstance(raw_token, str) else ""
         self.token = pinned or secrets.token_urlsafe(32)
-        # Set by the Mac desktop app: its window's page may use eval (see _CSP_DESKTOP_EVAL).
+        # Set by the desktop app on a Mac and on Linux: its window's page may use eval (see
+        # _CSP_DESKTOP_EVAL).
         self.desktop_shell_eval = False
 
         # A pairing window is opened deliberately (/token) and closes on the
@@ -924,6 +1022,9 @@ class Gateway:
         # _run_proactive_routine), but still visible to is_busy.
         self._routine_lock = threading.Lock()
         self._routine_waits: dict[str, float] = {}  # since when, by id: see _routine_may_load
+        self._routine_id = ""  # which one is running
+        self._routine_stop = threading.Event()  # set to end it, and its call hung up
+        self._routine_call = hang_up.Call()
         self._actors_lock = threading.Lock()
         self._actors: dict[str, dict] = {}
         self._github_said: dict[str, str] = {}  # about the token saved last: see _use_github_token
@@ -934,6 +1035,8 @@ class Gateway:
         # Holds a chosen model together with its client, and with the start and end of a reply.
         self._model_lock = threading.RLock()
         self._default_workspace = agent.state.workspace.resolve()
+        # Where the open chat began, to see that it was moved, and the folder it should have.
+        self._opened_in, self._missing_folder = self._default_workspace, ""
         self.workspace_policy = WorkspacePolicy.from_config(config, self._default_workspace)
         self.proactive_monitor = proactive.ProactiveMonitor(
             config,
@@ -1440,6 +1543,10 @@ class Gateway:
         turns run concurrently under their own locks — a shared field would let one chat's persona
         leak into another's.
         """
+        engine = engine or self.engine
+        if engine.plans is None:
+            # Not a part of this text: it is kept for as long as a chat is open (plans.py).
+            engine.plans = plans.Plans()
         parts: list[str] = []
         prompt = self._user_system_prompt if system_prompt is None else system_prompt
         if prompt:
@@ -1448,12 +1555,9 @@ class Gateway:
         if style:
             parts.append(style)
         # A thousand tokens about panels are more than a small model has to spare for looks.
-        window = (engine or self.engine).context_window(ask=False)
+        window = engine.context_window(ask=False)
         if (self.panels_enabled if panels is None else panels) and not 0 < window < SMALL_WINDOW:
             parts.append(_HUD_INSTRUCTIONS)
-        parts.append(personal_os.system_context())
-        parts.append(inbox.system_context())
-        parts.append(routines.system_context())
         return "\n\n".join(part for part in parts if part)
 
     @staticmethod
@@ -1711,10 +1815,21 @@ class Gateway:
             if mark == self._saved_mark or (self._in_turn and sessions.newer(self.session)):
                 return
             self.session["messages"] = messages
+            self._note_folder()
             sessions.save(self.session, touch=mark[0] != self._saved_mark[0])
             if self.session["messages"] is not messages:
                 _load(self.engine, self.session["messages"])  # somebody else added to it
             self._saved_mark = self._chat_mark()
+
+    def _note_folder(self) -> None:
+        """Keep where the open chat was moved to ("use my site folder"), for when it is opened again.
+
+        It was forgotten as soon as another chat was opened: the next "make the header blue" was
+        done in the usual folder, where the file isn't."""
+        at = self.agent.state.workspace
+        if at != self._opened_in:
+            self._opened_in, self._missing_folder = at, ""
+            self.session["workspace"] = "" if at == self._default_workspace else str(at)
 
     def _save_actor(self, actor: dict, *, mid_turn: bool = False) -> None:
         """_save_current for a chat that is answered without being the open one."""
@@ -1766,10 +1881,7 @@ class Gateway:
                 return
             self.session = newer
             _load(self.engine, newer["messages"])
-            try:
-                self._activate_session_project()
-            except WorkspaceError:
-                _log.warning("the open chat's folder is gone", exc_info=True)
+            self._activate_session_project(needed=False)
             self._saved_mark = self._chat_mark()
 
     def _flush(self) -> None:
@@ -1795,16 +1907,8 @@ class Gateway:
         `_save_current` skips a chat with no messages, so emptying the engine is what makes
         those flushes no-ops.
         """
-        self.engine.learner.drop(self.engine.messages)  # nor remember what it said
         self.engine.reset()
         self.session["messages"] = []
-
-    def _drop_learning(self) -> None:
-        """What was just deleted must not come back as something Cagentic "noticed"."""
-        engines = [self.engine, self.agent.engine]
-        engines += [actor["engine"] for actor in self._actors.values()]
-        for engine in engines:
-            engine.learner.drop(engine.messages)
 
     def _interrupt_turn(self, timeout: float = 15.0) -> bool:
         """Abort any in-flight turn and wait for it to finish saving into the
@@ -1913,6 +2017,26 @@ class Gateway:
         # layers, but the user would see their progress bar silently vanish.
         return self._answering() or self.pulls.active() or self.big_pulls.active()
 
+    def waiting(self) -> dict[str, dict]:
+        """What stands still until the person answers, by the id of its card in the chat."""
+        with self._perm_cv:
+            approvals = list(self._perm_pending)
+        with self._ask_cv:
+            questions = list(self._ask_pending)
+        asks = {"title": "Waiting for your OK", "body": "Cagentic asks before it goes on."}
+        wants = {"title": "Waiting for your answer", "body": "Cagentic has a question for you."}
+        return dict.fromkeys(approvals, asks) | dict.fromkeys(questions, wants)
+
+    def works_alone(self) -> bool:
+        """Is something going on that needs nobody, only a computer that stays awake?
+
+        Not a reply that waits for an answer, nor a download that nothing arrives for: both can
+        take all night.
+        """
+        if any(p["state"] == "running" and not p["waiting"] for p in self.list_pulls()):
+            return True
+        return self._answering() and not self.waiting()
+
     def _answering(self) -> bool:
         return self._routine_lock.locked() or self._replying()
 
@@ -1935,18 +2059,14 @@ class Gateway:
 
     def _in_use(self, spec: str) -> bool:
         """At work, or learning from the reply it has just written? Then it isn't freed yet."""
-        learning = [e.learner.using for e in self._engines()]
-        models = [_spec_for(*using) for using in learning if using is not None]
-        return self._at_work(spec) or self._model_id(spec) in map(self._model_id, models)
-
-    def _engines(self) -> list:
-        with self._actors_lock:
-            return [self.engine, *(a["engine"] for a in self._actors.values())]
+        if self._at_work(spec):
+            return True
+        learning = _learn.passes.using()
+        return learning is not None and self._model_id(_spec_for(*learning)) == self._model_id(spec)
 
     def _stop_learning(self) -> None:
         """What a model learns from a chat never keeps anybody waiting for the model."""
-        for engine in self._engines():
-            engine.learner.stop()
+        _learn.passes.stop()
 
     @contextlib.contextmanager
     def _errand(self, engine, busy: Callable[[], bool]) -> Iterator[hang_up.Call]:
@@ -2077,6 +2197,19 @@ class Gateway:
                 out[-1].setdefault("notes", []).extend(m["_notes"])
         return out
 
+    def add_page(self, page: dict) -> tuple[dict, int]:
+        """Keep the page beside the extension's side panel as a file for the next message.
+
+        One like any other that is added: it stands above the message box, and can be taken out
+        again. "Add page" used to be refused every time. Had it worked, the page would have waited
+        out of sight for the next message, in whichever chat that was.
+        """
+        try:
+            name, text = web.as_file(page)
+        except web.WebError as exc:
+            return {"error": f"{str(exc)[0].upper()}{str(exc)[1:]}"}, 400
+        return self.save_upload(name, base64.b64encode(text.encode("utf-8")).decode("ascii"))
+
     def add_page_context(self, text: str) -> dict:
         """Queue browser page context to ride along with the next message.
 
@@ -2150,8 +2283,6 @@ class Gateway:
         models. Routing uploads through it means one attachment code path
         serves the terminal and the browser instead of two that drift.
         """
-        import base64
-
         from .tools import PathEscapeError, _resolve_contained
 
         safe = _safe_upload_name(name)
@@ -2230,14 +2361,13 @@ class Gateway:
         kind = _PICTURE_TYPES.get(Path(path).suffix.lower())
         if kind is None:
             return None
-        # The chat may have been held while Cagentic worked in another folder.
-        for workspace in dict.fromkeys([self.agent.state.workspace, *self._folders_with_uploads()]):
-            try:
+        # The chat may have been held while Cagentic worked in another folder, or was moved since.
+        here = (self.agent.state.workspace, self._default_workspace)
+        for workspace in dict.fromkeys([*here, *self._folders_with_uploads()]):
+            with contextlib.suppress(PathEscapeError, OSError, ValueError):
                 target = _resolve_contained(path, workspace)
                 if target.is_relative_to(_resolve_contained(UPLOAD_DIR, workspace)):
                     return target.read_bytes(), kind
-            except (PathEscapeError, OSError, ValueError):
-                continue
         return None
 
     def show_file(self, path: str, how: str) -> tuple[dict, int]:
@@ -2299,6 +2429,15 @@ class Gateway:
             # A new chat isn't in the list yet, so nothing else says which project it was started in.
             "project_id": self.session.get("project_id") or "",
         }
+        if self._missing_folder and current["messages"]:
+            current["messages"][-1].setdefault("notes", []).append(
+                {
+                    "kind": "warn",
+                    "text": f"This chat belongs to the folder {self._missing_folder}, which can't "
+                    f"be opened. Cagentic works in {self.agent.state.workspace} instead. To use "
+                    "another folder, ask for it here.",
+                }
+            )
         if self.session.get("project") is not None:
             current["project"] = self.session["project"]
         if instead := self._stands_in_for():
@@ -2367,16 +2506,34 @@ class Gateway:
             self._activate_session_project()
         return requested
 
-    def _activate_session_project(self) -> None:
-        project = self.session.get("project")
-        workspace = self._default_workspace
-        repository = None
-        boundary = None
-        if project and project.get("kind") == "gatewayFolder":
-            workspace = self.workspace_policy.validate(project.get("value"))
-            boundary = workspace
-        elif project and project.get("kind") == "repository":
+    def _activate_session_project(self, needed: bool = True) -> None:
+        """Work where the open chat works: in its project's folder, in the one it was moved to, or
+        in the usual one.
+
+        `needed` is for a client that names the folder: it must not get another one. The page opens
+        the chat all the same and says which folder is missing. It refused to, and nothing in that
+        chat could be read any more.
+        """
+        pinned = self.session.get("project")
+        project = pinned if isinstance(pinned, dict) else {}
+        workspace, repository = self._default_workspace, None
+        boundary, missing = None, ""
+        if project.get("kind") == "gatewayFolder":
+            try:
+                workspace = boundary = self.workspace_policy.validate(project.get("value"))
+            except WorkspaceError:
+                if needed:
+                    raise
+                missing = str(project.get("value") or "")
+        elif project.get("kind") == "repository":
             repository = project.get("value")
+        moved = str(self.session.get("workspace") or "")
+        if moved and boundary is None:
+            if os.path.isdir(moved):
+                workspace, missing = Path(moved), ""
+            else:
+                missing = missing or moved
+        self._opened_in, self._missing_folder = workspace, missing
         self.agent.state.update(
             workspace=workspace,
             default_repository=repository,
@@ -2395,7 +2552,7 @@ class Gateway:
         project = projects.load(session.get("project_id") or "") or {}
         context = [project.get("context") or ""]
         pinned = session.get("project") or {}
-        if pinned.get("kind") == "gatewayFolder":
+        if pinned.get("kind") == "gatewayFolder" and engine.state.workspace_boundary:
             context.append(
                 f"Pinned gateway folder project: {pinned.get('value')}. Use it as the working "
                 "directory."
@@ -2457,14 +2614,8 @@ class Gateway:
         if not data:
             return {"error": "It has been deleted."}
         if data.get("project") is not None:
-            try:
+            with contextlib.suppress(WorkspaceError):  # see _activate_session_project
                 data["project"] = self.validate_project(data["project"])
-            except WorkspaceError as exc:
-                folder = (data["project"] or {}).get("value")
-                return {
-                    "error": f"Its folder can't be used: {folder} ({exc}). Put the folder back, "
-                    "then open the chat again."
-                }
         chat_model = self._model_for_chat(data.get("model") or "")
         model_error = self._activate_model(chat_model) if chat_model else None
         if model_error:
@@ -2475,7 +2626,7 @@ class Gateway:
             self.session = data
             _load(self.engine, data.get("messages", []))
             self.engine.session_id = self.session["id"]
-            self._activate_session_project()
+            self._activate_session_project(needed=False)
             self._saved_mark = self._chat_mark()
         return self.current_chat()
 
@@ -2535,11 +2686,7 @@ class Gateway:
     def _ask_title(client, model: str, msgs: list[dict]) -> str:
         """Ask *model* for a 3-6 word title; "" when it can't give one."""
         convo = "\n".join(f"{m['role']}: {_clean(m.get('content') or '')[:300]}" for m in msgs[:4])
-        prompt = (
-            "Give this conversation a short title: 3-6 plain words, no "
-            "quotes, no trailing punctuation. Reply with the title only, in "
-            "the same language as the conversation.\n\n" + convo
-        )
+        prompt = f"{_NAME_IT}\n\n{convo}"
         try:
             # A new chat is named before its first reply starts, so this call is time the user
             # waits through: a local model is asked not to reason about five words first.
@@ -2548,32 +2695,49 @@ class Gateway:
             else:
                 ask = [{"role": "user", "content": prompt}]
                 reply = client.chat(model, ask, options={"temperature": 0.2}).get("content")
-            return _as_title(_clean(reply or ""))
+            title = _as_title(_clean(reply or ""))
         except Exception:
             if not hang_up.stopped():
                 _log.warning("autotitle: model call failed, falling back", exc_info=True)
             return ""
+        # A small model can repeat what it was asked for: a chat was called "3-6 plain words".
+        words, asked, said = (
+            set(re.findall(r"\w+", text.casefold())) for text in (title, _NAME_IT, convo)
+        )
+        return title if words - asked or words & said else ""
 
-    def _list_chat(self, session: dict, message: str, emit, save) -> str:
+    def _list_chat(self, engine, session: dict, emit, save) -> str:
         """Put a new chat in the sidebar, under its first words. Returns those, for a model to
-        find a better name, or "" when the person has given it one ("/new My title").
+        find a better name, or "" when it needs none: the person can give it one ("/new My title").
+        One that begins with "hi" is called that until a message says what it is about.
 
         As soon as the message is in it. The model can take minutes to load, and leaving the chat
         in that time, or closing the app, lost the message for good: it was in no list, in no file
         and no longer in the box.
         """
-        named = session.get("title") not in (None, "", "untitled", "New chat")
-        if not named:
-            session["title"] = sessions.derive_title([{"role": "user", "content": message}])
-        self._show_title(session, emit, save)
-        return "" if named else session["title"]
+        said = [text for role, text in sessions.spoken(engine.messages) if role == "user"]
+        if len(engine.messages) > _STILL_NEW or not said:
+            return ""
+        *before, asked = said
+        called = session.get("title")
+        if not before:
+            unnamed = called in (None, "", "untitled", "New chat")
+        else:
+            if _says_little(asked) or not all(map(_says_little, before)):
+                return ""
+            unnamed = called == _first_words(before[0])
+        if unnamed:
+            session["title"] = _first_words(asked)
+        if unnamed or not before:
+            self._show_title(session, emit, save)
+        return session["title"] if unnamed and not _says_little(asked) else ""
 
     @staticmethod
     def _show_title(session: dict, emit, save) -> None:
         save()
         emit("chat_titled", {k: session.get(k) for k in ("id", "title", "project_id")})
 
-    def _name_chat(self, engine, session: dict, words: str, message: str, emit, call, save) -> None:
+    def _name_chat(self, engine, session: dict, words: str, emit, call, save) -> None:
         """Have the model name a new chat, which has been called *words* so far.
 
         Mete's call (Dec 21): the title used to be written after the reply, and
@@ -2589,13 +2753,15 @@ class Gateway:
             return
         result: dict[str, str] = {}
         # An attachment by its name. Its whole path ended up in the sidebar.
-        message = re.sub(rf'@"?{re.escape(UPLOAD_DIR)}/[^/\s]+/([^\s"]+)"?', r"\1", message)
-        first = [{"role": "user", "content": message}]
+        said = [
+            {"role": role, "content": sessions.plain_words(text)}
+            for role, text in sessions.spoken(engine.messages)[-4:]
+        ]
         asking = hang_up.Call()
 
         def work() -> None:
             with hang_up.on(asking):
-                result["title"] = self._ask_title(client, model, first)
+                result["title"] = self._ask_title(client, model, said)
 
         worker = threading.Thread(target=work, name="cagentic-chat-title", daemon=True)
         worker.start()
@@ -2708,25 +2874,48 @@ class Gateway:
 
     # -- personal OS --------------------------------------------------------
 
+    def _model_in_use(self, quiet: float = 0.0) -> bool:
+        """Is the person waiting for a reply, or was the last one less than *quiet* seconds ago?"""
+        if self._turn_lock.locked():
+            return True
+        with self._actors_lock:
+            actors = list(self._actors.values())
+        if any(actor["lock"].locked() for actor in actors):
+            return True
+        chats = [s for s in (self.session, *(a["session"] for a in actors)) if s.get("messages")]
+        return any(time.time() - float(s.get("updated_at") or 0) < quiet for s in chats)
+
     def _run_proactive_routine(self, routine: dict) -> str | None:
         """Run one due routine as an unattended agent turn (routine_agent.py).
 
-        Returns None to defer: while a chat turn is running the routine waits
-        for the next monitor tick instead of competing with it for the model.
-        It used to take the turn lock and, when that was busy, record the
-        canned fallback as the day's run — so chatting at 8:00 silently cost
-        you the morning plan. It no longer holds the turn lock either: a
-        routine that can call tools takes long enough that the user's next
-        message would have bounced off "still working" for the whole run. Such a
-        message goes first, and the routine carries on after the reply.
+        Returns None to be asked again later: the person and the routine share one model. While
+        a reply is written, and for a few minutes after it, the routine waits: starting in between
+        two messages makes a local model read the whole chat again for the next one. A message
+        that comes while it runs goes first, and the routine goes on afterwards. It doesn't hold
+        the turn lock: the message would have bounced off "still working" for the whole run.
         """
-        if self._replying() or not self._model_spec:
+        from . import routine_agent, subagent
+
+        # Pressed "Run now": then only a reply that is being written comes first.
+        quiet = 0.0 if routine.get("asked") else ROUTINE_QUIET
+        shared = _parse_model(self._model_spec)[0] not in ("openai", "anthropic")
+        if shared and self._model_spec and self._model_in_use(quiet):
             return None
+        if not self._model_spec:
+            raise routine_agent.RoutineFailed(
+                "No model is chosen yet. Choose one at the top of the window, then run it again.",
+                "cant_run",
+            )
+        web = bool(routine.get("web"))
+        if web and not permissions.tool_is_enabled("web_search", self.agent.state):
+            raise routine_agent.RoutineFailed(
+                "It needs the web, and that is switched off in Settings > Tools.", "cant_run"
+            )
         if not self._routine_lock.acquire(blocking=False):
             return None
         try:
-            from . import routine_agent, subagent
-
+            self._routine_stop.clear()
+            self._routine_id = str(routine.get("id") or "")
             with self._model_lock:  # one model, whatever is being chosen at this moment
                 spec = self._spec_of(self.engine)
                 # Its own client where the shared one is not thread-safe (the
@@ -2738,10 +2927,11 @@ class Gateway:
                     state=SimpleNamespace(active_model_spec=spec),
                 )
             run = None
-            with self._errand(worker, self._replying) as call:
+            with self._errand(worker, lambda: self._model_in_use(quiet)) as call:
+                self._routine_call = call
                 try:
                     if self._runs_here(worker):
-                        if not self._routine_may_load(str(routine.get("id") or ""), spec):
+                        if not self._routine_may_load(self._routine_id, spec):
                             return None
                         self._bring_in_model(worker, lambda *_: None, call)
                     if not call.ended:
@@ -2755,17 +2945,26 @@ class Gateway:
                             home=self.engine.state.home,
                             tools_enabled=takes_tools(spec, self.config),
                             permission_rules=self.engine.state.permission_rules,
+                            web=web,
+                            stop_asked=self._routine_stop.is_set,
                         )
-                except Exception as e:
+                except Exception:
                     if not call.ended:
-                        raise RuntimeError(str(e)) from e
+                        raise
             if run is None or (call.ended and not run.actions):
+                if self._routine_stop.is_set():
+                    raise routine_agent.RoutineFailed("You stopped it.", "stopped")
                 if call.why:
-                    raise RuntimeError(call.why)
+                    raise routine_agent.RoutineFailed(call.why)
                 return None  # a chat needed the memory, or the app is quitting
             run.text = _clean(run.text)
-            return run.render()
+            said = run.render()
+            if routines.get_routine(self._routine_id):  # or it was deleted meanwhile
+                chat = routine_agent.keep(routine, said, spec or self._model_spec)
+                routines.keep_chat(self._routine_id, chat)
+            return said
         finally:
+            self._routine_id = ""
             self._routine_lock.release()
 
     def _routine_may_load(self, routine: str, spec: str) -> bool:
@@ -2774,6 +2973,8 @@ class Gateway:
         Loading it unseen would push out a model somebody is using, here or in another program.
         That one leaves by itself some time after its last use, so the routine waits for that.
         """
+        from . import routine_agent
+
         key = self._model_id(spec)
         inside = [row for row in self.memory_status()["models"] if row["state"] != "error"]
         if not inside or any(self._model_id(row["name"]) == key for row in inside):
@@ -2783,7 +2984,100 @@ class Gateway:
             return False
         del self._routine_waits[routine]
         there, wanted = (model_display_name(m)[0] for m in (inside[0]["name"], spec))
-        raise RuntimeError(f"{there} stayed in memory, so {wanted} wasn't loaded for it.")
+        raise routine_agent.RoutineFailed(
+            f"{there} stayed in memory, so {wanted} wasn't loaded for it."
+        )
+
+    def notices(self) -> dict:
+        """What waits for the person: a reminder that is due, an event, a routine's result."""
+        board = proactive.board()
+        for item in board["items"]:
+            # Whether the system showed it too. If not, the page says it when it comes.
+            item["announced"] = item["id"] not in self.proactive_monitor.for_the_page
+        return board
+
+    def answer_notice(self, data: dict) -> dict:
+        action = str(data.get("action") or "")
+        try:
+            if action == "read_all":
+                proactive.mark_all_read()
+                return self.notices()
+            said = proactive.answer(str(data.get("id") or ""), action, str(data.get("until") or ""))
+        except ValueError as exc:
+            return {"error": str(exc)}
+        return {**self.notices(), "said": said}
+
+    def planned(self) -> dict:
+        """What Settings > Notifications lists: all that Cagentic will say or do by itself."""
+        return {
+            "reminders": [
+                {"id": r.id, "text": r.text, "when": _sentence(r.due()) or "Without a time"}
+                for r in reminders.list_all()
+            ],
+            "routines": [self._planned_routine(r) for r in routines.list_routines()],
+        }
+
+    def _planned_routine(self, routine: dict) -> dict:
+        rid, ran = routine["id"], when.say(float(routine.get("last_run_at") or 0))
+        failing = self.proactive_monitor.failing.get(rid)
+        running = self._routine_lock.locked() and self._routine_id == rid
+        if running:
+            state = "Running now…"
+        elif routines.is_asked(rid):
+            state = "Starting…"
+        elif failing:
+            state = f"It couldn't run yet, and is tried again in a few minutes. {failing[2]}"
+        elif routines.is_due(routine):
+            state = "It is due, and starts when nothing was said for a few minutes."
+        elif routine.get("last_error"):
+            state = f"It didn't run {ran}. {routine['last_error']}"
+        else:
+            state = f"Last run {ran}" if routine.get("last_run_at") else "Not run yet"
+        coming = routine.get("next_run_at")
+        times = [_sentence(routines.say_times(routine))]
+        times += [f"next {when.say(coming)}"] if coming else ["off"]
+        times += ["uses the web"] if routine.get("web") else []
+        return {
+            "id": rid,
+            "name": routine["name"],
+            "task": routine.get("prompt") or "",
+            "when": " · ".join(times),
+            "enabled": bool(coming),
+            "running": running or routines.is_asked(rid),
+            "state": state,
+            "failed": bool(failing or routine.get("last_error")) and not running,
+            "chat": routine.get("chat") or "",
+        }
+
+    def change_planned(self, data: dict) -> dict:
+        """The buttons in those lists."""
+        item, action, said = str(data.get("id") or ""), str(data.get("action") or ""), ""
+        found: Any = None
+        if data.get("kind") == "reminder":
+            if action == "done":
+                found = reminders.done(item)
+                back = found.due_at if found and found.repeat else None
+                said = f"Done. It comes back {when.say(back)}." if back else "Done."
+            elif action == "delete":
+                found, said = reminders.delete(item), "Reminder deleted."
+        elif action == "run":
+            if not self.proactive_monitor.running:
+                return {"error": 'Turn on "Reminders, deadlines and routines" first.'}
+            found = routines.run_now(item)
+        elif action in ("on", "off"):
+            found = routines.update_routine(item, enabled=action == "on")
+        elif action in ("stop", "delete"):
+            if self._routine_id == item:
+                self._routine_stop.set()
+                self._routine_call.hang_up()
+            found = routines.get_routine(item)
+            if action == "delete":
+                found, said = routines.delete_routine(item), "Routine deleted."
+        if not found:
+            return {"error": "That is gone. It was deleted somewhere else."}
+        return {**self.planned(), "said": said}
+
+    # -- settings -----------------------------------------------------------
 
     def get_settings(self) -> dict:
         # Collect models from all configured providers, flattened to one list.
@@ -2850,46 +3144,17 @@ class Gateway:
             "workspace_words": in_words(self._default_workspace),
             "version": __import__("cagentic").__version__,
             "file_problem": _config.file_problem(),
+            "data_problem": storage.problem(),
         }
-
-    # Settings > Tools: what each group of tools is called there and what a person gets from it, in
-    # the order of the page. The rest is folded away under "More": it is how Cagentic works, not
-    # what it is for. A group missing here still shows, there and under its own name, so adding
-    # one to TOOL_GROUPS can't hide it.
-    _TOOLS_SHOWN: dict[str, tuple[str, str]] = {
-        "files": ("Files", "Read, search and change files in its folder."),
-        "web": ("Web", "Search the web and read pages."),
-        "shell": ("Commands", ""),  # see _commands_reach
-        "memory": ("Memory", "Remember things about you from one chat to the next."),
-        "notes": ("Notes", "Write notes, and look things up in them and in past chats."),
-        "reminders": ("Reminders", "Remind you at the time you say."),
-        "life": ("Calendar and goals", "Keep your events, goals and inbox, and run routines."),
-        "browser": ("Browser", "Read and use pages in your Chrome."),
-        "github": ("GitHub", "Look through repositories, issues and pull requests."),
-        "widgets": ("Charts and tables", "Draw charts, tables and cards in replies."),
-    }
-    _TOOLS_FOLDED: dict[str, tuple[str, str]] = {
-        "mcp": ("MCP servers", "Use other services, such as Notion or Slack."),
-        "tasks": ("Task list", "Keep track of the steps of a longer job."),
-        "planning": ("Plans", "Show you a plan before starting on a big job."),
-        "interaction": ("Questions", "Ask you when a choice is yours."),
-        "coding": ("Code", "Edit code and notebooks, and check them for mistakes."),
-        "git": ("Git", "See what changed in a project, and commit it."),
-        "workspace": ("Project copies", "Try changes in a copy of a project first."),
-        "subagent": ("Helpers", "Hand parts of a job to a helper."),
-        "teams": ("Teams", "Set up helpers that stay and write to each other."),
-        "system": ("Skills and settings", "Use skills, and look up or change its own settings."),
-    }
 
     def _tool_group_settings(self) -> list[dict]:
         active = active_groups(self.agent.state.tool_groups)
         servers = list(command_utils.mcp_server_config(self.config))
-        known = {**self._TOOLS_SHOWN, **self._TOOLS_FOLDED}
         groups = []
-        for name in dict.fromkeys([*known, *TOOL_GROUPS]):
+        for name in dict.fromkeys([*GROUP_LABELS, *TOOL_GROUPS]):
             if name not in TOOL_GROUPS:
                 continue
-            label, hint = known.get(name, (name.capitalize(), ""))
+            label, hint = GROUP_LABELS.get(name, (name.capitalize(), ""))
             if name == "shell":
                 hint = self._commands_reach()
             elif name == "mcp" and servers:
@@ -2901,7 +3166,8 @@ class Gateway:
                     "hint": hint,
                     "enabled": self.panels_enabled if name == "widgets" else name in active,
                     # One that somebody set up is no longer a detail.
-                    "more": name not in self._TOOLS_SHOWN and not (name == "mcp" and servers),
+                    "more": (name in FOLDED_GROUPS or name not in GROUP_LABELS)
+                    and not (name == "mcp" and servers),
                 }
             )
         return groups
@@ -2918,44 +3184,22 @@ class Gateway:
 
         Browser, GitHub and MCP could be switched on and said "Saved", and nothing told the
         person that each one needs something else as well."""
-        bridge = self.agent.state.browser
-        if bridge is None or not bridge.running:
-            chrome = "closed"
-        elif bridge.is_connected():
-            chrome = "connected"
-        else:
-            chrome = "refused" if bridge.auth_failing() else "waiting"
-        folder = extension_folder()
+        state = self.agent.state
         from_env = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-        token = self.agent.state.github_token or from_env
+        token = state.github_token or from_env
         return {
-            "browser": {"state": chrome, "extension": str(folder) if folder else ""},
+            # While it is off nobody is told, and asking would put the extension's files in place.
+            "browser": bridge_of(state, self.config).how_to_connect()
+            if "browser" in active_groups(state.tool_groups)
+            else {},
             "github": {
                 "token": bool(token),
                 "hint": self._key_hint(token),
-                "from_env": bool(from_env) and not self.agent.state.github_token,
+                "from_env": bool(from_env) and not state.github_token,
                 **self._github_said,
             },
             "mcp": {"servers": list(command_utils.mcp_server_config(self.config))},
         }
-
-    def browser_code(self) -> dict:
-        """The code the Chrome extension has to be given once, for the person to copy."""
-        bridge = self.agent.state.browser
-        return {"code": bridge.token if bridge is not None else ""}
-
-    def _open_browser_bridge(self) -> None:
-        """Let the Chrome extension connect, now that Browser was switched on. The bridge may be
-        off in the settings file, or its port was taken when the app started."""
-        state = self.agent.state
-        _config.set_value(self.config, "browser.enabled", True)
-        if state.browser is None:
-            bridge = bridge_from(self.config)
-            if bridge.start():
-                bridge.set_status(model=self.agent.model, activity="idle")
-                state.update(browser=bridge)
-            else:
-                _log.warning("browser bridge: %s", bridge.error)
 
     def _use_github_token(self, token: str | None) -> None:
         """Save a GitHub access token, and ask GitHub whose it is: one that was only half copied
@@ -4092,6 +4336,8 @@ class Gateway:
             enabled = incoming_bool("memory_learn")
             if enabled is not None:
                 _config.set_value(cfg, "memory.learn", enabled)
+                if not enabled:
+                    _learn.passes.drop()  # nor from what was said until now, once it is on again
         if "tool_groups" in data:
             error = self._update_tool_groups(data["tool_groups"])
             if error:
@@ -4250,6 +4496,8 @@ class Gateway:
                     "name": sk.name,
                     "description": sk.description,
                     "updated": sk.updated,
+                    "updated_at": _changed_at(sk.path),
+                    "source": sk.source,
                     "path": str(sk.path),
                     # The steps themselves, so Settings can show what Cagentic
                     # wrote instead of only a name: a skill you can't read is a
@@ -4264,9 +4512,6 @@ class Gateway:
         from . import memory as _memory
 
         if data.get("all") is True:
-            # First, or a pass that is waiting for the model writes some of them back.
-            with self._actors_lock:
-                self._drop_learning()
             count = _memory.forget_all()
             self._refresh_shared_prompts()
             return {"ok": True, "forgotten": count, **self.memory_overview()}
@@ -4297,11 +4542,22 @@ class Gateway:
         self._refresh_shared_prompts()
         return {"ok": True, **self.memory_overview()}
 
+    def memory_undo(self, data: dict) -> dict:
+        """Take back what one call in a chat did to a memory or a skill."""
+        try:
+            _learn.kept_by(data).undo(data)
+        except ValueError as exc:  # MemoryRefused, SkillRefused
+            return {"error": str(exc)[:1].upper() + str(exc)[1:]}
+        self._refresh_shared_prompts()
+        return {"ok": True, **self.memory_overview()}
+
     def memory_update(self, data: dict) -> dict:
         from . import memory as _memory
 
         try:
-            _memory.update(str(data.get("id") or ""), str(data.get("text") or ""))
+            # In their own words now, whoever wrote it first.
+            text = str(data.get("text") or "")
+            _memory.update(str(data.get("id") or ""), text, source="told")
         except _memory.MemoryRefused as exc:
             return {"error": str(exc)[:1].upper() + str(exc)[1:]}
         self._refresh_shared_prompts()
@@ -4321,6 +4577,17 @@ class Gateway:
         self._refresh_shared_prompts()
         return {"ok": True, **self.memory_overview()}
 
+    def skill_restore(self, data: dict) -> dict:
+        """Put back a skill just removed from Settings (the toast's Undo)."""
+        from . import skills as _skills
+
+        try:
+            _skills.restore_skill(data.get("name"))
+        except _skills.SkillRefused as exc:
+            return {"error": str(exc)[:1].upper() + str(exc)[1:]}
+        self._refresh_shared_prompts()
+        return {"ok": True, **self.memory_overview()}
+
     def _update_tool_groups(self, changes: object) -> str | None:
         """Turn tool groups on or off from the settings page: ``{name: bool}``."""
         if not isinstance(changes, dict):
@@ -4336,10 +4603,13 @@ class Gateway:
                 groups.discard(name)
         state.update(tool_groups=groups)
         _config.set_value(self.config, "tool_groups", sorted(groups))
+        if changes.get("memory") is False:
+            _learn.passes.drop()
         if "widgets" in changes:
             _config.set_value(self.config, "gateway.panels", changes["widgets"])
         if changes.get("browser"):
-            self._open_browser_bridge()
+            # The settings file may say otherwise, and whoever switches it on wants it.
+            _config.set_value(self.config, "browser.enabled", True)
         self._refresh_shared_prompts()
         return None
 
@@ -4369,9 +4639,9 @@ class Gateway:
         try:
             with self._actors_lock:
                 if any(actor["lock"].locked() for actor in self._actors.values()):
-                    return {"error": "a chat is busy in another request"}
-                self._drop_learning()
+                    return {"error": _SOME_CHAT_BUSY}
                 self._actors.clear()
+            _learn.passes.drop()  # nothing deleted here comes back as something "noticed"
             # Detach the chat on screen first, or the save that precedes opening a
             # new one would write it straight back (the same trap delete_chat avoids).
             self._detach_current_session()
@@ -4447,55 +4717,58 @@ class Gateway:
         file carries no passwords or keys.
         """
         from . import integrations as _integrations
+        from . import memory as _memory
         from . import notes as _notes
         from . import storage as _storage
 
         self._flush()
 
-        def scrub(value, key=""):
+        def scrub(value, key="", settings=False):
             if isinstance(value, dict):
                 if key in ("env", "headers"):
                     # An MCP server's keys go by any name here, so none of the values go along.
                     return dict.fromkeys(value, "(left out)")
                 return {
-                    k: scrub(v, str(k))
+                    k: scrub(v, str(k), settings)
                     for k, v in value.items()
                     if not _config.is_secret_key(str(k))
                 }
+            if settings and key in ("command", "args", "url"):
+                return _without_keys(value, key)
             if isinstance(value, list):
-                return [scrub(v) for v in value]
+                return [scrub(v, key, settings) for v in value]
+            if settings and isinstance(value, str):
+                # An address with a sign-in in it, and a rule for a command that has a key in it.
+                value = _URL_SIGN_IN.sub("://", value)
+                if key in ("allow", "deny", "ask") and _memory.looks_secret(value):
+                    return "(left out)"
             return value
 
         store = scrub(_storage.export_all(exclude=self._EXPORT_SKIP))
         for calendar in store.get(_integrations._NS, []):
             # A calendar's private address is its password: whoever has it can read everything.
+            # The note about a failed update quotes the whole address.
             if isinstance(calendar, dict) and calendar.get("url"):
                 calendar["url"] = urlparse(str(calendar["url"])).hostname or ""
-        notes_out: dict[str, str] = {}
-        try:
-            for path in sorted(_notes.notes_dir(create=False).glob("*.md")):
-                try:
-                    notes_out[path.stem] = path.read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
-                    continue
-        except OSError:
-            pass
+                calendar.pop("last_error", None)
         return {
             "app": "Cagentic",
             "kind": "everything",
             "version": __import__("cagentic").__version__,
             "exported_at": int(time.time()),
             "store": store,
-            "notes": notes_out,
-            "settings": scrub(self.config),
+            "notes": {note.name: note.body for note in _notes.list_all()},
+            "settings": scrub(self.config, settings=True),
         }
 
     def _upload_folders(self) -> list[Path]:
-        """Where chats kept their attachments: in the workspace, in the ones before it and in each
-        project's folder."""
+        """Where chats kept their attachments: in the workspace, in the ones before it, in each
+        project's folder, and in the folders they were moved to."""
         folders = {self._default_workspace, self.agent.state.workspace}
         folders.update(self._folders_with_uploads())
         for entry in sessions.list_all():
+            if entry.get("workspace"):
+                folders.add(Path(entry["workspace"]))
             project = entry.get("project") or {}
             if project.get("kind") == "gatewayFolder":
                 with contextlib.suppress(WorkspaceError):
@@ -4528,6 +4801,8 @@ class Gateway:
         "skills",
         "transcripts",
         "backups",
+        "screenshots",  # of pages in their browser
+        "downloads",
     )
     _ERASE_FILES = ("reminders.json", "history")
 
@@ -4546,9 +4821,9 @@ class Gateway:
         try:
             with self._actors_lock:
                 if any(actor["lock"].locked() for actor in self._actors.values()):
-                    return {"error": "a chat is busy in another request"}
-                self._drop_learning()
+                    return {"error": _SOME_CHAT_BUSY}
                 self._actors.clear()
+            _learn.passes.drop()  # nothing deleted here comes back as something "noticed"
             self._detach_current_session()
             with self._context_lock:
                 self._pending_context.clear()
@@ -4564,14 +4839,14 @@ class Gateway:
                     shutil.rmtree(target, ignore_errors=True)
                     if target.exists():
                         failed.append(name)
-            for name in self._ERASE_FILES:
-                target = root / name
+            # With what was put aside of a damaged database: it holds the same things.
+            for target in (*(root / n for n in self._ERASE_FILES), *root.glob("state.damaged-*")):
                 try:
                     target.unlink()
                 except FileNotFoundError:
                     pass
                 except OSError:
-                    failed.append(name)
+                    failed.append(target.name)
             # The log is held open by its handler (and Windows won't unlink an
             # open file), so empty it in place instead.
             for log in (root / "logs").glob("*.log*") if (root / "logs").is_dir() else ():
@@ -4792,17 +5067,25 @@ class Gateway:
             "current": self.current_chat(),
             "settings": settings,
             "projects": self.list_projects(),
-            # The composer lists these when "/" is typed, from the same catalogue
-            # _handle_cmd answers to.
-            "commands": [
-                {"name": name, "args": args, "hint": hint} for name, args, hint in GATEWAY_COMMANDS
-            ],
+            "commands": self.list_commands(),
             # Collama-compat keys, kept for existing API clients.
             "workspace": str(self.agent.state.workspace),
             "effort": getattr(self.agent.state, "effort", "medium"),
             "yolo": settings["yolo"],
             "models": settings.get("models") or [],
         }
+
+    def list_commands(self) -> list[dict]:
+        """What the composer lists when "/" is typed: the catalogue _handle_cmd answers to, then
+        the commands of the folder the chat works in, which are sent like any other message."""
+        rows: list[dict] = [
+            {"name": name, "args": args, "hint": hint} for name, args, hint in GATEWAY_COMMANDS
+        ]
+        for name, summary in command_summaries(self.agent.state.workspace).items():
+            if name not in GATEWAY_COMMAND_NAMES:
+                hint = f"{summary} (this folder)"
+                rows.append({"name": name, "args": "[text]", "hint": hint, "message": True})
+        return rows
 
     # -- Collama-compat surface (alternate paths/shapes) ---------------------
 
@@ -4816,7 +5099,8 @@ class Gateway:
         if folder != self._default_workspace:
             storage.put(_WORKED_IN, str(self._default_workspace), str(self._default_workspace))
         self._default_workspace = folder
-        self._activate_session_project()
+        self.session.pop("workspace", None)  # the open chat works there too
+        self._activate_session_project(needed=False)
         try:
             self.engine.refresh_system_prompt()
         except Exception:
@@ -5414,12 +5698,12 @@ class Gateway:
                 """The message is in the chat. What there is to do before its model is asked."""
                 loading = 0
                 try:
-                    words = self._list_chat(session, message, emit, save) if is_first else ""
+                    words = self._list_chat(engine, session, emit, save)
                     loading = self._bring_in_model(engine, emit, call)
                     if not call.ended:
                         self._fit_to_model(engine)
                     if words and not call.ended:
-                        self._name_chat(engine, session, words, message, emit, call, save)
+                        self._name_chat(engine, session, words, emit, call, save)
                 except _ClientGone:
                     call.hang_up()  # nobody is left to read an answer
                 return loading
@@ -5659,7 +5943,14 @@ class Gateway:
                 return {"ok": False, "text": _gateway_usage(canonical_cmd)}
 
         if cmd in ("help", "?"):
-            return {"ok": True, "text": _gateway_help_text()}
+            text = _gateway_help_text(self.list_commands())
+            own = command_summaries(agent.state.workspace)
+            if taken := [f"/{name}" for name in own if name in GATEWAY_COMMAND_NAMES]:
+                text += (
+                    f"\n\nNot available: {', '.join(taken)} from this folder, because Cagentic has a "
+                    "command of that name. Rename the file."
+                )
+            return {"ok": True, "text": text}
 
         if cmd == "new":
             cur = self.new_chat()
@@ -5694,9 +5985,18 @@ class Gateway:
             groups = (
                 agent.state.tool_groups if agent.state.tool_groups is not None else DEFAULT_GROUPS
             )
-            lines = [f"model:     {self._model_spec or 'none'}"]
+            from . import diagnostics
+
+            # Whoever is sent this has to know which Cagentic it is, and what it has noticed itself.
+            lines = [f"version:   {diagnostics.about()}"]
+            for trouble in (_config.file_problem(), storage.problem()):
+                if trouble:
+                    lines.append(f"problem:   {trouble}")
+            lines.append(f"model:     {self._model_spec or 'none'}")
             lines.append(f"name:     {agent.state.user_name or '(not set)'}")
             lines.append(f"workspace: {agent.state.workspace}")
+            files = ", ".join(self.engine.instruction_labels())
+            lines.append(f"instructions: {files or 'no AGENTS.md or CLAUDE.md here'}")
             lines.append(
                 f"tools:    {'native' if agent.tools_enabled else 'text-protocol fallback'}"
             )
@@ -5735,9 +6035,7 @@ class Gateway:
         if cmd == "tools":
             mode = "native" if agent.tools_enabled else "text-protocol fallback"
             known = set(_all_tools())
-            active_groups = (
-                agent.state.tool_groups if agent.state.tool_groups is not None else DEFAULT_GROUPS
-            )
+            active = active_groups(agent.state.tool_groups)
             from .engine import _PANEL_TOOLS
 
             # A tool the engine withholds is not active, whatever the groups say —
@@ -5745,12 +6043,12 @@ class Gateway:
             withheld = set() if self.panels_enabled else set(_PANEL_TOOLS)
             active_names = {
                 name
-                for group in active_groups
+                for group in active
                 for name in TOOL_GROUPS.get(group, ())
                 if name in known and name not in withheld
             }
             lines = [f"{len(active_names)} of {len(known)} tools active ({mode}):"]
-            for group in sorted(active_groups):
+            for group in sorted(active):
                 names = sorted(
                     name
                     for name in TOOL_GROUPS.get(group, ())
@@ -5885,12 +6183,25 @@ class Gateway:
         if cmd == "notes":
             from . import notes as _notes
 
+            if full_arg:
+                one = _notes.get(full_arg)
+                if one is None:
+                    return {
+                        "ok": False,
+                        "error": f"No note is called '{full_arg}'. /notes lists them.",
+                    }
+                return {"ok": True, "text": one.body.strip()}
             all_notes = _notes.list_all()
-            if not all_notes:
-                return {"ok": True, "text": "no notes"}
+            off = "notes" not in active_groups(agent.state.tool_groups)
             lines = [note.short() for note in all_notes[:40]]
             if len(all_notes) > 40:
                 lines.append(f"…and {len(all_notes) - 40} more")
+            if not all_notes and not off:
+                lines = ["No notes yet. Ask Cagentic to write something down for you."]
+            if all_notes:
+                lines += ["", f"/notes <name> shows one. They are files in {_notes.notes_dir()}"]
+            if off:
+                lines.append("Notes are switched off. Settings > Tools switches them on.")
             return {"ok": True, "text": "\n".join(lines)}
 
         if cmd == "mcp":
@@ -5983,26 +6294,13 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:
         pass
 
-    _unread = 0  # bytes of the request's body that no route has read yet
-
     def handle_one_request(self) -> None:
         try:
             super().handle_one_request()
-            # What a route had no use for is still on the connection, in front of the next request.
-            # The page sends "{}" with Stop, and whatever it asked next was refused as "{}GET".
-            while self._unread > 0:
-                part = self.rfile.read(min(self._unread, 64 * 1024))
-                self._unread -= len(part) or self._unread
         except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
             # Windows often aborts connections when the browser navigates away
             # or cancels a request.  Silently ignore rather than printing a traceback.
             self.close_connection = True
-
-    def parse_request(self) -> bool:
-        parsed = super().parse_request()
-        length = (self.headers.get("Content-Length") or "").strip() if parsed else ""
-        self._unread = int(length) if length.isdecimal() else 0
-        return parsed
 
     # Conservative CSP. The UI is built from inline <script>/<style>, so we
     # keep 'unsafe-inline' for those, but lock everything else down so a
@@ -6017,14 +6315,18 @@ class _Handler(BaseHTTPRequestHandler):
         "img-src 'self' data: blob: https:; "
         "connect-src 'self'; "
         "object-src 'none'; "
-        "frame-ancestors 'none'"
+        # These two don't fall back to default-src.
+        "base-uri 'none'; "
+        "form-action 'none'; "
+        # Nobody but our own extension, whose side panel shows this page beside a web page.
+        "frame-ancestors " + (extension_origin() or "'none'")
     )
 
     def _gw(self) -> Gateway:
         return self.server.gateway  # type: ignore[attr-defined]
 
-    # The desktop window's page on macOS: the same policy plus 'unsafe-eval', which pywebview's
-    # bridge needs there (see DesktopApp._on_gateway). Only for the page the app itself opens
+    # The desktop window's page on macOS and Linux: the same policy plus 'unsafe-eval', which
+    # pywebview's bridge needs there (see DesktopApp._on_gateway). Only for the page the app opens
     # (?shell=desktop), only when the app turned it on; a browser tab keeps the strict policy.
     _CSP_DESKTOP_EVAL = _CSP.replace("script-src 'self';", "script-src 'self' 'unsafe-eval';")
 
@@ -6032,6 +6334,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", csp or self._CSP)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        # Any website could load the icon or the script, and so find out that Cagentic is running.
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
 
     def _host_is_local(self) -> bool:
         """Reject requests whose Host header isn't loopback (anti DNS-rebind)."""
@@ -6053,10 +6357,12 @@ class _Handler(BaseHTTPRequestHandler):
         if not origin:
             return True
         try:
-            parsed = urlparse(origin)
+            host = (urlparse(origin).hostname or "").lower()
         except ValueError:
             return False
-        return (parsed.hostname or "").lower() in _LOCAL_HOSTS
+        # "null", which has no host, is what a sandboxed frame on any website sends. It counted as
+        # this computer: such a frame could read which models are here and try pairing codes.
+        return bool(host) and host in _LOCAL_HOSTS
 
     def _authorized(self) -> bool:
         """Gate every /api/* request against DNS-rebinding, cross-origin
@@ -6099,7 +6405,10 @@ class _Handler(BaseHTTPRequestHandler):
         )
 
     def _deny(self) -> None:
-        self._send(b"forbidden", "text/plain", status=403)
+        text = "forbidden"
+        if not self.path.startswith("/api/"):  # a person, with the address in a browser
+            text = f"Cagentic only opens on the computer it runs on, at {self._gw().url()}"
+        self._send(text.encode("utf-8"), "text/plain; charset=utf-8", status=403)
 
     def _send(
         self,
@@ -6151,20 +6460,116 @@ class _Handler(BaseHTTPRequestHandler):
     # are bounded, because an unbounded read is a trivial memory DoS.
     _MAX_JSON_BODY = 4 * 1024 * 1024
     _MAX_UPLOAD_BODY = MAX_UPLOAD_BYTES * 4 // 3 + 64 * 1024
+    # What is still read of a body nobody wants, so that its sender gets the answer.
+    _MAX_UNWANTED_BODY = 64 * 1024 * 1024
+    # Seconds without a byte until a body counts as cut off.
+    _BODY_TIMEOUT = 30
 
-    def _body(self, max_bytes: int | None = None) -> dict:
-        if self._unread > (max_bytes or self._MAX_JSON_BODY):
-            return {}
-        raw = self.rfile.read(self._unread)
-        self._unread = 0
-        try:
-            data = json.loads(raw or b"{}")
-        except ValueError:  # bad JSON, or bytes that aren't UTF-8
-            return {}
-        # Every handler reads fields with .get(); a JSON list or string here was a 500.
-        return data if isinstance(data, dict) else {}
+    _begun = False  # an answer to this request is on its way
+    _unread = 0  # bytes of this request's body that nobody has read
+    _emit: Callable[[str, dict], None] | None = None
 
     def do_GET(self) -> None:  # noqa: N802
+        self._serve(self._get)
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._serve(self._post)
+
+    def _serve(self, route: Callable[[], None]) -> None:
+        """Carry out one request, and answer it whatever happens.
+
+        An error in a route closed the connection without a word. The page could only say that
+        Cagentic wasn't responding, and no log said why.
+        """
+        self._begun, self._unread, self._emit = False, 0, None
+        try:
+            self._unread = self._body_length()
+            route()
+        except (_ClientGone, ConnectionError):
+            self.close_connection = True
+        except _Refused as exc:
+            self._json({"error": str(exc)}, status=exc.status)
+        except Exception as exc:
+            _log.exception("%s %s failed", self.command, self.path.split("?")[0])
+            self._fail(_in_plain_words(exc))
+        self._skip_unread()
+
+    def _fail(self, text: str) -> None:
+        if not self._begun:
+            self._json({"error": text}, status=500)
+            return
+        self.close_connection = True
+        if self._emit is not None:
+            with contextlib.suppress(_ClientGone):
+                self._emit("error", {"text": text})
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self._begun = True
+        super().send_response(code, message)
+
+    def _body_length(self) -> int:
+        said = (self.headers.get("Content-Length") or "0").strip()
+        if self.headers.get("Transfer-Encoding") or not re.fullmatch(r"[0-9]{1,15}", said):
+            # Where the next request on this connection begins is anyone's guess.
+            self.close_connection = True
+            raise _Refused(400, UNREADABLE)
+        return int(said)
+
+    def _read(self, length: int) -> bytes:
+        """The next *length* bytes of the body, or fewer when the sender stops halfway."""
+        self.connection.settimeout(self._BODY_TIMEOUT)
+        try:
+            raw = self.rfile.read(length)
+        except TimeoutError:
+            raw = b""
+        finally:
+            self.connection.settimeout(None)
+        self._unread -= len(raw)
+        if len(raw) < length:
+            self.close_connection, self._unread = True, 0
+        return raw
+
+    def _skip_unread(self) -> None:
+        """Read what a route left of the request.
+
+        Left where it was, it became the beginning of the next request on this connection, and
+        that one failed: after opening the pairing code, the next thing the page asked for was
+        "an unreadable response". A browser that is cut off while it is still sending doesn't
+        see the answer either.
+        """
+        if self._unread > self._MAX_UNWANTED_BODY:
+            self.close_connection = True
+            return
+        with contextlib.suppress(OSError):
+            while self._unread:
+                self._read(min(self._unread, 1 << 16))
+            return
+        self.close_connection = True
+
+    def _body(self, max_bytes: int | None = None) -> dict:
+        """The fields of the request. One that can't be read whole is refused: it counted as one
+        without any fields, so a message that was cut off opened a new chat."""
+        length = self._unread
+        if length > (max_bytes or self._MAX_JSON_BODY):
+            raise _Refused(413, TOO_LONG)
+        raw = self._read(length) if length else b""
+        try:
+            data = json.loads(raw or b"{}") if len(raw) == length else None
+        except ValueError:  # bad JSON, or bytes that aren't UTF-8
+            data = None
+        if not isinstance(data, dict):
+            raise _Refused(400, UNREADABLE)
+        return data
+
+    @staticmethod
+    def _index(body: dict) -> int:
+        """Which message is meant, for a client that doesn't know its id."""
+        index = body.get("index") or 0
+        if not isinstance(index, int):
+            raise _Refused(400, UNREADABLE)
+        return index
+
+    def _get(self) -> None:
         path = self.path.split("?")[0]
         # Static page assets bootstrap the UI (and carry the token to the
         # browser), so they aren't token-gated — but they must still be a
@@ -6217,10 +6622,16 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().tuning_status())
         elif path == "/api/context":
             self._json(self._gw().context_status())
+        elif path == "/api/commands":
+            self._json({"commands": self._gw().list_commands()})
         elif path == "/api/devices":
             self._json(self._gw().list_devices())
         elif path == "/api/memory":
             self._json(self._gw().memory_overview())
+        elif path == "/api/notices":
+            self._json(self._gw().notices())
+        elif path == "/api/planned":
+            self._json(self._gw().planned())
         elif path == "/api/export/everything":
             self._json(self._gw().export_everything())
         elif path == "/api/chats/export":
@@ -6269,10 +6680,12 @@ class _Handler(BaseHTTPRequestHandler):
                     ref,
                 )
             )
+        elif path.startswith("/api/"):
+            raise _Refused(404, NO_SUCH_ROUTE)
         else:
-            self._send(b"not found", "text/plain", status=404)
+            self._send(b"There is no such page.", "text/plain; charset=utf-8", status=404)
 
-    def do_POST(self) -> None:  # noqa: N802
+    def _post(self) -> None:
         path = self.path.split("?")[0]
         # Pairing is the single route that cannot carry the token, because
         # handing the token over is what it exists to do. It stays gated by a
@@ -6281,7 +6694,7 @@ class _Handler(BaseHTTPRequestHandler):
         # check as everything else — a page in a browser must not be able to
         # walk codes on the user's behalf.
         if path == "/api/pair":
-            if not self._origin_ok():
+            if not self._origin_ok() or not (self._gw().lan or self._host_is_local()):
                 self._deny()
                 return
             body = self._body()
@@ -6301,14 +6714,6 @@ class _Handler(BaseHTTPRequestHandler):
         gw = self._gw()
         if path == "/api/pair/open":
             self._json(gw.begin_pairing())
-            return
-        if path == "/api/browser/code":
-            # Only for the page on this computer: a paired phone has no Chrome to connect.
-            supplied = self.headers.get("X-Cagentic-Token") or ""
-            if secrets.compare_digest(supplied.encode(), gw.token.encode()):
-                self._json(gw.browser_code())
-            else:
-                self._deny()
             return
         if path == "/api/pair/cancel":
             gw.cancel_pairing()
@@ -6389,7 +6794,7 @@ class _Handler(BaseHTTPRequestHandler):
             b = self._body()
             if self._refuse_other_chat(b):
                 return
-            message_id = str(b.get("id") or "")
+            message_id, index = str(b.get("id") or ""), self._index(b)
             # The turn first: an edit that was stopped puts the old message back as it ends.
             if not gw._interrupt_turn():
                 self._json({"error": STILL_WORKING}, status=409)
@@ -6399,9 +6804,7 @@ class _Handler(BaseHTTPRequestHandler):
                 gw._turn_lock.release()
                 self._json({"error": NOT_IN_CHAT}, status=409)
                 return
-            self._stream_chat_edit(
-                int(b.get("index") or 0), str(b.get("message", "")).strip(), message_id
-            )
+            self._stream_chat_edit(index, str(b.get("message", "")).strip(), message_id)
             return
         if path == "/api/chat/swap":
             b = self._body()
@@ -6411,7 +6814,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/chat/delete-msg":
             b = self._body()
-            self._json(gw.delete_message(int(b.get("index") or 0), str(b.get("id") or "")))
+            self._json(gw.delete_message(self._index(b), str(b.get("id") or "")))
             return
         if path == "/api/answer":
             b = self._body()
@@ -6551,14 +6954,22 @@ class _Handler(BaseHTTPRequestHandler):
         if path in (
             "/api/memory/forget",
             "/api/memory/restore",
+            "/api/memory/undo",
             "/api/memory/update",
             "/api/skills/delete",
+            "/api/notices",
+            "/api/planned",
+            "/api/skills/restore",
         ):
             handler = {
                 "/api/memory/forget": gw.memory_forget,
                 "/api/memory/restore": gw.memory_restore,
+                "/api/memory/undo": gw.memory_undo,
                 "/api/memory/update": gw.memory_update,
                 "/api/skills/delete": gw.skill_delete,
+                "/api/notices": gw.answer_notice,
+                "/api/planned": gw.change_planned,
+                "/api/skills/restore": gw.skill_restore,
             }[path]
             result = handler(self._body())
             self._json(result, status=400 if result.get("error") else 200)
@@ -6643,8 +7054,8 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         if path == "/api/context/page":
-            b = self._body()
-            self._json(gw.add_page_context(str(b.get("text") or "")))
+            payload, status = gw.add_page(self._body(self._MAX_UPLOAD_BODY))
+            self._json(payload, status=status)
             return
         if path == "/api/chats/search":
             b = self._body()
@@ -6652,9 +7063,6 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/upload":
             b = self._body(max_bytes=self._MAX_UPLOAD_BODY)
-            if not b:
-                self._json({"error": "attachment too large"}, status=413)
-                return
             result, status = gw.save_upload(str(b.get("name") or ""), str(b.get("data") or ""))
             self._json(result, status=status)
             return
@@ -6670,7 +7078,7 @@ class _Handler(BaseHTTPRequestHandler):
                 )
             )
             return
-        self._send(b"not found", "text/plain", status=404)
+        raise _Refused(404, NO_SUCH_ROUTE)
 
     def _answered(self, accepted: bool) -> None:
         """Reply to an answered approval or question, honestly: a page that shows
@@ -6696,7 +7104,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
-        return _Stream(self)
+        self._emit = _Stream(self)
+        return self._emit
 
     def _stream_chat(
         self,

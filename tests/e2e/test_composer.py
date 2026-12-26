@@ -562,6 +562,21 @@ def test_a_command_that_fails_can_be_corrected_and_one_that_works_shows_everywhe
     assert listed.bounding_box()["height"] > 200
 
 
+def test_a_folders_own_command_is_offered_and_sent_as_typed(page, app):
+    # Only the terminal knew them: here "/summary" was an unknown command.
+    own = app[1] / ".cagentic" / "commands"
+    own.mkdir(parents=True)
+    (own / "summary.md").write_text("Sum up $ARGUMENTS now", encoding="utf-8")
+    page.click("#input")
+    page.keyboard.type("/summ")
+    page.wait_for_selector(".slash-item:has-text('/summary')")
+    page.keyboard.press("Enter")
+    assert page.input_value("#input") == "/summary "
+    page.keyboard.type("notes.txt")
+    page.keyboard.press("Enter")
+    assert until(lambda: rows(page) == ["/summary notes.txt", "re: Sum up notes.txt now"])
+
+
 def test_clear_asks_before_it_empties_the_chat(page, app):
     gw, _workspace = app
     say(page, "keep me")
@@ -687,3 +702,24 @@ def test_a_refused_message_is_not_lost_with_the_page(page, app):
     page.click(".note-row.err button:has-text('Reload')")
     page.wait_for_selector("#input:enabled")
     assert until(lambda: page.input_value("#input") == "Is it still raining?")
+
+
+def test_a_link_from_another_program_lands_in_the_message(page) -> None:
+    """Dropped beside the box, it opened in a new tab; a piece of text was gone."""
+    from_outside = page.context.new_cdp_session(page)
+
+    def drop(where: str, *kinds: str, text: str) -> None:
+        box = page.locator(where).bounding_box()
+        point = {"x": box["x"] + box["width"] / 2, "y": box["y"] + box["height"] / 3}
+        data = {"items": [{"mimeType": k, "data": text} for k in kinds], "dragOperationsMask": 1}
+        for step in ("dragEnter", "dragOver", "drop"):
+            from_outside.send("Input.dispatchDragEvent", {"type": step, **point, "data": data})
+
+    page.fill("#input", "What is on")
+    drop("#log", "text/uri-list", "text/plain", text="https://news.test/lion")
+    assert page.input_value("#input") == "What is on https://news.test/lion"
+    page.keyboard.press("Control+z")
+    assert page.input_value("#input") == "What is on"
+    drop("#log", "text/plain", text="this page?")
+    assert page.input_value("#input") == "What is on this page?"
+    assert len(page.context.pages) == 1

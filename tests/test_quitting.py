@@ -235,14 +235,22 @@ def test_a_part_that_hangs_holds_up_neither_the_quit_nor_the_other_parts(
     here, _ = ollamas
     settings(host=here.url, model="big")
     for_ever = threading.Event()
+    left, stop = [], gateway.Gateway.stop
+
+    def hangs(self):
+        left.append(self)
+        for_ever.wait(60)
+
     monkeypatch.setattr(cli, "SHUTDOWN_PATIENCE", 1.0)
-    monkeypatch.setattr(gateway.Gateway, "stop", lambda self: for_ever.wait(60))
+    monkeypatch.setattr(gateway.Gateway, "stop", hangs)
     with the_app(tmp_path, "big") as app:
         load(app, "big", here)
         begun = time.monotonic()
     assert time.monotonic() - begun < 8
     assert here.loaded == {}, "freed, although the gateway never came to its end"
     for_ever.set()
+    for one in left:  # its threads went on, and looked at the reminders of later tests
+        stop(one)
 
 
 def test_an_ollama_that_does_not_answer_costs_a_quit_a_few_seconds_at_most(

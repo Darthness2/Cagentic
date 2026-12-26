@@ -43,6 +43,7 @@
   <symbol id="i-warning" viewBox="0 0 24 24"><path d="M12 4 2.5 20h19zM12 10v4M12 17.5v.01"/></symbol>
   <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19h14"/></symbol>
   <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M5 20v-8M12 20V4M19 20v-5"/></symbol>
   <symbol id="i-cube" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12 4 7.5"/></symbol>
   <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5H5V6h5"/></symbol>
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
@@ -154,6 +155,15 @@
       <h1 id="conversationTitle" title="Rename this chat">New chat</h1>
     </div>
     <div class="hdr-right">
+      <div class="notice-wrap" id="noticeWrap" hidden>
+        <button class="icon-btn hdr-icon" id="noticeBtn" type="button" title="Notifications" aria-label="Notifications" aria-haspopup="dialog" aria-controls="noticePanel" aria-expanded="false">
+          <svg class="ico" aria-hidden="true"><use href="#i-bell"/></svg><span id="noticeCount" class="notice-count" aria-hidden="true"></span>
+        </button>
+        <div class="notice-panel hidden" id="noticePanel" role="dialog" aria-label="Notifications" tabindex="-1">
+          <ul class="notice-list" id="noticeList"></ul>
+        </div>
+      </div>
+      <span id="noticeStatus" class="sr-only" role="status" aria-live="polite"></span>
       <button class="hdr-free hidden" id="freeBadge" type="button" title="Cagentic changes files and runs commands without asking you. Click to have it ask again."><span class="hdr-free-dot" aria-hidden="true"></span><span>Acts without asking</span></button>
       <button class="icon-btn hdr-icon" id="newMissionBtn" type="button" title="New chat" data-keys="Mod Shift O" aria-label="New chat">
         <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
@@ -342,7 +352,7 @@
           </div>
           <div class="st-group desktop-only" id="stDesktopGeneral">
             <div class="st-row">
-              <div class="st-label"><label for="setAutostart">Start when I sign in</label><small>Cagentic starts without a window, so reminders and routines keep working.</small></div>
+              <div class="st-label"><label for="setAutostart">Start when I sign in</label><small>Cagentic starts as an icon next to the clock, without a window, so reminders and routines keep working.</small></div>
               <label class="toggle"><input id="setAutostart" type="checkbox" /><span></span></label>
             </div>
           </div>
@@ -435,7 +445,7 @@
               <label class="toggle"><input id="setMemory" type="checkbox" data-setting="memory_enabled" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setMemoryLearn">Learn from chats</label><small>Cagentic notes useful facts from your chats, and the steps of a job that went well so it can repeat them. Both are listed below.</small></div>
+              <div class="st-label"><label for="setMemoryLearn">Learn from chats</label><small>When you have been away for a while, Cagentic notes useful facts from your chats, and the steps of a job that went well so it can repeat them. Both are listed below.</small></div>
               <label class="toggle"><input id="setMemoryLearn" type="checkbox" data-setting="memory_learn" /><span></span></label>
             </div>
           </div>
@@ -680,7 +690,7 @@
         <section class="st-pane" id="stPane-voice" role="tabpanel" aria-labelledby="stTab-voice" data-pane="voice" hidden>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><label for="prefVoiceOut">Read replies aloud</label><small>Speak each reply when it finishes.</small></div>
+              <div class="st-label"><label for="prefVoiceOut">Read replies aloud</label><small>Speak each reply when it finishes. Esc stops it.</small></div>
               <label class="toggle"><input id="prefVoiceOut" type="checkbox" /><span></span></label>
             </div>
             <div class="st-row">
@@ -710,11 +720,16 @@
               <label class="toggle"><input id="setProactive" type="checkbox" data-setting="proactive_enabled" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setDesktopNotifications">Desktop notifications</label><small>Show them on the desktop, also when Cagentic’s window is closed.</small></div>
+              <div class="st-label"><label for="setDesktopNotifications">Desktop notifications</label><small>Show them on the desktop while you are in another window, also when Cagentic’s window is closed. With this off, you only see them at the bell in this window.</small></div>
               <label class="toggle"><input id="setDesktopNotifications" type="checkbox" data-setting="desktop_notifications" /><span></span></label>
             </div>
           </div>
           <div class="st-note st-note-act" id="stNotifyNote" hidden><span>Cagentic can’t set reminders yet: “Reminders” is off under Tools.</span><button id="stRemindersOn" class="st-btn" type="button">Turn on</button></div>
+          <div class="st-section-head"><h4 id="stRemindersTitle">Reminders</h4></div>
+          <div class="st-group st-mem" id="stReminders" aria-labelledby="stRemindersTitle"></div>
+          <div class="st-section-head"><h4 id="stRoutinesTitle">Routines</h4></div>
+          <div class="st-group st-mem" id="stRoutines" aria-labelledby="stRoutinesTitle"></div>
+          <p class="st-note">A routine does something by itself at set times. It waits while you are chatting, so that it never slows down your own chat.</p>
         </section>
 
         <section class="st-pane" id="stPane-devices" role="tabpanel" aria-labelledby="stTab-devices" data-pane="devices" hidden>
@@ -756,6 +771,11 @@
           <div class="st-group" id="stFileProblem" hidden>
             <div class="st-row">
               <div class="st-label"><span>Settings file</span><small class="pending" id="stFileProblemText"></small></div>
+            </div>
+          </div>
+          <div class="st-group" id="stDataProblem" hidden>
+            <div class="st-row">
+              <div class="st-label"><span>Saved data</span><small class="pending" id="stDataProblemText"></small></div>
             </div>
           </div>
           <div class="st-group">

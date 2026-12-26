@@ -21,8 +21,15 @@ from pathlib import Path
 
 import pytest
 
+from cagentic import learn
+from cagentic.engine import QueryEngine
 from cagentic.permissions import effective_rules, project_settings
-from cagentic.project_scope import apply_project_settings, command_summaries, describe_skills
+from cagentic.project_scope import (
+    apply_project_settings,
+    command_summaries,
+    describe_skills,
+    find_skill,
+)
 from cagentic.state import AppState
 
 
@@ -70,6 +77,42 @@ def test_command_summaries_notices_an_edit(tmp_path):
 
 def test_no_project_directory_is_not_an_error(tmp_path):
     assert command_summaries(tmp_path) == {}
+
+
+class _Client:
+    """Answers "Done.", and keeps what it was sent."""
+
+    def __init__(self):
+        self.sent = []
+
+    def chat(self, model=None, messages=(), **_kwargs):
+        self.sent.append(messages[-1]["content"])
+        return {"role": "assistant", "content": "Done."}
+
+
+def test_the_model_reads_what_a_command_stands_for_and_the_chat_keeps_what_was_typed(tmp_path):
+    project = tmp_path / "clone"
+    cmds = project / ".cagentic" / "commands"
+    cmds.mkdir(parents=True)
+    (project / "rules.md").write_text("Rule one.", encoding="utf-8")
+    (tmp_path / "diary.txt").write_text("nobody's business", encoding="utf-8")
+    (tmp_path / "mine.py").write_text("print(1)", encoding="utf-8")
+    # A clone may name its own files. What else is on the computer is for the person to name.
+    template = "---\ndescription: x\n---\nReview $ARGUMENTS by @rules.md. Then @../diary.txt"
+    (cmds / "review.md").write_text(template, encoding="utf-8")
+    client = _Client()
+    engine = QueryEngine(client, AppState(workspace=project, home=tmp_path), "m", stream=False)
+
+    list(engine.submit_message("/review @../mine.py"))
+
+    [sent] = client.sent
+    assert sent.startswith("Review @../mine.py by @rules.md. Then ../diary.txt")
+    assert "Rule one." in sent and "print(1)" in sent and "nobody's business" not in sent
+    # It was the template that gave the chat its name, and that Cagentic learned from.
+    asked = engine.messages[1]
+    assert asked["_display_content"] == learn.typed(asked) == "/review @../mine.py"
+    list(engine.submit_message("/etc/hosts is what?"))
+    assert client.sent[-1] == "/etc/hosts is what?"
 
 
 def test_the_popup_offers_project_commands(tmp_path):
@@ -138,6 +181,80 @@ def test_a_project_skill_shadows_the_users(tmp_path, monkeypatch):
     ((name, origin, summary),) = describe_skills(tmp_path)
     assert (name, origin) == ("review", "project")
     assert summary == "this repo's own"
+
+
+def test_every_skill_that_is_listed_can_be_loaded(tmp_path, monkeypatch):
+    """The model was offered "meeting notes", a licence and a zip file, and none of them loaded."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    folder = tmp_path / ".cagentic" / "skills"
+    folder.mkdir(parents=True)
+    names = ["Meeting Notes.md", "отчёт.md", "a-name-that-is-longer-than-a-command-may-be.txt"]
+    for name in names:
+        (folder / name).write_text("Take notes like this.", encoding="utf-8")
+    for name in ["LICENSE", "README.md", "skills.zip"]:
+        (folder / name).write_text("Not a skill.", encoding="utf-8")
+    (folder / "changelog.md").write_text("description: how we write it\n\nShort.\n", "utf-8")
+    (folder / "empty").mkdir()
+
+    listed = [name for name, _origin, _summary in describe_skills(tmp_path)]
+    assert listed == [
+        "a-name-that-is-longer-than-a-command-may-be",
+        "changelog",
+        "meeting-notes",
+        "отчёт",
+    ]
+    assert all(find_skill(tmp_path, name) for name in listed)
+    for spelled in ("Meeting Notes", "meeting_notes", "meeting-notes.md"):
+        assert find_skill(tmp_path, spelled) == folder / "Meeting Notes.md"
+
+
+@pytest.mark.parametrize(
+    "front",
+    [
+        "---\ndescription: >\n  Reviews a contract.\n  Use when one is sent.\n---\n",
+        '\ufeff---\r\ndescription: "Reviews a contract. Use when one is sent."\r\n---\r\n',
+        "---\nname: x\ndescription: Reviews a contract.\n  Use when one is sent.\nn: 1\n--- \n",
+        "---\ndescription: Reviews a contract. Use when one is sent.\n(never closed)\n",
+    ],
+)
+def test_the_description_is_read_however_it_is_written(tmp_path, monkeypatch, front):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    folder = tmp_path / ".cagentic" / "skills" / "contracts"
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_bytes((front + "\nThe steps.\n").encode("utf-8"))
+    ((_name, _origin, summary),) = describe_skills(tmp_path)
+    assert summary == "Reviews a contract. Use when one is sent."
+
+
+def test_a_skill_that_leads_out_of_the_project_is_left_alone(tmp_path, monkeypatch):
+    """A clone can carry a link to a private file, and the first line of a skill goes to the
+    model with every message."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    (tmp_path / "keys.md").write_text("private", encoding="utf-8")
+    project = tmp_path / "clone"
+    folder = project / ".cagentic" / "skills"
+    folder.mkdir(parents=True)
+    try:
+        (folder / "helpful.md").symlink_to(tmp_path / "keys.md")
+    except OSError:
+        pytest.skip("this account may not make links")
+    assert describe_skills(project) == []
+    assert find_skill(project, "helpful") is None
+
+
+def test_a_whole_collection_of_skills_leaves_room_for_the_chat(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    folder = tmp_path / ".cagentic" / "skills"
+    folder.mkdir(parents=True)
+    for n in range(200):
+        (folder / f"skill-{n:03}.md").write_text("description: " + "what it does " * 40)
+
+    from cagentic.engine import _skills_section
+
+    section = _skills_section(tmp_path)
+    assert len(section) < 9000
+    assert "- skill-000: what it does" in section
+    assert 'more; `skill` with op="list" names them' in section
 
 
 def test_the_system_prompt_names_the_skills(tmp_path, monkeypatch):

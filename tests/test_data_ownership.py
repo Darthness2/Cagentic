@@ -9,11 +9,21 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 
 import pytest
 
-from cagentic import config, memory, notes, paired_devices, personal_os, sessions, storage
+from cagentic import (
+    config,
+    learn,
+    memory,
+    notes,
+    paired_devices,
+    personal_os,
+    sessions,
+    storage,
+)
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
@@ -97,13 +107,25 @@ def test_export_everything_has_more_than_chats_and_no_secrets(tmp_path, monkeypa
     gw.config.setdefault("providers", {}).setdefault("openai", {})["api_key"] = "sk-live-9876543210"
     # Whoever has a calendar's private address can read it, and an MCP server's keys go by any name.
     private = "https://calendar.google.com/calendar/ical/me/private-5f3a9c/basic.ics"
-    storage.put("os_integrations", "g1", {"id": "g1", "name": "Home", "url": private})
+    # What a failed update leaves behind: requests quotes the whole address.
+    failed = f"HTTPError: 404 Client Error: Not Found for url: {private}"
+    storage.put(
+        "os_integrations", "g1", {"id": "g1", "name": "Home", "url": private, "last_error": failed}
+    )
     gw.config["mcp"] = {
         "servers": {
             "db": {"command": "pg-mcp", "env": {"DATABASE_URL": "postgres://me:hunter3@db/x"}},
             "web": {"url": "https://mcp.example.com", "headers": {"X-Pass": "hunter4"}},
+            # Many servers are set up with the key in the command line or in the address itself.
+            "list": {"command": ["npx", "-y", "maps-mcp", "--key", "hunter5"], "enabled": True},
+            "args": {"command": "uvx", "args": ["pg", "postgres://me:hunter6@db/x"]},
+            "hosted": {"url": "https://mcp.example.org/s/hunter7/mcp?key=hunter8"},
         }
     }
+    gw.config["hooks"] = {"Stop": [{"command": "curl -d done https://chat.example/T0/hunter9"}]}
+    gw.config["providers"]["openai"]["base_url"] = "https://me:hunter10@models.example.net/v1"
+    rule = "run_bash(curl -H 'Authorization: Bearer ghp_0123456789abcdefghijABCDEFGHIJ' x.example)"
+    gw.config["permissions"] = {"allow": [rule, "run_bash(git status)"], "deny": []}
 
     out = gw.export_everything()
     text = json.dumps(out)
@@ -112,9 +134,11 @@ def test_export_everything_has_more_than_chats_and_no_secrets(tmp_path, monkeypa
     assert out["notes"]["groceries"].strip() == "oat milk"
     assert "ship 0.6" in text
     # Not even a masked piece of a key: the page says they are left out.
-    for secret in ("hunter2", "hunter3", "hunter4", "5f3a9c", "sk-l", "3210"):
+    for secret in ("hunter", "5f3a9c", "sk-l", "3210", "ghp_"):
         assert secret not in text, secret
-    assert "pg-mcp" in text and "calendar.google.com" in text
+    for kept in ("pg-mcp", "calendar.google.com", "npx", "mcp.example.org", "run_bash(git status)"):
+        assert kept in text, kept
+    assert out["settings"]["providers"]["openai"]["base_url"] == "https://models.example.net/v1"
     assert paired_devices.NAMESPACE not in out["store"]
 
 
@@ -136,9 +160,12 @@ def test_erase_removes_every_kind_of_data_but_keeps_settings(tmp_path, monkeypat
     personal_os.create_goal("learn the cello")
     token, _device = paired_devices.pair("phone")
     storage.backup_now()
+    (root / "screenshots").mkdir()
+    (root / "screenshots" / "shot-1.png").write_bytes(b"a page in their browser")
 
     result = gw.erase_all_data()
     assert "error" not in result and result["left_behind"] == []
+    assert not (root / "screenshots").exists()
 
     assert memory.list_memories(everything=True) == []
     assert not (root / "notes").exists() or not any((root / "notes").iterdir())
@@ -245,6 +272,21 @@ def test_a_wipe_takes_the_attachments_of_every_chat(tmp_path, monkeypatch, wipe)
     assert (tmp_path / ".cagentic" / "settings.json").exists(), "the folder's own settings stay"
 
 
+@pytest.mark.parametrize("wipe", ["erase_all_data", "delete_all_chats"])
+def test_a_wipe_that_has_to_wait_says_what_for(tmp_path, monkeypatch, wipe):
+    # It said "a chat is busy in another request", and nothing about what to do.
+    gw = _gateway(tmp_path, monkeypatch)
+    chat = sessions.make("test")
+    chat["messages"] = [{"role": "user", "content": "hello"}]
+    sessions.save(chat)
+    answering = threading.Lock()
+    gw._actors[chat["id"]] = {"lock": answering}
+    with answering:
+        said = getattr(gw, wipe)()["error"]
+    assert "another window" in said and "Stop it there" in said
+    assert sessions.load(chat["id"]), "nothing is deleted halfway"
+
+
 def test_a_deleted_chat_takes_only_its_own_attachments(tmp_path, monkeypatch):
     # "Delete all chats" removed these copies and deleting one chat left them in the workspace.
     folder = tmp_path / "thesis"
@@ -274,51 +316,60 @@ class _Slow(_NullClient):
     def __init__(self):
         import threading
 
-        self.go = threading.Event()
+        self.began, self.go = threading.Event(), threading.Event()
         self.asked = 0
 
     def chat(self, model=None, messages=(), **_kwargs):
         self.asked += 1
+        self.began.set()
         self.go.wait(5)
-        return {
-            "content": '{"memories": [{"text": "Mete has a cat named Miso"}], "forget": [], "skill": null}'
-        }
+        fact = {"said": "my cat is called Miso", "text": "Mete has a cat called Miso"}
+        return {"content": json.dumps({"memories": [fact], "skill": None})}
 
 
 def _talk(gw):
     for said in ("my cat is called Miso", "she likes boxes"):
-        gw.engine.messages.append({"role": "user", "content": said})
-        gw.engine.learner.note_turn(0)
+        name = f"{said} {len(gw.engine.messages)}"
+        gw.engine.messages.append({"role": "user", "content": said, "_id": name})
+        gw.engine.learner.note_turn(gw.session["id"], name, "test-model", 0)
+    gw._save_current()
 
 
-def test_nothing_erased_is_learned_back(tmp_path, monkeypatch):
-    # A chat that ends gets one last learning pass. So did a chat being erased: a few seconds
-    # after "Erase all data", Cagentic knew the person's cat again.
-    for wipe in (
+@pytest.mark.parametrize(
+    "wipe",
+    [
         lambda gw: gw.erase_all_data(),
         lambda gw: gw.delete_all_chats(),
         lambda gw: gw.delete_chat(gw.session["id"]),
         lambda gw: gw.memory_forget({"all": True}),
-    ):
-        gw = _gateway(tmp_path, monkeypatch)
-        client = gw.engine.client = _Slow()
+        lambda gw: gw.update_settings({"memory_learn": False}),
+        lambda gw: gw.update_settings({"memory_enabled": False}),
+    ],
+)
+def test_nothing_erased_is_learned_back(wipe, tmp_path, monkeypatch):
+    # A chat that ends gets one last learning pass. So did a chat being erased: a few seconds
+    # after "Erase all data", Cagentic knew the person's cat again.
+    monkeypatch.setattr(learn, "passes", learn._Passes())
+    monkeypatch.setattr(learn, "QUIET_SECONDS", 0.0)
+    gw = _gateway(tmp_path, monkeypatch)
+    client = gw.engine.client = _Slow()
 
-        # A pass already waiting for the model when the person erases...
-        _talk(gw)
-        assert gw.engine.maybe_learn(ending=True)
-        running = gw.engine.learner.thread
-        # ...and more that was said after it.
-        _talk(gw)
-        assert "error" not in wipe(gw)
-        client.go.set()
-        running.join(5)
-        assert gw.engine.learner.thread is running, "the wipe started a pass of its own"
-        assert client.asked == 1
-        assert memory.list_memories(everything=True) == []
+    # A pass already waiting for the model when the person erases...
+    _talk(gw)
+    gw.engine.maybe_learn(ending=True)
+    running = learn.passes.thread
+    assert client.began.wait(5)
+    # ...and more that was said after it.
+    _talk(gw)
+    assert "error" not in wipe(gw)
+    client.go.set()
+    running.join(5)
+    assert client.asked == 1
+    assert memory.list_memories(everything=True) == []
 
-        # Learning itself still works in what is said next.
-        _talk(gw)
-        assert gw.engine.maybe_learn(ending=True)
-        gw.engine.learner.thread.join(5)
-        assert [m.text for m in memory.list_memories()] == ["Mete has a cat named Miso"]
-        memory.forget_all()
+    # Learning itself still works in what is said next.
+    gw.update_settings({"memory_learn": True, "memory_enabled": True})
+    _talk(gw)
+    gw.engine.maybe_learn(ending=True)
+    learn.passes.thread.join(5)
+    assert [m.text for m in memory.list_memories()] == ["Mete has a cat called Miso"]

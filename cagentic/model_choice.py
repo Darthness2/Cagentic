@@ -202,7 +202,7 @@ def _trouble(host: str, problem: str, stopped: bool) -> Unusable:
 
     # Anywhere but at the usual address, a wrong address is likelier than no Ollama.
     usual = desktop._is_local_host(host) and urlparse(host).port == 11434
-    if stopped and usual and not (desktop.ollama_launch_command() or desktop._is_a_service(host)):
+    if stopped and usual and desktop.ollama_is_missing(host):
         page = desktop.OLLAMA_DOWNLOAD_URL
         return Unusable(
             problem,

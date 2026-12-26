@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import os
 import time
+from pathlib import Path
 
 import pytest
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
 from cagentic import gateway as gateway_module  # noqa: E402
-from cagentic import memory  # noqa: E402
+from cagentic import memory, skills  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 
@@ -149,6 +150,26 @@ def test_a_tab_from_before_a_restart_says_to_reload(gw, pg):
     until(lambda: gw.get_settings()["response_style"] == "concise")
 
 
+def test_a_page_that_can_not_open_says_why_and_how_to_go_on(gw, pg, monkeypatch):
+    # "Could not open the workspace. Check that the local gateway is running" was all of it, and
+    # after a restart of the app "Try again" went on failing for as long as it was pressed.
+    def full():
+        raise gateway_module._Refused(500, "Your disk is full.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gw, "bootstrap", full)
+        pg.evaluate("boot()")
+        pg.wait_for_selector(".boot-state.error:has-text('Your disk is full.')", timeout=5000)
+    pg.click(".boot-retry:has-text('Try again')")
+    until(lambda: pg.evaluate("state.bootReady"))
+
+    gw.token = "a-new-key"  # what a restart does to a tab that stays open
+    pg.evaluate("boot()")
+    pg.click(".boot-retry:has-text('Reload')")
+    until(lambda: pg.evaluate("typeof state==='object'&&state.bootReady"))
+    assert pg.query_selector(".boot-state") is None
+
+
 def test_after_erasing_everything_settings_lists_nothing(gw, pg):
     memory.remember("Sam has a cat named Miso")
     send(pg, "hi there")
@@ -179,12 +200,13 @@ def test_a_refused_memory_edit_keeps_what_was_typed(gw, pg):
 
 
 def test_what_a_switch_says_is_what_happens(gw, pg):
-    # "Watch my schedule" is on from the start, the tools that put something in it are not.
+    # "Watch my schedule" says nothing about tools that would put something in it and are off.
+    gw.update_settings({"tool_groups": {"reminders": False}})
     pg.evaluate("openSettings('notifications')")
-    assert "off under Tools" in pg.inner_text("#stPane-notifications")
+    until(lambda: "turn on “Reminders” under Tools" in pg.inner_text("#stReminders"))
     gw.update_settings({"tool_groups": {"reminders": True}})
     pg.evaluate("openSettings('notifications')")
-    until(lambda: "off under Tools" not in pg.inner_text("#stPane-notifications"))
+    until(lambda: "Ask for one in a chat" in pg.inner_text("#stReminders"))
     # Nothing looks at the schedule, so there is nothing to notify about.
     pg.eval_on_selector("#setProactive", "e=>e.click()")
     until(lambda: pg.is_disabled("#setDesktopNotifications"))
@@ -284,6 +306,33 @@ def test_the_memory_list_talks_to_the_person_it_is_about(gw, pg):
     pg.wait_for_selector("#stMemFilter", state="visible", timeout=5000)
 
 
+def test_what_was_noticed_while_nobody_was_there_is_said_once(gw, pg):
+    until(lambda: pg.evaluate("localStorage.getItem(NOTICED_KEY)"))
+    memory.remember("Sam studies physics", source="noticed")
+    back = "_noticedAsked=0; tellNoticed()"  # what coming back to the window does
+    pg.evaluate(back)
+    pg.wait_for_selector("#appToast.show:has-text('Sam studies physics')", timeout=5000)
+    pg.click("#appToast .toast-act")
+    pg.wait_for_selector("#stMemList:has-text('Noticed in a chat')", timeout=5000)
+    pg.reload()
+    until(lambda: pg.evaluate("state.bootReady"))
+    pg.evaluate(back)
+    assert pg.query_selector("#appToast.show") is None
+
+
+def test_a_removed_skill_comes_back_with_undo(gw, pg):
+    steps = "1. List the folder.\n2. Make a folder per type.\n3. Move each file into its folder."
+    skills.save_skill("tidy-downloads", "Sort the Downloads folder by file type", steps)
+    pg.evaluate("openSettings('personalization')")
+    pg.click("#stSkillList [data-act='remove']")
+    pg.click("#confirmOk")
+    pg.wait_for_selector("#appToast.show:has-text('Skill removed')", timeout=5000)
+    assert skills.learned_skills() == []
+    pg.click("#appToast .toast-act")
+    pg.wait_for_selector("#stSkillList:has-text('tidy-downloads')", timeout=5000)
+    assert len(skills.learned_skills()) == 1
+
+
 def test_a_question_hands_the_keyboard_back_to_settings(gw, pg):
     from cagentic import paired_devices
 
@@ -304,6 +353,30 @@ def test_a_question_hands_the_keyboard_back_to_settings(gw, pg):
     pg.click("#stTab-data")
     pg.evaluate("openSettings()")
     until(lambda: not pg.is_visible("#stTab-devices"))
+
+
+def test_the_look_stays_when_the_app_comes_up_on_another_port(gw, pg):
+    # A browser keeps localStorage per port: after "Port" was changed, or when another program had
+    # it, theme, text size and voice were back to how they came.
+    pg.evaluate("openSettings('appearance')")
+    pg.click('.theme-tiles [data-value="light"]')
+    pg.click('[data-pref="textSize"] [data-value="large"]')
+    look = "[document.documentElement.dataset.theme, document.documentElement.dataset.text]"
+    assert pg.evaluate(look) == ["light", "large"]
+
+    def come_up_on(port):
+        gw.stop()
+        gw.requested_port = port
+        assert gw.start() and gw.port == port
+        pg.goto(f"http://127.0.0.1:{port}/")
+        until(lambda: pg.evaluate("state.bootReady"))
+
+    come_up_on(PORT + 1)
+    assert pg.evaluate(look) == ["light", "large"]
+    # What was chosen last counts, not what the first port still remembers.
+    pg.evaluate("setPref('textSize','small')")
+    come_up_on(PORT)
+    assert pg.evaluate(look) == ["light", "small"]
 
 
 def test_acting_without_asking_is_asked_once_and_shown_everywhere(gw, pg):
@@ -332,10 +405,6 @@ def test_acting_without_asking_is_asked_once_and_shown_everywhere(gw, pg):
 
 def test_a_tool_says_what_it_still_needs(gw, pg, monkeypatch):
     # Browser, GitHub and MCP could be switched on, said "Saved", and did nothing.
-    chrome = {"state": "waiting", "extension": "/opt/cagentic/extension"}
-    real = gw.connections
-    monkeypatch.setattr(gw, "connections", lambda: {**real(), "browser": dict(chrome)})
-    monkeypatch.setattr(gw, "_open_browser_bridge", lambda: None)
     monkeypatch.setattr(
         gateway_module,
         "whose_token",
@@ -346,11 +415,23 @@ def test_a_tool_says_what_it_still_needs(gw, pg, monkeypatch):
     pg.evaluate("openSettings('tools')")
     assert not pg.is_visible("#needs-browser") and not pg.is_visible("#needs-github")
     pg.click("label.toggle:has(#tg-browser)")
-    steps = pg.wait_for_selector("#needs-browser ol")
-    assert "chrome://extensions" in steps.inner_text()
-    assert chrome["extension"] in steps.inner_text()
-    chrome["state"] = "connected"  # the page finds out by itself
-    pg.wait_for_selector("#needs-browser:has-text('Connected to Chrome')", timeout=8000)
+    needs = pg.locator("#needs-browser")
+    sync_api.expect(needs).to_contain_text("isn\u2019t connected yet")
+    assert "chrome://extensions" in needs.locator("ol").inner_text()
+    folder = needs.locator(".st-path").inner_text()
+    assert (Path(folder) / "connection.json").is_file(), "there is something to load"
+    bridge = gw.agent.state.browser
+    try:
+        # The page finds out by itself, also when Chrome is closed again.
+        bridge._polls["chrome"], bridge._seen["chrome"] = 1, time.monotonic()
+        sync_api.expect(needs).to_have_text("Connected to Chrome.", timeout=8000)
+        bridge._polls.clear(), bridge._seen.clear()
+        bridge._started = float("-inf")
+        sync_api.expect(needs).to_contain_text("isn\u2019t connected yet", timeout=8000)
+        pg.click("label.toggle:has(#tg-browser)")
+        sync_api.expect(needs).to_be_hidden()
+    finally:
+        bridge.stop()
 
     pg.click("label.toggle:has(#tg-github)")
     box = "#setGithubToken"
