@@ -985,7 +985,7 @@ def _refused(service: str, provider: str, key: str) -> Cloud:
             "key",
         )
     # Many services have theirs begin like OpenAI's, or like nobody's.
-    other = " If it is from another service, that one's address has to be saved, too."
+    other = " If it is from another service, save the address of that one, too."
     return Cloud(
         "refused",
         f"{service} refused this key. Copy it again, all of it, or make a new one there."

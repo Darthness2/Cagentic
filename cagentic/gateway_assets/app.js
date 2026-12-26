@@ -465,6 +465,9 @@ function _mdBlocks(lines) {
     if(bare[0]==='>'){
       const body=[];
       while(i<lines.length&&/^\s*>/.test(lines[i])) body.push(lines[i++].replace(/^\s*>\s?/,''));
+      // "[!NOTE]", as GitHub has it: what the quote is, or its title behind that.
+      const c=/^\[!(note|tip|important|warning|caution)\]\s*(.*)$/i.exec(body[0]);
+      if(c) body.splice(0,1,'**'+(c[2]||c[1][0].toUpperCase()+c[1].slice(1).toLowerCase())+'**','');
       i--; flushPara(); out.push('<blockquote>'+_mdBlocks(body).join('')+'</blockquote>'); continue;
     }
     // A number starts a list anywhere but in the middle of a sentence: "in\n1984. Then".
@@ -6903,7 +6906,7 @@ $('#stPane-tools').addEventListener('click',e=>{
   }
   else if(what==='account-remove'){
     const mail=btn.dataset.kind==='mailbox', name=btn.closest('.st-mem-row').querySelector('span').textContent;
-    showConfirm(mail?'Its mails leave the inbox in Cagentic. The mailbox itself stays as it is.':'Its events leave Cagentic. The calendar itself stays as it is.',
+    showConfirm(mail?'Its emails leave the inbox in Cagentic. The mailbox itself stays as it is.':'Its events leave Cagentic. The calendar itself stays as it is.',
       ()=>stAccount({do:'remove',kind:btn.dataset.kind,id:btn.dataset.name}),{title:'Disconnect \u201c'+name+'\u201d?',ok:'Disconnect'});
   }
 });

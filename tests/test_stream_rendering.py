@@ -217,6 +217,10 @@ WRITTEN = {
     ),
     "Use [^a] or [x]: y": "<p>Use [^a] or [x]: y</p>",
     "[1]: https://www.a.b/x/": ">a.b/x</a></p>",
+    "> [!NOTE]\n> Save it first.": (
+        "<blockquote><p><strong>Note</strong></p><p>Save it first.</p></blockquote>"
+    ),
+    "> [!warning] No way back\n> - a": "<p><strong>No way back</strong></p><ul><li>a</li></ul>",
 }
 
 # An answer with its sources below it -> the numbers in it that lead there, and to which one.

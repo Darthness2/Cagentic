@@ -2396,7 +2396,7 @@ def t_email_connection_delete(args: dict, ctx: ToolContext) -> str:
     named = {c["id"]: c["name"] for c in _inbox.list_email_connections()}
     if not _inbox.delete_email_connection(connection_id, remove_items=remove):
         return f"ERROR: there is no mailbox '{connection_id}'"
-    what = "Its mails are gone from the inbox here" if remove else "Its mails stay in the inbox"
+    what = "Its emails are gone from the inbox here" if remove else "Its emails stay in the inbox"
     return (
         f"OK: disconnected {named.get(connection_id, connection_id)}\n"
         f"{what}. The mailbox itself is as it was."
@@ -5036,7 +5036,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "email_connection_list",
-            "description": "The mailboxes that are connected: their ids, how many mails are unread, and whether they can be read.",
+            "description": "The mailboxes that are connected: their ids, how many emails are unread, and whether they can be read.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -5056,14 +5056,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "email_connection_delete",
-            "description": "Disconnect a mailbox. Its mails leave the inbox here; the mailbox itself isn't touched.",
+            "description": "Disconnect a mailbox. Its emails leave the inbox here; the mailbox itself isn't touched.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "description": "Its id or its name."},
                     "remove_items": {
                         "type": "boolean",
-                        "description": "false keeps its mails in the inbox here.",
+                        "description": "false keeps its emails in the inbox here.",
                     },
                 },
                 "required": ["id"],

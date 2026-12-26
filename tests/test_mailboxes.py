@@ -526,7 +526,7 @@ def test_disconnecting_takes_its_mail_along(server):
     inbox.create_item("Call the bank")
     inbox.update_item(_items()["Mail 1"]["id"], snoozed_until=time.time() + 9999)
     said = _call("email_connection_delete", id="work mail")
-    assert said.startswith("OK: disconnected Work mail\nIts mails are gone from the inbox here.")
+    assert said.startswith("OK: disconnected Work mail\nIts emails are gone from the inbox here.")
     left = [item["title"] for item in storage.list_values(inbox.ITEM_NS)]
     assert left == ["Call the bank"]
 
