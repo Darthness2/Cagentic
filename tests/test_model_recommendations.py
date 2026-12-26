@@ -1012,6 +1012,57 @@ def test_a_row_says_that_nothing_in_it_fits_before_it_is_opened(gw, monkeypatch)
     assert _fits(gw) == said and sorted(asked) == ["a/Flash-GGUF", "a/Lite-GGUF"]
 
 
+def test_a_row_near_the_limit_is_looked_into_as_well(gw, monkeypatch) -> None:
+    """Muse Glimmer 1.5 30B looked like any other on a computer with 16 GB, and every file in it was
+    "Too big" once it was opened. By its name a decent copy takes 10 GB, which would just have
+    fitted, so nobody looked: the smallest there is has 14.6. And the "1M" in one's name, tokens
+    that it reads at once, was taken for a million parameters."""
+    asked: list[str] = []
+    lists = {"a/Muse-22B-GGUF": [15, 22], "a/Muse-Mini-22B-GGUF": [11, 22], "a/Muse-8B-GGUF": [5]}
+    lists |= {"a/Muse-Long-22B-1M-GGUF": [15, 22]}
+    _without_sizes(monkeypatch, lists, asked)
+    small = hardware.Hardware(ram=16 * GB)
+    monkeypatch.setattr(hardware, "detect", lambda refresh=False: small)
+    assert sorted(_fits(gw)) == ["a/Muse-22B-GGUF", "a/Muse-Long-22B-1M-GGUF"]
+    assert sorted(asked) == [*sorted(_fits(gw)), "a/Muse-Mini-22B-GGUF"]
+
+
+def test_a_row_says_that_there_is_nothing_to_download_in_it(gw, monkeypatch) -> None:
+    """It opened to an empty list, though the look into it had found that before the click."""
+    _without_sizes(monkeypatch, {"a/Flash-GGUF": [9], "a/Lite-GGUF": [9]}, [])
+    answer = model_hub._hf_get
+    monkeypatch.setattr(
+        model_hub,
+        "_hf_get",
+        lambda path, params=None: [] if "Flash" in path else answer(path, params),
+    )
+    assert _fits(gw) == {}
+    rows = {row["id"]: row for row in gw.hub_search("", "trending")["results"]}
+    assert (rows["a/Flash-GGUF"]["fit"], rows["a/Lite-GGUF"]["fit"]) == ("none", "unknown")
+    assert "Nothing here can be downloaded" in rows["a/Flash-GGUF"]["fit_note"]
+
+
+def test_a_repository_of_adapters_offers_none_to_chat_with(gw, monkeypatch) -> None:
+    """Four files of 0.04 GB, called after a purpose and not after a model, were offered as "Runs
+    well". Hugging Face says of one it read that it takes no context, which a whole model does."""
+    _without_sizes(monkeypatch, {"a/Guardian-GGUF": [4]}, [])
+    rows = model_hub._hf_get("/models")
+    said = {**rows[0], "gguf": {"architecture": "qwen3", "eos_token": "<e>"}}
+    size = {"now": 44_000_000}
+    tree = [{"type": "file", "path": "guardian-r8-f16.gguf"}]
+    monkeypatch.setattr(
+        model_hub,
+        "_hf_get",
+        lambda path, params=None: (
+            [{**tree[0], "size": size["now"]}] if path.endswith("main") else said
+        ),
+    )
+    assert model_hub.repository("a/Guardian-GGUF")["cannot_chat"].startswith("These files are only")
+    model_hub.clear_cache()
+    size["now"] = 700_000_000  # a model that somebody packed without that
+    assert model_hub.repository("a/Guardian-GGUF")["cannot_chat"] == ""
+
+
 def test_looking_into_the_rows_of_a_search_stays_polite(gw, monkeypatch) -> None:
     """Hugging Face takes 500 questions in five minutes, from everybody behind one address."""
     asked: list[str] = []

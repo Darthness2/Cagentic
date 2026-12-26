@@ -4815,7 +4815,7 @@ function describeModel(spec){
   const st=modelState(spec), name=modelTitle(spec), secs=st.since?Math.floor((Date.now()-st.since)/1000):0;
   if(st.kind==='none'){
     const p=comingModel(); if(!p) return {dot:'',text:'',tip:'Choose a model to chat with'};
-    return {dot:'busy',text:p.waiting?'Waiting':p.usable?'Almost ready':'Downloading'+(p.total?' '+mbPercent(p)+'%':'…'),tip:'It answers your messages as soon as it is here.'};
+    return {dot:'busy',text:p.waiting?'Waiting':p.usable||p.state==='done'?'Almost ready':'Downloading'+(p.total?' '+mbPercent(p)+'%':'…'),tip:'It answers your messages as soon as it is here.'};
   }
   if(st.kind==='cloud'){
     const who=providerName(spec)||'Ollama';
@@ -4837,7 +4837,8 @@ function describeModel(spec){
 // "Choose a model" beside "Your model is on its way".
 function comingModel(){
   const p=state.settings.model?null:firstPull();
-  return p&&p.state==='running'&&!p.stopping?p:null;
+  // Also for the moment between its last byte and its being chosen.
+  return p&&!p.stopping&&(p.state==='running'||p.state==='done'&&!p.warning)?p:null;
 }
 function paintModelState(){
   const sw=$('#modelSwitch'), dot=$('#msDot'), text=$('#msState'); if(!sw||!dot||!text||!state.settings) return;
@@ -5093,8 +5094,7 @@ function memEvery(){
 let _modelsSeen=-1e9, _lookedAt=-1e9;
 function lookAtModels(){
   if(document.hidden||!state.bootReady||performance.now()-_lookedAt<300) return; // both events come together
-  _lookedAt=performance.now(); memPoll();
-  if(mbIsOpen()||mb.pulls.some(p=>p.state==='running')) mbPoll();
+  _lookedAt=performance.now(); memPoll(); mbPoll(); // a download can have been started in another window
   if(performance.now()-_modelsSeen>3000){ _modelsSeen=performance.now(); loadModelCatalog(); }
 }
 document.addEventListener('visibilitychange',lookAtModels);
@@ -6637,7 +6637,7 @@ function stRenderProviders(){
       on=p.models>0&&!off;
       // "No models yet" was also said of an address where nothing answers.
       label=_stChecking.has(name)?'Checking…':off?(/isn.t installed/.test(mem.problem)?'Not installed':far?'Can’t be reached':'Not running')
-        :on?count:mem.available?'No models yet':mem.ollama==='starting'?'Starting…':mem.ollama==='slow'?'Not answering':'Checking…';
+        :on?count.replace(' ',' chat '):mem.available?'No models yet':mem.ollama==='starting'?'Starting…':mem.ollama==='slow'?'Not answering':'Checking…';
       if(label==='Checking…') on=false;
       card.querySelector('.st-provider-kind').textContent=p.elsewhere?'On another computer':'On this computer';
       const host=$('#setOllamaHost'), says=refused||(off&&far&&!_stTyped.has(host.id)?(p.host||'').replace(/^https?:\/\//,'')+' doesn’t answer. Ollama has to run there, with “Expose Ollama to the network” turned on in its settings.':'');
@@ -8294,7 +8294,7 @@ function mbFit(fit,note){
 }
 // What speaks against a search result before it is opened.
 function mbAgainst(m){
-  const no=m.cannot_chat?['Not for chat',m.cannot_chat]:m.unsupported&&m.fit!=='no'?['Can’t run yet',m.unsupported]:null;
+  const no=m.cannot_chat?['Not for chat',m.cannot_chat]:m.fit==='none'?['No files',m.fit_note]:m.unsupported&&m.fit!=='no'?['Can’t run yet',m.unsupported]:null;
   return no?'<span class="mb-fit mb-fit-no" title="'+esc(no[1])+'"><i aria-hidden="true"></i>'+no[0]+'</span>':mbFit(m.fit,m.fit_note);
 }
 async function mbFetchRecommended(){

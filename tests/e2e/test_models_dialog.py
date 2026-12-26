@@ -1794,12 +1794,31 @@ def test_a_first_model_is_one_click_away_and_the_first_message_can_wait_for_it(
     dialog.says[LOAD] = {"models": []}
     dialog.says[CATALOG] = {**dialog.says[CATALOG], "active": "qwen3:30b"}
     dialog.says[INSTALLED] = {"available": True, "reason": "", "models": [model("qwen3:30b")]}
+    dialog.hold(INSTALLED)
     dialog.says[PULLS] = {"pulls": [{**row, "state": "done", "status": "Ready"}]}
+    # Until it was chosen, the header asked to "Choose a model" once more.
+    dialog.wait_held(INSTALLED)
+    header = ["Qwen3 30B", "Almost ready"]
+    dialog.until(lambda: page.inner_text("#modelSwitch").split("\n") == header, "the header")
+    dialog.let_go(INSTALLED)
     dialog.until(lambda: sent == ["Hello there"], "the message that waited")
     assert page.inner_text("#msName") == "Qwen3 30B"
     # "Qwen3 30B is ready." stood over the chat while the line below it said that it was loading.
     page.wait_for_timeout(300)
     assert page.query_selector("#appToast.show") is None
+
+
+def test_a_window_that_comes_to_the_front_shows_a_download_started_in_another(
+    dialog: Dialog,
+) -> None:
+    """It knew of the download only once its Models window was opened."""
+    page = dialog.page
+    row = pull("qwen3:30b", total=19 * GB, completed=2 * GB, status="Downloading…")
+    dialog.says[PULLS] = {"pulls": [row]}
+    page.wait_for_timeout(400)
+    assert page.inner_text("#sidebarPullBadge") == ""
+    page.evaluate("window.dispatchEvent(new Event('focus'))")
+    dialog.until(lambda: page.inner_text("#sidebarPullBadge") == "10%", "how far it is")
 
 
 def test_a_message_without_a_model_waits_where_it_can_be_seen(dialog: Dialog) -> None:

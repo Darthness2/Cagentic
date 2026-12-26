@@ -1234,7 +1234,7 @@ def test_a_saved_address_says_at_once_whether_ollama_is_there(gw, pg, monkeypatc
     with SmallOllama() as there:
         for typed, states in (
             ("127.0.0.1:9", ["Checking\u2026", "Not running"]),
-            (there, ["Checking\u2026", "1 model"]),
+            (there, ["Checking\u2026", "1 chat model"]),  # the list of installed ones counts the others too
         ):
             pg.evaluate("said.length = 0")
             pg.fill("#setOllamaHost", typed)
