@@ -264,6 +264,25 @@ def test_cancelling_an_update_too_late_keeps_the_model_and_says_it_is_there(blob
     assert "xbig:latest" in ollama.installed and "a" in _names(blobs)
 
 
+@pytest.mark.parametrize("last_byte_is_in", [False, True])
+def test_cancelling_deletes_nothing_from_an_ollama_it_was_not_for(blobs, last_byte_is_in):
+    # The address was changed in the settings while it ran, to another computer that has the model.
+    # Cancel looked there whether the model had been installed after all, and deleted that one.
+    here = (_Finishing if last_byte_is_in else _Silent)(blobs)
+    there = _Finishing(blobs, installed=["xbig:latest"])
+    there.host = "http://192.168.1.9:11434"
+    manager = _manager(here, plan=None if last_byte_is_in else lambda _name: PLAN)
+    manager.start("xbig")
+    assert here.started.wait(5)
+    manager._client_factory = lambda: there
+    manager.cancel("xbig")
+    if last_byte_is_in:
+        here.go_on.set()
+    _until(lambda: "Nothing was kept" in manager.list()[0]["status"])
+    assert there.installed == ["xbig:latest"] and _names(blobs) == ["b"]
+    assert not last_byte_is_in or here.installed == []
+
+
 def test_cancelling_before_ollama_has_named_a_file_still_removes_everything(blobs):
     # Seen with a real Ollama: Cancel within the first second left 18 MB for good, and the
     # small files (a config, a licence) stayed after every cancel, "Nothing was kept" or not.
