@@ -326,7 +326,7 @@ class Engines:
 
         Waits a second for an engine that is slow to answer, and then goes by its last answer.
         """
-        return {_key(row["name"]): row["state"] for row in self._rows()}
+        return {_key(n): r["state"] for r in self._rows() for n in (r["name"], *r["also"])}
 
     def inside(self) -> list[str]:
         """The specs of what is in memory, or on its way in or out."""
@@ -364,7 +364,8 @@ class Engines:
         else:
             status = self.memory.status()
             rows, tells = status["models"], status["ollama"] != "slow"
-        return next((r for r in rows if _key(r["name"]) == _key(spec)), {}), tells
+        key = _key(spec)
+        return next((r for r in rows if key in map(_key, (r["name"], *r["also"]))), {}), tells
 
     def bring_in(self, spec: str, stopping: Callable[[], bool] = lambda: False) -> float:
         """Have a local model in memory, and say meanwhile what that waits for.

@@ -76,6 +76,27 @@ def model_key(name: str) -> str:
     return name.removesuffix(":latest")
 
 
+# What each Ollama listed last: server -> {key: (name, which file)}.
+_LISTED: dict[str, dict[str, tuple[str, str]]] = {}
+
+
+def names_of(host: str, model: str, digest: str = "") -> list[str]:
+    """Every name the Ollama at *host* has *model* under, always in the same order.
+
+    "gemma4" and "gemma4:12b" are one file, and so is what `ollama cp` made of a model. In memory
+    that is one model. Ollama calls it there by the name it was first asked for by, also after
+    that one was deleted, and frees it by any other. *digest* is what `/api/ps` says it is.
+    """
+    listed = _LISTED.get(host, {})
+    digest = digest or listed.get(model_key(model), ("", ""))[1]
+    return sorted(name for name, its in listed.values() if digest and its == digest) or [model]
+
+
+def memory_key(host: str, model: str, digest: str = "") -> str:
+    """One key per model in memory, whichever of its names is asked about."""
+    return model_key(names_of(host, model, digest)[0])
+
+
 def models_asked_for() -> list[tuple[str, str]]:
     """(server, model) of every model this run had Ollama load and hasn't freed since.
 
@@ -111,13 +132,13 @@ def _by_our_clock(rows: list[dict], date: str | None) -> None:
 def used_elsewhere(host: str, model: str) -> bool:
     """Whether another program uses *model* too, by the last look at what is in memory."""
     with _uses:
-        use = _USES.get((host, model_key(model)))
+        use = _USES.get((host, memory_key(host, model)))
         return use is not None and (use.theirs or time.time() - use.seen < _STILL_USED)
 
 
 def is_ours(host: str, model: str) -> bool:
     """Whether *model* is in memory for us alone: this run asked for it, and nobody else since."""
-    return (host, model_key(model)) in _LAST_ASKED and not used_elsewhere(host, model)
+    return (host, memory_key(host, model)) in _LAST_ASKED and not used_elsewhere(host, model)
 
 
 def used_briefly(host: str) -> list[str]:
@@ -858,7 +879,7 @@ class OllamaClient:
             return
         asked, used = (
             payload.get("options") or {},
-            (self.host, model_key(str(payload.get("model")))),
+            (self.host, memory_key(self.host, str(payload.get("model")))),
         )
         _LAST_ASKED[used] = {name: asked[name] for name in MEMORY_OPTIONS if name in asked}
         (_STAYING.add if never_frees(payload.get("keep_alive")) else _STAYING.discard)(used)
@@ -867,7 +888,7 @@ class OllamaClient:
     def _noted(self, payload: dict) -> Iterator[Callable[[], None]]:
         """Around a request that keeps its model in memory. Call what this gives once it is
         answered: from then on the time runs after which Ollama frees the model (see `_Use`)."""
-        used = (self.host, model_key(str(payload.get("model"))))
+        used = (self.host, memory_key(self.host, str(payload.get("model"))))
         stay = in_seconds(payload.get("keep_alive"))
         with _uses:
             use = _USES.setdefault(used, _Use())
@@ -902,7 +923,9 @@ class OllamaClient:
 
         now = time.time()
         inside = {
-            model_key(str(m.get("name") or m.get("model") or "")): seconds_left(m.get("expires_at"))
+            memory_key(
+                host, str(m.get("name") or m.get("model") or ""), str(m.get("digest") or "")
+            ): (seconds_left(m.get("expires_at")))
             for m in rows
         }
         with _uses:
@@ -958,7 +981,7 @@ class OllamaClient:
         says now, if it is one of ours. Ollama takes that at once, also in the middle of a reply."""
         from .model_memory import seconds_left
 
-        name = str(m.get("name") or "")
+        name = names_of(self.host, str(m.get("name") or ""), str(m.get("digest") or ""))[0]
         used = (self.host, model_key(name))
         left = seconds_left(m.get("expires_at"))
         with _uses:
@@ -998,7 +1021,7 @@ class OllamaClient:
     def loads_again(self, m: dict) -> bool:
         """Whether our next message makes Ollama load a model again that is in memory (*m*, from
         `loaded_models`), because it has other memory options. False when that can't be told."""
-        name = str(m.get("name") or "")
+        name = names_of(self.host, str(m.get("name") or ""), str(m.get("digest") or ""))[0]
         wanted: dict[str, Any] = {"num_ctx": self.num_ctx} if self.num_ctx else {}
         wanted.update(self.load_options)
         if _LAST_ASKED.get((self.host, model_key(name)), wanted) != wanted:
@@ -1065,6 +1088,9 @@ class OllamaClient:
         # Some proxies and custom builds omit "name"; an entry that can't be identified
         # is skipped rather than crashing the whole listing.
         rows = [m for m in models or [] if _is_listed(m)]
+        _LISTED[host] = {
+            model_key(str(m["name"])): (str(m["name"]), str(m.get("digest") or "")) for m in rows
+        }
         for m in rows:
             key, details = (host, model_key(str(m["name"]))), m.get("details")
             told = _facts_of(
@@ -1431,8 +1457,11 @@ class OllamaClient:
             # "Unload other models" is no advice where there are none. Ollama frees those that
             # nobody uses by itself, so what is left now is in use.
             with contextlib.suppress(OllamaError):
-                inside = [str(m.get("name")) for m in self.loaded_models(strict=True)]
-                others = any(model_key(name) != model_key(model) for name in inside)
+                mine = memory_key(self.host, model)
+                others = any(
+                    memory_key(self.host, str(m.get("name")), str(m.get("digest") or "")) != mine
+                    for m in self.loaded_models(strict=True)
+                )
         error = _http_error(status, body, self.num_ctx, model, answering, others)
         if status == 400 and _NOT_FOR_CHAT.search(body):
             if "embedding" in (self.facts(model)["can"] or []):
@@ -1506,9 +1535,10 @@ class OllamaClient:
         """Return {loaded, size, size_vram, cpu_bytes, cpu_percent, fully_gpu}
         for the given model name, or None if the model isn't currently loaded.
         """
-        target = (name or "").strip()
+        target = memory_key(self.host, name)
         for m in self.loaded_models():
-            if m.get("name") == target or m.get("model") == target:
+            its = str(m.get("name") or m.get("model") or "")
+            if memory_key(self.host, its, str(m.get("digest") or "")) == target:
                 size = int(m.get("size") or 0)
                 size_vram = int(m.get("size_vram") or 0)
                 cpu = max(0, size - size_vram)
@@ -1544,9 +1574,10 @@ class OllamaClient:
         except requests.RequestException:
             return False
         if r.status_code == 200:
-            _LAST_ASKED.pop((host, model_key(model)), None)
+            used = (host, memory_key(host, model))
+            _LAST_ASKED.pop(used, None)
             with _uses:  # it is listed for as long as it takes to leave, as one that is overdue
-                use = _USES.setdefault((host, model_key(model)), _Use())
+                use = _USES.setdefault(used, _Use())
                 use.times, use.theirs, use.seen = (time.time(),), False, float("-inf")
         return r.status_code == 200
 

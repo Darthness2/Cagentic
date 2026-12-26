@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from cagentic import desktop, hang_up, learn, sessions, storage
+from cagentic import desktop, hang_up, learn, ollama_client, sessions, storage
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.engine import STOPPED
@@ -42,6 +42,7 @@ class FakeOllama:
             "eyes": {"capabilities": ["completion", "tools", "vision"], "context": 32768},
             "index": {"capabilities": ["embedding"], "context": 2048},
         }
+        self.copy_of: dict[str, str] = {}  # another name of the same file, as `ollama cp` makes
         self.loaded: dict[str, int] = {}
         self.frees_at: dict[str, datetime] = {}  # not in here: never
         self.can_load = threading.Event()  # cleared: a load goes on until it is set
@@ -85,7 +86,7 @@ class FakeOllama:
             def load(self, model: str, body: dict) -> bool:
                 window = int((body.get("options") or {}).get("num_ctx") or 4096)
                 window = min(window, fake.models[model]["context"])
-                if fake.loaded.get(model) == window:
+                if fake.loaded.get(fake.held_as(model)) == window:
                     return True
                 if not self.wait(fake.can_load):
                     return False
@@ -100,7 +101,7 @@ class FakeOllama:
                 """From the end of a request on, Ollama counts how long its model stays."""
                 stay = in_seconds(body.get("keep_alive", "5m")) or 0
                 frees = datetime.now(timezone.utc) + timedelta(seconds=min(stay, 1e9))
-                fake.frees_at[body["model"]] = frees
+                fake.frees_at[fake.held_as(body["model"])] = frees
 
             def do_GET(self) -> None:  # noqa: N802
                 if self.path == "/api/ps" and not fake.tells_loaded:
@@ -109,6 +110,7 @@ class FakeOllama:
                     rows = [
                         {
                             "name": n,
+                            "digest": fake.digest(n),
                             "size": 10,
                             "size_vram": 10,
                             "context_length": c,
@@ -121,6 +123,7 @@ class FakeOllama:
                     rows = [
                         {
                             "name": n,
+                            "digest": fake.digest(n),
                             "size": 10,
                             "capabilities": m["capabilities"],
                             "details": {"context_length": m["context"]},
@@ -132,8 +135,9 @@ class FakeOllama:
 
             def do_DELETE(self) -> None:  # noqa: N802
                 gone = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["model"]
-                fake.loaded.pop(gone, None)
                 known = fake.models.pop(gone, None)
+                if fake.digest(gone) not in map(fake.digest, fake.models):  # its file goes as well
+                    fake.loaded.pop(gone, None)
                 return self.answer({}, 200 if known else 404)
 
             def do_POST(self) -> None:  # noqa: N802
@@ -154,7 +158,7 @@ class FakeOllama:
                     )
                 if self.path == "/api/generate":
                     if body.get("keep_alive") == 0:
-                        fake.loaded.pop(model, None)
+                        fake.loaded.pop(fake.held_as(model), None)
                         return self.answer({"done": True, "done_reason": "unload"})
                     if self.load(model, body):
                         self.answered(body)
@@ -179,7 +183,7 @@ class FakeOllama:
                     return None
                 self.answered(body)
                 if body.get("keep_alive") == 0:
-                    fake.loaded.pop(model, None)
+                    fake.loaded.pop(fake.held_as(model), None)
                 if not body.get("stream"):
                     message = {"role": "assistant", "content": "A short name"}
                     return self.answer({"message": message, "done": True})
@@ -219,6 +223,15 @@ class FakeOllama:
         self.can_work.set()
         self.server.shutdown()
         self.server.server_close()
+
+    def digest(self, name: str) -> str:
+        return f"of-{self.copy_of.get(name, name)}"
+
+    def held_as(self, name: str) -> str:
+        """What *name* is called in memory: a file is there once, under the name it was first asked
+        for by. Asked of the real one (0.40.25), also after that name was deleted."""
+        held = [n for n in self.loaded if self.digest(n) == self.digest(name)]
+        return held[0] if held else name
 
     def chats(self) -> list[dict]:
         """What was asked of a model, titles left out."""
@@ -1218,3 +1231,77 @@ def test_localhost_costs_no_waiting() -> None:
     with pytest.raises(OllamaUnreachableError):
         client.list_models()
     assert time.monotonic() - started < 1.5  # "Ollama isn't running" took four seconds
+
+
+# -- one file, two names -------------------------------------------------------------------------
+
+
+@pytest.fixture
+def twins(gw, ollama, monkeypatch) -> Gateway:
+    """ "big" is there as "twin" too, as "gemma4" and "gemma4:12b" are, and is in memory as "big"."""
+    for noted in ("_LAST_ASKED", "_USES", "_LISTED"):
+        monkeypatch.setattr(ollama_client, noted, {}, raising=False)
+    ollama.models["twin"] = ollama.models["big"]
+    ollama.copy_of["twin"] = "big"
+    gw.installed_models()
+    gw.load_model("big")
+    _until(lambda: _states(gw) == {"big": "loaded"})
+    return gw
+
+
+def _states(gw: Gateway) -> dict[str, str]:
+    return {row["name"]: row["state"] for row in gw.memory_status()["models"]}
+
+
+def test_a_model_is_in_memory_under_each_of_its_names(twins, ollama) -> None:
+    # The dot in the header was grey ("isn't in memory yet. Your next message loads it.") while it
+    # answered, and "Load" stood beside it in the menu.
+    [row] = twins.memory_status()["models"]
+    assert (row["name"], row["also"]) == ("big", ["twin"])
+    assert twins.memory_status()["total"] == 10  # it is there once
+    twins.set_model("twin")
+    turn = Turn(twins)
+    assert turn.ends_within(5) and turn.text("delta") == "Hello there."
+    assert [d["state"] for k, d in turn.events if k == "model"] == []  # nothing to wait for
+    assert ollama.loads == ["big"] and _states(twins) == {"big": "loaded"}
+
+
+def test_a_model_is_unloaded_by_any_of_its_names(twins, ollama) -> None:
+    twins.unload_model("twin")
+    _until(lambda: not ollama.loaded)
+    _until(lambda: _states(twins) == {})
+
+
+def test_a_model_that_answers_under_another_name_is_not_freed(twins, ollama) -> None:
+    twins.set_model("twin")
+    ollama.can_answer.clear()
+    turn = Turn(twins)
+    _until(lambda: ollama.chats())
+    twins.unload_model("big")
+    time.sleep(0.4)
+    assert ollama.loaded and _states(twins) == {"big": "unloading"}
+    ollama.can_answer.set()
+    assert turn.ends_within(5) and turn.text("delta") == "Hello there."
+    _until(lambda: not ollama.loaded)
+
+
+def test_what_is_used_under_two_names_is_not_another_programs(twins, ollama) -> None:
+    # Quitting then left it in memory, for the program that wasn't there.
+    twins.set_model("twin")
+    assert Turn(twins).ends_within(5)
+    twins.memory_status()
+    host = ollama.url
+    assert not ollama_client.used_elsewhere(host, "big")
+    assert ollama_client.is_ours(host, "big") and ollama_client.is_ours(host, "twin")
+    assert len(ollama_client.models_asked_for()) == 1
+
+
+@pytest.mark.parametrize("gone, stays", [("big", "twin"), ("twin", "big")])
+def test_deleting_one_of_two_names_leaves_the_model_in_memory(twins, ollama, gone, stays) -> None:
+    # The file stays, for the other name. Freed, a big one took minutes to come back for nothing;
+    # and Ollama went on calling it by the name that was gone, under which nothing frees it.
+    twins.set_model(stays)
+    changed, status = twins.delete_local_model(gone)
+    assert status == 200 and ollama.loaded and _states(twins) == {stays: "loaded"}
+    twins.unload_model("", everything=True)
+    _until(lambda: not ollama.loaded and _states(twins) == {})

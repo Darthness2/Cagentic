@@ -34,6 +34,7 @@ from .ollama_client import (
     _is_apple_silicon,
     is_ours,
     model_key,
+    names_of,
     used_briefly,
 )
 from .tuning import frees_at_once
@@ -178,6 +179,12 @@ class ModelMemory:
     def _host(self) -> str:
         return getattr(self._client(), "host", "")
 
+    def _key(self, model: str, digest: str = "") -> str:
+        """One key for all the names of one file: it is in memory once, whoever asked for it. The
+        one that something under way was begun with, should there be another name since."""
+        keys = [model_key(name) for name in names_of(self._host(), model, digest)]
+        return next((key for key in keys if key in self._ops), keys[0])
+
     def never_says(self) -> bool:
         """Is something there that answers, but not what is loaded? Only slow is something else."""
         return not self._ollama.still_asking() and self._ollama.last().error is not None
@@ -193,7 +200,7 @@ class ModelMemory:
         return host, [{**m, "reload": client.loads_again(m)} for m in listed]
 
     def load(self, model: str) -> None:
-        key = model_key(model)
+        key = self._key(model)
         with self._lock:
             op = self._ops.get(key)
             if op and op["state"] == "loading":
@@ -209,13 +216,13 @@ class ModelMemory:
     def turn_of(self, model: str) -> int | None:
         """The number of the load of *model* that is under way (see `turns`), None without one."""
         with self._lock:
-            op = self._ops.get(model_key(model)) or {}
+            op = self._ops.get(self._key(model)) or {}
             return op["turn"] if op.get("state") == "loading" else None
 
     def was_cancelled(self, model: str) -> bool:
         """Whether *model* isn't there because somebody ended its last load."""
         with self._lock:
-            return model_key(model) in self._cancelled
+            return self._key(model) in self._cancelled
 
     def _load(self, key: str, op: dict) -> None:
         error = ""
@@ -340,13 +347,13 @@ class ModelMemory:
         """Call this when a reply has ended, or is about to: with "Unload right away" its models
         go as soon as nothing uses them any more. Never waits."""
         for model in used_briefly(self._host()):
-            if self._ops.get(model_key(model), {}).get("state") != "loading":
+            if self._ops.get(self._key(model), {}).get("state") != "loading":
                 self.unload(model, asked_for=False)
 
     def unload(self, model: str, asked_for: bool = True) -> None:
         """Free *model*, or stop loading it. Never waits: its row says how far that is, and, when
         somebody *asked for* it, why the model is still there afterwards."""
-        key = model_key(model)
+        key = self._key(model)
         with self._lock:
             op = self._ops.get(key)
             if op and op["state"] == "unloading":
@@ -430,8 +437,10 @@ class ModelMemory:
     def free(self, model: str, timeout: float = UNLOAD_GRACE) -> None:
         """Get *model* out of memory and wait until it is, before its files are deleted.
         Best-effort: whatever is still in the way, the delete itself reports."""
-        key = model_key(model)
-        if not any(model_key(row["name"]) == key for row in self.status()["models"]):
+        if len(names_of(self._host(), model)) > 1:
+            return  # its file stays, for the other name, and so does the model
+        key = self._key(model)
+        if not any(self._key(row["name"]) == key for row in self.status()["models"]):
             return
         self.unload(model)
         deadline = time.monotonic() + timeout
@@ -452,7 +461,10 @@ class ModelMemory:
         host, listed = answer.value or ("", None)
         if listed is None or host != self._host():
             return {}
-        return {model_key(str(m.get("name") or m.get("model") or "")): m for m in listed}
+        return {
+            self._key(str(m.get("name") or m.get("model") or ""), str(m.get("digest") or "")): m
+            for m in listed
+        }
 
     def status(self, wait: bool = True) -> dict:
         """Every model in memory or on its way in or out. Never raises, and never waits long:
@@ -469,7 +481,10 @@ class ModelMemory:
             # Also when this look is late: Windows needs two seconds to say that nobody is there.
             off = listed is None and asked == host and answer.error is None
             slow = not off and (late or answer.error is not None or not available)
-            rows = {key: _loaded_row(m) for key, m in self._listed(answer).items()}
+            rows = {
+                key: _named(_loaded_row(m), host, str(m.get("digest") or ""))
+                for key, m in self._listed(answer).items()
+            }
             now = time.monotonic()
             loading = [op["asked"] for op in self._ops.values() if op.get("asked")]
             for key, op in list(self._ops.items()):
@@ -487,7 +502,7 @@ class ModelMemory:
                 ):
                     del self._ops[key]
                     continue
-                row = rows.setdefault(key, blank_row(op["model"]))
+                row = rows.setdefault(key, _named(blank_row(op["model"]), host))
                 row.update(
                     state=op["state"],
                     since=round(age),
@@ -550,6 +565,7 @@ def blank_row(name: str) -> dict:
     """What the page is told about a model, whichever engine runs it."""
     return {
         "name": name,
+        "also": [],  # the other names it is installed under: "gemma4" is "gemma4:12b", for one
         "state": "loaded",
         "since": None,  # how many seconds that has been so; None for a model that is simply there
         # What an in-between state is held up by: "reply", the answer being written; "room", the
@@ -566,6 +582,14 @@ def blank_row(name: str) -> dict:
         "error": "",  # why it couldn't be loaded; on a loaded one, why it couldn't be freed
         "code": "",  # what kind of error, see ERROR_CODES in ollama_client.py
     }
+
+
+def _named(row: dict, host: str, digest: str = "") -> dict:
+    """*row* by a name that is installed: Ollama lists a model by one that can be deleted since."""
+    names, key = names_of(host, row["name"], digest), model_key(row["name"])
+    row["name"] = next((name for name in names if model_key(name) == key), names[0])
+    row["also"] = [name for name in names if name != row["name"]]
+    return row
 
 
 def _loaded_row(m: dict) -> dict:

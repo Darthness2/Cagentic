@@ -81,6 +81,7 @@ from .ollama_client import (
     OllamaUnreachableError,
     can_chat,
     known_facts,
+    names_of,
     sees_pictures,
 )
 from .project_scope import command_summaries
@@ -2037,14 +2038,14 @@ class Gateway:
         with self._actors_lock:
             others = [a["model_spec"] for a in self._actors.values() if a["lock"].locked()]
         others += [errand.model for errand in list(self._errands) if not errand.ended]
-        return self._model_id(spec) in [self._model_id(m) for m in (writing, *others) if m]
+        return any(self._model_id(m) in self._ids(spec) for m in (writing, *others) if m)
 
     def _in_use(self, spec: str) -> bool:
         """At work, or learning from the reply it has just written? Then it isn't freed yet."""
         if self._at_work(spec):
             return True
         learning = _learn.passes.using()
-        return learning is not None and self._model_id(_spec_for(*learning)) == self._model_id(spec)
+        return learning is not None and self._model_id(_spec_for(*learning)) in self._ids(spec)
 
     def _stop_learning(self) -> None:
         """What a model learns from a chat never keeps anybody waiting for the model."""
@@ -3839,6 +3840,13 @@ class Gateway:
         provider, name = _parse_model((spec or "").strip())
         return model_memory.model_key(name) if provider == "ollama" else f"{provider}:{name}"
 
+    def _ids(self, spec: str) -> set[str]:
+        """The keys of every name of the model *spec*, which Ollama has in memory once for all."""
+        provider, name = _parse_model((spec or "").strip())
+        if provider != "ollama":
+            return {self._model_id(spec)}
+        return {*map(self._model_id, names_of(self._ollama_client().host, name))}
+
     def _delete_model(
         self, spec: str, remove: Callable[[], None], then: str = ""
     ) -> tuple[dict, int]:
@@ -5577,7 +5585,9 @@ class Gateway:
         status = {} if big else self.model_memory.status()
         rows = self.big_memory.rows() if big else status["models"]
         key = self._model_id(spec)
-        row = next((r for r in rows if self._model_id(r["name"]) == key), {})
+        row = next(
+            (r for r in rows if key in map(self._model_id, (r["name"], *r.get("also", ())))), {}
+        )
         if big or status["ollama"] != "slow":
             return row, True
         return row, False if self.model_memory.never_says() else None

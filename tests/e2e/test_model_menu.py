@@ -1299,6 +1299,23 @@ def test_ready_is_said_after_a_long_wait_and_not_over_what_you_write(gw, pg) -> 
     expect(notice).to_contain_text("is ready")
 
 
+def test_a_model_is_loaded_under_each_of_its_names(gw, pg) -> None:
+    """Ollama has "gemma4" and "gemma4:12b" in memory once, under one name. The other one "isn't in
+    memory yet" and had a Load button, while it was writing the answer."""
+    row = {"name": "twin:1b", "also": [QWEN.replace("ollama:", "")], "state": "loaded", "size": 6e9}
+    look = """([row, spec]) => { memApply({available: true, ollama: 'running', models: row ? [row] : []});
+      return [modelState(spec).kind, memOthers(spec).length, memOthers('third:1b').length]; }"""
+    assert pg.evaluate(look, [row, QWEN]) == ["loaded", 0, 1]
+    assert pg.evaluate(look, [row, "twin:1b"]) == ["loaded", 0, 1]
+    pg.click("#modelSwitch")
+    ours = pg.locator(f'#mmList [data-mem="{QWEN}"]')
+    pg.evaluate(look, [row, QWEN])
+    expect(ours).to_have_text("Unload")
+    pg.route("**/api/models/unload", lambda route: None)  # no answer yet
+    ours.click()
+    expect(ours).to_have_text("Unloading")
+
+
 COVERED = """() => {
   const over = document.querySelector('#appToast.show').getBoundingClientRect();
   const under = n => { const r = n.getBoundingClientRect();

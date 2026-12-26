@@ -4479,13 +4479,15 @@ async function loadModelCatalog(){
 // asked again while anything on screen shows it, and every second while one is on its way in or
 // out. Rows are painted in place: redrawing them would drop keyboard focus from the button just
 // pressed and reset the marked row.
-const mem={known:false,ollama:'',problem:'',available:false,big:false,unified:false,rows:new Map(),since:new Map(),timer:0,seq:0,failed:0,patience:15000,stale:false,slowSince:0};
-function memRow(name){ return mem.rows.get(mbKey(String(name||'').replace(/^ollama:/,''))); }
+const mem={known:false,ollama:'',problem:'',available:false,big:false,unified:false,rows:new Map(),also:new Map(),since:new Map(),timer:0,seq:0,failed:0,patience:15000,stale:false,slowSince:0};
+// "gemma4" and "gemma4:12b" are one file, and in memory once: its row is found by each of its names.
+function memKey(name){ const key=mbKey(String(name||'').replace(/^ollama:/,'')); return mem.also.get(key)||key; }
+function memRow(name){ return mem.rows.get(memKey(name)); }
 // Two engines run local models: Ollama, and Magnitude for the ones bigger than the graphics card.
 // Only the start of a model's name tells them apart here.
 function isBig(name){ return /^magnitude:/.test(name||''); }
 function memCan(name){ return isBig(name)?mem.big:mem.available||mem.ollama==='starting'||!!memRow(name); }
-function memSince(name){ return mem.since.get(mbKey(String(name||'').replace(/^ollama:/,'')))||0; }
+function memSince(name){ return mem.since.get(memKey(name))||0; }
 // Since when, for the header and for the message that waits for it: they stood there with 7 and 8 seconds.
 function loadSince(spec){
   const at=[memSince(spec),wait.phase==='loading'&&wait.spec===spec?wait.since:0].filter(Boolean);
@@ -4572,7 +4574,7 @@ function memApply(r){
   if(!r||!Array.isArray(r.models)) return;
   // Older than the words arriving: the gateway tells what it saw last while the engine is too busy
   // to be asked.
-  const said=r.models.find(m=>mbKey(m.name)===lastWord.key);
+  const said=r.models.find(m=>[m.name,...m.also||[]].some(n=>mbKey(n)===lastWord.key));
   mem.stale=Date.now()-lastWord.at<2000&&!(said&&/^(?:loaded|unloading)$/.test(said.state));
   if(mem.stale) return;
   const before=mem.rows, turned=!!mem.ollama&&mem.available!==!!r.available, was=mem.ollama+mem.problem;
@@ -4580,6 +4582,7 @@ function memApply(r){
   mem.known=mem.available||mem.ollama!=='slow';  // slow to say anything at all isn't off
   mem.slowSince=mem.ollama==='slow'?mem.slowSince||Date.now():0;
   mem.rows=new Map(r.models.map(m=>[mbKey(m.name),m]));
+  mem.also=new Map(r.models.flatMap(m=>(m.also||[]).map(n=>[mbKey(n),mbKey(m.name)])));
   for(const [key,m] of mem.rows){
     if(m.state==='loading'&&!mem.since.has(key)) mem.since.set(key,Date.now()-(+m.since||0)*1000);
     if(m.state==='loaded'&&mem.since.has(key)) noteLoadTime(m.name,(Date.now()-mem.since.get(key))/1000);
@@ -4588,7 +4591,7 @@ function memApply(r){
   // the menu's own search box, repeating the row below.
   const seen=!$('#modelMenu').classList.contains('hidden')||(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed')||!!wait.phase;
   if(!seen) for(const [key,was] of before){
-    const now=mem.rows.get(key);
+    const now=memRow(was.name);
     if(was.state==='loading'&&now&&now.state==='loaded'){
       // Beside the model's name it says so every time. A notice is for a wait worth looking away for:
       // it came up over the question after every few seconds that a model needs once you write.
@@ -4648,7 +4651,7 @@ function loadFix(row){
   if(row.code==='cant_run') return /download it again/.test(row.error)&&!big?['Download it again',()=>fetchAgain(name)]:null;
   return ['Try again',again];
 }
-function memOthers(name){ return [...mem.rows.values()].filter(r=>/^(?:loaded|loading|unloading)$/.test(r.state)&&mbKey(r.name)!==mbKey(String(name||'').replace(/^ollama:/,''))); }
+function memOthers(name){ return [...mem.rows.values()].filter(r=>/^(?:loaded|loading|unloading)$/.test(r.state)&&mbKey(r.name)!==memKey(name)); }
 // Frees every other model, and waits until they are gone or it is clear that one stays.
 async function memAlone(name){
   await memAct('/api/models/unload',{all:true});
@@ -4770,7 +4773,7 @@ function memLost(e){
 const lastWord={key:'',at:0};
 function memHeard(){
   const spec=wait.spec; if(!spec||isCloudModel(spec)) return;
-  const name=spec.replace(/^ollama:/,''), key=mbKey(name);
+  const name=spec.replace(/^ollama:/,''), key=memKey(name);
   lastWord.key=key; lastWord.at=Date.now();
   if(/^(?:loaded|unloading)$/.test(modelState(spec).kind)) return;
   const back=!isBig(name)&&!mem.available;
@@ -4809,7 +4812,7 @@ window.addEventListener('focus',lookAtModels);
 async function memAct(path,body){
   clearTimeout(mem.timer); const seq=++mem.seq;
   // Shown the moment it is pressed. What the engine makes of it follows, and a busy one takes its time.
-  const into=path==='/api/models/load', before=new Map(mem.rows), keys=body.all?[...before.keys()]:[mbKey(body.model)];
+  const into=path==='/api/models/load', before=new Map(mem.rows), keys=body.all?[...before.keys()]:[memKey(body.model)];
   for(const key of keys){
     const row=before.get(key);
     if(into) mem.rows.set(key,{name:body.model,state:'loading',size:0});
