@@ -8663,8 +8663,10 @@ function mbBindActions(root){
 
 // -- Ollama library --
 async function mbSearchLibrary(){
-  // The size is no part of a family's name: "qwen3:8b" is in the list as "qwen3".
-  const seq=++mb.seq, words=mb.query.library, at=mbRead(words), q=at.name?at.name.split(':')[0]:at.hub||at.words; mb.loading=true;
+  // The size is no part of a family's name: "qwen3:8b" is in the list as "qwen3", and the row
+  // answers for the 8B. Half a size ("qwen3:8") says nothing yet.
+  const seq=++mb.seq, words=mb.query.library, at=mbRead(words), [family,tag='']=(at.name||'').split(':'); mb.loading=true;
+  const q=at.name?family+(/^e?\d+(?:\.\d+)?[bm](?![a-z\d])/i.test(tag)?':'+tag:''):at.hub||at.words;
   if(mb.error){ mb.error=''; $('#mbList').innerHTML=mbSkeleton(7); }
   if(!mb.selected) $('#mbDetail').innerHTML=mbLibraryIntro();
   try{
@@ -8677,8 +8679,8 @@ async function mbSearchLibrary(){
   }
   mb.loading=false; mbShowLibrary();
   if(!mb.goTo||mb.error) return;
-  const family=mb.results.find(m=>m.name.toLowerCase()===q.toLowerCase());
-  if(family) mbOpenFamily(family,false,(at.name||'').split(':')[1]);
+  const named=mb.results.find(m=>m.name.toLowerCase()===(family||q).toLowerCase());
+  if(named) mbOpenFamily(named,false,tag);
   else if(mb.goTo==='enter') $('#mbList .mb-direct button')?.focus();
   else if(mbNoSuch(at.name)){ mb.query.hf=at.name.split('/').pop().replace(/:/g,' '); mbSelectTab('hf'); return; }
   mb.goTo='';

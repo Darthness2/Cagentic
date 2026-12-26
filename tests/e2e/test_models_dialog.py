@@ -112,7 +112,9 @@ class Dialog:
                 "picks": [{"model": "qwen3:8b", "title": "Qwen 3 8B", "role": "best", "caps": []}],
             },
             LIBRARY: lambda q: {
-                "results": [f for f in FAMILIES if q.get("q", "").strip().lower() in f["name"]]
+                "results": [
+                    f for f in FAMILIES if q["q"].strip().lower().split(":")[0] in f["name"]
+                ]
             },
             SEARCH: {"results": [repo("acme/Tiny-GGUF"), repo("other/Big-GGUF")]},
             FILES: lambda q: {"quants": [file(q["repo"], "Q4_K_M")], "recommended": ""},
@@ -1272,6 +1274,10 @@ def test_a_row_of_the_library_answers_for_the_size_that_was_typed(dialog: Dialog
         ("gemma 27b", "27B runs slowly"),
         ("gemma 12b", "12B runs well"),
         ("gemma 4b", "Installed"),
+        # As Ollama writes it, and with half of the size typed.
+        ("gemma3:27b", "27B runs slowly"),
+        ("gemma3:27", "Installed"),
+        ("gemma3:12b-it-q8_0", "12B runs well"),
     ):
         dialog.page.fill("#mbSearch", typed)
         dialog.until(lambda answer=answer: side.inner_text() == answer, answer)
