@@ -475,7 +475,7 @@ def test_a_model_record_becomes_one_flat_row():
     row = magnitude.simplify(record(INSTALLED))
     assert (row["name"], row["state"], row["fit"]) == ("Qwen4 35B A3B", "installed", "yes")
     assert (row["gpu"], row["ram"], row["disk"], row["streamed"]) == (13, 20, 11, True)
-    assert row["speed"] == 12.3 and row["active_params"] == 3_000_000_000
+    assert row["active_params"] == 3_000_000_000
 
 
 @pytest.mark.parametrize(
@@ -493,6 +493,25 @@ def test_every_state_has_a_word_the_page_knows(held, state):
     assert magnitude.simplify(record(held))["state"] == state
 
 
+@pytest.mark.parametrize(
+    "written, minutes",
+    [
+        ("", 60),
+        ('{"modelIdleTimeoutMinutes": 5}', 5),
+        ('{"modelIdleTimeoutMinutes": null}', None),
+        ("{broken", 60),
+    ],
+)
+def test_how_long_an_unused_model_stays_is_what_magnitude_was_told(
+    tmp_path, monkeypatch, written, minutes
+):
+    # "It stays in memory until you unload it" stood there, and after an hour it was gone.
+    monkeypatch.setattr(magnitude, "_home", lambda: tmp_path)
+    if written:
+        (tmp_path / "config.json").write_text(written, encoding="utf-8")
+    assert magnitude.idle_minutes() == minutes
+
+
 def test_a_failed_download_says_what_to_do():
     failure = {
         "_tag": "InsufficientDiskSpace",
@@ -506,7 +525,7 @@ def test_a_failed_download_says_what_to_do():
 
 def test_an_unfamiliar_record_costs_facts_not_the_list():
     row = magnitude.simplify({"modelId": "local:x:1"})
-    assert row["name"] == "local:x:1" and row["fit"] == "checking" and row["speed"] is None
+    assert row["name"] == "local:x:1" and row["fit"] == "checking"
 
 
 @pytest.mark.parametrize("model", ["--force", "", "hf:a b", "a/b/../../c d", "/etc/passwd"])
@@ -881,6 +900,42 @@ def test_an_engine_that_hangs_at_startup_is_ended(monkeypatch):
     monkeypatch.setattr(magnitude.subprocess, "run", lambda *_a, **_k: process.terminate())
     assert magnitude.engine.ensure() is False
     assert process.ended
+
+
+def _refused(*_a, **_k):
+    raise PermissionError(5, "Access is denied")
+
+
+@pytest.mark.parametrize(
+    "installed, start, says",
+    [
+        # The real one, half installed: "not inside a complete Magnitude installation", after 0.4 s.
+        (True, lambda *_a, **_k: _Process(code=1), "closes right after it starts"),
+        (True, _refused, "didn't let it start"),
+        (False, None, "isn't on this computer any more"),
+    ],
+)
+def test_a_magnitude_that_cannot_start_does_not_ask_for_patience(
+    monkeypatch, installed, start, says
+):
+    # "Try again in a minute" stood there each time, for as long as anybody tried.
+    monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude" if installed else None)
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    monkeypatch.setattr(magnitude.subprocess, "Popen", start)
+    assert magnitude.engine.ensure() is False
+    said = magnitude.engine.trouble
+    assert says in said and "in a minute" not in said and "models stay" in said
+    # The next download installs it again, which its file being there had ruled out.
+    tried = []
+    monkeypatch.setattr(magnitude.Engine, "_install", lambda _self: tried.append(1))
+    assert magnitude.missing()
+    monkeypatch.setattr(magnitude, "alive", lambda _url: True)
+    assert magnitude.missing() is not installed  # somebody else has repaired it meanwhile
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    if installed:  # and after an install that brought nothing better
+        with pytest.raises(magnitude.MagnitudeError, match=says):
+            magnitude.engine.install()
+        assert tried == [1]
 
 
 def test_an_engine_that_was_already_running_is_left_alone(monkeypatch):

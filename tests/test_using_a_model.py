@@ -250,6 +250,23 @@ def test_the_line_under_a_reply_says_who_wrote_it_and_how_fast() -> None:
 
 # ------------------------------------------------------- waiting for the model --
 
+
+@needs_node
+def test_two_hundred_models_are_named_without_reading_forty_thousand_names() -> None:
+    """Every title is compared with that of every other model, and the names were taken apart anew each
+    time: with 200 models each letter typed into the list of installed ones stood still for 0.2 s, and
+    for a second on a slow computer."""
+    specs = [f"hf.co/someone/Model-{n}B-GGUF:Q4_K_M" for n in range(200)]
+    before = f"const state={{settings:{{models:{json.dumps(specs)}}}}}, mm={{catalog:null}};"
+    count = """(() => { let read=0; const lower=String.prototype.toLowerCase;
+      String.prototype.toLowerCase=function(){ read++; return lower.call(this); };
+      const names=state.settings.models.map(modelTitle);
+      String.prototype.toLowerCase=lower; return [names[7], read]; })()"""
+    name, read = page(count, *_NAMING, before=before)
+    assert name == "Model 7B"
+    assert read < 20 * len(specs)
+
+
 _WAIT = r"""
 const state={settings:{models:[]}}, mm={catalog:null}, live={thinking:null};
 const wait={phase:'loading',spec:'gemma3:12b',since:0,again:false};
@@ -286,6 +303,29 @@ def test_a_model_that_is_loading_is_not_called_thinking() -> None:
     assert at("thinking", 2)[0] == "Thinking"
 
 
+@needs_node
+def test_the_usual_time_is_that_of_loads_that_ended() -> None:
+    """ "Loading 2s of about 3s" stood over two minutes of loading, because somebody had once pressed
+    Stop after 3; and a model chosen in the middle of a wait began with the seconds of the first."""
+    setup = r"""
+    const kept={}, wait={phase:'loading',spec:'gemma3:12b',since:Date.now()-5000,again:false};
+    const LOAD_TIMES_KEY='k', localStorage={getItem:()=>kept.k||'{}',setItem:(k,v)=>{ kept.k=v; }};
+    const live={thinking:{}}, mbKey=n=>n, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{};
+    """
+    names = ("loadTimes", "noteLoadTime", "setWaitPhase", "waitForModel")
+
+    def learned(*steps: str) -> dict:
+        said = f"({', '.join(steps)}, [loadTimes(), Math.round((Date.now()-wait.since)/1000)])"
+        return page(said, *names, before=setup)
+
+    ready = "waitForModel({model:'gemma3:12b',state:'ready'})"
+    other = "waitForModel({model:'llama3.2:3b',state:'loading'})"
+    assert learned("setWaitPhase('')")[0] == {}
+    assert learned(ready)[0] == {"gemma3:12b": 5}
+    assert learned(other) == [{}, 0]
+    assert learned(other, other.replace("loading", "ready"))[0] == {}
+
+
 _STATE = r"""
 const state={settings:{model:'gemma3:12b',models:[]},connection:'online'};
 const mm={catalog:{groups:[{models:MODELS}]}}, wait={phase:'',spec:'',since:0};
@@ -304,8 +344,11 @@ _STATES = (
     "isCloudModel",
     "ollamaSilent",
     "modelState",
-    "PROVIDER_NAMES",
+    "providerOf",
+    "providerName",
+    "atHome",
     "loadWaits",
+    "isFirstPull",
     "firstPull",
     "comingModel",
     "mbPercent",
@@ -359,16 +402,19 @@ const state={settings:{model:'gemma3:12b',models:[]},bootReady:true,busy:BUSY};
 const mm={catalog:null,changes:0,switching:false,wish:'',chosenAt:0}, wait={phase:'',spec:'',since:0};
 const mem={known:true,available:true,big:false,rows:new Map(ROWS),since:new Map()};
 let _warmed='';
-const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model}; };
+const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model,after_reply:LATER}; };
 const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
 const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, refreshModelMenu=()=>{}, syncAttachNote=()=>{},
   refreshContextMeter=()=>{}, setConnectionState=()=>{}, tnOpen=()=>false;
 """
 
 
-def _choosing(expr: str, *, typed: str = "", busy: bool = False, rows=()) -> dict:
+def _choosing(
+    expr: str, *, typed: str = "", busy: bool = False, waits: bool = False, rows=()
+) -> dict:
     setup = (
         _CHOOSE.replace("TYPED", json.dumps(typed))
+        .replace("LATER", json.dumps(busy and not waits))
         .replace("BUSY", json.dumps(busy))
         .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
     )
@@ -407,6 +453,9 @@ def test_choosing_a_model_during_a_reply_waits_for_the_next_message() -> None:
     chosen = _choosing("await switchModel('llama3.2:latest')", busy=True)
     assert chosen["asked"] == ["model llama3.2:latest"]
     assert chosen["said"] == ["Llama 3.2 will answer your next message"]
+    # One that still waits for its model isn't a reply yet: this message is the one that gets it.
+    waiting = _choosing("await switchModel('llama3.2:latest')", busy=True, waits=True)
+    assert waiting["asked"] == ["model llama3.2:latest"] and waiting["said"] == []
 
 
 @needs_node
@@ -557,6 +606,9 @@ def test_a_download_says_how_far_how_fast_and_how_long() -> None:
     assert says() == "7.8 of 22.8 GB"
     assert says(rate=90_000_000, eta=167) == "7.8 of 22.8 GB · 90 MB/s · about 3 min left"
     assert says(rate=2_500_000, eta=6000) == "7.8 of 22.8 GB · 3 MB/s · about 1 h 40 min left"
+    # Not to the minute: "37 min" was "41 min" and "36 min" within the next few seconds.
+    assert says(rate=6_800_000, eta=2210) == "7.8 of 22.8 GB · 7 MB/s · about 35 min left"
+    assert says(rate=4_200_000, eta=3530) == "7.8 of 22.8 GB · 4 MB/s · about 1 h left"
     assert says(rate=90_000_000, eta=12) == "7.8 of 22.8 GB · 90 MB/s · less than a minute left"
     assert says(completed=560_000_000) == "560 MB of 22.8 GB"
     # No connection for a while: a speed and a time from before would be guesses.
@@ -573,15 +625,19 @@ def _ending(
     model: str = "gemma3:12b",
     fixed: bool = False,
     others: tuple[str, ...] = (),
+    longer: bool = True,
+    at_home: bool = False,
 ):
     """What the page shows for a reply that ended like this: the sentence, then its buttons.
 
-    *fixed*: it has looked since, and what was missing is there. *others* are in memory too."""
+    *fixed*: it has looked since, and what was missing is there. *others* are in memory too.
+    *longer*: this model can read more at once than it does now. *at_home*: LM Studio runs it."""
     if isinstance(error, Exception):
         error = {"how": "failed", "text": str(error), "code": getattr(error, "code", "other")}
     setup = (
-        f"const state={{settings:{{models:[],model:{json.dumps(model)}}}}}, mm={{catalog:null}},"
-        "mem={available:true,rows:new Map()}, _ctxUsage={adjustable:true};"
+        f"const state={{settings:{{models:[],model:{json.dumps(model)},"
+        f"providers:{{openai:{{at_home:{json.dumps(at_home)}}}}}}}}}, mm={{catalog:null}},"
+        f"mem={{available:true,rows:new Map()}}, _ctxUsage={{adjustable:{json.dumps(longer)}}};"
         f"{json.dumps(others)}.forEach(name=>mem.rows.set(name,{{name,state:'loaded'}}));"
         "function modelState(){ return {kind:'idle'}; } function getOllama(){}"
         f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)}}};"
@@ -593,6 +649,10 @@ def _ending(
         "endingText",
         "isBig",
         "memOthers",
+        "providerOf",
+        "providerName",
+        "atHome",
+        "BILLING",
         "waysOut",
         before=setup,
     )
@@ -676,6 +736,24 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
     name, _again = openai_client.explain_refusal("OpenAI", 404, "", "gpt-9")
     assert _ending(RuntimeError(name)) == [
         'OpenAI doesn\'t offer "gpt-9" to this key.',
+        "Try another model",
+    ]
+    full_chat = {"how": "failed", "code": "too_long", "text": engine.TOO_LONG}
+    assert _ending(full_chat) == [
+        "This chat is too long for this model, even with the older messages summed up.",
+        "Ask in a new chat",
+        "Raise the context length",
+    ]
+    # One made for 2,048 tokens can't be given more, and in a new chat it may be too much as well.
+    assert _ending(full_chat, longer=False)[1:] == ["Ask in a new chat", "Try another model"]
+    # LM Studio loads it with a length that is set there, so there the advice helps.
+    said, *ways = _ending(full_chat, model="openai:qwen/qwen3-8b", longer=False, at_home=True)
+    assert said == engine.TOO_LONG and ways == ["Ask in a new chat", "Try another model"]
+    # "Add some on their website", and where that is was left to find out.
+    unpaid, _again = openai_client.explain_refusal("OpenAI", 429, "insufficient_quota", "gpt-9")
+    assert _ending(RuntimeError(unpaid), model="openai:gpt-9")[1:] == [
+        "Add credit",
+        "Try again",
         "Try another model",
     ]
     assert _ending(engine.STOPPED) == ["This reply was stopped.", "Try again"]

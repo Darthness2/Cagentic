@@ -129,10 +129,52 @@ def test_cancel_ends_a_load_at_once() -> None:
     _until(lambda: _states(memory) == {"big": "loaded"})
 
 
+@pytest.mark.parametrize("everything", [False, True], ids=["Cancel", "Unload all"])
+def test_cancel_as_the_load_ends_leaves_nothing_in_memory(everything) -> None:
+    # Ollama was done, its answer still on the way: the model stayed, and 36 GB with it. The same
+    # with Load on a model that was in memory already, which takes Ollama a moment to say.
+    class Done(FakeOllama):
+        def load(self, model: str, call: Call | None = None) -> None:
+            super().load(model)
+            assert call is not None and call.wait(5)
+            raise OllamaError("Loading was cancelled.")
+
+    fake = Done()
+    memory = ModelMemory(lambda: fake)
+    memory.status()
+    memory.load("big")
+    _until(lambda: "big" in fake.inside)
+    memory.unload_all() if everything else memory.unload("big")
+    _until(lambda: not _loading_threads())
+    _until(lambda: fake.inside == {} and _states(memory) == {})
+
+
+def test_cancel_and_then_load_again_as_the_load_ends_keeps_the_model(monkeypatch) -> None:
+    class Done(FakeOllama):
+        def load(self, model: str, call: Call | None = None) -> None:
+            super().load(model)
+            if len(self.asked) == 1:
+                assert call is not None and call.wait(5)
+                raise OllamaError("Loading was cancelled.")
+
+    fake, again = Done(), threading.Event()
+    memory = ModelMemory(lambda: fake)
+    look = memory._inside  # the first load looks whether it left something when the second is over
+    monkeypatch.setattr(memory, "_inside", lambda *a, **kw: again.wait(5) and look(*a, **kw))
+    memory.load("big")
+    _until(lambda: "big" in fake.inside)
+    memory.unload("big")
+    memory.load("big")
+    _until(lambda: _states(memory) == {"big": "loaded"})
+    again.set()
+    _until(lambda: not _loading_threads())
+    assert _states(memory) == {"big": "loaded"} and fake.unloads == []
+
+
 def test_cancel_before_ollama_was_even_asked() -> None:
     # Making room in the other engine comes first and can take a while.
     fake, room = FakeOllama(), threading.Event()
-    memory = ModelMemory(lambda: fake, make_room=lambda hold: room.wait(5) and None)
+    memory = ModelMemory(lambda: fake, make_room=lambda hold, _since: room.wait(5) and None)
     memory.load("big")
     memory.unload("big")
     room.set()
@@ -152,7 +194,7 @@ def test_cancel_that_comes_too_late_still_frees_the_model() -> None:
     fake.load = slow_answer  # type: ignore[method-assign]
     memory.load("big")
     _until(lambda: fake.unloads == ["big"])
-    assert _states(memory) == {}
+    _until(lambda: _states(memory) == {})  # "unloading" until Ollama says that it is gone
 
 
 @pytest.mark.parametrize("shutting_ends_the_read", [True, False], ids=["posix", "windows"])
@@ -573,11 +615,24 @@ def test_windows_takes_two_seconds_to_say_that_ollama_is_off(monkeypatch) -> Non
     status = memory.status()
     assert (status["ollama"], status["available"]) == ("slow", False), "nothing is known yet"
     fake.awake.set()
-    _until(lambda: not memory.still_asking())
+    _until(lambda: not memory._ollama.still_asking())
     fake.awake.clear()
     assert memory.status()["ollama"] == "stopped"
     fake.host = "http://192.168.1.5:11434"
     assert memory.status()["ollama"] == "slow", "that answer was about another address"
+    fake.awake.set()
+
+
+def test_what_one_ollama_has_loaded_is_not_shown_for_another(monkeypatch) -> None:
+    # Until the one at the new address answers, only the old one's list is known.
+    monkeypatch.setattr(model_memory, "PATIENCE", 0.05)
+    fake = FakeOllama()
+    fake.inside["big"] = {"name": "big", "size": 36}
+    memory = ModelMemory(lambda: fake)
+    assert _states(memory) == {"big": "loaded"}
+    fake.awake.clear()
+    fake.host = "http://192.168.1.5:11434"
+    assert _states(memory) == {}
     fake.awake.set()
 
 
@@ -637,7 +692,7 @@ def test_a_load_says_how_big_the_model_is_and_what_it_waits_for() -> None:
     fake.gate.clear()
     fake.files = [{"name": "big:latest", "size": 24}, {"name": "next", "size": 5}]
     memory = ModelMemory(
-        lambda: fake, make_room=lambda hold: hold("room") and room.wait(5) and None
+        lambda: fake, make_room=lambda hold, _since: hold("room") and room.wait(5) and None
     )
     memory.load("big")
     _until(lambda: memory.status()["models"][0]["waits_for"] == "room")
@@ -867,7 +922,7 @@ def test_a_click_is_answered_without_waiting_for_ollama(tmp_path, monkeypatch) -
     gw = Gateway(agent, {"gateway": {"port": 19533}}, port=19533)
     monkeypatch.setattr(gw.model_memory, "_client", lambda: fake)
     assert gw.memory_status()["ollama"] == "running"
-    fake.awake.clear()
+    fake.awake.clear(), fake.gate.clear()  # nor is a load over at once, or it has to be freed
     began = time.monotonic()
     freed, _ = gw.unload_model("m")
     loading, _ = gw.load_model("big")
@@ -902,6 +957,7 @@ def test_ollamas_nanosecond_times_are_read_on_every_python() -> None:
 class _Answer:
     def __init__(self, status: int = 200, text: str = "{}") -> None:
         self.status_code, self.text = status, text
+        self.headers: dict[str, str] = {}
 
     def json(self) -> dict:
         return json.loads(self.text)
@@ -1176,16 +1232,20 @@ def test_no_more_of_a_model_is_on_the_card_than_the_card_holds(
     assert round(client.model_vram_status("m")["cpu_percent"]) == on_the_processor
 
 
-def test_a_load_without_an_end_is_not_called_a_request() -> None:
+@pytest.mark.parametrize("give_up_after, minutes", [(60, 30), (1800, 30), (7200, 120)])
+def test_a_load_without_an_end_is_not_called_a_request(give_up_after, minutes) -> None:
+    # "Give up after" counts for a load as well when it is longer: a model on a slow disk was given
+    # up after half an hour whatever was set. Shorter, it is meant for a reply that hangs.
     class Silent(Call):
         def post(self, url, **kwargs):
+            assert kwargs["timeout"][1] == minutes * 60
             raise requests.ReadTimeout("Read timed out")
 
     with pytest.raises(OllamaError) as failed:
-        OllamaClient("http://h:1", nonstream_read_timeout=1800).load("m", Silent())
+        OllamaClient("http://h:1", read_timeout=give_up_after).load("m", Silent())
     assert str(failed.value) == (
-        "Ollama was still loading this model after 30 minutes, so Cagentic stopped waiting. "
-        "Restart Ollama, then try again."
+        f"Ollama was still loading this model after {minutes} minutes, so Cagentic stopped "
+        "waiting. Restart Ollama, then try again."
     )
 
 

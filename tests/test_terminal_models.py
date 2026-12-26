@@ -624,6 +624,7 @@ def test_a_download_that_waits_says_what_for_and_goes_on(registry, capsys) -> No
         ({"rate": 38e6, "eta": 79}, "42% · 2.2 of 5.2 GB · 38 MB/s · about 1 min left"),
         ({"rate": 38e6, "eta": 12}, "42% · 2.2 of 5.2 GB · 38 MB/s · less than a minute left"),
         ({"rate": 1e6, "eta": 8000}, "42% · 2.2 of 5.2 GB · 1 MB/s · about 2 h 10 min left"),
+        ({"rate": 2e6, "eta": 2210}, "42% · 2.2 of 5.2 GB · 2 MB/s · about 35 min left"),
         ({}, "42% · 2.2 of 5.2 GB"),
         ({"completed": 440e6}, "8% · 440 MB of 5.2 GB"),
         ({"stalled": 4}, "42% · 2.2 of 5.2 GB · waiting for the connection"),

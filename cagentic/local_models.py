@@ -180,7 +180,6 @@ def big_picks(
                     "desc": m["desc"],
                     "caps": ["tools"] if m.get("tools", True) else [],
                     "size": m["size"],
-                    "speed": m.get("speed"),
                     **verdict,
                 }
             )
@@ -398,7 +397,7 @@ class Downloads(model_hub.PullManager):
 
     def _set_up(self, run: model_hub._Run) -> None:
         engine = magnitude.engine
-        if magnitude.executable() is None:
+        if magnitude.missing():
             self._busy(run, "Setting up Magnitude, once. This takes a few minutes…")
             engine.install()
         elif not magnitude.alive(magnitude.base_url()):
@@ -512,13 +511,14 @@ class Memory:
 
     def __init__(
         self,
-        make_room: Callable[[Callable[[str], bool]], None] | None = None,
+        make_room: Callable[[Callable[[str], bool], float], None] | None = None,
         answering: Callable[[str], bool] = lambda spec: False,
     ) -> None:
         self._make_room = make_room
         self._answering = answering
         self._lock = threading.Lock()
         self._ops: dict[str, dict] = {}
+        self._cancelled: set[str] = set()  # models whose last load somebody ended
 
     def _begin(self, model: str, state: str, work: Callable[[str, dict], None]) -> None:
         """Put *work* on a thread, to begin once whatever was going on with this model is over: two
@@ -549,6 +549,7 @@ class Memory:
                 if coming or time.monotonic() - op["since"] < self.SETTLE:
                     return
             if op.get("state") != "loading":
+                self._cancelled.discard(model)
                 self._begin(model, "loading", self._load)
                 # Nothing listed: it isn't running. A message says at once what it waits for, and
                 # said "Loading" for a second before "Starting Magnitude".
@@ -564,14 +565,15 @@ class Memory:
 
         try:
             if hold("") and self._make_room is not None:
-                self._make_room(hold)
+                self._make_room(hold, op["since"])
             if hold(""):
                 running = engine.ensure()
                 if not running:
                     raise OllamaUnreachableError(engine.trouble)
                 # Magnitude has one model in memory. Once it has heard of the next one it throws
-                # the last one out after its answer, also when nobody wants the next any more.
-                while self._another_answers(model) and hold("reply"):
+                # the last one out after its answer, also when nobody wants the next any more, and
+                # one that is still on its way at once.
+                while (first := self._goes_first(model, op["since"])) and hold(first):
                     time.sleep(0.25)
                 if hold(""):
                     op["asked"] = True
@@ -591,12 +593,38 @@ class Memory:
                 # From here Magnitude's own list says how far it is, and why if it fails.
                 op["state"] = "watched"
 
-    def _another_answers(self, model: str) -> bool:
-        """Is a reply of ours being written by another model that Magnitude has in memory?"""
-        return any(
-            state == "loaded" and other != model and self._answering(PREFIX + other)
-            for other, state in _states().items()
-        )
+    def loading_since(self, model: str) -> float | None:
+        """When the load of *model* that is under way was asked for; see `ModelMemory`."""
+        with self._lock:
+            op = self._ops.get(model) or {}
+        return {"loading": op.get("since"), "watched": op.get("began")}.get(op.get("state", ""))
+
+    def was_cancelled(self, model: str) -> bool:
+        """Whether *model* isn't there because somebody ended its last load."""
+        with self._lock:
+            return bare(model) in self._cancelled
+
+    def leaving(self) -> bool:
+        """Is a load that was called off still on its way out? It has no row any more."""
+        with self._lock:
+            return any(op["state"] == "cancelled" for op in self._ops.values())
+
+    def _goes_first(self, model: str, began: float) -> str:
+        """What a load that *began* then has to wait for among Magnitude's own models: "reply"
+        while another one writes an answer of ours, "load" while one that such an answer waits for
+        comes in and was asked for earlier, or ""."""
+        states = _states()
+        with self._lock:
+            others = {*states, *self._ops} - {model}
+        first = ""
+        for other in others:
+            since, state = self.loading_since(other), states.get(other)
+            if state == "loaded" and self._answering(PREFIX + other):
+                return "reply"
+            coming = since is not None or state == "loading"
+            if coming and (since or 0) < began and self._answering(PREFIX + other):
+                first = "load"
+        return first
 
     def unload(self, spec: str) -> None:
         """Free a model, or stop loading it. Never waits: its row says how far that is, and why
@@ -611,6 +639,7 @@ class Memory:
             coming = state == "loading" or listed.get(model) == "loading"
             if coming or state == "watched" and listed.get(model) != "loaded":
                 before["state"] = "cancelled"  # seen by a load that hasn't asked Magnitude yet
+                self._cancelled.add(model)
                 self._begin(model, "cancelled", self._free)
             else:
                 self._begin(model, "unloading", self._free)
@@ -670,6 +699,8 @@ class Memory:
             for m in (listed if self._ops else ())
         )
         leaving = any(m["state"] == "unloading" for m in listed)
+        # A program that is gone lists nothing, so nothing said that its load was over either.
+        gone = not listed and bool(self._ops) and not magnitude.alive(magnitude.base_url())
         rows: dict[str, dict] = {}
         now = time.monotonic()
         with self._lock:
@@ -686,6 +717,8 @@ class Memory:
                     else:
                         del self._ops[model]
             for model, op in list(self._ops.items()):
+                if gone and op["state"] == "watched" and now - op["since"] > self.SETTLE:
+                    op.update(state="error", error=_CLOSED, code="crashed", since=now)
                 state, inside = op["state"], model in rows
                 if state in ("error", "kept") and now - op["since"] > ERROR_TTL:
                     del self._ops[model]
@@ -717,6 +750,10 @@ class Memory:
 
 _RESIDENT = ("loading", "loaded", "unloading")
 _NOT_FREED = "Magnitude didn't free this model. Try again, or restart Cagentic."
+_CLOSED = (
+    "Magnitude closed while it was loading this model. Try again, and pick another model if it "
+    "keeps happening."
+)
 
 
 def _states(answer: Any = None) -> dict[str, str]:
@@ -743,6 +780,7 @@ def _held(m: dict) -> dict:
         "cpu_percent": round(share * 100),
         "context": m["context"],
         "file_size": m["size"] if m["state"] == "loading" else 0,
+        "idle_minutes": magnitude.idle_minutes(),
     }
 
 

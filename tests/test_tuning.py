@@ -76,6 +76,18 @@ def test_every_dial_has_a_control_and_every_control_a_dial() -> None:
     assert set(re.findall(r'data-tune="(\w+)"', _HTML)) == set(tuning.BY_NAME)
 
 
+def test_a_box_offers_no_number_that_is_refused() -> None:
+    # "Enter a whole number from 1 to 16,384", and with 1 the batch size was refused.
+    boxes = re.findall(r'<input[^>]*type="number"[^>]*data-tune[^>]*>', _HTML)
+    assert len(boxes) > 12
+    for box in boxes:
+        name, low, high = (
+            re.findall(rf'{a}="([^"]+)"', box)[0] for a in ("data-tune", "min", "max")
+        )
+        for number in (float(low), float(high)):
+            assert tuning.problem(tuning.BY_NAME[name], number) is None, (name, number)
+
+
 def test_automatic_sends_nothing_new(sent) -> None:
     client = build_client({}, "ollama")
     client.chat("m", [], options={"temperature": 0.4})

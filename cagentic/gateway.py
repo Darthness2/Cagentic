@@ -75,7 +75,13 @@ from . import learn as _learn
 from .browser import bridge_of, extension_origin
 from .fmt import fmt_bytes
 from .github import whose_token
-from .ollama_client import OllamaError, can_chat, sees_pictures
+from .ollama_client import (
+    OllamaError,
+    OllamaUnreachableError,
+    can_chat,
+    known_facts,
+    sees_pictures,
+)
 from .project_scope import command_summaries
 from .providers import (
     CLOUD,
@@ -89,6 +95,7 @@ from .providers import (
     is_public,
     look_again,
     save_cloud,
+    service_name,
     takes_tools,
 )
 from .providers import (
@@ -249,7 +256,6 @@ _MODEL_GROUP_LABELS = (
     ("openai", "OpenAI"),
     ("anthropic", "Anthropic"),
 )
-_PROVIDER_NAMES = dict(_MODEL_GROUP_LABELS[1:])  # the ones that need a key
 _HF_PREFIXES = ("hf.co/", "huggingface.co/")
 
 
@@ -915,10 +921,10 @@ def _model_on_file() -> str | None:
     return str(stored.get("model") or "").strip() if isinstance(stored, dict) else None
 
 
-def client_problem(provider: str, exc: Exception) -> str:
+def client_problem(provider: str, exc: Exception, cfg: dict) -> str:
     """Why no model of *provider* can be used, as a sentence for the page."""
     if isinstance(exc, MissingKeyError):
-        return f"{_PROVIDER_NAMES[provider]} needs an API key. Add it in Settings > Models."
+        return f"{service_name(cfg, provider)} needs an API key. Add it in Settings > Models."
     return str(exc)
 
 
@@ -1048,12 +1054,13 @@ class Gateway:
             on_ready=self._choose_if_first,
             ensure_ollama=self._ensure_ollama_running,
             unused=self._memory_unused,
+            first=lambda: not self._model_spec,
             closes="Cagentic",
         )
         self.pulls.recall()
         self.model_memory = model_memory.ModelMemory(
             self._ollama_client,
-            make_room=lambda hold: self._make_room("ollama", hold),
+            make_room=lambda hold, since: self._make_room("ollama", hold, since),
             answering=self._in_use,
             start_ollama=self.start_ollama,
         )
@@ -1068,6 +1075,7 @@ class Gateway:
         self._asking = ollama_support.Asking(
             lambda: _build_client(self.config, "ollama"), self._ollama_rests
         )
+        self._listings = model_hub.Listings()  # the same for how big the files of a search are
         self.big_pulls = local_models.Downloads(
             on_change=self._refresh_model_list,
             on_ready=self._choose_if_first,
@@ -1076,7 +1084,8 @@ class Gateway:
         )
         self.big_pulls.recall()
         self.big_memory = local_models.Memory(
-            make_room=lambda hold: self._make_room("magnitude", hold), answering=self._in_use
+            make_room=lambda hold, since: self._make_room("magnitude", hold, since),
+            answering=self._in_use,
         )
         self._what_runs = model_memory.Latest(self._ask_what_runs)
 
@@ -1638,8 +1647,10 @@ class Gateway:
         if panels is not None:
             state.update(panels_enabled=panels)
         # Asks a model that is used for the first time how much it can read, before the prompt
-        # is written for it.
-        engine.context_window()
+        # is written for it. Not when the list of models has told: an Ollama that hangs kept the
+        # message out of its own chat for five seconds.
+        if not known_facts(getattr(engine.client, "host", ""), engine.model)["context"]:
+            engine.context_window()
         engine.system_suffix = self._composed_suffix(
             system_prompt=profile["system_prompt"] or None,
             panels=panels,
@@ -3236,6 +3247,7 @@ class Gateway:
         for provider in CLOUD:
             key, known = cloud_key(cfg, provider), cloud_status(cfg, provider)
             out[provider] = {
+                "name": service_name(cfg, provider),
                 "configured": connected(cfg, provider),
                 "has_key": bool(key),  # a program of one's own is there without one
                 "key_hint": self._key_hint(key),
@@ -3250,6 +3262,8 @@ class Gateway:
         out["openai"]["base_url"] = (
             base_url if isinstance(base_url, str) and base_url.strip() else OPENAI_URL
         )
+        # Not a company's: a program on this computer or on another one in the house.
+        out["openai"]["at_home"] = not is_public(out["openai"]["base_url"])
         return out
 
     def check_provider(self, provider: str) -> dict:
@@ -3436,6 +3450,8 @@ class Gateway:
                     }
                 )
             if rows:
+                if group_id in CLOUD:
+                    label = service_name(self.config, group_id)
                 groups.append({"id": group_id, "label": label, "models": rows})
         return {
             "active": current,
@@ -3506,7 +3522,8 @@ class Gateway:
 
     def hub_search(self, query: str, sort: str) -> dict:
         """What Hugging Face has for *query*. With `asking`, the same question has more to say in a
-        moment: Ollama is being asked whether it runs the kinds of model that were found."""
+        moment: Ollama is being asked whether it runs the kinds of model that were found, and
+        Hugging Face how big the files are where nothing said so."""
         # Ollama is asked for its version while Hugging Face searches, so that a slow one keeps
         # nobody waiting. Without an answer in time nothing is said against a model.
         before = self._kinds.mark()
@@ -3533,8 +3550,9 @@ class Gateway:
             found = model_hub.find(query, sort, here)
         except model_hub.HubError as exc:
             return {"error": str(exc), "results": []}
+        sizes = self._listings.about(found["results"], self._computer()[0])
         if known().late or known().error:
-            return {**found, "asking": known().late}
+            return {**found, "asking": known().late or sizes}
         kinds = [
             row["architecture"]
             for shown in found["results"]
@@ -3542,7 +3560,7 @@ class Gateway:
             if for_ollama(row["architecture"], row["id"])
         ]
         new = [kind for kind in kinds if model_hub.is_kind(kind) and kind not in known().value]
-        return {**found, "asking": self._asking.about(new)}
+        return {**found, "asking": self._asking.about(new) or sizes}
 
     def hub_files(self, repo: str) -> dict:
         """What can be downloaded of one repository. With `asking`, Ollama hasn't said yet whether
@@ -3612,12 +3630,13 @@ class Gateway:
         """Download a model with the engine its name belongs to.
 
         `needs_setup` in the answer means nothing was started: this model needs Magnitude, which
-        isn't here yet, and a second program is only installed after somebody said yes (`setup`).
+        isn't here yet or can't start as it is, and a second program is only installed after
+        somebody said yes (`setup`).
         """
         try:
             if not local_models.is_big(model):
                 entry = self.pulls.start(model, label, anyway)
-            elif magnitude.executable() is None and not setup:
+            elif magnitude.missing() and not setup:
                 return {"needs_setup": True, "pulls": self.list_pulls()}, 200
             else:
                 entry = self.big_pulls.start(model, label)
@@ -3738,27 +3757,32 @@ class Gateway:
             return {"error": str(exc)}, 502
         return self.memory_status(wait=False), 200
 
-    def _make_room(self, engine: str, hold: Callable[[str], bool] = lambda why: True) -> None:
+    def _make_room(self, engine: str, hold: Callable[[str], bool], began: float) -> None:
         """Before a load by *engine*: have the other one free what it holds, as Ollama does among
         its own models, and wait until it has.
 
         Each engine sizes a model against the memory that is free, and neither can ask the other
         to move over: 12 GB still in Ollama would push most of a big model to the SSD for as long
-        as it stays loaded. A model that is answering somebody finishes first, as in Ollama. *hold*
-        is told what the load waits for, and says whether it is still wanted.
+        as it stays loaded. A model that is answering somebody finishes first, as in Ollama. Of two
+        loads that are both waited for, the one that *began* first goes first and gives its answer;
+        until Dec 2026 both went ahead, 36 and 35 GB on a computer of 63. *hold* is told what the
+        load waits for, and says whether it is still wanted.
         """
         other: Any = self.model_memory if engine == "magnitude" else self.big_memory
         asked: set[str] = set()
         why = ""  # nothing yet: only looking whether there is anything to free
         patience = time.monotonic() + model_memory.UNLOAD_GRACE
         while hold(why):
-            inside = answering = False
+            answering = coming = False
+            inside = engine != "magnitude" and self.big_memory.leaving()
             for row in other.rows():
                 needed = self._at_work(row["name"])
                 if row["state"] not in ("loaded", "loading", "unloading"):
                     continue
                 if needed and row["state"] == "loading":
-                    continue  # for somebody else's message; waiting for each other would never end
+                    if (other.loading_since(_parse_model(row["name"])[1]) or 0) > began:
+                        continue  # that one waits for us
+                    coming = True
                 inside, answering = True, answering or needed
                 if needed or row["name"] in asked:
                     continue
@@ -3771,7 +3795,7 @@ class Gateway:
                 patience = time.monotonic() + model_memory.UNLOAD_GRACE
             if not inside or time.monotonic() > patience:
                 return
-            why = "reply" if answering else "room"
+            why = "load" if coming else "reply" if answering else "room"
             time.sleep(0.1)
 
     def delete_local_model(self, model: str, then: str = "") -> tuple[dict, int]:
@@ -3790,7 +3814,7 @@ class Gateway:
             if big:
                 # Only it knows which files are the model's, so it has to be running.
                 if not magnitude.engine.ensure():
-                    raise OllamaError("Magnitude, which runs this model, didn't start. Try again.")
+                    raise OllamaError(f"Nothing was deleted. {magnitude.engine.trouble}")
                 magnitude.engine.delete(local_models.bare(model))
                 return
             client = _build_client(self.config, "ollama")
@@ -3803,7 +3827,14 @@ class Gateway:
             # Ollama deletes the files without freeing the model first, and Windows won't
             # remove a file a running model still has open.
             self.model_memory.free(model)
-            client.delete_model(model)
+            try:
+                client.delete_model(model)
+            except OllamaUnreachableError:
+                # Off, and started for this as a load or a message starts it. It was the only click
+                # on a model that answered "nothing is listening at http://localhost:11434".
+                if problem := self._ensure_ollama_running():
+                    raise OllamaError(f"Nothing was deleted. {problem}") from None
+                client.delete_model(model)
 
         try:
             changed, status = self._delete_model(model, remove, then)
@@ -4928,8 +4959,8 @@ class Gateway:
         try:
             _build_client(self.config, provider)
         except RuntimeError as exc:
-            return client_problem(provider, exc)
-        if provider in _PROVIDER_NAMES:
+            return client_problem(provider, exc, self.config)
+        if provider in CLOUD:
             return ""
         name, key = model_display_name(spec)[0], self._model_id(spec)
         found = _on_this_computer(self.config, patience=self.GLANCE)
@@ -4954,7 +4985,7 @@ class Gateway:
         try:
             new_client = _build_client(self.config, provider)
         except RuntimeError as exc:
-            return client_problem(provider, exc)
+            return client_problem(provider, exc, self.config)
         with self._model_lock:
             self.agent.client = self.agent.engine.client = new_client
             self.agent.model = model_name
@@ -5567,7 +5598,7 @@ class Gateway:
         row = next((r for r in rows if self._model_id(r["name"]) == key), {})
         if big or status["ollama"] != "slow":
             return row, True
-        return row, None if self.model_memory.still_asking() else False
+        return row, False if self.model_memory.never_says() else None
 
     def _bring_in_model(self, engine, emit, call: hang_up.Call) -> int:
         """Have this turn's local model in memory before anything is asked of it. Returns the
@@ -5606,8 +5637,10 @@ class Gateway:
                         self._use_chosen_model()
                 chosen = self._spec_of(engine)
                 if chosen != spec:
-                    if began:
-                        self._stop_loading(began)
+                    # Also one that the choice before this had begun: nobody waits for it any
+                    # more, and the new model would stand in line behind it.
+                    if began or waiting:
+                        self._stop_loading(spec)
                     spec, waiting, began = chosen, "", ""
                     if not spec:
                         raise _NoReply(NO_MODEL)
@@ -5626,11 +5659,11 @@ class Gateway:
                 if waiting and state == "error":
                     raise _NoReply(row["error"], row["code"])
                 if waiting and known and not row:
-                    if local_models.is_big(spec) or self.model_memory.was_cancelled(engine.model):
+                    if self._memory_of(spec).was_cancelled(_parse_model(spec)[1]):
                         name = model_display_name(spec)[0]
                         raise _NoReply(f"Loading {name} was cancelled, so there is no answer.")
                     if pushed_out:
-                        break  # Ollama keeps a model for as long as it answers, so just ask
+                        break  # its engine keeps a model for as long as it answers, so just ask
                     # Another program's model needed the room, and took it between two looks.
                     pushed_out, waiting = True, ""
                 if state == "loading":
@@ -5641,6 +5674,8 @@ class Gateway:
                     self._memory_of(spec).load(_parse_model(spec)[1])
                     since = since or time.monotonic()
                     continue
+                elif known is None and self.model_memory.is_silent():
+                    tell("loading", "silent")
                 since = since or time.monotonic()
                 call.wait(1.0 if local_models.is_big(spec) else 0.25)
         except _ClientGone:

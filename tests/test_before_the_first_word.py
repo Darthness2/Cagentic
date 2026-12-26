@@ -522,6 +522,55 @@ def test_a_slow_ollama_is_given_time_to_say_what_is_loaded(gw, ollama, monkeypat
     assert turn.text("delta") == "Hello there."
 
 
+def test_an_answer_just_after_the_look_gave_up_is_not_taken_for_none(
+    gw, ollama, monkeypatch
+) -> None:
+    # A busy Ollama said what is loaded in the moment after we had stopped waiting for it. That
+    # counted as a server that never says, so the model was asked at once: it loaded all the same,
+    # but nobody could see it or cancel it.
+    status, late = gw.model_memory.status, [True]
+
+    def just_missed(wait: bool = True) -> dict:
+        said = status(wait)
+        return {**said, "models": [], "ollama": "slow"} if late and late.pop() else said
+
+    monkeypatch.setattr(gw.model_memory, "status", just_missed)
+    turn = Turn(gw)
+    assert turn.ends_within(10)
+    assert [d["state"] for k, d in turn.events if k == "model"][-1:] == ["ready"]
+
+
+@pytest.mark.parametrize("load_began", [False, True], ids=["before the load", "in the load"])
+def test_an_ollama_that_has_stopped_answering_is_what_the_message_waits_for(
+    gw, ollama, monkeypatch, load_began
+) -> None:
+    # "Loading X into memory" stood there for as long as Ollama hung, with not a byte of it on the
+    # way. Before the load nothing was told at all, and the page took that for loading.
+    monkeypatch.setattr("cagentic.model_memory.PATIENCE", 0.05)
+    monkeypatch.setattr("cagentic.model_memory.SILENT_AFTER", 0.2)
+    answers, ask = threading.Event(), OllamaClient.loaded_models
+
+    def loaded_models(self, *a, **kw):
+        assert load_began and not ollama.asked or answers.wait(10)
+        return ask(self, *a, **kw)
+
+    gw.engine.client.list_models_detailed()  # as the page has when it opens
+    ollama.can_load.clear()
+    monkeypatch.setattr(OllamaClient, "loaded_models", loaded_models)
+    monkeypatch.setattr(OllamaClient, "_show", lambda *_a, **_k: answers.wait(10) and {})
+    turn = Turn(gw)
+
+    def told() -> list[str]:
+        said = [d["waits_for"] or d["state"] for k, d in turn.events if k == "model"]
+        return [now for now, before in zip(said, ["", *said]) if now != before]
+
+    _until(lambda: told()[-1:] == ["silent"])
+    answers.set(), ollama.can_load.set()
+    assert turn.ends_within(10)
+    assert [now for now in told() if now != "loading"] == ["silent", "ready"]
+    assert turn.text("delta") == "Hello there."
+
+
 def test_a_load_cancelled_in_the_menu_is_not_begun_again(gw, ollama) -> None:
     # The message was sent all the same, which loads the model once more, now unseen.
     ollama.can_load.clear()
@@ -595,6 +644,21 @@ def test_a_model_chosen_during_the_load_answers_instead(gw, ollama) -> None:
     assert [c["model"] for c in ollama.chats()] == ["eyes"]
 
 
+def test_a_load_that_the_first_choice_began_ends_with_the_second(gw, ollama) -> None:
+    # Choosing a model loads it, and a message sent then only waits for that load. It wasn't the
+    # message's own, so it went on when another model was picked: "Waiting for another model to
+    # finish loading", two minutes long, for one that nobody wanted any more.
+    ollama.can_load.clear()
+    gw.model_memory.load("big")
+    turn = Turn(gw)
+    _until(lambda: "model" in [k for k, _ in turn.events])
+    assert "after_reply" not in gw.set_model("eyes")
+    _until(lambda: ollama.hung_up == ["/api/generate"])
+    ollama.can_load.set()
+    assert turn.ends_within(5)
+    assert [c["model"] for c in ollama.chats()] == ["eyes"]
+
+
 def test_a_model_is_not_deleted_from_under_its_reply(gw, ollama) -> None:
     # Only the chosen model was protected. With another one picked for the next message, the one
     # still writing could be deleted: it was freed in the middle of a sentence.
@@ -612,6 +676,18 @@ def test_a_model_is_not_deleted_from_under_its_reply(gw, ollama) -> None:
     assert turn.text("delta") == "Hello there."
     assert gw.delete_local_model("big")[1] == 200
     assert "big" not in ollama.models and gw._model_spec == "eyes"
+
+
+def test_a_model_is_not_deleted_from_under_a_reply_in_another_chat(gw, ollama) -> None:
+    assert Turn(gw).ends_within(5)  # the open chat is on "big"
+    writing = threading.Lock()
+    gw._actors["other chat"] = {"lock": writing, "model_spec": "eyes"}
+    with writing:
+        said, status = gw.delete_local_model("eyes")
+        assert status == 409 and "message is being answered" in said["error"]
+        assert "eyes" in ollama.models and "other chat" in gw._actors
+    assert gw.delete_local_model("eyes")[1] == 200
+    assert "eyes" not in ollama.models and "other chat" not in gw._actors
 
 
 def test_a_server_that_does_not_say_what_is_loaded_is_simply_asked(gw, ollama, monkeypatch) -> None:
@@ -1069,6 +1145,30 @@ def test_the_request_after_stop_is_answered(gw, path, body, token) -> None:
     finally:
         page.close()
         gw.stop()
+
+
+@pytest.mark.parametrize("path, body", [("/api/models/pulls", None), ("/api/models/load", "{}")])
+def test_a_question_that_goes_wrong_is_answered_all_the_same(
+    gw, monkeypatch, path, body, caplog
+) -> None:
+    # It was answered by hanging up, which the page takes for an app that is gone: "Cagentic isn't
+    # answering. If the app was closed, open it again." And the reason was in no log.
+    def full(*_a, **_k):
+        raise RuntimeError("database or disk is full")
+
+    monkeypatch.setattr(gw, "list_pulls", full)
+    monkeypatch.setattr(gw, "load_model", full)
+    assert gw.start()
+    page = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=10)
+    try:
+        page.request("POST" if body else "GET", path, body, headers={"X-Cagentic-Token": gw.token})
+        reply = page.getresponse()
+        assert reply.status == 500
+        assert json.loads(reply.read())["error"].startswith("Something went wrong in Cagentic")
+    finally:
+        page.close()
+        gw.stop()
+    assert "disk is full" in caplog.text and gw.token not in caplog.text
 
 
 def test_an_answer_is_not_kept_back_until_the_page_confirms_its_beginning(gw) -> None:
