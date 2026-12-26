@@ -126,6 +126,18 @@ def test_the_choice_skips_what_cannot_run_and_prefers_what_can_act(monkeypatch):
     assert pick(broken, problem) is None
 
 
+def test_the_choice_knows_a_mixture_of_experts_from_an_ordinary_model(monkeypatch):
+    """36 GB run well with 48 GB of memory, if only a part is at work. As if it were an ordinary
+    model it counted as too big, and the smallest one here was chosen."""
+    GB = 1024**3
+    monkeypatch.setattr("cagentic.hardware.detect", lambda: hardware.Hardware(ram=48 * GB))
+    small = listed("phi3:mini", size=2 * GB)
+    by_name = listed("qwen4:35b-a3b", size=36 * 10**9)
+    by_kind = listed("hf.co/a/Qwen4-GGUF:Q8_0", size=36 * 10**9, details={"family": "qwen4exp"})
+    assert desktop.pick_installed_model(small + by_name) == "qwen4:35b-a3b"
+    assert desktop.pick_installed_model(small + by_kind) == "hf.co/a/Qwen4-GGUF:Q8_0"
+
+
 def test_first_run_with_models_installed_saves_one_and_starts(tmp_path, monkeypatch):
     ollama_lists(monkeypatch, listed("llama3.2:latest"))
     app, window = make_app(tmp_path)
