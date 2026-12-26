@@ -1132,10 +1132,15 @@ def repl(
             if not line:
                 continue
             ui.prepare_for_input()
-            print()
-            print(ui.prompt_prefix() + line)
+            _show_question(line)
+            remember = getattr(prompt, "remember", None)
+            if callable(remember):
+                remember(line)
         else:
             ui.prepare_for_input()
+            if waiting := typeahead.waiting():
+                rest = "message waits" if waiting == 1 else "messages wait"
+                ui.meta(f"{waiting} more {rest}, and will be sent after your next one")
             if news := _learn.noticed_since(told_until):
                 # Kept while nobody was here, so nobody saw it happen. The app says it too.
                 told_until = time.time()

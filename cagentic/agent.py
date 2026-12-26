@@ -200,14 +200,20 @@ class Agent:
             self.engine.stop_asked = None
             if active_ta:
                 active_ta.stop()
-                # Ctrl-C text wins over an Enter-queued message: it's the more
-                # recent, more deliberate instruction.
-                self.pending_input = active_ta.consume_interrupt() or active_ta.take_pending()
                 # Whatever is left is a half-typed line: no Enter, no Ctrl-C,
                 # the turn just finished first. That used to die with the reader
                 # thread, so the user watched their sentence vanish.
                 self.pending_partial = active_ta.partial_buffer()
                 active_ta.reset_partial()
+                # Ctrl-C text wins over an Enter-queued message: it's the more
+                # recent, more deliberate instruction.
+                self.pending_input = active_ta.consume_interrupt()
+                if self.pending_input is None and rs.completed and not rs.failed:
+                    self.pending_input = active_ta.take_pending()
+                elif self.pending_input is None and not self.pending_partial:
+                    # As in the app: the chat didn't go the way the message assumed, so it is
+                    # not sent but goes back to the line. It used to run into the same error.
+                    self.pending_partial = active_ta.take_pending() or ""
             bar.stop()
             self.last_turn_failed = rs.failed or not rs.completed
             if self.on_turn_complete:

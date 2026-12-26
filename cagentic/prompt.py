@@ -486,6 +486,7 @@ def _build_pt_session(
             enable_history_search=_writes_a_message,
             search_ignore_case=True,
             key_bindings=bindings,
+            prompt_continuation="  ",  # a second line stands below the first, not below the "›"
             bottom_toolbar=_bottom_toolbar,
             style=style,
         )
@@ -602,6 +603,11 @@ class Prompt:
             except (ImportError, OSError, ValueError):
                 pass
         return result
+
+    def remember(self, line: str) -> None:
+        """What was typed while a reply was written belongs into the history like the rest."""
+        if self._pt is not None and _safe_for_history(line):
+            self._pt.history.append_string(line)
 
     @staticmethod
     def _next_line(prompt: str) -> str:
