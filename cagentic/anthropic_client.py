@@ -27,12 +27,14 @@ import requests
 
 from .openai_client import (
     CloudError,
+    as_bytes,
     explain_no_answer,
     name_of,
     read_error,
     read_events,
     refusal,
     refused_midway,
+    tidy_history,
 )
 
 _log = logging.getLogger(__name__)
@@ -59,6 +61,9 @@ _NOT_ANTHROPIC = (
     "Something else answered instead of Anthropic, most likely a sign-in page of your network or a "
     "filter. Open a website in your browser to check, then try again."
 )
+
+# Anthropic wants the first word from the person. A routine's report begins a chat by itself.
+_BEGINNING = {"type": "text", "text": "(The chat begins with your message.)"}
 
 # The ways a reply ends that is all there. Only such a one goes back word for word.
 _WHOLE = ("end_turn", "tool_use", "stop_sequence")
@@ -186,30 +191,6 @@ def _mark_last_block(blocks: list[dict]) -> bool:
     return True
 
 
-def _merge_consecutive(messages: list[dict]) -> list[dict]:
-    """Merge back-to-back messages of the same role.
-
-    Anthropic rejects requests where two ``user`` messages appear in a row
-    (or two ``assistant`` messages).  We collapse consecutive same-role
-    messages by concatenating their content blocks.
-    """
-    out: list[dict] = []
-    for m in messages:
-        role = m["role"]
-        content = m["content"]
-        if out and out[-1]["role"] == role:
-            prev = out[-1]["content"]
-            # Normalise both sides to lists of blocks
-            if isinstance(prev, str):
-                prev = [{"type": "text", "text": prev}] if prev else []
-            if isinstance(content, str):
-                content = [{"type": "text", "text": content}] if content else []
-            out[-1]["content"] = prev + content
-        else:
-            out.append({"role": role, "content": content})
-    return out
-
-
 class AnthropicClient:
     """HTTP wrapper around the Anthropic Messages API."""
 
@@ -260,92 +241,44 @@ class AnthropicClient:
     def _convert(self, messages: list[dict]) -> tuple[str, list[dict], str]:
         """The same, and the name of the chat that this request holds."""
         system = name = ""
-        # pending_ids maps tool name → [call_id, ...] FIFO so we can match
-        # tool-result messages back to the corresponding tool_use id.
-        pending: dict[str, list[str]] = {}
-        raw: list[dict] = []
-
-        for m in messages:
-            role = m.get("role", "")
-            content = m.get("content") or ""
+        out: list[dict] = []
+        for m in tidy_history(messages, strict=True):
+            role, text = m["role"], m["content"]
             name = name_of(name, m)
-
             if role == "system":
                 # Concatenate rather than overwrite — the engine may emit a
                 # base prompt plus a per-session addendum, and dropping the
                 # earlier one would silently lose context.
-                system = (system + "\n" + content) if system else content
+                system = f"{system}\n{text}" if system else text
                 continue
-
-            if role == "assistant":
-                tcs = m.get("tool_calls") or []
-                if reply := self._replies.get(name):
-                    # Copies, because a cache mark goes on the last one.
-                    raw.append({"role": "assistant", "content": [dict(b) for b in reply]})
-                    for tc in tcs:
-                        called = (tc.get("function") or {}).get("name", "")
-                        pending.setdefault(called, []).append(tc["id"])
-                elif tcs:
-                    blocks: list[dict] = []
-                    if content:
-                        blocks.append({"type": "text", "text": content})
-                    for tc in tcs:
-                        fn = tc.get("function") or {}
-                        cid = tc.get("id") or _make_tool_id()
-                        called = fn.get("name", "")
-                        args = fn.get("arguments", {})
-                        if isinstance(args, str):
-                            try:
-                                args = json.loads(args)
-                            except json.JSONDecodeError:
-                                args = {}
-                        blocks.append(
-                            {
-                                "type": "tool_use",
-                                "id": cid,
-                                "name": called,
-                                "input": args,
-                            }
-                        )
-                        pending.setdefault(called, []).append(cid)
-                    raw.append({"role": "assistant", "content": blocks})
-                elif content.strip():
-                    # A message with only reasoning in it has nothing to send, and
-                    # Anthropic refuses an empty one.
-                    raw.append({"role": "assistant", "content": content})
-                continue
-
+            blocks = [{"type": "text", "text": text}] if text.strip() else []
             if role == "tool":
-                called = m.get("name", "")
-                queue = pending.get(called, [])
-                if not queue:
-                    # Orphan tool result — its originating tool_use was dropped
-                    # during compaction. Fabricating an id here references a
-                    # tool_use that doesn't exist, which Anthropic rejects with
-                    # a 400. Skip the orphan instead.
-                    _log.warning(
-                        "dropping orphan tool result for %r with no matching tool_use", called
-                    )
-                    continue
-                cid = queue.pop(0)
-                raw.append(
+                role = "user"
+                blocks = [
+                    {"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": text}
+                ]
+            elif role != "assistant":
+                role = "user"
+            elif reply := self._replies.get(name):
+                # Copies, because a cache mark goes on the last one.
+                blocks = [dict(block) for block in reply]
+            else:
+                blocks += [
                     {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": cid,
-                                "content": str(content),
-                            }
-                        ],
+                        "type": "tool_use",
+                        "id": tc["id"],
+                        "name": tc["function"]["name"],
+                        "input": tc["function"]["arguments"],
                     }
-                )
-                continue
-
-            # user / other
-            raw.append({"role": "user", "content": content})
-
-        return system, _merge_consecutive(raw), name
+                    for tc in m["tool_calls"]
+                ]
+            if role == "assistant" and not out:
+                out.append({"role": "user", "content": [dict(_BEGINNING)]})
+            if out and out[-1]["role"] == role:
+                out[-1]["content"] += blocks  # the two sides have to take turns
+            else:
+                out.append({"role": role, "content": blocks})
+        return system, out, name
 
     @staticmethod
     def _convert_tools(tools: list[dict]) -> list[dict]:
@@ -618,7 +551,9 @@ class AnthropicClient:
         while True:
             body, name, place = self._compose(model, messages, tools, options, stream, thoughts)
             try:
-                r = self._session.post(_API_URL, json=body, stream=stream, timeout=self.timeout)
+                r = self._session.post(
+                    _API_URL, data=as_bytes(body), stream=stream, timeout=self.timeout
+                )
                 if r.ok:
                     return _Asked(r, name, place)
                 with r:

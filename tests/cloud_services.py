@@ -820,6 +820,10 @@ class CloudServices:
                     code="invalid_api_key",
                     status=401,
                 )
+            try:
+                json.dumps(body, ensure_ascii=False, allow_nan=False).encode()
+            except ValueError as exc:  # Python reads half an emoji and NaN, the services don't
+                raise _bad(f"The request body is not valid JSON: {exc}"[:80]) from None
             self.asked.append(body)
             self.paths.append(path)
             request = _Anthropic(body) if claude else _OpenAI(body, path, self)

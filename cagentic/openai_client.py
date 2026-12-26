@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import math
 import re
@@ -356,6 +357,68 @@ def _make_call_id() -> str:
     return f"call_{uuid.uuid4().hex[:12]}"
 
 
+_NO_RESULT = "ERROR: this step was interrupted, so there is no result."
+
+
+def tidy_history(messages: list[dict], strict: bool) -> list[dict]:
+    """The chat with every call named, numbered and answered once, whoever wrote it.
+
+    The services refuse a request over a single call without a result, a name with a dot in it or
+    an id they have seen before, and with it every later message of that chat. A chat can hold all
+    of that: another model wrote it, or the app was closed in the middle of a step. With *strict*
+    an id is also made to fit; some services' models read their own odd ones, so those stay there.
+    """
+    out: list[dict] = []
+    waiting: list[dict] = []  # the results that the last step still needs, one per call
+    seen: set[str] = set()
+    for m in messages:
+        role, content = m.get("role") or "user", m.get("content") or ""
+        if role == "tool":
+            named = (i for i, call in enumerate(waiting) if call["name"] == _call_name(m))
+            if waiting:
+                out.append({**m, **waiting.pop(next(named, 0)), "content": str(content)})
+            continue  # without a call it has nothing to belong to: that was left out earlier
+        out += [{**call, "content": _NO_RESULT} for call in waiting]
+        waiting = []
+        calls = []
+        for tc in (role == "assistant" and m.get("tool_calls")) or []:
+            fn = tc.get("function") or {}
+            name, cid = _call_name(fn), str(tc.get("id") or "")
+            if not cid or (
+                strict and (cid in seen or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", cid))
+            ):
+                # Counted, not drawn: a request that begins like the last one is read from the
+                # service's cache, at a tenth of the price.
+                cid = next(i for n in itertools.count(len(seen)) if (i := f"call_{n}") not in seen)
+            seen.add(cid)
+            calls.append({"id": cid, "function": {"name": name, "arguments": _call_input(fn)}})
+            waiting.append({"role": "tool", "name": name, "tool_call_id": cid})
+        if calls or str(content).strip() or m.get("images"):
+            # A reply that only holds reasoning has nothing to send, and an empty message is
+            # refused by some and tells others that the model has already answered.
+            out.append({**m, "role": role, "content": content, "tool_calls": calls})
+    return out + [{**call, "content": _NO_RESULT} for call in waiting]
+
+
+def _call_name(function: dict) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]", "_", str(function.get("name") or ""))[:64] or "unknown"
+
+
+def _call_input(function: dict) -> dict:
+    args = function.get("arguments")
+    with contextlib.suppress(ValueError):
+        # NaN and Infinity, which a model can write, are not JSON to anybody but Python.
+        args = json.dumps(args) if not isinstance(args, str) else args
+        args = json.loads(args, parse_constant=lambda _name: None)
+    return args if isinstance(args, dict) else {}
+
+
+def as_bytes(body: dict) -> bytes:
+    """A request as it goes out. Half a character (a cut emoji, a broken file name) would make all
+    of it unreadable to the service."""
+    return json.dumps(body, ensure_ascii=False).encode("utf-8", "replace")
+
+
 # OpenAI's own models that don't reason, the only ones that take a `temperature`. The newer ones
 # refuse the whole request over it, so a name that isn't known here gets none.
 _NOT_REASONING = ("gpt-3", "gpt-4", "chatgpt-4")
@@ -498,7 +561,10 @@ class OpenAIClient:
             streamed = bool(body.get("stream"))
             try:
                 r = self._session.post(
-                    f"{self.base_url}/{path}", json=body, stream=stream, timeout=self.timeout
+                    f"{self.base_url}/{path}",
+                    data=as_bytes(body),
+                    stream=stream,
+                    timeout=self.timeout,
                 )
                 if r.ok:
                     return _Asked(r, responses, streamed, name)
@@ -560,98 +626,33 @@ class OpenAIClient:
     # ------------------------------------------------------------------
 
     def _normalize(self, messages: list[dict]) -> list[dict]:
-        """Rewrite Cagentic's internal message list for the OpenAI API.
-
-        - Extract the system message and re-insert it at position 0.
-        - Assign tool-call IDs to assistant tool_calls that lack them.
-        - Match tool-result messages to preceding call IDs by tool name.
-        - Merge back-to-back messages of the same role (OpenAI rejects them).
-        """
-        # ---- First pass: build the clean list --------------------------
-        pending: dict[str, list[str]] = {}  # tool_name -> [call_id, ...]
+        """Cagentic's messages as `/chat/completions` wants them."""
         out: list[dict] = []
-
-        for m in messages:
-            role = m.get("role", "")
-
-            if role == "system":
-                out.append({"role": "system", "content": m.get("content") or ""})
-                continue
-
-            if role == "assistant":
-                tcs = m.get("tool_calls") or []
-                new_tcs = []
-                for tc in tcs:
-                    fn = tc.get("function") or {}
-                    cid = tc.get("id") or _make_call_id()
-                    name = fn.get("name", "")
-                    args = fn.get("arguments", {})
-                    args_str = json.dumps(args) if isinstance(args, dict) else str(args or "")
-                    new_tcs.append(
-                        {
-                            "id": cid,
-                            "type": "function",
-                            "function": {"name": name, "arguments": args_str},
-                        }
-                    )
-                    pending.setdefault(name, []).append(cid)
-                if not new_tcs and not (m.get("content") or "").strip():
-                    # Only reasoning so far, which has no field here. An empty
-                    # assistant message is refused by some servers and tells the
-                    # model it already answered.
-                    continue
-                out.append(
-                    {
-                        "role": "assistant",
-                        "content": m.get("content") or "",
-                        **({"tool_calls": new_tcs} if new_tcs else {}),
-                    }
-                )
-                continue
-
+        for m in tidy_history(messages, strict=self._service == "OpenAI"):
+            role, content = m["role"], m["content"]
             if role == "tool":
-                name = m.get("name", "")
-                queue = pending.get(name, [])
-                if not queue:
-                    # Orphan tool result — its originating assistant tool_call
-                    # was dropped (e.g. during compaction). Fabricating a
-                    # tool_call_id that references no assistant tool_call makes
-                    # OpenAI reject the next request with HTTP 400, so drop the
-                    # orphan result instead. (Matches the Anthropic client.)
-                    continue
-                cid = queue.pop(0)
-                out.append(
+                out.append({"role": role, "tool_call_id": m["tool_call_id"], "content": content})
+            elif role == "assistant":
+                calls = [
                     {
-                        "role": "tool",
-                        "tool_call_id": cid,
-                        "content": str(m.get("content") or ""),
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {
+                            "name": tc["function"]["name"],
+                            "arguments": json.dumps(tc["function"]["arguments"]),
+                        },
                     }
+                    for tc in m["tool_calls"]
+                ]
+                out.append(
+                    {"role": role, "content": content, **({"tool_calls": calls} if calls else {})}
                 )
-                continue
-
-            # user / other roles — OpenAI only accepts a known role, so coerce
-            # anything unexpected (e.g. an empty/missing role) to "user".
-            out.append({"role": role or "user", "content": m.get("content") or ""})
-
-        # ---- Second pass: merge consecutive same-role messages ---------
-        merged: list[dict] = []
-        for m in out:
-            if (
-                merged
-                and merged[-1]["role"] == m["role"]
-                # Never merge "assistant" (carries tool_calls) or "tool"
-                # (carries a distinct tool_call_id that must be preserved).
-                and m["role"] not in ("assistant", "tool")
-                and "tool_calls" not in merged[-1]
-                and "tool_calls" not in m
-            ):
-                merged[-1]["content"] = (
-                    str(merged[-1].get("content") or "") + "\n" + str(m.get("content") or "")
-                ).strip()
+            elif out and out[-1]["role"] == role:
+                # Two in a row from one side, which some models don't take.
+                out[-1]["content"] = f"{out[-1]['content']}\n{content}".strip()
             else:
-                merged.append(m)
-
-        return merged
+                out.append({"role": role, "content": content})
+        return out
 
     def _chat_body(
         self, model: str, messages: list[dict], tools: list[dict] | None, options: dict | None

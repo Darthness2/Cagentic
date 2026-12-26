@@ -399,3 +399,81 @@ def test_a_model_that_takes_neither_effort_nor_thinking_still_answers(cloud, age
 def test_passages_around_a_thought_do_not_run_into_each_other(cloud, agent):
     cloud.replies = [[say("First."), think("And then?"), say("Second.")]]
     assert ask(agent("claude-opus-5-6"), "Hi")["delta"] == "First.\n\nSecond."
+
+
+# -- a chat that another model wrote, or that broke off -------------------------------------------
+
+
+def step(*calls: dict, text: str = "") -> dict:
+    return {"role": "assistant", "content": text, "tool_calls": list(calls)}
+
+
+def called(name: str = "read_file", arguments: object = None, **id_: str) -> dict:
+    arguments = {"path": "a.txt"} if arguments is None else arguments
+    return {**id_, "function": {"name": name, "arguments": arguments}}
+
+
+def result(name: str = "read_file", text: str = "one") -> dict:
+    return {"role": "tool", "name": name, "content": text}
+
+
+ODD_CHATS = {
+    "closed in the middle of a step": [step(called(id="c1"))],
+    "closed between two results": [step(called(id="c1"), called(id="c2")), result()],
+    "a tool that doesn't exist": [step(called("browser.open", id="c1")), result("browser.open")],
+    "a call without a name": [step(called("", id="c1")), result("")],
+    "a very long name": [step(called("a" * 300, id="c1")), result("a" * 300)],
+    "ids with dots, each used twice": 2 * [step(called(id="functions.read_file:0")), result()],
+    "one id for two calls": [step(called(id="0"), called(id="0")), result(), result()],
+    "a very long id": [step(called(id="c" * 100)), result()],
+    "no ids": [step(called(), called()), result(), result()],
+    "blank words before a call": [step(called(id="c1"), text="\n\n"), result()],
+    "a result with nothing in it": [step(called(id="c1")), result(text="")],
+    "arguments that are a list": [step(called(arguments=["a.txt"], id="c1")), result()],
+    "arguments that are cut off": [step(called(arguments='{"path": "a', id="c1")), result()],
+    "a number that isn't one": [step(called(arguments={"n": float("nan")}, id="c1")), result()],
+    "half an emoji": [{"role": "assistant", "content": "Fine \ud83d."}],
+    "a result without its call": [result()],
+    "a result under another name": [step(called(id="c1")), result("list_dir")],
+}
+
+
+@pytest.mark.parametrize("odd", ODD_CHATS)
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "gpt-6.2-sol"])
+def test_a_chat_can_go_on_whoever_wrote_it(cloud, agent, model, odd):
+    # Each of these was refused, and so was every later message in that chat.
+    engine = agent(model)
+    engine.messages += [{"role": "user", "content": "a.txt?"}, *ODD_CHATS[odd]]
+    assert ask(engine, "And now?") == {"thinking": "", "delta": "Hello.", "error": ""}
+    assert cloud.refusals == []
+
+
+def test_a_chat_that_begins_with_a_report_can_go_on(cloud, agent):
+    engine = agent("claude-opus-5-6")
+    engine.messages.append({"role": "assistant", "content": "Two things today."})
+    assert ask(engine, "Which?")["delta"] == "Hello."
+
+
+def test_a_service_with_ids_of_its_own_gets_those_back(cloud, agent, monkeypatch):
+    # Kimi reads them: "functions.read_file:0" is how it knows which call a result belongs to.
+    engine = agent("gpt-4o")
+    engine.client = cloud.compatible()
+    engine.messages += [
+        {"role": "user", "content": "a.txt?"},
+        step(called(id="functions.read_file:0"), called()),
+        result(),
+        result(),
+    ]
+    ask(engine, "And now?")
+    ids = [m["tool_call_id"] for m in cloud.asked[-1]["messages"] if m["role"] == "tool"]
+    assert ids == ["functions.read_file:0", "call_1"]
+
+
+def test_a_chat_without_ids_is_sent_the_same_way_each_time(cloud, agent):
+    # They were drawn anew for every request, and nothing after the first could be cached.
+    engine = agent("gpt-6.2-sol")
+    engine.messages += [{"role": "user", "content": "a.txt?"}, step(called(), called()), result()]
+    ask(engine, "And now?")
+    ask(engine, "And now?")
+    first, second = (body["input"] for body in cloud.asked)
+    assert second[: len(first)] == first
