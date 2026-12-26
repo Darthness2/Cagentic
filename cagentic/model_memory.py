@@ -85,6 +85,7 @@ class Answer:
     value: Any  # the last good answer; None before the first
     error: Exception | None  # why the newest question has none
     late: bool = False  # the question just asked is still open
+    asked: float = 0.0  # when the question it answers was put (`time.monotonic`)
 
 
 class Latest:
@@ -146,7 +147,7 @@ class Latest:
                 value = self._last.value
             if error is None or time.monotonic() - began < SILENT_AFTER:
                 self._owed = 0.0  # and not when it was the asking that was given up
-            self._last = Answer(self._asked, value, error)
+            self._last = Answer(self._asked, value, error, asked=began)
             self._news.notify_all()
 
 
@@ -219,17 +220,14 @@ class ModelMemory:
             op = self._ops.get(self._key(model)) or {}
             return op["turn"] if op.get("state") == "loading" else None
 
-    SETTLE = 3.0  # seconds after a failure in which a list may still be from before it
-
-    def are_here(self, models: Iterable[str]) -> None:
-        """These are installed. One that wasn't when it was loaded has come back since, mostly
-        because somebody downloaded it as its row advised; that said "isn't installed" for another
-        half an hour."""
-        now = time.monotonic()
+    def are_here(self, models: Iterable[str], asked: float) -> None:
+        """These were installed when that was *asked* (`time.monotonic`). One that wasn't when it
+        was loaded has come back since, mostly because somebody downloaded it as its row advised;
+        that said "isn't installed" for another half an hour."""
         with self._lock:
             for key in {model_key(m) for m in models}.intersection(self._ops):
                 op = self._ops[key]
-                if op.get("code") == "not_installed" and now - op["since"] > self.SETTLE:
+                if op.get("code") == "not_installed" and asked > op["since"]:
                     del self._ops[key]
 
     def was_cancelled(self, model: str) -> bool:

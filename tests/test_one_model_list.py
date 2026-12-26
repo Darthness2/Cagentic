@@ -11,23 +11,23 @@ import time
 
 import pytest
 
-from cagentic import gateway as gateway_module
 from cagentic import (
+    desktop,
     hang_up,
     hardware,
     local_models,
     magnitude,
     model_hub,
-    model_memory,
     ollama_support,
     providers,
     pull_progress,
     pull_records,
 )
+from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.model_memory import Answer, Latest
-from cagentic.ollama_client import ModelMissingError, OllamaClient
+from cagentic.ollama_client import ModelMissingError, OllamaClient, OllamaUnreachableError
 
 GB = 1024**3
 REPO = "unsloth/Qwen4-35B-A3B-GGUF"
@@ -532,6 +532,31 @@ def test_both_engines_share_the_installed_list_and_the_menu(gateway, engine):
         "unsloth",
         "huggingface",
     )
+
+
+def test_ollamas_files_are_not_models_of_magnitudes_until_ollama_has_answered(
+    gateway, engine, monkeypatch
+):
+    # Started with the computer, Cagentic is there before Ollama is. Magnitude lists the files in
+    # Ollama's folder too: they were offered as models of its own until Ollama had answered, and
+    # one chosen in that moment was "Not installed" afterwards.
+    def off(_self):
+        raise OllamaUnreachableError("Ollama isn't running.")
+
+    monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", off)
+    monkeypatch.setattr(desktop, "ollama_is_missing", lambda _host: False)
+    copy = row("local:gemma4-4b:ab12", name="gemma4:4b", external=True, found_in="Ollama")
+    engine.shown = [row(), copy]
+
+    def offered():
+        found = {m["spec"] for g in gateway.model_catalog()["groups"] for m in g["models"]}
+        return found - {gateway._model_spec}
+
+    assert offered() == {BIG}
+    # Without an Ollama on this computer nobody else will list them, and Magnitude can run them.
+    monkeypatch.setattr(desktop, "ollama_is_missing", lambda _host: True)
+    assert offered() == {BIG, "magnitude:local:gemma4-4b:ab12"}
 
 
 def test_a_chosen_big_model_is_called_gone_only_on_an_answer(gateway, engine, monkeypatch):
@@ -1082,7 +1107,6 @@ def test_a_model_that_is_here_again_is_no_longer_said_to_be_missing(gateway, eng
     # Deleted elsewhere, loaded, and downloaded again as the row advised: "This model isn't
     # installed" stood over it in the menu for another half an hour, with either engine.
     monkeypatch.setattr(local_models.Memory, "SETTLE", 0.3)
-    monkeypatch.setattr(model_memory.ModelMemory, "SETTLE", 0.3)
     here = [{"name": "qwen3:8b", "size": 5 * GB}]
     monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: list(here))
 
@@ -1106,6 +1130,33 @@ def test_a_model_that_is_here_again_is_no_longer_said_to_be_missing(gateway, eng
     until(lambda: missing() == {BIG})
     engine.shown = [row()]
     until(lambda: missing() == set())
+
+
+def test_a_list_from_before_says_nothing_about_a_model_that_is_gone(gateway, monkeypatch):
+    # On a busy computer Ollama takes its time over the list. One asked for while the model was
+    # there came in seconds after its load had failed, and took "isn't installed" away again.
+    asked, answered = threading.Event(), threading.Event()
+
+    def slowly(_self):
+        asked.set()
+        answered.wait(5)
+        return [{"name": "qwen3:8b", "size": 5 * GB}]
+
+    def gone(*_a, **_k):
+        raise ModelMissingError("It isn't installed.")
+
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", slowly)
+    monkeypatch.setattr(OllamaClient, "load", gone)
+    look = threading.Thread(target=gateway.model_catalog, daemon=True)
+    look.start()
+    assert asked.wait(5)
+    gateway.load_model("qwen3:8b")
+    until(lambda: [m["state"] for m in gateway.memory_status()["models"]] == ["error"])
+    answered.set()
+    look.join(5)
+    assert [m["state"] for m in gateway.memory_status()["models"]] == ["error"]
+    gateway.model_catalog()  # this one was asked for since
+    assert gateway.memory_status()["models"] == []
 
 
 @pytest.mark.parametrize("code", ["no_service_running", "service_unavailable"])
