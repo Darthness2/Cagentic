@@ -1410,6 +1410,7 @@ def test_a_model_that_was_said_not_to_see_a_picture_isnt_offered_for_it(gw, pg) 
     note = pg.locator("#attachNote")
     expect(note).to_contain_text("Qwen3 0.6B can’t see pictures.")
     note.get_by_role("button").click()
+    expect(pg.locator("#mmOnly")).to_be_visible()
     assert sorted(offered(pg)) == sorted([LLAMA, GEMMA])
 
 
