@@ -485,6 +485,41 @@ def test_a_service_of_its_own_gets_its_own_key_and_no_other(gw, cloud) -> None:
     assert cloud.asked == []
 
 
+def test_a_key_brings_the_address_of_its_service_along(gw, cloud) -> None:
+    # There is one box for it, under OpenAI. OpenRouter's key went to OpenAI, which refused it,
+    # and the page said to copy it again.
+    router = "https://openrouter.ai/api/v1"
+    cloud[f"{router}/models"] = {"sk-or-v1-abc": _list("anthropic/claude-opus-5-6")}
+    cloud[OPENAI] = {"sk-proj-abc": _list("gpt-6.2-sol")}
+
+    row = gw.update_settings({"openai_api_key": "sk-or-v1-abc"})["providers"]["openai"]
+    assert (row["status"], row["name"], row["base_url"]) == ("works", "openrouter.ai", router)
+    assert {url for url, _ in cloud.asked} == {f"{router}/models"}
+    # And back.
+    cloud.asked.clear()
+    row = gw.update_settings({"openai_api_key": "sk-proj-abc"})["providers"]["openai"]
+    assert (row["status"], row["name"]) == ("works", "OpenAI")
+    assert cloud.asked == [(OPENAI, "sk-proj-abc")]
+    # Under Anthropic it is told whose it is, and nobody gets to see it.
+    cloud.asked.clear()
+    said = gw.update_settings({"anthropic_api_key": "gsk_abc"})["error"]
+    assert said == "This is a key from Groq. Paste it under OpenAI, above." and cloud.asked == []
+    # What can't be told by its key: OpenAI refuses it, and that is not where it ends.
+    row = gw.update_settings({"openai_api_key": "xai-abc"})["providers"]["openai"]
+    assert "from another service" in row["problem"]
+
+
+def test_a_command_in_the_chat_sets_a_key_and_an_address_as_the_page_does(gw, cloud) -> None:
+    cloud["http://localhost:1234/v1/models"] = {"": _list("qwen/qwen3-8b")}
+    said = gw._handle_cmd("set", "providers.openai.base_url", "localhost:1234/v1")
+    assert said == {"ok": True, "text": "localhost:1234: saved"}
+    assert gw.get_settings()["providers"]["openai"]["models"] == 1
+    said = gw._handle_cmd("set", "providers.openai.base_url", "ftp://nowhere")
+    assert said["ok"] is False and "address can't be used" in said["text"]
+    said = gw._handle_cmd("set", "providers.anthropic.api_key", "sk-or-v1-abc")
+    assert said["ok"] is False and "from OpenRouter" in said["text"]
+
+
 def test_a_key_goes_to_nobody_but_the_service_it_was_given_for(gw, cloud, monkeypatch) -> None:
     router = "https://router.example/v1"
     openais = "sk-proj-abc" + "T3BlbkFJ" + "def"  # in one piece GitHub takes it for a real one

@@ -817,6 +817,11 @@ class CloudServices:
 
     def _list(self, handler: BaseHTTPRequestHandler) -> None:
         claude = "anthropic-version" in handler.headers
+        shown = handler.headers.get("x-api-key" if claude else "Authorization") or ""
+        if shown.removeprefix("Bearer ") != KEY:
+            error = {"message": "Incorrect API key provided", "type": "invalid_request_error"}
+            self._json(handler, 401, {"error": error})
+            return
         names = CLAUDE if claude else GPT
         data = [{"id": n, "object": "model", "type": "model", "display_name": n} for n in names]
         for row in data if claude else []:  # OpenAI doesn't say

@@ -92,16 +92,22 @@ from .ollama_client import (
 )
 from .project_scope import command_summaries
 from .providers import (
+    ACCESS,
     CLOUD,
     OPENAI_URL,
     MissingKeyError,
+    WrongKeyError,
     check_cloud,
+    cloud_address,
     cloud_key,
     cloud_status,
     connected,
     env_key,
     is_public,
     look_again,
+    looks_like_a_key,
+    new_key,
+    pasted_key,
     save_cloud,
     service_name,
     takes_tools,
@@ -333,31 +339,6 @@ def ollama_address(typed: str) -> str:
     if parts.scheme == "https" and parts.port is None and not path:
         netloc += ":443"  # The client would add Ollama's 11434, where no https is served.
     return OllamaClient(f"{parts.scheme}://{netloc}{path}").host
-
-
-def cloud_address(typed: str) -> str:
-    """The address of OpenAI, or of a service that speaks its language, from what somebody typed.
-
-    Raises ValueError for one nothing can connect to. A page of the service, copied from its
-    documentation (".../v1/chat/completions"), stands for the service.
-    """
-    text = typed.strip().strip("\"'").strip()
-    if not text:
-        return OPENAI_URL
-    if "://" not in text:
-        text = f"{'https' if is_public(f'https://{text}') else 'http'}://{text}"
-    parts = urlparse(text)
-    if parts.scheme not in ("http", "https") or not parts.hostname or re.search(r"\s", text):
-        raise ValueError(text)
-    _ = parts.port  # which raises for one above 65535
-    path = re.sub(
-        r"/(?:chat/completions|completions|responses|models|embeddings)$",
-        "",
-        parts.path.rstrip("/"),
-    )
-    if parts.hostname.endswith("openai.com"):  # whose key must never travel unencrypted
-        return f"https://{parts.netloc}{path or '/v1'}"
-    return f"{parts.scheme}://{parts.netloc}{path}"
 
 
 _CHAT_GONE = "This chat isn't there any more. Was it deleted in another window?"
@@ -934,22 +915,6 @@ Rules:
 _SKILL_STEPS_CHARS = 6000
 
 
-_KEY_WRAPPER = re.compile(
-    r"^(?:export\s+|setx?\s+|\$env:)?[A-Z][A-Z0-9_]*(?:KEY|TOKEN)(?:\s*[=:]\s*|\s+)(?=[^=\s])"
-    r"|^(?:Authorization:\s*)?Bearer\s+|^x-api-key:\s*",
-)
-
-
-def _pasted_key(text: str) -> str:
-    """The key itself, out of what people paste.
-
-    A line of a .env file, quotes from a chat or an invisible character from a web page were
-    stored along with the key, and all the person got was a provider that refused it.
-    """
-    seen = "".join(ch for ch in text if ch not in "\u200b\u200c\u200d\u2060\ufeff").strip()
-    return _KEY_WRAPPER.sub("", seen, count=1).strip(" \t\r\n;,\"'`\u201c\u201d\u2018\u2019")
-
-
 _URL_SIGN_IN = re.compile(r"://[^/\s@]+@")
 
 
@@ -975,20 +940,6 @@ def _changed_at(path: Path) -> float:
         return path.stat().st_mtime
     except OSError:
         return 0.0
-
-
-def _looks_like_a_key(key: str) -> bool:
-    return len(key) <= 512 and key.isascii() and not any(ch.isspace() for ch in key)
-
-
-def _wrong_company(key: str, provider: str, openai_url: str) -> str:
-    """Why *key* isn't one of *provider*'s, as far as it shows. Finding out by asking would hand
-    the key of one company to another."""
-    if provider == "anthropic" and key.startswith("sk-") and not key.startswith("sk-ant-"):
-        return "Anthropic's keys begin with sk-ant-, so this one is from another service."
-    if provider == "openai" and key.startswith("sk-ant-") and "openai.com" in openai_url:
-        return "This is a key from Anthropic. Paste it under Anthropic, below."
-    return ""
 
 
 def _skill_steps(path: object) -> str:
@@ -4877,8 +4828,8 @@ class Gateway:
         if "openai_base_url" in data:
             try:
                 cloud["openai.base_url"] = cloud_address(str(data.get("openai_base_url") or ""))
-            except ValueError:
-                errors.append(f"That address can't be used. It should look like {OPENAI_URL}")
+            except ValueError as exc:
+                errors.append(str(exc))
         for provider in CLOUD:
             field = f"{provider}_api_key"
             if field not in data:
@@ -4888,18 +4839,12 @@ class Gateway:
                 errors.append(f"{field} must be text")
                 continue
             # Empty removes the saved key. The key is stored and never sent back.
-            pasted = _pasted_key(raw_key or "")
-            if pasted and not _looks_like_a_key(pasted):
-                errors.append(
-                    "That doesn't look like an API key. Copy it again and paste only the key."
-                )
-                continue
-            saved_at = _config.get_value(cfg, "providers.openai.base_url") or OPENAI_URL
-            wrong = _wrong_company(pasted, provider, cloud.get("openai.base_url") or str(saved_at))
-            if wrong:
-                errors.append(wrong)
-                continue
-            cloud[f"{provider}.api_key"] = pasted or None
+            try:
+                cloud |= new_key(cfg, provider, raw_key or "", cloud.get("openai.base_url"))
+            except WrongKeyError as exc:
+                there = {"openai": "OpenAI, above", "anthropic": "Anthropic, below"}
+                where = f" Paste it under {there[exc.goes_to]}." if exc.goes_to else ""
+                errors.append(f"{exc}{where}")
         if len(errors) > before:
             cloud.clear()  # one without the other would send a key to a company it isn't for
         if cloud:
@@ -4910,8 +4855,8 @@ class Gateway:
                 self._check_key(provider)
             self._use_new_key()
         if "github_token" in data:
-            token = _pasted_key(str(data["github_token"] or "")) or None
-            if token and not _looks_like_a_key(token):
+            token = pasted_key(str(data["github_token"] or "")) or None
+            if token and not looks_like_a_key(token):
                 errors.append(
                     "That doesn't look like an access token. Copy it again and paste only the token."
                 )
@@ -6801,6 +6746,11 @@ class Gateway:
                 unknown = sorted(set(value) - set(TOOL_GROUPS))
                 if unknown:
                     return {"ok": False, "text": f"unknown tool group(s): {', '.join(unknown)}"}
+            if arg1 in ACCESS:
+                said = self.update_settings({"_".join(arg1.split(".")[1:]): str(value or "")})
+                row = said["providers"][arg1.split(".")[1]]
+                problem = said.get("error") or row["problem"]
+                return {"ok": not said.get("error"), "text": problem or f"{row['name']}: saved"}
             _cfg.set_value(cfg, arg1, value)
             save_error = self._persist_command_config()
             if save_error:

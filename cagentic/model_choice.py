@@ -51,6 +51,7 @@ from .providers import (
     cloud_status,
     on_this_computer,
     parse_model,
+    service_name,
 )
 from .terminal_models import EMBEDS, display_name, size_text
 
@@ -261,7 +262,8 @@ def cloud(cfg: dict) -> tuple[list[Model], list[Unusable]]:
     """The chat models of every provider there is a key for, and each key that isn't accepted."""
     models, refused = [], []
     with terminal_models.busy("looking at your cloud providers"):
-        for provider, label in CLOUD.items():
+        for provider in CLOUD:
+            label = service_name(cfg, provider)  # an LM Studio was listed as "OpenAI"
             try:
                 listed = _cloud_models(cfg, provider)
             except RuntimeError:  # no key
@@ -294,8 +296,10 @@ def show(models: list[Model], current: str = "") -> list[str]:
 
     Answers the specs in the order shown, so that a number keeps meaning the row it stood beside.
     """
-    label = CLOUD.get(parse_model(current)[0], "")
-    if label and not any(same(m.spec, current) for m in models):
+    provider = parse_model(current)[0]
+    label = CLOUD.get(provider, "")
+    label = next((m.group for m in models if parse_model(m.spec)[0] == provider), label)
+    if label and provider in CLOUD and not any(same(m.spec, current) for m in models):
         # A provider's newest models aren't always in its list, and this one is being used.
         ours = Model(current, parse_model(current)[1], group=label)
         others = [m.group for m in models]
@@ -487,7 +491,7 @@ def _not_installed(typed: str, models: list[Model]) -> Unusable:
 
 
 def _cloud_model(provider: str, name: str, cfg: dict, *, look: bool = True) -> Model:
-    label = CLOUD[provider]
+    label = service_name(cfg, provider)
     try:
         client = build_client(cfg, provider)
     except RuntimeError:

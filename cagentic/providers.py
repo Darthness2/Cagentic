@@ -585,6 +585,9 @@ _DATED = re.compile(r"-(?:\d{4}-\d\d-\d\d|\d{4})$")
 # The providers that need a key, with their name and the variable that can hold one.
 CLOUD = {"openai": ("OpenAI", "OPENAI_API_KEY"), "anthropic": ("Anthropic", "ANTHROPIC_API_KEY")}
 OPENAI_URL = "https://api.openai.com/v1"
+# The settings that say who is asked, and with which key: `save_cloud` writes them, never one
+# without the other.
+ACCESS = ("providers.openai.base_url", "providers.openai.api_key", "providers.anthropic.api_key")
 
 
 class Cloud(NamedTuple):
@@ -647,6 +650,109 @@ def _given_for(cfg: dict, key: str) -> str:
 
 def _mark_of(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()[:8]
+
+
+class WrongKeyError(ValueError):
+    """What was pasted can't be the key it was pasted as. *goes_to* is the provider whose key it
+    is, where that can be told."""
+
+    def __init__(self, problem: str, goes_to: str = "") -> None:
+        super().__init__(problem)
+        self.goes_to = goes_to
+
+
+_KEY_WRAPPER = re.compile(
+    r"^(?:export\s+|setx?\s+|\$env:)?[A-Z][A-Z0-9_]*(?:KEY|TOKEN)(?:\s*[=:]\s*|\s+)(?=[^=\s])"
+    r"|^(?:Authorization:\s*)?Bearer\s+|^x-api-key:\s*",
+)
+
+
+def pasted_key(text: str) -> str:
+    """The key itself, out of what people paste.
+
+    A line of a .env file, quotes from a chat or an invisible character from a web page were
+    stored along with the key, and all the person got was a provider that refused it.
+    """
+    seen = "".join(ch for ch in text if ch not in "\u200b\u200c\u200d\u2060\ufeff").strip()
+    return _KEY_WRAPPER.sub("", seen, count=1).strip(" \t\r\n;,\"'`\u201c\u201d\u2018\u2019")
+
+
+def looks_like_a_key(key: str) -> bool:
+    return len(key) <= 512 and key.isascii() and not any(ch.isspace() for ch in key)
+
+
+# Whose key it is, by how it begins, and where that company's models answer.
+_KEYS_OF = (
+    ("sk-ant-", "Anthropic", ""),
+    ("sk-proj-", "OpenAI", OPENAI_URL),
+    ("sk-or-", "OpenRouter", "https://openrouter.ai/api/v1"),
+    ("gsk_", "Groq", "https://api.groq.com/openai/v1"),
+    ("hf_", "Hugging Face", "https://router.huggingface.co/v1"),
+)
+
+
+def new_key(
+    cfg: dict, provider: str, pasted: str, address: str | None = None
+) -> dict[str, str | None]:
+    """What `save_cloud` is to save for a key as somebody pasted it. *address* is a new one that
+    is saved with it. Raises WrongKeyError when the key can't be *provider*'s: finding out by
+    asking would hand the key of one company to another.
+
+    The address comes along for a service that can be told by its key. Pasted in the only place
+    there is for it, a key from OpenRouter went to OpenAI, which said to copy it again (Dec 2026).
+    """
+    key = pasted_key(pasted)
+    if not key:
+        return {f"{provider}.api_key": None}
+    if not looks_like_a_key(key):
+        raise WrongKeyError(
+            "That doesn't look like an API key. Copy it again and paste only the key."
+        )
+    _, whose, home = next((one for one in _KEYS_OF if key.startswith(one[0])), ("", "", ""))
+    if provider == "anthropic":
+        if whose and whose != "Anthropic":
+            raise WrongKeyError(f"This is a key from {whose}.", "openai")
+        if key.startswith("sk-") and not whose:
+            raise WrongKeyError(
+                "Anthropic's keys begin with sk-ant-, so this one is from another service."
+            )
+        return {"anthropic.api_key": key}
+    there = address or own_service(cfg) or OPENAI_URL
+    if there not in [url for _, _, url in _KEYS_OF]:
+        return {"openai.api_key": key}  # a service in between can take the keys of others
+    if whose == "Anthropic":
+        raise WrongKeyError("This is a key from Anthropic.", "anthropic")
+    moves = {"openai.base_url": home} if home and address is None and there != home else {}
+    return {**moves, "openai.api_key": key}
+
+
+def cloud_address(typed: str) -> str:
+    """The address of OpenAI, or of a service that speaks its language, from what somebody typed.
+
+    Raises ValueError for one nothing can connect to, with a sentence about it. A page of the
+    service, copied from its documentation (".../v1/chat/completions"), stands for the service.
+    """
+    text = typed.strip().strip("\"'").strip()
+    if not text:
+        return OPENAI_URL
+    try:
+        if "://" not in text:
+            text = f"{'https' if is_public(f'https://{text}') else 'http'}://{text}"
+        parts = urlparse(text)
+        _ = parts.port  # which raises for one above 65535
+        usable = parts.scheme in ("http", "https") and parts.hostname and not re.search(r"\s", text)
+    except ValueError:
+        usable = False
+    if not usable or not parts.hostname:
+        raise ValueError(f"That address can't be used. It should look like {OPENAI_URL}")
+    path = re.sub(
+        r"/(?:chat/completions|completions|responses|models|embeddings)$",
+        "",
+        parts.path.rstrip("/"),
+    )
+    if parts.hostname.endswith("openai.com"):  # whose key must never travel unencrypted
+        return f"https://{parts.netloc}{path or '/v1'}"
+    return f"{parts.scheme}://{parts.netloc}{path}"
 
 
 def save_cloud(cfg: dict, new: dict[str, str | None]) -> None:
@@ -848,9 +954,12 @@ def _refused(service: str, provider: str, key: str) -> Cloud:
             "this computer, so it has to be changed there.",
             "key",
         )
+    # Many services have theirs begin like OpenAI's, or like nobody's.
+    other = " If it is from another service, that one's address has to be saved, too."
     return Cloud(
         "refused",
-        f"{service} refused this key. Copy it again, all of it, or make a new one there.",
+        f"{service} refused this key. Copy it again, all of it, or make a new one there."
+        + (other if service == "OpenAI" else ""),
         "key",
     )
 
