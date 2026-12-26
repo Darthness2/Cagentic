@@ -1904,7 +1904,7 @@ function addUser(text,presentation={}){
   const parsed=_splitUserPayload(text,presentation.attachments);
   const displayText=presentation.displayText!==undefined?presentation.displayText:parsed.text;
   const idx=_userMsgIdx++;
-  log.querySelectorAll('.allowed-note').forEach(n=>n.remove());
+  if(!_drawing) log.querySelectorAll('.allowed-note').forEach(n=>n.remove());  // looks at all of the chat
   const r=document.createElement('div'); r.className='msg-row user'; r.dataset.idx=idx;
   r._rawMessage=text; r._displayMessage=displayText; r._attachments=parsed.attachments; r._id=presentation.id||'';
   const message=displayText?'<div class="user-message-text">'+esc(displayText)+'</div>':'';
