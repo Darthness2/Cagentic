@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import itertools
 import re
+import sys
 import threading
 import time
 from collections.abc import Iterable, Iterator
@@ -136,6 +137,33 @@ def test_graphics_inside_the_processor_are_not_a_card(name, gigabytes, expected)
         expected = Hardware(gpu=name, vram=gigabytes * GB)
     expected = expected or Hardware(gpu=name)
     assert hardware.adapters([(name, gigabytes * GB)]) == expected
+
+
+def test_a_card_is_found_behind_a_gap_in_windows_numbers(monkeypatch) -> None:
+    # A new card gets the next free number, and the old one's goes with its driver: "0001" alone.
+    keys = {
+        "0001": {"DriverDesc": "AMD Radeon RX 9070 XT", "HardwareInformation.qwMemorySize": 16 * GB}
+    }
+
+    class Key(dict):
+        __enter__ = lambda self: self  # noqa: E731
+        __exit__ = lambda self, *_: None  # noqa: E731
+
+    def opened(root, name):
+        if root == "HKLM":
+            return Key()
+        if name not in keys:
+            raise FileNotFoundError(2, "The system cannot find the file specified")
+        return Key(keys[name])
+
+    def value(key, name):
+        if name not in key:
+            raise FileNotFoundError(2, "The system cannot find the file specified")
+        return key[name], 11
+
+    winreg = SimpleNamespace(HKEY_LOCAL_MACHINE="HKLM", OpenKey=opened, QueryValueEx=value)
+    monkeypatch.setitem(sys.modules, "winreg", winreg)
+    assert hardware._windows_adapters() == [("AMD Radeon RX 9070 XT", 16 * GB)]
 
 
 def test_detection_never_raises(monkeypatch) -> None:

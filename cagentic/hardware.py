@@ -211,8 +211,9 @@ def _windows_adapters() -> list[tuple[str, int]]:
             try:
                 sub = winreg.OpenKey(root, f"{index:04d}")  # type: ignore[attr-defined]
             except OSError:
-                # Adapter keys are numbered without gaps; "Properties" and the like follow.
-                break
+                # The number of a card that was taken out stays free until the next one comes. The
+                # search ended there, and a card with a higher number was no card at all.
+                continue
             with sub:
                 try:
                     name = str(winreg.QueryValueEx(sub, "DriverDesc")[0])  # type: ignore[attr-defined]
