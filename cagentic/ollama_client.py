@@ -473,6 +473,14 @@ def _explain_known_error(status: int, body: str) -> str:
         )
     if status == 503 and "server busy" in b:
         return "Ollama has too many requests waiting already. Wait a moment, then try again."
+    if status == 500 and "llama-server binary not found" in b:
+        # A virus scanner took it, or an update was cut short. The way out was "pick another model",
+        # and then the list of folders it had looked in.
+        return (
+            "Ollama is missing the part of itself that runs models, so none of them can answer. "
+            "Download Ollama again from ollama.com/download and install it over this one. Your "
+            "models stay."
+        )
     if status == 500 and "read gguf metadata" in b:
         return _explain_bad_file(body)
     # A GGUF that Ollama's bundled llama.cpp can't read, such as extra tensors (multi-token

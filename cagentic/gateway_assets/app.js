@@ -4226,13 +4226,13 @@ function setBootReady(ready){
 // path under Installed, "qwen4:35b-a3b" beside it. And by two sizes, 21.6 GB here and 20.1 GB there,
 // because one screen divided by 1000s and the next by 1024s. Whatever a person reads now goes
 // through modelTitle() and fmtSize(); the exact tag is the tooltip.
-const _MODEL_WORDS={deepseek:'DeepSeek',gpt:'GPT',oss:'OSS',glm:'GLM',vl:'VL',ocr:'OCR',moe:'MoE',qwq:'QwQ',
-  smollm:'SmolLM',smollm2:'SmolLM2',smollm3:'SmolLM3',minicpm:'MiniCPM',codellama:'Code Llama',llava:'LLaVA',
-  olmo:'OLMo',olmo2:'OLMo 2',starcoder:'StarCoder',starcoder2:'StarCoder2',exaone:'EXAONE',tinyllama:'TinyLlama',
+const _MODEL_WORDS={deepseek:'DeepSeek',gpt:'GPT',oss:'OSS',glm:'GLM',lfm:'LFM',bge:'BGE',vl:'VL',ocr:'OCR',moe:'MoE',qwq:'QwQ',
+  smollm:'SmolLM',minicpm:'MiniCPM',codellama:'Code Llama',llava:'LLaVA',olmo:'OLMo',starcoder:'StarCoder',
+  exaone:'EXAONE',tinyllama:'TinyLlama',
   // Every model offered for chat is tuned to follow instructions; Google spells that "-it".
   it:'',latest:'',gguf:'',i1:''};
 // Families written with a space before the version ("Gemma 3"), unlike "Qwen3".
-const _MODEL_SPACED=/^(gemma|llama|mistral|mixtral|ministral|magistral|devstral|codestral|phi|granite|falcon|command|hermes|dolphin|small|nemotron|yi)(\d.*)$/i;
+const _MODEL_SPACED=/^(gemma|llama|mistral|mixtral|ministral|magistral|devstral|codestral|phi|granite|falcon|command|hermes|dolphin|small|nemotron|yi|glm|olmo|exaone)(\d.*)$/i;
 const _MODEL_BUILD=/(?:^|[-_.:])((?:ud-)?(?:i?q\d+(?:_[a-z0-9]+)*|(?:bf|fp?)(?:16|32)|mxfp\d\w*|int[48]|[48]bit))$/i;
 function _modelWord(word){
   const low=word.toLowerCase();
@@ -4241,6 +4241,9 @@ function _modelWord(word){
   if(/^\d+x\d+b$/i.test(word)) return word.slice(0,-1).toLowerCase()+'B';
   const spaced=_MODEL_SPACED.exec(word);
   if(spaced) return _modelWord(spaced[1])+' '+spaced[2];
+  // "lfm2.5" and "smollm3" are LFM2.5 and SmolLM3, with the version right behind the name.
+  const versioned=/^([a-z]+)(\d.*)$/i.exec(word), family=versioned&&_MODEL_WORDS[versioned[1].toLowerCase()];
+  if(family) return family+versioned[2];
   return /[A-Z]/.test(word)||!word?word:word[0].toUpperCase()+word.slice(1);
 }
 function _modelWords(text){ return text.split(/[-_\s]+/).map(_modelWord).filter(Boolean).join(' ').replace(/\bGPT OSS\b/,'GPT-OSS'); }

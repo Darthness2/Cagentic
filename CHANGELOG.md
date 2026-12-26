@@ -69,7 +69,8 @@ publishes a release.
 - **The top of the window follows the model during a chat too.** It says at once when Ollama stops, and
   "Waiting for Ollama to answer" with what helps when it hangs. It went on saying "Loading".
 - **A model that can't be loaded comes with the step that helps:** a lower context length, room in
-  memory, starting the engine, or a fresh download of a file that is damaged.
+  memory, starting the engine, a fresh download of a file that is damaged, or installing Ollama again
+  when the part of it that runs models is gone.
 - **Two big models no longer load at the same time,** one in Ollama and one in Magnitude, on a
   computer that has room for one. The second says what it waits for, and a model that another program
   pushed out is loaded again.
