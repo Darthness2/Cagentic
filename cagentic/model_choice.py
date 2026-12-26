@@ -158,7 +158,7 @@ def _model(
     return Model(spec, name, facts, cant=cant, notes=notes, row=row or {})
 
 
-def _magnitudes(ollama_names: set[str], here: _Here) -> list[Model]:
+def _magnitudes(rows: list[dict], here: _Here) -> list[Model]:
     return [
         _model(
             m["name"],
@@ -168,7 +168,7 @@ def _magnitudes(ollama_names: set[str], here: _Here) -> list[Model]:
             cant=m["unsupported"],
             notes=here.notes(m["name"]),
         )
-        for m in local_models.installed(ollama_names)
+        for m in rows
     ]
 
 
@@ -194,7 +194,7 @@ def local(cfg: dict, *, wake: bool = False) -> tuple[list[Model], Unusable | Non
                 problem, stopped = here.problem, False
         about = _Here(cfg)
         models = [
-            *_magnitudes({str(row["name"]) for row in here.ollama}, about),
+            *_magnitudes(here.magnitude, about),
             *_ollamas(client, here.ollama, about),
         ]
         specs = [m.spec for m in models]
@@ -440,7 +440,7 @@ def resolve(
             # Ollama is asked for a second at most, and only because it can have the same model,
             # which would go by the same name.
             on_this_computer(cfg, hurry=True, patience=PATIENCE)
-            models, trouble = _magnitudes(set(), _Here(cfg)), None
+            models, trouble = _magnitudes(local_models.installed(set()), _Here(cfg)), None
             models = [replace(m, name=display_name(m.spec)) for m in models]
     else:
         models, trouble = local(cfg, wake=wake)
@@ -713,7 +713,7 @@ def choose(
     refused: list[Unusable] = []
     if not among:
         if trouble:
-            models = _magnitudes(set(), _Here(cfg))
+            models = _magnitudes(local_models.installed(set()), _Here(cfg))
         else:
             models, trouble = local(cfg, wake=True)
         clouds, refused = cloud(cfg)

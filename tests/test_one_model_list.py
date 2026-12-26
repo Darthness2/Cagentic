@@ -11,8 +11,8 @@ import time
 
 import pytest
 
-from cagentic import gateway as gateway_module
 from cagentic import (
+    desktop,
     hang_up,
     hardware,
     local_models,
@@ -23,10 +23,11 @@ from cagentic import (
     pull_progress,
     pull_records,
 )
+from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.model_memory import Answer, Latest
-from cagentic.ollama_client import ModelMissingError, OllamaClient
+from cagentic.ollama_client import ModelMissingError, OllamaClient, OllamaUnreachableError
 
 GB = 1024**3
 REPO = "unsloth/Qwen4-35B-A3B-GGUF"
@@ -531,6 +532,31 @@ def test_both_engines_share_the_installed_list_and_the_menu(gateway, engine):
         "unsloth",
         "huggingface",
     )
+
+
+def test_ollamas_files_are_not_models_of_magnitudes_until_ollama_has_answered(
+    gateway, engine, monkeypatch
+):
+    # Started with the computer, Cagentic is there before Ollama is. Magnitude lists the files in
+    # Ollama's folder too: they were offered as models of its own until Ollama had answered, and
+    # one chosen in that moment was "Not installed" afterwards.
+    def off(_self):
+        raise OllamaUnreachableError("Ollama isn't running.")
+
+    monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", off)
+    monkeypatch.setattr(desktop, "ollama_is_missing", lambda _host: False)
+    copy = row("local:gemma4-4b:ab12", name="gemma4:4b", external=True, found_in="Ollama")
+    engine.shown = [row(), copy]
+
+    def offered():
+        found = {m["spec"] for g in gateway.model_catalog()["groups"] for m in g["models"]}
+        return found - {gateway._model_spec}
+
+    assert offered() == {BIG}
+    # Without an Ollama on this computer nobody else will list them, and Magnitude can run them.
+    monkeypatch.setattr(desktop, "ollama_is_missing", lambda _host: True)
+    assert offered() == {BIG, "magnitude:local:gemma4-4b:ab12"}
 
 
 def test_a_chosen_big_model_is_called_gone_only_on_an_answer(gateway, engine, monkeypatch):

@@ -228,12 +228,13 @@ def facts(row: dict) -> dict:
     }
 
 
-def installed(ollama_names: set[str], patience: float = 60.0) -> list[dict]:
+def installed(ollama_names: set[str] | None, patience: float = 60.0) -> list[dict]:
     """Magnitude's models. Never starts it: what it had when it last ran stands in, and what it
     said last when it takes longer than *patience* seconds to answer.
 
     Magnitude also lists the models in Ollama's folder, which it can run in place. Those are
-    left out while Ollama lists them itself, or each would be there twice.
+    left out while Ollama lists them itself, or each would be there twice, and until it has said
+    what it has (None): offered as Magnitude's own, they were gone again once it answered.
     """
     listed = magnitude.engine.look(patience).value or []
     rows = [m for m in listed if m["state"] in magnitude.HAVE] or magnitude.engine.known_models()
@@ -246,7 +247,9 @@ def installed(ollama_names: set[str], patience: float = 60.0) -> list[dict]:
             "unsupported": _cannot_run(m),
         }
         for m in rows
-        if m.get("found_in") != "Ollama" or m["name"] not in ollama_names
+        if m.get("found_in") != "Ollama"
+        or ollama_names is not None
+        and m["name"] not in ollama_names
     ]
 
 
