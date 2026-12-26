@@ -32,9 +32,11 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
 - **Lifecycle hooks** — deterministic scripts that run on agent events, declared
   under `"hooks"` in `config.json`. A `PreToolUse` handler exiting 2 blocks the
   call outright (it beats `/yolo`); exit 1 allows it with a note; exit 0 allows,
-  and anything the handler prints on stdout reaches the model as context. A hook
-  that crashes, hangs or is missing fails open — it can never be the reason the
-  agent stops working. `/hooks` shows what's configured.
+  and anything the handler prints on stdout reaches the model as context. A handler
+  runs in the chat's folder; one written for Claude Code works as it is, with its
+  `matcher`. A hook that crashes, hangs or is missing fails open — it can never be
+  the reason the agent stops working — and the chat says so. `/hooks` shows what's
+  configured, and what in it never runs.
 - **Project settings** — a repo can check in `.cagentic/settings.json` with its own
   `permissions`, `tool_groups` and `model`; `.cagentic/commands/*.md` become slash
   commands and `.cagentic/skills/*.md` become skills, both shadowing your personal

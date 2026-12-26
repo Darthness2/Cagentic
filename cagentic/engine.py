@@ -1560,6 +1560,7 @@ class StreamingToolExecutor:
         # refused call word for word, and nobody should have to say no twice.
         self._refused: set[tuple[str, str]] = set()
         self._refused_turn = -1
+        self._hooks_told: set[str] = set()
 
     def _history(self) -> list[dict] | None:
         engine = self.engine
@@ -1578,6 +1579,14 @@ class StreamingToolExecutor:
                 self.waited += time.monotonic() - since
 
         return asked
+
+    def about_hooks(self, trouble: list[str]) -> Iterator[Message]:
+        """Say once in a chat that a hook didn't work. It was only in the log, so a guard that
+        wasn't there looked like one that had nothing against it."""
+        for said in trouble:
+            if said not in self._hooks_told:
+                self._hooks_told.add(said)
+                yield Message("warn", {"text": said})
 
     def execute(self, calls):
         if not calls:
@@ -1675,7 +1684,12 @@ class StreamingToolExecutor:
             "args": args,
             "workspace": str(self.state.workspace),
         }
-        verdict, note = hooks.decision("PreToolUse", payload, cfg)
+        stopping = getattr(self.engine, "stopping", None) or (lambda: False)
+        trouble: list[str] = []
+        verdict, note = hooks.decision("PreToolUse", payload, cfg, stopping, trouble)
+        if stopping():
+            raise _Stopped
+        yield from self.about_hooks(trouble)
         if verdict == "deny":
             # Checked before can_use_tool on purpose: a hook that blocks a
             # command should not first make the user answer an approval prompt
@@ -1763,17 +1777,10 @@ class StreamingToolExecutor:
         if note:
             label = "hook warning" if verdict == "warn" else "hook"
             result = f"{result}\n[{label}] {note}"
-        hooks.emit(
-            "PostToolUse",
-            {
-                "event": "PostToolUse",
-                "tool": tool,
-                "args": args,
-                "result": result,
-                "workspace": str(self.state.workspace),
-            },
-            cfg,
-        )
+        payload.update(event="PostToolUse", result=result)
+        trouble.clear()
+        if said := hooks.emit("PostToolUse", payload, cfg, stopping, trouble):
+            result = f"{result}\n[hook] {said}"
 
         ok = not result.startswith("ERROR")
         first_line = result.splitlines()[0] if result else ""
@@ -1798,6 +1805,7 @@ class StreamingToolExecutor:
             },
             task_id=tid,
         )
+        yield from self.about_hooks(trouble)
 
 
 class QueryEngine:
@@ -2617,14 +2625,17 @@ class QueryEngine:
         _poke_browser(self.state, model=self.model, activity="thinking")
 
         visible_prompt = prompt if display_prompt is None else display_prompt
+        trouble: list[str] = []
         prompt_verdict, prompt_note = hooks.decision(
             "UserPromptSubmit",
             self._hook_payload(event="UserPromptSubmit", prompt=visible_prompt),
             self.config,
+            self.stopping,
+            trouble,
         )
         if prompt_verdict == "deny":
             yield Message("user", {"text": visible_prompt})
-            yield Message("error", {"text": f"blocked by hook: {prompt_note}"})
+            yield Message("error", {"text": f"Your hook stopped this message: {prompt_note}"})
             yield Message(
                 "done",
                 {
@@ -2648,6 +2659,7 @@ class QueryEngine:
         self._turn_open = True
         yield Message("user", {"text": visible_prompt, "id": user_msg["_id"]})
         yield from notes
+        yield from self.executor.about_hooks(trouble)
 
         self._record_transcript("user", visible_prompt)
         # Stamp edits made from here on with this turn's number, so /rewind can

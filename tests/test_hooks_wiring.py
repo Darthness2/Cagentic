@@ -18,8 +18,11 @@ The exit-code contract under test:
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -162,8 +165,6 @@ def test_post_tool_use_receives_the_result(tmp_path, sample):
     cfg = {"hooks": {"PostToolUse": [{"command": script(tmp_path, "audit", body)}]}}
     run(executor(tmp_path, cfg), ("read_file", {"path": "a.txt"}, "tool"))
 
-    import json
-
     payload = json.loads(log.read_text())
     assert payload["tool"] == "read_file"
     assert "hello" in payload["result"]
@@ -174,6 +175,193 @@ def test_post_tool_use_cannot_block(tmp_path, sample):
     cfg = {"hooks": {"PostToolUse": [{"command": script(tmp_path, "deny", DENY)}]}}
     (result,) = results(run(executor(tmp_path, cfg), ("read_file", {"path": "a.txt"}, "tool")))
     assert result.data["ok"] is True
+
+
+def test_what_a_linter_finds_after_an_edit_reaches_the_model(tmp_path, sample):
+    """Exit code 2, as in Claude Code. The tool has run, so nothing is refused."""
+    cfg = {"hooks": {"PostToolUse": [{"command": script(tmp_path, "lint", DENY)}]}}
+    (result,) = results(run(executor(tmp_path, cfg), ("read_file", {"path": "a.txt"}, "tool")))
+    assert result.data["ok"] is True
+    assert result.data["result"].endswith("\n[hook] not allowed")
+
+
+# ------------------------------------------------ hooks written for Claude Code --
+
+
+def theirs(matcher: str, command: str) -> dict:
+    group = {"matcher": matcher, "hooks": [{"type": "command", "command": command}]}
+    return {"hooks": {"PreToolUse": [group]}}
+
+
+@pytest.mark.parametrize(
+    "matcher, tool, args, asked",
+    [
+        ("Bash", "run_bash", {"command": "ls"}, True),
+        ("Bash", "read_file", {"path": "a.txt"}, False),
+        ("Edit|Write", "replace_lines", {"path": "a.txt"}, True),
+        ("Edit | MultiEdit", "multi_edit", {"path": "a.txt"}, True),
+        ("write_file", "write_file", {"path": "a.txt"}, True),
+        ("", "read_file", {"path": "a.txt"}, True),
+        ("*", "read_file", {"path": "a.txt"}, True),
+        ("mcp__notes__.*", "mcp_call", {"server": "notes", "tool": "add"}, True),
+        ("mcp__notes__.*", "mcp_call", {"server": "mail", "tool": "send"}, False),
+        ("Bash(", "run_bash", {"command": "ls"}, True),  # not a pattern: better once too often
+    ],
+)
+def test_a_hook_copied_from_claude_code_is_asked(tmp_path, matcher, tool, args, asked):
+    """A group with a matcher was skipped without a word: the guard was never asked."""
+    cfg = theirs(matcher, script(tmp_path, "deny", DENY))
+    payload = {"event": "PreToolUse", "tool": tool, "args": args, "workspace": str(tmp_path)}
+    verdict, _why = hooks.decision("PreToolUse", payload, cfg)
+    assert verdict == ("deny" if asked else "allow")
+
+
+def test_a_script_written_for_claude_code_finds_its_fields(tmp_path):
+    body = "import sys; print(sys.stdin.read(), file=sys.stderr); sys.exit(2)"
+    cfg = theirs("Write", script(tmp_path, "echo", body))
+    args = {"path": "sub/a.txt", "content": "x"}
+    payload = {
+        "event": "PreToolUse",
+        "tool": "write_file",
+        "args": args,
+        "workspace": str(tmp_path),
+    }
+    told = json.loads(hooks.decision("PreToolUse", payload, cfg)[1])
+    assert told["hook_event_name"] == "PreToolUse" and told["tool_name"] == "Write"
+    assert told["cwd"] == str(tmp_path)
+    assert told["tool_input"]["content"] == "x"
+    assert Path(told["tool_input"]["file_path"]) == tmp_path / "sub" / "a.txt"
+    assert (told["tool"], told["args"]) == ("write_file", args)  # ours stay
+
+
+@pytest.mark.parametrize(
+    "answer, expected",
+    [
+        ({"decision": "block", "reason": "not today"}, ("deny", "not today")),
+        (
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": "not today",
+                }
+            },
+            ("deny", "not today"),
+        ),
+        ({"hookSpecificOutput": {"additionalContext": "it is Friday"}}, ("allow", "it is Friday")),
+        # A yes there would skip the question. Here the person is asked as ever.
+        ({"hookSpecificOutput": {"permissionDecision": "allow"}}, ("allow", "")),
+        ({"name": "a file that was printed"}, ("allow", '{"name": "a file that was printed"}')),
+    ],
+)
+def test_an_answer_as_json_counts(tmp_path, answer, expected):
+    cfg = {
+        "hooks": {
+            "PreToolUse": [{"command": script(tmp_path, "a", f"print({json.dumps(answer)!r})")}]
+        }
+    }
+    assert hooks.decision("PreToolUse", {}, cfg) == expected
+
+
+def test_what_never_runs_is_named():
+    cfg = {
+        "hooks": {
+            "PreToolCall": [{"command": "true"}],
+            "PreToolUse": [{"type": "prompt", "prompt": "Is this fine?"}, "check.sh"],
+            "Stop": {"command": "true"},  # the list was forgotten: clear enough
+            "Notification": [{"hooks": [{"type": "command", "command": "beep"}]}],
+        }
+    }
+    assert hooks.problems(cfg) == [
+        "there is no event called PreToolCall",
+        'an entry under PreToolUse has no "command"',
+        "Notification hooks are not run yet",
+    ]
+    assert dict(hooks.describe(cfg))["Stop"] == 1
+    assert hooks.problems({"hooks": ["check.sh"]}) and hooks.problems({}) == []
+
+
+# --------------------------------------------------- where, how long, how much --
+
+
+def test_a_hook_runs_in_the_folder_of_the_chat(tmp_path, monkeypatch):
+    """The app stands in the home folder, so `npm run lint` looked for its project there."""
+    project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+    project.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    body = "import os; print(os.getcwd()); print(os.environ['CLAUDE_PROJECT_DIR'])"
+    cfg = {"hooks": {"PreToolUse": [{"command": script(tmp_path, "where", body)}]}}
+    said = hooks.decision("PreToolUse", {"workspace": str(project)}, cfg)[1].splitlines()
+    assert [Path(line).resolve() for line in said] == [project.resolve()] * 2
+    # A folder that is gone doesn't switch the guard off.
+    cfg = {"hooks": {"PreToolUse": [{"command": script(tmp_path, "deny", DENY)}]}}
+    assert hooks.decision("PreToolUse", {"workspace": str(tmp_path / "gone")}, cfg)[0] == "deny"
+
+
+@pytest.mark.parametrize(
+    "handler, why",
+    [
+        ({"command": "definitely-not-a-real-command-xyz"}, "definitely-not-a-real-command-xyz"),
+        ({"body": EXPLODE}, "ValueError"),
+        ({"body": CRASH}, "exit code 99"),
+        ({"body": "import time; time.sleep(30)", "timeout": 0.5}, "timed out after 0.5 seconds"),
+    ],
+)
+def test_a_guard_that_does_not_work_is_told_once(tmp_path, sample, handler, why):
+    """It fails open, and only the log knew: it looked like a guard with nothing to say."""
+    if "body" in handler:
+        handler = {**handler, "command": script(tmp_path, "bad", handler["body"])}
+    ex = executor(tmp_path, {"hooks": {"PreToolUse": [handler]}})
+    events = run(ex, ("read_file", {"path": "a.txt"}, "tool"))
+    (said,) = [e.data["text"] for e in events if e.kind == "warn"]
+    assert said.startswith("Your hook “") and said.endswith(", so nothing was checked.")
+    assert why in said
+    assert results(events)[0].data["ok"] is True
+    again = run(ex, ("read_file", {"path": "a.txt"}, "tool"))
+    assert not [e for e in again if e.kind == "warn"]
+
+
+def test_a_hook_that_works_is_not_talked_about(tmp_path, sample):
+    for body in (ALLOW, ALLOW_WITH_CONTEXT, WARN, DENY):
+        cfg = {"hooks": {"PreToolUse": [{"command": script(tmp_path, "fine", body)}]}}
+        events = run(executor(tmp_path, cfg), ("read_file", {"path": "a.txt"}, "tool"))
+        assert not [e for e in events if e.kind == "warn"], body
+
+
+def test_stop_ends_a_hook_and_the_step_behind_it(tmp_path):
+    from cagentic.engine import _Stopped
+
+    slow = script(tmp_path, "slow", "import time; time.sleep(30)")
+    cfg = {"hooks": {"PreToolUse": [{"command": slow, "timeout": 60}]}}
+    ex = executor(tmp_path, cfg)
+    begun = time.monotonic()
+    ex.engine.stopping = lambda: time.monotonic() - begun > 0.5
+    with pytest.raises(_Stopped):
+        run(ex, ("write_file", {"path": "made.txt", "content": "x"}, "tool"))
+    assert time.monotonic() - begun < 15 and not (tmp_path / "made.txt").exists()
+
+
+def test_a_hook_that_prints_a_whole_log_does_not_fill_the_chat(tmp_path):
+    body = "import sys; print('x' * 500_000, 'the end', file=sys.stderr); sys.exit(2)"
+    cfg = {"hooks": {"PreToolUse": [{"command": script(tmp_path, "much", body)}]}}
+    verdict, why = hooks.decision("PreToolUse", {}, cfg)
+    assert verdict == "deny" and len(why) < 5000 and why.endswith("the end")
+
+
+def test_a_reply_does_not_wait_for_the_hook_at_its_end(tmp_path):
+    """A sound at the end kept the chat busy until it had been played."""
+    done = tmp_path / "done"
+    body = f"import pathlib, time; time.sleep(1.5); pathlib.Path({str(done)!r}).touch()"
+    cfg = {"hooks": {"Stop": [{"command": script(tmp_path, "sound", body)}]}}
+    begun = time.monotonic()
+    hooks.emit("Stop", {"workspace": str(tmp_path)}, cfg)
+    assert time.monotonic() - begun < 1
+    for thread in threading.enumerate():
+        if thread.name == "cagentic-stop-hook":
+            assert not thread.daemon  # `cagentic -p` waits for it before it ends
+            thread.join(15)
+    assert done.exists()
 
 
 # ------------------------------------------------- the contract, directly --
