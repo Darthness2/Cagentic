@@ -745,7 +745,7 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     monkeypatch.setattr(
         hardware, "detect", lambda refresh=False: hardware.Hardware(32 * 1024**3, "Card", 8 << 30)
     )
-    monkeypatch.setattr(engine, "install", lambda: here.update(program=True))
+    monkeypatch.setattr(engine, "install", lambda _wanted: here.update(program=True))
     monkeypatch.setattr(engine, "ensure", lambda: True)
     monkeypatch.setattr(engine, "rows", lambda: list(shown))
     monkeypatch.setattr(engine, "look", lambda _patience: Answer(1, list(shown), None))
