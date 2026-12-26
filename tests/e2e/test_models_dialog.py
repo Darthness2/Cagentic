@@ -42,6 +42,11 @@ USE = "/api/model"
 CATALOG = "/api/models/catalog"
 
 
+def chosen(dialog: Any) -> list[str]:
+    """The models that were asked for, whichever chat they are for."""
+    return [asked["model"] for path, asked in dialog.asked if path == USE]
+
+
 class _Client:
     """The chat's model. Nothing here chats; the page only needs one to be selected."""
 
@@ -541,7 +546,7 @@ def test_the_best_model_for_this_computer_is_shown_when_it_is_here_already(dialo
     assert "lead" not in cards.last.get_attribute("class")
     dialog.says[USE] = lambda asked: {"model": asked["model"], "models": ["qwen3:8b"]}
     cards.first.get_by_role("button", name="Use Qwen3 8B").click()
-    dialog.until(lambda: (USE, {"model": "qwen3:8b"}) in dialog.asked, "it was chosen")
+    dialog.until(lambda: "qwen3:8b" in chosen(dialog), "it was chosen")
 
 
 def test_a_best_model_that_is_deleted_is_a_suggestion_again(dialog: Dialog) -> None:
@@ -1182,7 +1187,7 @@ def test_the_same_model_written_another_way_is_recognised(dialog: Dialog) -> Non
     dialog.says["/api/model"] = lambda asked: {"model": asked["model"]}
     row.nth(0).get_by_role("button", name="Use").click()
     dialog.wait_for_request("/api/model")
-    assert ("/api/model", {"model": here}) in dialog.asked
+    assert here in chosen(dialog)
 
 
 # -- pressing a button ----------------------------------------------------------------
