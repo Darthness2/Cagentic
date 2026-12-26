@@ -207,6 +207,17 @@ def test_a_text_box_in_a_word_file_is_read_once(tmp_path):
     assert documents.extract_text(note) == "One\ttwo\nthree\nBeside\nIn the box"
 
 
+def test_what_was_moved_with_tracked_changes_is_read_where_it_is_now(tmp_path):
+    run = "<w:r><w:t>{}</w:t></w:r>".format
+    letter = _word(
+        tmp_path / "letter.docx",
+        f"<w:p><w:moveFrom>{run('Kind regards')}</w:moveFrom></w:p>{_p('Dear Ann')}"
+        f"<w:p><w:del><w:r><w:delText>Bye</w:delText></w:r></w:del>{run('See you. ')}"
+        f"<w:moveTo>{run('Kind regards')}</w:moveTo></w:p>",
+    )
+    assert documents.extract_text(letter).strip() == "Dear Ann\nSee you. Kind regards"
+
+
 def test_a_table_on_a_slide_and_in_a_libreoffice_text_is_one_line_for_each_row(tmp_path):
     def row(*cells: str) -> str:
         texts = "".join(f"<a:tc><a:p><a:t>{c}</a:t></a:p></a:tc>" for c in cells)

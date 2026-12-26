@@ -279,7 +279,8 @@ _MARKS = {"tab": "\t", "br": "\n", "cr": "\n", "noBreakHyphen": "-"}
 
 def _office_text(p: ET.Element) -> str:
     """The text of a Word or PowerPoint paragraph. Paragraphs inside it (a text box) come on their
-    own, and what is set for it isn't text: a tab stop is called like a tab."""
+    own, and what is set for it isn't text: a tab stop is called like a tab. Nor is what somebody
+    moved away with tracked changes on: Word keeps it in its old place as well."""
     out = ""
     for child in p:
         name = _local(child.tag)
@@ -287,7 +288,7 @@ def _office_text(p: ET.Element) -> str:
             out += child.text or ""
         elif name in _MARKS:
             out += _MARKS[name]
-        elif name not in ("p", "pPr", "rPr", "Fallback"):
+        elif name not in ("p", "pPr", "rPr", "Fallback", "moveFrom"):
             out += _office_text(child)
     return out
 
