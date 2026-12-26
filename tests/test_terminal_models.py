@@ -841,6 +841,62 @@ def test_the_first_question_takes_words_too(ollama, hub, registry, answers) -> N
     assert asked == [("Number or name to download", "")] * 2
 
 
+def test_a_size_that_there_is_not_leads_to_those_there_are(
+    chat, hub, ollama, registry, answers, monkeypatch
+) -> None:
+    """`/pull qwen3:8`, one letter short, offered qwen3.8:27b and Hugging Face's
+    "qwen-38-27b-surgery-patient". And "qwen3 comes in 8 sizes" didn't say which."""
+    monkeypatch.setattr(model_hub, "find", lambda *_a, **_kw: {"results": []})
+    registry.steps.insert(0, NO_SUCH)
+    answers("4")
+    said, _ = chat("/pull qwen3:8", model="llama3.2:3b")
+    assert "There is no qwen3:8 to download." in said
+    assert "Ollama's library 1 qwen3:0.6b about 523 MB 2 qwen3:1.7b" in said
+    assert ollama.models[-1]["name"] == "qwen3:8b"
+
+    answers("n", "n")
+    hub["unsloth/Qwen3-8B-GGUF"] = repository("unsloth/Qwen3-8B-GGUF", ("Q2_K", 3), ("Q4_K_M", 5))
+    said, _ = chat("/pull gemma4", f"/pull {HUB}")
+    assert "gemma4 comes as e2b, e4b, 12b, 26b, 31b, and 26b suits this computer best" in said
+    assert "Qwen3-8B comes as Q2_K, Q4_K_M, and Q4_K_M suits this computer best" in said
+    ollama.models.append(tag("gemma4:26b"))
+    said, _ = chat("/pull gemma4")
+    assert "and 26b suits this computer best · gemma4:26b is" in said  # and nothing was asked
+
+
+def test_a_suggested_download_is_not_missing(ollama, hub, registry, answers, capsys) -> None:
+    """ "! qwen3.5:4b isn't installed." was the answer to picking it from what can be downloaded."""
+    answers("1")
+    model_choice.prepare({}, ask=True)
+    assert "isn't installed" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("word", ["quit", "Exit", "q", "/quit"])
+def test_the_first_question_can_be_left(ollama, hub, registry, answers, monkeypatch, word) -> None:
+    """ "quit" was looked up: "There is no quit to download", and then a list with
+    "plan-quit-smoking" from Hugging Face."""
+    monkeypatch.setattr(model_hub, "find", lambda *_a, **_kw: found("a/plan-quit-smoking-GGUF"))
+    for models in ([], [tag("qwen3:8b"), tag("llama3.2:3b")]):
+        ollama.models = models
+        answers(word)
+        with pytest.raises(KeyboardInterrupt):
+            model_choice.prepare({}, ask=True)
+
+
+def test_a_question_before_the_chat_names_none_of_its_commands(ollama, answers, capsys) -> None:
+    """ "/models shows what there is", where typing that is an answer to the question: it was
+    looked up as a model, too."""
+    embeds = tag(EMBED, capabilities=["embedding"])
+    ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b"), embeds]
+    answers("9", EMBED, "/models", "1")
+    assert model_choice.prepare({}, ask=True) == ("qwen3:8b", True)
+    said = " ".join(capsys.readouterr().out.split())
+    assert "There is no number 9 in the list: it has 2." in said
+    assert "/models shows" not in said
+    assert "/models isn't installed" not in said
+    assert "/models is a command, not a model" in said
+
+
 def test_pull_without_ollama_says_what_to_do(chat, hub, ollama, registry, answers) -> None:
     """It waited for one to appear, for ever, on a computer that has none."""
     ollama.down = OllamaUnreachableError("no")
