@@ -678,7 +678,7 @@ class Engine:
         a few seconds, before a load that takes longer.
         """
         idle = False
-        while self._process is process and not self._over:
+        while self._process is process and process.poll() is None and not self._over:
             began = time.monotonic()
             time.sleep(self.REST)
             before, idle = idle, not self._needed()
@@ -699,6 +699,8 @@ class Engine:
         """Is anything in memory or under way, whoever asked for it? Yes where it doesn't say."""
         try:
             rows = self.rows()
+            if not rows:  # as while it is too busy to answer; asked outright, that is an error
+                rows = [simplify(m) for m in _records(self._run("models", "list"))]
         except MagnitudeError:
             return True
         under_way = (*_RESIDENT, "downloading", "removing")

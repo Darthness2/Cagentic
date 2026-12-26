@@ -1103,6 +1103,9 @@ def served(cli, monkeypatch):
     monkeypatch.setattr(magnitude.Engine, "REST", 0.05)
     yield copies
     magnitude.engine._over = True
+    for thread in threading.enumerate():
+        if thread.name == "cagentic-magnitude":  # or it goes on with what the next test puts there
+            thread.join(5)
 
 
 def test_the_magnitude_we_started_ends_once_nothing_needs_it(cli, served):
@@ -1127,6 +1130,21 @@ def test_the_magnitude_we_started_ends_once_nothing_needs_it(cli, served):
     assert served[0].ended and len(served) == 1
     assert [m["id"] for m in magnitude.engine.known_models()] == [MODEL]  # still offered
     assert magnitude.engine.ensure() and len(served) == 2 and not served[1].ended
+
+
+def test_a_magnitude_that_is_too_busy_to_answer_is_not_taken_for_an_idle_one(
+    cli, served, monkeypatch
+):
+    # Its list is empty here for as long as it says nothing, as with a big model on its way in: two
+    # such moments would have ended it in the middle of an answer.
+    cli.models = [record({"_tag": "Installed", "residencyState": {"_tag": "Ready"}})]
+    assert magnitude.engine.ensure()
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    time.sleep(0.4)
+    assert magnitude.engine.rows() == [] and not served[0].ended
+    cli.error = "Magnitude can't be reached"
+    time.sleep(0.4)
+    assert not served[0].ended
 
 
 def test_a_message_in_the_moment_it_ends_starts_it_again(cli, served, monkeypatch):
