@@ -7129,7 +7129,7 @@ function tnPaintStatus(){
     (row.reload?' Your next message loads it again, with the settings you have now.':'');
   const text=st.kind==='none'?'No model is chosen yet.'
     :isBig(spec)?'Magnitude runs this one and manages its memory itself, so the context length and most of Memory and speed don\u2019t apply to it.'
-    :st.kind==='cloud'?(atHome(spec)?'This one runs at '+providerName(spec)+', which has settings of its own.':'This is a cloud model.')+' Only temperature, steps and how the chat is shortened affect it.'
+    :st.kind==='cloud'?(atHome(spec)?'This one runs at '+providerName(spec)+', which has settings of its own.':'This is a cloud model.')+' Only thinking, steps, how the chat is shortened and, if it takes one, temperature affect it.'
     :appGone()?'Cagentic isn\u2019t responding, so how it is loaded isn\u2019t known.'
     :!mem.known?(mem.ollama==='slow'?'Ollama isn\u2019t answering right now, so how it is loaded isn\u2019t known.':'Checking how it is loaded\u2026')
     :st.kind==='loaded'?loaded()
