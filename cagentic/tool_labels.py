@@ -113,8 +113,8 @@ _LABELS: dict[str, tuple[str, str]] = {
     "teammate_list": ("Looked at the team", "Looked at the team {n} times"),
     "send_message": ("Wrote to a teammate", "Wrote to teammates {n} times"),
     "inbox": ("Read a teammate\u2019s mail", "Read teammates\u2019 mail {n} times"),
-    "coordinator_tick": ("Let the team work", "Let the team work {n} times"),
-    "coordinator_run": ("Let the team work", "Let the team work {n} times"),
+    "coordinator_tick": ("Had the team work", "Had the team work {n} times"),
+    "coordinator_run": ("Had the team work", "Had the team work {n} times"),
     # -- goals, calendar, email, inbox -------------------------------------
     "goal_create": ("Added a goal", "Added {n} goals"),
     "goal_list": ("Listed goals", "Listed goals {n} times"),

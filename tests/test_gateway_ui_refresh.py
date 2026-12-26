@@ -100,7 +100,7 @@ def test_new_chat_is_serialized_and_stops_nothing() -> None:
     assert "creatingChat: false" in _JS
     assert "if(!state.bootReady||state.creatingChat) return" in _JS
     # It ended the reply in the chat that was open, and waited for that.
-    for opens in ("newChat()", "loadChat(id)", "deleteChat(id)", "setCurrent(cur)"):
+    for opens in ("newChat()", "loadChat(id", "deleteChat(id)", "setCurrent(cur)"):
         body = _JS[_JS.index(f"function {opens}") :]
         assert "abort" not in body[: body.index("\n}\n")]
 

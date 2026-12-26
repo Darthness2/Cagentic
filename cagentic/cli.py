@@ -1310,11 +1310,14 @@ def repl(
             try:
                 line = prompt.ask(ui.prompt_prefix(), default=carried).strip()
                 interrupted_at = 0.0
-            except EOFError as end:
+            except Closed:
+                print()
+                return 0
+            except EOFError:
                 # Ctrl-D is "end of input" and means it. Only Ctrl-C, which is
                 # far easier to hit by accident, has to be confirmed.
                 print()
-                if isinstance(end, Closed) or _may_leave():
+                if _may_leave():
                     return 0
                 continue
             except KeyboardInterrupt:
