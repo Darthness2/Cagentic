@@ -3234,9 +3234,10 @@ def pulls(gateway, installed, monkeypatch):
 
 def test_the_question_before_quitting_names_what_would_be_lost(gateway, monkeypatch):
     def warning(*running, big=()):
+        # The label is what the page or the terminal called it as the download began.
         rows = [
-            {"label": label, "state": "running", "completed": done * MB, "total": total * MB}
-            for label, done, total in (*running, *big)
+            {"model": m, "label": "?", "state": "running", "completed": n * MB, "total": of * MB}
+            for m, n, of in (*running, *big)
         ]
         monkeypatch.setattr(gateway.pulls, "unfinished", lambda: rows[: len(running)])
         monkeypatch.setattr(gateway.big_pulls, "unfinished", lambda: rows[len(running) :])
@@ -3244,11 +3245,11 @@ def test_the_question_before_quitting_names_what_would_be_lost(gateway, monkeypa
 
     assert warning() == ""
     deleted = "If you quit now, what has arrived is deleted."
-    assert warning(("Qwen3 8B", 15500, 36000)) == (
+    assert warning(("hf.co/unsloth/Qwen3-8B-GGUF:Q4_K_M", 15500, 36000)) == (
         f"Qwen3 8B is still downloading: 43%, 15.5 GB of 36 GB. {deleted}"
     )
     again = "If you quit now, it has to be started again."
-    assert warning(("Qwen3 8B", 0, 0)) == f"Qwen3 8B is still downloading. {again}"
+    assert warning(("qwen3:8b", 0, 0)) == f"Qwen3 8B is still downloading. {again}"
     assert warning(("A", 1, 2), ("B", 0, 0), big=[("C", 999, 1000)]) == (
         f"3 models are still downloading: A (50%), B (0%) and C (99%). {deleted}"
     )

@@ -817,7 +817,8 @@ def test_a_model_that_couldnt_be_loaded_comes_with_the_step_that_helps(
 
     pg.click("#modelSwitch")
     row = pg.locator("#mmList .mm-row", has=pg.locator(".mm-item.active"))
-    expect(row.locator(".mem-detail")).to_have_text(str(error))
+    said = str(error).replace(f'"{QWEN}"', "Qwen3 0.6B")  # by the name it has everywhere
+    expect(row.locator(".mem-detail")).to_have_text(said)
     button = row.locator("[data-mem]")
     if help_with_it:
         expect(button).to_have_text(help_with_it)
@@ -1314,6 +1315,37 @@ def test_ready_is_said_after_a_long_wait_and_not_over_what_you_write(gw, pg) -> 
     pg.fill("#input", "")
     pg.evaluate(LOADS, [QWEN, 90])
     expect(notice).to_contain_text("is ready")
+
+
+def test_the_header_does_not_ask_for_a_model_before_it_knows_of_one(gw, pg) -> None:
+    """With a model chosen it said "Choose a model" for as long as the page took to start."""
+    pg.add_init_script("""window._names = [];
+      new MutationObserver(() => { const n = document.querySelector('#msName');
+        if (n && _names[_names.length - 1] !== n.textContent) _names.push(n.textContent); })
+        .observe(document, {childList: true, subtree: true, characterData: true});""")
+    slowly(pg, "**/api/boot*", 0.6)
+    pg.reload()
+    expect(pg.locator("#msName")).to_contain_text("Qwen")
+    assert "Choose a model" not in pg.evaluate("_names")
+
+
+def test_a_model_is_loaded_under_each_of_its_names(gw, pg) -> None:
+    """Ollama has "gemma4" and "gemma4:12b" in memory once, under one name. The other one "isn't in
+    memory yet" and had a Load button, while it was writing the answer."""
+    row = {"name": "twin:1b", "also": [QWEN.replace("ollama:", "")], "state": "loaded", "size": 6e9}
+    # Answered to the page itself, which asks again whenever it likes, as it does when the menu opens.
+    said = {**pg.evaluate("api('/api/models/loaded')"), "ollama": "running", "available": True}
+    pg.route(
+        "**/api/models/loaded", lambda r: r.fulfill(json={**said, "models": [row], "total": 6e9})
+    )
+    pg.click("#modelSwitch")
+    ours = pg.locator(f'#mmList [data-mem="{QWEN}"]')
+    expect(ours).to_have_text("Unload")
+    look = "s => [modelState(s).kind, memOthers(s).length, memOthers('third:1b').length]"
+    assert pg.evaluate(look, QWEN) == pg.evaluate(look, "twin:1b") == ["loaded", 0, 1]
+    pg.route("**/api/models/unload", lambda route: None)  # no answer yet
+    ours.click()
+    expect(ours).to_have_text("Unloading")
 
 
 COVERED = """() => {

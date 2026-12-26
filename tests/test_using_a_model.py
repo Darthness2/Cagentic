@@ -425,12 +425,13 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
 _STATE = r"""
 const state={settings:{model:'gemma3:12b',models:[]},connection:'online'};
 const mm={catalog:{groups:[{models:MODELS}]}}, wait={phase:'',spec:'',since:0};
-const mem={known:true,available:OLLAMA,big:false,rows:new Map(ROWS),since:new Map()};
+const mem={known:true,available:OLLAMA,big:false,rows:new Map(ROWS),also:new Map(),since:new Map()};
 mb.pulls=PULLS; mb.settling=new Set();
 """
 _STATES = (
     *_NAMING,
     "fmtSeconds",
+    "memKey",
     "memRow",
     "memSince",
     "loadSince",
@@ -496,7 +497,7 @@ _CHOOSE = r"""
 const asked=[], said=[], input={value:TYPED,focus(){}};
 const state={settings:{model:'gemma3:12b',models:[]},bootReady:true,busy:BUSY};
 const mm={catalog:null,changes:0,switching:false,wish:'',chosenAt:0}, wait={phase:'',spec:'',since:0};
-const mem={known:true,available:true,big:false,rows:new Map(ROWS),since:new Map()};
+const mem={known:true,available:true,big:false,rows:new Map(ROWS),also:new Map(),since:new Map()};
 let _warmed='';
 const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model,after_reply:LATER}; };
 const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
@@ -733,7 +734,7 @@ def _ending(
     setup = (
         f"const state={{settings:{{models:[],model:{json.dumps(model)},"
         f"providers:{{openai:{{at_home:{json.dumps(at_home)}}}}}}}}}, mm={{catalog:null}},"
-        f"mem={{available:true,rows:new Map()}}, _ctxUsage={{adjustable:{json.dumps(longer)}}};"
+        f"mem={{available:true,rows:new Map(),also:new Map()}}, _ctxUsage={{adjustable:{json.dumps(longer)}}};"
         f"{json.dumps(others)}.forEach(name=>mem.rows.set(name,{{name,state:'loaded'}}));"
         "function modelState(){ return {kind:'idle'}; } function getOllama(){}"
         f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)}}};"
@@ -743,7 +744,9 @@ def _ending(
         *_NAMING,
         "SAID_BY_BUTTON",
         "endingText",
+        "namedAsHere",
         "isBig",
+        "memKey",
         "memOthers",
         "providerOf",
         "providerName",

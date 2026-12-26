@@ -2096,3 +2096,26 @@ def test_start_ollama_is_offered_only_where_it_can_be_started(
         with page.expect_popup() as opened:
             strip.locator("button:visible").click()
         assert "at https://ollama.com/download" in opened.value.inner_text("body")
+
+
+def test_a_model_under_two_names_takes_its_room_once(dialog: Dialog) -> None:
+    """ "gemma4" and "gemma4:12b" are one file. The list counted it twice, and the question before
+    deleting one of them promised its 7 GB, which stay for the other."""
+    both = [
+        model("gemma4:latest", 7 * GB, also=["gemma4:12b"]),
+        model("gemma4:12b", 7 * GB, also=["gemma4:latest"]),
+    ]
+    dialog.says[INSTALLED]["models"] = [*both, model("llama3.2:3b", 2 * GB)]
+    dialog.open("Installed")
+    page = dialog.page
+    expect = sync_api.expect
+    expect(page.locator(".mb-installed-summary span").first).to_contain_text("3 models · 9 GB")
+    page.evaluate("mbDelete('gemma4:12b')")
+    asks = page.locator("#confirmModal")
+    expect(asks).to_contain_text(
+        "This frees no space: Gemma 4 is the same file under another name."
+    )
+    expect(asks).not_to_contain_text("download it again")
+    page.click("#confirmCancel")
+    page.evaluate("mbDelete('llama3.2:3b')")
+    expect(asks).to_contain_text("This frees 2 GB. You can download it again later.")

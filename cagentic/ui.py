@@ -964,11 +964,11 @@ def error(msg: str) -> None:
 # command here: nobody finds "Settings > Tuning" in a terminal.
 _TUNING, _MODELS = " in Settings > Tuning", " in Settings > Models"
 _HERE: list[tuple[str, str]] = [
-    (_TUNING + r" \(in the terminal: ", " ("),
-    ("ower the context length" + _TUNING, "ower the context length (/set ollama.num_ctx 8192)"),
+    ("ower the context length" + _TUNING, "ower the context length (/set ollama.num_ctx 16384)"),
     ("Unload other models(?=,)", "Unload other models (/unload)"),
     ("Turn thinking off(?=, or raise)", "Turn thinking off (/set ollama.think false)"),
     ("raise the context length," + _TUNING, "raise the context length (/set ollama.num_ctx 65536)"),
+    ("Set “Longest reply”" + _TUNING, "Set one: /set ollama.num_predict 4096"),
     ("raise the longest reply," + _TUNING, "raise the longest reply (/set ollama.num_predict -1)"),
     ('"Give up after"' + _TUNING, "the time limit (/set ollama.read_timeout 7200)"),
     ("the limit" + _TUNING, "the limit (/set context.max_steps 1000)"),
@@ -979,7 +979,11 @@ _HERE: list[tuple[str, str]] = [
         r"\1: /set providers.openai.base_url",
     ),
     ("the address" + _MODELS, "the address: /host"),
-    ("Download it under Models, or in a terminal with: ollama pull", "Download it with: /pull"),
+    # An Ollama name is short enough to type, so it stands there.
+    (
+        '"([^" /]+)" isn\'t installed. Download it under Models, or pick another one',
+        r""""\1" isn't installed. /pull \1 downloads it, /model picks another""",
+    ),
     ("Download it under Models, or pick another one", "/pull downloads it, /model picks another"),
     ("Open its page under Models and pick a size from the list", "Try another size of it"),
     ("Another Cagentic, such as one in a terminal,", "The app, or another terminal,"),

@@ -353,7 +353,8 @@ class MagnitudeClient(OpenAIClient):
                     continue
                 raise OllamaUnreachableError(_why_not()) from exc
             except requests.RequestException as exc:
-                raise OpenAIError(f"Magnitude didn't answer: {exc}") from exc
+                _log.warning("Magnitude didn't answer", exc_info=True)
+                raise OpenAIError("Magnitude didn't answer. Try again.") from exc
             if r.ok:
                 self._learn()  # each time, as its window can be another one than a message ago
                 return r

@@ -81,6 +81,7 @@ from .ollama_client import (
     OllamaUnreachableError,
     can_chat,
     known_facts,
+    names_of,
     sees_pictures,
 )
 from .project_scope import command_summaries
@@ -2037,14 +2038,14 @@ class Gateway:
         with self._actors_lock:
             others = [a["model_spec"] for a in self._actors.values() if a["lock"].locked()]
         others += [errand.model for errand in list(self._errands) if not errand.ended]
-        return self._model_id(spec) in [self._model_id(m) for m in (writing, *others) if m]
+        return any(self._model_id(m) in self._ids(spec) for m in (writing, *others) if m)
 
     def _in_use(self, spec: str) -> bool:
         """At work, or learning from the reply it has just written? Then it isn't freed yet."""
         if self._at_work(spec):
             return True
         learning = _learn.passes.using()
-        return learning is not None and self._model_id(_spec_for(*learning)) == self._model_id(spec)
+        return learning is not None and self._model_id(_spec_for(*learning)) in self._ids(spec)
 
     def _stop_learning(self) -> None:
         """What a model learns from a chat never keeps anybody waiting for the model."""
@@ -3321,9 +3322,8 @@ class Gateway:
     def _ask_what_runs(self) -> None:
         """Ask Ollama whether it can run what is here, as far as nobody has asked it before. From
         then on `on_this_computer` knows, and with it every list."""
-        client = _build_client(self.config, "ollama")
-        for m in _on_this_computer(self.config, hurry=True).ollama:
-            ollama_support.listed_problem(client, m)
+        here = _on_this_computer(self.config, hurry=True).ollama
+        ollama_support.known_problems(_build_client(self.config, "ollama"), here, ask=True)
 
     def _listed_models(self, found: OnThisComputer) -> list[dict]:
         """The models of both engines, each with what any list says about it."""
@@ -3337,8 +3337,10 @@ class Gateway:
             )
 
         models = [
-            {**m, "can_chat": can_chat(m), **fits(m["size"], m["title"])} for m in found.magnitude
+            {**m, "also": [], "can_chat": can_chat(m), **fits(m["size"], m["title"])}
+            for m in found.magnitude
         ]
+        host = self._ollama_client().host
         for m in found.ollama:
             raw_details = m.get("details")
             details: dict = raw_details if isinstance(raw_details, dict) else {}
@@ -3349,6 +3351,8 @@ class Gateway:
             models.append(
                 {
                     "name": name,
+                    # Its file's other names here: it takes up its room once, for all of them.
+                    "also": [other for other in names_of(host, name) if other != name],
                     "size": size,
                     "modified": m.get("modified_at") or "",
                     "family": family,
@@ -3637,16 +3641,16 @@ class Gateway:
         else:
             lost = "If you quit now, what has arrived is deleted."
         if len(rows) > 1:
-            names = [f"{p['label']} ({_percent(p)}%)" for p in rows[:3]]
+            names = [f"{self._called(p['model'])} ({_percent(p)}%)" for p in rows[:3]]
             if len(rows) > 3:
                 names.append(f"{len(rows) - 3} more")
             listed = f"{', '.join(names[:-1])} and {names[-1]}"
             return f"{len(rows)} models are still downloading: {listed}. {lost}"
-        row = rows[0]
+        row, name = rows[0], self._called(rows[0]["model"])
         if not row["completed"]:
-            return f"{row['label']} is still downloading. {lost}"
+            return f"{name} is still downloading. {lost}"
         so_far = f"{fmt_bytes(row['completed'])} of {fmt_bytes(row['total'])}"
-        return f"{row['label']} is still downloading: {_percent(row)}%, {so_far}. {lost}"
+        return f"{name} is still downloading: {_percent(row)}%, {so_far}. {lost}"
 
     def cancel_pull(self, model: str) -> dict:
         (self.big_pulls if local_models.is_big(model) else self.pulls).cancel(model)
@@ -3844,6 +3848,13 @@ class Gateway:
         provider, name = _parse_model((spec or "").strip())
         return model_memory.model_key(name) if provider == "ollama" else f"{provider}:{name}"
 
+    def _ids(self, spec: str) -> set[str]:
+        """The keys of every name of the model *spec*, which Ollama has in memory once for all."""
+        provider, name = _parse_model((spec or "").strip())
+        if provider != "ollama":
+            return {self._model_id(spec)}
+        return {*map(self._model_id, names_of(self._ollama_client().host, name))}
+
     def _delete_model(
         self, spec: str, remove: Callable[[], None], then: str = ""
     ) -> tuple[dict, int]:
@@ -3911,9 +3922,10 @@ class Gateway:
         if self._model_id(named) in able:
             return able[self._model_id(named)]["name"]
         inside = [
-            self._model_id(row["name"])
+            self._model_id(name)
             for row in (self.memory_status()["models"] if len(able) > 1 else [])
             if row["state"] == "loaded"
+            for name in (row["name"], *row["also"])
         ]
         able = {key: able[key] for key in inside if key in able} or able
         if len(able) > 1:
@@ -5582,7 +5594,9 @@ class Gateway:
         status = {} if big else self.model_memory.status()
         rows = self.big_memory.rows() if big else status["models"]
         key = self._model_id(spec)
-        row = next((r for r in rows if self._model_id(r["name"]) == key), {})
+        row = next(
+            (r for r in rows if key in map(self._model_id, (r["name"], *r.get("also", ())))), {}
+        )
         if big or status["ollama"] != "slow":
             return row, True
         return row, False if self.model_memory.never_says() else None
