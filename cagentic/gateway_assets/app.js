@@ -6694,7 +6694,7 @@ function shellCall(name){ const a=IS_DESKTOP&&window.pywebview&&window.pywebview
 function stFillFolder(){
   const s=state.settings||{}, folder=s.workspace_folder||s.workspace||'', picks=!!shellCall('choose_workspace');
   $('#stWorkspace').textContent=folder;
-  $('#stWorkspaceCopy').hidden=!folder||picks;
+  $('#stWorkspaceCopy').hidden=!folder||picks; $('#stFolderElsewhere').hidden=picks;
   $('#stWorkspaceOpen').hidden=$('#stWorkspaceChange').hidden=!picks;
 }
 // ---- acting without asking ----

@@ -733,6 +733,7 @@ def test_the_folder_is_chosen_in_settings(gw, pg, tmp_path):
     pg.evaluate("openSettings('general')")
     assert pg.inner_text("#stWorkspace") == str(tmp_path / "work")
     assert pg.is_visible("#stWorkspaceCopy") and not pg.is_visible("#stWorkspaceChange")
+    assert pg.is_visible("#stFolderElsewhere")  # or nobody finds where it is changed
 
     other = tmp_path / "work" / "Letters"
     other.mkdir()
