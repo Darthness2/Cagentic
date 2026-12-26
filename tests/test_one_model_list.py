@@ -461,6 +461,9 @@ def test_bigger_models_are_suggested_beside_the_rest(gateway, engine, roomy):
     assert all(p["fit"] == "good" and p["fit_note"] and p["why"] for p in picks)
     # What the person gets and waits for.
     assert all("Larger than your graphics card" in p["why"] for p in big)
+    # "This is Mistral 5 Nano, as its makers call it on Hugging Face": who calls which one what?
+    told = {p["title"]: p["desc"] for p in big}
+    assert told["Mistral 5 Nano 95B"].startswith("Also called Mistral 5 Nano. ")
     # Its own suggestions win once it has some, without the ones that fit the card anyway.
     engine.suggested = [
         {"id": "hf:a/b/small.gguf", "name": "Small", "size": 2 * GB, "desc": ""},

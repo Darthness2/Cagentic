@@ -135,16 +135,17 @@ _BIG: tuple[dict[str, Any], ...] = (
         "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
         "name": "Mistral 5 Nano 95B",
         "size": 53_382_844_864,
-        "desc": "This is Mistral 5 Nano, as its makers call it on Hugging Face. It uses 7 of its "
-        "95 billion parameters for each word, which keeps it quick.",
+        # Its heading is what the file is called, like everywhere else.
+        "desc": "Also called Mistral 5 Nano. It uses 7 of its 95 billion parameters for each word, "
+        "which keeps it quick.",
     },
     {
         "id": "hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF/"
         "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
         "name": "Nemotron 3.5 Bolt 74B",
         "size": 22_018_326_528,
-        "desc": "NVIDIA trained it to be packed this small. It uses 9 of its 74 billion parameters "
-        "for each word, which keeps it quick.",
+        "desc": "NVIDIA trained it to stay good at this small size. It uses 9 of its 74 billion "
+        "parameters for each word, which keeps it quick.",
     },
     {
         "id": "hf:unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
