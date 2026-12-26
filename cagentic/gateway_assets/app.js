@@ -6099,7 +6099,8 @@ async function saveSetting(patch,refused){
     if(mine!==_stNewest){
       // Something else was changed meanwhile. This answer may be older than that change, and
       // filling the page from it put the control back; the last one to arrive settles it.
-      if(_stSaving) return true;
+      // What a service said is this one's alone, and its row waits for it.
+      if(_stSaving){ state.settings.providers=saved.providers; return true; }
       saved=await api('/api/settings');
     }
     adoptSettings(saved,since);
@@ -6252,13 +6253,13 @@ function stPromptCount(){
 }
 // What a provider's row says beside its name: only what is known about the key. "Connected, 7 models"
 // used to stand beside any made-up key without internet, from a list of names Cagentic knew.
-const ST_CLOUD={works:'Connected',listed:'Key not tried yet',refused:'Key refused',no_credit:'No credit',unreachable:'Can’t be reached',unsuitable:'Wrong address',unchecked:'Not checked yet'};
+const ST_CLOUD={works:'Connected',listed:'Key not tried yet',refused:'Key refused',no_credit:'No credit',unreachable:'Can’t be reached',unsuitable:'Wrong address',empty:'No models yet',unchecked:'Not checked yet'};
 const _stChecking=new Set();
 // An address somebody typed stays in its box until it is saved or Settings is opened again, and what
 // is wrong with it (by provider) stands under it. The look at Ollama every few seconds put the saved
 // one back as soon as the cursor was elsewhere: in the box for the key that belongs to it, which
 // then went to the old address.
-const _stTyped=new Set(), _stRefused=new Map();
+const _stTyped=new Set(), _stRefused=new Map(), _stSent=new Map(); // the last: what the save now running was given
 function stRenderProviders(){
   const info=(state.settings&&state.settings.providers)||{};
   const keep=(box,saved)=>{ if(box!==document.activeElement&&!_stTyped.has(box.id)) box.value=saved||''; };
@@ -6275,6 +6276,7 @@ function stRenderProviders(){
       label=_stChecking.has(name)?'Checking…':off?(/isn.t installed/.test(mem.problem)?'Not installed':far?'Can’t be reached':'Not running')
         :on?count:mem.available?'No models yet':mem.ollama==='starting'?'Starting…':mem.ollama==='slow'?'Not answering':'Checking…';
       if(label==='Checking…') on=false;
+      card.querySelector('.st-provider-kind').textContent=p.elsewhere?'On another computer':'On this computer';
       const host=$('#setOllamaHost'), says=refused||(off&&far&&!_stTyped.has(host.id)?(p.host||'').replace(/^https?:\/\//,'')+' doesn’t answer. Ollama has to run there, with “Expose Ollama to the network” turned on in its settings.':'');
       if(wrong.textContent!==says) wrong.textContent=says;
       refused?host.setAttribute('aria-invalid','true'):host.removeAttribute('aria-invalid');
@@ -6288,7 +6290,7 @@ function stRenderProviders(){
       const own=name==='openai'&&p.name&&p.name!=='OpenAI';  // LM Studio's address was "OpenAI, Connected"
       label=checking?'Checking…':!saved?'Not connected':[p.status==='refused'&&!p.has_key?'Needs a key':(ST_CLOUD[p.status]||ST_CLOUD.unchecked)+(own&&on?' to '+p.name:''),p.key_hint?'key ending '+p.key_hint:'',good?count:''].filter(Boolean).join(' · ');
       const key=card.querySelector('input[type="password"]'), base=name==='openai'?$('#setOpenaiBase'):null;
-      const at=(refused||p.problem_field==='address')&&base?base:key;
+      const at=(refused||p.problem_field==='address'||p.status==='empty')&&base?base:key;
       const says=checking?'':refused||p.problem||'';
       let again=card.querySelector('[data-act="check"]');
       if(!again){
@@ -6320,11 +6322,13 @@ async function stCheckProvider(name){
   const since=mm.changes;
   try{ adoptSettings(await api('/api/providers/check',{provider:name}),since); loadModelCatalog(); }
   catch(e){ stStatus(e.message||'Couldn’t check that. Try again.',true); }
-  _stChecking.delete(name); stRenderProviders();
+  if(!_stSent.has(name)) _stChecking.delete(name); // or a save that came later is still being asked
+  stRenderProviders();
 }
 function stCheckUnknown(){
   const info=(state.settings&&state.settings.providers)||{};
-  for(const name of ['openai','anthropic']) if(info[name]&&info[name].configured&&/^(unchecked|unreachable)$/.test(info[name].status)) stCheckProvider(name);
+  // A program of one's own is started and closed all day long: “Connected” was said of one that is off.
+  for(const name of ['openai','anthropic']) if(info[name]&&info[name].configured&&(info[name].at_home||/^(unchecked|unreachable|empty)$/.test(info[name].status))) stCheckProvider(name);
 }
 function stRenderToolGroups(){
   const groups=(state.settings&&state.settings.tool_groups)||[], names=groups.map(g=>g.name+(g.more?'-':'')).join(' ');
@@ -6591,26 +6595,35 @@ $('#stProviders').addEventListener('click',async e=>{
   // old address first, or the old key to the new one: to another company, either way.
   if(act==='save-base'&&key.value.trim()) patch.openai_api_key=key.value.trim();
   if(act==='save-key'&&base&&base.value.trim()!==(now().base_url||'')) patch.openai_base_url=base.value.trim();
-  const asks=act!=='remove-key', held=document.activeElement===btn, address=base||$('#setOllamaHost');
-  btn.disabled=true; _stRefused.delete(provider); if(asks){ _stChecking.add(provider); stRenderProviders(); }
-  const ok=await saveSetting(patch,text=>/^That address/.test(text)&&!!_stRefused.set(provider,text));
-  if(ok&&act!=='remove-key') _stTyped.delete(address.id);
+  const asks=act!=='remove-key', from=document.activeElement, address=provider==='ollama'?$('#setOllamaHost'):base;
+  // A service may take ten seconds to answer, and what is typed by then is newer than what was sent.
+  // The end of the save put the old address back into the middle of the new one, cleared the right key
+  // away with the wrong one, and sent the keyboard here from another row's box.
+  const sent=new Map([key,address].filter(Boolean).map(box=>[box,box.value])), same=box=>box.value===sent.get(box);
+  const before=_stSent.get(provider);
+  if(asks&&before&&_stChecking.has(provider)&&[...before].every(([box,value])=>box.value===value)) return; // it is on its way
+  _stSent.set(provider,sent);
+  btn.disabled=!asks; _stRefused.delete(provider); if(asks){ _stChecking.add(provider); stRenderProviders(); }
+  const ok=await saveSetting(patch,text=>/^That address/.test(text)&&(_stSent.get(provider)!==sent||!!_stRefused.set(provider,text)));
+  if(ok&&asks&&address&&same(address)) _stTyped.delete(address.id);
   // Whether anything answers there. It was "Saved", and "Not running" until the next look, up to 20 s later.
   if(ok&&act==='save-host') await memPoll();
-  btn.disabled=false; _stChecking.delete(provider);
+  btn.disabled=false;
+  if(_stSent.get(provider)!==sent) return;  // a newer one is on its way, and says how it ended
+  _stSent.delete(provider); _stChecking.delete(provider);
+  const elsewhere=![from,btn,document.body].includes(document.activeElement)||![...sent.keys()].every(same);
   // Clear the field either way: a key is never left sitting in the page.
-  if(key&&('openai_api_key' in patch||act==='save-key'||act==='remove-key')) key.value='';
-  if(ok&&base) base.value=now().base_url||'';  // as it was understood
-  else if(ok&&act==='save-host') address.value=now().host||'';
+  if(key&&same(key)&&('openai_api_key' in patch||act==='save-key'||act==='remove-key')) key.value='';
+  if(ok&&address&&same(address)&&(base||act==='save-host')) address.value=(base?now().base_url:now().host)||'';  // as it was understood
   stRenderProviders();
-  if(_stRefused.has(provider)){ address.focus(); return; }
+  if(_stRefused.has(provider)){ if(!elsewhere) address.focus(); return; }
   // A button that is switched off for a moment drops the keyboard, and the next Tab began at the top.
-  if(held&&document.activeElement===document.body) (btn.hidden?key:btn).focus();
+  if(from===btn&&document.activeElement===document.body) (btn.hidden?key:btn).focus();
   const works=now().models>0&&/^(works|listed)$/.test(now().status);
-  if(ok&&base&&asks&&now().configured&&!works){ stStatus(''); (now().problem_field==='address'?base:key).focus(); } // the line under it says what is wrong
+  if(ok&&base&&asks&&now().configured&&!works){ stStatus(''); if(!elsewhere&&now().status!=='empty') (now().problem_field==='address'?base:key).focus(); } // the line under it says what is wrong
   else if(ok) stStatus(act==='remove-key'?'Key removed':act==='save-key'?'Key saved':'Saved');
   // Somebody without a model came for this one's, so the next step is to choose it.
-  if(ok&&base&&asks&&!state.settings.model&&works){
+  if(ok&&base&&asks&&!elsewhere&&!state.settings.model&&works&&!$('#settingsModal').classList.contains('hidden')){
     await loadModelCatalog(); closeSettings();
     requestAnimationFrame(()=>toggleModelMenuSoon()); // after the closing window gave the focus back
   } else if(ok) loadModelCatalog();
@@ -6754,7 +6767,8 @@ function tnCtxHint(value){
   let text='How much of the chat the model can see at once, in tokens. Longer uses more memory.'+(value?'':' Automatic is '+tnK(tnAuto())+'.')+(max?' This model supports up to '+tnK(max)+'.':''), warn=true;
   // What this computer has room for comes first: too much of it is a load that takes minutes and fails.
   const room=(_tuneStatus&&_tuneStatus.longest)||{}, asked=Math.min(value||tnAuto(),max||Infinity);
-  if(room.slow===0) text='This model needs more memory than this computer has, however short the context.';
+  if(_tuneStatus&&_tuneStatus.local===false&&_tuneStatus.model){ text='How much of the chat a model that runs with Ollama can see at once, in tokens. The one you have chosen doesn\u2019t go by it.'; warn=false; }
+  else if(room.slow===0) text='This model needs more memory than this computer has, however short the context.';
   else if(room.slow&&asked>room.slow) text='This computer has room for about '+tnK(room.slow)+' with this model. With more it probably won\u2019t load.';
   // Below 8K there is no room for a chat, so that is no advice.
   else if(room.good>=8192&&asked>room.good) text='On this computer, this model runs well with up to about '+tnK(room.good)+'. With more, its replies are slow.';
@@ -6808,7 +6822,7 @@ function tnPaintStatus(){
     :!mem.known?(mem.ollama==='slow'?'Ollama isn\u2019t answering right now, so how it is loaded isn\u2019t known.':'Checking how it is loaded\u2026')
     :st.kind==='loaded'?loaded()
     :st.kind==='idle'?'Not loaded right now. Your next message loads it with these settings.'
-    :memDetail(row)||describeModel(spec).tip;
+    :(memDetail(row)||describeModel(spec).tip)+(st.kind==='loading'&&row.reload?' This load still has the settings from before. Your next message loads it again, with the ones you have now.':'');
   $('#tnModel').textContent=spec?modelTitle(spec):'Local model';
   if(now.textContent!==text) now.textContent=text;
   now.classList.toggle('pending',slow);
@@ -8218,7 +8232,7 @@ function mbTakeInstalled(r){
   const before=JSON.stringify([mb.known,mb.ollamaUp,mb.installed]);
   const had=mb.installed.filter(m=>!isBig(m.name)).map(m=>m.name);
   mb.asleep=r.available?[]:mb.known?had.concat(mb.asleep):(state.settings.models||[]).filter(n=>!isBig(n));
-  mb.installed=r.models||[]; mb.ollamaUp=!!r.available; mb.ollamaReason=r.reason||'';
+  mb.installed=r.models||[]; mb.ollamaUp=!!r.available; mb.ollamaReason=r.reason||''; mb.where=(r.where||'').replace(/^O/,'o');
   mb.after={active:r.active||'',next:r.after_delete||''};
   mb.known=true; mb.listError='';
   const c=$('#mbInstalledCount'); if(c) c.textContent=mb.installed.length?String(mb.installed.length):'';
@@ -8276,7 +8290,7 @@ function mbRenderInstalled(again){
   const here=mb.installed.filter(m=>!m.remote), away=mb.installed.length-here.length, twice=new Set(); // Ollama's cloud models take no room
   // "gemma4" and "gemma4:12b" are one file.
   const total=here.reduce((a,m)=>{ if(twice.has(m.name)) return a; (m.also||[]).forEach(n=>twice.add(n)); return a+(m.size||0); },0);
-  mbDraw(list,'<div class="mb-installed-summary"><span>'+here.length+' model'+(here.length===1?'':'s')+(total?' \u00b7 '+esc(fmtSize(total)):'')+' on this computer'+(away?', '+away+' in the cloud':'')+'</span>'+
+  mbDraw(list,'<div class="mb-installed-summary"><span>'+here.length+' model'+(here.length===1?'':'s')+(total?' \u00b7 '+esc(fmtSize(total)):'')+(here.length?' '+esc(mb.where||'on this computer'):'')+(away?', '+away+' in the cloud':'')+'</span>'+
     '<div class="mem-total hidden" data-mem-total><span></span><button class="mm-mem is-in" type="button" data-mem-all>Unload all</button></div></div>'+
     (mb.ollamaUp?'':'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+ollamaAway().title.replace(' yet','')+', so the models it runs aren’t listed.</span>'+ollamaAway().button('mb-btn')+'</div>')+
     rows.map(m=>{
@@ -8361,8 +8375,10 @@ async function mbSwitched(done,model){
 function mbDelete(model){
   model=mbOwnName(model);
   const label=modelTitle(model), row=mbInstalledRow(model), then=mbAfterDelete(model)||'';
+  // Others may use the Ollama of another computer, and it is their model as well.
+  const at=!isBig(model)&&(((state.settings.providers||{}).ollama)||{}).elsewhere?'the computer Ollama runs on':'this computer';
   const stays=((row&&row.also)||[]).map(modelTitle);
-  showConfirm((stays.length?'This frees no space: '+stays[0]+' is the same file under another name.':(row&&row.size?'This frees '+fmtSize(row.size)+'.':'It is removed from this computer.')+' You can download it again later.')+mbDeleteNote(model),async()=>{
+  showConfirm((stays.length?'This frees no space: '+stays[0]+' is the same file under another name.':(row&&row.size?'This frees '+fmtSize(row.size)+(at==='this computer'?'':' on '+at)+'.':'It is removed from '+at+'.')+' You can download it again later.')+mbDeleteNote(model),async()=>{
     const since=mm.changes, key=mbKey(model), redraw=()=>{ mbRerender(); mbRenderDownloads(); refreshModelMenu(); };
     const forNew=mbKey(state.settings.default_model)===key;
     // A model has to leave the memory first, and its files are large: seconds in which the row stood

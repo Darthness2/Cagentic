@@ -38,7 +38,7 @@ import socket
 import threading
 import time
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
@@ -96,6 +96,7 @@ from .providers import (
     env_key,
     is_public,
     look_again,
+    ollama_host,
     save_cloud,
     service_name,
     takes_tools,
@@ -253,11 +254,7 @@ def _newest_first(name: str) -> tuple:
     return tuple(-float(part) if at % 2 else part for at, part in enumerate(parts))
 
 
-_MODEL_GROUP_LABELS = (
-    ("local", "On this computer"),
-    ("openai", "OpenAI"),
-    ("anthropic", "Anthropic"),
-)
+_MODEL_GROUPS = ("local", "openai", "anthropic")
 _HF_PREFIXES = ("hf.co/", "huggingface.co/")
 
 
@@ -1010,6 +1007,7 @@ class Gateway:
         self._lent_flags: dict[str, bool] | None = None
         self._thread_context = threading.local()
         self._active_emit = None
+        self._late_dials: set[str] = set()  # changed during a reply, for the end of it
         # Holds a chosen model together with its client, and with the start and end of a reply.
         self._model_lock = threading.RLock()
         self._default_workspace = agent.state.workspace.resolve()
@@ -3216,6 +3214,7 @@ class Gateway:
             "ollama": {
                 "host": os.environ.get("OLLAMA_HOST") or str(cfg.get("host") or ""),
                 "host_from_env": bool(os.environ.get("OLLAMA_HOST")),
+                "elsewhere": not self._ollama_is_here(),
                 "models": len(models.get("ollama") or []),
             }
         }
@@ -3253,13 +3252,16 @@ class Gateway:
 
     def _check_key(self, provider: str) -> bool:
         """Have a key checked. Returns whether that put its service's address right."""
+        place = "providers.openai.base_url"
+        asked = _config.get_value(self.config, place)
         try:
             address = check_cloud(self.config, provider).address
         except MissingKeyError:
             return False
-        if address:
-            _config.set_value(self.config, "providers.openai.base_url", address)
-        return bool(address)
+        if not address or asked != _config.get_value(self.config, place):
+            return False  # or it was corrected meanwhile, and this is about the one before
+        _config.set_value(self.config, place, address)
+        return True
 
     # -- model browser --------------------------------------------------------
 
@@ -3310,6 +3312,7 @@ class Gateway:
             "available": found.running,
             "reason": found.problem,
             "models": models,
+            "where": self._where(m["name"] for m in models if not m["remote"]),
             "active": self._as_listed(self._model_spec),
             # What answers next once the active one is deleted, for the question before that.
             "after_delete": self._model_after(self._model_spec, models),
@@ -3399,7 +3402,7 @@ class Gateway:
 
         groups = []
         everything = [spec for group in specs.values() for spec in group]
-        for group_id, label in _MODEL_GROUP_LABELS:
+        for group_id in _MODEL_GROUPS:
             rows = []
             for spec in specs[group_id]:
                 bare = re.sub(r"^ollama:", "", spec)
@@ -3432,6 +3435,8 @@ class Gateway:
             if rows:
                 if group_id in CLOUD:
                     label = service_name(self.config, group_id)
+                else:
+                    label = self._where(row["spec"] for row in rows if not row["remote"])
                 groups.append({"id": group_id, "label": label, "models": rows})
         return {
             "active": current,
@@ -3460,13 +3465,24 @@ class Gateway:
     def _computer(self) -> tuple[hardware.Hardware, int]:
         """What `hardware.verdict` needs to know: the computer that runs the models, and how many
         tokens of context they are loaded with."""
-        from .desktop import _is_local_host
-
         context = tuning.context_length(self.config)
         # With Ollama on another computer, this one's memory says nothing about what fits.
-        if not _is_local_host(str(_build_client(self.config, "ollama").host)):
+        if not self._ollama_is_here():
             return hardware.Hardware(elsewhere=True), context
         return hardware.detect(), context
+
+    def _ollama_is_here(self) -> bool:
+        from .desktop import _is_local_host
+
+        return _is_local_host(ollama_host(self.config))
+
+    def _where(self, models: Iterable[str]) -> str:
+        """The heading over models that aren't in the cloud. Ollama's can be on another computer,
+        Magnitude's are always on this one."""
+        big = {local_models.is_big(name) for name in models}
+        if big == {True} or self._ollama_is_here():
+            return "On this computer"
+        return "On your computers" if True in big else "On another computer"
 
     def model_recommendations(self) -> dict:
         """This machine and the library models picked for it, for the browser's first tab."""
@@ -4468,7 +4484,13 @@ class Gateway:
                 errors.append(wrong)
                 continue
             tuning.store(self.config, dial.name, value)
-            self._apply_shared_runtime_setting(dial.key, tuning.read(self.config, dial.name))
+            with self._model_lock:
+                if self._active_emit is not None and dial.name in tuning.MEMORY_OPTIONS:
+                    self._late_dials.add(dial.name)
+                else:
+                    self._apply_shared_runtime_setting(
+                        dial.key, tuning.read(self.config, dial.name)
+                    )
         if tuning.read(self.config, "keep_alive") != stay:
             self.model_memory.keep_as_set()
         return errors
@@ -5025,6 +5047,13 @@ class Gateway:
         a reply that was using tools carried on with the new model after its next one, and what
         the first model couldn't do was saved as the second one's shortcoming (Dec 2026).
         """
+        # The same goes for what makes Ollama load the model again: between two steps of a reply
+        # that was minutes of nothing.
+        late, self._late_dials = self._late_dials, set()
+        for name in late:
+            self._apply_shared_runtime_setting(
+                tuning.BY_NAME[name].key, tuning.read(self.config, name)
+            )
         before = str(self.agent.state.active_model_spec or "")
         if self.engine.client is self.agent.client and before == self._model_spec:
             self.engine.model = self.agent.model

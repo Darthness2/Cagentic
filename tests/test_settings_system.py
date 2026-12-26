@@ -10,6 +10,7 @@ the prompt an untouched install sends.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -409,6 +410,29 @@ def test_a_key_is_checked_again_and_keeps_its_models_meanwhile(gw, cloud) -> Non
     assert gw.update_settings({"openai_api_key": "sk-other"})["providers"]["openai"]["models"] == 0
 
 
+def test_a_key_saved_while_the_old_one_is_asked_has_its_models_in_the_menu(
+    gw, cloud, monkeypatch
+) -> None:
+    # The look at start was still asking with the old key, and what came of it replaced the new
+    # one's models: "Connected, 2 models" in Settings, and none of them in the menu until a restart.
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: [])
+    cloud[OPENAI] = {"sk-good": _list("gpt-5.6", "gpt-5.6-mini")}
+    gw.update_settings({"openai_api_key": "sk-old"})
+    check = providers.check_cloud
+
+    def meanwhile(cfg, provider):
+        found = check(cfg, provider)
+        gw.update_settings({"openai_api_key": "sk-good"})
+        return found
+
+    monkeypatch.setattr(providers, "check_cloud", meanwhile)
+    providers.list_all_models(gw.config, max_age=0)
+    offered = providers.list_all_models(gw.config, cached_only=True)
+    assert gw.get_settings()["providers"]["openai"]["models"] == 2
+    assert offered["openai"] == ["openai:gpt-5.6", "openai:gpt-5.6-mini"]
+
+
 def test_what_a_message_found_out_about_the_key_is_what_settings_says(gw, cloud) -> None:
     cloud[OPENAI] = {"sk-mine": _list("gpt-5.6")}
     gw.update_settings({"openai_api_key": "sk-mine"})
@@ -571,6 +595,45 @@ def test_the_address_of_a_service_is_found_from_what_was_typed(gw, cloud, typed,
     else:
         assert (row["status"], row["models"], row["problem"]) == ("works", 1, "")
         assert build_client(gw.config, "openai").base_url == kept
+
+
+def test_a_program_without_a_model_is_not_at_a_wrong_address(gw, cloud, monkeypatch) -> None:
+    # LM Studio before its first model: "Wrong address", in red around the right one.
+    there = "http://localhost:1234/v1"
+    cloud["http://localhost:1234/models"] = {"": _Answer(200, {"error": "Unexpected endpoint"})}
+    cloud[f"{there}/models"] = {"": _list()}
+    row = gw.update_settings({"openai_base_url": "localhost:1234"})["providers"]["openai"]
+    assert (row["status"], row["problem_field"], row["base_url"]) == ("empty", "", there)
+    assert row["problem"].endswith("Load or download one there, then check again.")
+    # Once it has one, the menu finds it by itself.
+    cloud[f"{there}/models"] = {"": _list("qwen/qwen3-8b")}
+    monkeypatch.setattr(providers, "_LOOKED_AT", {})
+    providers.look_again(gw.config)
+    for _ in range(100):
+        if providers.cloud_status(gw.config, "openai").status == "works":
+            break
+        time.sleep(0.02)
+    assert providers.cloud_status(gw.config, "openai").models == ("openai:qwen/qwen3-8b",)
+
+
+def test_an_address_corrected_while_it_was_asked_stays_corrected(gw, cloud, monkeypatch) -> None:
+    # The finding that the first one has to end in /v1 was saved over the second one.
+    cloud["http://localhost:1234/models"] = {"": _Answer(404, "404 page not found")}
+    cloud["http://localhost:1234/v1/models"] = {"": _list("old")}
+    cloud["http://localhost:8000/v1/models"] = {"": _list("new")}
+    check, corrected = gateway_module.check_cloud, []
+
+    def take_a_while(cfg, provider):
+        found = check(cfg, provider)
+        if not corrected:
+            corrected.append(True)
+            gw.update_settings({"openai_base_url": "localhost:8000/v1"})
+        return found
+
+    monkeypatch.setattr(gateway_module, "check_cloud", take_a_while)
+    row = gw.update_settings({"openai_base_url": "localhost:1234"})["providers"]["openai"]
+    assert row["base_url"] == "http://localhost:8000/v1"
+    assert _config.load()["providers"]["openai"]["base_url"] == "http://localhost:8000/v1"
 
 
 def test_an_address_that_gives_the_key_away_says_so(gw, cloud) -> None:

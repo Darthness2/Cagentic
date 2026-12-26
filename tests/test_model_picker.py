@@ -89,6 +89,28 @@ def test_models_are_grouped_by_where_they_run(tmp_path, monkeypatch) -> None:
     assert _group(catalog, "openai")["models"][0]["name"] == "GPT-4o"
 
 
+def test_models_on_another_computer_are_not_on_this_one(tmp_path, monkeypatch) -> None:
+    """ "On this computer" stood over them in the menu and in Settings, beside the address of the
+    other computer, while the tip of the same row said that they run there."""
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    config = {"gateway": {"port": 19515}, "host": "http://192.168.1.50:11434"}
+    gw = _gateway(tmp_path, monkeypatch, config=config)
+    assert _group(gw.model_catalog(), "local")["label"] == "On another computer"
+    assert gw.installed_models()["where"] == "On another computer"
+    assert gw.get_settings()["providers"]["ollama"]["elsewhere"] is True
+
+    big = {"name": "magnitude:hf:a/big-GGUF/big.gguf", "title": "Big", "size": 1}
+    both = providers.on_this_computer(gw.config)._replace(magnitude=[big])
+    monkeypatch.setattr(gateway_module, "_on_this_computer", lambda *_a, **_kw: both)
+    assert (
+        _group(gw.model_catalog(), "local")["label"] == "On your computers"
+    )  # Magnitude's is here
+
+    gw.config["host"] = "http://localhost:11434"
+    assert _group(gw.model_catalog(), "local")["label"] == "On this computer"
+    assert gw.get_settings()["providers"]["ollama"]["elsewhere"] is False
+
+
 def test_the_newest_cloud_model_comes_first(tmp_path, monkeypatch) -> None:
     """The alphabet put GPT-5.2 first, and the first one is what Enter picks right after the key."""
     named = "gpt-4.1 gpt-4o gpt-4o-mini gpt-5.2 gpt-5.5 gpt-5.5-mini o3 o4-mini".split()
