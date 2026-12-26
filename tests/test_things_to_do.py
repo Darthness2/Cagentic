@@ -203,6 +203,22 @@ def test_a_checklist_that_cannot_be_read_leaves_the_old_one(ctx: ToolContext, ca
     assert ctx.state.todos == []
 
 
+def test_a_checklist_that_looks_like_the_persons_own_list_says_where_that_is(
+    ctx: ToolContext, call: Call
+) -> None:
+    # "Add 'renew my passport' to my to-do list", asked of a real small model. It took the tool with
+    # "todo" in its name, and the next chat had nothing on the list.
+    args = {"items": ["Renew my passport"]}
+    result = call("todo_write", **args)
+    assert "[This checklist is for your own steps" in result and "reminder_add" in result
+    assert "reminder_add" not in str(told("todo_write", args, result))
+    assert "reminder_add" not in call("todo_write", items=[{"text": "It", "status": "done"}])
+    call("todo_write", items=[])
+    assert "reminder_add" not in call("todo_write", items=["Read it", "Change it", "Test it"])
+    ctx.state.update(todos=[], tool_groups={"planning"})
+    assert "reminder_add" not in call("todo_write", **args)
+
+
 def test_what_the_person_put_on_the_checklist_stays_there(ctx: ToolContext, call: Call) -> None:
     # `/todo add` in the terminal. The model had never heard of it, and its next list took it away.
     ctx.state.update(todos=[{"text": "Call mum", "status": "pending", "by": "user"}])

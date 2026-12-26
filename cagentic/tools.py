@@ -3680,6 +3680,8 @@ def t_exit_plan_mode(args: dict, ctx: ToolContext) -> str:
 
 
 def t_todo_write(args: dict, ctx: ToolContext) -> str:
+    from .permissions import tool_is_enabled
+
     state = getattr(ctx, "state", None)
     if state is None:
         return "ERROR: state not available"
@@ -3696,10 +3698,20 @@ def t_todo_write(args: dict, ctx: ToolContext) -> str:
         if theirs.pop(todo["text"].casefold(), None):
             todo["by"] = "user"
     kept = [t for t in theirs.values() if t.get("status") in _task_store.OPEN]
+    said = [f"OK: {len(todos)} todo(s):"]
+    said += [f"  [{t['status']}] {t['text']}" for t in todos + kept]
+    if not state.todos and len(todos) in (1, 2) and tool_is_enabled("reminder_add", state):
+        # Hardly a job with several steps. "Add X to my to-do list" came here because of the name
+        # of this tool, and in the next chat that list was empty.
+        said.append(
+            "[This checklist is for your own steps and stays in this chat. If it is the user who "
+            "has to do this, put it on their to-do list now: reminder_add, without when.]"
+        )
+    if kept:
+        theirs_too = "; ".join(t["text"] for t in kept)
+        said.append(f"[The user put on this list themselves: {theirs_too}]")
     state.update(todos=todos + kept)
-    listed = "\n".join(f"  [{t['status']}] {t['text']}" for t in todos + kept)
-    note = "\n[The user put on this list themselves: " + "; ".join(t["text"] for t in kept) + "]"
-    return f"OK: {len(todos)} todo(s):\n{listed}" + (note if kept else "")
+    return "\n".join(said)
 
 
 # What a request for a tool says besides the thing that it is about.
