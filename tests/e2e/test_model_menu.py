@@ -1538,6 +1538,16 @@ def test_what_a_model_waits_for_has_a_name(gw, pg) -> None:
     assert pg.evaluate(busy, [quiet]) == "Waiting for an answer to finish"
 
 
+def test_a_model_that_leaves_after_the_reply_says_so(gw, pg) -> None:
+    """Unload, pressed during a reply, said "Unloading\u2026" for the twenty seconds that the reply took,
+    as if freeing the memory were that much work."""
+    says = """([spec,why])=>{ memApply({available:true,ollama:'running',
+        models:[{name:spec.replace('ollama:',''),state:'unloading',since:1,waits_for:why}]});
+      return [describeModel(spec).text, memDetail(memRow(spec))]; }"""
+    assert pg.evaluate(says, [QWEN, "reply"]) == ["Unloads after the reply"] * 2
+    assert pg.evaluate(says, [QWEN, ""]) == ["Unloading\u2026"] * 2
+
+
 COVERED = """() => {
   const over = document.querySelector('#appToast.show').getBoundingClientRect();
   const under = n => { const r = n.getBoundingClientRect();
