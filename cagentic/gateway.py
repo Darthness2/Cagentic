@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import errno
 import functools
 import hashlib
@@ -149,7 +150,14 @@ from .services.compact import (
 from .state import ChatState
 from .token_count import count_messages
 from .tool_labels import FOLDED_GROUPS, GROUP_LABELS
-from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups, revert_edits, widget_call
+from .tools import (
+    DEFAULT_GROUPS,
+    TOOL_GROUPS,
+    active_groups,
+    resolve_groups,
+    revert_edits,
+    widget_call,
+)
 from .workspaces import WorkspaceError, WorkspacePolicy, in_words
 
 if TYPE_CHECKING:
@@ -1804,6 +1812,32 @@ class Gateway:
         self._apply_shared_runtime_setting("yolo", enabled)
         if not enabled:
             self.config["yolo"] = False
+
+    def _follow_settings_file(self) -> None:
+        """Take over what a terminal has set since: the name, the tools, whether to learn.
+
+        The app read the file when it started, and it stays in the tray for weeks. "Learning from
+        chats is off", said a terminal, and the app went on learning.
+        """
+        keys = ("user_name", "tool_groups", "memory", "system_prompt", "response_style")
+        before = {key: copy.deepcopy(self.config.get(key)) for key in keys}
+        _config.reread(self.config, *keys)
+        new = {key: self.config.get(key) for key in keys if self.config.get(key) != before[key]}
+        if not new:
+            return
+        if "user_name" in new:
+            self._apply_shared_runtime_setting("user_name", new["user_name"])
+        if "tool_groups" in new:
+            groups = new["tool_groups"]
+            named = [g for g in groups if isinstance(g, str)] if isinstance(groups, list) else []
+            known = resolve_groups(named) & set(TOOL_GROUPS)
+            if known or not groups:  # none by a known name: a slip in a file edited by hand
+                self._apply_shared_runtime_setting("tool_groups", None if groups is None else known)
+        if "system_prompt" in new:
+            self._user_system_prompt = str(new["system_prompt"] or "").strip()
+        if new.get("response_style") in RESPONSE_STYLES:
+            self._response_style = str(new["response_style"])
+        self._refresh_shared_prompts()
 
     def _persist_command_config(self) -> str | None:
         """Save the settings. Returns what to tell the person when that fails."""
@@ -3607,6 +3641,7 @@ class Gateway:
     # -- settings -----------------------------------------------------------
 
     def get_settings(self) -> dict:
+        self._follow_settings_file()
         # Collect models from all configured providers, flattened to one list.
         all_provider_models = _all_models(self.config, cached_only=True)
         models: list[str] = []
@@ -6552,6 +6587,7 @@ class Gateway:
             engine.get_ready = get_ready
             place = 0  # in the line, when the model was last asked
             try:
+                self._follow_settings_file()
                 # Refresh the user's live goals/calendar context before every turn.
                 self._rebuild_suffix(chat)
                 with self._chat_settings_applied(chat, panels=panels):
