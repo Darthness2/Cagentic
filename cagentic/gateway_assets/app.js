@@ -8747,7 +8747,7 @@ function mbDelete(model){
   // Others may use the Ollama of another computer, and it is their model as well.
   const at=!isBig(model)&&(((state.settings.providers||{}).ollama)||{}).elsewhere?'the computer Ollama runs on':'this computer';
   const stays=((row&&row.also)||[]).map(modelTitle);
-  showConfirm((stays.length?'This frees no space: '+stays[0]+' is the same file under another name.':(row&&row.size?'This frees '+fmtSize(row.size)+(at==='this computer'?'':' on '+at)+'.':'It is removed from '+at+'.')+' You can download it again later.')+mbDeleteNote(model),async()=>{
+  showConfirm((stays.length?'This frees no space: '+stays[0]+' is the same file under another name.':(row&&row.size?'This frees '+fmtSize(row.size)+(at==='this computer'?'':' on '+at)+'.':'It is removed from '+at+'.')+(row&&row.again===false?' If it was made on this computer, it can’t be downloaded again.':' You can download it again later.'))+mbDeleteNote(model),async()=>{
     const since=mm.changes, key=mbKey(model), redraw=()=>{ mbRerender(); mbRenderDownloads(); refreshModelMenu(); };
     const forNew=mbKey(state.settings.default_model)===key;
     // A model has to leave the memory first, and its files are large: seconds in which the row stood

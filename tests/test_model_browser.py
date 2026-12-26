@@ -2799,6 +2799,16 @@ def test_installed_models_reports_ollama_being_down_without_an_error_key(gateway
     assert result["available"] is False and "error" not in result
 
 
+def test_a_model_made_here_is_not_promised_a_second_download(gateway, monkeypatch):
+    # "You can download it again later", in the question before deleting somebody's own model.
+    names = ["llama3.2:3b", "hf.co/a/B-GGUF:Q4_K_M", "someone/tuned:7b", "my-pirate", "imported"]
+    made_from = {"my-pirate": {"parent_model": "llama3.2:3b"}, "llama3.2:3b": {"parent_model": ""}}
+    rows = [{"name": name, "details": made_from.get(name, {})} for name in names]
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda self: rows)
+    again = {m["name"]: m["again"] for m in gateway.installed_models()["models"]}
+    assert again == dict(zip(names, [True, True, True, False, False], strict=True))
+
+
 def test_installed_models_are_labelled_by_source(gateway, monkeypatch):
     monkeypatch.setattr(
         OllamaClient,

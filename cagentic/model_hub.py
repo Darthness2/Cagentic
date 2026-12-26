@@ -2443,6 +2443,11 @@ def _stems(text: str) -> list[str]:
     return [_ENDING_RX.sub("", word) for word in _words(text)]
 
 
+def is_published(name: str) -> bool:
+    """Whether a model of that name is known to be on ollama.com or Hugging Face."""
+    return "/" in name or name.partition(":")[0] in {entry["name"] for entry in OLLAMA_LIBRARY}
+
+
 def _library_matches(query: str) -> list[dict]:
     """The library families that somebody can mean by *query*, the likeliest first.
 

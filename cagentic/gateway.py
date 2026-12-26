@@ -3806,6 +3806,8 @@ class Gateway:
                     "can_chat": can_chat(m),
                     "sees": sees_pictures(m),
                     "source": "huggingface" if name.startswith(_HF_PREFIXES) else "ollama",
+                    # Nobody else has a model that was made here, from another one or from a file.
+                    "again": not details.get("parent_model") and model_hub.is_published(name),
                     "unsupported": m.get("unsupported") or "",
                     **(
                         {"fit": "", "fit_note": ""}

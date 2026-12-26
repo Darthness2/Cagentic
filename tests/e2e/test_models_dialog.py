@@ -2140,3 +2140,12 @@ def test_a_model_under_two_names_takes_its_room_once(dialog: Dialog) -> None:
     page.click("#confirmCancel")
     page.evaluate("mbDelete('llama3.2:3b')")
     expect(asks).to_contain_text("This frees 2 GB. You can download it again later.")
+    page.click("#confirmCancel")
+    # One that was made here with "ollama create" is nowhere to be had again.
+    dialog.says[INSTALLED]["models"] = [{**model("my-pirate", 2 * GB), "again": False}]
+    page.evaluate("mbRefreshInstalled()")
+    page.wait_for_selector("#mbList [data-row='my-pirate']")
+    page.evaluate("mbDelete('my-pirate')")
+    expect(asks).to_contain_text(
+        "This frees 2 GB. If it was made on this computer, it can’t be downloaded again."
+    )
