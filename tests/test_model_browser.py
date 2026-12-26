@@ -1764,6 +1764,9 @@ def test_after_a_break_the_speed_starts_over():
     assert line.look()["rate"] is None and line.look()["stalled"] == 30
     line.meter.count(0)
     line.completed = 0
+    # It has begun, so what went before is no standstill: twenty seconds without Ollama, and the
+    # first moments of the download said "waiting for the connection".
+    assert line.look()["stalled"] == 0
     assert line.run(4, 1 * MB)["rate"] == pytest.approx(1 * MB, rel=0.1)
 
 
