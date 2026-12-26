@@ -838,3 +838,24 @@ def test_a_double_click_on_save_saves_a_key_once(gw, pg, monkeypatch):
         assert status.inner_text() == "Key saved"
         assert gw.get_settings()["providers"]["anthropic"]["key_hint"] == key[-4:]
         pg.evaluate("stStatus('')")
+
+
+def test_a_service_chosen_in_another_window_is_named_in_this_one(gw, pg, monkeypatch):
+    # The menu had it right, and the header went on saying that messages are sent to OpenAI: the
+    # settings of a page were only asked for again when somebody opened them.
+    from cagentic import providers
+
+    model = "openai:qwen/qwen3-8b"
+    monkeypatch.setattr(providers, "_CLOUDS", {})
+    monkeypatch.setattr(
+        providers, "_ask_cloud", lambda *_a: providers.Cloud("works", models=(model,))
+    )
+    gw.update_settings({"openai_api_key": "sk-mine-0123456789"})
+    assert "error" not in gw.set_model(model)
+    pg.reload()
+    until(lambda: pg.evaluate("state.bootReady&&!!mm.catalog"))
+    header = pg.locator("#modelSwitch")
+    assert "OpenAI\u2019s servers" in header.get_attribute("title")
+    gw.update_settings({"openai_base_url": "localhost:1234/v1"})  # what the other window did
+    pg.evaluate("loadModelCatalog()")  # as when this one gets the focus
+    until(lambda: "runs at localhost:1234" in header.get_attribute("title"))

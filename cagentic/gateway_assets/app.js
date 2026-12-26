@@ -4510,6 +4510,9 @@ async function loadModelCatalog(){
     c.groups=cloudApart(c.groups); mm.catalog=c;
     if(since===mm.changes) state.settings.effort=c.effort||state.settings.effort;
     adoptModel(c.active,since); setModelBadge(state.settings.model); refreshModelMenu(); stFillModels(); drawFirstModel();
+    // Another window gave OpenAI's place to somebody else, and who reads a message is in the settings.
+    const there=c.groups.find(g=>g.id==='openai'), at=_stNewest;
+    if(there&&there.label!==providerName('openai:')) api('/api/settings').then(s=>{ if(at===_stNewest) adoptSettings(s,since); }).catch(()=>{});
   }catch(e){}
 }
 // -- what is in memory --
