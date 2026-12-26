@@ -522,6 +522,55 @@ def test_a_slow_ollama_is_given_time_to_say_what_is_loaded(gw, ollama, monkeypat
     assert turn.text("delta") == "Hello there."
 
 
+def test_an_answer_just_after_the_look_gave_up_is_not_taken_for_none(
+    gw, ollama, monkeypatch
+) -> None:
+    # A busy Ollama said what is loaded in the moment after we had stopped waiting for it. That
+    # counted as a server that never says, so the model was asked at once: it loaded all the same,
+    # but nobody could see it or cancel it.
+    status, late = gw.model_memory.status, [True]
+
+    def just_missed(wait: bool = True) -> dict:
+        said = status(wait)
+        return {**said, "models": [], "ollama": "slow"} if late and late.pop() else said
+
+    monkeypatch.setattr(gw.model_memory, "status", just_missed)
+    turn = Turn(gw)
+    assert turn.ends_within(10)
+    assert [d["state"] for k, d in turn.events if k == "model"][-1:] == ["ready"]
+
+
+@pytest.mark.parametrize("load_began", [False, True], ids=["before the load", "in the load"])
+def test_an_ollama_that_has_stopped_answering_is_what_the_message_waits_for(
+    gw, ollama, monkeypatch, load_began
+) -> None:
+    # "Loading X into memory" stood there for as long as Ollama hung, with not a byte of it on the
+    # way. Before the load nothing was told at all, and the page took that for loading.
+    monkeypatch.setattr("cagentic.model_memory.PATIENCE", 0.05)
+    monkeypatch.setattr("cagentic.model_memory.SILENT_AFTER", 0.2)
+    answers, ask = threading.Event(), OllamaClient.loaded_models
+
+    def loaded_models(self, *a, **kw):
+        assert load_began and not ollama.asked or answers.wait(10)
+        return ask(self, *a, **kw)
+
+    gw.engine.client.list_models_detailed()  # as the page has when it opens
+    ollama.can_load.clear()
+    monkeypatch.setattr(OllamaClient, "loaded_models", loaded_models)
+    monkeypatch.setattr(OllamaClient, "_show", lambda *_a, **_k: answers.wait(10) and {})
+    turn = Turn(gw)
+
+    def told() -> list[str]:
+        said = [d["waits_for"] or d["state"] for k, d in turn.events if k == "model"]
+        return [now for now, before in zip(said, ["", *said]) if now != before]
+
+    _until(lambda: told()[-1:] == ["silent"])
+    answers.set(), ollama.can_load.set()
+    assert turn.ends_within(10)
+    assert [now for now in told() if now != "loading"] == ["silent", "ready"]
+    assert turn.text("delta") == "Hello there."
+
+
 def test_a_load_cancelled_in_the_menu_is_not_begun_again(gw, ollama) -> None:
     # The message was sent all the same, which loads the model once more, now unseen.
     ollama.can_load.clear()

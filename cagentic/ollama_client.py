@@ -12,6 +12,8 @@ import re
 import threading
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
@@ -49,7 +51,9 @@ class _Use:
     """
 
     running: int = 0  # requests of ours under way
-    until: float | None = None  # when it would be freed, as last known; None when that is open
+    # The times that are no news: what our requests can have led to, or what was last read. Several
+    # after a request that was hung up on, because Ollama takes a moment to notice. None: any time.
+    times: tuple[float, ...] | None = ()
     theirs: bool = False  # another program was the last to use it
     seen: float = float("-inf")  # when another program's use was last noticed
 
@@ -80,6 +84,25 @@ def models_asked_for() -> list[tuple[str, str]]:
 
 def _same_time(one: float, other: float) -> bool:
     return one == other or abs(one - other) <= _SAME_TIME
+
+
+def _by_our_clock(rows: list[dict], date: str | None) -> None:
+    """Have the times in *rows* mean here what they meant to the Ollama that answered at *date*.
+
+    One on another computer, or in a Linux inside Windows that has slept with it, can be minutes
+    ahead or behind. Every model we had used there then counted as another program's.
+    """
+    from .model_memory import _FOREVER, seconds_left
+
+    now = datetime.now(timezone.utc)
+    try:
+        ahead = parsedate_to_datetime(str(date)) - now
+    except (TypeError, ValueError):  # it doesn't say
+        return
+    for m in rows if abs(ahead) > timedelta(seconds=2) else []:  # it says whole seconds
+        left = seconds_left(m.get("expires_at"))
+        if left is not None and left < _FOREVER:
+            m["expires_at"] = (now + timedelta(seconds=left) - ahead).isoformat()
 
 
 def used_elsewhere(host: str, model: str) -> bool:
@@ -436,6 +459,14 @@ def _explain_known_error(status: int, body: str) -> str:
     # mentions Metal.
     if status == 500 and (_is_out_of_memory(body) or ("metal" in b and not _is_load_failure(b))):
         return _explain_no_memory(body)
+    if status == 500 and "timed out waiting for llama" in b:
+        # Its own limit: five minutes in which the load got no further.
+        return (
+            "Ollama gave up loading this model, because it got no further. The disk may be busy, or "
+            "too little memory free. Close other programs, then try again."
+        )
+    if status == 503 and "server busy" in b:
+        return "Ollama has too many requests waiting already. Wait a moment, then try again."
     if status == 500 and "read gguf metadata" in b:
         return _explain_bad_file(body)
     # A GGUF that Ollama's bundled llama.cpp can't read, such as extra tensors (multi-token
@@ -823,15 +854,17 @@ class OllamaClient:
         """Around a request that keeps its model in memory. Call what this gives once it is
         answered: from then on the time runs after which Ollama frees the model (see `_Use`)."""
         used = (self.host, model_key(str(payload.get("model"))))
+        stay = in_seconds(payload.get("keep_alive"))
         with _uses:
             use = _USES.setdefault(used, _Use())
             use.running += 1
-            use.until = None  # refused or hung up on, it can have led to a new time or not
+        over = False
 
         def answered() -> None:
-            stay = in_seconds(payload.get("keep_alive"))
+            nonlocal over
+            over = True
             with _uses:
-                use.until = None if stay is None else time.time() + stay
+                use.times = None if stay is None else (time.time() + stay,)
                 use.theirs = False
 
         try:
@@ -839,6 +872,11 @@ class OllamaClient:
         finally:
             with _uses:
                 use.running -= 1
+                if not over:  # refused, which changes nothing, or hung up on, which does
+                    if stay is None or use.times is None:
+                        use.times = None
+                    else:
+                        use.times += (time.time() + stay,)
 
     @staticmethod
     def _look_for_others(host: str, rows: list[dict], before: dict[tuple[str, str], _Use]) -> None:
@@ -847,19 +885,27 @@ class OllamaClient:
         from .model_memory import _FOREVER, seconds_left
 
         now = time.time()
-        for m in rows:
-            used = (host, model_key(str(m.get("name") or m.get("model") or "")))
-            left = seconds_left(m.get("expires_at"))
-            with _uses:
-                use = _USES.get(used)
-                if left is None or use != before.get(used) or use is not None and use.running:
+        inside = {
+            model_key(str(m.get("name") or m.get("model") or "")): seconds_left(m.get("expires_at"))
+            for m in rows
+        }
+        with _uses:
+            for used, use in _USES.items():
+                gone = used[0] == host and used[1] not in inside
+                if gone and not use.running and use == before.get(used):
+                    use.times = ()  # whoever brings it back, it isn't something we did before
+            for model, left in inside.items():
+                used = (host, model)
+                known = _USES.get(used)
+                if left is None or known != before.get(used) or known and known.running:
                     continue  # ours is or was under way meanwhile, so the time can be from either
                 until = now + left if left < _FOREVER else float("inf")
-                if use is None:  # nobody here has asked for it, and there it is
-                    use = _USES[used] = _Use(theirs=True, seen=now)
-                elif use.until is not None and not _same_time(use.until, until):
+                use = known or _USES.setdefault(used, _Use())
+                times = (until,) if use.times is None else use.times
+                same = [n for n, when in enumerate(times) if _same_time(when, until)]
+                if not same:
                     use.theirs, use.seen = True, now
-                use.until = until
+                use.times = (until, *times[same[0] + 1 :]) if same else (until,)
 
     def _fit_to_model(self, payload: dict) -> None:
         """Leave out what the model can't take: Ollama refuses the whole message over it."""
@@ -1299,12 +1345,15 @@ class OllamaClient:
             payload["keep_alive"] = "30m"
         self._apply_keep_alive(payload)
         call = call or Call()
+        # "Give up after" in the settings is for a model that has stopped talking. Shorter than
+        # this it would end every load of a big one, which says nothing until it is over.
+        limit = max(self.read_timeout, self.nonstream_read_timeout)
         try:
             with self._noted(payload) as answered:
                 r = call.post(
                     f"{self.host}/api/generate",
                     json=payload,
-                    timeout=(self.connect_timeout, self.nonstream_read_timeout),
+                    timeout=(self.connect_timeout, limit),
                 )
                 if r.status_code == 200:
                     answered()
@@ -1314,7 +1363,7 @@ class OllamaClient:
             if isinstance(e, requests.ConnectionError):
                 raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
             if isinstance(e, requests.ReadTimeout):
-                minutes = round(self.nonstream_read_timeout / 60)
+                minutes = round(limit / 60)
                 raise OllamaError(
                     f"Ollama was still loading this model after {minutes} minutes, so Cagentic "
                     "stopped waiting. Restart Ollama, then try again.",
@@ -1364,6 +1413,7 @@ class OllamaClient:
             r = requests.get(f"{host}/api/ps", timeout=timeout)
             r.raise_for_status()
             rows = r.json().get("models", []) or []
+            _by_our_clock(rows, r.headers.get("Date"))
             self._look_for_others(host, rows, before)
             return [_shared_out(m, host) for m in rows]
         except (requests.RequestException, ValueError, AttributeError) as e:
@@ -1448,7 +1498,8 @@ class OllamaClient:
         if r.status_code == 200:
             _LAST_ASKED.pop((host, model_key(model)), None)
             with _uses:  # it is listed for as long as it takes to leave, as one that is overdue
-                _USES[(host, model_key(model))] = _Use(until=time.time())
+                use = _USES.setdefault((host, model_key(model)), _Use())
+                use.times, use.theirs, use.seen = (time.time(),), False, float("-inf")
         return r.status_code == 200
 
     def let_go(self, model: str, patience: float) -> None:
