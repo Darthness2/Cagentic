@@ -595,6 +595,21 @@ def test_a_model_chosen_during_the_load_answers_instead(gw, ollama) -> None:
     assert [c["model"] for c in ollama.chats()] == ["eyes"]
 
 
+def test_a_load_that_the_first_choice_began_ends_with_the_second(gw, ollama) -> None:
+    # Choosing a model loads it, and a message sent then only waits for that load. It wasn't the
+    # message's own, so it went on when another model was picked: "Waiting for another model to
+    # finish loading", two minutes long, for one that nobody wanted any more.
+    ollama.can_load.clear()
+    gw.model_memory.load("big")
+    turn = Turn(gw)
+    _until(lambda: "model" in [k for k, _ in turn.events])
+    assert "after_reply" not in gw.set_model("eyes")
+    _until(lambda: ollama.hung_up == ["/api/generate"])
+    ollama.can_load.set()
+    assert turn.ends_within(5)
+    assert [c["model"] for c in ollama.chats()] == ["eyes"]
+
+
 def test_a_model_is_not_deleted_from_under_its_reply(gw, ollama) -> None:
     # Only the chosen model was protected. With another one picked for the next message, the one
     # still writing could be deleted: it was freed in the middle of a sentence.
