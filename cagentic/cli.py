@@ -49,6 +49,7 @@ from . import (
 from .agent import Agent
 from .ollama_client import OllamaClient, OllamaError, _is_apple_silicon, _normalize_host
 from .prompt import ALL_COMMANDS, LEAVE_WORDS, Prompt, leave_open_prompt
+from .providers import CLOUD, service_name
 from .providers import (
     build_client as _build_client,
 )
@@ -698,9 +699,8 @@ class _SharedSettings:
             _activate_model(agent, cfg, spec)
         except (RuntimeError, ValueError):
             provider = _client_provider(agent.client)
-            if provider in model_choice.CLOUD and _set_live_provider_key(agent, provider, None):
-                label = model_choice.CLOUD[provider]
-                ui.warn(f"the {label} key was removed in another window")
+            if provider in CLOUD and _set_live_provider_key(agent, provider, None):
+                ui.warn(f"the {service_name(cfg, provider)} key was removed in another window")
                 ui.meta(f"/login {provider} adds one, /model picks another model")
 
 
@@ -1125,7 +1125,7 @@ def repl(
         except model_choice.Unusable as exc:
             ui.warn(str(exc))
             if exc.choices:
-                shown_models = model_choice.show(exc.choices, _active_spec())
+                shown_models = model_choice.show(exc.choices, _active_spec(), cfg)
                 print()
                 ui.meta("pick one with /model <number>, or add another word")
             elif exc.missing:
@@ -2165,7 +2165,7 @@ def repl(
                     continue
                 print()
                 ui.heading("Models")
-                shown_models = model_choice.show(models, _active_spec())
+                shown_models = model_choice.show(models, _active_spec(), cfg)
                 print()
                 for trouble in troubles:
                     ui.warn(str(trouble))
@@ -2315,23 +2315,13 @@ def repl(
                         continue
                     _apply_to_agent(agent, cfg)
                     ui.info("GitHub token saved.")
-                elif svc == "openai":
-                    config.set_value(cfg, "providers.openai.api_key", secret)
-                    if not _persist_config("providers.openai.api_key"):
-                        continue
-                    live = _set_live_provider_key(agent, svc, secret)
-                    ui.info(
-                        "OpenAI API key saved"
-                        + (" and applied to the current model." if live else ".")
-                        + " /models lists its models."
-                    )
                 else:
-                    config.set_value(cfg, "providers.anthropic.api_key", secret)
-                    if not _persist_config("providers.anthropic.api_key"):
+                    config.set_value(cfg, _CREDENTIAL_KEYS[svc], secret)
+                    if not _persist_config(_CREDENTIAL_KEYS[svc]):
                         continue
                     live = _set_live_provider_key(agent, svc, secret)
                     ui.info(
-                        "Anthropic API key saved"
+                        f"{service_name(cfg, svc)} key saved"
                         + (" and applied to the current model." if live else ".")
                         + " /models lists its models."
                     )
@@ -2345,22 +2335,13 @@ def repl(
                         continue
                     _apply_to_agent(agent, cfg)
                     ui.info("GitHub token removed.")
-                elif svc == "openai":
-                    config.set_value(cfg, "providers.openai.api_key", None)
-                    if not _persist_config("providers.openai.api_key"):
+                elif svc in CLOUD:
+                    config.set_value(cfg, _CREDENTIAL_KEYS[svc], None)
+                    if not _persist_config(_CREDENTIAL_KEYS[svc]):
                         continue
                     live = _set_live_provider_key(agent, svc, None)
                     ui.info(
-                        "OpenAI API key removed"
-                        + ("; the current client is signed out." if live else ".")
-                    )
-                elif svc == "anthropic":
-                    config.set_value(cfg, "providers.anthropic.api_key", None)
-                    if not _persist_config("providers.anthropic.api_key"):
-                        continue
-                    live = _set_live_provider_key(agent, svc, None)
-                    ui.info(
-                        "Anthropic API key removed"
+                        f"{service_name(cfg, svc)} key removed"
                         + ("; the current client is signed out." if live else ".")
                     )
                 else:

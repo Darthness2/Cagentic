@@ -375,6 +375,37 @@ def test_a_key_that_is_refused_is_said(chat, ollama) -> None:
     assert "OpenAI doesn't accept the saved key. · put in a new one with /login openai" in said
 
 
+def test_what_stands_in_openais_place_has_its_own_name(chat, ollama, monkeypatch) -> None:
+    """LM Studio, or OpenRouter: the app calls it "localhost:1234". Here it was all "OpenAI", which
+    is the one who has nothing to do with it."""
+    ollama.models = [tag("qwen3:8b")]
+    monkeypatch.setattr(OpenAIClient, "list_models", lambda _self: ["openai:gemma-4"])
+    monkeypatch.setattr("getpass.getpass", lambda _prompt: "any")
+    ollama.cloud["openai"] = ["gemma-4"]
+    cfg = config.load()
+    config.set_value(cfg, "providers.openai.base_url", "http://localhost:1234/v1")
+    lines = ("/login openai", "/models", "/model openai:gemma-4", "/models", "/logout openai")
+    said, _ = chat(*lines, cfg=cfg)
+    assert "localhost:1234 2 gemma-4" in said and "● 2 gemma-4" in said
+    assert "localhost:1234 key saved" in said and "localhost:1234 key removed" in said
+    assert "OpenAI" not in said
+
+    # Its newest model isn't in its list, and a key it refuses.
+    said, _ = chat("/models", model="openai:gemma-5", cfg=cfg, client=OpenAIClient("any"))
+    assert "localhost:1234 ● 2 gemma-5 current" in said
+    config.set_value(cfg, "providers.openai.base_url", "https://router.example/v1")
+    said, _ = chat("/model openai:gemma-4", cfg=cfg)
+    assert "gemma-4 runs at router.example, and there is no router.example key yet" in said
+    config.set_value(cfg, "providers.openai.api_key", "sk-old")
+    ollama.cloud["openai"] = []
+    said, _ = chat("/models", cfg=cfg)
+    assert "router.example doesn't accept the saved key" in said
+    config.set_value(cfg, "providers.openai.base_url", "http://localhost:1234/v1")
+    config.set_value(cfg, "providers.openai.api_key", None)
+    said, _ = chat("/models", cfg=cfg)
+    assert "localhost:1234 needs a key, and there is none yet" in said
+
+
 def test_a_start_does_not_ask_for_the_models_twice(ollama, monkeypatch, capsys, tmp_path) -> None:
     """After the model was settled, the start listed everything once more. With a cloud model it
     then said "model 'gpt-6-preview' not found in provider list. Available: … whisper-1"."""

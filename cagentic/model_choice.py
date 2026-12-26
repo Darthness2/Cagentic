@@ -46,17 +46,19 @@ from .model_hub import clean_model_name
 from .model_memory import model_key
 from .ollama_client import can_chat
 from .providers import (
+    CLOUD,
     _cloud_models,
     build_client,
+    cloud_key,
     cloud_status,
     on_this_computer,
     parse_model,
+    service_name,
 )
 from .terminal_models import EMBEDS, display_name, size_text
 
 _LIST = "/models shows what there is"
 LOCAL = "On this computer"
-CLOUD = {"openai": "OpenAI", "anthropic": "Anthropic"}
 
 
 @dataclass(frozen=True)
@@ -261,22 +263,26 @@ def cloud(cfg: dict) -> tuple[list[Model], list[Unusable]]:
     """The chat models of every provider there is a key for, and each key that isn't accepted."""
     models, refused = [], []
     with terminal_models.busy("looking at your cloud providers"):
-        for provider, label in CLOUD.items():
+        for provider in CLOUD:
             try:
                 listed = _cloud_models(cfg, provider)
             except RuntimeError:  # no key
                 continue
+            label = service_name(cfg, provider)
             models += [Model(spec, parse_model(spec)[1], group=label) for spec in listed]
             known = cloud_status(cfg, provider)
             if known.problem and known.status != "refused":
                 # Without internet, or with an address where something else answers.
                 refused.append(Unusable(known.problem))
             elif not listed:
+                wrong, step = "needs a key, and there is none yet", "add one"
+                if cloud_key(cfg, provider):
+                    wrong, step = "doesn't accept the saved key", "put in a new one"
                 refused.append(
                     Unusable(
-                        f"{label} doesn't accept the saved key.",
-                        in_chat=f"put in a new one with /login {provider}",
-                        outside=f"put in a new one with: cagentic --login {provider}",
+                        f"{label} {wrong}.",
+                        in_chat=f"{step} with /login {provider}",
+                        outside=f"{step} with: cagentic --login {provider}",
                     )
                 )
     return models, refused
@@ -289,12 +295,13 @@ def everything(cfg: dict, *, wake: bool = False) -> tuple[list[Model], list[Unus
     return models + clouds, [trouble, *refused] if trouble else refused
 
 
-def show(models: list[Model], current: str = "") -> list[str]:
+def show(models: list[Model], current: str = "", cfg: dict | None = None) -> list[str]:
     """Print the numbered list, grouped as in the app's menu, and below it what can't be chosen.
 
     Answers the specs in the order shown, so that a number keeps meaning the row it stood beside.
     """
-    label = CLOUD.get(parse_model(current)[0], "")
+    provider = parse_model(current)[0]
+    label = service_name(cfg or {}, provider) if provider in CLOUD else ""
     if label and not any(same(m.spec, current) for m in models):
         # A provider's newest models aren't always in its list, and this one is being used.
         ours = Model(current, parse_model(current)[1], group=label)
@@ -495,7 +502,7 @@ def _not_installed(typed: str, models: list[Model]) -> Unusable:
 
 
 def _cloud_model(provider: str, name: str, cfg: dict, *, look: bool = True) -> Model:
-    label = CLOUD[provider]
+    label = service_name(cfg, provider)
     try:
         client = build_client(cfg, provider)
     except RuntimeError:
@@ -694,7 +701,7 @@ def choose(
     offers = [] if usable else _suggested(cfg)
     if not usable:
         ui.info("There is no model here to chat with yet, so the first step is a download.")
-    shown = show([*models, *offers], current)
+    shown = show([*models, *offers], current, cfg)
     print()
     default = ""
     if usable:
@@ -720,7 +727,7 @@ def choose(
             else:
                 ui.warn(str(exc))
             if exc.choices:
-                shown, default = show(exc.choices, current), ""
+                shown, default = show(exc.choices, current, cfg), ""
                 print()
             elif exc.near in shown:
                 default = str(shown.index(exc.near) + 1)  # Enter is a yes to "Did you mean"
