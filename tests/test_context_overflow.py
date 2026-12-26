@@ -9,6 +9,8 @@ along with every request.
 
 from __future__ import annotations
 
+import pytest
+
 from cagentic.engine import _context_overflow
 from cagentic.services.compact import approx_schema_tokens, approx_tokens
 
@@ -171,3 +173,47 @@ def test_a_context_that_cant_be_longer_isnt_offered_to_be(tmp_path, monkeypatch)
     assert usage(None) == (4096, False)
     assert usage(32768) == (4096, False)
     assert usage(2048) == (2048, True)  # here it is the setting
+
+
+@pytest.mark.parametrize(
+    ("spec", "config", "advice"),
+    [
+        ("old", {"ollama": {"num_ctx": 2048}}, "give the model a longer context length, or"),
+        ("old", {"ollama": {"num_ctx": 32768}}, "pick a model that can read more"),
+        ("anthropic:claude-opus-4-8", {}, "pick a model that can read more"),
+        ("openai:gpt-9", {}, "pick a model that can read more"),
+        # LM Studio loads a model with a length that is set there, so there it can be longer.
+        (
+            "openai:qwen3-8b",
+            {"providers": {"openai": {"base_url": "http://127.0.0.1:1234/v1"}}},
+            "give the model a longer context length, or",
+        ),
+    ],
+)
+def test_a_longer_context_is_only_advised_where_there_can_be_one(
+    tmp_path, monkeypatch, spec, config, advice
+) -> None:
+    from cagentic import engine as engine_module
+    from cagentic.engine import QueryEngine
+    from cagentic.ollama_client import OllamaError
+    from cagentic.state import AppState
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    class Client:
+        def model_limits(self, _name):
+            return {"context": 4096}
+
+        def chat_stream_assembled(self, *_args, **_kwargs):
+            fits = engine.context_window()
+            raise OllamaError(
+                f"request (900000 tokens) exceeds the available context size ({fits} tokens)"
+            )
+
+    state = AppState(workspace=tmp_path, home=tmp_path, active_model_spec=spec)
+    engine = QueryEngine(Client(), state, spec.partition(":")[2] or spec, config=config)
+    assert engine._more_room().startswith(advice)
+    ended = [e.data["text"] for e in engine.submit_message("hello") if e.kind == "error"]
+    longer = advice.startswith("give")
+    assert ended == [engine_module.TOO_LONG if longer else engine_module.TOO_LONG_AS_IT_IS]
+    assert ("longer context length" in ended[0]) == longer

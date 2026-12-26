@@ -61,6 +61,7 @@ publishes a release.
 - Ollama's cloud models have their own heading in the menu. They stood under "On this computer".
 - Buttons and states use the same words: Load and "Loaded", Unload and "Unloading…". It said "In
   memory" and "Freeing its memory…".
+- A longer context length is only advised for models that can have one.
 - **What didn't work is said in one way:** "Couldn't delete the chat. Another program is using its
   file. Try again in a moment." Some of these sentences were about a gateway or an event stream.
 
@@ -74,6 +75,8 @@ publishes a release.
   question, or across the line under a dialog's title. "Gemma 3 12B is ready" appears only after a
   wait of ten seconds or more, and not while you write or a reply is coming.
 - The search window (Ctrl+K) leaves the chat behind it readable.
+- **The app works as narrow as Chrome's side panel.** Names of models have room there, and why a step
+  didn't work can be read to the end.
 - A notice stays as long as it takes to read and while the pointer is on it, and a click puts it
   away. It stands over what it is about.
 
@@ -163,7 +166,8 @@ publishes a release.
   Paste and spelling, Ctrl and +, - or 0 change the size of the text, and nothing leads back to the
   start screen.
 - **The tray icon is there after signing in,** sharp, and never in the way of a shutdown.
-- Start when I sign in agrees with the switch in Windows' Task Manager.
+- Start when I sign in agrees with the switch in Windows' Task Manager, and works on an account where
+  nothing has started by itself before. There it did nothing.
 - **An update can be cancelled and tried again,** keeps your choices, and is not blocked by an app in
   the tray. Uninstalling closes the app first.
 - A PC without WebView2 gets a sentence and a link instead of a white window, and the version from the

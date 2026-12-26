@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -213,6 +214,9 @@ def test_the_terminal_says_what_was_noticed_and_takes_back_what_was_kept(
 
     lines = ("/cost", "/memory undo", "/memory undo", "/memory undo", "/memory undo", "/quit")
     monkeypatch.setattr(cli, "Prompt", lambda: _Away(*lines))
+    # The clock of Windows ticks every 16 ms, so all of it can happen at one time.
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
     assert cli.repl(agent, {}) == 0
     out = capsys.readouterr().out
     assert out.count("noticed in your chats: Sam studies physics") == 1

@@ -120,11 +120,17 @@ SMALL_WINDOW_GROUPS = frozenset({"files", "web", "shell", "memory", "interaction
 MAX_REFUSALS = 2
 SENT_IN_PART = (
     "Your message is longer than this model can read at once, so it only gets the beginning and "
-    "the end. Send it in parts, or give the model a longer context length, to have all of it read."
+    "the end. To have all of it read, send it in parts, raise the context length, or pick a model "
+    "that can read more."
 )
 TOO_LONG = (
     "This chat is too long for this model, even with the older messages summed up. Give the model "
     "a longer context length, or start a new chat."
+)
+# The same for a model that already reads as much as it can: a longer length doesn't help there.
+TOO_LONG_AS_IT_IS = (
+    "This chat is too long for this model, even with the older messages summed up. Start a new "
+    "chat, or pick a model that can read more."
 )
 # The parts of a usage record that add up to the whole request, whether it was read or cached.
 _PROMPT_COUNTS = ("input", "cache_read", "cache_write")
@@ -1932,9 +1938,29 @@ class QueryEngine:
             # The window is too small for all the tools that are switched on.
             "fewer_tools": self.tool_groups() != active_groups(self.state.tool_groups),
             "files": self.instruction_labels(),
-            # Only a local model's window is a setting, up to what the model was made for.
-            "adjustable": parse_model(self._spec)[0] == "ollama" and self._model_maximum() != limit,
+            # Only a local model's window is a setting here.
+            "adjustable": parse_model(self._spec)[0] == "ollama" and not self._reads_no_more(),
         }
+
+    def _reads_no_more(self) -> bool:
+        """Whether nothing lets this model read more at once, so that no sentence advises it.
+
+        An Ollama model reads as much as the setting says, up to what it was made for. A server
+        of one's own, such as LM Studio, loads a model with a length that is set there.
+        """
+        from .providers import is_public, own_service, parse_model
+
+        provider = parse_model(self._spec)[0]
+        if provider == "ollama":
+            return self._model_maximum() == self.context_window()
+        own = own_service(self.config or {}) if provider == "openai" else ""
+        return not own or is_public(own)
+
+    def _more_room(self) -> str:
+        """What to do about a window that is too small, as the end of a sentence."""
+        if self._reads_no_more():
+            return "pick a model that can read more"
+        return "give the model a longer context length, or pick another model"
 
     def compact_threshold(self) -> int:
         """How full the window gets, in tokens, before older messages are condensed.
@@ -1981,8 +2007,8 @@ class QueryEngine:
             {
                 "text": (
                     f"This model can only read {window:,} tokens at once, and what Cagentic "
-                    f"tells it before the chat takes about {round(fixed):,} of them. Give it a "
-                    "longer context length, or pick another model."
+                    f"tells it before the chat takes about {round(fixed):,} of them. To chat "
+                    f"with room to spare, {self._more_room()}."
                 )
             },
         )
@@ -2000,8 +2026,7 @@ class QueryEngine:
             {
                 "text": (
                     "This model has no room for all the instructions in this folder, and gets "
-                    f"only this much: {', '.join(cut)}. Make them shorter, give the model a "
-                    "longer context length, or pick another model."
+                    f"only this much: {', '.join(cut)}. Make them shorter, or {self._more_room()}."
                 )
             },
         )
@@ -2559,7 +2584,8 @@ class QueryEngine:
                 # The refusal says how much too long the request was, so the next one is shorter.
                 if self._too_long(e):
                     continue
-                yield Message("error", {"text": TOO_LONG, "code": "too_long"})
+                text = TOO_LONG_AS_IT_IS if self._reads_no_more() else TOO_LONG
+                yield Message("error", {"text": text, "code": "too_long"})
                 return
 
             msg, usage = reply.message, reply.usage

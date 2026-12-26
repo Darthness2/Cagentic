@@ -2336,14 +2336,17 @@ def registry(monkeypatch):
 
         return call
 
+    def name_of(path):
+        return "StartupApproved" if "StartupApproved" in path else "Run"
+
     keys = {"Run": Key(), "StartupApproved": Key()}
+    open_key = missing_is_an_error(lambda _root, path: keys[name_of(path)])
     fake = SimpleNamespace(
         HKEY_CURRENT_USER=object(),
         KEY_SET_VALUE=2,
         REG_SZ=1,
-        OpenKey=lambda _root, path, *_rest: keys[
-            "StartupApproved" if "StartupApproved" in path else "Run"
-        ],
+        OpenKey=lambda root, path, *_rest: open_key(root, path),
+        CreateKeyEx=lambda _root, path, *_rest: keys.setdefault(name_of(path), Key()),
         QueryValueEx=missing_is_an_error(lambda key, name: (key[name], 1)),
         SetValueEx=lambda key, name, _r, _t, value: key.__setitem__(name, value),
         DeleteValue=missing_is_an_error(lambda key, name: key.pop(name)),
@@ -2375,6 +2378,17 @@ def test_start_at_sign_in_is_off_when_task_manager_says_so(registry):
     assert bg.set_autostart(True) and bg.autostart_enabled()
     assert bg.set_autostart(False) and not bg.autostart_enabled()
     assert not run and not approved
+
+
+def test_start_at_sign_in_works_where_nothing_started_at_sign_in_before(registry):
+    """An account in which nothing ever did hasn't got the key for it, and the switch did nothing
+    there. A Windows machine at GitHub was the first one to say so."""
+    from cagentic import desktop_background as bg
+
+    registry.clear()
+    assert not bg.autostart_enabled()
+    assert bg.set_autostart(False), "off already"
+    assert bg.set_autostart(True) and bg.autostart_enabled()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows' own registry")

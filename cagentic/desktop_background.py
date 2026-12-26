@@ -127,7 +127,9 @@ def _delete_windows_value(key_name: str) -> None:
 def _write_run_value() -> None:
     import winreg
 
-    with winreg.OpenKey(  # type: ignore[attr-defined]
+    # Made if need be: an account in which nothing has ever started at sign-in hasn't got this key,
+    # and the switch did nothing there.
+    with winreg.CreateKeyEx(  # type: ignore[attr-defined]
         winreg.HKEY_CURRENT_USER,  # type: ignore[attr-defined]
         _RUN_KEY,
         0,

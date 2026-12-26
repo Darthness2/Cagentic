@@ -364,6 +364,33 @@ def test_every_settings_section_is_in_reach_in_a_small_window(page):
     assert errors == []
 
 
+def test_the_page_works_as_narrow_as_chromes_side_panel(page):
+    # The extension shows the whole app there. The chat's menu had fallen out of the top line, the
+    # buttons under an edited question had no words, and a tab of the Models window was out of sight.
+    pg, errors = page
+    pg.set_viewport_size({"width": 360, "height": 740})
+    send(pg, "hi")
+    pg.wait_for_selector(".msg-row.assistant [data-act=regen]")
+
+    def inside(inner, outer) -> bool:
+        a, b = inner.bounding_box(), outer.bounding_box()
+        across = b["x"] <= a["x"] and a["x"] + a["width"] <= b["x"] + b["width"]
+        return across and b["y"] <= a["y"] and a["y"] + a["height"] <= b["y"] + b["height"]
+
+    assert inside(pg.locator("#headerMenuBtn"), pg.locator(".hud-header"))
+    name = pg.locator("#msName")
+    assert name.evaluate("n => n.scrollWidth <= n.clientWidth"), "there is room for the whole name"
+    pg.locator(".msg-row.user [data-act=edit]").click()
+    for word in ("Cancel", "Send"):
+        words = pg.locator(".msg-act-btn span", has_text=word)
+        assert words.bounding_box()["width"] > 20
+    pg.keyboard.press("Escape")
+    pg.evaluate("() => openModels('installed')")
+    for tab in pg.locator(".mb-tab").all():
+        assert inside(tab, pg.locator(".mb-tabs")), tab.text_content()
+    assert errors == []
+
+
 def test_a_cloud_key_leads_to_a_model_or_says_what_is_wrong_with_it(page, app, monkeypatch):
     # A refused key said "Check the…" in small gray letters, cut off, and after a good one the
     # person was left in Settings with no model chosen.
