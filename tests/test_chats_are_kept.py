@@ -11,6 +11,8 @@ import contextlib
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -19,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from cagentic import cli, sessions, storage
+from cagentic import cli, processes, sessions, storage
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
@@ -392,6 +394,49 @@ def test_a_long_turn_is_stored_step_by_step(home):
 
     before = ["user", "assistant", "tool", "assistant"]
     assert client.stored == [[*before, "user"], [*before, "user", "assistant", "tool"]]
+
+
+@pytest.mark.parametrize("steps", [0, 1])
+def test_a_reply_that_ended_with_the_app_says_so(home, monkeypatch, steps):
+    """After a crash, or with the power gone, the question stood there without a word below it."""
+    left: list[str] = []  # what is on the disk while the model is asked
+
+    class Looks(ScriptedClient):
+        def chat_stream_assembled(self, model, messages, *_args, **_kwargs):
+            left.append(storage.text("sessions", chat_id) or "")
+            answer = {"role": "assistant", "content": "Looking."}
+            if len(left) <= steps:
+                call = {"function": {"name": "list_dir", "arguments": {"path": "."}}}
+                answer["tool_calls"] = [call]
+            yield "done", {"message": answer}
+
+    gone = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE, text=True)
+    with monkeypatch.context() as there:
+        there.setattr(sessions, "_this_program", lambda: [gone.pid, processes.born(gone.pid)])
+        gw = make_gateway(home, Looks())
+        chat_id = gw.session["id"]
+        say(gw, "look around")
+    assert "answering" not in sessions.load(chat_id)
+    storage.edit("sessions", chat_id, lambda _now: [(chat_id, left[-1], 1.0)])
+
+    def ending(gw: Gateway) -> str:
+        return gw.load_chat(chat_id)["messages"][-1].get("ending", {}).get("text", "")
+
+    # Another program is still at it, the terminal for instance.
+    assert not ending(make_gateway(home))
+
+    gone.communicate("\n")
+    gw = make_gateway(home)
+    assert ending(gw) == "Cagentic was closed before this reply was finished."
+    say(gw, "go on", chat_id)
+    roles = [m["role"] for m in sessions.load(chat_id)["messages"]]
+    step = ["assistant", "tool"] * steps
+    assert roles == ["user", *step, "assistant", "user", "assistant"]
+
+    storage.edit("sessions", chat_id, lambda _now: [(chat_id, left[-1], 1.0)])
+    agent, resumed = Agent(ScriptedClient(), "test-model", home), sessions.load(chat_id)
+    cli._open_stored(resumed, agent)
+    assert resumed["messages"][-1]["ending"]["text"].startswith("Cagentic was closed")
 
 
 def test_a_chat_that_cannot_be_saved_says_so_and_can_go_on(home, monkeypatch):

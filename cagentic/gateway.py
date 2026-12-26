@@ -378,6 +378,15 @@ def _load(engine, messages: list[dict]) -> None:
     _name_user_messages(engine.messages)
 
 
+def _open_stored(chat: _Chat) -> None:
+    """The messages of a chat that was read from the store, for its engine."""
+    cut_off = sessions.was_cut_off(chat.session)
+    if chat.session.get("messages"):
+        _load(chat.engine, chat.session["messages"])
+        if cut_off:
+            chat.engine.settle_cut_off()
+
+
 def _last_asked(messages: list[dict]) -> str:
     """The id of the person's last message, "" in a chat without one."""
     visible = _visible_user_indices(messages)
@@ -1896,8 +1905,7 @@ class Gateway:
             self._fit_to_model(engine, ask=False)
         engine.system_suffix = self._composed_suffix(engine=engine)
         self._activate_session_project(chat, needed)
-        if session.get("messages"):
-            _load(engine, session["messages"])
+        _open_stored(chat)
         chat.saved_mark = self._chat_mark(chat)
         return chat
 
@@ -2036,7 +2044,10 @@ class Gateway:
 
     @staticmethod
     def _setup_mark(session: dict) -> str:
-        kept = ("model", "title", "project_id", "project", "chat_config", "uploads", "todos")
+        kept = (
+            *("model", "title", "project_id", "project", "chat_config", "uploads", "todos"),
+            "answering",
+        )
         return json.dumps([session.get(key) for key in kept], default=str)
 
     def _save_current(
@@ -2055,6 +2066,7 @@ class Gateway:
         session, engine = chat.session, chat.engine
         with self._chat_lock:
             sessions.keep_checklist(session, engine.state.todos)
+            sessions.answering(session, chat.emit is not None)
             # Before it is stored, and before the list is taken that will be. A chat can be named by
             # another thread while its reply is written: what that reply added in those milliseconds
             # counted as stored, and never was.
@@ -2118,7 +2130,7 @@ class Gateway:
                 _log.warning("could not read chat %s again", chat.id, exc_info=True)
                 return
             chat.session = newer
-            _load(chat.engine, newer["messages"])
+            _open_stored(chat)
             self._activate_session_project(chat)
             chat.saved_mark = self._chat_mark(chat)
 

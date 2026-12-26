@@ -799,7 +799,7 @@ def _use_model_of(agent: Agent, cfg: dict, session: dict) -> None:
         ui.meta(f"{now} answers instead · /model chooses another")
 
 
-def _autosave(session: dict, agent: Agent) -> None:
+def _autosave(session: dict, agent: Agent, answering: bool = False) -> None:
     messages = [
         m
         for m in agent.messages
@@ -810,12 +810,22 @@ def _autosave(session: dict, agent: Agent) -> None:
     session["model"] = agent.state.active_model_spec or agent.model
     session["messages"] = messages
     sessions.keep_checklist(session, agent.state.todos)
+    sessions.answering(session, answering)
     if talked:
         # The app opens a chat in the folder it was held in, and so does /resume.
         session["workspace"] = str(agent.state.workspace)
     sessions.save(session, touch=talked)
     if session["messages"] is not messages:
         agent.load_messages(session["messages"])  # the app had added to this chat
+
+
+def _open_stored(session: dict, agent: Agent) -> None:
+    """Go on with a stored chat, also one whose reply ended with the program that wrote it."""
+    agent.load_messages(session.get("messages") or [])
+    if sessions.was_cut_off(session):
+        agent.engine.settle_cut_off()
+        session["messages"] = agent.messages[1:]
+    agent.state.update(todos=sessions.checklist_of(session))
 
 
 def _catch_up(session: dict, agent: Agent) -> bool:
@@ -828,8 +838,7 @@ def _catch_up(session: dict, agent: Agent) -> bool:
         return False
     session.clear()
     session.update(newer)
-    agent.load_messages(newer["messages"])
-    agent.state.update(todos=sessions.checklist_of(newer))
+    _open_stored(session, agent)
     ui.meta("this chat was continued in the app; what was said there is included")
     return True
 
@@ -1306,7 +1315,7 @@ def repl(
             return
         try:
             if not a.state.dry_run and sessions.newer(session) is None:
-                _autosave(session, a)
+                _autosave(session, a, answering=True)
         except Exception:  # told at the end of the turn, if it still can't be done by then
             logger.warning("could not save the chat during a turn", exc_info=True)
 
@@ -2633,16 +2642,14 @@ def repl(
                 _use_model_of(agent, cfg, data)
                 session.clear()
                 session.update(data)
-                saved_messages = data.get("messages", [])
-                agent.load_messages(saved_messages)
-                agent.state.update(todos=sessions.checklist_of(data))
+                _open_stored(session, agent)
                 agent.on_turn_complete = _on_turn
                 agent.engine.session_id = session["id"]
                 last_user_input = ""
                 ui.info(f"resumed {session['id']} — {session.get('title', '')}")
                 if folder := _chat_folder(agent, session):
                     _change_folder(agent, cfg, folder)
-                _replay_conversation(saved_messages)
+                _replay_conversation(session["messages"])
                 continue
             if cmd == "sessions":
                 shown_chats = _print_sessions(active_id=session.get("id"))
@@ -3022,8 +3029,7 @@ def _resume_session(agent: Agent, args: RuntimeOptions) -> dict | None:
         return None
     if not args.model:
         _use_model_of(agent, agent.engine.config or {}, loaded)
-    agent.load_messages(loaded.get("messages", []))
-    agent.state.update(todos=sessions.checklist_of(loaded))
+    _open_stored(loaded, agent)
     agent.engine.session_id = loaded["id"]
     if folder := _chat_folder(agent, loaded, stay=args.cwd is not None):
         agent.state.update(workspace=folder)

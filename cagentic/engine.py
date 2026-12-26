@@ -251,6 +251,7 @@ _IN_CIRCLES = (
 # as `ending` and shown under it, so a stopped or failed reply looks the same in front of the
 # person and after they come back to it. Never sent to the model.
 STOPPED = {"how": "stopped", "text": "This reply was stopped."}
+CLOSED = {"how": "stopped", "text": "Cagentic was closed before this reply was finished."}
 CUT_OFF = {
     "how": "cut",
     "text": 'The connection closed before the reply was finished. Say "continue" to get the rest.',
@@ -2568,6 +2569,10 @@ class QueryEngine:
         self.messages = [_tidy_calls(_separate_reasoning(m)) for m in messages]
         self._warned_window = 0
         self.learner.restart()
+
+    def settle_cut_off(self) -> None:
+        """Leave a chat in order whose reply ended with the program that wrote it."""
+        self._settle(CLOSED)
 
     def settle_edit(self, before: list[dict], target: int) -> dict | None:
         """What becomes of the messages that an edit, a regenerate or /retry took out of the chat:
