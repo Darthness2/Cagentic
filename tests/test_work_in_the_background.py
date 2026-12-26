@@ -1,0 +1,200 @@
+"""What a chat hears of the work it has running in the background.
+
+"Do it in the background and tell me when it's done." Until Dec 2026 the answer waited, out of
+sight, for the next message; it was cut after 2,000 characters, an error counted as done, and all
+the page showed of it was "background d39f00d3b done - injected".
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import pytest
+from test_before_the_first_word import FakeOllama, Turn, _until
+
+from cagentic import gateway as gateway_module
+from cagentic.agent import Agent, _RenderState, render_event
+from cagentic.background import BackgroundExecutor, message
+from cagentic.engine import Message, QueryEngine
+from cagentic.gateway import Gateway
+from cagentic.ollama_client import OllamaClient, OllamaError
+from cagentic.state import AppState
+from cagentic.steps import reported
+from cagentic.tools import ToolContext, dispatch
+
+
+@pytest.fixture
+def ollama():
+    fake = FakeOllama()
+    yield fake
+    fake.close()
+
+
+@pytest.fixture
+def gw(ollama, tmp_path, monkeypatch) -> Gateway:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path / "root"))
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    (tmp_path / "root").mkdir()
+    config = {"host": ollama.url, "ollama": {"num_ctx": 32768}, "gateway": {"port": 19562}}
+    agent = Agent(OllamaClient(ollama.url, num_ctx=32768), "big", tmp_path / "root", config=config)
+    gw = Gateway(agent, config, port=19562)
+    gw.engine.learning = False
+    gw.engine.state.permissions["agent_call_async"] = "always"
+    return gw
+
+
+def send_a_helper(gw: Gateway, ollama: FakeOllama, title: str = "Read it all") -> str:
+    """A chat in which the model has just sent a helper off, which is at work. Its job."""
+    ollama.can_work.clear()
+    job = {"title": title, "prompt": "ERRAND: read it all"}
+    ollama.tool_calls = [{"function": {"name": "agent_call_async", "arguments": job}}]
+    before = len(ollama.worked())
+    assert Turn(gw, "Do it in the background").ends_within(5)
+    _until(lambda: len(ollama.worked()) > before)
+    return gw.engine.background.list()[-1].id
+
+
+class ChatAndHelper:
+    """A model that starts a helper, and goes on with its reply once that has ended."""
+
+    def __init__(self, helper: str | Exception) -> None:
+        self.helper = helper
+        self.asked: list[list[dict]] = []
+        self.jobs: BackgroundExecutor
+
+    def chat(self, model, messages, **_k):
+        first = next(m for m in messages if m["role"] == "user")
+        if first["content"].startswith("JOB"):
+            if isinstance(self.helper, Exception):
+                raise self.helper
+            return {"content": self.helper}
+        self.asked.append(messages)
+        if len(self.asked) == 1:
+            job = {"prompt": "JOB: read notes.txt", "title": "Check the notes"}
+            return {
+                "content": "",
+                "tool_calls": [{"function": {"name": "agent_call_async", "arguments": job}}],
+            }
+        if len(self.asked) == 2:
+            _until(lambda: all(job.status != "running" for job in self.jobs.list()))
+            return {
+                "content": "",
+                "tool_calls": [{"function": {"name": "list_dir", "arguments": {}}}],
+            }
+        return {"content": "That is all."}
+
+    chat_stream_assembled = chat
+
+
+def reply_with(helper: str | Exception, folder: Path) -> tuple[QueryEngine, list]:
+    client = ChatAndHelper(helper)
+    state = AppState(workspace=folder, home=folder, permissions={"agent_call_async": "always"})
+    chat = QueryEngine(client, state, "test", config={}, stream=False)
+    client.jobs = chat.background
+    events = list(chat.submit_message("Have a helper check my notes, and look around meanwhile"))
+    return chat, events
+
+
+# ------------------------------------------------------- while a reply is written --
+
+
+def test_a_reply_takes_up_all_of_what_a_helper_found(tmp_path) -> None:
+    found = "\n".join(f"{n}. Line {n} of the notes is fine." for n in range(1, 201))
+    chat, events = reply_with(found, tmp_path)
+    [told] = [m for m in chat.messages if m.get("_job")]
+    assert told["content"].startswith('[background] The helper for "Check the notes" is done.')
+    assert "200. Line 200 of the notes is fine." in told["content"]  # it ended after 2,000
+    assert told["content"] in str(chat.client.asked[-1][-1]["content"])
+    assert not [e for e in events if e.kind in ("warn", "info")]
+    [step] = [
+        e.data for e in events if e.kind == "tool_result" and e.data["name"] == "helper_report"
+    ]
+    assert (step["step"], step["summary"]) == ("A helper finished", "Check the notes")
+    assert step["body"]["text"] == found
+
+
+def test_a_helper_that_failed_in_the_background_has_failed(tmp_path) -> None:
+    error = OllamaError("Ollama couldn't load this model: not enough memory. Try another.")
+    chat, _events = reply_with(error, tmp_path)
+    [job] = chat.background.list()
+    assert job.status == "failed"  # it was "done", with an error as its result
+    [told] = [m for m in chat.messages if m.get("_job")]
+    assert 'The helper for "Check the notes" didn\'t finish.' in told["content"]
+    step = reported(told)
+    assert step["ok"] is False and step["step"] == "A helper didn\u2019t finish"
+    assert step["outcome"].startswith("Ollama couldn't load this model")
+
+
+def test_a_chat_opened_again_shows_the_same_step(gw, tmp_path) -> None:
+    chat, events = reply_with("All three are fine.", tmp_path)
+    live = next(e.data for e in events if e.data.get("name") == "helper_report")
+    shown = gw.render_messages(chat.messages)
+    [saved] = [m["tool_details"][0] for m in shown if m.get("tools") == ["helper_report"]]
+    assert saved == {key: value for key, value in live.items() if key != "result"}
+
+
+@pytest.mark.parametrize("status, result, words", [
+    ("done", "OK: the helper's answer:\nIt is b.txt.", ["A helper finished", "It is b.txt."]),
+    (
+        "failed",
+        "ERROR: the helper ended without an answer: Ollama isn't running.",
+        ["A helper didn\u2019t finish", "Ollama isn't running."],
+    ),
+    ("cancelled", "ERROR: x", ["A helper didn\u2019t finish", "You stopped it"]),
+])  # fmt: skip
+def test_the_terminal_says_it_as_well(capsys, status, result, words) -> None:
+    note = {"id": "d1", "kind": "dream", "label": "Check", "status": status, "result": result}
+    shown = _RenderState()
+    for kind in ("tool_call", "tool_result"):
+        render_event(Message(kind, reported(message(note))), shown)
+    said = capsys.readouterr().out
+    assert all(word in said for word in words), said
+    assert "without an answer" not in said
+
+
+def test_what_the_model_has_read_itself_is_not_told_again(tmp_path) -> None:
+    jobs = BackgroundExecutor()
+    ctx = ToolContext(root=tmp_path, background=jobs)
+    for tool, name in (("task_wait", "task_id"), ("task_output", "id")):
+        job = jobs.submit_dream("look", lambda _: "OK: the helper's answer:\nFound it.")
+        jobs.wait(job, timeout=5)
+        assert "Found it." in dispatch(tool, {name: job}, ctx)
+        assert jobs.drain_notifications() == []
+
+
+# ------------------------------------------------------------------------ Stop --
+
+
+def test_stopping_a_helper_ends_what_it_asks_its_model(gw, ollama) -> None:
+    # Only its report was dropped. The model worked on for nobody, and a message had to wait.
+    job = send_a_helper(gw, ollama)
+    assert gw.engine.background.stop(job).status == "cancelled"
+    _until(lambda: ollama.hung_up == ["/api/chat"])
+    assert gw.engine.background.drain_notifications(gw.session["id"]) == []
+    time.sleep(0.2)
+    assert len(ollama.worked()) == 1
+
+
+@pytest.mark.parametrize("status, title, result, words", [
+    ("done", "npm run build", "PASS (exit code 0)\n(no output)", ("Ran in the background", "")),
+    (
+        "failed",
+        "npm test",
+        "FAIL (exit code 1)\n--- stdout ---\n2 failed",
+        ("Ran in the background", "Ended with an error (code 1)"),
+    ),
+    (
+        "cancelled",
+        "npm run dev",
+        "ERROR: stopped\n--- stdout so far ---\nup on 3000",
+        ("Ran in the background", "You stopped it"),
+    ),
+])  # fmt: skip
+def test_a_command_that_ended_says_how(status, title, result, words) -> None:
+    note = {"id": "b1", "kind": "bash", "label": title, "status": status, "result": result}
+    step = reported(message(note))
+    assert (step["step"], step["outcome"]) == words
+    assert step["ok"] is (status == "done")
+    assert step["body"]["command"] == title

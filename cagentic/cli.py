@@ -902,6 +902,7 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
     from .agent import _RenderState, render_event
     from .engine import Message, _extract_plan, _summarize_args, _tidy_calls
     from .services.compact import is_turn_start
+    from .steps import reported
     from .tool_labels import label_pair, permission_label
 
     convo = [m for m in messages if m.get("role") != "system"]
@@ -922,6 +923,9 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
         if role == "user" and is_turn_start(m):
             shown, calls = _RenderState(), []
             _show_question(_typed(m))
+        elif role == "user" and m.get("_job"):
+            for kind in ("tool_call", "tool_result"):
+                render_event(Message(kind, reported(m)), shown)
         elif role == "assistant":
             steps, content = _extract_plan(content)
             if steps:

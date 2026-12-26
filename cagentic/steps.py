@@ -17,7 +17,7 @@ from typing import Any
 
 from . import diff, open_file
 from .permissions import EDIT_TOOLS, SHELL_TOOLS
-from .tool_labels import step_name
+from .tool_labels import COMMAND_ENDED, HELPER_ENDED, HELPER_UNFINISHED, step_name
 
 # Characters of one step that the page gets. The tools cut their own answers at about as many.
 LIMIT = 16_000
@@ -163,6 +163,8 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
         return _step(tool, "unrun", "unrun", about, refused, body)
     if tool == "agent_call" and (not failed or error.startswith("the helper ")):
         return _helped(about, failed, error, result)
+    if tool == "agent_call_async" and not failed:
+        return _step(tool, "ok", "ok", about, "It goes on in the background", None)
     exit_code, http = _EXIT.match(first), _HTTP.match(first)
     if exit_code and exit_code[1] != "0":
         # It did run. Only what it ran went wrong.
@@ -196,6 +198,39 @@ def _helped(about: str, failed: bool, error: str, result: str) -> dict[str, Any]
         body["note"] = "\n".join(["What it did:", *steps])
     shown = body if body["text"] or steps else None
     return _step("agent_call", "bad" if failed else "ok", "ok", about, outcome, shown)
+
+
+def reported(message: dict) -> dict[str, Any]:
+    """The step that a chat shows for a job in the background that has ended: all that an ordinary
+    one has, from its call and from its result. *message* is one of `background.message`."""
+    job, result = message["_job"], str(message.get("content") or "").partition("\n")[2]
+    title, stopped = job["title"], job["status"] == "cancelled"
+    failed, first = job["status"] == "failed", result.partition("\n")[0]
+    did: tuple[str, ...]
+    if job["kind"] == "bash":
+        name, did = "command_report", COMMAND_ENDED
+        said = told("run_bash", {"command": title}, result, title) | {"step": did[0]}
+    else:
+        name, did = "helper_report", HELPER_UNFINISHED if failed or stopped else HELPER_ENDED
+        said = _helped(title, failed or stopped, first[6:].strip() if failed else "", result)
+        said["step"] = did[0]
+    if stopped:
+        said |= {"went": "unrun", "outcome": "You stopped it"}
+    return {
+        "id": job["id"],
+        "job": job["id"],
+        "name": name,
+        "summary": title,
+        "ok": not failed and not stopped,
+        "first_line": first[:300],
+        "result": result,
+        "label": did[0],
+        "label_plural": did[1],
+        "did": did[-2:],
+        "ask": did[0],
+        "doing": did[0],
+        **said,
+    }
 
 
 def _step(

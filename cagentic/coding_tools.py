@@ -667,31 +667,36 @@ def t_agent_call(args: dict, ctx: ToolContext) -> str:
     engine = getattr(ctx, "engine", None)
     if engine is None:
         return "ERROR: engine not available for sub-agent"
-    from .subagent import Trace, fork_subagent, why_no_helper
-
-    prompt = args["prompt"]
-    model = args.get("model")
     try:
         groups = _requested_groups(args)
     except UnknownToolGroup as exc:
         return f"ERROR: {exc}"
+    from .subagent import why_no_helper
 
     if why := why_no_helper(engine.state, groups):
         return f"ERROR: {why}"
+    # It ran on to its own end after Stop, and the chat took no message until then.
+    return _helper_result(engine, args, groups, getattr(engine, "stopping", None))
 
-    # What the child did, not just what it concluded. A sub-agent used to report
-    # a paragraph of prose with no way to tell whether it had read the right
-    # files, run anything, or simply made the answer up.
+
+def _helper_result(engine, args: dict, groups: set[str] | None, stop_asked=None) -> str:
+    """Have a helper do the job, and what its chat reads about it.
+
+    What the child did, not just what it concluded. A sub-agent used to report
+    a paragraph of prose with no way to tell whether it had read the right
+    files, run anything, or simply made the answer up.
+    """
+    from .subagent import Trace, fork_subagent
+
     trace = Trace()
     answer = fork_subagent(
         engine,
-        prompt,
-        model=model,
+        args["prompt"],
+        model=args.get("model"),
         title=args.get("title", "subagent"),
         tool_groups=groups,
         on_event=trace.note,
-        # It ran on to its own end after Stop, and the chat took no message until then.
-        stop_asked=getattr(engine, "stopping", None),
+        stop_asked=stop_asked,
     )
     if not answer.startswith("ERROR: "):
         # A line of its own, because an answer can begin in any way, also with "ERROR".
@@ -705,10 +710,9 @@ def t_agent_call_async(args: dict, ctx: ToolContext) -> str:
     bg = getattr(ctx, "background", None)
     if engine is None or bg is None:
         return "ERROR: engine/background not available"
-    from .subagent import fork_subagent, why_no_helper
+    from .engine import _summarize_args
+    from .subagent import why_no_helper
 
-    prompt = args["prompt"]
-    model = args.get("model")
     try:
         groups = _requested_groups(args)
     except UnknownToolGroup as exc:
@@ -716,11 +720,16 @@ def t_agent_call_async(args: dict, ctx: ToolContext) -> str:
     if why := why_no_helper(engine.state, groups):
         return f"ERROR: {why}"
 
-    def _run(p):
-        return fork_subagent(engine, p, model=model, tool_groups=groups)
-
-    job_id = bg.submit_dream(prompt, _run, chat=getattr(engine, "session_id", None) or "")
-    return f"OK: dream {job_id} dispatched (will surface on completion)"
+    job_id = bg.submit_dream(
+        args["prompt"],
+        lambda _prompt: _helper_result(engine, args, groups),
+        chat=getattr(engine, "session_id", None) or "",
+        title=_summarize_args("agent_call_async", args),
+    )
+    return (
+        f"OK: a helper has started on it in the background ({job_id}). Its answer comes to this "
+        "chat by itself when it is done, and the user sees it here too. Don't wait for it."
+    )
 
 
 # ============================================================================

@@ -23,6 +23,7 @@ from typing import Any, Callable, Generator, Iterator, Literal, NamedTuple
 
 from . import hang_up, hooks, learn, permissions, reasoning, text_files, tuning, ui
 from .background import BackgroundExecutor
+from .background import message as background_message
 from .config import set_model_capability
 from .ollama_client import (
     OllamaClient,
@@ -61,7 +62,7 @@ from .services.compact import (
 from .services.transcript import record as record_transcript
 from .state import AppState
 from .steps import STOPPED as STOPPED_STEP
-from .steps import told
+from .steps import reported, told
 from .tasks import TaskGraph, TaskKind, new_id
 from .tool_labels import running_label, words
 from .tools import (
@@ -2612,15 +2613,10 @@ class QueryEngine:
         nudged = corrected = False
         for step in range(max_steps):
             for note in self.background.drain_notifications(self.session_id or ""):
-                inject = (
-                    f"[background] {note['kind']} {note['id']} "
-                    f"finished ({note['status']}): {note['label']}\n{note['result']}"
-                )
-                self.messages.append({"role": "user", "content": inject})
-                yield Message(
-                    "warn",
-                    {"text": f"background {note['id']} {note['status']} — injected"},
-                )
+                self.messages.append(ended := background_message(note))
+                row = reported(ended)
+                yield Message("tool_call", row, task_id=note["id"])
+                yield Message("tool_result", row, task_id=note["id"])
             if self.most_steps and step == max_steps - 1:
                 # What it has found is worth more than nothing, which is all its chat would get.
                 self._nudge = _LAST_STEP_NUDGE

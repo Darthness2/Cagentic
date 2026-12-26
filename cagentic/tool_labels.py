@@ -293,6 +293,17 @@ _DID: dict[str, tuple[str, str]] = {
 }
 
 
+# What went on in the background and has ended is a step of its own, though nothing was called.
+# The last two are for the line over several steps.
+HELPER_ENDED = ("A helper finished", "{n} helpers finished")
+HELPER_UNFINISHED = ("A helper didn\u2019t finish", "{n} helpers didn\u2019t finish")
+COMMAND_ENDED = (
+    "Ran in the background",
+    "Ran a command in the background",
+    "Ran {n} commands in the background",
+)
+
+
 def activity_pair(name: str) -> tuple[str, str]:
     """How a finished step is told in the line over all of them: one, and `{n}` of them."""
     return _DID.get(str(name or "").strip()) or label_pair(name)

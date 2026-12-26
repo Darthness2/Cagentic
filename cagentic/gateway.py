@@ -65,6 +65,7 @@ from . import (
     reminders,
     routines,
     sessions,
+    steps,
     storage,
     tuning,
     web,
@@ -677,7 +678,7 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
     guard dropped is left out: it never ran, and the live page never showed it.
     One that Stop came before did stand there, and it says so.
     """
-    from . import steps, tool_labels
+    from . import tool_labels
     from .engine import _summarize_args
     from .tools import canonical_name
 
@@ -2150,6 +2151,12 @@ class Gateway:
                         # Said when it was sent; the message is still only read in part.
                         shown["note"] = SENT_IN_PART
                     out.append(shown)
+                elif m.get("_job"):
+                    # What ended in the background while this reply was being written.
+                    step = steps.reported(m)
+                    del step["result"]  # the page has it in `body`, as from any other step
+                    item = {"role": "assistant", "content": "", "tools": [step["name"]]}
+                    out.append(item | {"tool_details": [step]})
             elif role == "assistant" and not m.get("_retracted"):
                 thinking, content = reasoning.split(content, m.get("thinking") or "")
                 plan, without_plan = _extract_plan(content)

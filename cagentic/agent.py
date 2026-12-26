@@ -371,7 +371,9 @@ def _outcome(result: str) -> str:
     """What came of a call, for the end of its row: "203 lines", "+4 -1", the reason it failed."""
     first, _, rest = result.removeprefix("OK: the helper's answer:\n").partition("\n")
     failed = first.startswith("ERROR:")
-    first = re.sub(r"^(?:ERROR|OK):\s*", "", first).strip()
+    first = re.sub(
+        r"^(?:ERROR:(?: the helper ended without an answer:)?|OK:)\s*", "", first
+    ).strip()
     if size := re.fullmatch(r"(?:.+ {2})?\(([^()]+)\)(?: {2}(.+))?", first):
         return ui.single_line(size[1] + (f", {size[2]}" if size[2] else ""))
     if change := re.match(r"\S+ .* (\+\d+) (-\d+)(?: |$)", first):
@@ -443,7 +445,9 @@ def _render_result(call: dict, result: str, first_line: str, ok: bool, rs: _Rend
         # second of two files that were read, so nobody saw what else had been kept.
         ui.tool_result(re.sub(r"^OK: | \[\w+\]", "", first_line) + "  (/memory undo)")
         return
-    if why := "" if ok else _not_run(first_line):
+    # A job in the background that was stopped, by the person or with Cagentic, did run.
+    stopped = str(call.get("outcome") or "") if call.get("job") and call["went"] == "unrun" else ""
+    if why := "" if ok else stopped or _not_run(first_line):
         _print_tool_line(
             "×", call.get("ask") or _tool_heading(name, labels, 1), about, why, ui.MUTED
         )

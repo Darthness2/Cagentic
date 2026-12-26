@@ -3277,6 +3277,7 @@ def t_task_wait(args: dict, ctx: ToolContext) -> str:
         return f"ERROR: no background job {args['task_id']}"
     if job.status == "running":
         return f"still running after {timeout:g}s\n{_job_text(job)}"
+    bg.heard(job.id)
     return _truncate_ends(f"{job.id} finished {job.status}\n\n{job.result}")
 
 
@@ -3287,6 +3288,8 @@ def t_task_output(args: dict, ctx: ToolContext) -> str:
     if bg is not None:
         job = bg.status(tid)
         if job:
+            if job.status != "running":
+                bg.heard(job.id)
             return _truncate_ends(f"[bg {job.id} status={job.status}]\n{_job_text(job)}")
     if tasks is not None:
         t = tasks.get(tid)

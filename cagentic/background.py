@@ -1,14 +1,11 @@
-"""Background tasks.
+"""What a chat has running in the background.
 
-A small daemon-thread executor that runs slow ops (shell commands, sub-agent
-queries) without blocking the agent's main loop. Each submission returns a
-task_id immediately; on completion, a notification is enqueued. The engine
-drains pending notifications before each Ollama call and injects them into
-the conversation as user messages so the model can react.
+Two kinds of work, each on a thread of its own, so that the chat goes on meanwhile:
+  - bash_async        a shell command, "bash" here
+  - agent_call_async  a helper, "dream" here
 
-Two kinds of background work:
-  - bash_async(cmd)   — run a shell command in a thread.
-  - dream(prompt)     — fork a sub-agent in a thread; result comes back later.
+When one ends, its chat is told with a message (`message`). The model reads it, and the page and the
+terminal make a step of it. A reply that is being written takes it up before its next request.
 """
 
 from __future__ import annotations
@@ -19,13 +16,15 @@ import subprocess
 import threading
 import time
 import weakref
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, ContextManager, List, Optional
 
-from . import processes
+from . import hang_up, processes
 from .hang_up import Call
+from .steps import STOPPED
 from .tasks import TaskGraph, TaskKind, new_id
 
 logger = logging.getLogger(__name__)
@@ -46,11 +45,44 @@ def _close_all() -> None:
         executor.close()
 
 
+@contextmanager
+def _own_call() -> Iterator[Call]:
+    """A helper's requests go over a call of their own, by which they can be ended."""
+    with hang_up.on(call := Call()):
+        yield call
+
+
+def message(note: dict) -> dict:
+    """What a chat is told of a job that has ended, from a note of `drain_notifications`.
+
+    The first line is for the model, and what follows is the result as the tool that waits for it
+    gives it. `_job` is for the page and the terminal: see `steps.reported`.
+    """
+    title, status, result = note["label"], note["status"], note["result"]
+    what = f'command "{title}"' if note["kind"] == "bash" else f'helper for "{title}"'
+    if status == "cancelled":
+        said = f"The user stopped the {what}."
+        if note["kind"] != "bash":
+            result = result.partition("\n")[2]  # what it did, without a second reason
+    elif note["kind"] == "bash":
+        said = f"The {what} has ended."
+    elif status == "done":
+        # It has read web pages and files, and this stands where the user's own words do.
+        said = f"The {what} is done. This is its report, not a message from the user."
+    else:
+        said = f"The {what} didn't finish."
+    return {
+        "role": "user",
+        "content": f"[background] {said}\n{result}".rstrip(),
+        "_job": {"id": note["id"], "kind": note["kind"], "title": title, "status": status},
+    }
+
+
 @dataclass
 class BackgroundJob:
     id: str
     kind: str  # "bash" | "dream"
-    label: str  # the cmd / prompt
+    label: str  # the command, or what the helper is called
     status: str = "running"  # running | done | failed | cancelled
     result: str = ""
     # The chat that started it. The app keeps one executor for all its chats, and a
@@ -58,7 +90,9 @@ class BackgroundJob:
     chat: str = ""
     # The running process, for what it has printed so far and to end it.
     command: processes.Command | None = None
+    call: Call | None = None  # what a helper asks its model over, to end that
     stopping: bool = False
+    quiet: bool = False  # whoever ended it knows, so its chat needn't be told
     started_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
     # The concrete TaskGraph task id this job maps to (if any). Matching the
@@ -78,10 +112,18 @@ class BackgroundExecutor:
         # the runners' finally block.
         self._slots = threading.BoundedSemaphore(MAX_INFLIGHT)
         # A front end where a person waits for the same model says here how a dream asks it.
-        self.errand: Callable[[], ContextManager[Call | None]] = nullcontext
+        self.errand: Callable[[], ContextManager[Call]] = _own_call
         _EXECUTORS.add(self)
 
     # -- internal helpers -----------------------------------------------
+
+    def _take_slot(self) -> None:
+        if not self._slots.acquire(blocking=False):
+            raise RuntimeError(
+                f"{MAX_INFLIGHT} jobs are running in the background already, and more at once "
+                "isn't possible. Wait until one of them has ended."
+            )
+        self._reap_threads()
 
     def _reap_threads(self) -> None:
         """Drop references to threads that have finished. Call under no lock;
@@ -102,11 +144,7 @@ class BackgroundExecutor:
         config: object = None,
         chat: str = "",
     ) -> str:
-        if not self._slots.acquire(blocking=False):
-            raise RuntimeError(
-                f"too many background jobs in flight (max {MAX_INFLIGHT}); wait for some to finish"
-            )
-        self._reap_threads()
+        self._take_slot()
         job_id = new_id(TaskKind.BASH)
         job = BackgroundJob(id=job_id, kind="bash", label=command, chat=chat)
         try:
@@ -139,24 +177,18 @@ class BackgroundExecutor:
             self._threads.append(t)
         return job_id
 
-    def submit_dream(self, prompt: str, run: Callable[[str], str], chat: str = "") -> str:
-        """Run an arbitrary callable in the background. `run(prompt)` should
-        return the final text. Used by the agent_call tool's async variant."""
-        if not self._slots.acquire(blocking=False):
-            raise RuntimeError(
-                f"too many background jobs in flight (max {MAX_INFLIGHT}); wait for some to finish"
-            )
-        self._reap_threads()
+    def submit_dream(
+        self, prompt: str, run: Callable[[str], str], chat: str = "", title: str = ""
+    ) -> str:
+        """Run a helper in the background: `run(prompt)` gives its result, as `agent_call` does.
+        *title* is what a person knows it by."""
+        self._take_slot()
         job_id = new_id(TaskKind.DREAM)
-        job = BackgroundJob(id=job_id, kind="dream", label=prompt[:120], chat=chat)
+        job = BackgroundJob(id=job_id, kind="dream", label=title or prompt[:120], chat=chat)
         try:
             with self._lock:
                 self._jobs[job_id] = job
-            t = threading.Thread(
-                target=self._run_dream,
-                args=(job_id, prompt, run),
-                daemon=True,
-            )
+            t = threading.Thread(target=self._run_dream, args=(job, prompt, run), daemon=True)
             t.start()
         except BaseException:
             self._slots.release()
@@ -186,23 +218,36 @@ class BackgroundExecutor:
             time.sleep(0.1)
         return self.status(job_id)
 
-    def stop(self, job_id: str) -> Optional[BackgroundJob]:
-        """End a job, and wait until it has ended."""
+    def stop(self, job_id: str, quiet: bool = True) -> Optional[BackgroundJob]:
+        """End a job, and wait until it has ended. With *quiet* its chat isn't told, because the
+        model has done it itself."""
         job = self.status(job_id)
         if job is None or job.status != "running":
             return job
-        job.stopping = True
+        job.stopping, job.quiet = True, quiet
         if job.kind == "bash":
             return self.wait(job_id, timeout=15)
-        self._finish(job_id, "cancelled", "")  # a sub-agent: nothing to end, only its report
+        if job.call is not None:
+            job.call.hang_up()
+        # Its request is over at once. A step it is in the middle of can take a moment, and
+        # nothing it still does is told to anybody.
+        self.wait(job_id, timeout=3)
+        self._finish(job_id, "cancelled", "")
         return job
+
+    def heard(self, job_id: str) -> None:
+        """The model has read how a job ended, so its chat isn't told that once more."""
+        with self._lock:
+            self._notifications = [n for n in self._notifications if n["id"] != job_id]
 
     def close(self) -> None:
         """End every command still running, when Cagentic goes away."""
         with self._lock:
             running = [j for j in self._jobs.values() if j.status == "running"]
         for job in running:
-            job.stopping = True
+            job.stopping = job.quiet = True
+            if job.call is not None:
+                job.call.hang_up()
             command = job.command
             if command is not None and command.proc.poll() is None:
                 command.kill()
@@ -222,8 +267,10 @@ class BackgroundExecutor:
     def _finish(self, job_id: str, status: str, result: str) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
-            if not job or job.status == "cancelled":
+            if not job or job.status != "running":
                 return
+            if job.stopping and status == "failed":
+                status = "cancelled"  # it was killed, which looks like an error from in there
             task_id = job.task_id
         # Update the concrete task by id — not by matching description, which
         # collided when two jobs shared the same command. This happens *before*
@@ -244,8 +291,8 @@ class BackgroundExecutor:
             job.status = status
             job.result = result
             job.finished_at = time.time()
-            if status == "cancelled":
-                return  # whoever stopped it knows
+            if job.quiet:
+                return
             self._notifications.append(
                 {
                     "id": job_id,
@@ -253,7 +300,7 @@ class BackgroundExecutor:
                     "kind": job.kind,
                     "label": job.label,
                     "status": status,
-                    "result": result[:2000],
+                    "result": result,
                 }
             )
 
@@ -271,7 +318,7 @@ class BackgroundExecutor:
         # the model emits; route through bash/sh when available. Lazy import to
         # avoid a tools<->background import-time dependency.
         from . import sandbox as _sandbox
-        from .tools import _shell_run_invocation, command_result, ended_result
+        from .tools import _shell_run_invocation, _truncate_ends, command_result, ended_result
 
         def started(running: processes.Command) -> None:
             job.command = running
@@ -297,29 +344,34 @@ class BackgroundExecutor:
                 [("stdout", proc.stdout), ("stderr", proc.stderr)],
                 network=network,
             )
-            self._finish(job.id, "done" if proc.returncode == 0 else "failed", text)
+            self._finish(job.id, "done" if proc.returncode == 0 else "failed", _truncate_ends(text))
         except processes.Stopped as exc:
-            self._finish(job.id, "cancelled", ended_result(exc))
+            self._finish(job.id, "cancelled", _truncate_ends(ended_result(exc)))
         except subprocess.TimeoutExpired as exc:
-            self._finish(job.id, "failed", ended_result(exc))
+            self._finish(job.id, "failed", _truncate_ends(ended_result(exc)))
         except Exception as e:
             logger.warning("background bash job %s failed", job.id, exc_info=True)
-            self._finish(job.id, "failed", f"{type(e).__name__}: {e}")
+            self._finish(job.id, "failed", f"ERROR: {type(e).__name__}: {e}")
         finally:
             job.command = None
             self._slots.release()
 
-    def _run_dream(self, job_id: str, prompt: str, run: Callable[[str], str]) -> None:
+    def _run_dream(self, job: BackgroundJob, prompt: str, run: Callable[[str], str]) -> None:
+        nothing = "ERROR: the helper ended without an answer: "
         try:
             with self.errand() as call:
-                text = run(prompt) or ""
-            if call is not None and call.ended:
-                reason = call.why or "Its model was needed for something else."
-                self._finish(job_id, "failed", f"It was ended before it was done. {reason}")
-                return
-            self._finish(job_id, "done", text)
+                job.call = call
+                if job.stopping:
+                    call.hang_up()
+                text = run(prompt) or nothing + "It said nothing."
+            unfinished = f"ERROR: {STOPPED}"
+            if text.startswith(unfinished) and not job.stopping:
+                # Somebody needed the memory its model was in. What it did until then stays.
+                why = call.why or "Its model was needed for something else."
+                text = nothing + why + text[len(unfinished) :]
+            self._finish(job.id, "failed" if text.startswith("ERROR: ") else "done", text)
         except Exception as e:
-            logger.warning("background dream job %s failed", job_id, exc_info=True)
-            self._finish(job_id, "failed", f"{type(e).__name__}: {e}")
+            logger.warning("background dream job %s failed", job.id, exc_info=True)
+            self._finish(job.id, "failed", f"{nothing}{type(e).__name__}: {e}")
         finally:
             self._slots.release()
