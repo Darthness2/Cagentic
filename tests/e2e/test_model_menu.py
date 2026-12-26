@@ -15,6 +15,7 @@ import os
 import socket
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -207,6 +208,20 @@ def slowly(pg, path: str, seconds: float, times: int = 1) -> None:
         route.fulfill(response=answer)
 
     pg.route(path, handle)
+
+
+def held(pg, path: str) -> Callable[[], None]:
+    """Answers of *path* wait for the returned function; the gateway acts on them at once."""
+    go: list[bool] = []
+
+    def handle(route):
+        answer = route.fetch()
+        while not go:
+            pg.wait_for_timeout(20)
+        route.fulfill(response=answer)
+
+    pg.route(path, handle)
+    return lambda: go.append(True)
 
 
 # -- the header says which model answers -------------------------------------------------------
@@ -479,13 +494,14 @@ def test_a_choice_stays_with_its_chat_when_another_one_is_opened_at_once(gw, pg,
     one, two = two_chats(pg)
     ollama.inside.clear()
     pg.evaluate("memPoll()")
-    slowly(pg, "**/api/model", 0.8)
+    taken = held(pg, "**/api/model")
 
     pg.click("#modelSwitch")
     pg.click(f'#mmList [data-m="{LLAMA}"]')
     pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
     until(pg, f"state.currentId === '{one}'")
     assert pg.inner_text("#msName") == "Qwen3 0.6B"
+    taken()
     until(pg, "!mm.switching")
     pg.wait_for_timeout(100)
     assert pg.inner_text("#msName") == "Qwen3 0.6B"
@@ -496,7 +512,7 @@ def test_a_choice_stays_with_its_chat_when_another_one_is_opened_at_once(gw, pg,
 @pytest.mark.parametrize("opened", ["another chat", "a new chat"])
 def test_a_choice_right_after_a_click_on_another_chat_is_for_that_one(gw, pg, opened) -> None:
     one, two = two_chats(pg)
-    slowly(pg, "**/api/chats/load" if opened == "another chat" else "**/api/chats/new", 0.6)
+    arrives = held(pg, "**/api/chats/load" if opened == "another chat" else "**/api/chats/new")
     if opened == "another chat":
         pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
     else:
@@ -505,12 +521,37 @@ def test_a_choice_right_after_a_click_on_another_chat_is_for_that_one(gw, pg, op
     pg.click(f'#mmList [data-m="{LLAMA}"]')
     assert pg.inner_text("#msName") == "Llama 3.2 3B"
     assert pg.evaluate("state.currentId") == two  # the other one isn't there yet
+    arrives()
 
     until(pg, "!mm.switching")
     now = pg.evaluate("state.currentId")
     assert now == one if opened == "another chat" else now not in (one, two)
     assert pg.inner_text("#msName") == "Llama 3.2 3B"
     assert (gw._model_spec, gw.shown_chat(two).spec) == (LLAMA, QWEN)
+
+
+@pytest.mark.parametrize("opened", ["another chat", "a new chat"])
+def test_a_chat_that_arrives_late_leaves_the_open_menu_alone(gw, pg, opened) -> None:
+    # The composer took the keyboard when the chat was there. That closed the menu under the pointer,
+    # the click meant for a model hit the chat behind it, and the rest of the word went in there.
+    one, _two = two_chats(pg)
+    arrives = held(pg, "**/api/chats/load" if opened == "another chat" else "**/api/chats/new")
+    if opened == "another chat":
+        pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
+    else:
+        pg.click("#sidebarNewChatBtn")
+    pg.click("#modelSwitch")
+    pg.keyboard.type("lla")
+    before = pg.evaluate("state.currentId")
+    arrives()
+    until(pg, f"state.currentId !== '{before}'")
+    pg.wait_for_timeout(150)
+    pg.keyboard.type("ma")
+    assert pg.evaluate("[modelMenuOpen(),$('#mmSearch').value,input.value]") == [True, "llama", ""]
+    pg.keyboard.press("Enter")
+    until(pg, "!mm.switching")
+    assert gw._model_spec == LLAMA
+    assert pg.evaluate("document.activeElement.id") == "input"
 
 
 def test_deleting_the_open_chat_leaves_an_empty_one_with_its_model(gw, pg) -> None:

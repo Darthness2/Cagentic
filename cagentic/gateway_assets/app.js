@@ -4641,13 +4641,13 @@ async function boot(){
 }
 async function newChat(){
   if(!state.bootReady||state.creatingChat) return;
-  state.creatingChat=true; setBootReady(true);
+  state.creatingChat=true; setBootReady(true); closeModelMenu(); // asked for from inside it, with the keys
   const from=_draftKey;
   try{
     // What is typed from here on is for the new chat.
     switchDraft({});
     const r=await api('/api/chats/new',{}), current=requireCurrent(r); state.chats=r.chats; setCurrent(current); renderSessions();
-    clearViewport(); closeSessions(false,false); input.focus(); setConnectionState('online');
+    clearViewport(); closeSessions(false,false); if(!movedOn()) input.focus(); setConnectionState('online');
     return true;
   }catch(e){
     state.sendInNewChat=false;
@@ -4661,7 +4661,10 @@ async function newChat(){
 }
 // Opening a chat is mostly done to go on with it. On a touch screen that would push the keyboard over
 // the conversation, so there the conversation gets the focus.
-function focusChat(){ if(!_naming) (matchMedia('(hover: hover)').matches?input:$('#mainContent')).focus(); }
+function focusChat(){ if(!_naming&&!movedOn()) (matchMedia('(hover: hover)').matches?input:$('#mainContent')).focus(); }
+// A chat takes a moment to arrive. Whoever is in the model menu or in a window by then stays there: the
+// menu closed under the pointer, and the rest of a word went into the message box.
+function movedOn(){ return modelMenuOpen()||!!_visibleDialog(); }
 let _opening=0, _openingId='';
 async function loadChat(id){
   if(!state.bootReady) return;
