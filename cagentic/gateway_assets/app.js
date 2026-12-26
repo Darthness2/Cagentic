@@ -6652,7 +6652,7 @@ function stRenderProviders(){
       on=p.models>0&&!off;
       // "No models yet" was also said of an address where nothing answers.
       label=_stChecking.has(name)?'Checking…':off?(/isn.t installed/.test(mem.problem)?'Not installed':far?'Can’t be reached':'Not running')
-        :on?count:mem.available?'No models yet':mem.ollama==='starting'?'Starting…':mem.ollama==='slow'?'Not answering':'Checking…';
+        :on?count.replace(' ',' chat '):mem.available?'No models yet':mem.ollama==='starting'?'Starting…':mem.ollama==='slow'?'Not answering':'Checking…';
       if(label==='Checking…') on=false;
       card.querySelector('.st-provider-kind').textContent=p.elsewhere?'On another computer':'On this computer';
       const host=$('#setOllamaHost'), says=refused||(off&&far&&!_stTyped.has(host.id)?(p.host||'').replace(/^https?:\/\//,'')+' doesn’t answer. Ollama has to run there, with “Expose Ollama to the network” turned on in its settings.':'');
