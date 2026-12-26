@@ -545,6 +545,7 @@ def test_setup_dry_run_does_not_save(monkeypatch, capsys):
         lambda _cfg: pytest.fail("dry-run setup must not save"),
     )
 
+    monkeypatch.setattr(cli.model_choice, "for_later", lambda name, _cfg: (name, ""))
     assert cli.main(["setup", "--model", "test-model", "--dry-run", "--format", "json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["dry_run"] is True
@@ -724,6 +725,7 @@ def test_setup_save_failure_returns_a_clean_exit(monkeypatch):
         "save",
         lambda _cfg: (_ for _ in ()).throw(OSError("disk full")),
     )
+    monkeypatch.setattr(cli.model_choice, "for_later", lambda name, _cfg: (name, ""))
     assert cli.main(["setup", "--model", "test-model"]) == 1
 
 

@@ -3756,6 +3756,7 @@ def _save_setup(
     *,
     dry_run: bool,
     output_format: str,
+    warning: str = "",
 ) -> int:
     payload = {
         "ok": True,
@@ -3763,6 +3764,10 @@ def _save_setup(
         "config": str(config.config_path()),
         "changes": changes,
     }
+    if warning and output_format == "json":
+        payload["warning"] = warning
+    elif warning:
+        ui.warn(warning)
     if dry_run:
         if output_format == "json":
             _json(payload)
@@ -4231,7 +4236,19 @@ def setup_command(
         raise click.UsageError(
             "pass at least one setup option, or use --interactive to be prompted"
         )
-    return _save_setup(cfg, changes, dry_run=dry_run, output_format=output_format)
+    warning = ""
+    if model is not None:
+        try:
+            with contextlib.redirect_stdout(sys.stderr):  # where the look is shown
+                cfg["model"], warning = model_choice.for_later(model, cfg)
+        except model_choice.CannotChat as exc:
+            message = f"{model_choice.in_one_line(exc, exc.outside)}. No settings were changed"
+            if output_format == "json":
+                _json({"ok": False, "error": message})
+            else:
+                ui.error(message)
+            return 1
+    return _save_setup(cfg, changes, dry_run=dry_run, output_format=output_format, warning=warning)
 
 
 @cli.command("login")

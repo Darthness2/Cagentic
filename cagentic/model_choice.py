@@ -105,6 +105,10 @@ class Unusable(Exception):
         self.near = near
 
 
+class CannotChat(Unusable):
+    """It is here, and nobody can talk to it, whatever is done."""
+
+
 def same(spec: str, other: str) -> bool:
     """Whether two spellings are one model: `qwen3`, `QWEN3:latest` and `ollama:qwen3` are."""
     (provider, name), (theirs, their_name) = parse_model(spec), parse_model(other)
@@ -453,7 +457,7 @@ def resolve(
     if not found:
         raise trouble or _not_installed(typed, models)
     if found[0].cant:
-        raise Unusable(
+        raise CannotChat(
             f"{found[0].name} can't be used here. {found[0].cant}",
             in_chat=_LIST,
             outside=_names(models, "installed"),
@@ -463,6 +467,20 @@ def resolve(
     if wake and local_models.is_big(found[0].spec):
         _wake_magnitude()
     return found[0]
+
+
+def for_later(typed: str, cfg: dict) -> tuple[str, str]:
+    """What `cagentic setup --model` saves, and what is still missing before it can be used.
+
+    A script can set a computer up before its models are there, so one that isn't is saved as it
+    was typed. Raises `CannotChat` for one that will never do.
+    """
+    try:
+        return resolve(typed, cfg, wake=False).spec, ""
+    except CannotChat:
+        raise
+    except Unusable as exc:
+        return typed, in_one_line(exc, exc.outside)
 
 
 def _row(number: int, shown: list[str]) -> str:

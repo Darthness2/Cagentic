@@ -1504,6 +1504,25 @@ def test_set_says_what_a_setting_is_and_what_it_is_called(
     assert "num_ctx" not in cfg and not cfg["ollama"].get("num_thread")
 
 
+def test_a_setup_by_a_script_looks_at_the_model_too(ollama, capsys) -> None:
+    """`cagentic setup --model "Qwen3 0.6B"` saved those words, and the next start answered "Qwen3
+    0.6B isn't installed. Did you mean Qwen3 0.6B?". A model that only makes embeddings was saved
+    as well. One that isn't here yet is: a computer can be set up before its models are there."""
+    ollama.models = [tag(QWEN, 0.397, "0.6B"), tag("nomic-embed-text", capabilities=["embedding"])]
+
+    def setup(name: str) -> tuple[int, dict, object]:
+        code = cli.main(["setup", "--model", name, "--format", "json"])
+        return code, json.loads(capsys.readouterr().out), config.load()["model"]
+
+    code, said, saved = setup("Qwen3 0.6B")
+    assert (code, saved) == (0, QWEN) and "warning" not in said
+    code, said, saved = setup("nomic-embed-text")
+    assert (code, saved) == (1, QWEN) and "can't chat" in said["error"]
+    code, said, saved = setup("qwen3:14b")
+    assert (code, saved) == (0, "qwen3:14b")
+    assert said["warning"].startswith("qwen3:14b isn't installed. Download it with: ollama pull")
+
+
 def test_the_setup_asks_for_the_model_like_a_first_start(ollama, answers, monkeypatch) -> None:
     """Its first line took any text for a model, and saved it."""
     ollama.models = [tag("smollm2:135m", 0.1), tag("qwen3:8b")]
