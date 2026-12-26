@@ -8226,7 +8226,7 @@ function mbFit(fit,note){
 }
 // What speaks against a search result before it is opened.
 function mbAgainst(m){
-  const no=m.cannot_chat?['Not for chat',m.cannot_chat]:m.unsupported&&m.fit!=='no'?['Can’t run yet',m.unsupported]:null;
+  const no=m.cannot_chat?['Not for chat',m.cannot_chat]:m.fit==='none'?['No files',m.fit_note]:m.unsupported&&m.fit!=='no'?['Can’t run yet',m.unsupported]:null;
   return no?'<span class="mb-fit mb-fit-no" title="'+esc(no[1])+'"><i aria-hidden="true"></i>'+no[0]+'</span>':mbFit(m.fit,m.fit_note);
 }
 async function mbFetchRecommended(){

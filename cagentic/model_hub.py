@@ -666,7 +666,7 @@ def _model_key(repo: dict) -> str:
 
 def is_hopeless(row: dict) -> bool:
     """Whether it is known of a search result that nothing of it can run on this computer."""
-    return row.get("fit") == "no" or bool(row.get("unsupported"))
+    return row.get("fit") in ("no", "none") or bool(row.get("unsupported"))
 
 
 def group_repos(results: list[dict], first: str = "") -> list[dict]:
@@ -1066,8 +1066,8 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
     """*rows* with what speaks against each on this computer, as far as one can tell from a search.
 
     `fit` and `fit_note` (see `hardware.verdict`) say "no" when even the smallest file is too big,
-    and nothing else: more than that takes a look at the files (see `Listings`). `unsupported` is
-    why it can't run.
+    and "none" when there is no file to download; more than that takes a look at the files (see
+    `Listings`). `unsupported` is why it can't run.
     `fit_guess` is how a decent copy of it probably does, which is only good for an order, and
     `fit_doubt` whether the files could still turn out to be too big.
     """
@@ -1092,6 +1092,8 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
         verdict = hardware.verdict(here.hw, _smallest.get(row["id"]) or least, **model)
         if verdict["fit"] == "no":
             fit, note = "no", re.sub(r"(?<=eeds )about", "at least", verdict["fit_note"])
+        if _smallest.get(row["id"]) == 0:
+            fit, note = "none", "Nothing here can be downloaded: there is no complete GGUF file."
         size = likely or known.get(key, 0)
         guess = "no" if why else hardware.fit(here.hw, size, **model)
         # The guess is parameters times bits. A real file holds more, up to half as much again:
@@ -1938,11 +1940,17 @@ def repository(repo: str) -> dict:
     if unknown:
         _log.info("could not read about %s: %s", repo, row)
         row = _repo_summary({"id": repo}) or {}
+    why, longest = row.get("cannot_chat", ""), row.get("context_length", 0)
+    # A whole model says how long a context it takes, and an adapter doesn't. Where the names of the
+    # files give nothing away either, their size does: no model comes in less than this without it.
+    small = max((q["size"] for q in info["quants"]), default=0) < 2e8
+    if not why and small and row.get("architecture") and not longest and info["quants"]:
+        why = _CANNOT_CHAT["part"]
     return {
         **info,
         "architecture": "" if unknown else architecture(repo),
-        "context_length": row.get("context_length", 0),
-        "cannot_chat": row.get("cannot_chat", ""),
+        "context_length": longest,
+        "cannot_chat": why,
     }
 
 

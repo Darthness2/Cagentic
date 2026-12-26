@@ -1027,6 +1027,42 @@ def test_a_row_near_the_limit_is_looked_into_as_well(gw, monkeypatch) -> None:
     assert sorted(asked) == [*sorted(_fits(gw)), "a/Muse-Mini-22B-GGUF"]
 
 
+def test_a_row_says_that_there_is_nothing_to_download_in_it(gw, monkeypatch) -> None:
+    """It opened to an empty list, though the look into it had found that before the click."""
+    _without_sizes(monkeypatch, {"a/Flash-GGUF": [9], "a/Lite-GGUF": [9]}, [])
+    answer = model_hub._hf_get
+    monkeypatch.setattr(
+        model_hub,
+        "_hf_get",
+        lambda path, params=None: [] if "Flash" in path else answer(path, params),
+    )
+    assert _fits(gw) == {}
+    rows = {row["id"]: row for row in gw.hub_search("", "trending")["results"]}
+    assert (rows["a/Flash-GGUF"]["fit"], rows["a/Lite-GGUF"]["fit"]) == ("none", "unknown")
+    assert "Nothing here can be downloaded" in rows["a/Flash-GGUF"]["fit_note"]
+
+
+def test_a_repository_of_adapters_offers_none_to_chat_with(gw, monkeypatch) -> None:
+    """Four files of 0.04 GB, called after a purpose and not after a model, were offered as "Runs
+    well". Hugging Face says of one it read that it takes no context, which a whole model does."""
+    _without_sizes(monkeypatch, {"a/Guardian-GGUF": [4]}, [])
+    rows = model_hub._hf_get("/models")
+    said = {**rows[0], "gguf": {"architecture": "qwen3", "eos_token": "<e>"}}
+    size = {"now": 44_000_000}
+    tree = [{"type": "file", "path": "guardian-r8-f16.gguf"}]
+    monkeypatch.setattr(
+        model_hub,
+        "_hf_get",
+        lambda path, params=None: (
+            [{**tree[0], "size": size["now"]}] if path.endswith("main") else said
+        ),
+    )
+    assert model_hub.repository("a/Guardian-GGUF")["cannot_chat"].startswith("These files are only")
+    model_hub.clear_cache()
+    size["now"] = 700_000_000  # a model that somebody packed without that
+    assert model_hub.repository("a/Guardian-GGUF")["cannot_chat"] == ""
+
+
 def test_looking_into_the_rows_of_a_search_stays_polite(gw, monkeypatch) -> None:
     """Hugging Face takes 500 questions in five minutes, from everybody behind one address."""
     asked: list[str] = []
