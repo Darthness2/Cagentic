@@ -559,20 +559,33 @@ def _explain_connection_error(host: str, exc: Exception) -> str:
     ... WinError 10061 ...". Nobody needs the pool internals to learn that
     nothing is listening.
     """
-    import requests as _requests
-
-    if isinstance(exc, _requests.ConnectTimeout):
+    if isinstance(exc, requests.ConnectTimeout):
         return f"Ollama at {host} didn't answer in time — is it busy loading a model?"
-    if isinstance(exc, _requests.ReadTimeout):
+    if isinstance(exc, requests.ReadTimeout):
         return f"Ollama at {host} stopped responding mid-request."
-    if isinstance(exc, _requests.ConnectionError):
+    if isinstance(exc, requests.exceptions.SSLError):  # before ConnectionError, which it is as well
+        if "certificate" in str(exc).lower():
+            return (
+                f"This computer doesn't trust the certificate of Ollama at {host}. An address with "
+                "http:// needs none."
+            )
+        return (
+            f"Ollama at {host} takes no secure connection. Its address has to start with http://."
+        )
+    if isinstance(exc, requests.ConnectionError):
         return (
             f"nothing is listening at {host} — start Ollama with "
             f"`ollama serve`, or point Cagentic elsewhere with /host <url>."
         )
-    if isinstance(exc, _requests.exceptions.SSLError):
-        return f"TLS error talking to {host}: {exc}"
     return f"could not reach Ollama at {host}: {exc}"
+
+
+def _no_connection(host: str, exc: Exception) -> OllamaError:
+    """What to raise for a request that got no answer. Only where nothing listens is there an Ollama
+    to start: one that is running behind a certificate of its own "isn't installed" otherwise."""
+    refused = isinstance(exc, requests.exceptions.SSLError)
+    off = isinstance(exc, requests.ConnectionError) and not refused
+    return (OllamaUnreachableError if off else OllamaError)(_explain_connection_error(host, exc))
 
 
 def _chat_connection_error(host: str, exc: Exception, began: bool = False) -> OllamaError:
@@ -583,8 +596,7 @@ def _chat_connection_error(host: str, exc: Exception, began: bool = False) -> Ol
     """
     if isinstance(exc, requests.exceptions.SSLError):
         return OllamaError(
-            f"The secure connection to Ollama at {host} failed. Check the address in "
-            "Settings > Models.",
+            f"{_explain_connection_error(host, exc)} Check the address in Settings > Models.",
             retry=False,
         )
     if isinstance(exc, requests.ReadTimeout) or "Read timed out" in str(exc):
@@ -1086,10 +1098,8 @@ class OllamaClient:
             r = requests.get(f"{host}/api/tags", timeout=10)
         except requests.ReadTimeout as e:
             raise OllamaError(f"Ollama at {host} is taking too long to answer.") from e
-        except requests.ConnectionError as e:
-            raise OllamaUnreachableError(_explain_connection_error(host, e)) from e
         except requests.RequestException as e:
-            raise OllamaError(_explain_connection_error(host, e)) from e
+            raise _no_connection(host, e) from e
         said = self._said(r)
         if r.status_code != 200 and said.get("error"):
             raise OllamaError(f"Ollama at {host} couldn't list its models: {_reason(r.text)}")
@@ -1179,12 +1189,8 @@ class OllamaClient:
                 stream=True,
                 timeout=(self.connect_timeout, max(self.read_timeout, 600.0)),
             )
-        except requests.ConnectionError as e:
-            if not isinstance(e, requests.exceptions.SSLError):
-                raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
-            raise OllamaError(_explain_connection_error(self.host, e)) from e
         except requests.RequestException as e:
-            raise OllamaError(_explain_connection_error(self.host, e)) from e
+            raise _no_connection(self.host, e) from e
         try:
             if r.status_code != 200:
                 # Ollama's own words ({"error": "..."}), not the chat-side advice
@@ -1224,10 +1230,8 @@ class OllamaClient:
         # Raised as they come, requests' own errors read like the internet's.
         try:
             return requests.request(method, f"{self.host}/api/blobs/{digest}", **kwargs)
-        except requests.ConnectionError as e:
-            raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
         except requests.RequestException as e:
-            raise OllamaError(_explain_connection_error(self.host, e)) from e
+            raise _no_connection(self.host, e) from e
 
     def put_blob_file(self, digest: str, path: Path, cancel: threading.Event) -> None:
         """Add one large file to Ollama's store, read from disk as it is sent.
@@ -1260,7 +1264,7 @@ class OllamaClient:
             r = requests.get(f"{self.host}/api/version", timeout=(self.connect_timeout, 30.0))
             text = str(r.json().get("version") or "")
         except requests.ConnectionError as e:
-            raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
+            raise _no_connection(self.host, e) from e
         except (requests.RequestException, ValueError, AttributeError):
             return (0,)
         match = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", text)
@@ -1435,9 +1439,7 @@ class OllamaClient:
         try:
             r = requests.delete(f"{self.host}/api/delete", json={"model": model}, timeout=30)
         except requests.RequestException as e:
-            gone = isinstance(e, requests.ConnectionError)
-            error = OllamaUnreachableError if gone else OllamaError
-            raise error(_explain_connection_error(self.host, e)) from e
+            raise _no_connection(self.host, e) from e
         if r.status_code == 200:
             return
         said = self._said(r)
@@ -1479,8 +1481,6 @@ class OllamaClient:
         except requests.RequestException as e:
             if call.ended:
                 raise OllamaError("Loading was cancelled.") from e
-            if isinstance(e, requests.ConnectionError):
-                raise OllamaUnreachableError(_explain_connection_error(self.host, e)) from e
             if isinstance(e, requests.ReadTimeout):
                 minutes = round(limit / 60)
                 raise OllamaError(
@@ -1488,7 +1488,7 @@ class OllamaClient:
                     "stopped waiting. Restart Ollama, then try again.",
                     retry=False,
                 ) from e
-            raise OllamaError(_explain_connection_error(self.host, e)) from e
+            raise _no_connection(self.host, e) from e
         if r.status_code != 200:
             raise self._failed(r.status_code, r.text, model)
 
@@ -1541,9 +1541,9 @@ class OllamaClient:
         except (requests.RequestException, ValueError, AttributeError) as e:
             if not strict:
                 return []
-            gone = isinstance(e, requests.ConnectionError) and not isinstance(e, requests.Timeout)
-            error = OllamaUnreachableError if gone else OllamaError
-            raise error(_explain_connection_error(host, e)) from e
+            if isinstance(e, requests.Timeout):  # there, and busy
+                raise OllamaError(_explain_connection_error(host, e)) from e
+            raise _no_connection(host, e) from e
 
     def _show(self, model: str, timeout: float = 5) -> dict:
         """What `/api/show` says about one model; {} when it says nothing."""

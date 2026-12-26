@@ -728,6 +728,53 @@ def test_a_delete_that_fails_is_not_told_as_a_failed_chat(monkeypatch):
     assert "HTTP" not in text and "sha256" not in text
 
 
+@pytest.mark.parametrize(
+    "refused, said",
+    [
+        (
+            "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate",
+            "This computer doesn't trust the certificate of Ollama at https://10.0.0.9:11434. An "
+            "address with http:// needs none.",
+        ),
+        (
+            "[SSL: WRONG_VERSION_NUMBER] wrong version number",
+            "Ollama at https://10.0.0.9:11434 takes no secure connection. Its address has to start "
+            "with http://.",
+        ),
+    ],
+)
+def test_an_address_with_https_that_is_refused_is_not_an_ollama_that_is_off(
+    monkeypatch, refused, said
+) -> None:
+    """`requests` counts it as a connection that failed, so an Ollama that was running "isn't
+    installed on this computer", and starting another one was tried."""
+    from cagentic.desktop import ollama_state
+    from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
+
+    def refuse(*args, **kwargs):
+        raise requests.exceptions.SSLError(f"Max retries exceeded (Caused by SSLError({refused}))")
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", refuse)
+    client = OllamaClient("https://10.0.0.9:11434")
+    message = [{"role": "user", "content": "hi"}]
+    asked = [
+        client.list_models_detailed,
+        client.version,
+        lambda: client.loaded_models(strict=True),
+        lambda: client.load("qwen3:8b"),
+        lambda: client.delete_model("qwen3:8b"),
+        lambda: list(client.pull_stream("qwen3:8b")),
+        lambda: list(client.chat_stream_assembled("qwen3:8b", message)),
+    ]
+    for ask in asked:
+        with pytest.raises(OllamaError) as caught:
+            ask()
+        assert str(caught.value).startswith(said)
+        assert not isinstance(caught.value, OllamaUnreachableError)
+    assert str(caught.value).endswith("Check the address in Settings > Models.")  # for its button
+    assert ollama_state(client) != "stopped"  # so nobody starts one, or sends for the installer
+
+
 class TestWhatAFailedChatSays(unittest.TestCase):
     """Every failure is one or two sentences and names its kind, so a screen can offer the way
     out (`code`). It used to be the library's own words, or "nothing is listening" for a
