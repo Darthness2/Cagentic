@@ -1218,6 +1218,16 @@ def test_delete_is_the_same_button_too(gateway, engine):
     assert gateway.delete_local_model("magnitude:--force")[1] == 400
 
 
+def test_a_delete_says_why_magnitude_did_not_start(gateway, engine, monkeypatch):
+    # "It didn't start. Try again." stood there while another program sat at its port.
+    monkeypatch.setattr(engine, "ensure", lambda: False)
+    engine.shown = [row()]
+    engine.trouble = "Another program is using the port of Magnitude, which runs this model."
+    result, status = gateway.delete_local_model(BIG)
+    assert status == 502
+    assert result["error"] == "Nothing was deleted. " + engine.trouble
+
+
 def test_after_a_delete_the_next_model_is_one_the_list_shows(gateway, engine):
     copy = row("local:qwen3-8b:5fcea1302ac6", name="qwen3:8b", found_in="Ollama", external=True)
     engine.shown = [row(), copy]

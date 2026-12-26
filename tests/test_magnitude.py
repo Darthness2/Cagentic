@@ -493,6 +493,25 @@ def test_every_state_has_a_word_the_page_knows(held, state):
     assert magnitude.simplify(record(held))["state"] == state
 
 
+@pytest.mark.parametrize(
+    "written, minutes",
+    [
+        ("", 60),
+        ('{"modelIdleTimeoutMinutes": 5}', 5),
+        ('{"modelIdleTimeoutMinutes": null}', None),
+        ("{broken", 60),
+    ],
+)
+def test_how_long_an_unused_model_stays_is_what_magnitude_was_told(
+    tmp_path, monkeypatch, written, minutes
+):
+    # "It stays in memory until you unload it" stood there, and after an hour it was gone.
+    monkeypatch.setattr(magnitude, "_home", lambda: tmp_path)
+    if written:
+        (tmp_path / "config.json").write_text(written, encoding="utf-8")
+    assert magnitude.idle_minutes() == minutes
+
+
 def test_a_failed_download_says_what_to_do():
     failure = {
         "_tag": "InsufficientDiskSpace",

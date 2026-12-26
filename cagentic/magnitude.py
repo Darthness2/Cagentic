@@ -64,6 +64,7 @@ WEBSITE = "https://magnitude.dev"
 # A first start measures the graphics card before it answers. Past this it is the startup hang
 # reported on Windows for 0.3.19 and 0.3.20 (one core at 100%, no port), which never ends.
 START_TIMEOUT = 90.0
+IDLE_MINUTES = 60  # what it says of a model nobody uses, unless its config.json says otherwise
 INSTALL_TIMEOUT = 1800.0
 # Seconds for calling downloads off when the app quits. The program ends after ten, done or not.
 GOODBYE = 4.0
@@ -121,6 +122,16 @@ def suits(architecture: str, name: str) -> bool:
 
 def _home() -> Path:
     return Path.home() / ".magnitude"
+
+
+def idle_minutes() -> int | None:
+    """After how many minutes without use Magnitude frees a model; None when it never does."""
+    try:
+        told = json.loads((_home() / "config.json").read_text(encoding="utf-8"))
+        minutes = told.get("modelIdleTimeoutMinutes", IDLE_MINUTES)
+    except (OSError, ValueError, AttributeError):
+        minutes = IDLE_MINUTES
+    return minutes if isinstance(minutes, int) and minutes > 0 else None
 
 
 def _hub() -> Path:

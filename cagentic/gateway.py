@@ -3531,7 +3531,7 @@ class Gateway:
             if big:
                 # Only it knows which files are the model's, so it has to be running.
                 if not magnitude.engine.ensure():
-                    raise OllamaError("Magnitude, which runs this model, didn't start. Try again.")
+                    raise OllamaError(f"Nothing was deleted. {magnitude.engine.trouble}")
                 magnitude.engine.delete(local_models.bare(model))
                 return
             client = _build_client(self.config, "ollama")

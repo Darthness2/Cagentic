@@ -771,6 +771,7 @@ def _held(m: dict) -> dict:
         "cpu_percent": round(share * 100),
         "context": m["context"],
         "file_size": m["size"] if m["state"] == "loading" else 0,
+        "idle_minutes": magnitude.idle_minutes(),
     }
 
 

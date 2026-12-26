@@ -4639,7 +4639,8 @@ function memTip(row){
   if(!row||row.state!=='loaded') return '';
   const slow=memSlow(row), stays=memStays(row);
   return [slow?memWhy(row.cpu_percent):'',
-    stays?'It '+stays+' if you don’t use it. The next message loads it again.':'It stays in memory until you unload it.'].filter(Boolean).join('\n');
+    stays?'It '+stays+' if you don’t use it. The next message loads it again.':row.idle_minutes
+      ?'It goes after '+(row.idle_minutes===60?'an hour':row.idle_minutes+' minutes')+' without use, or when memory runs short. The next message loads it again.':'It stays in memory until you unload it.'].filter(Boolean).join('\n');
 }
 // What helps with a model that couldn’t be loaded, by the `code` of its row: [what the button says,
 // what it does], or null when nothing here does. "Try again" stood beside every reason, also beside a
