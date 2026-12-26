@@ -299,6 +299,8 @@ body {
 ::selection { background: var(--accent-glow); color:var(--text-hi); }
 /* The browser's own grey is too faint to read on these backgrounds, in light as in dark. */
 ::placeholder { color: var(--text-dim); opacity: 1; }
+/* A Mac draws its own search field, with a magnifier and room for one, in place of ours. */
+input[type=search], ::-webkit-search-decoration { -webkit-appearance: none; appearance: none; }
 .hidden { display: none !important; }
 
 .scanlines, .vignette { display: none; }
