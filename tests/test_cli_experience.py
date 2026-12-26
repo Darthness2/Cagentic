@@ -29,7 +29,7 @@ from cagentic.prompt import (
     _toolbar_text,
 )
 from cagentic.state import AppState
-from cagentic.tools import all_tool_schemas, t_write_file
+from cagentic.tools import ToolContext, all_tool_schemas, dispatch, t_write_file
 
 _RUN_SPEC = importlib.util.spec_from_file_location(
     "cagentic_source_runner", Path(__file__).resolve().parents[1] / "run.py"
@@ -62,6 +62,8 @@ class _ReplyClient:
 
 
 class _MCPStub:
+    file_problem = ""
+
     def names(self) -> list[str]:
         return []
 
@@ -1098,6 +1100,60 @@ def test_config_redaction_covers_gateway_and_nested_secrets():
     assert safe["mcp"]["servers"]["x"]["env"]["CUSTOM_ACCESS_TOKEN"] != "nested-secret"
     assert safe["ollama"]["num_ctx"] == 8192
     assert raw["gateway"]["token"] == "gateway-secret"
+
+
+@pytest.fixture()
+def keys_everywhere():
+    """Settings with a key, "hunter…" or "sk-…", in every place a person may have to put one."""
+    servers = {
+        "db": {"command": "pg-mcp", "env": {"DATABASE_URL": "postgres://me:hunter1@db/x"}},
+        "web": {
+            "url": "https://mcp.example.com/s/hunter2/mcp?key=hunter3",
+            "headers": {"X": "hunter4"},
+        },
+        "maps": {"command": ["npx", "-y", "maps-mcp", "--key", "hunter5"], "cwd": "/work"},
+    }
+    return {
+        "github": {"token": "hunter6hunter6hunter6"},
+        "providers": {
+            "openai": {"api_key": "sk-hunter7", "base_url": "https://me:hunter8@models.example/v1"}
+        },
+        "mcp": {"servers": servers},
+        "mcpServers": {"x": {"command": "uvx", "args": ["--token=hunter9"]}},
+        "hooks": {"Stop": [{"command": "curl https://chat.example/T0/hunter10"}]},
+        "permissions": {"allow": ["run_bash(curl -H 'X: ghp_hunter0123456789abc')", "web_fetch"]},
+        "email": {"credentials": {"password": "hunter11"}, "password": "hunter12."},
+        "max_tokens": 4096,
+        "user_name": "İpek",
+    }
+
+
+def test_no_key_is_in_what_config_shows(keys_everywhere, tmp_path, monkeypatch, capsys):
+    gateway = _gateway(tmp_path, monkeypatch, cfg=keys_everywhere)
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/config", "/quit"))
+    assert cli.repl(_agent(tmp_path, monkeypatch), keys_everywhere) == 0
+    for shown in (gateway.handle_cmd("config")["text"], capsys.readouterr().out):
+        # The beginning and the end of a long key say which one it is, and no more.
+        assert "hunter" not in shown.replace("hunt…ter6", ""), shown
+        for kept in ("pg-mcp", "mcp.example.com", "npx", "models.example", "web_fetch", "/work"):
+            assert kept in shown, kept
+        assert "İpek" in shown and "••••" in shown  # it showed the escapes
+
+
+def test_the_model_never_reads_a_key_out_of_the_settings(keys_everywhere, tmp_path):
+    """config_get asked only for the name: "github.token" was masked, "github" had it in clear."""
+    engine = SimpleNamespace(config=keys_everywhere, model="m")
+    ctx = ToolContext(tmp_path, engine=engine)
+
+    def paths(value, at=""):
+        yield at
+        for key, inner in value.items() if isinstance(value, dict) else ():
+            yield from paths(inner, f"{at}.{key}".strip("."))
+
+    for path in filter(None, paths(keys_everywhere)):
+        said = dispatch("config_get", {"key": path}, ctx)
+        assert "hunter" not in said.replace("hunt…ter6", ""), said
+    assert dispatch("config_get", {"key": "max_tokens"}, ctx) == "max_tokens = 4096"
 
 
 def test_gateway_cli_tools_notes_clear_and_group_validation(tmp_path, monkeypatch):

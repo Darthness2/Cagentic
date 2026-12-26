@@ -79,6 +79,7 @@ _NOT_RUN: tuple[tuple[str, str], ...] = (
 # What the model reads of a call that Stop came before.
 STOPPED = "not finished, because the reply was stopped."
 
+_SPEAKS = ("mcp_", "calendar_connection_", "email_connection_")
 _WRONG_WAY = "The model used this tool the wrong way"
 _UNREACHED = "The page couldn\u2019t be reached"
 
@@ -162,7 +163,10 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
     elif http and http[1] >= "400":
         failed, outcome, name = True, f"The page answered with an error ({http[1]})", "bad"
     elif failed:
-        outcome = _reason(_FAILED, error) or _sentence(error) or "It didn\u2019t work"
+        # A connected tool speaks for itself: its "invalid token" isn't the model's mistake. What is
+        # wrong with a calendar or a mailbox is said to the person in the first place.
+        known = "" if tool.startswith(_SPEAKS) else _reason(_FAILED, error)
+        outcome = known or _sentence(error) or "It didn\u2019t work"
         name = "ok" if tool in SHELL_TOOLS and error.startswith("timed out") else "bad"
     else:
         outcome, name = _outcome(tool, args, first, result, about), "ok"

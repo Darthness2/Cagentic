@@ -1075,7 +1075,7 @@ def test_no_failure_sends_somebody_in_a_terminal_to_a_page_of_the_app(capsys) ->
     shared = "ollama_client openai_client anthropic_client magnitude magnitude_client engine"
     shared += " model_memory model_hub ollama_support desktop providers local_models hardware"
     found = [s for name in shared.split() for s in sentences(f"{name}.py")]
-    found = [s for s in found if any(page in s for page in pages) and "/groups in the" not in s]
+    found = [s for s in found if any(page in s for page in pages) and "in the terminal)" not in s]
     assert len(found) > 10
     for sentence in found:
         ui.error(sentence.replace("raise the X", "raise the longest reply"))
@@ -1092,6 +1092,11 @@ def test_no_failure_sends_somebody_in_a_terminal_to_a_page_of_the_app(capsys) ->
             "This model ran out of memory: it needs 21 GB and 15 GB is free. Unload other models "
             "(/unload), lower the context length (/set ollama.num_ctx 8192), or use a smaller "
             "model.",
+        ),
+        (
+            "notes is switched off. Settings > Tools > MCP servers has its switch.",
+            'notes is switched off. To use it, take "enabled": false or "disabled": true out of '
+            "the file that /config names.",
         ),
         (
             "OpenAI refused the API key. Check it in Settings > Models.",

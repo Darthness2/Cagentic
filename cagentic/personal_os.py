@@ -8,13 +8,14 @@ small, local-first planning view.
 
 from __future__ import annotations
 
+import json
 import secrets
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
-from . import reminders, storage, when
+from . import mcp_config, reminders, storage, when
 
 GOAL_STATUSES = {"active", "paused", "completed", "cancelled"}
 EVENT_STATUSES = {"confirmed", "tentative", "cancelled"}
@@ -202,6 +203,7 @@ class CalendarEvent:
     status: str = "confirmed"
     source: str = "cagentic"
     external_id: str = ""
+    series: str = ""  # one of many: what the meeting that is every Monday is called over there
     color: str = "#858585"
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
@@ -407,11 +409,134 @@ def delete_event(event_id: str) -> bool:
     return bool(current and storage.delete("os_events", str(current["id"])))
 
 
+# What another calendar says about an event, and a copy of it here has to say as well.
+SHARED = ("title", "start_at", "end_at", "all_day", "description", "location", "status")
+
+
+def import_events(
+    source: str, events: list[dict], since: float, now: float | None = None
+) -> tuple[int, int, int]:
+    """Make the copy of an outside calendar say what it says now: (new, changed, gone).
+
+    What repeats is given from *since* on. One transaction, and only what differs is written: a
+    calendar of two thousand events was written anew every quarter of an hour, one by one, and each
+    of them looked through all the others first.
+    """
+    now = time.time() if now is None else now
+    told = {str(event["uid"]): event for event in events}
+    many = {str(event["series"]) for event in events if event.get("series")}
+    earliest = min((float(event["start_at"]) for event in events), default=None)
+    new = changed = gone = 0
+
+    def still_true(old: dict) -> bool:
+        """Whether an event the calendar no longer names did happen: many only tell of the last
+        weeks, and that is no reason to forget what was before them."""
+        start = float(old.get("start_at") or 0)
+        name = str(old.get("external_id"))
+        if name in many or float(old.get("end_at") or 0) > now:
+            return False
+        if name.endswith("@cagentic.local"):  # our own, which used to come back as a second event
+            return False
+        if old.get("series") and start < since:
+            return True
+        return earliest is None or start < earliest
+
+    def change(stored: dict[str, str]) -> tuple[list[tuple[str, str, float]], list[str]]:
+        nonlocal new, changed, gone
+        new = changed = gone = 0  # a repaired database is asked a second time
+        written: dict[str, tuple[str, str, float]] = {}
+        deleted: list[str] = []
+        kept: dict[str, dict] = {}
+
+        def write(item: dict) -> None:
+            written[item["id"]] = (item["id"], json.dumps(item, ensure_ascii=False), now)
+
+        for key, text in stored.items():
+            try:
+                item = json.loads(text)
+            except ValueError:
+                continue
+            if not isinstance(item, dict) or item.get("source") != source:
+                continue
+            if str(item.get("external_id")) in kept:
+                deleted.append(key)
+            else:
+                kept[str(item.get("external_id"))] = item
+        for uid, event in told.items():
+            said: dict[str, Any] = {name: event[name] for name in SHARED}
+            said["series"] = str(event["series"])
+            old = kept.pop(uid, None)
+            if old is None:
+                new += 1
+                name = _new_id("e")
+                while name in stored or name in written:
+                    name = _new_id("e")
+                item = CalendarEvent(
+                    id=name,
+                    source=source,
+                    external_id=uid,
+                    color="#9f8cff",
+                    created_at=now,
+                    updated_at=now,
+                    **said,
+                )
+                write(item.to_dict())
+            elif any((old.get(name) or "") != (value or "") for name, value in said.items()):
+                changed += 1
+                write({**old, **said, "updated_at": now})
+        for old in kept.values():
+            if old.get("status") == "cancelled" or still_true(old):
+                continue
+            gone += 1
+            if old.get("series") or str(old.get("external_id")) in many:
+                deleted.append(str(old["id"]))
+            else:
+                write({**old, "status": "cancelled", "updated_at": now})
+        return list(written.values()), deleted
+
+    storage.edit_all("os_events", change)
+    return new, changed, gone
+
+
+def forget_events(source: str) -> int:
+    """Delete the copies of an outside calendar. How many of them were still to be seen."""
+    seen = 0
+
+    def change(stored: dict[str, str]) -> tuple[list[tuple[str, str, float]], list[str]]:
+        nonlocal seen
+        seen, keys = 0, []
+        for key, text in stored.items():
+            try:
+                item = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(item, dict) and item.get("source") == source:
+                keys.append(key)
+                seen += item.get("status") != "cancelled"
+        return [], keys
+
+    storage.edit_all("os_events", change)
+    return seen
+
+
+def take_over(event_id: str, said: dict) -> None:
+    """Let an event of ours say what the copy of it in another calendar says."""
+    now = time.time()
+
+    def change(stored: str | None) -> list[tuple[str, str, float]]:
+        if stored is None:
+            return []
+        item = json.loads(stored)
+        item |= {name: said[name] for name in SHARED if name in said} | {"updated_at": now}
+        return [(event_id, json.dumps(item, ensure_ascii=False), now)]
+
+    storage.edit("os_events", event_id, change)
+
+
 def integration_summary(config: dict, *, browser_connected: bool = False) -> list[dict]:
     items: list[dict] = []
-    mcp = (config.get("mcp") or {}).get("servers") or {}
-    for name, spec in sorted(mcp.items()):
-        enabled = bool(isinstance(spec, dict) and spec.get("enabled", True))
+    for name, spec in sorted(mcp_config.servers_in(config).items()):
+        enabled = mcp_config.switched_on(spec)
         items.append(
             {
                 "id": f"mcp:{name}",

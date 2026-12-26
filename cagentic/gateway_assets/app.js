@@ -6559,11 +6559,14 @@ function stFillNeeds(){
     // Redrawn only when something about it changed: a half-typed token would go, and the focus.
     const now=JSON.stringify([g.enabled,has[g.name]]);
     if(box.dataset.now===now) return;
-    const was=box.contains(document.activeElement)?document.activeElement:null, same=was&&(was.id?'#'+was.id:'[data-do="'+was.dataset.do+'"]');
+    const was=box.contains(document.activeElement)?document.activeElement:null, of=was&&was.dataset.name&&'[data-name="'+CSS.escape(was.dataset.name)+'"]';
+    const same=was&&(was.id?'#'+was.id:'[data-do="'+was.dataset.do+'"]'+(of||'')), typed=box.querySelector('textarea');
     box.dataset.now=now;
     const html=g.enabled&&has[g.name]?ST_NEEDS[g.name](has[g.name]):'';
     box.innerHTML=html; box.hidden=!html;
-    if(was) (box.querySelector(same)||document.getElementById('tg-'+g.name)).focus({preventScroll:true});
+    // One server's news mustn't cost what is being pasted for the next.
+    if(typed&&box.querySelector('textarea')) box.querySelector('textarea').value=typed.value;
+    if(was) (box.querySelector(same)||of&&box.querySelector(of)||document.getElementById('tg-'+g.name)).focus({preventScroll:true});
   });
   stWatchChrome();
 }
@@ -6589,13 +6592,38 @@ function stNeedsGithub(has){
     (has.problem?'<small class="st-provider-note st-problem" role="status">'+esc(has.problem)+'</small>':'')+
     (has.login?'':'<small class="st-provider-note"><a href="https://github.com/settings/personal-access-tokens" target="_blank" rel="noopener noreferrer">Create a token on GitHub</a>. You choose there which repositories it may see.</small>');
 }
+// Which servers there are and how each one is doing. It was a list of names, and one that couldn't
+// start said so only in the middle of a chat.
 function stNeedsServers(has){
-  return (has.servers||[]).length?'':'<p class="st-needs-line">None is set up yet. <a href="https://github.com/Darthness2/Cagentic#configuring-mcp-servers" target="_blank" rel="noopener noreferrer">How to add one</a></p>';
+  const all=has.servers||[], of=s=>' data-name="'+esc(s.name)+'"';
+  const row=s=>'<div class="st-mem-row"><div class="st-mem-text"><span>'+esc(s.name)+'</span><small'+(s.state==='failed'?' class="pending"':'')+' role="status">'+esc(s.said)+'</small></div><div class="st-mem-acts">'+
+    (s.state==='idle'||s.state==='failed'?'<button class="st-btn" type="button" data-do="server-check"'+of(s)+'><span>'+(s.state==='idle'?'Check':'Try again')+'</span></button>':'')+
+    '<label class="toggle"><input type="checkbox" data-do="server-switch"'+of(s)+' aria-label="Use '+esc(s.name)+'"'+(s.state==='off'?'':' checked')+' /><span></span></label>'+
+    '<button class="icon-btn" type="button" data-do="server-remove"'+of(s)+' aria-label="Remove '+esc(s.name)+'" title="Remove"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>';
+  return (all.length?'<div class="st-servers">'+all.map(row).join('')+'</div>':'<p class="st-needs-line"><span class="st-dot" aria-hidden="true"></span>None is set up yet.</p>')+
+    (has.problem?'<small class="st-provider-note st-problem" role="status">'+esc(has.problem)+'</small>':'')+
+    '<div class="st-inline"><textarea id="setServer" class="st-textarea mono" rows="4" spellcheck="false" autocomplete="off" aria-label="Block or address of a server" placeholder="'+esc('{"mcpServers": {"notion": {"command": "npx", \u2026}}}')+'"></textarea>'+stDo('server-add','Add')+'</div>'+
+    '<small class="st-provider-note">Paste the block that the server\u2019s own page shows, with your key in it. It often begins with \u201cmcpServers\u201d. A server is a program that runs on this computer, so only add one you trust. <a href="https://github.com/Darthness2/Cagentic#configuring-mcp-servers" target="_blank" rel="noopener noreferrer">How to add one</a></small>';
 }
-// Chrome comes and goes while this page is open, and the page says so by itself.
+let _stServerAt=false;
+async function stServer(change){
+  // Not by disabling the button that was pressed: it would lose the focus.
+  if(!_stServerAt){
+    _stServerAt=true;
+    const since=mm.changes;
+    try{ adoptSettings(await api('/api/servers',change),since); if(change.do==='add') $('#setServer').value=''; stStatus(change.do==='check'?'':'Saved'); }
+    catch(e){ stStatus(e.message||'That didn\u2019t work. Try again.',true); }
+    _stServerAt=false;
+  }
+  $('#needs-mcp').dataset.now='';  // a switch that changed nothing goes back
+  stRenderToolGroups();
+}
+// Chrome comes and goes while this page is open, and a server takes a while to start. The page says
+// so by itself.
 let _stChromeTimer=null;
 function stWatchChrome(){
-  const looks=stToolsOn('browser')&&_stPane==='tools'&&!$('#settingsModal').classList.contains('hidden');
+  const starting=(((state.settings||{}).connections||{}).mcp||{}).servers||[];
+  const looks=(stToolsOn('browser')||stToolsOn('mcp')&&starting.some(s=>s.state==='starting'))&&_stPane==='tools'&&!$('#settingsModal').classList.contains('hidden');
   clearTimeout(_stChromeTimer); _stChromeTimer=null;
   if(looks) _stChromeTimer=setTimeout(async()=>{
     try{ const now=await api('/api/connections'); if(state.settings) state.settings.connections=now; }catch(e){}
@@ -6620,6 +6648,16 @@ $('#stPane-tools').addEventListener('click',e=>{
     if(!box.value.trim()){ box.focus(); stStatus('Paste the token first.',true); return; }
     stGithub(box.value.trim(),btn);
   }
+  else if(what==='server-check') stServer({do:'check',name:btn.dataset.name});
+  else if(what==='server-add'){
+    const box=$('#setServer');
+    if(!box.value.trim()){ box.focus(); stStatus('Paste the block first.',true); return; }
+    stServer({do:'add',text:box.value});
+  }
+  else if(what==='server-remove') showConfirm('Its settings are deleted, and the key in them too.',()=>stServer({do:'remove',name:btn.dataset.name}),{title:'Remove \u201c'+btn.dataset.name+'\u201d?',ok:'Remove server'});
+});
+$('#stPane-tools').addEventListener('change',e=>{
+  if(e.target.dataset.do==='server-switch') stServer({do:'switch',name:e.target.dataset.name,on:e.target.checked});
 });
 $('#stPane-tools').addEventListener('keydown',e=>{
   if(e.key==='Enter'&&e.target.id==='setGithubToken'){ e.preventDefault(); $('[data-do="github-save"]').click(); }

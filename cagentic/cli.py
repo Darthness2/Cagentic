@@ -29,6 +29,7 @@ from . import (
     __version__,
     command_utils,
     config,
+    mcp_config,
     model_choice,
     sessions,
     storage,
@@ -1724,47 +1725,60 @@ def repl(
                     agent.state.update(mcp=MCPManager(cfg))
                 mgr = cast(MCPManager, agent.state.mcp)
                 if not full_arg:
-                    names = mgr.names()
-                    if not names:
-                        ui.info("no MCP servers configured.")
+                    if not mgr.names() and not mcp_config.servers_in(cfg):
+                        ui.info("no MCP server is set up yet.")
+                        if mgr.file_problem:
+                            ui.warn(mgr.file_problem)
                         ui.info(
-                            "add one under mcp.servers in ~/.config/cagentic/config.json, e.g.:"
+                            "put the block from the server's own page into "
+                            f"{config.config_path()}, for example:"
                         )
                         ui.code_block(
                             "{\n"
-                            '  "mcp": {\n'
-                            '    "servers": {\n'
-                            '      "notion": {\n'
-                            '        "command": ["npx", "-y", "@notionhq/notion-mcp-server"],\n'
-                            '        "env": {"NOTION_TOKEN": "secret_xxx"},\n'
-                            '        "enabled": true\n'
-                            "      }\n"
+                            '  "mcpServers": {\n'
+                            '    "notion": {\n'
+                            '      "command": "npx",\n'
+                            '      "args": ["-y", "@notionhq/notion-mcp-server"],\n'
+                            '      "env": {"NOTION_TOKEN": "ntn_..."}\n'
                             "    }\n"
                             "  }\n"
                             "}"
                         )
+                        ui.meta("or paste it in the desktop app: Settings > Tools > MCP servers")
                     else:
                         print()
                         ui.heading("MCP servers")
                         print()
-                        for n in names:
-                            ui.list_item(n)
-                        ui.meta(f"{len(names)} configured · use /mcp <server> to inspect tools")
+                        for one in mgr.overview():
+                            ui.list_item(
+                                one["name"],
+                                detail=one["said"],
+                                marker={"ready": "✓", "failed": "×"}.get(one["state"], "•"),
+                                active=one["state"] != "off",
+                            )
+                        if mgr.file_problem:
+                            ui.warn(mgr.file_problem)
+                        ui.meta("/mcp <server> starts one and lists its tools")
                 else:
+                    slow = f"starting {full_arg}. The first time can take a few minutes"
                     try:
-                        tools = mgr.list_tools(full_arg)
+                        with ui.Spinner(f"asking {full_arg}", escalations=[(5, slow)]):
+                            tools = mgr.list_tools(full_arg)
+                    except KeyboardInterrupt:
+                        print()
+                        continue
                     except Exception as e:
                         ui.error(str(e))
                         continue
                     if not tools:
-                        ui.info(f"(server '{full_arg}' exposes no tools)")
+                        ui.info(f"{full_arg} has no tools")
                     else:
                         print()
                         ui.heading(full_arg)
                         print()
                         for t in tools[:40]:
                             n = t.get("name", "?")
-                            d = (t.get("description") or "").splitlines()[0][:140]
+                            d = " ".join(str(t.get("description") or "").split())[:140]
                             ui.list_item(n, detail=d)
                         if len(tools) > 40:
                             ui.meta(f"{len(tools) - 40} more tools")
@@ -2055,7 +2069,7 @@ def repl(
                     _row(
                         "provider", f"{_client_provider(agent.client)} (cloud — no local VRAM info)"
                     )
-                mcp_servers = list(command_utils.mcp_server_config(cfg))
+                mcp_servers = list(mcp_config.servers_in(cfg))
                 _row("mcp", f"{len(mcp_servers)} configured ({', '.join(mcp_servers) or 'none'})")
                 notes_n = len(_notes.list_all())
                 rems_n = len(_reminders.list_all())
@@ -2185,7 +2199,7 @@ def repl(
                 print()
                 ui.heading("Configuration")
                 print()
-                ui.code_block(_json.dumps(_redact(cfg), indent=2))
+                ui.code_block(_json.dumps(_redact(cfg), indent=2, ensure_ascii=False))
                 ui.meta(f"file · {config.config_path()}")
                 continue
             if cmd == "set":
@@ -3241,11 +3255,11 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
     for _line in apply_project_settings(agent.state, cfg):
         logging.getLogger(__name__).info("project settings: %s", _line)
 
-    # Wire MCP manager onto state, but lazy-start servers
-    if command_utils.mcp_server_config(cfg):
-        from .mcp_client import MCPManager
+    # One for the whole program, also when no server is set up yet. The chats share this state's:
+    # each would otherwise start copies of its own later, and nobody stopped those on the way out.
+    from .mcp_client import MCPManager
 
-        agent.state.update(mcp=MCPManager(cfg))
+    agent.state.update(mcp=MCPManager(cfg))
 
     # Start the browser bridge so the Chrome extension can connect.
     configured_browser = cfg.get("browser")

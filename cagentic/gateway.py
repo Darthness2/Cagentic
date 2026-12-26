@@ -55,6 +55,7 @@ from . import (
     local_models,
     loopback,
     magnitude,
+    mcp_config,
     model_hub,
     model_memory,
     ollama_support,
@@ -77,6 +78,7 @@ from . import learn as _learn
 from .browser import bridge_of, extension_origin
 from .fmt import fmt_bytes
 from .github import whose_token
+from .mcp_client import MCPManager
 from .ollama_client import (
     OllamaError,
     OllamaUnreachableError,
@@ -781,7 +783,7 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
     """
     from . import steps, tool_labels
     from .engine import _summarize_args
-    from .tools import canonical_name
+    from .tools import canonical_name, tidy_arguments
 
     # Tool name, result text, whether it ran, and what it did to a memory or a skill.
     results: list[tuple[str, str, bool, dict | None]] = []
@@ -823,7 +825,9 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
             undo = None
         if ok is not None and not ran:
             continue
-        tool = canonical_name(name)  # the live row says "Ran command" for a call to `bash` too
+        # Under the names the live row had: "Ran command" for a call to `bash` too, and the file
+        # that was read for a call that had `file` instead of `path`.
+        tool, args = canonical_name(name), tidy_arguments(name, args)
         about = _summarize_args(tool, args)
         detail: dict[str, Any] = {
             "name": name,
@@ -1420,7 +1424,7 @@ class Gateway:
             payload["diff"] = patch
         else:
             # All of it: the summary is one cut line, and for a dozen tools nothing at all.
-            payload["request"] = permissions.describe_request(name, args)
+            payload["request"] = permissions.describe_request(name, args, state)
         rule = ""
         if permissions.asks_every_time(name, args, state):
             # No "always" for a call that hands out permission itself; the gate
@@ -3420,7 +3424,8 @@ class Gateway:
 
     def _tool_group_settings(self) -> list[dict]:
         active = active_groups(self.agent.state.tool_groups)
-        servers = list(command_utils.mcp_server_config(self.config))
+        entries = mcp_config.servers_in(self.config)
+        servers = sorted(name for name, it in entries.items() if mcp_config.switched_on(it))
         groups = []
         for name in dict.fromkeys([*GROUP_LABELS, *TOOL_GROUPS]):
             if name not in TOOL_GROUPS:
@@ -3438,7 +3443,7 @@ class Gateway:
                     "enabled": self.panels_enabled if name == "widgets" else name in active,
                     # One that somebody set up is no longer a detail.
                     "more": (name in FOLDED_GROUPS or name not in GROUP_LABELS)
-                    and not (name == "mcp" and servers),
+                    and not (name == "mcp" and entries),
                 }
             )
         return groups
@@ -3469,8 +3474,40 @@ class Gateway:
                 "from_env": bool(from_env) and not state.github_token,
                 **self._github_said,
             },
-            "mcp": {"servers": list(command_utils.mcp_server_config(self.config))},
+            "mcp": {"servers": self._mcp().overview(), "problem": self._mcp().file_problem},
         }
+
+    def _mcp(self) -> MCPManager:
+        state = self.agent.state
+        if state.mcp is None:
+            state.update(mcp=MCPManager(self.config))
+        return state.mcp
+
+    def change_server(self, data: dict) -> dict:
+        """Add MCP servers by the block that a server's own page shows, or check, switch or remove
+        one. Only the page on this computer gets here: a server is a program that it starts."""
+        what, name, manager = data.get("do"), str(data.get("name") or ""), self._mcp()
+        manager.refresh()  # what was written into the file by hand meanwhile stays
+        if what == "add":
+            try:
+                found = mcp_config.pasted(str(data.get("text") or ""))
+            except mcp_config.Unusable as exc:
+                return {"error": str(exc)}
+            for added, entry in found.items():
+                mcp_config.put(self.config, added, entry)
+        elif name not in mcp_config.servers_in(self.config):
+            return {"error": "That server isn't in the settings any more."}
+        elif what == "switch":
+            mcp_config.switch(self.config, name, data.get("on") is True)
+        elif what == "remove":
+            mcp_config.remove(self.config, name)
+        elif what != "check":
+            return {"error": "That didn't work. Reload the page and try again."}
+        problem = None if what == "check" else self._persist_command_config()
+        manager.refresh()
+        manager.check(*(found if what == "add" else [name]))
+        settings = self.get_settings()
+        return {**settings, "error": problem} if problem else settings
 
     def _use_github_token(self, token: str | None) -> None:
         """Save a GitHub access token, and ask GitHub whose it is: one that was only half copied
@@ -5073,10 +5110,11 @@ class Gateway:
         store = scrub(_storage.export_all(exclude=self._EXPORT_SKIP))
         for calendar in store.get(_integrations._NS, []):
             # A calendar's private address is its password: whoever has it can read everything.
-            # The note about a failed update quotes the whole address.
+            # The note an older version made about a failed update quotes the whole address.
             if isinstance(calendar, dict) and calendar.get("url"):
-                calendar["url"] = urlparse(str(calendar["url"])).hostname or ""
-                calendar.pop("last_error", None)
+                calendar["url"] = _integrations.host_of(calendar)
+                for inner in ("last_error", "home", "push_to", "tags", "sent", "etag"):
+                    calendar.pop(inner, None)
         return {
             "app": "Cagentic",
             "kind": "everything",
@@ -6379,7 +6417,7 @@ class Gateway:
                     lines.append("vram:     (not available)")
             else:
                 lines.append(f"provider: {_parse_model(self._model_spec)[0]}")
-            mcp_servers = list(command_utils.mcp_server_config(cfg))
+            mcp_servers = list(mcp_config.servers_in(cfg))
             lines.append(
                 f"mcp:      {len(mcp_servers)} configured ({', '.join(mcp_servers) or 'none'})"
             )
@@ -6561,37 +6599,30 @@ class Gateway:
             return {"ok": True, "text": "\n".join(lines)}
 
         if cmd == "mcp":
-            from .mcp_client import MCPManager
-
-            if agent.state.mcp is None:
-                agent.state.update(mcp=MCPManager(cfg))
-            manager = agent.state.mcp
+            manager = self._mcp()
             if not full_arg:
-                names = manager.names()
-                if not names:
+                if not manager.names() and not mcp_config.servers_in(cfg):
                     return {"ok": True, "text": "no MCP servers configured"}
-                return {
-                    "ok": True,
-                    "text": "MCP servers:\n" + "\n".join(f"  {name}" for name in names),
-                }
+                lines = [f"  {one['name']}: {one['said']}" for one in manager.overview()]
+                return {"ok": True, "text": "MCP servers:\n" + "\n".join(lines)}
             try:
                 tools = manager.list_tools(full_arg)
             except Exception as exc:
                 return {"ok": False, "text": str(exc)}
             if not tools:
-                return {"ok": True, "text": f"server '{full_arg}' exposes no tools"}
+                return {"ok": True, "text": f"{full_arg} has no tools"}
             lines = [f"{full_arg}: {len(tools)} tool(s)"]
             for tool in tools[:40]:
                 name = tool.get("name", "?")
-                description = str(tool.get("description") or "").splitlines()[0][:140]
-                lines.append(f"  {name} — {description}")
+                description = " ".join(str(tool.get("description") or "").split())[:140]
+                lines.append(f"  {name}" + (f" — {description}" if description else ""))
             return {"ok": True, "text": "\n".join(lines)}
 
         if cmd == "config":
             # Redact ALL secret-bearing values (github token, provider api_keys,
             # SMTP/email password, MCP env secrets) before exposing the config.
             safe = _cfg.redact_secrets(cfg)
-            return {"ok": True, "text": json.dumps(safe, indent=2)}
+            return {"ok": True, "text": json.dumps(safe, indent=2, ensure_ascii=False)}
 
         if cmd == "set":
             if not arg1 or not arg2:
@@ -7297,6 +7328,16 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             result = gw.erase_all_data()
             self._json(result, status=409 if result.get("error") else 200)
+            return
+        if path == "/api/servers":
+            if not self._from_this_screen():
+                self._json(
+                    {"error": "This can only be changed on the computer Cagentic runs on."},
+                    status=403,
+                )
+                return
+            result = gw.change_server(self._body())
+            self._json(result, status=400 if result.get("error") else 200)
             return
         if path == "/api/files/show":
             if not self._from_this_screen():

@@ -268,10 +268,3 @@ def context_window(config: dict, default: int = 8192, model_spec: str | None = N
         return context_window_for(spec, config, default=default)
 
     return tuning.context_length(config) if isinstance(config.get("ollama"), dict) else default
-
-
-def mcp_server_config(config: dict) -> dict:
-    """Return the MCP server map without trusting user-edited JSON shapes."""
-    mcp = config.get("mcp")
-    servers = mcp.get("servers") if isinstance(mcp, dict) else None
-    return servers if isinstance(servers, dict) else {}

@@ -983,6 +983,10 @@ _HERE: list[tuple[str, str]] = [
     ("Download it under Models, or in a terminal with: ollama pull", "Download it with: /pull"),
     ("Download it under Models, or pick another one", "/pull downloads it, /model picks another"),
     ("Open its page under Models and pick a size from the list", "Try another size of it"),
+    (
+        "Settings > Tools > MCP servers has its switch",
+        'To use it, take "enabled": false or "disabled": true out of the file that /config names',
+    ),
 ]
 
 
