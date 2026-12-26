@@ -1313,6 +1313,12 @@ def test_a_notice_covers_neither_the_question_nor_a_button(ollama, pg, width) ->
         pg.evaluate(f"() => {{ {where}; toast('Deleted Gemma 3 4B.'); }}")
         pg.wait_for_timeout(300)
         assert pg.evaluate(COVERED) == [], where
+    # The number on the Installed tab comes with the list, after a notice that stands beside the tabs.
+    pg.evaluate("() => { $('#mbInstalledCount').textContent = ''; toast('Deleted Gemma 3 4B.'); }")
+    pg.wait_for_timeout(100)
+    pg.evaluate("() => { $('#mbInstalledCount').textContent = '128'; }")
+    pg.wait_for_timeout(100)
+    assert pg.evaluate(COVERED) == []
     # What doesn't fit there stands below the line, inside the window.
     pg.evaluate(
         "() => toast('It needs 21 GB, and 9 GB are free. ' + 'Unload the others. '.repeat(9), true)"

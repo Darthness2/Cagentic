@@ -2415,7 +2415,7 @@ function toast(text,isErr,action){
   t.setAttribute('role',isErr?'alert':'status');
   t.textContent=text||''; t.classList.toggle('err',!!isErr);
   t.classList.toggle('has-action',!!action);
-  const away=()=>{ clearTimeout(t._h); t.classList.remove('show'); t.inert=true; t._about=''; };
+  const away=()=>{ clearTimeout(t._h); _toastLine.disconnect(); t.classList.remove('show'); t.inert=true; t._about=''; };
   t._about='';
   if(action){
     const b=document.createElement('button'); b.type='button'; b.className='toast-act'; b.textContent=action.label;
@@ -2427,7 +2427,7 @@ function toast(text,isErr,action){
   // The cursor stays in the message box. On a button that is gone, Enter pressed that and sent nothing.
   t.onmousedown=e=>e.preventDefault();
   t.onclick=away; t.onmouseenter=()=>clearTimeout(t._h); t.onmouseleave=()=>{ clearTimeout(t._h); if(!stays) t._h=setTimeout(away,1500); };
-  placeToast(t);
+  placeToast(t); keepToastClear(t);
   const time=toastTime(t,isErr?8000:action?6400:3200);
   t.classList.remove('show'); void t.offsetWidth; t.classList.add('show'); t.inert=false;
   clearTimeout(t._h); t.classList.toggle('stays',stays); if(!stays) t._h=setTimeout(away,time);
@@ -2454,6 +2454,14 @@ function placeToast(t){
   }
   t.style.left=Math.max(from+half,Math.min(to-half,middle))+'px';  // never past the edge
   t.style.top=top+'px';
+}
+// What stands in that line can grow meanwhile: the number on the Installed tab comes with the list,
+// and pushed the first tab under a notice that stood beside it. Not from under the pointer, though.
+const _toastLine=new ResizeObserver(()=>{ const t=$('#appToast.show'); if(t&&!t.matches(':hover')) placeToast(t); });
+function keepToastClear(t){
+  _toastLine.disconnect();
+  const dialog=_visibleDialog(), bar=dialog?dialog.querySelector('.st-head,.mb-head,.modal-head'):$('.hud-header');
+  if(bar) [bar,...bar.querySelectorAll('button,h2')].forEach(n=>_toastLine.observe(n));
 }
 // Three seconds are enough for "Deleted Gemma 3 4B." and not for why a model couldn't be loaded.
 function toastTime(t,least){
