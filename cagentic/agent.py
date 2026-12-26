@@ -7,18 +7,28 @@ just inlined here.
 
 from __future__ import annotations
 
+import re
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
 from . import ui
-from .engine import Message, QueryEngine
+from .engine import STOPPED, Message, QueryEngine
 from .ollama_client import OllamaClient
 from .state import AppState
-from .tools import ToolContext, was_cut
+from .steps import HELPER_DID
+from .tools import ToolContext, ask_at_the_terminal, last_truncated, was_cut
 
 
 class Agent:
+    answer_apart = False  # the answer is wanted by itself, not among what is drawn
+    # Called wherever a chat can be stored in the middle of a turn: once the message is in it, and
+    # at each step, when every tool call has its result.
+    on_step: Optional[Callable[["Agent"], None]] = None
+    answering = False  # until the turn is over and stored
+    prompt_follows = True  # where Ctrl-O shows the rest of a result; not after `cagentic -p`
+
     def __init__(
         self,
         client: OllamaClient,
@@ -56,6 +66,7 @@ class Agent:
             stream=stream,
             compact_schemas=compact_schemas,
         )
+        self.engine.executor.ask_user = ask_at_the_terminal
         self.client = client
         self.on_turn_complete = on_turn_complete
         self.on_tools_disabled = on_tools_disabled
@@ -66,13 +77,15 @@ class Agent:
         # Text the user was mid-typing when a turn ended — pre-fills the next
         # prompt so an unfinished line isn't silently thrown away.
         self.pending_partial: str = ""
+        self._unconfined_said = False
 
         if on_tools_disabled is not None:
 
             def _watch(state, key, val):
                 if key == "tools_enabled" and val is False:
                     try:
-                        on_tools_disabled(self)
+                        # A chat in the app has a state and a model of its own.
+                        on_tools_disabled(state.active_model_spec or self.model)
                     except Exception:
                         pass
 
@@ -149,12 +162,13 @@ class Agent:
         bar.start()
         if active_ta:
             active_ta.start_after_bar(bar)
-        rs = _RenderState()
+        rs = _RenderState(answer_apart=self.answer_apart, prompt_follows=self.prompt_follows)
         gen = self.engine.submit_message(user_input)
         interrupt_check = active_ta.make_interrupt_check() if active_ta else None
         # Asked between events below, and by the engine while the model is silent: Ctrl-C did
         # nothing until the first word, minutes away for a large model that is still loading.
         self.engine.stop_asked = interrupt_check
+        self.answering = True
         try:
             for msg in gen:
                 if msg.kind == "delta" or msg.data.get("delta"):
@@ -162,6 +176,12 @@ class Agent:
                 elif msg.kind in ("context", "done"):
                     bar.on_done(self.engine.context_usage()["used"])
                 render_event(msg, rs)
+                # A message that a hook refused has no id: it isn't in the chat.
+                asked = msg.kind == "user" and "id" in msg.data
+                if self.on_step and (asked or msg.kind == "context"):
+                    self.on_step(self)
+                if msg.kind == "tool_call":
+                    self._say_unconfined(msg.data.get("name", ""), rs)
                 # POSIX Ctrl-C reaches the reader thread as \x03 rather than a
                 # signal (the reader disables ISIG), so the loop has to poll.
                 if interrupt_check is not None and interrupt_check():
@@ -171,37 +191,34 @@ class Agent:
                     break
             # The engine hears it too, and ends by itself while the model is still silent.
             if interrupt_check is not None and interrupt_check() and not rs.completed:
-                ui.stop_all_spinners()
-                # Say so. The Windows path below prints this; here the turn
-                # simply stopped, so an interrupt with an empty type-ahead
-                # buffer looked exactly like the model going quiet.
-                print()
-                ui.warn("turn interrupted — back to prompt")
-                rs.failed = True
+                _say_stopped(rs)
         except KeyboardInterrupt:
-            # Windows path: Ctrl-C arrives here as a signal instead. Keep
-            # whatever was typed so it isn't lost with the interrupted turn.
+            # On Windows, and anywhere while a question is open, Ctrl-C arrives here as a signal
+            # instead. Keep whatever was typed so it isn't lost with the interrupted turn.
             if active_ta:
                 active_ta.capture_interrupt()
             close = getattr(gen, "close", None)
             if callable(close):
                 close()
-            ui.stop_all_spinners()
-            print()
-            ui.warn("turn interrupted — back to prompt")
-            rs.failed = True
+            _say_stopped(rs)
         finally:
             self.engine.stop_asked = None
             if active_ta:
                 active_ta.stop()
-                # Ctrl-C text wins over an Enter-queued message: it's the more
-                # recent, more deliberate instruction.
-                self.pending_input = active_ta.consume_interrupt() or active_ta.take_pending()
                 # Whatever is left is a half-typed line: no Enter, no Ctrl-C,
                 # the turn just finished first. That used to die with the reader
                 # thread, so the user watched their sentence vanish.
                 self.pending_partial = active_ta.partial_buffer()
                 active_ta.reset_partial()
+                # Ctrl-C text wins over an Enter-queued message: it's the more
+                # recent, more deliberate instruction.
+                self.pending_input = active_ta.consume_interrupt()
+                if self.pending_input is None and rs.completed and not rs.failed:
+                    self.pending_input = active_ta.take_pending()
+                elif self.pending_input is None and not self.pending_partial:
+                    # As in the app: the chat didn't go the way the message assumed, so it is
+                    # not sent but goes back to the line. It used to run into the same error.
+                    self.pending_partial = active_ta.take_pending() or ""
             bar.stop()
             self.last_turn_failed = rs.failed or not rs.completed
             if self.on_turn_complete:
@@ -209,7 +226,20 @@ class Agent:
                     self.on_turn_complete(self)
                 except Exception:
                     pass
+            self.answering = False
         return rs.final_text
+
+    def _say_unconfined(self, tool: str, rs: _RenderState) -> None:
+        """Before the first command of a session, say so if nothing confines it to the folder."""
+        from . import sandbox
+        from .permissions import SHELL_TOOLS
+
+        if self._unconfined_said or tool not in SHELL_TOOLS:
+            return
+        self._unconfined_said = True
+        if note := sandbox.unconfined(self.engine.config):
+            _end_stream_line(rs)
+            ui.meta(note)
 
     def stream(self, user_input: str) -> Iterator[Message]:
         return self.engine.submit_message(user_input)
@@ -217,11 +247,10 @@ class Agent:
 
 @dataclass
 class _ToolRun:
-    """A run of consecutive successful tool calls of the same name —
-    rendered as one line that updates in place ('read_file × 5')."""
+    """Successful calls of one tool in a row. They share a line, which names all they were about."""
 
     name: str
-    count: int = 1
+    about: list[str]
 
 
 @dataclass
@@ -232,10 +261,13 @@ class _RenderState:
     streamed_visible: bool = False
     md: ui.StreamMarkdown | None = None
     # By call id: reads that run side by side are all announced before the first result.
-    pending_tool_calls: dict[str, tuple[str, str, tuple[str, str]]] = field(default_factory=dict)
+    pending_tool_calls: dict[str, dict] = field(default_factory=dict)
     run: _ToolRun | None = None
     failed: bool = False
     completed: bool = False
+    # The answer goes into a file or to another program: what is drawn here is only the work.
+    answer_apart: bool = False
+    prompt_follows: bool = True
 
 
 def _short_path(p: str) -> str:
@@ -255,21 +287,106 @@ def _short_path(p: str) -> str:
     return p
 
 
-def _extract_meta(first_line: str, summary: str) -> str:
-    """Pull the 'metadata tail' off a tool result — '(203 lines)' from
-    success, the error reason from failure — without repeating any path
-    that's already shown in the tool_call summary."""
-    if not first_line:
+# What came back from the last calls, newest last: (what was called, all of its result). A row
+# shows a few words of it and Ctrl-O everything.
+step_results: deque[tuple[str, str]] = deque(maxlen=20)
+
+_EXIT = re.compile(r"(?:PASS|FAIL) \(exit code (-?\d+)\)")
+_STREAM = re.compile(r"--- (?:stdout|stderr|output)(?: so far)? ---")
+_FIRST, _LAST = 2, 3  # lines of a command's output that are shown: how it began and how it ended
+
+_NOT_RUN = re.compile(
+    r"ERROR:\s*(?:(?:permission denied|blocked by hook) \((.*?)\)?"
+    r"|((?:denied by|the user did not approve|not approved|plan mode is|dry run is"
+    r"|tool '\S+' is not in).*?)\.?)\s*$",
+    re.IGNORECASE,
+)
+_WHY_NOT_RUN = (
+    (r"denied by the user, who said never|permission cache: never", "you said never for this tool"),
+    (r".*nobody answered", "nobody answered in time"),
+    (r".*nobody can be asked", "nobody could be asked for a yes"),
+    (r"plan mode", "plan mode is on"),
+    (r"dry run", "dry run is on"),
+    (r".*not in an enabled tool group", "this tool is turned off"),
+)
+
+
+def _not_run(first_line: str) -> str:
+    """Why a call never ran, in the app's words (`unrunReason` in app.js), or "" when it did."""
+    found = _NOT_RUN.match(first_line)
+    if not found:
         return ""
-    s = first_line
-    if s.startswith("ERROR:"):
-        s = s[len("ERROR:") :].lstrip()
-    if summary and s.startswith(summary):
-        return s[len(summary) :].lstrip()[:80]
-    # Path may appear mid-message ("not found: /Users/.../foo"); drop it.
-    if summary and summary in s:
-        s = s.replace(summary, "").strip(" :")
-    return s[:80]
+    why = found[1] or found[2] or ""
+    for pattern, words in _WHY_NOT_RUN:
+        if re.match(pattern, why, re.IGNORECASE):
+            return f"Not run: {words}"
+    if re.match(r"user denied|denied by the user|the user did not approve", why, re.IGNORECASE):
+        return "You said no"
+    if why.lower().startswith("the reply was stopped"):
+        return "Stopped"
+    rule = re.match(r"denied by rule\s+(.+)", why, re.IGNORECASE)
+    return f"Not run: your rule {rule[1]} forbids it" if rule else f"Not run: {why}"
+
+
+def _printed(result: str) -> list[str] | None:
+    """The lines a command printed, or None when this is not the result of a command.
+
+    Without the lines around them, which are for the model."""
+    first, *lines = result.split("\n")
+    if not _EXIT.fullmatch(first) and not (lines and _STREAM.fullmatch(lines[0])):
+        return None
+    while lines and lines[-1].startswith(("NOTE: ", "  ↳ ")):
+        lines.pop()
+    lines = [line.rstrip() for line in lines if not _STREAM.fullmatch(line)]
+    while lines and not lines[-1]:
+        lines.pop()
+    while lines and not lines[0]:
+        del lines[0]
+    return [] if lines == ["(no output)"] else lines
+
+
+def _whole(result: str) -> str:
+    """A result as it was before it was cut for the model, if that is still known."""
+    kept = (last_truncated() or {}) if was_cut(result) else {}
+    text = str(kept.get("text") or "")
+    if not text.startswith(result[:200]):  # several can be cut in one step, the newest is kept
+        return result
+    return text + ("\n(the rest was too long to keep)" if kept.get("clipped") else "")
+
+
+def _show_printed(lines: list[str], ctrl_o: bool) -> None:
+    """What a command printed, below its row. Only its exit code was shown, so nobody saw which
+    test had failed unless the model said so."""
+    left_out = len(lines) - _FIRST - _LAST
+    if left_out > 1:
+        note = f"… {left_out:,} more lines" + (" · Ctrl-O shows all of it" if ctrl_o else "")
+        lines = [*lines[:_FIRST], "", *lines[-_LAST:]]
+    for index, line in enumerate(lines):
+        if left_out > 1 and index == _FIRST:
+            print("    " + ui.color(note, ui.SOFT))
+            continue
+        text = ui.truncate(ui.sanitize(line.expandtabs()), max(1, ui.width() - 5))
+        print("    " + ui.color(text, ui.MUTED))
+
+
+def _outcome(result: str) -> str:
+    """What came of a call, for the end of its row: "203 lines", "+4 -1", the reason it failed."""
+    result = result.partition(HELPER_DID)[0]  # Ctrl-O shows that, too
+    first, _, rest = result.removeprefix("OK: the helper's answer:\n").partition("\n")
+    failed = first.startswith("ERROR:")
+    first = re.sub(
+        r"^(?:ERROR:(?: the helper ended without an answer:)?|OK:)\s*", "", first
+    ).strip()
+    if size := re.fullmatch(r"(?:.+ {2})?\(([^()]+)\)(?: {2}(.+))?", first):
+        return ui.single_line(size[1] + (f", {size[2]}" if size[2] else ""))
+    if change := re.match(r"\S+ .* (\+\d+) (-\d+)(?: |$)", first):
+        return ui.color(change[1], ui.OK) + " " + ui.color(change[2], ui.ERR)
+    first = ui.single_line(first)
+    more = 0 if failed or not rest.strip() else len(rest.strip("\n").split("\n"))
+    if not more:
+        return first
+    tail = f" · {more:,} more line{'' if more == 1 else 's'}"
+    return ui.truncate(first, max(12, ui.width() // 2 - len(tail))) + tail
 
 
 def _tool_heading(name: str, labels: tuple[str, str] | None, count: int) -> str:
@@ -293,35 +410,19 @@ def _tool_heading(name: str, labels: tuple[str, str] | None, count: int) -> str:
     return one or name
 
 
-def _print_tool_line(
-    name: str,
-    summary: str,
-    meta: str,
-    *,
-    ok: bool,
-    count: int,
-    labels: tuple[str, str] | None = None,
-) -> None:
-    """Render a tool call as a single line. Successful runs of the same
-    name update in place ('× N'); failures paint the whole line red."""
-    name_label = ui.single_line(_tool_heading(name, labels, count))
-    summary = ui.single_line(summary)
-    meta = ui.single_line(meta)
-    if ok:
-        marker = "  → "
-        line = (
-            ui.color(marker, ui.DUSK)
-            + ui.color(name_label, ui.DUSK)
-            + (("  " + ui.color(summary, ui.MUTED)) if summary else "")
-            + ((ui.color("  ✓ ", ui.OK) + ui.color(meta, ui.MUTED)) if meta else "")
-        )
-    else:
-        bits = [name_label]
-        if summary:
-            bits.append(summary)
-        if meta:
-            bits.append(meta)
-        line = ui.color("  × " + "  ".join(bits), ui.ERR)
+def _print_tool_line(mark: str, heading: str, about: str, outcome: str, tone: str) -> None:
+    """One call in one line. How it ended is kept when the line is too long: behind a long
+    command there was no room for it, and nobody saw that the command had failed."""
+    heading, about = ui.single_line(heading), ui.single_line(about)
+    room = ui.width() - 4 - ui._vlen(heading) - 2 * bool(about) - 2 * bool(outcome)
+    outcome = ui.truncate(outcome, max(room // 2, room - ui._vlen(about), min(30, room - 10)))
+    about = ui.truncate(about, room - ui._vlen(outcome))
+    unrun = tone == ui.MUTED
+    line = ui.color(f"  {mark} ", tone) + ui.color(heading, ui.MUTED if unrun else ui.DUSK)
+    if about:
+        line += "  " + ui.color(about, ui.MUTED)
+    if outcome:
+        line += "  " + ui.color(outcome, ui.MUTED if tone == ui.OK else tone)
     print(ui.truncate(line, ui.width()))
 
 
@@ -329,21 +430,95 @@ def _end_stream_line(rs: _RenderState) -> None:
     if rs.streaming:
         if rs.md is not None:
             rs.md.flush()
-            rs.streamed_visible = bool(getattr(rs.md, "visible_emitted", False))
-        ui.sync_write("\n")
+            rs.streamed_visible = rs.md.visible_emitted
+            if not rs.md.at_start:
+                ui.sync_write("\n")
         rs.streaming = False
         rs.md = None
 
 
-def _stream_emit(s: str) -> None:
-    # Share the paint lock with the status bar / spinner so a background
-    # paint frame can't slip between this write and its flush and clobber
-    # the cursor mid-token.
-    ui.sync_write(s)
+def _render_result(call: dict, result: str, first_line: str, ok: bool, rs: _RenderState) -> None:
+    name = call.get("name") or ""
+    labels = (call.get("label") or "", call.get("label_plural") or "")
+    about = _short_path(call.get("summary") or "")
+    run, rs.run = rs.run, None
+
+    if ok and call.get("undo"):
+        # A line for each memory or skill. A second one took the place of the first, like the
+        # second of two files that were read, so nobody saw what else had been kept.
+        ui.tool_result(re.sub(r"^OK: | \[\w+\]", "", first_line) + "  (/memory undo)")
+        return
+    # A job in the background that was stopped, by the person or with Cagentic, did run.
+    stopped = str(call.get("outcome") or "") if call.get("job") and call["went"] == "unrun" else ""
+    if why := "" if ok else stopped or _not_run(first_line):
+        _print_tool_line(
+            "×", call.get("ask") or _tool_heading(name, labels, 1), about, why, ui.MUTED
+        )
+        return
+
+    heading = _tool_heading(name, labels, 1)
+    whole = _whole(result)
+    printed = _printed(whole)
+    asked = str((call.get("args") or {}).get("command") or about)
+    step_results.append(
+        (
+            "  ".join(filter(None, (heading, ui.sanitize(asked)))),
+            re.sub(r"^OK:\s*", "", whole) if printed is None else "\n".join(printed),
+        )
+    )
+    if printed is not None:
+        code = _EXIT.fullmatch(first_line)
+        if code and code[1] == "0":
+            _print_tool_line("✓", heading, about, "" if printed else "no output", ui.OK)
+        else:
+            ended = f"ended with exit code {code[1]}" if code else _outcome(first_line)
+            _print_tool_line("×", heading, about, ended, ui.ERR)
+        _show_printed(printed, rs.prompt_follows)
+        return
+    if not ok:
+        _print_tool_line("×", heading, about, _outcome(result), ui.ERR)
+        return
+
+    if run is not None and run.name == name and about and ui.supports_cursor_control():
+        # Over the line above: reading five files is one step to a person.
+        run.about.append(about)
+        rs.run = run
+        ui.sync_write("\r\033[1A\033[2K")
+        named = list(dict.fromkeys(run.about))
+        if len(named) == 1:  # one file in several parts
+            _print_tool_line("✓", heading, f"{about}  × {len(run.about)}", "", ui.OK)
+            return
+        many = _tool_heading(name, labels, len(run.about))
+        _print_tool_line("✓", many, ", ".join(named), "", ui.OK)
+        return
+    rs.run = _ToolRun(name, [about])
+    # What starts something in the background answers the model alone, with a number to ask by.
+    beside = name.endswith("_async")
+    outcome = str(call.get("outcome") or "") if beside else _outcome(result)
+    if name in ("agent_call", "helper_report") and call.get("outcome"):  # "1 step not done"
+        outcome = f"{call['outcome']} · {outcome}"
+    if was_cut(result) and rs.prompt_follows:
+        outcome = "Ctrl-O shows all of it" + (f" · {outcome}" if outcome else "")
+    _print_tool_line("✓", heading, about, outcome, ui.OK)
+
+
+def _say_stopped(rs: _RenderState) -> None:
+    """What the chat says at this place when it is opened again, here and in the app. An interrupt
+    that said nothing looked exactly like the model going quiet."""
+    ui.stop_all_spinners()
+    _end_stream_line(rs)
+    ui.warn(STOPPED["text"])
+    rs.failed = True
 
 
 def render_event(event: Message, rs: _RenderState) -> None:
     k, d = event.kind, event.data
+    if rs.answer_apart:
+        if k in ("delta", "thinking"):
+            return
+        if k == "tool_call" and rs.final_text:  # it was not the answer yet
+            ui.assistant(rs.final_text)
+            rs.final_text = ""
 
     # Reasoning that arrives in pieces is part of the same running reply.
     streams = k == "delta" or (k == "thinking" and bool(d.get("delta")))
@@ -352,18 +527,12 @@ def render_event(event: Message, rs: _RenderState) -> None:
 
     # Any event that prints something else closes the in-place tool run —
     # the next same-name tool can no longer reach the line above with \r↑.
-    if k not in ("tool_call", "tool_result"):
+    if k not in ("tool_call", "tool_result", "user", "context"):  # these print nothing
         rs.run = None
 
     if streams:
         if not rs.streaming:
-            rs.md = ui.StreamMarkdown(
-                emit=_stream_emit,
-                first_prefix=ui.color("  ● ", ui.GLOW),
-                cont_prefix="    ",
-                dim_first_prefix=ui.color("  · ", ui.SOFT),
-                dim_cont_prefix=ui.color("    ", ui.SOFT),
-            )
+            rs.md = ui.reply_stream()
             rs.streaming = True
         if rs.md is not None:
             if d.get("reclaim"):
@@ -381,7 +550,9 @@ def render_event(event: Message, rs: _RenderState) -> None:
         ui.meta(d["text"])
     elif k == "assistant":
         rs.final_text = d["text"]
-        if rs.streamed_any and rs.streamed_visible:
+        if rs.answer_apart:
+            pass
+        elif rs.streamed_any and rs.streamed_visible:
             rs.streamed_any = False
             rs.streamed_visible = False
         else:
@@ -390,68 +561,14 @@ def render_event(event: Message, rs: _RenderState) -> None:
             if d["text"].strip():
                 ui.assistant(d["text"])
     elif k == "tool_call":
-        # The line isn't printed yet — defer until the result arrives so we
-        # know if it should be suppressed (CACHED), collapsed into a run,
-        # or painted red on failure.
-        rs.pending_tool_calls[d.get("id", "")] = (
-            d["name"],
-            d["summary"],
-            (d.get("label") or "", d.get("label_plural") or ""),
-        )
+        # Nothing is printed yet: how it went decides what the line looks like.
+        rs.pending_tool_calls[d.get("id", "")] = d
     elif k == "tool_result":
-        name = d.get("name") or ""
-        result = d.get("result") or ""
-        first_line = d.get("first_line") or ""
-        ok = bool(d.get("ok", True))
-        pending = rs.pending_tool_calls.pop(d.get("id", ""), None)
-        if first_line.startswith("[CACHED"):
-            return
-
-        summary = ""
-        labels = (d.get("label") or "", d.get("label_plural") or "")
-        if pending is not None:
-            _, summary, pending_labels = pending
-            # The result carries the labels too, but the call event is where
-            # they were first seen; prefer it so both halves agree.
-            labels = pending_labels or labels
-
-        # Special case: write_file / edit_file keeps the diff-style line.
-        if ok and name in ("write_file", "edit_file"):
-            import re as _re_edit
-
-            m = _re_edit.match(r"OK:\s+(\w+)\s+(.+?)\s+\+(\d+)\s+-(\d+)\s*$", result)
-            if m:
-                op, path, adds, dels = m.group(1), m.group(2), m.group(3), m.group(4)
-                line = (
-                    ui.color("  ✓ ", ui.OK)
-                    + " "
-                    + ui.color(op, ui.DUSK)
-                    + " "
-                    + ui.color(ui.sanitize(_short_path(path)), ui.SURFACE)
-                    + "  "
-                    + ui.color(f"+{adds}", ui.OK)
-                    + " "
-                    + ui.color(f"-{dels}", ui.ERR)
-                )
-                print(ui.truncate(line, ui.width()))
-                rs.run = None
-                return
-
-        meta = _extract_meta(first_line, summary)
-        if was_cut(result):
-            # First, because the end of a line that is too long for the window is not shown.
-            meta = "Ctrl-O shows all of it" + (f" · {meta}" if meta else "")
-        short_summary = _short_path(summary)
-
-        if ok and rs.run is not None and rs.run.name == name and ui.supports_cursor_control():
-            # Continue an existing run — overwrite the line above instead
-            # of printing a new one, so "read_file × 5" shows in place.
-            rs.run.count += 1
-            ui.sync_write("\r\033[1A\033[2K")
-            _print_tool_line(name, short_summary, meta, ok=True, count=rs.run.count, labels=labels)
-        else:
-            rs.run = _ToolRun(name=name) if ok else None
-            _print_tool_line(name, short_summary, meta, ok=ok, count=1, labels=labels)
+        result, first_line = d.get("result") or "", d.get("first_line") or ""
+        # The result carries the labels too, but the words of the call are the ones to keep.
+        call = {**d, **rs.pending_tool_calls.pop(d.get("id", ""), {})}
+        if not first_line.startswith("[CACHED"):
+            _render_result(call, result, first_line, bool(d.get("ok", True)), rs)
     elif k == "info":
         ui.info(d["text"])
     elif k == "context":
@@ -460,7 +577,7 @@ def render_event(event: Message, rs: _RenderState) -> None:
         # draw a meter from it.
         pass
     elif k == "warn":
-        ui.warn(d["text"])
+        ui.warn(" ".join(filter(None, (d["text"], d.get("hint")))))
     elif k == "error":
         rs.failed = True
         ui.error(d["text"])
@@ -471,21 +588,13 @@ def render_event(event: Message, rs: _RenderState) -> None:
                 "this chat got long, so the model now works from a summary of the older messages"
             )
     elif k == "tool_denied":
-        pending = rs.pending_tool_calls.pop(d.get("id", ""), None)
-        if pending is not None:
-            pname, psummary, plabels = pending
-            _print_tool_line(pname, _short_path(psummary), "", ok=False, count=1, labels=plabels)
-        ui.warn(f"permission denied: {d['name']} ({d['reason']})")
-        rs.run = None
+        pass  # its result comes next, and says it in the same line as what was asked for
     elif k == "done":
         rs.completed = True
-        # Prefer the per-turn delta. `usage` is the session running total, so
-        # the old line grew every turn while reading like a per-turn cost.
-        usage = d.get("turn_usage") or d.get("usage", {})
-        if any(usage.values()):
-            from .fmt import fmt_usage_line
+        from .fmt import fmt_reply_line
 
-            ui.meta(fmt_usage_line(usage, d.get("cost")))
+        if line := fmt_reply_line(d.get("stats") or {}):
+            ui.meta(line)
         ending = d.get("ending")
         if ending:
             rs.failed = ending["how"] == "failed"

@@ -22,16 +22,19 @@ from __future__ import annotations
 
 import contextlib
 import socket
+import ssl
 import threading
 import time
 import weakref
 from collections.abc import Callable, Iterator
+from functools import lru_cache
 from typing import Any
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.util.ssl_ import create_urllib3_context
 
 
 class Call:
@@ -61,7 +64,8 @@ class Call:
         if self.ended:
             raise requests.ConnectionError("hung up")
         if self.adapter is None:
-            self.adapter = _Adapter(self)
+            checked = kwargs.get("verify") is not False  # see `trusted`
+            self.adapter = Trusting(self) if checked else _Adapter(self)
         return self.adapter.send(request, *args, **kwargs)
 
     def hang_up(self) -> None:
@@ -106,17 +110,21 @@ class Errand(Call):
         self.model = model
         self._busy = busy
         self._ready = ready
-        self._made_way = False
+        self._ways = 0  # how often it has made way
+        # How often that was when this thread's request began. Several can be under way at once.
+        self._began = threading.local()
 
     def make_way(self) -> None:
         with self._lock:
-            self._made_way = True
+            self._ways += 1
             self._cut()
 
     def connected(self, sock: Any) -> None:
         super().connected(sock)
-        if self._made_way:
-            self._cut()
+        with self._lock:
+            if self._ways != getattr(self._began, "ways", self._ways):
+                _shut(sock)  # it came while we were connecting
+                self._sockets.discard(sock)
 
     def post(self, url: str, **kwargs: Any) -> requests.Response:
         return self._when_free(lambda: super(Errand, self).post(url, **kwargs))
@@ -126,9 +134,10 @@ class Errand(Call):
 
     def _when_free(self, ask: Callable[[], requests.Response]) -> requests.Response:
         while True:
-            self._made_way = False
-            while self._busy() and not self.wait(0.1):
-                pass
+            while True:
+                self._began.ways = ways = self._ways  # before the look: who comes after it cuts
+                if not self._busy() or self.wait(0.1):
+                    break
             if not self.ended and not self._ready():
                 self.hang_up()
             try:
@@ -136,7 +145,7 @@ class Errand(Call):
                 response.content  # all of it, a stream too: from here on it can't be asked again
                 return response
             except requests.RequestException:
-                if self.ended or not self._made_way:
+                if self.ended or self._ways == ways:
                     raise
 
 
@@ -236,7 +245,33 @@ class _Adapter(HTTPAdapter):
         return manager
 
 
-class _Switch(HTTPAdapter):
+@lru_cache(maxsize=1)
+def trusted() -> Any:
+    """The certificates this computer trusts, to which `requests` adds its own list.
+
+    An antivirus program, a school or an office that reads https on its way adds its certificate
+    to the computer, and only there. Every browser takes it; here each page, and each message to a
+    cloud model, failed. Not for a request with `verify=False`: this one object serves them all.
+    """
+    context = create_urllib3_context()
+    with contextlib.suppress(ssl.SSLError):  # one damaged certificate in the store of Windows
+        context.load_default_certs()
+    return context
+
+
+class _Trusts(HTTPAdapter):
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+        super().init_poolmanager(*args, ssl_context=trusted(), **kwargs)
+
+    def proxy_manager_for(self, proxy: str, **kwargs: Any) -> Any:
+        return super().proxy_manager_for(proxy, ssl_context=trusted(), **kwargs)
+
+
+class Trusting(_Trusts, _Adapter):
+    """A call's adapter for requests whose certificates are checked, which is nearly all."""
+
+
+class _Switch(_Trusts):
     """Each request goes over its thread's call, or the ordinary way when there is none."""
 
     def send(self, request: Any, *args: Any, **kwargs: Any) -> requests.Response:

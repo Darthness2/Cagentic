@@ -1,0 +1,32 @@
+name: Real engines
+
+# The app against a real Ollama and a real Magnitude, on real Windows and Mac machines
+# (tests/real/drive.py). The test suite has stand-ins for both, so it can't show what an installer
+# does, how Windows treats a file that is still open, or what is left of a stopped download.
+# It downloads a few GB, so it runs only when it is started by hand, or when it was changed itself.
+on:
+  workflow_dispatch:
+  push:
+    paths: ["tests/real/**", ".github/workflows/real-engines.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  drive:
+    name: ${{ matrix.os }}, ${{ matrix.part }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+        part: [start, rest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e .
+      - run: python -u tests/real/drive.py ${{ matrix.part }}

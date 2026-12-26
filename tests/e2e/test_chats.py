@@ -17,7 +17,7 @@ import pytest
 sync_api = pytest.importorskip("playwright.sync_api")
 
 from cagentic import gateway as gateway_module  # noqa: E402
-from cagentic import sessions  # noqa: E402
+from cagentic import projects, sessions  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 
@@ -112,66 +112,71 @@ def listed(page):
 
 def test_each_window_stays_in_the_chat_it_shows(app, window):
     here, there = window(), window()
-    say(here, "apples")
+    say(here, "apples for a pie")
     there.click("#sidebarNewChatBtn")
-    say(there, "pears")
+    say(there, "pears for a cake")
 
     say(here, "more apples")
 
     chats = {c["title"]: sessions.load(c["id"])["messages"] for c in sessions.list_all()}
     said = {title: [m["content"] for m in messages] for title, messages in chats.items()}
     assert said == {
-        "About apples": ["apples", "re: apples", "more apples", "re: more apples"],
-        "About pears": ["pears", "re: pears"],
+        "About apples for a pie": [
+            "apples for a pie",
+            "re: apples for a pie",
+            "more apples",
+            "re: more apples",
+        ],
+        "About pears for a cake": ["pears for a cake", "re: pears for a cake"],
     }
-    assert here.inner_text("#conversationTitle") == "About apples"
+    assert here.inner_text("#conversationTitle") == "About apples for a pie"
 
 
 def test_a_new_chat_is_in_the_list_before_it_has_a_name(app, window):
     page = window()
-    say(page, "one")
+    say(page, "one about some trees")
     app.engine.client.title.clear()  # the model is still loading
     page.click("#sidebarNewChatBtn")
-    send(page, "two")
-    until(lambda: listed(page), ["two", "About one"])
+    send(page, "two about some rivers")
+    until(lambda: listed(page), ["two about some rivers", "About one about some trees"])
 
-    page.click(".ci-title:has-text('About one')")
-    page.wait_for_selector(".msg-row.assistant:has-text('re: one')")
+    page.click(".ci-title:has-text('About one about some trees')")
+    page.wait_for_selector(".msg-row.assistant:has-text('re: one about some trees')")
+    page.click(".ci-title:text-is('two about some rivers')")
+    until(lambda: page.locator(".user-message-text").all_inner_texts(), ["two about some rivers"])
+    assert listed(page) == ["two about some rivers", "About one about some trees"]
     app.engine.client.title.set()
-    page.click(".ci-title:text-is('two')")
-    until(lambda: page.locator(".user-message-text").all_inner_texts(), ["two"])
-    assert listed(page) == ["two", "About one"]
+    until(lambda: listed(page), ["About two about some rivers", "About one about some trees"])
 
 
-def test_a_question_typed_while_the_new_chat_opens_goes_into_it(app, window):
-    """A model can take seconds to stop, and the new chat opens only then."""
+def test_a_question_typed_while_the_new_chat_opens_goes_into_it(app, window, monkeypatch):
     page = window()
-    say(page, "one")
-    app._turn_lock.acquire()  # still stopping
+    say(page, "one about some trees")
+    opened = app.new_chat
+    monkeypatch.setattr(app, "new_chat", lambda *how: time.sleep(0.8) or opened(*how))
     page.click("#sidebarNewChatBtn")
     time.sleep(0.3)
-    send(page, "two")
-    app._turn_lock.release()
+    send(page, "two about some rivers")
 
-    until(lambda: listed(page), ["About two", "About one"])
-    until(lambda: page.locator(".user-message-text").all_inner_texts(), ["two"])
-    page.click(".ci-title:has-text('About one')")
-    until(lambda: page.locator(".user-message-text").all_inner_texts(), ["one"])
+    until(lambda: listed(page), ["About two about some rivers", "About one about some trees"])
+    until(lambda: page.locator(".user-message-text").all_inner_texts(), ["two about some rivers"])
+    page.click(".ci-title:has-text('About one about some trees')")
+    until(lambda: page.locator(".user-message-text").all_inner_texts(), ["one about some trees"])
     assert page.input_value("#input") == ""
 
 
 def test_a_chat_that_cannot_be_opened_says_why(app, window):
     page = window()
-    say(page, "one")
+    say(page, "one about some trees")
     page.click("#sidebarNewChatBtn")
-    say(page, "two")
-    gone = next(c["id"] for c in sessions.list_all() if c["title"] == "About one")
+    say(page, "two about some rivers")
+    gone = next(c["id"] for c in sessions.list_all() if c["title"] == "About one about some trees")
     sessions.delete(gone)  # in the terminal
 
-    page.click(".ci-title:has-text('About one')")
+    page.click(".ci-title:has-text('About one about some trees')")
     note = page.wait_for_selector(".note-row.err")
-    assert note.inner_text() == "That chat could not be opened. It has been deleted."
-    assert listed(page) == ["About two"]
+    assert note.inner_text() == "Couldn’t open the chat. It has been deleted."
+    assert listed(page) == ["About two about some rivers"]
     assert page.inner_text("#gatewayStatusText") == ""
 
 
@@ -188,17 +193,140 @@ def test_selecting_text_past_the_edge_does_not_close_the_dialog(app, window):
     page.mouse.down()
     page.mouse.move(20, box["y"] + 15, steps=5)
     page.mouse.up()
-    page.mouse.click(20, 20)  # and a click beside it doesn't throw unsaved text away
-    assert page.input_value("#projConfigPrompt") == "five minutes of writing"
-    page.click("#projConfigSave")
-    page.wait_for_selector("#projConfigModal", state="hidden")
-    saved = {p["id"]: p["system_prompt"] for p in app.list_projects()}
-    assert saved == {project: "five minutes of writing"}
+    assert page.is_visible("#projConfigModal")
+    page.mouse.click(20, 20)  # a click beside it closes it, and what was written is saved
+    page.wait_for_selector("#projConfigModal", state="hidden", timeout=5000)
+    saved = lambda: {p["id"]: p["system_prompt"] for p in app.list_projects()}  # noqa: E731
+    until(saved, {project: "five minutes of writing"})
+
+
+def test_what_is_written_about_a_project_is_kept(app, window, monkeypatch):
+    # Esc, Cancel and the x closed the window, and three sentences were gone without a question.
+    page = window()
+    project = app.create_project("Thesis")["project"]["id"]
+    page.reload()
+    page.click("[aria-label='Open menu for Thesis']")
+    page.click("[data-action='proj-config']")
+    page.keyboard.type("Quote every source.")
+    page.wait_for_selector("#projConfigStatus:has-text('Saved')", timeout=5000)
+    page.keyboard.type(" Write in German.")
+    page.keyboard.press("Escape")
+    now = lambda: next(p for p in app.list_projects() if p["id"] == project)  # noqa: E731
+    until(lambda: now()["system_prompt"], "Quote every source. Write in German.")
+
+    # Its name is the title, and is changed right there.
+    page.evaluate("id=>showProjectConfig(id)", project)
+    page.fill("#projConfigName", "Master's thesis")
+    page.keyboard.press("Enter")
+    page.wait_for_selector('.sg-name:has-text("Master\'s thesis")', timeout=5000)
+    page.fill("#projConfigName", "")  # a project always has a name
+    page.keyboard.press("Escape")
+    until(lambda: now()["name"], "Master's thesis")
+
+    # One that could not be saved is said, and is there again when the window is opened.
+    real = app.update_project_config
+    monkeypatch.setattr(app, "update_project_config", lambda *_a: {"error": "The disk is full."})
+    page.evaluate("id=>showProjectConfig(id)", project)
+    page.fill("#projConfigContext", "Due in May")
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#appToast.show:has-text('The disk is full.')", timeout=5000)
+    monkeypatch.setattr(app, "update_project_config", real)
+    page.click("#appToast button:has-text('Open')")
+    assert page.input_value("#projConfigContext") == "Due in May"
+    page.keyboard.press("Escape")
+    until(lambda: now()["context"], "Due in May")
+
+
+def test_a_new_chat_in_a_project_says_which(app, window):
+    # The ordinary first screen, and "No chats yet" under the very project one was writing in.
+    page = window()
+    app.create_project("House move")
+    page.reload()
+    page.click("[aria-label='New chat in House move']")
+    page.wait_for_selector(".j-empty-title:has-text('New chat in House move')", timeout=5000)
+    assert "no instructions of its own" in page.inner_text(".j-empty-sub")
+    assert page.inner_text(".sess-in-project .chat-item-j.active") == "New chat"
+    page.click(".j-link")
+    page.keyboard.type("Lists only.")
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".j-empty-sub:has-text('instructions apply')", timeout=5000)
+    page.reload()  # it is still the one in the project
+    page.wait_for_selector(".j-empty-title:has-text('New chat in House move')", timeout=5000)
+    say(page, "one about some trees")
+    assert page.inner_text("#conversationProject") == "House move"
+    assert page.locator(".sess-in-project .chat-item-j").all_inner_texts() == [
+        "About one about some trees"
+    ]
+    page.click("#sidebarNewChatBtn")
+    page.wait_for_selector(".j-empty-title:has-text('What should we work on')", timeout=5000)
+    assert not page.is_visible("#conversationProject")
+
+
+def test_the_sidebar_stays_as_it_was_left(app, window):
+    # Folds were forgotten at every start, and renaming a project or moving a chat changed the
+    # order of the projects while using them didn't.
+    page = window()
+    first = app.create_project("First")["project"]["id"]
+    time.sleep(1.1)  # the time is kept in seconds
+    app.create_project("Second")
+    page.reload()
+    names = lambda: page.locator(".sess-project .sg-name").all_inner_texts()  # noqa: E731
+    until(names, ["Second", "First"])
+    app.rename_project(first, "First of all")
+    page.reload()
+    until(names, ["Second", "First of all"])
+    page.click("[aria-label='New chat in First of all']")
+    say(page, "one")
+    until(names, ["First of all", "Second"])
+    assert page.locator(".sess-project.open .sg-name").all_inner_texts() == ["First of all"]
+    page.click("[aria-label='Expand Second']")
+    page.click("[aria-label='Collapse First of all']")
+    page.click("#sidebarNewChatBtn")
+    page.reload()
+    page.wait_for_selector(".sess-project")
+    assert page.locator(".sess-project.open .sg-name").all_inner_texts() == ["Second"]
+
+
+def answers_late(page, path, seconds):
+    """The gateway does it at once, and its answer takes a while to come in."""
+
+    def answer(route):
+        made = route.fetch()
+        time.sleep(seconds)
+        route.fulfill(response=made)
+
+    page.route(f"**{path}", answer)
+
+
+def test_an_answer_that_comes_in_late_does_not_bring_back_an_old_list(app, window):
+    # Each answer brings the whole list as it was. "New chat in this project" was answered after the
+    # first message, and that chat was gone from the list.
+    page = window()
+    project = app.create_project("Trips")["project"]["id"]
+    page.reload()
+    answers_late(page, "/api/projects/add_chat", 0.4)
+    page.click("[aria-label='New chat in Trips']")
+    say(page, "a weekend in Lisbon")
+    time.sleep(0.8)
+    assert listed(page) == ["About a weekend in Lisbon"]
+    assert page.evaluate("state.chats.map(c => c.project_id)") == [project]
+    # Nor does it take a new name back: a double click opens the chat too.
+    page.click("#sidebarNewChatBtn")
+    say(page, "pears for a cake")
+    answers_late(page, "/api/chats/load", 0.6)
+    page.locator(".ci-title", has_text="About a weekend in Lisbon").dblclick()
+    page.wait_for_selector("#sessionList .name-field:focus")
+    page.keyboard.type("Portugal")
+    page.keyboard.press("Enter")
+    until(lambda: page.inner_text("#conversationTitle"), "Portugal")
+    time.sleep(1.2)
+    assert sorted(listed(page)) == ["About pears for a cake", "Portugal"]
+    assert page.inner_text("#conversationTitle") == "Portugal"
 
 
 def test_coming_back_to_the_window_shows_what_was_added_elsewhere(app, window):
     page = window()
-    say(page, "one")
+    say(page, "one about some trees")
     shared = sessions.load(app.session["id"])  # opened in the terminal too
     shared["messages"].append({"role": "user", "content": "asked in the terminal"})
     sessions.save(shared)
@@ -208,8 +336,125 @@ def test_coming_back_to_the_window_shows_what_was_added_elsewhere(app, window):
 
     time.sleep(3)  # not again right after the last time
     page.evaluate("window.dispatchEvent(new Event('focus'))")
-    until(lambda: listed(page), ["Terminal chat", "About one"])
+    until(lambda: listed(page), ["Terminal chat", "About one about some trees"])
     until(
         lambda: page.locator(".user-message-text").all_inner_texts(),
-        ["one", "asked in the terminal"],
+        ["one about some trees", "asked in the terminal"],
     )
+
+
+def test_a_chat_is_renamed_where_its_name_stands(app, window):
+    """It took a window over the whole app. A double click opened the chat a second time, and the
+    name that was typed after it went out as a message."""
+    page = window()
+    say(page, "apples for a pie")
+    until(lambda: listed(page), ["About apples for a pie"])
+    page.click("#sidebarNewChatBtn")
+    say(page, "pears for a cake")
+    until(lambda: listed(page), ["About pears for a cake", "About apples for a pie"])
+    field = page.locator(".name-field")
+
+    page.locator(".ci-title", has_text="About apples for a pie").dblclick()
+    page.wait_for_selector("#sessionList .name-field:focus")
+    assert page.evaluate("getSelection().toString()") == "About apples for a pie"
+    page.keyboard.type("Fruit")
+    # The list is drawn again while a reply comes in or a title is found. The field stays.
+    page.evaluate("() => { _listedChat = ''; state.chats[0].title += '!'; renderSessions(); }")
+    assert field.input_value() == "Fruit"
+    page.keyboard.type(" and nuts")
+    page.keyboard.press("Enter")
+    until(lambda: page.inner_text("#conversationTitle"), "Fruit and nuts")
+    until(
+        lambda: sorted(c["title"] for c in sessions.list_all()),
+        ["About pears for a cake", "Fruit and nuts"],
+    )
+    assert field.count() == 0
+    said = [m["content"] for c in sessions.list_all() for m in sessions.load(c["id"])["messages"]]
+    assert sorted(said) == [
+        "apples for a pie",
+        "pears for a cake",
+        "re: apples for a pie",
+        "re: pears for a cake",
+    ]
+
+    # The open chat, from the message box: its title at the top turns into the field.
+    page.click("#input")
+    page.keyboard.press("F2")
+    page.wait_for_selector(".conversation-heading .name-field:focus")
+    page.keyboard.type("Not this")
+    page.keyboard.press("Escape")
+    assert field.count() == 0 and page.inner_text("#conversationTitle") == "Fruit and nuts"
+    assert page.evaluate("document.activeElement === input")
+    # A click elsewhere keeps what was typed, and an empty name isn't one.
+    page.click("#conversationTitle")
+    page.keyboard.type("Nuts")
+    page.click("#log")
+    until(lambda: page.inner_text("#conversationTitle"), "Nuts")
+    page.click("#conversationTitle")
+    page.keyboard.press("Delete")
+    page.keyboard.press("Enter")
+    assert page.inner_text("#conversationTitle") == "Nuts"
+    until(
+        lambda: sorted(c["title"] for c in sessions.list_all()), ["About pears for a cake", "Nuts"]
+    )
+
+
+def test_a_name_that_cannot_be_saved_goes_back_and_says_so(app, window):
+    page = window()
+    say(page, "apples for a pie")
+    until(lambda: listed(page), ["About apples for a pie"])
+    page.route("**/api/chats/rename", lambda route: route.abort())
+    page.locator(".ci-title").dblclick()
+    page.wait_for_selector(".name-field:focus")
+    page.keyboard.type("Fruit")
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#appToast.show:has-text('Couldn’t save the new name. Try again.')")
+    assert listed(page) == ["About apples for a pie"]
+    assert page.inner_text("#conversationTitle") == "About apples for a pie"
+
+
+def test_a_project_is_renamed_where_its_name_stands(app, window):
+    page = window()
+    page.evaluate("api('/api/projects/create', {name: 'Trip'}).then(refreshChats)")
+    page.wait_for_selector(".sess-project")
+    page.locator(".sess-project .sg-menu").click(force=True)
+    page.click("#ctxMenu [data-action='proj-rename']")
+    page.wait_for_selector(".sess-project .name-field:focus")
+    page.keyboard.type("Lisbon trip")
+    page.keyboard.press("Enter")
+    until(lambda: page.inner_text(".sess-project .sg-name"), "Lisbon trip")
+    until(lambda: [p["name"] for p in projects.list_all()], ["Lisbon trip"])
+
+
+def test_a_project_name_that_is_taken_is_said_in_the_window(app, window):
+    page = window()
+    app.create_project("Trips")
+    time.sleep(1.1)  # the time is kept in seconds
+    app.create_project("Thesis")
+    page.reload()
+    page.click("[aria-label='New chat in Trips']")
+    say(page, "a weekend in Lisbon")
+    page.click("#headerMenuBtn")
+    page.click("#hmProject")
+    # The one used last is on top, as in the sidebar, and the arrow keys go through them.
+    row = lambda: page.evaluate("document.activeElement.querySelector('.proj-name').textContent")  # noqa: E731
+    page.wait_for_selector(".proj-item-j:focus")
+    went = [row()]
+    for key in ("ArrowDown", "ArrowDown", "ArrowUp"):
+        page.keyboard.press(key)
+        went.append(row())
+    assert went == ["Trips", "Thesis", "Trips", "Thesis"]
+
+    # The window closed first, and what had been typed was gone with it.
+    page.click("#projectModalNewBtn")
+    page.wait_for_selector("#newProjectInput:focus")
+    page.keyboard.type("thesis")
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#newProjectWrong:has-text('already a project called “Thesis”')")
+    assert page.evaluate("getSelection().toString()") == "thesis"
+    page.keyboard.type("Garden")
+    assert not page.is_visible("#newProjectWrong")
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#newProjectModal", state="hidden")
+    until(lambda: page.inner_text("#conversationProject"), "Garden")
+    assert sorted(p["name"] for p in projects.list_all()) == ["Garden", "Thesis", "Trips"]

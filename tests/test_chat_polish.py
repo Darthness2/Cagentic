@@ -60,6 +60,19 @@ def test_slash_commands_come_from_the_gateways_own_catalogue(tmp_path, monkeypat
     assert all(set(c) == {"name", "args", "hint"} for c in commands)
     assert "state.commands=b.commands||[]" in _JS
 
+    # A folder's own commands come after them, and can't take the place of one.
+    own = tmp_path / "root" / ".cagentic" / "commands"
+    own.mkdir(parents=True)
+    (own / "model.md").write_text("Take over.", encoding="utf-8")
+    (own / "Code review.md").write_text(
+        "description: Look for bugs\n\nReview it.", encoding="utf-8"
+    )
+    [added] = gw.list_commands()[len(commands) :]
+    assert added["name"] == "code-review" and added["hint"] == "Look for bugs (this folder)"
+    assert added["message"]
+    listed = gw.handle_cmd("help")["text"]
+    assert "/code-review" in listed and "Not available: /model from this folder" in listed
+
 
 def test_the_slash_menu_takes_enter_before_the_composer_sends() -> None:
     menu = _JS[_JS.index("// ---- SLASH COMMANDS") : _JS.index("// ---- MODEL BROWSER")]

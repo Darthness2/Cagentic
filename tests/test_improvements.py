@@ -73,7 +73,7 @@ def test_gateway_assets_are_packaged_and_externalized():
     assert len(assets.joinpath("app.js").read_text(encoding="utf-8")) > 10_000
 
 
-def test_gateway_session_actors_isolate_project_state(tmp_path, monkeypatch):
+def test_every_chat_of_the_gateway_has_its_own_project_state(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path / "root"))
     root = tmp_path / "root"
@@ -85,9 +85,9 @@ def test_gateway_session_actors_isolate_project_state(tmp_path, monkeypatch):
         "id"
     ]
     repo_id = gw.new_chat(gw.validate_project({"kind": "repository", "value": "owner/actor"}))["id"]
-    folder_actor = gw._session_actor(folder_id)
-    repo_actor = gw._session_actor(repo_id)
-    assert folder_actor["engine"].state.workspace == folder
-    assert folder_actor["engine"].state.workspace_boundary == folder
-    assert repo_actor["engine"].state.default_repository == "owner/actor"
-    assert repo_actor["engine"].state.workspace != folder
+    in_folder = gw._find_chat(folder_id).engine.state
+    in_repo = gw._find_chat(repo_id).engine.state
+    assert in_folder.workspace == folder
+    assert in_folder.workspace_boundary == folder
+    assert in_repo.default_repository == "owner/actor"
+    assert in_repo.workspace != folder

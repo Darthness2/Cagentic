@@ -277,5 +277,33 @@ class TestHistoryParity(unittest.TestCase):
         self.assertIn("typeof t==='string'?{name:t,ok:true}:t", self.saved)
 
 
+class TestOneLook(unittest.TestCase):
+    """There were four menus, three button sizes and two kinds of dialog, each drawn on its own."""
+
+    def test_every_menu_is_the_same_menu(self) -> None:
+        self.assertIn('class="ctx-menu hidden" id="headerMenu"', _HTML)
+        self.assertNotIn("header-menu", _CSS + _JS + _HTML)
+        menu = _HTML[_HTML.index('id="headerMenu"') :]
+        rows = re.findall(
+            r'<button class="([^"]*)"[^>]*role="menuitem',
+            menu[: menu.index("</div>\n      </div>")],
+        )
+        self.assertEqual(len(rows), 6)
+        self.assertTrue(all(row.startswith("ctx-item") for row in rows), rows)
+
+    def test_what_floats_is_solid(self) -> None:
+        """At 98% the chat behind the search window could be read between its rows."""
+        for token in ("--elev-3", "--elev-4"):
+            values = re.findall(rf"{token}:\s*([^;]+);", _CSS)
+            self.assertEqual(len(values), 3, "dark, light by choice, light by the system")
+            self.assertTrue(all(re.fullmatch(r"#[0-9a-f]{6}", value) for value in values), values)
+
+    def test_the_buttons_of_every_dialog_have_one_height(self) -> None:
+        self.assertRegex(_CSS, r"\.btn-primary, \.btn-ghost, \.btn-danger \{ min-height: 32px;")
+        for button in ("btn-primary", "btn-ghost", "btn-danger"):
+            heights = re.findall(rf"^\.{button} \{{[^}}]*min-height: (\d+)px", _CSS, re.M)
+            self.assertEqual(heights, [], button)
+
+
 if __name__ == "__main__":
     unittest.main()

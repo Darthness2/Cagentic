@@ -6,13 +6,16 @@ provider-switching logic isn't duplicated.
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
 import logging
 import math
 import os
 import re
 import threading
 import time
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
+from urllib.parse import urlparse
 
 import requests
 
@@ -63,46 +66,6 @@ def parse_model(model_str: str) -> tuple[str, str]:
         if provider.lower() in _KNOWN_PROVIDERS:
             return provider.lower(), name
     return "ollama", model_str
-
-
-def resolve_model_selector(selector: str, models: list[str]) -> tuple[str | None, list[str]]:
-    """Resolve a short human selector against an ordered model list.
-
-    Supports the one-based number shown by ``/models``, exact names, unique
-    fragments (``27b``), and space-separated terms (``qwen 27b``). A caller
-    gets every match back when the selector is ambiguous so it can present the
-    choices instead of silently picking the wrong, potentially huge model.
-    """
-    cleaned = " ".join(str(selector or "").split())
-    ordered = list(dict.fromkeys(str(model).strip() for model in models if str(model).strip()))
-    if not cleaned or not ordered:
-        return None, []
-
-    number = cleaned.removeprefix("#")
-    if number.isdecimal():
-        index = int(number) - 1
-        return (ordered[index], [ordered[index]]) if 0 <= index < len(ordered) else (None, [])
-
-    needle = cleaned.casefold()
-    selector_provider, selector_name = parse_model(cleaned)
-    exact: list[str] = []
-    for model in ordered:
-        provider, name = parse_model(model)
-        if model.casefold() == needle or (
-            selector_provider == provider and selector_name.casefold() == name.casefold()
-        ):
-            exact.append(model)
-    if exact:
-        return exact[0], exact
-
-    terms = needle.split()
-    matches = []
-    for model in ordered:
-        provider, name = parse_model(model)
-        searchable = f"{model} {provider} {name}".casefold()
-        if all(term in searchable for term in terms):
-            matches.append(model)
-    return (matches[0] if len(matches) == 1 else None), matches
 
 
 # Context windows by model-name prefix, longest prefix wins. Only the input
@@ -352,20 +315,23 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
     if provider == "openai":
         from .openai_client import OpenAIClient  # noqa: F401
 
-        api_key = os.environ.get("OPENAI_API_KEY") or _config.get_value(
-            cfg, "providers.openai.api_key"
-        )
-        if not isinstance(api_key, str) or not api_key.strip():
+        api_key = cloud_key(cfg, provider)
+        if not connected(cfg, provider):
             raise MissingKeyError(
-                "OpenAI API key not set.\n"
+                f"{service_name(cfg, provider)} API key not set.\n"
                 "  Option 1: export OPENAI_API_KEY=sk-...\n"
                 "  Option 2: run cagentic --login openai"
             )
         base_url = _config.get_value(cfg, "providers.openai.base_url", "https://api.openai.com/v1")
         if not isinstance(base_url, str) or not base_url.strip():
             _log.warning("ignoring invalid providers.openai.base_url=%r", base_url)
-            base_url = "https://api.openai.com/v1"
-        return OpenAIClient(api_key=api_key, base_url=base_url)
+            base_url = OPENAI_URL
+        client = OpenAIClient(api_key=api_key, base_url=base_url)
+        if not api_key:
+            del client._session.headers["Authorization"]
+        heard = _hear_reply(_cloud_mark(cfg, provider), client._service)
+        client._session.hooks["response"].append(heard)
+        return client
 
     if provider == "anthropic":
         from .anthropic_client import AnthropicClient  # noqa: F401
@@ -380,7 +346,10 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
                 "  Option 2: run cagentic --login anthropic"
             )
         cache = _config.get_value(cfg, "providers.anthropic.prompt_cache", True)
-        return AnthropicClient(api_key=api_key, prompt_cache=cache is not False)
+        claude = AnthropicClient(api_key=api_key, prompt_cache=cache is not False)
+        heard = _hear_reply(_cloud_mark(cfg, provider), "Anthropic")
+        claude._session.hooks["response"].append(heard)
+        return claude
 
     if provider == "ollama":
         from . import tuning
@@ -436,18 +405,19 @@ _OLLAMA_LIST: tuple[str, Latest | None] = ("", None)
 
 
 class OnThisComputer(NamedTuple):
-    ollama: list[dict]  # as `/api/tags` has them
+    ollama: list[dict]  # as `/api/tags` has them, and `unsupported`: why one can't be run, or ""
     magnitude: list[dict]
     problem: str  # why `ollama` is only what it said earlier, if anything; "" when it said so now
     running: bool  # whether Ollama is there, however slow
 
 
-def on_this_computer(cfg: dict, *, hurry: bool = False) -> OnThisComputer:
+def on_this_computer(cfg: dict, *, hurry: bool = False, patience: float = 12.0) -> OnThisComputer:
     """The models here, as the two engines list them.
 
     Without an answer, what this Ollama last said stands in: its models are still on the disk.
-    In a *hurry* that happens after a second, and a question that is still open is not asked
-    twice; otherwise the answer is to a question put just now, so it knows of a delete before it.
+    In a *hurry* that happens after a second, unless it never said anything yet, and a question
+    that is still open is not asked twice; otherwise the answer is to a question put just now, so
+    it knows of a delete before it, or there is none within *patience* seconds.
 
     Each call also renews the names `list_all_models` keeps. Those were asked for at start and
     after a download only, so a model deleted in a terminal stayed on offer until a restart.
@@ -460,15 +430,16 @@ def on_this_computer(cfg: dict, *, hurry: bool = False) -> OnThisComputer:
     with _MODEL_CACHE_LOCK:
         host, asked = _OLLAMA_LIST
         if asked is None or host != client.host:
-            asked = Latest(lambda: client.list_models_detailed())
+            asked = Latest(lambda: _listed(client))
             _OLLAMA_LIST = (client.host, asked)
-    if hurry and asked.last().number:
-        answer = asked.look(PATIENCE)
+    if hurry:
+        answer = asked.look(PATIENCE if asked.last().number else patience)
     else:
-        answer = asked.look(12.0, after=asked.mark())
+        answer = asked.look(patience, after=asked.mark())
     rows: list[dict] = list(answer.value or [])
     slow = answer.error is None or isinstance(answer.error.__cause__, requests.ReadTimeout)
-    big = local_models.installed({str(m["name"]) for m in rows})
+    names = {str(m["name"]) for m in rows}
+    big = local_models.installed(names, PATIENCE if hurry else patience)
     with _MODEL_CACHE_LOCK:
         _MODEL_CACHE = {
             **_MODEL_CACHE,
@@ -481,6 +452,14 @@ def on_this_computer(cfg: dict, *, hurry: bool = False) -> OnThisComputer:
         problem=_list_problem(client.host, answer.error, answer.late),
         running=slow and answer.value is not None,
     )
+
+
+def _listed(client: Any) -> list[dict]:
+    from . import ollama_support
+
+    models = client.list_models_detailed()
+    problems = ollama_support.known_problems(client, models)
+    return [{**m, "unsupported": why} for m, why in zip(models, problems)]
 
 
 def _list_problem(host: str, error: Exception | None, late: bool) -> str:
@@ -515,39 +494,383 @@ def sent_to(model_spec: str) -> str:
     return provider
 
 
-# What OpenAI lists beside its chat models: search, speech, pictures, and the old completions.
+# What OpenAI lists beside its chat models: search, speech, pictures, the old completions, and
+# those that only its Responses API answers with (under these names; a service that passes them on
+# as "openai/gpt-5-codex" has a way of its own).
 _NOT_FOR_CHAT = re.compile(
     r"embed|rerank|whisper|\btts\b|transcribe|realtime|gpt-(?:[\w.]+-)?(?:audio|image)|dall-e|^sora"
-    r"|moderation|^(?:babbage|davinci)-|^gpt-3\.5-turbo-instruct",
+    r"|moderation|^(?:babbage|davinci)-|^gpt-3\.5-turbo-instruct|^chatgpt-image"
+    r"|^(?:o\d|gpt-\d[\d.]*)-pro\b|^gpt-\d[\d.]*-codex|^codex-|^o\d[\w-]*-deep-research|^computer-use",
     re.IGNORECASE,
+)
+# "gpt-5.6-2026-09-01" and "gpt-4-0613": a model as it was on that day.
+_DATED = re.compile(r"-(?:\d{4}-\d\d-\d\d|\d{4})$")
+
+
+# The providers that need a key, with their name and the variable that can hold one.
+CLOUD = {"openai": ("OpenAI", "OPENAI_API_KEY"), "anthropic": ("Anthropic", "ANTHROPIC_API_KEY")}
+OPENAI_URL = "https://api.openai.com/v1"
+
+
+class Cloud(NamedTuple):
+    """What is known about a provider's key and address, for Settings and the lists."""
+
+    # works; refused; no_credit; listed (it names its models to anybody, so that proves no key);
+    # unreachable; unsuitable (something else answers there); unchecked
+    status: str = "unchecked"
+    problem: str = ""  # what is wrong and what to do about it, in a sentence or two
+    field: str = ""  # which box in Settings that is about: "key", "address" or neither
+    models: tuple[str, ...] = ()  # what the provider listed itself, as far as one can chat with it
+    address: str = ""  # where the list really was, when "/v1" was left out
+
+
+# By provider, key and address, so that what one key came to is never said of another.
+_CLOUDS: dict[tuple[str, str, str], Cloud] = {}
+
+
+# What every key of OpenAI's own has in it: "OpenAI", in base64.
+_FROM_OPENAI = "T3BlbkFJ"
+
+
+def env_key(cfg: dict, provider: str) -> str:
+    """The key in this computer's environment, as far as it is for the service in use."""
+    key = (os.environ.get(CLOUD[provider][1]) or "").strip()
+    return "" if provider == "openai" and own_service(cfg) and _FROM_OPENAI in key else key
+
+
+def cloud_key(cfg: dict, provider: str) -> str:
+    """The key in use for *provider*, "" without one.
+
+    A key goes to the service it was given for and to nobody else. With OpenRouter's address saved
+    beside it, the one for OpenAI was sent there, and back with OpenAI's address, OpenRouter's was
+    sent to OpenAI (Dec 2026).
+    """
+    if key := env_key(cfg, provider):
+        return key
+    saved = _config.get_value(cfg, f"providers.{provider}.api_key")
+    key = saved.strip() if isinstance(saved, str) else ""
+    meant = _given_for(cfg, key) if provider == "openai" else ""
+    return "" if meant and meant != _who(cfg) else key
+
+
+def service_name(cfg: dict, provider: str) -> str:
+    """Who answers under *provider*: the company, or the address of what stands in its place."""
+    return provider == "openai" and _at(own_service(cfg)) or CLOUD[provider][0]
+
+
+def _who(cfg: dict) -> str:
+    return _at(own_service(cfg)) or "openai.com"
+
+
+def _given_for(cfg: dict, key: str) -> str:
+    """Whom the saved key was given for, "" when nobody noted it: the terminal saves keys, too."""
+    noted = _config.get_value(cfg, "providers.openai.key_for")
+    who, _, mark = noted.partition("#") if isinstance(noted, str) else ("", "", "")
+    return who if key and mark == _mark_of(key) else ""
+
+
+def _mark_of(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()[:8]
+
+
+def save_cloud(cfg: dict, new: dict[str, str | None]) -> None:
+    """Put keys and addresses in the settings: ``{"openai.base_url": …, "openai.api_key": …}``."""
+    before = _config.get_value(cfg, "providers.openai.api_key")
+    if isinstance(before, str) and before.strip() and not _given_for(cfg, before.strip()):
+        _note_owner(cfg, before.strip())
+    for place, value in new.items():
+        _config.set_value(cfg, f"providers.{place}", value)
+    if key := new.get("openai.api_key"):
+        _note_owner(cfg, key)
+
+
+def _note_owner(cfg: dict, key: str) -> None:
+    _config.set_value(cfg, "providers.openai.key_for", f"{_who(cfg)}#{_mark_of(key)}")
+
+
+def own_service(cfg: dict) -> str:
+    """The address that stands in for OpenAI's, "" without one: LM Studio, llama.cpp's server or
+    vLLM on this computer or another one in the house, or a service such as OpenRouter."""
+    url = _config.get_value(cfg, "providers.openai.base_url")
+    url = url.strip().rstrip("/") if isinstance(url, str) else ""
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return ""
+    return "" if not host or f".{host}".endswith(".openai.com") else url
+
+
+def connected(cfg: dict, provider: str) -> bool:
+    """Whether there is somebody to ask: a provider there is a key for, or a program of one's own
+    on this computer or in the house.
+
+    Most of those take no key. Until Dec 2026 they were asked nothing without one: an LM Studio
+    whose address had been saved stayed "Not connected", without a word about why.
+    """
+    if cloud_key(cfg, provider):
+        return True
+    own = own_service(cfg) if provider == "openai" else ""
+    return bool(own) and not is_public(own)
+
+
+def _cloud_mark(cfg: dict, provider: str) -> tuple[str, str, str]:
+    url = _config.get_value(cfg, "providers.openai.base_url") if provider == "openai" else ""
+    url = url.strip().rstrip("/") if isinstance(url, str) else ""
+    return provider, cloud_key(cfg, provider), url or OPENAI_URL
+
+
+def cloud_status(cfg: dict, provider: str) -> Cloud:
+    """What is known about the key there is now. Asks nobody."""
+    if not connected(cfg, provider):
+        own = own_service(cfg) if provider == "openai" else ""
+        wants = f"To use {_at(own)}, paste its key above. If it takes none, any word will do."
+        return Cloud("", wants if own else "")
+    return _CLOUDS.get(_cloud_mark(cfg, provider)) or Cloud()
+
+
+def _at(base: str) -> str:
+    """An address as a person says it: "localhost:1234"."""
+    where = urlparse(base)
+    return f"{where.hostname}:{where.port}" if where.port else where.hostname or base
+
+
+def check_cloud(cfg: dict, provider: str) -> Cloud:
+    """Ask *provider* what its key can use, and remember what that came to.
+
+    The clients answer with a few names they know when they can't get a list, so a mistyped key
+    looked connected, and so did any key without internet: "Connected, 7 models" (Dec 2026).
+    Raises MissingKeyError without a key, where one is needed.
+    """
+    global _MODEL_CACHE
+    if not connected(cfg, provider):
+        with _MODEL_CACHE_LOCK:
+            _MODEL_CACHE = {name: rows for name, rows in _MODEL_CACHE.items() if name != provider}
+    client = build_client(cfg, provider)
+    mark = _cloud_mark(cfg, provider)
+    _LOOKED_AT[provider] = time.monotonic()  # whoever asked, `look_again` needn't right after
+    found = _ask_cloud(client, provider, mark[2])
+    known = _CLOUDS.get(mark) or Cloud()
+    if found.status in ("works", "listed") and known.status == "no_credit":
+        # Without credit the list still comes. Only an answer to a message shows that there is some.
+        found = _no_credit(_service(client, provider), found.models)
+    elif found.status == "unreachable":
+        found = found._replace(models=known.models)
+    _CLOUDS[mark] = found
+    if found.address:
+        _CLOUDS[(provider, mark[1], found.address)] = found._replace(address="")
+    with _MODEL_CACHE_LOCK:
+        if mark == _cloud_mark(cfg, provider):  # the key wasn't changed meanwhile
+            _MODEL_CACHE = {**_MODEL_CACHE, provider: list(found.models)}
+    return found
+
+
+def _ask_cloud(client: Any, provider: str, base: str) -> Cloud:
+    service = _service(client, provider)
+    if provider == "anthropic":
+        return _read_list(client, service, provider, "https://api.anthropic.com/v1", "?limit=1000")
+    found = _read_list(client, service, provider, base)
+    if found.status == "unsuitable" and not re.search(r"/v\d\w*$", base):
+        # Most of these services have their address end in /v1, and it is easily left out.
+        better = _read_list(client, service, provider, f"{base}/v1")
+        if better.status != "unsuitable":
+            found = better._replace(address=f"{base}/v1")
+            base = f"{base}/v1"
+    if found.status == "works" and is_public(base) and base != OPENAI_URL:
+        try:
+            anybody = requests.get(f"{base}/models", timeout=(5.0, 10.0)).ok
+        except requests.RequestException:
+            anybody = False
+        if anybody:
+            found = found._replace(status="listed")
+        if base.startswith("http://"):
+            found = found._replace(
+                problem="This address isn't encrypted, so your key and your messages can be read "
+                "on their way. Use one that starts with https:// if there is one.",
+                field="address",
+            )
+    return found
+
+
+def _read_list(client: Any, service: str, provider: str, base: str, more: str = "") -> Cloud:
+    try:
+        r = client._session.get(f"{base}/models{more}", timeout=(5.0, 10.0))
+        body = "" if r.ok else r.text[:2000]
+    except requests.RequestException as exc:
+        return _not_reached(service, base, exc)
+    except (ValueError, AttributeError):  # an address or a key that makes no request
+        _log.debug("%s can't be asked", service, exc_info=True)
+        return Cloud("unsuitable", *_wrong_address(service))
+    if r.status_code in (401, 403) and re.search(r"scope|permission", body):
+        return Cloud(
+            "refused",
+            f"This key isn't allowed to see which models there are. Allow it that on {service}'s "
+            "website, or make a key without restrictions.",
+            "key",
+        )
+    if r.status_code == 403 and re.search(r"country|region|territory", body, re.IGNORECASE):
+        return Cloud("refused", f"{service} doesn't offer its models where you are.")
+    if r.status_code in (401, 403):
+        return _refused(service, provider, client.api_key)
+    if _is_unpaid(r.status_code, body):
+        return _no_credit(service)
+    if r.status_code == 429 or r.status_code >= 500:
+        why = "is limiting requests" if r.status_code == 429 else "has a problem on its side"
+        return Cloud(
+            "unreachable", f"{service} {why} right now, so this key hasn't been checked yet."
+        )
+    try:
+        listed = r.json() if r.ok else None
+        if isinstance(listed, dict):  # a few services send the bare list
+            listed = listed["data"]
+        names = [str(m["id"]) for m in listed or [] if isinstance(m, dict) and m.get("id")]
+    except (ValueError, KeyError, TypeError):
+        listed, names = None, []
+    if not isinstance(listed, list):
+        return Cloud("unsuitable", *_wrong_address(service))
+    if provider == "openai":
+        names.sort()  # in no order of its own, where Anthropic's has the newest first
+        # Three of four are the same models as they were on some day in the past.
+        names = [n for n in names if not (_DATED.search(n) and _DATED.sub("", n) in names)]
+    able = tuple(f"{provider}:{name}" for name in names if not _NOT_FOR_CHAT.search(name))
+    if not able:
+        return Cloud("unsuitable", f"{service} lists no model that can chat.", "address")
+    return Cloud("works", models=able)
+
+
+def _service(client: Any, provider: str) -> str:
+    return client._service if provider == "openai" else CLOUD[provider][0]
+
+
+def _refused(service: str, provider: str, key: str) -> Cloud:
+    if not key:
+        return Cloud("refused", f"{service} needs a key, and none is saved.", "key")
+    variable = CLOUD[provider][1]
+    if key == (os.environ.get(variable) or "").strip():
+        return Cloud(
+            "refused",
+            f"{service} refused this key. It comes from {variable}, an environment variable of "
+            "this computer, so it has to be changed there.",
+            "key",
+        )
+    return Cloud(
+        "refused",
+        f"{service} refused this key. Copy it again, all of it, or make a new one there.",
+        "key",
+    )
+
+
+def _no_credit(service: str, models: tuple[str, ...] = ()) -> Cloud:
+    return Cloud(
+        "no_credit",
+        f"Your {service} account had no credit left at your last message. Add some on its "
+        "website. Your next message shows whether it has arrived.",
+        models=models,
+    )
+
+
+def _is_unpaid(status: int, body: str) -> bool:
+    return status == 402 or status in (400, 429) and bool(re.search("quota|credit|billing", body))
+
+
+def _wrong_address(service: str) -> tuple[str, str]:
+    return (
+        f"What answers at {service} has no list of models, so it isn't a service Cagentic can "
+        "use. Check the address: most of them end in /v1.",
+        "address",
+    )
+
+
+def is_public(base: str) -> bool:
+    """Whether an address leads out of this computer and the network around it."""
+    host = (urlparse(base).hostname or "").lower()
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return "." in host and not host.endswith(_IN_THE_HOUSE)
+
+
+# Names that routers, Tailscale and the computers themselves give inside one's own network.
+_IN_THE_HOUSE = (
+    *(".local", ".lan", ".internal", ".localhost", ".localdomain"),
+    *(".home", ".home.arpa", ".fritz.box", ".ts.net"),
 )
 
 
-def _cloud_models(cfg: dict, provider: str) -> list[str]:
-    """The models this key can chat with at OpenAI or Anthropic; none when the key is refused.
-
-    Asked here because the clients answer with a few names they know when they can't get a list,
-    so a mistyped key looked connected, and every message was what found out (Dec 2026).
-    """
-    client = build_client(cfg, provider)
-    openai = provider == "openai"
-    url = (
-        f"{client.base_url}/models" if openai else "https://api.anthropic.com/v1/models?limit=1000"
+def _not_reached(service: str, base: str, exc: Exception) -> Cloud:
+    if base in (OPENAI_URL, "https://api.anthropic.com/v1"):
+        return Cloud(
+            "unreachable",
+            f"{service} can't be reached right now, so this key hasn't been checked yet. Check "
+            "your internet connection.",
+        )
+    if isinstance(exc, requests.exceptions.SSLError) and not isinstance(exc, requests.Timeout):
+        return Cloud(
+            "unreachable",
+            f"There is no secure connection to {service}. If it is a program of your own, its "
+            "address may have to start with http:// instead of https://.",
+            "address",
+        )
+    if is_public(base):
+        return Cloud(
+            "unreachable",
+            f"{service} can't be reached. Check its address and your internet connection.",
+            "address",
+        )
+    return Cloud(
+        "unreachable",
+        f"Nothing answers at {service}. Start the program that runs there, or change the address.",
+        "address",
     )
-    names: list[str] = []
-    try:
-        r = client._session.get(url, timeout=10.0)
-        if r.status_code in (401, 403):
-            return []
-        listed = r.json().get("data") if r.ok else None
-        names = [m["id"] for m in listed or [] if isinstance(m, dict) and m.get("id")]
-    except (requests.RequestException, ValueError, AttributeError):
-        _log.debug("%s did not list its models", provider, exc_info=True)
-    if openai:
-        names.sort()  # in no order of its own, where Anthropic's has the newest first
-    # Offline, or a compatible service without such a list: neither says the key is wrong.
-    names = names or [parse_model(spec)[1] for spec in client.list_models()]
-    return [f"{provider}:{name}" for name in names if not _NOT_FOR_CHAT.search(name)]
+
+
+def _hear_reply(mark: tuple[str, str, str], service: str) -> Callable[..., None]:
+    """What an answer to a message proves about the key it was sent with.
+
+    A key that had been withdrawn since the last look still said "Connected" in Settings, right
+    after a message was refused over it.
+    """
+
+    def hear(r: requests.Response, **_kw: Any) -> None:
+        if r.request.method != "POST":
+            return
+        known = _CLOUDS.get(mark) or Cloud()
+        if r.ok:
+            if known.status in ("listed", "no_credit", "refused"):
+                _CLOUDS[mark] = known._replace(status="works", problem="", field="")
+            return
+        if r.status_code == 401:
+            _CLOUDS[mark] = _refused(service, *mark[:2])._replace(models=known.models)
+        elif _is_unpaid(r.status_code, r.text[:2000]):
+            _CLOUDS[mark] = _no_credit(service, known.models)
+
+    return hear
+
+
+def look_again(cfg: dict) -> None:
+    """Check the keys that couldn't be checked yet, without keeping anybody waiting: a computer
+    often starts Cagentic before its network is up, and then no cloud model was on offer."""
+
+    def ask(provider: str) -> None:
+        try:
+            check_cloud(cfg, provider)
+        except Exception:
+            _log.debug("%s could not be checked", provider, exc_info=True)
+
+    for provider in CLOUD:
+        waited = time.monotonic() - _LOOKED_AT.get(provider, -math.inf)
+        if waited < 10 or not connected(cfg, provider):
+            continue
+        if cloud_status(cfg, provider).status in ("unchecked", "unreachable"):
+            _LOOKED_AT[provider] = time.monotonic()
+            threading.Thread(target=ask, args=(provider,), daemon=True).start()
+
+
+_LOOKED_AT: dict[str, float] = {}
+
+
+def _cloud_models(cfg: dict, provider: str) -> list[str]:
+    """The models this key can chat with at OpenAI or Anthropic, as far as they are known."""
+    return list(check_cloud(cfg, provider).models)
 
 
 def list_all_models(
@@ -556,7 +879,7 @@ def list_all_models(
     """Return a dict of provider → [model, …] for every configured provider.
 
     Ollama models are always included (if Ollama is reachable).
-    Cloud providers are included when their API key is set.
+    Cloud providers are included when they are `connected`.
     """
     global _MODEL_CACHE, _MODEL_CACHE_AT
     with _MODEL_CACHE_LOCK:
@@ -569,8 +892,8 @@ def list_all_models(
     on_this_computer(cfg)
     result: dict[str, list[str]] = {}
 
-    for provider, key in (("openai", "OPENAI_API_KEY"), ("anthropic", "ANTHROPIC_API_KEY")):
-        if os.environ.get(key) or _config.get_value(cfg, f"providers.{provider}.api_key"):
+    for provider in CLOUD:
+        if connected(cfg, provider):
             try:
                 result[provider] = _cloud_models(cfg, provider)
             except Exception:

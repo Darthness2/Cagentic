@@ -11,6 +11,47 @@ Phrases are past tense: by the time one is rendered the tool has run.
 
 from __future__ import annotations
 
+# Settings > Tools: what each group of tools is called there and what a person gets from it, in the
+# order of the page. The model is told the same name for one that is off. A group missing here still
+# shows, folded away and under its own name, so adding one to TOOL_GROUPS can't hide it.
+GROUP_LABELS: dict[str, tuple[str, str]] = {
+    "files": ("Files", "Read, search and change files in its folder."),
+    "web": ("Web", "Search the web and read pages."),
+    "shell": ("Commands", ""),  # see Gateway._commands_reach
+    "memory": ("Memory", "Remember things about you from one chat to the next."),
+    "notes": ("Notes", "Write notes, and look things up in them and in past chats."),
+    "reminders": ("Reminders", "Remind you at the time you say."),
+    "life": ("Calendar and goals", "Keep your events, goals and inbox, and run routines."),
+    "browser": ("Browser", "Read and use pages in your Chrome, signed in as you are there."),
+    "github": ("GitHub", "Look through repositories, issues and pull requests."),
+    "widgets": ("Charts and tables", "Draw charts, tables and cards in replies."),
+    "mcp": ("MCP servers", "Use other services, such as Notion or Slack."),
+    "tasks": ("Task list", "Keep track of the steps of a longer job."),
+    "planning": ("Plans", "Show you a plan before starting on a big job."),
+    "interaction": ("Questions", "Ask you when a choice is yours."),
+    "coding": ("Code", "Edit code and notebooks, and check them for mistakes."),
+    "git": ("Git", "See what changed in a project, and commit it."),
+    "workspace": ("Project copies", "Try changes in a copy of a project first."),
+    "subagent": ("Helpers", "Hand parts of a job to a helper."),
+    "teams": ("Teams", "Set up helpers that stay and write to each other."),
+    "system": ("Skills and settings", "Use skills, and look up or change its own settings."),
+}
+# Under "More" on that page: how Cagentic works, not what it is for.
+FOLDED_GROUPS = frozenset(
+    (
+        "mcp",
+        "tasks",
+        "planning",
+        "interaction",
+        "coding",
+        "git",
+        "workspace",
+        "subagent",
+        "teams",
+        "system",
+    )
+)
+
 # name -> (one, many). `many` carries a `{n}` slot for the collapsed form.
 _LABELS: dict[str, tuple[str, str]] = {
     # -- files and code ----------------------------------------------------
@@ -129,9 +170,10 @@ _LABELS: dict[str, tuple[str, str]] = {
     "ask_user_question": ("Asked you a question", "Asked you {n} questions"),
     "skill": ("Used a skill", "Used {n} skills"),
     "skill_save": ("Saved a skill", "Saved {n} skills"),
-    "memory": ("Updated memory", "Updated memory {n} times"),
+    # What it changes is shown as a line of its own; this is for looking something up.
+    "memory": ("Used memory", "Used memory {n} times"),
     "tool_search": ("Looked for a tool", "Looked for tools {n} times"),
-    "show_widget": ("Showed a chart", "Showed {n} charts"),
+    "show_widget": ("Showed a card", "Showed {n} cards"),  # a chart, a table, the weather
     "sleep": ("Waited", "Waited {n} times"),
 }
 
@@ -251,9 +293,88 @@ _DID: dict[str, tuple[str, str]] = {
 }
 
 
+# What went on in the background and has ended is a step of its own, though nothing was called.
+# The last two are for the line over several steps.
+HELPER_ENDED = ("A helper finished", "{n} helpers finished")
+HELPER_UNFINISHED = ("A helper didn\u2019t finish", "{n} helpers didn\u2019t finish")
+COMMAND_ENDED = (
+    "Ran in the background",
+    "Ran a command in the background",
+    "Ran {n} commands in the background",
+)
+
+
 def activity_pair(name: str) -> tuple[str, str]:
     """How a finished step is told in the line over all of them: one, and `{n}` of them."""
     return _DID.get(str(name or "").strip()) or label_pair(name)
+
+
+# A step's own row has what it was about beside it, and reads as one sentence with it: "Read
+# notes.md", "Couldn't read notes.md". Whatever isn't here goes by the table above.
+_WITH_TARGET: dict[str, tuple[str, str]] = {
+    "list_dir": ("Looked in", "look in"),
+    "read_file": ("Read", "read"),
+    "write_file": ("Wrote", "write"),
+    "edit_file": ("Edited", "edit"),
+    "multi_edit": ("Edited", "edit"),
+    "replace_lines": ("Edited", "edit"),
+    "notebook_edit": ("Edited", "edit"),
+    "glob": ("Looked for", "look for"),
+    "grep": ("Searched for", "search for"),
+    "check_syntax": ("Checked", "check"),
+    "run_bash": ("Ran", "run"),
+    "powershell": ("Ran", "run"),
+    "bash_async": ("Started", "start"),
+    "web_search": ("Searched the web for", "search the web for"),
+    "web_fetch": ("Read", "open"),
+    "browser_open": ("Opened", "open"),
+    "browser_navigate": ("Opened", "open"),
+    "browser_click": ("Clicked", "click"),
+    "browser_fill": ("Filled in", "fill in"),
+    "browser_download": ("Downloaded", "download"),
+    "note_write": ("Saved the note", "save the note"),
+    "note_get": ("Read the note", "read the note"),
+    "note_delete": ("Deleted the note", "delete the note"),
+    "note_search": ("Searched your notes for", "search your notes for"),
+    "chat_search": ("Searched your chats for", "search your chats for"),
+    "set_workspace": ("Went to", "go to"),
+    "push_workspace": ("Went to", "go to"),
+    "skill": ("Used the skill", "use the skill"),
+    "mcp_call": ("Used", "use"),
+    "config_set": ("Changed the setting", "change the setting"),
+    "show_widget": ("Showed", "show"),
+    "tool_search": ("Looked for a tool for", "look for a tool for"),
+}
+
+
+def step_name(name: str, about: str = "", went: str = "ok") -> str:
+    """What a step is called once it is over: "Read", "Couldn't read" or, if it was not run,
+    "Read a file". *about* follows it on the screen, if there is one."""
+    key = str(name or "").strip()
+    asked = permission_label(key)
+    if went == "unrun":
+        return asked
+    done, undone = _WITH_TARGET.get(key, ("", "")) if about else ("", "")
+    if went == "bad":
+        return "Couldn\u2019t " + (undone or asked[:1].lower() + asked[1:])
+    return done or activity_pair(key)[0]
+
+
+def words(name: str) -> dict[str, object]:
+    """Every phrase for one step, as the events and the saved chats carry them.
+
+    Sent along so that the terminal, the page and the phone can't drift apart on wording. `label`
+    and `label_plural` name it once it is done, `ask` before it is ("Run a command"), `doing` while
+    it is, and `did` is for the one line over all the steps of a reply.
+    """
+    one, many = label_pair(name)
+    return {
+        "label": one,
+        "label_plural": many,
+        "ask": permission_label(name),
+        "did": activity_pair(name),
+        "doing": running_label(name),
+    }
 
 
 def is_known_tool(name: str) -> bool:
@@ -348,8 +469,8 @@ _ASKS: dict[str, str] = {
     "set_workspace": "Change the working folder",
     "config_set": "Change a setting",
     "mcp_call": "Use a connected tool",
-    "agent_call": "Start a helper agent",
-    "agent_call_async": "Start a helper agent",
+    "agent_call": "Ask a helper",
+    "agent_call_async": "Start a helper",
 }
 
 # "Deleted a goal" is asked as "Delete a goal". It used to be "Use goal delete".
@@ -385,6 +506,36 @@ def permission_label(name: str) -> str:
         return _ASKS[key]
     verb, space, rest = label_pair(key)[0].partition(" ")
     return _PRESENT.get(verb, verb) + space + rest
+
+
+# An approval card's heading is a question about the very thing shown under it, so that "Approve"
+# is an answer. Whatever isn't here asks its request: "Create a reminder?".
+_ASK_TITLES: dict[str, str] = {
+    "run_bash": "Run this command?",
+    "bash_async": "Run this command in the background?",
+    "powershell": "Run this command?",
+    "write_file": "Save this file?",
+    "edit_file": "Make this change?",
+    "multi_edit": "Make this change?",
+    "replace_lines": "Make this change?",
+    "notebook_edit": "Change this notebook?",
+    "web_fetch": "Open this page?",
+    "browser_navigate": "Open this page in the browser?",
+    "browser_eval": "Run this script in the page?",
+    "browser_download": "Download this file?",
+    "note_write": "Save this note?",
+    "note_delete": "Delete this note?",
+    "git_commit": "Commit this to git?",
+    "exit_plan_mode": "Start on this plan?",
+    "agent_call": "Start a helper for this?",
+    "agent_call_async": "Start a helper for this in the background?",
+}
+
+
+def ask_title(name: str) -> str:
+    """The question an approval card puts to the person: "Run this command?"."""
+    key = str(name or "").strip()
+    return _ASK_TITLES.get(key) or permission_label(key) + "?"
 
 
 # Verbs whose last letter doubles; the rest follow the rule in `running_label`.

@@ -243,13 +243,13 @@ class TestFlagsAreRegistered(unittest.TestCase):
             print(json.dumps({"kind": "done"}), file=options.stream_sink, flush=True)
             return 0
 
-        original = cli_mod._run_runtime
-        cli_mod._run_runtime = fake_runtime
+        original = cli_mod._run_terminal
+        cli_mod._run_terminal = fake_runtime
         try:
             with contextlib.redirect_stdout(captured_out), contextlib.redirect_stderr(captured_err):
                 code = cli_mod._run_stream_json(cli_mod.RuntimeOptions(mode="run", prompt="hi"))
         finally:
-            cli_mod._run_runtime = original
+            cli_mod._run_terminal = original
             del sys
 
         self.assertEqual(code, 0)
