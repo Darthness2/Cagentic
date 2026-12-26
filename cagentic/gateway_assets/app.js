@@ -5085,8 +5085,8 @@ $('#mmSearch').addEventListener('input',renderModelMenu);
 $('#mmSearch').addEventListener('keydown',e=>{
   if(e.isComposing) return;
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){ e.preventDefault(); modelMenuMark(mm.at+(e.key==='ArrowDown'?1:-1),true); }
-  else if(e.key==='Home'&&!e.currentTarget.value){ e.preventDefault(); modelMenuMark(0,true); }
-  else if(e.key==='End'&&!e.currentTarget.value){ e.preventDefault(); modelMenuMark(mm.rows.length-1,true); }
+  // Home and End belong to the words, when there are any.
+  else if(LIST_KEYS[e.key]&&(/^Page/.test(e.key)||!e.currentTarget.value)){ e.preventDefault(); modelMenuMark(Math.max(0,Math.min(mm.rows.length-1,mm.at+LIST_KEYS[e.key])),true); }
   else if(e.key==='Enter'){
     e.preventDefault();
     const it=mm.rows[mm.at]||$('#mmList .mm-empty button'); if(it) it.click();
@@ -8003,18 +8003,21 @@ $('#modelsModal').addEventListener('keydown',e=>{
 $('#mbSearch').addEventListener('keydown',e=>{
   if(e.key==='Escape') e.preventDefault(); // the browser would empty the box on the way out
   if(e.key==='Enter'&&!e.isComposing&&(mb.tab==='hf'||mb.tab==='library')){ e.preventDefault(); mbSearchNow('enter'); return; }
-  if(e.key==='ArrowDown'){ const first=$('#mbList .mb-row, #mbList button'); if(first){ e.preventDefault(); first.focus(); } }
+  // Installed has a hidden button above its rows, and rows that aren't buttons: neither takes the focus.
+  if(e.key==='ArrowDown'){ const row=$('#mbList [data-row]'), other=$('#mbList .mb-empty button'); if(row||other) e.preventDefault(); if(row) mbIntoRow(row); else if(other) other.focus(); }
 });
+function mbIntoRow(row,dots){
+  ((dots&&row.querySelector('.mb-dots'))||(row.tagName!=='BUTTON'&&row.querySelector('button:not(.hidden)'))||row).focus();
+}
+// How far a key goes in a list of models.
+const LIST_KEYS={ArrowDown:1,ArrowUp:-1,PageDown:7,PageUp:-7,End:1e6,Home:-1e6};
 // Up and down move from row to row. In a row of buttons they stay on the same one.
 $('#mbList').addEventListener('keydown',e=>{
-  if(e.key!=='ArrowDown'&&e.key!=='ArrowUp') return;
+  const by=LIST_KEYS[e.key]; if(!by) return;
   const rows=[...$('#mbList').querySelectorAll('[data-row]')], row=document.activeElement.closest('[data-row]'), at=rows.indexOf(row);
   if(at<0) return; e.preventDefault();
   if(e.key==='ArrowUp'&&at===0){ $('#mbSearch').focus(); return; }
-  const next=rows[Math.min(rows.length-1,at+(e.key==='ArrowDown'?1:-1))], buttons=r=>[...r.querySelectorAll('button:not(.hidden)')];
-  if(next.tagName==='BUTTON'){ next.focus(); return; }
-  const cls=document.activeElement.classList.contains('mb-dots')?next.querySelector('.mb-dots'):null;
-  (cls||buttons(next)[0]||next).focus();
+  mbIntoRow(rows[Math.max(0,Math.min(rows.length-1,at+by))],document.activeElement.classList.contains('mb-dots'));
 });
 $('#mbSort').addEventListener('change',e=>{ mb.sort=e.target.value; mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail'); mbSearchHf(); });
 $('#mbOrder').addEventListener('change',e=>{ mb.order=e.target.value; mbShowInstalled(); });

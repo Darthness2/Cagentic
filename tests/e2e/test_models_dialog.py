@@ -1560,6 +1560,31 @@ def test_a_model_that_arrives_pushes_no_row_from_under_the_pointer(dialog: Dialo
     assert dialog.rows() == ["Qwen3 8B", "Llama 3.2 3B", "Gemma 3 4B"]
 
 
+def test_the_installed_models_are_reached_with_the_keys(dialog: Dialog) -> None:
+    """Arrow down did nothing there: the first button of the list is a hidden one, and the rows aren't
+    buttons themselves."""
+    here = [model(f"qwen3:{n}b") for n in range(1, 21)]
+    dialog.says[INSTALLED] = {"available": True, "models": here}
+    dialog.open("Installed")
+    page = dialog.page
+    sync_api.expect(page.locator("#mbList .mb-row")).to_have_count(20)
+    row = "document.activeElement.closest('[data-row]')?.dataset.row"
+
+    def at(key: str) -> str:
+        page.keyboard.press(key)
+        return page.evaluate(row)
+
+    page.focus("#mbSearch")
+    assert at("ArrowDown") == "qwen3:1b"
+    assert at("ArrowDown") == "qwen3:2b"
+    assert at("PageDown") == "qwen3:9b"
+    assert at("End") == "qwen3:20b"
+    assert at("PageDown") == "qwen3:20b"
+    assert at("Home") == "qwen3:1b"
+    page.keyboard.press("ArrowUp")
+    sync_api.expect(page.locator("#mbSearch")).to_be_focused()
+
+
 def test_the_sizes_that_do_not_suit_this_computer_are_folded_away(dialog: Dialog) -> None:
     """A repository opened on two dozen names like Q5_K_S, the worst of them on top."""
     labels = ["Q2_K", "Q3_K_M", "Q4_K_S", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"]

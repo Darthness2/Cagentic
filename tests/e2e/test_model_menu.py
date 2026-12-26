@@ -505,6 +505,25 @@ def test_a_model_that_arrives_pushes_no_row_from_under_the_pointer(gw, pg, ollam
     assert names == [QWEN, "mistral:7b", LLAMA, GEMMA]
 
 
+def test_a_long_menu_goes_by_the_page(gw, pg, ollama) -> None:
+    # Page Down did nothing, with forty models of which nine are on screen.
+    ollama.names = [QWEN, *(f"mistral:{n}b" for n in range(1, 31))]
+    pg.evaluate("loadModelCatalog()")
+    pg.click("#modelSwitch")
+    until(pg, "document.querySelectorAll('#mmList .mm-item').length === 31")
+
+    def at(key: str) -> str:
+        pg.keyboard.press(key)
+        return marked(pg)
+
+    assert at("PageDown") == "mistral:7b"
+    assert at("PageDown") == "mistral:14b"
+    assert at("PageUp") == "mistral:7b"
+    assert at("End") == "mistral:30b"
+    assert at("PageDown") == "mistral:30b"
+    assert at("Home") == QWEN
+
+
 def test_a_double_click_does_only_what_one_click_does(gw, pg, ollama) -> None:
     # On Load the second click hit "Cancel", the button's next word: loading stopped again at once.
     ollama.loading = 0.4
