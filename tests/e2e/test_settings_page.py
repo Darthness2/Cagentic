@@ -189,6 +189,28 @@ def test_after_erasing_everything_settings_lists_nothing(gw, pg):
     assert "Miso" not in pg.inner_text("#stMemList")
 
 
+def test_a_list_that_could_not_be_read_says_so_and_can_be_asked_again(gw, pg, monkeypatch):
+    # "Loading…" stood there for good, also when the answer had been an error.
+    def full(*_a):
+        raise OSError("The disk is full.")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(gw, "memory_overview", full)
+        broken.setattr(gw, "planned", full)
+        pg.evaluate("openSettings('notifications')")
+        for box in ("#stReminders", "#stRoutines"):
+            until(lambda box=box: pg.inner_text(box).endswith("Try again"))
+        pg.click('.st-tab[data-pane="personalization"]')
+        for box in ("#stMemList", "#stSkillList"):
+            until(lambda box=box: pg.inner_text(box).endswith("Try again"))
+    pg.click("#stMemList button")
+    until(lambda: pg.inner_text("#stMemList").startswith("Nothing yet"))
+    # The button that was pressed is gone; the keyboard stays in Settings.
+    assert pg.evaluate("document.activeElement.dataset.pane") == "personalization"
+    pg.click('.st-tab[data-pane="notifications"]')
+    until(lambda: pg.inner_text("#stReminders").startswith("No reminders"))
+
+
 def test_a_refused_memory_edit_keeps_what_was_typed(gw, pg):
     memory.remember("Sam has a dog named Rex")
     pg.evaluate("openSettings('personalization')")

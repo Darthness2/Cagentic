@@ -3683,7 +3683,7 @@ document.addEventListener('click',e=>{
           const r=await api('/api/projects/delete',{id:projId});
           state.projects=r.projects; state.activeProjectId=null; renderSessions();
           toast('Project deleted');
-        }catch(e){ toast('Couldn’t delete the project. Try again.',true); }
+        }catch(e){ toast(e.message||'Couldn’t delete the project. Try again.',true); }
       },{title:'Delete \u201c'+(p?p.name:'this project')+'\u201d?',ok:'Delete project'});
     }
     else if(action==='proj-config'){ showProjectConfig(projId); }
@@ -7404,14 +7404,17 @@ $('#stDevicesRemoveAll').onclick=()=>{
 
 // ---- REMINDERS AND ROUTINES (Settings > Notifications) ---------------------------
 // Both are made in a chat, and could only be seen or stopped by asking for that in a chat too.
-const planned={data:null,timer:0,seq:0};
+const planned={data:null,lost:null,timer:0,seq:0};
 async function stLoadPlanned(body){
   clearTimeout(planned.timer); const seq=++planned.seq;
   try{
     const r=await api('/api/planned',body);
     if(seq===planned.seq){ planned.data=r; stRenderPlanned(); }
     if(r.said) toast(r.said);
-  }catch(e){ if(body) toast(e.message||'That didn\u2019t work. Try again.',true); }
+  }catch(e){
+    if(body) toast(e.message||'That didn\u2019t work. Try again.',true);
+    else if(seq===planned.seq){ planned.lost=e; stRenderPlanned(); }
+  }
   if(seq!==planned.seq) return;
   const busy=planned.data&&planned.data.routines.some(r=>r.running);
   planned.timer=setTimeout(()=>{ if(!$('#settingsModal').classList.contains('hidden')&&_stPane==='notifications') stLoadPlanned(); },busy?2000:20000);
@@ -7436,7 +7439,7 @@ function stRenderPlanned(){
   };
   for(const kind in lists){
     const items=d&&d[kind+'s'], list=lists[kind];
-    const html=!items?'<div class="st-mem-empty">Loading\u2026</div>':items.map(rows[kind]).join('')||'<div class="st-mem-empty">'+none[kind]+'</div>';
+    const html=!items?stNotYet(planned.lost):items.map(rows[kind]).join('')||'<div class="st-mem-empty">'+none[kind]+'</div>';
     if(list._html===html) continue;  // the button under the pointer stays the same one
     const at=list.contains(document.activeElement)&&document.activeElement.dataset.act, id=at&&document.activeElement.closest('.st-mem-row').dataset.id;
     list._html=list.innerHTML=html;
@@ -7465,11 +7468,21 @@ for(const [box,kind] of [['#stReminders','reminder'],['#stRoutines','routine']])
 // What Cagentic has learned about you, and the skills it wrote for itself. Each
 // memory can be edited in place or forgotten; the list is fetched when Settings
 // opens because chats add to it in the background.
-let _memData=null;
+let _memData=null, _memLost=null;
 async function stLoadMemory(){
-  try{ _memData=await api('/api/memory'); }catch(e){ _memData=_memData||null; }
+  try{ _memData=await api('/api/memory'); }catch(e){ _memLost=e; }
   stRenderMemory();
 }
+// A list that isn't there yet, and one that couldn't be read: that one said "Loading\u2026" for ever.
+function stNotYet(lost){
+  return '<div class="st-mem-empty">'+(lost?esc(lost.message)+' <button class="j-link" type="button" data-load-again>Try again</button>':'Loading\u2026')+'</div>';
+}
+$('#stBody').addEventListener('click',e=>{
+  if(!e.target.closest('[data-load-again]')) return;
+  $('.st-tab.active').focus();   // the button goes
+  planned.lost=_memLost=null; stRenderPlanned(); stRenderMemory();
+  stLoadPlanned(); stLoadMemory();
+});
 // What Cagentic noticed on its own is saved while nobody is there, so the first anyone knew of it
 // was an answer that brought it up. It is said once, when somebody is back at the window.
 const NOTICED_KEY='cagentic_noticed_seen';
@@ -7498,7 +7511,7 @@ function stRenderMemory(){
   const list=$('#stMemList'), skills=$('#stSkillList'); if(!list||!skills) return;
   const s=state.settings||{}, on=s.memory_enabled!==false;
   $('#setMemoryLearn').disabled=!on;
-  if(!_memData){ list.innerHTML='<div class="st-mem-empty">Loading…</div>'; skills.innerHTML=''; return; }
+  if(!_memData){ list.innerHTML=skills.innerHTML=stNotYet(_memLost); return; }
   const all=_memData.memories||[], learned=_memData.skills||[];
   if(list.querySelector('.st-mem-row input')) return;  // don't wipe a memory being edited
   $('#stMemForgetAll').hidden=!all.length;
@@ -7632,7 +7645,7 @@ $('#stMemForgetAll').onclick=()=>{
 // a model, or runs an action. There were two, a box in the sidebar and this window, and they found
 // different things. Names match instantly from what the page already holds; what was said is
 // searched on the gateway after a short pause and added at the end, so nothing moves under the pointer.
-const pal={items:[],at:0,timer:null,seq:0,looking:false,go:false,settings:null};
+const pal={items:[],at:0,timer:null,seq:0,looking:false,lost:false,go:false,settings:null};
 // What people call it who don't know the name it has here: a section of Settings, or a row by the
 // id its label is for. "font", "bigger" and "key" found nothing.
 const SEARCH_WORDS={
@@ -7823,8 +7836,10 @@ async function openFound(id,q){
 }
 function paletteRender(){
   const list=$('#paletteList'), q=$('#paletteInput').value;
+  // It said "Nothing found" as well when the search itself had failed.
+  const lost=pal.lost?'<div class="pal-empty" role="status">What was said in your chats couldn\u2019t be searched. Try again.</div>':'';
   if(!pal.items.length){
-    list.innerHTML='<div class="pal-empty" role="status">'+(pal.looking?'Searching your messages\u2026':'Nothing found for “'+esc(q.trim())+'”')+'</div>';
+    list.innerHTML=lost||'<div class="pal-empty" role="status">'+(pal.looking?'Searching your messages\u2026':'Nothing found for “'+esc(q.trim())+'”')+'</div>';
     $('#paletteInput').removeAttribute('aria-activedescendant'); return;
   }
   pal.at=Math.max(0,Math.min(pal.at,pal.items.length-1));
@@ -7838,20 +7853,21 @@ function paletteRender(){
       // The project a chat is in, which may be what was looked for.
       (it.keys?keyCaps(it.keys):it.hint?'<span class="pal-hint">'+(it.id&&it.words?_highlightSnippet(it.words,it.mark||q.trim())+' \u00b7 ':'')+esc(it.hint)+'</span>':'')+'</button>';
   });
-  list.innerHTML=html;
+  list.innerHTML=html+lost;
   $('#paletteInput').setAttribute('aria-activedescendant','pal-'+pal.at);
   const active=list.querySelector('.pal-item.active'); if(active) active.scrollIntoView({block:'nearest'});
 }
 function paletteUpdate(){
   const q=$('#paletteInput').value, seq=++pal.seq;
   clearTimeout(pal.timer);
-  pal.go=false; pal.looking=q.trim().length>1;
+  pal.go=pal.lost=false; pal.looking=q.trim().length>1;
   pal.items=paletteCompute(q); pal.at=0; paletteRender();
   if(!pal.looking) return;
   pal.timer=setTimeout(async()=>{
-    let found={results:[]};
-    try{ found=await api('/api/chats/search',{query:q.trim()}); }catch(e){}
+    let found={results:[]}, lost=false;
+    try{ found=await api('/api/chats/search',{query:q.trim()}); }catch(e){ lost=true; }
     if(seq!==pal.seq) return;   // a newer keystroke already replaced this query
+    pal.lost=lost;
     const top=$('#paletteList').scrollTop;
     pal.looking=false; pal.items=paletteCompute(q,found); paletteRender(); $('#paletteList').scrollTop=top;
     if(pal.go) paletteRun(0);   // Enter was pressed while it was still looking

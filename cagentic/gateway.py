@@ -2730,7 +2730,7 @@ class Gateway:
                 found = sessions.search_close(query, limit=limit)
         except Exception:
             _log.warning("chat search failed", exc_info=True)
-            return {"query": query, "results": [], "close": False}
+            return {"error": "Your chats couldn't be searched. Try again."}
         names = {p["id"]: p["name"] for p in projects.list_all()} if found else {}
         results = []
         for data, words in found:

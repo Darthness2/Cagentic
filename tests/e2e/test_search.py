@@ -165,6 +165,21 @@ def test_nothing_found_says_so_once_it_has_looked(page) -> None:
     expect(page.locator("#paletteList")).to_have_text("Nothing found for “zebra”")
 
 
+def test_a_search_that_failed_is_not_nothing_found(page, monkeypatch) -> None:
+    def full(*_a, **_k):
+        raise OSError("disk I/O error")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(sessions, "search", full)
+        page.keyboard.press("Control+k")
+        page.keyboard.type("heating")
+        expect(page.locator("#paletteList")).to_have_text(
+            "What was said in your chats couldn’t be searched. Try again."
+        )
+    page.keyboard.press("Backspace")
+    expect(page.locator("#paletteList .pal-group").last).to_have_text("In messages")
+
+
 @pytest.mark.parametrize("edge", ["top", "bottom"])
 def test_a_row_opens_its_chat_wherever_it_is_clicked(page, edge) -> None:
     # Only the words reacted: 11px above and below them lit up and did nothing.
