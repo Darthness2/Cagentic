@@ -36,7 +36,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import __version__, mcp_config
+from . import __version__, mcp_config, mcp_text
 from .config import is_secret_key
 from .mcp_transports import Http, MCPError, Program, SessionOver
 from .steps import STOPPED
@@ -116,7 +116,7 @@ class MCPServer:
     _start: _Start | None = None
     _ready: bool = False
     _protocol_version: str = PROTOCOL_VERSION
-    _tools: list[dict] | None = None
+    tools: list[dict] | None = None  # as far as it has been asked for them
     # What the server said it can do at initialize; empty for older ones.
     _capabilities: dict = field(default_factory=dict)
     _waiting: dict[str, _Waiting] = field(default_factory=dict)
@@ -235,7 +235,7 @@ class MCPServer:
 
     def _close(self) -> None:
         link, self._program, self._http = self._link, None, None
-        self._ready, self._tools = False, None
+        self._ready, self.tools = False, None
         if link is not None:
             link.close()
             self._give_up_on(None, MCPError(f"{self.name} was stopped."))
@@ -327,7 +327,7 @@ class MCPServer:
             if link := self._link:
                 link.send(answer)
         elif method == "notifications/tools/list_changed":
-            self._tools = None
+            self.tools = None
         elif method == "notifications/progress":
             if waiting := self._waiting.get(str(params.get("progressToken"))):
                 waiting.heard = time.monotonic()
@@ -355,9 +355,9 @@ class MCPServer:
     # ---- public surface ---------------------------------------------------
 
     def list_tools(self, *, force: bool = False, stopping: Stopping = _never) -> list[dict]:
-        if self._tools is None or force:
-            self._tools = self._all("tools/list", "tools", stopping)
-        return self._tools
+        if self.tools is None or force:
+            self.tools = self._all("tools/list", "tools", stopping)
+        return self.tools
 
     def call_tool(self, name: str, arguments: dict, *, stopping: Stopping = _never) -> dict:
         return self._request(
@@ -476,6 +476,64 @@ class MCPManager:
     def list_tools(self, server: str, *, stopping: Stopping = _never) -> list[dict]:
         return self.get(server).list_tools(stopping=stopping)
 
+    def overview(self) -> list[dict]:
+        """Every server in the settings, and how it is doing: {name, state, said, tools}.
+
+        `state` is "ready", "starting", "idle" (it starts when it is needed), "failed", or "off".
+        """
+        rows = []
+        entries = mcp_config.servers_in(self.config)
+        for name in sorted({*entries, *self.servers}):
+            server = self.servers.get(name)
+            tools: int | None = None
+            if server is None:
+                wrong = self.problems.get(name, "")
+                state, said = ("failed", wrong) if wrong else ("off", "Switched off")
+            elif server.running:
+                tools = None if server.tools is None else len(server.tools)
+                state, said = "ready", "Running"
+                if tools is not None:
+                    said = f"{tools} tool{'' if tools == 1 else 's'}"
+            elif server.starting:
+                state, said = "starting", "Starting…"
+            elif server.problem:
+                state, said = "failed", server.problem
+            else:
+                state, said = "idle", "Starts when it is needed"
+            rows.append({"name": name, "state": state, "said": said, "tools": tools})
+        return rows
+
+    def find_tool(self, called: str) -> tuple[str, str] | None:
+        """The (server, tool) that a call by this name can only mean, or None.
+
+        Either the tool's own name, or one made of both, as other programs have it:
+        "mcp__notes__search".
+        """
+
+        def plain(name: str) -> str:
+            return re.sub(r"[\W_]+", "_", name.lower()).strip("_")
+
+        fitting = {
+            (server.name, name)
+            for server in self.servers.values()
+            for name in (str(tool.get("name")) for tool in server.tools or [])
+            if plain(called)
+            in (plain(name), plain(f"{server.name}_{name}"), plain(f"mcp_{server.name}_{name}"))
+        }
+        if not fitting and (parts := re.fullmatch(r"mcp__(.+?)__(.+)", called)):
+            # Nobody has asked that server for its tools yet.
+            fitting = {(s, parts[2]) for s in self.servers if plain(s) == plain(parts[1])}
+        return fitting.pop() if len(fitting) == 1 else None
+
+    def about(self, server: str, tool: str) -> str:
+        """What a server says one of its tools does, if it has been asked for its tools yet."""
+        try:
+            tools = self.get(server).tools or []
+        except MCPError:
+            return ""
+        said = next((one.get("description") for one in tools if one.get("name") == tool), "")
+        return mcp_text.one_line(said, 300)
+
     def shutdown(self) -> None:
         """Stop them all at once: each can take a moment, and somebody waits for the program."""
         stops = [threading.Thread(target=one.stop, daemon=True) for one in self.servers.values()]
@@ -486,30 +544,4 @@ class MCPManager:
 
 
 def format_tool_result(result: dict) -> str:
-    """Turn an MCP tool result envelope into a readable string.
-
-    Tool results are {content: [{type, text|data, ...}], isError?: bool}.
-    """
-    if not isinstance(result, dict):
-        return str(result)
-    is_err = bool(result.get("isError"))
-    parts: list[str] = []
-    for item in result.get("content") or []:
-        if not isinstance(item, dict):
-            continue
-        t = item.get("type")
-        if t == "text":
-            parts.append(item.get("text", ""))
-        elif t == "image":
-            parts.append(
-                f"[image: {item.get('mimeType', '?')}, {len(item.get('data', ''))} chars b64]"
-            )
-        elif t == "resource":
-            res = item.get("resource") or {}
-            parts.append(f"[resource: {res.get('uri', '?')}  {res.get('mimeType', '')}]")
-            if "text" in res:
-                parts.append(res["text"])
-        else:
-            parts.append(json.dumps(item)[:400])
-    body = "\n".join(parts) if parts else "(empty result)"
-    return ("ERROR: " + body) if is_err else body
+    return mcp_text.read_result(result)[0]

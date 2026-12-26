@@ -634,6 +634,6 @@ def test_a_stopped_call_reads_the_same_in_a_reopened_chat(program, tmp_path):
     state = AppState(workspace=tmp_path, home=tmp_path, mcp=manager)
     engine = SimpleNamespace(stopping=after(0.2), config={})
     ctx = ToolContext(root=tmp_path, state=state, engine=engine)
-    call = {"server": "notes", "tool": "x", "arguments": {}}
-    step = told("mcp_call", call, dispatch("mcp_call", call, ctx), "notes/x")
+    call = {"server": "notes", "tool": "tool1", "arguments": {}}
+    step = told("mcp_call", call, dispatch("mcp_call", call, ctx), "notes/tool1")
     assert (step["step"], step["outcome"]) == ("Use a connected tool", "Stopped")

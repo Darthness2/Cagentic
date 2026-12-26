@@ -680,7 +680,7 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
     """
     from . import steps, tool_labels
     from .engine import _summarize_args
-    from .tools import canonical_name
+    from .tools import canonical_name, tidy_arguments
 
     # Tool name, result text, whether it ran, and what it did to a memory or a skill.
     results: list[tuple[str, str, bool, dict | None]] = []
@@ -722,7 +722,9 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
             undo = None
         if ok is not None and not ran:
             continue
-        tool = canonical_name(name)  # the live row says "Ran command" for a call to `bash` too
+        # Under the names the live row had: "Ran command" for a call to `bash` too, and the file
+        # that was read for a call that had `file` instead of `path`.
+        tool, args = canonical_name(name), tidy_arguments(name, args)
         about = _summarize_args(tool, args)
         detail: dict[str, Any] = {
             "name": name,
@@ -1308,7 +1310,7 @@ class Gateway:
             payload["diff"] = patch
         else:
             # All of it: the summary is one cut line, and for a dozen tools nothing at all.
-            payload["request"] = permissions.describe_request(name, args)
+            payload["request"] = permissions.describe_request(name, args, state)
         rule = ""
         if permissions.asks_every_time(name, args, state):
             # No "always" for a call that hands out permission itself; the gate

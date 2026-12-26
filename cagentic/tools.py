@@ -37,7 +37,7 @@ from . import routines as _routines
 from . import search as _search
 from . import text_files, ui, web_text, when
 from . import web as _web
-from .config import config_dir
+from .config import config_dir, config_path
 from .fmt import fmt_bytes
 
 logger = logging.getLogger(__name__)
@@ -2210,177 +2210,176 @@ def _mcp_manager(ctx: ToolContext):
     return state.mcp
 
 
+def _mcp_tool(ask: Callable[..., str]) -> Callable[[dict, ToolContext], str]:
+    """A tool that asks one MCP server something: `ask(server, args, ctx)`.
+
+    What can go wrong with a server has been put into words by then, so it isn't an exception."""
+
+    def tool(args: dict, ctx: ToolContext) -> str:
+        from .mcp_client import MCPError
+
+        manager = _mcp_manager(ctx)
+        if manager is None:
+            return "ERROR: MCP manager unavailable"
+        name = str(args.get("server") or args.get("name") or "")
+        try:
+            return ask(manager.get(name), args, ctx)
+        except MCPError as exc:
+            return f"ERROR: {exc}"
+
+    tool.__name__, tool.__doc__ = ask.__name__, ask.__doc__
+    return tool
+
+
 def t_mcp_list_servers(args: dict, ctx: ToolContext) -> str:
-    mgr = _mcp_manager(ctx)
-    if mgr is None:
+    manager = _mcp_manager(ctx)
+    if manager is None:
         return "ERROR: MCP manager unavailable"
-    names = mgr.names()
-    if not names:
+    if not (servers := manager.overview()):
         return (
-            "(no MCP servers configured — add one under mcp.servers in "
-            "~/.config/cagentic/config.json, e.g. notion / gdrive / slack)"
+            "(no MCP server is set up yet. The user adds one in Settings > Tools > MCP servers, or in "
+            f"{config_path()} under mcpServers)"
         )
-    return "\n".join(f"  - {n}" for n in names)
+    return "\n".join(f"- {one['name']}: {one['said']}" for one in servers)
 
 
-def t_mcp_list_tools(args: dict, ctx: ToolContext) -> str:
-    mgr = _mcp_manager(ctx)
-    if mgr is None:
-        return "ERROR: MCP manager unavailable"
-    server = args.get("server")
-    if not server:
-        return "ERROR: mcp_list_tools requires 'server'"
-    try:
-        tools = mgr.get(server).list_tools(stopping=stop_requested(ctx))
-    except Exception as e:
-        return f"ERROR: {e}"
+@_mcp_tool
+def t_mcp_list_tools(server: Any, args: dict, ctx: ToolContext) -> str:
+    from .mcp_text import describe_tools
+
+    # Anew: a server at an address has no way to say that its tools have changed.
+    tools = server.list_tools(force=True, stopping=stop_requested(ctx))
     if not tools:
-        return f"(server '{server}' exposes no tools)"
-    lines = []
-    for t in tools[:60]:
-        n = t.get("name", "?")
-        d = " ".join(str(t.get("description") or "").split())[:160]
-        lines.append(f"  - {n}" + (f"  —  {d}" if d else ""))
-    return "\n".join(lines)
+        return f"(no tools: {server.name} has none)"
+    return describe_tools(server.name, tools, str(args.get("query") or ""))
 
 
-def t_mcp_call(args: dict, ctx: ToolContext) -> str:
-    mgr = _mcp_manager(ctx)
-    if mgr is None:
-        return "ERROR: MCP manager unavailable"
-    server = args.get("server")
-    name = args.get("tool") or args.get("name")
-    arguments = args.get("arguments") or {}
-    if not server or not name:
-        return "ERROR: mcp_call requires 'server' and 'tool'"
-    if not ctx.confirm("MCP call", f"{server}/{name}  {str(arguments)[:80]}"):
+@_mcp_tool
+def t_mcp_call(server: Any, args: dict, ctx: ToolContext) -> str:
+    from .mcp_client import Refused
+    from .mcp_text import as_it_takes, call_form, read_result
+
+    if problem := _mcp_problem(server, args, ctx):
+        return f"ERROR: {problem}"
+    name = str(args["tool"])
+    tool = next((one for one in server.tools or [] if one.get("name") == name), {"name": name})
+    if not ctx.confirm("MCP call", f"{server.name}/{name}"):
         return "ERROR: user denied"
+    given = as_it_takes(tool, args.get("arguments") or {}, _as_type)
     try:
-        from .mcp_client import format_tool_result
+        said, pictures = read_result(server.call_tool(name, given, stopping=stop_requested(ctx)))
+    except Refused as exc:
+        said, pictures = f"ERROR: {exc}", []
+    ctx.pending_images += pictures
+    if said.startswith("ERROR"):
+        # Most often an argument is wrong, and now it knows which ones there are.
+        return f"{_truncate(said)}\nIt takes: {call_form(tool)}"
+    return _truncate(said)
 
-        result = mgr.get(server).call_tool(name, arguments, stopping=stop_requested(ctx))
-    except Exception as e:
-        return f"ERROR: {e}"
-    return _truncate(format_tool_result(result))
+
+def _mcp_problem(server: Any, args: dict, ctx: ToolContext) -> str:
+    """Why this server can't be asked this, by its own list of tools, or ""."""
+    from .mcp_text import wrong_call
+
+    if not (name := str(args.get("tool") or "")):
+        return "missing argument 'tool': which tool? mcp_list_tools names them"
+    problem = ""
+    for anew in (False, True):  # the list we have may be old
+        tools = server.list_tools(force=anew, stopping=stop_requested(ctx))
+        problem = wrong_call(server.name, tools, name, args.get("arguments") or {})
+        if not problem:
+            break
+    return problem
 
 
-def t_mcp_list_prompts(args: dict, ctx: ToolContext) -> str:
+def call_problem(name: str, args: dict, ctx: ToolContext) -> str:
+    """What a call would come back with whatever the person answers, or "".
+
+    Asked before they are: nobody should have to think about a change that can't be made, or a
+    connected tool that doesn't exist.
+    """
+    name = TOOL_ALIASES.get(name.lower(), name)
+    if name != "mcp_call":
+        return change_problem(name, args, ctx)
+
+    @_mcp_tool
+    def ask(server: Any, args: dict, ctx: ToolContext) -> str:
+        problem = _mcp_problem(server, args, ctx)
+        return f"ERROR: {problem}" if problem else ""
+
+    return ask(args, ctx)
+
+
+@_mcp_tool
+def t_mcp_list_prompts(server: Any, args: dict, ctx: ToolContext) -> str:
     """Prompt templates the server authored — its own idea of how to ask it."""
-    mgr = _mcp_manager(ctx)
-    if mgr is None:
-        return "ERROR: MCP manager unavailable"
-    server = args.get("server")
-    if not server:
-        return "ERROR: mcp_list_prompts requires 'server'"
-    try:
-        items = mgr.get(server).list_prompts(stopping=stop_requested(ctx))
-    except Exception as e:
-        return f"ERROR: {e}"
-    if not items:
-        return f"(server '{server}' exposes no prompts)"
+    prompts = server.list_prompts(stopping=stop_requested(ctx))
+    if not prompts:
+        return f"(no prompts: {server.name} has none)"
     lines = []
-    for prompt in items[:60]:
-        name = prompt.get("name", "?")
-        desc = (prompt.get("description") or "").strip().splitlines()
-        arg_names = [a.get("name", "?") for a in (prompt.get("arguments") or [])]
-        suffix = f"  ({', '.join(arg_names)})" if arg_names else ""
-        lines.append(f"- {name}{suffix}" + (f" — {desc[0]}" if desc else ""))
+    for prompt in prompts:
+        takes = [one for one in prompt.get("arguments") or [] if isinstance(one, dict)]
+        form = ", ".join(f"{a.get('name')}{'' if a.get('required') else '?'}" for a in takes)
+        about = " ".join(str(prompt.get("description") or "").split())[:200]
+        lines.append(f"- {prompt.get('name')}({form})" + (f": {about}" if about else ""))
     return _truncate("\n".join(lines))
 
 
-def t_mcp_get_prompt(args: dict, ctx: ToolContext) -> str:
+@_mcp_tool
+def t_mcp_get_prompt(server: Any, args: dict, ctx: ToolContext) -> str:
     """Render one prompt template and hand back its messages as text."""
-    mgr = _mcp_manager(ctx)
-    if mgr is None:
-        return "ERROR: MCP manager unavailable"
-    server, name = args.get("server"), args.get("name")
-    if not server or not name:
-        return "ERROR: mcp_get_prompt requires 'server' and 'name'"
-    arguments = args.get("arguments")
-    try:
-        result = mgr.get(server).get_prompt(
-            name, arguments if isinstance(arguments, dict) else {}, stopping=stop_requested(ctx)
-        )
-    except Exception as e:
-        return f"ERROR: {e}"
+    from .mcp_text import read_result
+
+    if not (name := args.get("name")):
+        return "ERROR: missing argument 'name': which prompt? mcp_list_prompts names them"
+    given = args.get("arguments")
+    # The protocol has only texts here.
+    given = {k: str(v) for k, v in given.items()} if isinstance(given, dict) else {}
+    result = server.get_prompt(str(name), given, stopping=stop_requested(ctx))
     parts = []
     for message in result.get("messages") or []:
-        role = message.get("role", "?")
-        content = message.get("content")
-        if isinstance(content, dict):
-            text = content.get("text") or json.dumps(content)[:400]
-        elif isinstance(content, list):
-            text = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
-        else:
-            text = str(content)
-        parts.append(f"{role}: {text}")
-    return _truncate("\n".join(parts) or "(prompt rendered to nothing)")
+        if isinstance(message, dict):
+            content = message.get("content")
+            content = content if isinstance(content, list) else [content]
+            said, pictures = read_result({"content": content})
+            ctx.pending_images += pictures
+            parts.append(f"{message.get('role', '?')}: {said}")
+    return _truncate("\n".join(parts) or "(empty prompt)")
 
 
-def t_mcp_list_resources(args: dict, ctx: ToolContext) -> str:
-    mgr = _mcp_manager(ctx)
-    if mgr is None:
-        return "ERROR: MCP manager unavailable"
-    server = args.get("server")
-    if not server:
-        return "ERROR: mcp_list_resources requires 'server'"
-    try:
-        items = mgr.get(server).list_resources(stopping=stop_requested(ctx))
-    except Exception as e:
-        return f"ERROR: {e}"
-    if not items:
-        return f"(server '{server}' exposes no resources)"
+@_mcp_tool
+def t_mcp_list_resources(server: Any, args: dict, ctx: ToolContext) -> str:
+    resources = server.list_resources(stopping=stop_requested(ctx))
+    if not resources:
+        return f"(no resources: {server.name} has none)"
     lines = []
-    for r in items[:60]:
-        uri = r.get("uri", "?")
-        name = r.get("name") or ""
-        mime = r.get("mimeType") or ""
-        lines.append(f"  - {uri}  {name}  [{mime}]".rstrip())
-    return "\n".join(lines)
+    for one in resources:
+        name, kind = one.get("title") or one.get("name") or "", one.get("mimeType") or ""
+        lines.append(f"- {one.get('uri') or one.get('uriTemplate')}  {name}  {kind}".rstrip())
+    return _truncate("\n".join(lines))
 
 
-def t_mcp_read_resource(args: dict, ctx: ToolContext) -> str:
-    mgr = _mcp_manager(ctx)
-    if mgr is None:
-        return "ERROR: MCP manager unavailable"
-    server = args.get("server")
-    uri = args.get("uri")
-    if not server or not uri:
-        return "ERROR: mcp_read_resource requires 'server' and 'uri'"
-    try:
-        res = mgr.get(server).read_resource(uri, stopping=stop_requested(ctx))
-    except Exception as e:
-        return f"ERROR: {e}"
-    contents = res.get("contents") or []
-    parts: list[str] = []
-    for c in contents:
-        if not isinstance(c, dict):
-            continue
-        if "text" in c:
-            parts.append(c["text"])
-        elif "blob" in c:
-            parts.append(f"[binary blob: {len(c['blob'])} chars b64]")
-    return _truncate("\n".join(parts) if parts else "(empty resource)")
+@_mcp_tool
+def t_mcp_read_resource(server: Any, args: dict, ctx: ToolContext) -> str:
+    from .mcp_text import read_contents
+
+    if not (uri := args.get("uri")):
+        return "ERROR: missing argument 'uri': which resource? mcp_list_resources names them"
+    result = server.read_resource(str(uri), stopping=stop_requested(ctx))
+    said, pictures = read_contents(result.get("contents"))
+    ctx.pending_images += pictures
+    return _truncate(said or "(empty resource)")
 
 
-def t_mcp_restart(args: dict, ctx: ToolContext) -> str:
+@_mcp_tool
+def t_mcp_restart(server: Any, args: dict, ctx: ToolContext) -> str:
     """Stop and re-spawn one configured MCP server. Handy after editing its
     environment or upgrading the server binary."""
-    mgr = _mcp_manager(ctx)
-    if mgr is None:
-        return "ERROR: MCP manager unavailable"
-    name = args.get("name") or args.get("server")
-    if not name:
-        return "ERROR: missing argument 'name'"
-    if not ctx.confirm("restart MCP server", str(name)):
+    if not ctx.confirm("restart MCP server", server.name):
         return "ERROR: user denied"
-    try:
-        srv = mgr.get(str(name))
-        srv.stop()
-        srv.start(stop_requested(ctx))
-    except Exception as e:
-        return f"ERROR: {e}"
-    return f"OK: restarted MCP server '{name}'"
+    server.stop()
+    server.start(stop_requested(ctx))
+    return f"OK: restarted {server.name}"
 
 
 # ============================================================================
@@ -4710,7 +4709,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "mcp_list_servers",
-            "description": "List configured MCP servers (Notion, Google Drive, Slack, etc.).",
+            "description": "The connected services (MCP servers) and how each one is doing.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -4718,10 +4717,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "mcp_list_tools",
-            "description": "List the tools an MCP server exposes.",
+            "description": "The tools of an MCP server, with what each one takes. Look here before mcp_call.",
             "parameters": {
                 "type": "object",
-                "properties": {"server": {"type": "string"}},
+                "properties": {
+                    "server": {"type": "string"},
+                    "query": {
+                        "type": "string",
+                        "description": "Only the tools with one of these words, or the one of this name.",
+                    },
+                },
                 "required": ["server"],
             },
         },
@@ -4730,13 +4735,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "mcp_call",
-            "description": "Call a tool on an MCP server. Asks for approval.",
+            "description": "Call a tool of an MCP server. Asks for approval.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "server": {"type": "string"},
                     "tool": {"type": "string"},
-                    "arguments": {"type": "object"},
+                    "arguments": {
+                        "type": "object",
+                        "description": "What the tool takes, as mcp_list_tools says.",
+                    },
                 },
                 "required": ["server", "tool"],
             },
@@ -5777,6 +5785,9 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "end_line": ("end", "line_end"),
     "pattern": ("query", "regex", "name", "glob"),
     "command": ("cmd",),
+    "server": ("server_name", "mcp_server", "mcp"),
+    "tool": ("name", "tool_name", "function", "method"),
+    "arguments": ("args", "parameters", "params", "input", "inputs"),
     "url": ("address", "link", "uri", "href", "page_url", "website"),
     "query": ("q", "search_query", "search_term", "search", "keywords", "question"),
     "part": ("page", "part_number"),
@@ -5819,8 +5830,28 @@ def tidy_arguments(name: str, args: dict) -> dict:
     Every one of those was an error, or worse: "false" counts as true, so an edit meant for one
     place was made everywhere. Only what can mean one thing is changed.
     """
-    schema = _argument_schemas().get(canonical_name(name), {})
-    return _tidy(args, schema) if args and isinstance(args, dict) else args
+    if not args or not isinstance(args, dict):
+        return args
+    name = canonical_name(name)
+    tidy = _tidy(args, _argument_schemas().get(name, {}))
+    return _tidy_mcp_call(tidy) if name == "mcp_call" else tidy
+
+
+def _tidy_mcp_call(args: dict) -> dict:
+    """A call to a connected tool, with all that is meant for it under `arguments`.
+
+    Models put it beside the name of the tool, and the server got none of it. A rule for a server
+    or a tool goes by the names as they are here.
+    """
+    told = {key: value for key, value in args.items() if key in ("server", "tool", "arguments")}
+    for key in ("server", "tool"):
+        if isinstance(told.get(key), str):
+            told[key] = told[key].strip()
+    beside = {key: value for key, value in args.items() if key not in told}
+    given = told.get("arguments") or {}
+    if not told.get("tool") or not isinstance(given, dict):
+        return args  # it is answered with what is missing
+    return {**told, "arguments": {**beside, **given}}
 
 
 def _join_times(tidy: dict, takes: dict) -> None:

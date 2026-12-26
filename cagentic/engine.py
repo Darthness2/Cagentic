@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Generator, Iterator, Literal, NamedTuple
 
-from . import hang_up, hooks, learn, permissions, reasoning, text_files, tuning, ui
+from . import hang_up, hooks, learn, mcp_config, permissions, reasoning, text_files, tuning, ui
 from .background import BackgroundExecutor
 from .config import set_model_capability
 from .ollama_client import (
@@ -68,8 +68,8 @@ from .tools import (
     _all_tools,
     active_groups,
     all_tool_schemas,
+    call_problem,
     canonical_name,
-    change_problem,
     dispatch,
     tidy_arguments,
 )
@@ -775,7 +775,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # MCP
     (
         "mcp",
-        "- **MCP** (mcp_list_servers, mcp_list_tools, mcp_call, mcp_list_resources,\n  mcp_read_resource): bridges to Notion, Google Drive, Slack, etc. If a\n  request needs one of those, run mcp_list_servers first to see what's\n  configured, then mcp_list_tools to discover the right call, then mcp_call.",
+        "- **MCP** (mcp_list_tools, mcp_call, mcp_list_resources, mcp_read_resource): other\n  services, each behind a server. {servers}",
     ),
     # Browser
     (
@@ -904,7 +904,21 @@ def _coding_section(groups: set[str]) -> str:
     return _CODING_WORKFLOW if {"files", "coding"} & groups else ""
 
 
-def _tool_sections(groups: set[str], user_name: str) -> str:
+def _about_servers(names: list[str], user_name: str) -> str:
+    """What the prompt says about MCP. It named Notion and Slack to everybody, and a model that
+    believed it went looking for them, or promised them."""
+    if names:
+        return (
+            f"Set up: {', '.join(names)}. For something\n  one of them can do, see with "
+            "mcp_list_tools what it takes, then use mcp_call."
+        )
+    return (
+        f"None is set up. If {user_name}\n  asks for one, such as Notion or Slack, say that it can "
+        "be added in\n  Settings > Tools > MCP servers."
+    )
+
+
+def _tool_sections(groups: set[str], user_name: str, servers: str = "") -> str:
     """Describe only the tools the model actually has this turn.
 
     The prompt used to list every tool group unconditionally — roughly a
@@ -919,7 +933,7 @@ def _tool_sections(groups: set[str], user_name: str) -> str:
     for group, text in _TOOL_SECTIONS:
         if group in groups and text not in seen:
             seen.add(text)
-            out.append(text.format(user_name=user_name))
+            out.append(text.format(user_name=user_name, servers=servers))
     return "\n".join(out)
 
 
@@ -1026,10 +1040,12 @@ def fetch_system_prompt_parts(
             "- For ambiguous requests, ask ONE specific clarifying question rather than\n"
             "  guessing.\n"
         )
-    can = [what for group, what in _ABILITIES if group in groups]
+    entries = mcp_config.servers_in(config or {})
+    servers = [name for name, entry in entries.items() if mcp_config.switched_on(entry)]
+    can = [what for group, what in _ABILITIES if group in groups and (servers or group != "mcp")]
     can.append("drafting messages, planning the day and answering questions")
     abilities = ", ".join(can[:-1]) + (", and " if can[1:] else "") + can[-1]
-    tool_sections = _tool_sections(groups, user_name)
+    tool_sections = _tool_sections(groups, user_name, _about_servers(servers, user_name))
     coding_workflow = _coding_section(groups)
     skills = ""
     if "system" in groups:
@@ -1569,7 +1585,8 @@ class StreamingToolExecutor:
         def ask(name: str, args: dict, state: AppState) -> str:
             # Nobody should be asked about a change that can't be made. They approved an edit
             # that came without a diff, and then read that its text wasn't in the file.
-            if problem := change_problem(name, args, ToolContext(state.workspace, state=state)):
+            ctx = ToolContext(state.workspace, state=state, engine=self.engine)
+            if problem := call_problem(name, args, ctx):
                 impossible.append(problem)
                 return "no"
             return self._waiting(self.resolver)(name, args, state)
@@ -2976,6 +2993,8 @@ class QueryEngine:
     def _extract_calls(self, msg: dict, content: str):
         native = [call["function"] for call in msg.get("tool_calls") or []]
         if native:
+            for fn in native:
+                self._by_its_server(fn)
             return [(fn["name"], fn["arguments"], "tool") for fn in native], content
         found, rest = _text_calls(content, native=self.state.tools_enabled)
         if not found:
@@ -2983,9 +3002,27 @@ class QueryEngine:
         # The model has to see the calls the way it wrote them. A person never did, while it
         # streamed, and after a reload the tool was gone and its markup was in the reply.
         calls = [{"function": {"name": name, "arguments": args}} for name, args in found]
+        for call in calls:
+            self._by_its_server(call["function"])
         msg["_text_calls"] = _tidy_calls({"tool_calls": calls})["tool_calls"]
         msg["_shown"] = rest
-        return [(name, args, "user") for name, args in found], rest
+        written = [call["function"] for call in calls]
+        return [(fn["name"], fn["arguments"], "user") for fn in written], rest
+
+    def _by_its_server(self, function: dict) -> None:
+        """A connected tool that was called by its own name, as the `mcp_call` it has to be.
+
+        Models do that once they have read what a server can do, and got "unknown tool". It is
+        changed in the message itself: the rules, the question, the chat when it is opened again
+        and the model all see one and the same call.
+        """
+        name, args = function["name"], function["arguments"]
+        find = getattr(self.state.mcp, "find_tool", None)
+        if find is None or _is_tool(name) or isinstance(args, _Unreadable):
+            return
+        if found := find(name):
+            function["name"] = "mcp_call"
+            function["arguments"] = {"server": found[0], "tool": found[1], "arguments": args}
 
     def _check_loop(self, name: str, args: dict) -> bool:
         key = (name, json.dumps(args, sort_keys=True, default=str))
