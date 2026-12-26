@@ -6160,7 +6160,11 @@ function queueMessage(){
 function unqueue(restore){
   if(!_queue.length||(restore&&(input.value.trim()||_attachments.length))){ renderQueue(); return null; }
   const q=_queue.shift(); if(_queueAt) _queueAt--;
-  if(restore) restoreComposerDraft(q.message,q.presentation); else saveDraft();
+  if(restore){
+    restoreComposerDraft(q.message,q.presentation);
+    // To be changed or sent, so the keyboard goes there too: Enter folded the thoughts clicked last.
+    if(!_visibleDialog()&&!menuOpen()&&!inUse(document.activeElement,FIELDS)) input.focus({preventScroll:true});
+  } else saveDraft();
   renderQueue(); syncHint();
   return q;
 }

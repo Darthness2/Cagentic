@@ -1593,6 +1593,7 @@ def test_no_notice_about_a_model_that_the_header_is_at_work_with(dialog: Dialog)
         **{"available": True, "ollama": "running", "big": False},
         "models": [{"name": mine, "state": "loading", "since": 14, "waits_for": ""}],
     }
+    page.evaluate("mbRefreshSettings=async()=>{}")  # the gateway of these tests has another model
     dialog.choose(mine)
     page.evaluate("memPoll()")
     dialog.until(lambda: "Loading" in page.inner_text("#msState"), "the header to say so")
@@ -1620,6 +1621,15 @@ def test_a_download_that_cagentic_was_closed_on_is_told_when_it_opens(dialog: Di
     sync_api.expect(note).to_contain_text(
         "Gemma 3 4B didn’t finish downloading, because Cagentic was closed."
     )
+    # The window has a row for it with the same button, so one of the two is enough there.
+    page.click("#sidebarModelsBtn")
+    assert note.count() == 0
+    sync_api.expect(page.locator("#mbDownloads")).to_contain_text("Cagentic was closed")
+    page.click("#modelsClose")
+    page.evaluate("localStorage.removeItem('cagentic_told_interrupted')")
+    page.reload()
+    page.evaluate("memPaint()")  # which takes a notice about a load away when the load is over
+    sync_api.expect(note).to_contain_text("because Cagentic was closed.")
     # It is still to be seen when the message has gone, until it is dismissed or tried again.
     assert page.inner_text("#sidebarPullBadge") == "Failed"
     assert "Gemma 3 4B" in page.get_attribute("#sidebarModelsBtn", "title")
