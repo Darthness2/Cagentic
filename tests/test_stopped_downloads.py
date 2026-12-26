@@ -6,6 +6,7 @@ stopped the half model doesnt stay on the pc".
 
 import json
 import os
+import shutil
 import socket
 import sqlite3
 import threading
@@ -862,6 +863,30 @@ def test_a_refused_model_s_file_is_left_to_a_download_that_still_writes_it(blobs
     _half(blobs, NEW)
     pull_cleanup.drop(blobs, NEW)
     assert _names(blobs) == ["a-partial", "a-partial-0", "b"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a link needs a right of its own there")
+@pytest.mark.parametrize("linked", ["manifests", "library"])
+def test_an_installed_model_s_file_stays_when_a_folder_is_a_link(blobs, tmp_path, linked):
+    # Half of the store moved to another drive and linked back. Its lists weren't read then, and a
+    # file that no list named was deleted, with a model that runs from it.
+    real = tmp_path / "other drive"
+    lists = real if linked == "manifests" else real / "library"
+    lists.mkdir(parents=True)
+    model = (lists / "library" if linked == "manifests" else lists) / "qwen3"
+    model.mkdir(parents=True)
+    (model / "8b").write_text(json.dumps({"layers": [{"digest": f"sha256:{NEW}"}]}))
+    (real / "round").symlink_to(blobs.parent, target_is_directory=True)  # and one in a circle
+    manifests = blobs.parent / "manifests"
+    if linked == "manifests":
+        shutil.rmtree(manifests, ignore_errors=True)
+        manifests.symlink_to(real, target_is_directory=True)
+    else:
+        manifests.mkdir(exist_ok=True)
+        (manifests / "library").symlink_to(lists, target_is_directory=True)
+    (blobs / f"sha256-{NEW}").write_bytes(b"whole")
+    pull_cleanup.drop(blobs, NEW)
+    assert (blobs / f"sha256-{NEW}").exists()
 
 
 def test_the_models_folder_is_known_before_the_first_model_is_installed(monkeypatch):

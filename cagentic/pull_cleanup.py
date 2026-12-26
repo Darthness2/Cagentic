@@ -29,7 +29,7 @@ import re
 import shutil
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -264,12 +264,25 @@ def drop(folder: Path, digest: str) -> None:
     _delete(folder, digest, {})
 
 
+def _files_below(top: Path) -> Iterator[Path]:
+    """Every file under *top*, through links too, which `rglob` doesn't follow: with half of the
+    store on another drive, an installed model would look like none. Each folder once."""
+    seen = set()
+    for folder, below, names in os.walk(top, followlinks=True):
+        real = os.path.realpath(folder)
+        if real in seen:
+            below.clear()  # a link to a folder above it
+            continue
+        seen.add(real)
+        yield from (Path(folder, name) for name in names)
+
+
 def _is_used(folder: Path, digest: str) -> bool:
     """Whether an installed model lists this file. Raises OSError when that can't be read."""
     needle = digest.encode()
-    for path in folder.parent.rglob("*"):
+    for path in _files_below(folder.parent):
         try:
-            if path.is_dir() or path.stat().st_size > _MANIFEST_LIMIT:
+            if path.stat().st_size > _MANIFEST_LIMIT:
                 continue
             data = path.read_bytes()
         except FileNotFoundError:
