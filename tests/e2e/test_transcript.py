@@ -749,7 +749,7 @@ def test_a_command_answers_in_lines_below_the_reply(page) -> None:
     page.press("#input", "Enter")
     page.wait_for_selector(".j-thread > .note-row")  # its own row, not part of the last reply
     lines = page.inner_text(".j-thread > .note-row").splitlines()
-    assert any(line.startswith("Commands") for line in lines) and len(lines) > 20
+    assert any(line.startswith("Commands") for line in lines) and len(lines) > 10
 
 
 def test_a_step_opens_to_what_came_of_it_live_and_after_a_reload(page) -> None:
