@@ -1162,6 +1162,19 @@ def test_a_program_that_asks_reads_why_there_is_no_answer(ollama, capsys, form) 
     assert said["error" if form == "json" else "text"] == why % " (/set ollama.num_ctx 16384)"
 
 
+def test_a_load_waits_for_the_memory_of_one_that_was_called_off(ollama, monkeypatch) -> None:
+    """Ctrl+C takes a load of Magnitude's off the list at once, but its memory comes back later. The
+    app waits for that; here Ollama fitted the next model into what was free before."""
+    monkeypatch.setattr(magnitude, "executable", lambda: "magnitude")
+    engines = terminal_models.engines({})
+    still = [True, True, False]
+    monkeypatch.setattr(engines.big_memory, "rows", lambda: [])
+    monkeypatch.setattr(engines.big_memory, "leaving", lambda: still.pop(0))
+    waited: list[str] = []
+    engines._make_room(engines.big_memory, lambda why: waited.append(why) or True)
+    assert waited == ["", "room", "room"]
+
+
 def test_a_message_whose_model_does_not_load_says_why_once(chat, ollama, waits) -> None:
     ollama.models = [tag("qwen3:8b")]
     ollama.load_fails = OllamaError("This model ran out of memory.")

@@ -345,7 +345,7 @@ class Engines:
         why, end = "", time.monotonic() + model_memory.UNLOAD_GRACE
         while hold(why) and time.monotonic() < end:
             inside = [r["name"] for r in other.rows() if r["state"] != "error"]
-            if not inside:
+            if not inside and not (other is self.big_memory and other.leaving()):
                 return
             for name in inside:
                 if name not in asked:
