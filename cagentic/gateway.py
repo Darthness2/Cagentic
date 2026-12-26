@@ -2392,7 +2392,7 @@ class Gateway:
 
         def ready() -> bool:
             row, known = self._in_memory(spec)
-            return not known or (row.get("state") == "loaded" and not row.get("reload"))
+            return not known or model_memory.answers(row)
 
         if not self._runs_here(engine):
             with hang_up.on(call := hang_up.Call()):

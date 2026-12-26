@@ -526,6 +526,16 @@ def _not_running(host: str) -> str:
     return f"Ollama can't be reached at {host}. Check that it is running there, then try again."
 
 
+def answers(row: dict) -> bool:
+    """Whether the model of *row* can be asked without a load.
+
+    With "Unload right away" it is on its way out as soon as a reply is over, but not before
+    everything else that asks it is done. A helper in the background took that for gone, and ended.
+    """
+    waits = row.get("state") == "unloading" and row.get("waits_for") == "reply"
+    return (row.get("state") == "loaded" or waits) and not row.get("reload")
+
+
 def blank_row(name: str) -> dict:
     """What the page is told about a model, whichever engine runs it."""
     return {
