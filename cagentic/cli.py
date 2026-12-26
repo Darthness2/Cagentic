@@ -847,7 +847,7 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
     from .agent import _RenderState, render_event
     from .engine import Message, _extract_plan, _summarize_args, _tidy_calls
     from .services.compact import is_turn_start
-    from .tool_labels import label_pair
+    from .tool_labels import label_pair, permission_label
 
     convo = [m for m in messages if m.get("role") != "system"]
     if not convo:
@@ -881,9 +881,11 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
                 call = {
                     "id": str(tc.get("id") or f"{name} {len(calls)}"),
                     "name": name,
+                    "args": args,
                     "summary": _summarize_args(name, args),
                     "label": label,
                     "label_plural": plural,
+                    "ask": permission_label(name),
                 }
                 calls.append(call)
                 render_event(Message("tool_call", call), shown)
@@ -3380,6 +3382,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
     if args.prompt is not None:
         agent.on_turn_complete = _keep
         agent.answer_apart = args.answer_apart
+        agent.prompt_follows = False
         response = agent.turn(args.prompt)
         if args.result is not None:
             args.result.update(

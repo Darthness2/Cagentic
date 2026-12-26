@@ -187,7 +187,7 @@ def test_a_chat_is_shown_again_as_it_looked(capsys):
     )
     out = capsys.readouterr().out
     assert "› line one\n    line two\n" in out
-    assert "→ Ran command  echo hi  ✓ PASS (exit code 0)" in out
+    assert "✓ Ran command  echo hi\n    hi\n" in out
     assert "run_bash" not in out
     assert "! Ended." in out
 

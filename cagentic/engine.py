@@ -1626,7 +1626,7 @@ class StreamingToolExecutor:
         def run() -> Iterator[str]:
             yield dispatch(name, args, ctx)
 
-        spin_label = f"{name}  {summary[:60]}" if summary else name
+        spin_label = running_label(tool) + (f"  {summary[:60]}" if summary else "")
         with ui.Spinner(spin_label):
             try:
                 if name in _CAN_BE_LEFT and isinstance(self.engine, QueryEngine):

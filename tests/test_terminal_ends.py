@@ -21,6 +21,7 @@ import types
 
 import pytest
 
+from cagentic import agent as agent_module
 from cagentic import cli, ui
 from cagentic.agent import Agent
 from cagentic.prompt import Prompt, leave_open_prompt
@@ -175,23 +176,29 @@ def test_windows_waits_for_the_clean_up_when_the_window_is_closed(console, monke
     assert console(2) == [0] and done == ["models freed"]
 
 
-def test_a_reply_is_kept_when_the_window_is_closed_on_windows(tmp_path):
+def test_a_reply_is_kept_when_the_window_is_closed_on_windows(tmp_path, monkeypatch):
     agent = Agent(_Client(), "test-model", tmp_path)
-    writing = threading.Event()
+    on_screen = threading.Event()
+    draw = agent_module.render_event
+
+    def render_event(event, state):
+        draw(event, state)
+        if event.kind == "delta":
+            on_screen.set()
 
     def endless(*_args, **_kwargs):
         yield "delta", "The first words"
-        writing.set()
         while True:
             time.sleep(0.01)
             yield "delta", " and more"
 
+    monkeypatch.setattr(agent_module, "render_event", render_event)
     agent.client.chat_stream_assembled = endless
     kept = []
     agent.on_turn_complete = lambda a: kept.append(a.messages[-1])
     turn = threading.Thread(target=agent.turn, args=("write a lot",), daemon=True)
     turn.start()
-    assert writing.wait(5)
+    assert on_screen.wait(5)
     cli._window_closed(agent, lambda: None)
     assert not agent.answering
     assert kept[0]["role"] == "assistant" and kept[0]["content"].startswith("The first words")

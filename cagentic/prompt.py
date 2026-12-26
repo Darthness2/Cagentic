@@ -422,31 +422,10 @@ def _build_pt_session(
         event.current_buffer.insert_text("\n")
 
     @bindings.add("c-o")
-    def _expand_last_output(event) -> None:
-        """Ctrl-O: reprint the last truncated tool result in full.
-
-        `_truncate` cut the output and the rest was simply gone — the model saw
-        the same clipped text, but the user had no way to look at what was
-        dropped. Printing goes through `run_in_terminal` so prompt_toolkit
-        tears down and redraws its own render rather than fighting it.
-        """
+    def _show_result(event) -> None:
         from prompt_toolkit.application import run_in_terminal
 
-        from .tools import last_truncated
-
-        def _show() -> None:
-            record = last_truncated()
-            if not record:
-                ui.meta("nothing truncated to expand")
-                return
-            total = int(record.get("total", 0))
-            print()
-            ui.meta(f"full output · {total:,} chars")
-            print(str(record.get("text", "")))
-            if record.get("clipped"):
-                ui.warn("output was too large to keep in full; showing the first part")
-
-        run_in_terminal(_show)
+        run_in_terminal(show_step_result)
 
     history: Any
     if persist_history:
@@ -625,6 +604,32 @@ class Prompt:
         line = decode(raw) if isinstance(raw, bytes) else raw
         print(prompt + ui.sanitize(line).rstrip("\n"))
         return line.lstrip("\ufeff")
+
+
+_looked_at: dict[str, Any] = {"newest": None, "back": 0}
+
+
+def show_step_result() -> None:
+    """Ctrl-O: all that came back from the last call; pressed again, from the one before it.
+
+    It only knew results that had been too long for the model. What an ordinary command had
+    printed could not be seen anywhere: "nothing truncated to expand".
+    """
+    from .agent import step_results
+
+    results = list(step_results)
+    if not results:
+        ui.meta("nothing to show yet: no command or tool has run")
+        return
+    if _looked_at["newest"] is not results[-1]:
+        _looked_at.update(newest=results[-1], back=0)
+    _looked_at["back"] = _looked_at["back"] % len(results) + 1
+    title, text = results[-_looked_at["back"]]
+    print()
+    ui.heading(title)
+    print(ui.sanitize(text).rstrip() or "(no output)")
+    if len(results) > _looked_at["back"]:
+        ui.meta("Ctrl-O again shows the one before it")
 
 
 def leave_open_prompt() -> bool:

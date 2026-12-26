@@ -3114,8 +3114,7 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
         return None
 
     with session.lock:
-        with ui.Spinner(f"running: {cmd[:40] + ('…' if len(cmd) > 40 else '')}"):
-            code, output, error = session.run(cmd, timeout, stop_requested(ctx))
+        code, output, error = session.run(cmd, timeout, stop_requested(ctx))
     if error == NOT_RUNNING:
         return None
     ended = ""
@@ -3159,19 +3158,18 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
     run_cmd, use_shell = _shell_run_invocation(cmd)
     enabled, network = shell_sandbox_settings(ctx, args)
     try:
-        with ui.Spinner(f"running: {cmd[:40] + ('…' if len(cmd) > 40 else '')}"):
-            # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
-            # bubblewrap) or a launch inside the Windows AppContainer.
-            proc, _note = _sandbox.run(
-                run_cmd,
-                use_shell,
-                cwd=Path(ctx.root),
-                timeout=timeout,
-                network=network,
-                enabled=enabled,
-                config=getattr(getattr(ctx, "engine", None), "config", None),
-                stop=stop_requested(ctx),
-            )
+        # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
+        # bubblewrap) or a launch inside the Windows AppContainer.
+        proc, _note = _sandbox.run(
+            run_cmd,
+            use_shell,
+            cwd=Path(ctx.root),
+            timeout=timeout,
+            network=network,
+            enabled=enabled,
+            config=getattr(getattr(ctx, "engine", None), "config", None),
+            stop=stop_requested(ctx),
+        )
     except (subprocess.TimeoutExpired, processes.Stopped) as exc:
         return ended_result(exc)
     except FileNotFoundError as exc:

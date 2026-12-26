@@ -324,6 +324,107 @@ def test_calls_that_run_side_by_side_each_keep_their_own_line(tmp_path, monkeypa
     assert "one.txt" in output and "two.txt" in output
 
 
+def _rows(monkeypatch, capsys, *results: tuple[dict, str], **state) -> list[str]:
+    """What stands on the screen after these calls, each with its result."""
+    from cagentic.tool_labels import label_pair, permission_label
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    rs = _RenderState(**state)
+    capsys.readouterr()
+    for call, result in results:
+        one, many = label_pair(call["name"])
+        call = {"label": one, "label_plural": many, "ask": permission_label(call["name"]), **call}
+        render_event(Message("tool_call", call), rs)
+        ok = not result.startswith("ERROR")
+        if not ok:
+            render_event(Message("tool_denied", {"name": call["name"], "reason": "x"}), rs)
+        done = {
+            "name": call["name"],
+            "result": result,
+            "first_line": result.split("\n")[0],
+            "ok": ok,
+        }
+        render_event(Message("tool_result", done), rs)
+    lines: list[str] = []
+    for line in capsys.readouterr().out.split("\n"):
+        if "\x1b[1A" in line:
+            lines.pop()
+        lines.append(ui._strip_ansi(line).strip("\r"))
+    return [line for line in lines if line]
+
+
+def _command(text: str) -> dict:
+    return {"name": "run_bash", "summary": text, "args": {"command": text}}
+
+
+def test_a_command_shows_what_it_printed(monkeypatch, capsys):
+    """ "✓ PASS (exit code 0)" was all of it, and "✓ FAIL (exit code 1)" when it had failed."""
+    lines = "\n".join(f"line {number}" for number in range(1, 41))
+    ran = (_command("make"), f"PASS (exit code 0)\n--- output ---\n{lines}\nNOTE: for the model")
+    assert _rows(monkeypatch, capsys, ran) == [
+        "  ✓ Ran command  make",
+        "    line 1",
+        "    line 2",
+        "    … 35 more lines · Ctrl-O shows all of it",
+        "    line 38",
+        "    line 39",
+        "    line 40",
+    ]
+    # After `cagentic -p` there is no prompt where the key would work.
+    assert "    … 35 more lines" in _rows(monkeypatch, capsys, ran, prompt_follows=False)
+
+    assert _rows(
+        monkeypatch,
+        capsys,
+        (_command("mkdir x"), "PASS (exit code 0)\n(no output)"),
+        (_command("false"), "FAIL (exit code 1)\n--- stderr ---\noh no\n\n  ↳ a hint"),
+        (_command("sleep 9"), "ERROR: timed out after 1 second\n--- stdout so far ---\nbegun"),
+    ) == [
+        "  ✓ Ran command  mkdir x  no output",
+        "  × Ran command  false  ended with exit code 1",
+        "    oh no",
+        "  × Ran command  sleep 9  timed out after 1 second",
+        "    begun",
+    ]
+
+
+def test_how_a_long_command_ended_is_not_cut_off(monkeypatch, capsys):
+    monkeypatch.setattr(ui, "width", lambda *_: 60)
+    (row,) = _rows(monkeypatch, capsys, (_command("echo " + "x" * 200), "FAIL (exit code 3)"))
+    assert row.endswith("…  ended with exit code 3") and len(row) <= 60
+
+
+def test_files_that_share_a_line_are_all_named(monkeypatch, capsys):
+    """Three files were "Read 3 files  c.txt ✓ (9 lines)": only the last one, as if it were all."""
+    monkeypatch.setattr(ui, "supports_cursor_control", lambda *_: True)
+
+    def read(path: str) -> tuple[dict, str]:
+        return {"name": "read_file", "summary": path}, f"{path}  (9 lines)\ntext"
+
+    assert _rows(monkeypatch, capsys, read("a.txt")) == ["  ✓ Read file  a.txt  9 lines"]
+    many = _rows(monkeypatch, capsys, read("a.txt"), read("b.txt"), read("c.txt"))
+    assert many == ["  ✓ Read 3 files  a.txt, b.txt, c.txt"]
+    parts = _rows(monkeypatch, capsys, read("a.txt"), read("a.txt"))
+    assert parts == ["  ✓ Read file  a.txt × 2"]
+
+
+@pytest.mark.parametrize(
+    ("result", "words"),
+    [
+        ("ERROR: denied by the user\nDo not try this again", "You said no"),
+        ("ERROR: denied by the user, who said never", "Not run: you said never for this tool"),
+        ("ERROR: plan mode is on, so nothing can be changed yet", "Not run: plan mode is on"),
+        ("ERROR: denied by rule run_bash:rm *", "Not run: your rule run_bash:rm * forbids it"),
+        ("ERROR: blocked by hook (not on Fridays)", "Not run: not on Fridays"),
+    ],
+)
+def test_a_call_that_was_refused_is_one_line_in_plain_words(monkeypatch, capsys, result, words):
+    """It took three: the call, "permission denied: run_bash (denied by the user)", and
+    "Ran command  denied by the user", for one that never ran."""
+    shown = _rows(monkeypatch, capsys, (_command("rm -r x"), result))
+    assert shown == [f"  × Run a command  rm -r x  {words}"]
+
+
 def test_everything_that_was_remembered_stays_on_the_screen(tmp_path, monkeypatch, capsys):
     """The second memory of a reply was drawn over the first, like the second of two files that
     were read, and nothing said how to take one back."""
@@ -343,7 +444,7 @@ def test_everything_that_was_remembered_stays_on_the_screen(tmp_path, monkeypatc
     for text in facts:
         assert f"✓ remembered: {text}  (/memory undo)" in output
     assert "\x1b[1A" not in output  # the way up to the line before
-    assert "→ Used memory" in output  # looking at it was "Updated memory"
+    assert "✓ Used memory" in output  # looking at it was "Updated memory"
 
 
 def test_untrusted_terminal_controls_are_removed(monkeypatch, capsys):

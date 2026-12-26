@@ -713,6 +713,10 @@ class Spinner:
             return
         i = 0
         while not self._stop.is_set():
+            if _active_spinners and _active_spinners[-1] is not self:
+                # Three pages fetched side by side took turns in one line, twelve times a second.
+                self._stop.wait(0.08)
+                continue
             frame = self._frames[i % len(self._frames)]
             elapsed = time.monotonic() - self._t0
             timer = f"({elapsed:0.1f}s)"

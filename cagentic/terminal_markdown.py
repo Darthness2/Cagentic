@@ -723,6 +723,7 @@ class Markdown:
         self.code_col = 0
         self.nested = 0
         self.maths: list[str] | None = None
+        self.plan: str | None = None  # what stands in a <plan>, as long as it is open
         self.header: str | None = None  # a line that is a table's first, if the next one says so
         self.table: _Grid | None = None
         self.drawn: list[str] = []
@@ -737,6 +738,8 @@ class Markdown:
         """Take more of the answer, and give what is to be written."""
         self.src += text
         while True:
+            if self.plan is not None and not self._past_plan():
+                return self.rows.take()
             line, newline, rest = self.src.partition("\n")
             if not newline:
                 self._part()
@@ -750,11 +753,26 @@ class Markdown:
         if self.src or self.in_text or self.behind:
             self._whole()
         self.src = self.line = ""
+        if self.plan is not None:
+            self._past_plan(final=True)
+            return self.feed("") + self.close()
         self._end_table()
         self._end_maths()
         self.rows.end()
         self.rows.down = 0
         return self.rows.take()
+
+    def _past_plan(self, final: bool = False) -> bool:
+        """Leave out what a <plan> says: it has a panel of its own. False until it is over."""
+        self.plan, self.src = (self.plan or "") + self.src, ""
+        end = self.plan.lower().find("</plan>")
+        behind = self.plan[end + 7 :].lstrip(" \t") if end >= 0 else ""
+        if not behind and not final:
+            return False
+        if end < 0:  # never finished, so nothing else shows it
+            behind = self.plan
+        self.src, self.plan = behind.removeprefix("\n"), None
+        return True
 
     def _took(self, count: int) -> None:
         self.line += self.src[:count]
@@ -839,6 +857,12 @@ class Markdown:
             return False
         if not whole and (_OPEN.fullmatch(bare) or _WHOLE.match(bare)):
             return False
+        if not self.behind and "<plan>".startswith(bare[:6].lower()):
+            if len(bare) < 6 and not whole:
+                return False
+            if len(bare) >= 6:
+                self.plan, self.src = bare[6:] + "\n" * whole, ""
+                return False
         if not self.behind:
             self.deep, self.style = 0, ()
         if bare[0] == ">" and self.behind != "item":
