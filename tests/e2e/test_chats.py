@@ -525,6 +525,31 @@ def test_a_menu_closes_when_its_row_scrolls_away(app, window):
     page.wait_for_selector("#ctxMenu", state="hidden", timeout=3000)
 
 
+def test_an_old_chat_among_hundreds_is_in_view_and_renamed(app, window):
+    """Past two hundred chats the browser leaves out the rows nobody sees."""
+    for n in range(230):
+        chat = sessions.make("test", title=f"Chat {n}")
+        chat["messages"] = [{"role": "user", "content": "hi"}]
+        sessions.save(chat)
+    page = window()
+    until(lambda: page.locator("#sessionList.long .chat-item-j[data-id]").count(), 230)
+    title = page.evaluate(
+        "async () => { const c = state.chats[180]; await loadChat(c.id); return c.title; }"
+    )
+    row = page.locator(".chat-item-j.active")
+    until(lambda: row.inner_text().strip(), title)
+    assert row.evaluate(
+        "row => { const a = row.getBoundingClientRect(),"
+        " b = row.closest('#sessionList').getBoundingClientRect();"
+        " return a.height > 20 && a.top >= b.top && a.bottom <= b.bottom; }"
+    )
+    row.locator(".ci-title").dblclick()
+    page.wait_for_selector("#sessionList .name-field:focus")
+    page.keyboard.type("Found again")
+    page.keyboard.press("Enter")
+    until(lambda: row.inner_text().strip(), "Found again")
+
+
 def test_a_name_that_cannot_be_saved_goes_back_and_says_so(app, window):
     page = window()
     say(page, "apples for a pie")

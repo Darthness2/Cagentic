@@ -4018,6 +4018,7 @@ function renderSessions(){
   if(naming) naming.moving=true;
   const holdOn=naming?null:heldInList(list);
   list.innerHTML='';
+  list.classList.toggle('long',state.chats.length>200);
   _listDay=new Date().toDateString();
   // Opening a chat shows where it is, also from the search: its project opens and its row comes
   // into view. Once per chat, so the project can be closed again.
@@ -4217,15 +4218,17 @@ function daysAgo(then){
   const day=d=>new Date(d.getFullYear(),d.getMonth(),d.getDate()).getTime();
   return Math.round((day(new Date())-day(then))/86400000);
 }
+// Writing a month takes the browser as long as making a whole row, so each one is written once.
+const _monthNames=new Map();
 function chatDateBucket(ts){
   const then=new Date((+ts||0)*1000), now=new Date(), days=daysAgo(then);
   if(!ts||days<=0) return 'Today';
   if(days===1) return 'Yesterday';
   if(days<=7) return 'Previous 7 days';
   if(days<=30) return 'Previous 30 days';
-  return then.getFullYear()===now.getFullYear()
-    ? then.toLocaleString(UI_LANG,{month:'long'})
-    : then.toLocaleString(UI_LANG,{month:'long',year:'numeric'});
+  const year=then.getFullYear(), key=year+'-'+then.getMonth()+(year===now.getFullYear()?'':'y');
+  if(!_monthNames.has(key)) _monthNames.set(key,then.toLocaleString(UI_LANG,year===now.getFullYear()?{month:'long'}:{month:'long',year:'numeric'}));
+  return _monthNames.get(key);
 }
 // The same for one chat, the way a mail program says it. "Previous 7 days" is a heading.
 function chatWhen(ts){
@@ -7825,10 +7828,10 @@ function oneSlip(typed,word){
   return same(a.slice(1),b.slice(1))||same(a,b.slice(1))||same(a.slice(1),b)||(a.length>1&&a[0]===b[1]&&a[1]===b[0]&&same(a.slice(2),b.slice(2)));
 }
 function paletteCompute(q,found){
-  const needle=q.trim(), words=foldText(needle).split(/\s+/).filter(Boolean);
+  const needle=q.trim(), words=foldText(needle).split(/\s+/).filter(Boolean), projectNames=new Map(state.projects.map(p=>[p.id,p.name]));
   const row=c=>{
-    const project=state.projects.find(p=>p.id===c.project_id);
-    return {group:'Chats',icon:'i-chat',id:c.id,label:plainTitle(c.title),words:project?project.name:'',hint:chatWhen(c.updated_at),run:()=>loadChat(c.id)};
+    // Its date is written when it is shown: for thousands of chats that took longer than all the rest.
+    return {group:'Chats',icon:'i-chat',id:c.id,label:plainTitle(c.title),words:projectNames.get(c.project_id)||'',when:c.updated_at,run:()=>loadChat(c.id)};
   };
   const chats=[...state.chats].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0)), actions=paletteActions();
   if(!needle){
@@ -7916,12 +7919,13 @@ function paletteRender(){
   let group='', html='';
   pal.items.forEach((it,i)=>{
     if(it.group!==group){ group=it.group; html+='<div class="pal-group">'+esc(group)+'</div>'; }
+    const hint=it.when?chatWhen(it.when):it.hint;
     html+='<button class="pal-item'+(i===pal.at?' active':'')+'" type="button" role="option" id="pal-'+i+'" aria-selected="'+(i===pal.at)+'" data-i="'+i+'">'+
       '<svg class="ico sm" aria-hidden="true"><use href="#'+it.icon+'"/></svg>'+
       '<span class="pal-text"><span class="pal-label">'+_highlightSnippet(it.label,it.mark||q.trim())+'</span>'+
       (it.sub?'<span class="pal-sub">'+_highlightSnippet(it.sub,it.mark||q.trim())+'</span>':'')+'</span>'+
       // The project a chat is in, which may be what was looked for.
-      (it.keys?keyCaps(it.keys):it.hint?'<span class="pal-hint">'+(it.id&&it.words?_highlightSnippet(it.words,it.mark||q.trim())+' \u00b7 ':'')+esc(it.hint)+'</span>':'')+'</button>';
+      (it.keys?keyCaps(it.keys):hint?'<span class="pal-hint">'+(it.id&&it.words?_highlightSnippet(it.words,it.mark||q.trim())+' \u00b7 ':'')+esc(hint)+'</span>':'')+'</button>';
   });
   list.innerHTML=html+lost;
   $('#paletteInput').setAttribute('aria-activedescendant','pal-'+pal.at);
