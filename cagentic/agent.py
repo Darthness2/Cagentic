@@ -17,6 +17,7 @@ from . import ui
 from .engine import STOPPED, Message, QueryEngine
 from .ollama_client import OllamaClient
 from .state import AppState
+from .steps import HELPER_DID
 from .tools import ToolContext, ask_at_the_terminal, last_truncated, was_cut
 
 
@@ -83,7 +84,8 @@ class Agent:
             def _watch(state, key, val):
                 if key == "tools_enabled" and val is False:
                     try:
-                        on_tools_disabled(self)
+                        # A chat in the app has a state and a model of its own.
+                        on_tools_disabled(state.active_model_spec or self.model)
                     except Exception:
                         pass
 
@@ -302,6 +304,7 @@ _NOT_RUN = re.compile(
 _WHY_NOT_RUN = (
     (r"denied by the user, who said never|permission cache: never", "you said never for this tool"),
     (r".*nobody answered", "nobody answered in time"),
+    (r".*nobody can be asked", "nobody could be asked for a yes"),
     (r"plan mode", "plan mode is on"),
     (r"dry run", "dry run is on"),
     (r".*not in an enabled tool group", "this tool is turned off"),
@@ -368,9 +371,12 @@ def _show_printed(lines: list[str], ctrl_o: bool) -> None:
 
 def _outcome(result: str) -> str:
     """What came of a call, for the end of its row: "203 lines", "+4 -1", the reason it failed."""
-    first, _, rest = result.partition("\n")
+    result = result.partition(HELPER_DID)[0]  # Ctrl-O shows that, too
+    first, _, rest = result.removeprefix("OK: the helper's answer:\n").partition("\n")
     failed = first.startswith("ERROR:")
-    first = re.sub(r"^(?:ERROR|OK):\s*", "", first).strip()
+    first = re.sub(
+        r"^(?:ERROR:(?: the helper ended without an answer:)?|OK:)\s*", "", first
+    ).strip()
     if size := re.fullmatch(r"(?:.+ {2})?\(([^()]+)\)(?: {2}(.+))?", first):
         return ui.single_line(size[1] + (f", {size[2]}" if size[2] else ""))
     if change := re.match(r"\S+ .* (\+\d+) (-\d+)(?: |$)", first):
@@ -442,7 +448,9 @@ def _render_result(call: dict, result: str, first_line: str, ok: bool, rs: _Rend
         # second of two files that were read, so nobody saw what else had been kept.
         ui.tool_result(re.sub(r"^OK: | \[\w+\]", "", first_line) + "  (/memory undo)")
         return
-    if why := "" if ok else _not_run(first_line):
+    # A job in the background that was stopped, by the person or with Cagentic, did run.
+    stopped = str(call.get("outcome") or "") if call.get("job") and call["went"] == "unrun" else ""
+    if why := "" if ok else stopped or _not_run(first_line):
         _print_tool_line(
             "×", call.get("ask") or _tool_heading(name, labels, 1), about, why, ui.MUTED
         )
@@ -484,7 +492,11 @@ def _render_result(call: dict, result: str, first_line: str, ok: bool, rs: _Rend
         _print_tool_line("✓", many, ", ".join(named), "", ui.OK)
         return
     rs.run = _ToolRun(name, [about])
-    outcome = _outcome(result)
+    # What starts something in the background answers the model alone, with a number to ask by.
+    beside = name.endswith("_async")
+    outcome = str(call.get("outcome") or "") if beside else _outcome(result)
+    if name in ("agent_call", "helper_report") and call.get("outcome"):  # "1 step not done"
+        outcome = f"{call['outcome']} · {outcome}"
     if was_cut(result) and rs.prompt_follows:
         outcome = "Ctrl-O shows all of it" + (f" · {outcome}" if outcome else "")
     _print_tool_line("✓", heading, about, outcome, ui.OK)

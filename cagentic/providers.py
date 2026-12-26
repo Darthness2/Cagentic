@@ -647,6 +647,7 @@ def check_cloud(cfg: dict, provider: str) -> Cloud:
             _MODEL_CACHE = {name: rows for name, rows in _MODEL_CACHE.items() if name != provider}
     client = build_client(cfg, provider)
     mark = _cloud_mark(cfg, provider)
+    _LOOKED_AT[provider] = time.monotonic()  # whoever asked, `look_again` needn't right after
     found = _ask_cloud(client, provider, mark[2])
     known = _CLOUDS.get(mark) or Cloud()
     if found.status in ("works", "listed") and known.status == "no_credit":

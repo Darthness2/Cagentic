@@ -11,6 +11,7 @@ Skipped unless Playwright is installed, like test_browser_smoke.py.
 from __future__ import annotations
 
 import os
+import re
 import time
 
 import pytest
@@ -22,6 +23,7 @@ from cagentic import memory, skills  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 from cagentic.ollama_client import OllamaError  # noqa: E402
+from cagentic.openai_client import OpenAIError  # noqa: E402
 
 PORT = 18982
 
@@ -287,6 +289,20 @@ def test_a_chat_opened_again_looks_as_it_did(page, case) -> None:
     assert reloaded(page) == live
 
 
+@pytest.mark.parametrize("case", CASES)
+def test_a_reply_looks_the_same_to_a_window_that_came_halfway(app, page, case) -> None:
+    app[1].pace = 0.03
+    say(page, case)
+    for _ in range(3):
+        time.sleep(0.1)
+        page.reload()
+        page.wait_for_selector(".msg-row.user")
+    app[1].pace = 0.0
+    finish(page)
+    joined = page.evaluate(DUMP)
+    assert reloaded(page) == joined
+
+
 def test_every_call_of_one_message_gets_its_own_result(page) -> None:
     say(page, "together")
     finish(page)
@@ -337,6 +353,33 @@ def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> No
     assert page.evaluate(
         "document.querySelector('.assistant-content > .note-row.ending').nextElementSibling.className"
     ).startswith("msg-actions")
+
+
+def test_a_pause_of_a_cloud_service_counts_down_and_leaves_nothing(app, page) -> None:
+    """A limit per minute ended the reply. It is waited out now, and a long job has many of them:
+    as notes they would be all there is to see."""
+    limit = OpenAIError(
+        "OpenAI is limiting how much you can send right now. Wait 4 seconds, then send your "
+        "message again."
+    )
+    limit.wait, limit.busy = 4, True
+    ask, limits = app[1].chat_stream_assembled, [limit]
+
+    def limited(model=None, messages=(), **k):
+        if messages[-1]["role"] == "tool" and limits:
+            raise limits.pop()
+        yield from ask(model, messages, **k)
+
+    app[1].chat_stream_assembled = limited
+    say(page, "steps")
+    until(lambda: "Trying again" in page.inner_text(".j-thread"))
+    assert re.fullmatch(r"in [1-4]s", page.inner_text(".thinking-timer"))
+    why = page.inner_text(".thinking-hint")
+    assert why == "OpenAI is limiting how much you can send right now."
+    finish(page)
+    live = page.evaluate(DUMP)
+    assert "limiting" not in live and "They say one and two." in live
+    assert reloaded(page) == live
 
 
 @pytest.mark.parametrize("case", ["approve", "alias"])

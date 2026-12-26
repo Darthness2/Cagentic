@@ -659,12 +659,15 @@ class Spinner:
         label: str = "thinking",
         color_c: str = DUSK,
         escalations: list[tuple[float, str]] | None = None,
+        shown: bool = True,
     ) -> None:
         """`escalations` is an optional list of (after_seconds, label) pairs
         applied as time passes — used by the engine to tell the user WHY
         the agent has been thinking for a while (large prompt, model loading,
-        etc.) instead of just sitting on the original label."""
+        etc.) instead of just sitting on the original label. `shown` is False for
+        work that nobody sits watching: the line is not its to write in."""
         self.label = label
+        self.shown = shown
         self.color_c = color_c
         # Sort ascending so the loop just picks the highest matching tier.
         self.escalations = sorted(escalations or [], key=lambda x: x[0])
@@ -686,7 +689,7 @@ class Spinner:
         return label
 
     def start(self) -> None:
-        if not motion_enabled() or self._thread is not None or not self._frames:
+        if not self.shown or not motion_enabled() or self._thread is not None or not self._frames:
             return
         self._stop.clear()
         self._t0 = time.monotonic()
@@ -967,6 +970,7 @@ _HERE: list[tuple[str, str]] = [
     ("ower the context length" + _TUNING, "ower the context length (/set ollama.num_ctx 16384)"),
     ("Unload other models(?=,)", "Unload other models (/unload)"),
     ("Turn thinking off(?=, or raise)", "Turn thinking off (/set ollama.think false)"),
+    ("Turn thinking off" + _TUNING, "Turn thinking off (/set ollama.think false)"),
     ("raise the context length," + _TUNING, "raise the context length (/set ollama.num_ctx 65536)"),
     ("Set “Longest reply”" + _TUNING, "Set one: /set ollama.num_predict 4096"),
     ("raise the longest reply," + _TUNING, "raise the longest reply (/set ollama.num_predict -1)"),
@@ -975,7 +979,7 @@ _HERE: list[tuple[str, str]] = [
     ("(?<=Anthropic refused the API key. )Check it" + _MODELS, "Put it in again: /login anthropic"),
     ("Check it" + _MODELS, "Put it in again: /login openai"),
     (
-        "(OpenAI-style service.*|that runs there, .*)" + _MODELS,
+        "(OpenAI-style service.*|that runs there, .*|address that can be asked.*)" + _MODELS,
         r"\1: /set providers.openai.base_url",
     ),
     ("the address" + _MODELS, "the address: /host"),
@@ -988,6 +992,10 @@ _HERE: list[tuple[str, str]] = [
     ("Open its page under Models and pick a size from the list", "Try another size of it"),
     ("Another Cagentic, such as one in a terminal,", "The app, or another terminal,"),
     ("Delete it under Installed", "The app deletes it, under Models"),
+    (
+        "Settings > Tools > MCP servers has its switch",
+        'To use it, take "enabled": false or "disabled": true out of the file that /config names',
+    ),
 ]
 
 

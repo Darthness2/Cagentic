@@ -683,7 +683,7 @@ function setEmptyMode(empty){
   if(starter) starter.classList.toggle('hidden',!empty);
   if(!empty&&list) list.innerHTML='';
 }
-function clearLog(){ log.innerHTML=''; _stick=true; _asked=_glide.to=null; setEmptyMode(false); }
+function clearLog(){ log.innerHTML=''; _stick=true; _asked=_glide.to=null; beside.told.clear(); setEmptyMode(false); }
 // How full the model's context window is: a small ring under the composer that opens a
 // breakdown. It stays for as long as the chat is open. It used to exist only while a reply
 // streamed, then turned into two unlabelled numbers and vanished, so the one moment you
@@ -750,7 +750,7 @@ async function refreshContextMeter(){
   if(!state.settings.model||!getThread().querySelector('.msg-row')){ hideContextMeter(); return; }
   const seq=++_ctxSeq;
   let d;
-  try{ d=await api('/api/context'); }catch(e){ return; }
+  try{ d=await api(forChat('/api/context')); }catch(e){ return; }
   if(seq===_ctxSeq&&d.id===state.currentId) showContextMeter(d);
 }
 function closeContextPanel(restoreFocus=false){
@@ -907,6 +907,10 @@ function rowThinkBox(row){
   }
   return box;
 }
+// When the event being drawn happened. A reply that is joined halfway arrives all at once, and its
+// model thought for as long as it did all the same.
+let _eventAt=0;
+function clock(){ return _eventAt||Date.now(); }
 function fmtSeconds(ms){
   const s=Math.max(1,Math.round(ms/1000));
   return s<60?s+'s':Math.floor(s/60)+'m'+(s%60?' '+(s%60)+'s':'');
@@ -940,10 +944,10 @@ function liveThinking(d){
     // What this step had shown as its answer was still the model thinking, and so was the
     // time it took.
     dropLiveBody();
-    if(box._ended) box._ms+=Date.now()-box._ended;
+    if(box._ended) box._ms+=clock()-box._ended;
   }
   if(d.delta&&!box._from){
-    box._from=Date.now(); live.thinkBox=box;
+    box._from=clock(); live.thinkBox=box;
     // Below it there may be steps and text by now. Then the line at the end says that it thinks.
     if(!partsBelow(box)){ box.classList.add('live'); clearThinking(); }
     else showStatus('thinking');
@@ -953,7 +957,7 @@ function liveThinking(d){
 function partsBelow(box){ return [...box.parentElement.children].slice([...box.parentElement.children].indexOf(box)+1).some(el=>!el.matches('.thinking-row,.msg-actions')); }
 function finishThinking(){
   const box=live.thinkBox; live.thinkBox=null; if(!box||!box._from) return;
-  box._ended=Date.now(); box._ms+=Math.max(1,box._ended-box._from); box._from=0;
+  box._ended=clock(); box._ms+=Math.max(1,box._ended-box._from); box._from=0;
   box._text.data=box._text.data.trimEnd();
   box.classList.remove('live'); labelThinkBox(box);
 }
@@ -1813,10 +1817,10 @@ function firstPull(){
 function syncModelNeed(){
   input.placeholder=state.settings.model?'Ask Cagentic\u2026':!mb.pulls.some(p=>p.state==='running')?'Choose a model first':_queue.length?'Write another message\u2026':'Write your first message\u2026';
 }
-// What was written before there was a model goes out now that there is one.
+// The next of the waiting messages: the reply it waited for is done, or there is a model now.
 function sendWaiting(){
-  if(!state.settings.model||state.busy||!_queue.length) return;
-  const q=unqueue(false); if(q) send(q.message,q.presentation);
+  if(!state.settings.model||!state.bootReady||state.busy||!_queue.length) return;
+  const q=unqueue(false); send(q.message,{...q.presentation,waited:true,reply:q.id});
 }
 
 // ---- RENDERING --------------------------------------------------------------
@@ -1833,10 +1837,6 @@ const _ICO={
 const REPLY_ACTIONS_HTML=
   '<button class="msg-act-btn" type="button" data-act="copy" title="Copy reply" aria-label="Copy reply">'+_ICO.copy+'<span>Copy</span></button>'+
   '<button class="msg-act-btn" type="button" data-act="regen" title="Regenerate this reply" aria-label="Regenerate this reply">'+_ICO.redo+'<span>Regenerate</span></button>';
-// Beside Regenerate, while there is another version to go back to (see offerOtherVersion).
-const OTHER_VERSION_HTML=
-  '<button class="msg-act-btn" type="button" data-act="swap" title="Show the other version" aria-label="Show the other version">'+
-  '<svg class="ico sm" aria-hidden="true"><use href="#i-back"/></svg><span>Other version</span></button>';
 function _wireCopy(btn, getText, getHTML=()=>''){
   btn.onclick=()=>{
     const label=btn.querySelector('span'), icon=btn.querySelector('use');
@@ -1852,6 +1852,7 @@ function wireMsgActions(row, idx, rawText, displayText){
   // The words, not the bubble: that ended in the names of the files, stuck to the last word.
   _wireCopy(row.querySelector('[data-act="copy"]'), ()=>row._displayMessage||'');
   row.querySelector('[data-act="edit"]').onclick=()=>editMsg(idx,row,displayText??rawText);
+  drawVersions(row);
 }
 // Edit and Regenerate of an earlier message wait for the reply that is running.
 function waitForReply(){
@@ -1863,12 +1864,11 @@ async function askAgain(note){
   if(state.busy) await abortGeneration({announce:false});
   regenerate(note.closest('.msg-row')||note);
 }
-// Everything after the message goes with its old answer, and nothing brings it back. With later
-// messages there, say so first.
-function confirmRewind(row,opts,go){
+// What was sent after the message goes out of sight with its old answer. A window asked about that
+// first, while nothing brought it back. Now it only has to be said where it is.
+function sayWhereTheRestIs(row){
   const rows=[...getThread().querySelectorAll('.msg-row.user')], later=rows.length-1-rows.indexOf(row);
-  if(later<1){ go(); return; }
-  showConfirm((later===1?'The message you sent after it, and its reply,':'The '+later+' messages you sent after it, and their replies,')+' will be removed from this chat.',go,opts);
+  if(later>0) toast(later===1?'The message after it stays with the earlier version.':'The '+later+' messages after it stay with the earlier version.');
 }
 // Regenerate: find the user turn this reply answered and re-run it.
 function regenerate(replyRow){
@@ -1883,7 +1883,7 @@ function regenerate(replyRow){
   const rows=[...thread.querySelectorAll('.msg-row.user')];
   const idx=rows.indexOf(userRow);
   const text=userRow._rawMessage||userRow.querySelector('.bubble').textContent||'';
-  confirmRewind(userRow,{title:'Regenerate this reply?',ok:'Regenerate'},()=>streamEdit(idx,text));
+  sayWhereTheRestIs(userRow); streamEdit(idx,text);
 }
 // Edit and Regenerate name a message by the id the gateway gave it. Its place on the page is not
 // its place in the saved chat once a long chat has been trimmed here or condensed there: sending
@@ -2012,10 +2012,11 @@ function truncateAfter(row, includeSelf){
 // Draws the chat again from what is saved, where a failed reply says why it failed. `message` is
 // for what the chat doesn't know, such as a message that was never accepted.
 async function reconcileCurrent(message){
+  const shown=shownChat();
   try{
-    const b=await api('/api/bootstrap'); let current=requireCurrent(b);
+    const b=await api(forChat('/api/bootstrap',shown)), current=requireCurrent(b);
+    if(shown.chat!==state.currentId) return false;   // left meanwhile
     state.chats=b.chats||[]; state.projects=b.projects||[];
-    if(current.id!==state.currentId&&state.chats.some(c=>c.id===state.currentId)) current=requireCurrent(await api('/api/chats/load',{id:state.currentId}));
     clearViewport(); setCurrent(current); renderSessions(); setConnectionState('online');
     const last=(current.messages||[]).at(-1);
     if(message&&!(last&&last.ending&&last.ending.text===message)) addNote(message,true);
@@ -2026,68 +2027,104 @@ async function reconcileCurrent(message){
     return false;
   }
 }
-// Regenerate used to throw the old reply away, and the new one is not always better. What Edit or
-// Regenerate replaced stays with the saved chat until the next message is sent; pressing this
-// again switches back.
-function offerOtherVersion(row){
-  getThread().querySelectorAll('[data-act="swap"]').forEach(b=>b.remove());
-  const replies=row&&row._replaced?[...getThread().querySelectorAll('.msg-row.assistant .msg-actions.reply')]:[];
-  const regen=replies.length&&replies[replies.length-1].querySelector('[data-act="regen"]');
-  if(!regen) return;
-  regen.insertAdjacentHTML('afterend',OTHER_VERSION_HTML);
-  regen.nextElementSibling.onclick=async()=>{
-    if(waitForReply()) return;
-    try{ setCurrent(await api('/api/chat/swap',{id:row._id,...shownChat()})); getThread().querySelector('[data-act="swap"]')?.focus({preventScroll:true}); }
-    catch(e){ toast(e.status?e.message:'Couldn’t open the other version. Try again.',true); }
-  };
+// ‹ 2/3 ›: every version of a question, or of its reply, with all that came after it (versions.py).
+// Regenerate used to throw the old reply away, and the best of three is not always the last.
+// row._versions says for each of the two which one this is and where its arrows lead.
+function replyTo(row){
+  let last=null;
+  for(let el=row.nextElementSibling;el&&!el.matches('.msg-row.user');el=el.nextElementSibling) if(el.matches('.msg-row.assistant')) last=el;
+  return last;
+}
+function drawVersions(row){
+  if(!row.isConnected) return;
+  for(const [part,el,what] of [['question',row,'version of this message'],['reply',replyTo(row),'reply']]){
+    const acts=el&&el.querySelector('.msg-actions'), at=(row._versions||{})[part]; if(!acts) continue;
+    acts.querySelector('.versions')?.remove(); el.classList.toggle('versioned',!!at); if(!at) continue;
+    const arrow=(to,name)=>'<button class="msg-act-btn" type="button" title="'+name+' '+what+'" aria-label="'+name+' '+what+'"'+(to===null?' disabled':' data-to="'+to+'"')+'>'+
+      '<svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></button>';
+    const box=document.createElement('span'); box.className='versions';
+    box.innerHTML=arrow(at.back,'Earlier')+'<span>'+at.n+'/'+at.of+'</span>'+arrow(at.on,'Later');
+    box.onclick=e=>{ const b=e.target.closest('button'); if(b) showVersion(row,part,b); };
+    acts.insertBefore(box,acts.querySelector('.done-stats'));
+  }
+}
+async function showVersion(row,part,arrow){
+  if(waitForReply()) return;
+  const thread=getThread(), users='.msg-row.user', trimmed=(thread.querySelector('.thread-trimmed')||{})._rows||[];
+  const at=trimmed.filter(el=>el.matches(users)).length+[...thread.querySelectorAll(users)].indexOf(row);
+  const y=topOf(row)-log.scrollTop, back=!arrow.previousElementSibling;
+  try{ setCurrent(await api('/api/chat/version',{id:row._id,version:+arrow.dataset.to,...shownChat()})); }
+  catch(e){
+    // Refused because another window has changed the chat, or is writing in it.
+    if(e.status) await reconcileCurrent(e.message); else toast('Couldn’t open the other version. Try again.',true);
+    return;
+  }
+  // "The message after it stays with the earlier version" is no news once that is the one on show.
+  const said=$('#appToast.show:not(.err):not(.has-action)'); if(said) said.onclick();
+  // The question stays where it is, and what differs changes below it. From the end of a long reply
+  // the other one is shown from its beginning.
+  const now=getThread().querySelectorAll(users)[at]; if(!now) return;
+  _asked=now; fitRoom(); log.scrollTop=Math.min(topOf(now)-y,_askedTop);
+  _stick=gapBelow()<=END_SLACK; _lastTop=log.scrollTop; syncJump();
+  const next=[...((part==='question'?now:replyTo(now))||now).querySelectorAll('.versions button:enabled')]; if(!back) next.reverse();
+  if(next[0]) next[0].focus({preventScroll:true});
 }
 // Stopped or failed before a word was written, an edit is undone here as it is in the gateway.
 // Gives what is left to do once the turn is over, or null when the new reply stays.
 function undoEmptyEdit(){
   const undo=live.undoEdit, thread=getThread(), kids=[...thread.children]; live.undoEdit=null;
-  if(!undo||kids.slice(kids.indexOf(live.userRow)+1).some(el=>el.querySelector('.tool-row')||[...el.querySelectorAll('.msg-body')].some(b=>b.textContent.trim()))) return null;
+  if(!undo||kids.slice(kids.indexOf(live.userRow)+1).some(hasAnswer)) return null;
   return undo();
 }
+const hasAnswer=el=>!!el.querySelector('.tool-row')||[...el.querySelectorAll('.msg-body')].some(b=>b.textContent.trim());
 // Resolves to false when the gateway refused and nothing was changed. `edit` is the editor the new
 // text came from: `cancel` puts the old text back, `reopen` offers the new one again.
 async function streamEdit(idx,text,edit){
-  const target=[...getThread().querySelectorAll('.msg-row.user')][idx];
-  resetLive(); live.userRow=target;
-  showThinking(); setBusy(true); compactOrb(true); input.focus({preventScroll:true});
-  _abortCtrl=new AbortController();
+  const target=[...getThread().querySelectorAll('.msg-row.user')][idx], shown=shownChat();
+  const ctrl=beginReply(target), mine=live; input.focus({preventScroll:true});
   try{
-    if(target&&!target._id) adoptIds(requireCurrent(await api('/api/bootstrap')));
-    const response=await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:(target&&target._id)||'',index:idx,message:text,...shownChat()}),signal:_abortCtrl.signal});
-    if(!response.ok||!response.body){   // refused, so the chat is as it was
-      const why=String((await response.json().catch(()=>({}))).error||'');
-      clearThinking(); finishTurn(false,false); if(response.status!==403) addNote(why||'This message can\u2019t be sent again.',true); return false;
+    if(target&&!target._id) adoptIds(requireCurrent(await api(forChat('/api/bootstrap',shown))));
+    const chosen=await choiceTaken(), response=chosen&&await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:(target&&target._id)||'',index:idx,message:text,reply:mine.id,...shown}),signal:ctrl.signal});
+    mine.sending=false;
+    const taken=chosen&&response.ok&&response.body, why=taken||!chosen?'':String((await response.json().catch(()=>({}))).error||'')||'This message can\u2019t be sent again.';
+    if(live!==mine){   // stopped, or the chat was left, while it was on its way
+      if(taken) ctrl.abort(); else if(edit) await notSent(shown,text,{},why);
+      return;
+    }
+    if(!taken){   // refused, so the chat is as it was, or as another window has left it (409)
+      clearThinking(); finishTurn(false,false);
+      if(chosen&&response.status===409) await reconcileCurrent(why); else if(chosen&&response.status!==403) addNote(why,true);
+      return false;
     }
     if(target){
       // The indicator was appended after the turn being regenerated, so the
       // history truncation removes it along with the stale reply. Reattach the
       // same live node (and its running timer) before consuming the new stream.
-      const thinking=live.thinking, was={id:target._id,replaced:target._replaced}, gone=truncateAfter(target,false).filter(el=>el!==thinking);
+      const thinking=live.thinking, was=target._id, gone=truncateAfter(target,false).filter(el=>el!==thinking);
       if(thinking&&!thinking.isConnected) getThread().appendChild(thinking);
       showAsked(target);
       live.undoEdit=()=>{
         truncateAfter(target,false); getThread().append(...gone); _userMsgIdx=getThread().querySelectorAll('.msg-row.user').length;
-        target._id=was.id; target._replaced=was.replaced; if(edit) edit.cancel();
-        return edit?edit.reopen:()=>{};
+        target._id=was; if(edit) edit.cancel();
+        return {reopen:edit?edit.reopen:()=>{},answer:gone.some(hasAnswer),ending:gone.at(-1)?.ending?gone.at(-1):null};
       };
     }
-    setConnectionState('online');
-    const outcome=await readSSE(response,handle);
+    setConnectionState('online'); live.began=Date.now();
+    const outcome=await followReply(response,ctrl);
+    if(live!==mine) return;
     clearThinking();
-    const undone=outcome.hadError?undoEmptyEdit():null;
-    if(state.busy) finishTurn(!outcome.hadError,!undone&&!outcome.refused);
-    if(undone){ addNote('There is no new reply, so the old one is back. '+(outcome.errorText||''),true); undone(); return; }
+    const undone=outcome.ok?null:undoEmptyEdit();
+    if(state.busy) finishTurn(outcome.ok,!undone&&!outcome.refused);
+    if(undone){
+      // Where the old one had failed too, one line says why, the newest, with what to do about it.
+      if(undone.ending&&outcome.errorText){ undone.ending.remove(); addEnding({how:'failed',text:outcome.errorText,code:outcome.code}); }
+      else addNote('There is no new reply, so the old one is back. '+outcome.errorText,true);
+      undone.reopen(); return;
+    }
     if(outcome.refused) await reconcileCurrent(outcome.errorText);
-    else if(target){ target._replaced=true; offerOtherVersion(target); }
   }catch(e){
-    if(e&&e.name==='AbortError') return;
-    setConnectionState('offline'); clearThinking();
-    if(state.busy) finishTurn(false,false);
-    await reconcileCurrent('The connection to Cagentic was cut, so the reply ended early.');
+    if(live!==mine&&mine.sending&&edit) await notSent(shown,text,{},e.message||'');
+    else await replyLost(ctrl,mine);
   }
 }
 
@@ -2099,7 +2136,7 @@ async function editMsg(idx,row,origText){
   const bubble=row.querySelector('.bubble');
   const actions=row.querySelector('.msg-actions');
   const originalBubble=bubble.innerHTML;
-  const originalRaw=row._rawMessage||origText;
+  const originalRaw=row._rawMessage||origText, originalVersions=row._versions;
   const originalAttachments=[...(row._attachments||_splitUserPayload(originalRaw).attachments)];
   let files=originalAttachments;
   const ta=document.createElement('textarea'); ta.className='edit-area'; ta.value=origText;
@@ -2116,13 +2153,13 @@ async function editMsg(idx,row,origText){
     '<button class="msg-act-btn edit-save" type="button" title="Send ('+sendKey()+')"><span>Send</span></button>';
   const save=()=>{
     if(!ta.value.trim()&&!files.length){cancel();return;}
-    if(!waitForReply()) confirmRewind(row,{title:'Send the edited message?',ok:'Send'},resend);
+    if(!waitForReply()){ sayWhereTheRestIs(row); resend(); }
   };
   const resend=async()=>{
     const newText=ta.value.trim();
     row.classList.remove('editing');
     const newRaw=withMentions(newText,files.filter(a=>a.path));
-    row._rawMessage=newRaw; row._displayMessage=newText; row._attachments=files;
+    row._rawMessage=newRaw; row._displayMessage=newText; row._attachments=files; row._versions=null;
     bubble.innerHTML=(newText?'<div class="user-message-text">'+esc(newText)+'</div>':'')+_userAttachmentsHTML(files);
     actions.innerHTML=MSG_ACTIONS_HTML; wireMsgActions(row,idx,newRaw,newText); showPictures(row);
     const reopen=()=>{
@@ -2135,7 +2172,7 @@ async function editMsg(idx,row,origText){
   const cancel=()=>{
     row.classList.remove('editing');
     bubble.innerHTML=originalBubble;
-    row._rawMessage=originalRaw; row._displayMessage=origText; row._attachments=originalAttachments;
+    row._rawMessage=originalRaw; row._displayMessage=origText; row._attachments=originalAttachments; row._versions=originalVersions;
     actions.innerHTML=MSG_ACTIONS_HTML;
     wireMsgActions(row,idx,originalRaw,origText);
     actions.querySelector('[data-act="edit"]').focus();
@@ -2262,7 +2299,7 @@ function addToolRow(t){
     (t.summary?'<span class="tsum'+(/command|files$/.test((t.did||[])[0])?' code':'')+'" title="'+esc(t.summary)+'">'+esc(aboutStep(t))+'</span>':'')+
     '<span class="tres"></span></div>';
   activity.querySelector('.tool-list').appendChild(row);
-  live.toolRows.set(t.id||row,row);
+  live.toolRows.set(t.id||row,row); if(t.job) beside.told.add(t.job);
   syncToolActivity(activity); scrollDown(); return row;
 }
 // Results arrive with the id of their call. The page used to keep only the last row it had
@@ -2399,7 +2436,7 @@ function closeReply(row){
   row.querySelector('.msg-actions.reply').before(box);
 }
 async function showFile(path,how){
-  try{ const r=await api('/api/files/show',{path,how}); if(r.error) toast(r.error,true); }
+  try{ const r=await api('/api/files/show',{path,how,...shownChat()}); if(r.error) toast(r.error,true); }
   catch(err){ toast(err.message,true); }
 }
 // One app-wide toast for things that are about the app, not about the reply:
@@ -2439,7 +2476,7 @@ function placeToast(t){
   const dialog=_visibleDialog(), over=(dialog&&dialog.querySelector('.modal-card')||$('#mainContent')).getBoundingClientRect();
   const bar=dialog?dialog.querySelector('.st-head,.mb-head,.modal-head'):$('.hud-header');
   const line=(bar&&bar.offsetHeight?bar:$('.hud-header')).getBoundingClientRect(), half=t.offsetWidth/2+8;
-  // What stands beside it may still grow: how many models are installed comes a moment later.
+  // Enough air that the number on the Installed tab, which comes a moment later, doesn't move it.
   const room=half+16;
   let from=0, to=window.innerWidth, middle=(over.left+over.right)/2, top=line.bottom+8;
   if(bar){
@@ -2734,11 +2771,19 @@ function showPermission(d){
   if(d.network) fact('It asks for the internet.',true);
   if(d.note) fact(d.note,true);
   const btns=document.createElement('div'); btns.className='perm-btns';
-  const answer=(a,covers,rule)=>{
-    if(box.classList.contains('decided')||tooSoon(box)) return;
+  const decide=a=>{
     box.classList.add('decided'); asking(box,false);
     // A plan is what the next minutes are about, so it stays. Everything else is told by its step.
     if(d.plan) box.replaceWith(planCard(d.plan,a==='yes')); else box.remove();
+  };
+  box._prompt=d.id;
+  box._answered=a=>{
+    const focused=box.contains(document.activeElement); decide(a);
+    if(focused&&!_visibleDialog()) input.focus({preventScroll:true});
+  };
+  const answer=(a,covers,rule)=>{
+    if(box.classList.contains('decided')||tooSoon(box)) return;
+    decide(a);
     // The buttons that had focus are gone; go back to the composer, not <body>.
     if(!_visibleDialog()) input.focus({preventScroll:true});
     postAnswer('/api/permission',rule?{answer:a,id:d.id,rule}:{answer:a,id:d.id})
@@ -2812,6 +2857,7 @@ function showQuestion(d,saved){
     if(focused&&!_visibleDialog()) input.focus({preventScroll:true});
   };
   if(saved){ addPart(box); settle(d.answer||'Not answered'); return; }
+  box._prompt=d.id; box._answered=a=>{ settle(a||'Not answered'); asking(box,false); };
   box.innerHTML=question;
   const send=text=>{
     if(box.classList.contains('decided')||tooSoon(box)) return;
@@ -2855,40 +2901,123 @@ function showQuestion(d,saved){
   offerCursor(box);
 }
 
-// ---- SSE STREAM READER (shared) -------------------------------------------
+// ---- THE REPLY BEING WRITTEN --------------------------------------------------
+// It is the gateway's, and goes on without this page. The page reads its events: from the first one
+// after a reload or in another window, and from where it was when the connection broke.
 async function readSSE(response, onEvent){
-  if(!response||!response.body) throw new Error('Response stream is unavailable.');
-  const reader=response.body.getReader(), dec=new TextDecoder(); let buf='', ended=false, hadError=false, errorText='', refused=false;
+  const reader=response.body.getReader(), dec=new TextDecoder(); let buf='';
   while(true){
-    let chunk;
-    try{chunk=await reader.read();}catch(e){
-      if(e&&e.name==='AbortError') throw e;
-      throw new Error('Response stream interrupted.');
-    }
-    if(chunk.done){ buf+=dec.decode(); break; }
+    const chunk=await reader.read();
+    if(chunk.done) throw new Error('The connection was cut.');
     buf+=dec.decode(chunk.value,{stream:true}); let i;
     while((i=buf.indexOf('\n\n'))>=0){ const line=buf.slice(0,i); buf=buf.slice(i+2);
       if(line.startsWith('data: ')){
-        let event; try{event=JSON.parse(line.slice(6));}catch(e){throw new Error('The gateway sent an invalid stream event.');}
-        // `refused`: the turn never began, so the saved chat doesn't have this message.
-        if(event.kind==='error'){ hadError=true; errorText=String((event.data&&event.data.text)||''); refused=!!(event.data&&event.data.refused); }
+        const event=JSON.parse(line.slice(6));
         onEvent(event);
         /* "end" is the turn's last word. Waiting for the socket to close as well
            kept Stop showing, and the next message queued, for as long as the
            gateway had anything left to do after the reply (it used to write a new
            chat's title there: minutes on a large local model). */
-        if(event.kind==='end'){ ended=true; try{ reader.cancel(); }catch(e){} break; }
+        if(event.kind==='end'){ reader.cancel().catch(()=>{}); return; }
       }
     }
-    if(ended) break;
   }
-  if(!ended) throw new Error('Response stream ended before completion.');
-  return {hadError,errorText,refused};
+}
+// The name of a reply is made here, so that a Stop can say which one it means, also when it gets to
+// the gateway before the message does.
+const newReplyId=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,12);
+// The page gets ready to draw the reply to the message in *row*: a new one, or *joined*, one that
+// was already being written when this chat was opened.
+function beginReply(row, joined, name){
+  resetLive(); live.userRow=row; live.chat=state.currentId; live.sending=!joined;
+  live.id=joined?joined.id:name||newReplyId(); live.old=joined?joined.events:0;
+  live.began=Date.now()-(joined?joined.age:0);
+  _eventAt=live.began; showThinking(); _eventAt=0;
+  setBusy(true); compactOrb(true);
+  return _abortCtrl=new AbortController();
+}
+// Leaving a chat ends nothing but the reading of its reply, which goes on and is joined when the chat
+// is opened again. It used to be stopped, and the chat that was opened had to wait for that.
+function leaveReply(){
+  if(!state.busy) return;
+  _waitsKnown[openCard()?'add':'delete'](state.currentId);
+  hangUp(); _abortCtrl=null; clearThinking(); setBusy(false); resetLive();
+  _chatLeft=true; watchChats();
+}
+// Not while the message is on its way: hanging up could be faster than the message.
+function hangUp(){ if(_abortCtrl&&!live.sending) _abortCtrl.abort(); }
+function takeEvent(ev){
+  // What was there before this page was is put together at once, as a saved chat is.
+  const old=ev.n<=live.old;
+  live.seen=ev.n||live.seen;
+  _drawing=old; _eventAt=Math.min(Date.now(),live.began+(ev.at||0));   // `began` is a moment late, by what the answer took to get here
+  // One event that can't be drawn must not cost the rest of the reply.
+  try{ handle(ev); }catch(e){ console.error('Part of the reply could not be drawn:',e); }
+  _drawing=false; _eventAt=0;
+  if(old&&ev.n===live.old) scrollDown();
+}
+// Draws the reply until it is over, and tells how it went. Without a *response* it asks for one.
+async function followReply(response, ctrl){
+  const mine=live, out={ok:true,errorText:'',refused:false,undone:false};
+  for(let tries=0;;){
+    try{
+      if(!response) response=await fetch('/api/chat/events?chat='+encodeURIComponent(mine.chat)+'&reply='+encodeURIComponent(mine.id)+'&after='+mine.seen,{signal:ctrl.signal});
+      if(!response.ok) throw new Error('This reply is no longer being written.');
+      await readSSE(response,ev=>{
+        if(live!==mine) return;
+        const d=ev.data||{}; tries=0;
+        // `refused`: the turn never began, so the saved chat doesn't have this message.
+        if(ev.kind==='error'){ out.ok=false; out.errorText=String(d.text||''); out.code=d.code; out.refused=!!d.refused; }
+        if(ev.kind==='end'){ out.undone=!!d.undone; if(d.undone||d.ending) out.ok=false; }
+        takeEvent(ev);
+      });
+      return out;
+    }catch(e){
+      const gone=response&&!response.ok; response=null;
+      if(ctrl.signal.aborted||gone||++tries>5) throw e;
+      await new Promise(go=>setTimeout(go,tries*200));
+    }
+  }
+}
+async function joinReply(reply){
+  const row=[...getThread().querySelectorAll('.msg-row.user')].pop(), ctrl=beginReply(row,reply), mine=live;
+  try{
+    const out=await followReply(null,ctrl);
+    if(live!==mine) return;
+    clearThinking();
+    if(state.busy) finishTurn(out.ok,!out.undone);
+    if(out.undone||out.refused) await reconcileCurrent();
+  }catch(e){ await replyLost(ctrl,mine); }
+}
+// The connection broke and there was no way back to the reply. The chat is drawn as it is saved, and
+// if the reply is still being written after all, that joins it.
+async function replyLost(ctrl,mine){
+  if(ctrl.signal.aborted||live!==mine) return;   // Stop and leaving the chat tidy up themselves
+  setConnectionState('offline'); settleLiveBody(); clearThinking(); settleStaleTurnUI();
+  setBusy(false); resetLive(); _abortCtrl=null;
+  if(await reconcileCurrent()&&!state.busy) unqueue(true);
+}
+// A message that the gateway didn't take goes back into the box it came from, also when another chat
+// has been opened since. *shown* is what the window showed when it was sent (see shownChat).
+function giveBack(shown,text,presentation){
+  const key=shown.empty?'new':shown.chat;
+  if(key===_draftKey){ restoreComposerDraft(text,presentation); return; }
+  const said=presentation.displayText!==undefined?presentation.displayText:_splitUserPayload(text).text;
+  addToDraft(key,{text:said,files:(presentation.attachments||[]).filter(a=>a.path)});
+}
+// The same, said where the person is by now.
+async function notSent(shown,text,presentation,why){
+  if(shown.chat===state.currentId) await reconcileCurrent();
+  giveBack(shown,text,presentation);
+  const c=state.chats.find(c=>c.id===shown.chat);
+  toast('Couldn’t send your message'+(c&&shown.chat!==state.currentId?' in \u201c'+plainTitle(c.title)+'\u201d':'')+'. '+(why?why+' ':'')+'It is back in its box.',true);
 }
 
 // ---- LIVE TURN --------------------------------------------------------------
-// The reply being drawn. `toolRows` holds its rows by call id; `planned` is set once the plan is final.
-const newLive=()=>({row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,turnStart:null,tokensIn:0,tokensOut:0});
+// The reply being drawn. `toolRows` holds its rows by call id; `planned` is set once the plan is
+// final; `seen` counts its events, and the first `old` of them were there before this page was.
+// `sending`: the message is on its way, and the gateway hasn't said yet that it has it.
+const newLive=()=>({chat:'',id:'',sending:false,stopping:false,began:0,old:0,seen:0,row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,tokensIn:0,tokensOut:0});
 let live=newLive();
 let _liveRenderFrame=0;
 let _liveLastPaint=0;
@@ -3022,7 +3151,7 @@ function showAnswer(text){
 // model only once it is in memory, so "not listed yet" is loading and "listed, but silent" is
 // reading. Each label is something that is really going on (see `showThinking`'s old verbs:
 // "hello" was answered with "Reviewing…").
-const wait={phase:'',spec:'',since:0,timer:0,again:false,told:false,waitsFor:'',size:0};
+const wait={phase:'',spec:'',since:0,timer:0,again:false,told:false,waitsFor:'',size:0,chat:null,why:'',until:0};
 const LOAD_TIMES_KEY='cagentic_load_times';
 function loadTimes(){ try{ return JSON.parse(localStorage.getItem(LOAD_TIMES_KEY))||{}; }catch(e){ return {}; } }
 function noteLoadTime(spec,seconds){
@@ -3048,11 +3177,16 @@ function waitLabel(){
     ||'Loading '+modelTitle(wait.spec)+' into memory'+(wait.size?' ('+fmtSize(wait.size)+')':'');
   if(wait.phase==='reading'&&!wait.again) return 'Reading your message';
   if(wait.phase==='tool') return toolNow()?._tool.doing||'Working';
+  // The other chat's name as the list has it: it can get one meanwhile.
+  if(wait.phase==='line') return 'Waiting for the reply in \u201c'+plainTitle((state.chats.find(c=>c.id===wait.chat.id)||wait.chat).title)+'\u201d';
+  if(wait.phase==='pause') return 'Trying again';
   return 'Thinking';
 }
 function toolNow(){ return [...live.toolRows.values()].find(row=>row.classList.contains('pending')&&!row._asking); }
 function waitHint(seconds){
   if(wait.phase==='loading'&&wait.waitsFor==='silent') return 'It is open but doesn’t react. If it stays like this, quit Ollama and start it again.';
+  if(wait.phase==='line'&&seconds>=4) return 'Models on this computer answer one chat after the other.';
+  if(wait.phase==='pause') return wait.why;
   if(wait.phase==='loading'&&seconds>=4) return firstLoad(wait.spec)?'The first time takes a few minutes.'
     :seconds>=60&&!usualLoadTime(wait.spec)?'Large models can take a few minutes.':'The next messages won’t wait for this.';
   if(wait.phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
@@ -3061,6 +3195,8 @@ function waitHint(seconds){
 }
 function paintWait(){
   const row=live.thinking; if(!row) return;
+  const left=wait.phase==='pause'?Math.ceil((wait.until-Date.now())/1000):0;
+  if(wait.phase==='pause'&&left<1) return setWaitPhase('thinking');
   const loads=wait.phase==='loading', seconds=(Date.now()-(loads&&loadSince(wait.spec)||wait.since))/1000, usual=loads?usualLoadTime(wait.spec):0;
   if(loads) paintModelState();
   const label=row.querySelector('.thinking-label'), text=waitLabel();
@@ -3070,17 +3206,19 @@ function paintWait(){
     label.textContent=text;
     const busy=$('#busyLabel'); if(busy) busy.textContent=text+'…';
   }
-  row.querySelector('.thinking-timer').textContent=seconds<1?'':fmtSeconds(Math.floor(seconds)*1000)+(usual>seconds?' of about '+fmtSeconds(usual*1000):'');
+  row.querySelector('.thinking-timer').textContent=left?'in '+fmtSeconds(left*1000):seconds<1?'':fmtSeconds(Math.floor(seconds)*1000)+(usual>seconds?' of about '+fmtSeconds(usual*1000):'');
   // What a step is about: "Running a command", then the command.
-  const about=row.querySelector('.thinking-about'), what=wait.phase==='tool'?toolNow()?.querySelector('.tsum')?.textContent||'':'';
+  const tool=wait.phase==='tool'&&toolNow(), about=row.querySelector('.thinking-about'), at=row.querySelector('.thinking-at');
+  const what=tool&&tool.querySelector('.tsum')?.textContent||'', step=tool&&tool._at?'\u00b7 '+tool._at:'';
   if(about.textContent!==what) about.textContent=what;
+  if(at.textContent!==step) at.textContent=step;
   const hint=row.querySelector('.thinking-hint'), more=waitHint(seconds);
   if(hint.textContent!==more){ hint.textContent=more; if(more) scrollDown(); }
 }
 function setWaitPhase(phase,since){
   if(wait.phase===phase) return;
-  if(wait.phase==='loading'&&phase) noteLoadTime(wait.spec,(Date.now()-wait.since)/1000); // '': stopped, or it failed
-  wait.phase=phase; wait.since=since||Date.now();
+  if(wait.phase==='loading'&&phase) noteLoadTime(wait.spec,(clock()-wait.since)/1000); // '': stopped, or it failed
+  wait.phase=phase; wait.since=since||clock();
   paintWait(); paintModelState();
 }
 // What the last look at the engines says about the model being waited for.
@@ -3094,10 +3232,16 @@ function syncWait(){
 // what the last look at the engines says: it knows of a load that waits for something else.
 function waitForModel(d){
   if(!live.thinking) return;
-  if(wait.spec!==d.model) wait.since=Date.now(); // another one was chosen, and its load begins now
-  wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||0;
+  if(wait.spec!==d.model) wait.since=clock(); // another one was chosen, and its load begins now
+  wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||0; wait.chat={id:d.chat,title:d.title};
   if(d.state==='ready') memHeard();
-  setWaitPhase(d.state!=='ready'?'loading':wait.again?'thinking':'reading'); paintWait(); paintModelState();
+  setWaitPhase(d.state==='queued'?'line':d.state!=='ready'?'loading':wait.again?'thinking':'reading'); paintWait(); paintModelState();
+}
+// A service that takes no more for the moment is asked again by itself, and this line counts down
+// to it. As notes in the chat, a long job would collect one for every pause.
+function waitForService(d){
+  wait.why=(d.text||'').replace(/ Trying again in [^.]*\.$/,''); wait.until=clock()+d.wait*1000;
+  setWaitPhase('pause'); paintWait();
 }
 function stopWaiting(){
   if(wait.timer){ clearInterval(wait.timer); wait.timer=0; }
@@ -3113,14 +3257,13 @@ function statusLine(){
     t.setAttribute('role','status'); t.setAttribute('aria-live','polite');
     // Before the first word it is where the reply will be: the mark, what is happening, for how
     // long, and, once it takes a while, one line on why.
-    t.innerHTML=avatarHTML()+'<span class="thinking-text"><span class="thinking-main"><span class="thinking-label"></span><span class="thinking-about"></span><span class="thinking-timer" aria-hidden="true"></span></span><span class="thinking-hint"></span></span>';
+    t.innerHTML=avatarHTML()+'<span class="thinking-text"><span class="thinking-main"><span class="thinking-label"></span><span class="thinking-about"></span><span class="thinking-at"></span><span class="thinking-timer" aria-hidden="true"></span></span><span class="thinking-hint"></span></span>';
   }
   keepThinkingLast(); clearInterval(wait.timer); wait.timer=setInterval(paintWait,250);
 }
 function showStatus(phase){ statusLine(); wait.again=true; setWaitPhase(phase); scrollDown(); }
 function showThinking(again){
   statusLine(); scrollDown();
-  if(!live.turnStart) live.turnStart=Date.now();
   const spec=modelNamed(), row=memRow(spec);
   wait.spec=spec; wait.again=!!again; wait.told=false; wait.waitsFor=''; wait.size=0;
   const local=spec&&!isCloudModel(spec)&&(!isBig(spec)||!mem.known||mem.big);
@@ -3128,7 +3271,7 @@ function showThinking(again){
   const phase=!local?'thinking':row&&row.state==='loaded'?'reading':'loading';
   // After a step it goes on "thinking", also while it reads what came back: one word, one clock.
   setWaitPhase(again&&phase==='reading'?'thinking':phase,local&&phase==='loading'?memSince(spec):0);
-  if(local) memPoll();
+  if(local&&!_drawing) memPoll();
 }
 function clearThinking(){ stopWaiting(); if(live.thinking){live.thinking.remove();live.thinking=null;} }
 // In the reply once there is one, in the column of its text.
@@ -3167,8 +3310,15 @@ function placeStats(reply,stats){
 function handle(ev){
   const k=ev.kind, d=ev.data||{};
   if(k==='model'){ waitForModel(d); return; }
-  if(k==='ping') return;
-  if(/^(?:delta|assistant|narration|thinking|tool_call)$/.test(k)) memHeard();
+  if(k==='answered'){
+    // In another window, if the card is still open here.
+    const box=[...getThread().querySelectorAll('.perm-box:not(.decided)')].find(b=>b._prompt===d.id);
+    if(box) box._answered(d.answer);
+    // The time it took to answer is not the step's, also for a page that comes later.
+    else if(wait.phase==='tool'){ wait.since=clock(); paintWait(); }
+    return;
+  }
+  if(!_drawing&&/^(?:delta|assistant|narration|thinking|tool_call)$/.test(k)) memHeard();
   // The waiting line ends with the first word that can be seen (`paintLiveBody`), a card, or the
   // reply. Everything else happens above it.
   if(k==='assistant'||k==='narration'||k==='error'||k==='done') clearThinking();
@@ -3179,6 +3329,9 @@ function handle(ev){
   if(live.retrying&&!['info','warn','error','compact','chat_titled'].includes(k)) dropStep();
   if(k==='user'){
     if(d.id&&live.userRow) live.userRow._id=d.id;
+  } else if(k==='versions'){
+    const row=[...getThread().querySelectorAll('.msg-row.user')].find(el=>el._id===d.id);
+    if(row){ row._versions=d.versions; drawVersions(row); }
   } else if(k==='delta'){
     if(!live.body) ensureLiveBody();
     live.raw+=d.text||'';
@@ -3189,7 +3342,7 @@ function handle(ev){
     // left out here, and there after a reload.
     const txt=(d.text||'');
     showAnswer(txt);
-    if(state.voiceOut){ const p=plain(txt); if(p) speak(p); }
+    if(state.voiceOut&&!_drawing){ const p=plain(txt); if(p) speak(p); }
   } else if(k==='thinking'){
     liveThinking(d);
   } else if(k==='plan'){
@@ -3201,8 +3354,12 @@ function handle(ev){
   } else if(k==='tool_result'){
     const row=toolRowFor(d); if(row) finishToolRow(row,d);
     if(state.busy) showStatus(toolNow()?'tool':'thinking');
-  } else if(k==='permission'){ showPermission(d);
-  } else if(k==='question'){ showQuestion(d);
+    if(/_async$/.test(d.name)) lookBeside();
+  } else if(k==='tool_progress'){
+    // "Asking a helper" stood there for minutes, and nothing said whether it got anywhere.
+    const row=live.toolRows.get(d.id); if(row){ row._at=d.text; if(live.thinking) paintWait(); }
+  } else if(k==='permission'){ if('answer' in d) addPart(planCard(d.plan,d.answer==='yes')); else showPermission(d);
+  } else if(k==='question'){ showQuestion(d,'answer' in d);
   } else if(k==='context'){
     // Used to arrive as an `info` message reading "sending ~N tokens to <model>", which this
     // had to recognise by its wording to keep out of the transcript. It is a number now.
@@ -3218,6 +3375,7 @@ function handle(ev){
     // arrives; when that fails too, half an answer is better than none.
     if(d.restart){ live.retrying=true; finishThinking(); if(!live.thinking) showThinking(!!live.row); }
     else { live.retrying=false; settleLiveBody(); }
+    if(d.wait){ waitForService(d); return scrollDown(); }
     const see=[{label:'Choose one that can',keep:true,run:()=>toggleModelMenuSoon(0,()=>askAgain(note),true)}];
     const note=addNote(d.text,{once:true,actions:d.topic==='unseen'?see:[]});
     if(note&&d.restart&&live.body) live.body.before(note);
@@ -3230,6 +3388,7 @@ function handle(ev){
     // workspace, using the same renderer as fenced visual-output directives.
     renderWidget(d);
   } else if(k==='chat_titled'){
+    if(_drawing) return;   // the list this page got has the name it has by now
     // A new chat joins the sidebar as soon as its first message is sent, under its first words.
     // This comes again when the model has thought of a name, which can take as long as it loads.
     const known=state.chats.find(c=>c.id===d.id); listsChanged();
@@ -3247,7 +3406,8 @@ function handle(ev){
     const stats=statsRow(d.stats||{...(d.turn_usage||{}),cost:d.cost});
     if(stats) placeStats(live.row,stats);
     addEnding(d.ending);
-    live.turnStart=null;
+  } else if(k==='end'&&!d.undone){
+    settleLiveBody(); addEnding(d.ending);   // stopped in another window
   }
   scrollDown();
 }
@@ -3589,10 +3749,13 @@ async function newChatInProject(projectId){
   }catch(e){ toast(e.message||'Couldn’t add the chat to the project. Try again.',true); }
 }
 $('#sessionList').addEventListener('scroll',e=>$('#sessionsPanel').classList.toggle('scrolled',e.target.scrollTop>0),{passive:true});
-// A name that doesn't fit is shown whole when the pointer rests on it. The others need no label.
+// A name that doesn't fit is shown whole when the pointer rests on it, with what its mark means: that
+// one makes room for the row's buttons just then. The others need no label.
 $('#sessionList').addEventListener('pointerover',e=>{
   const name=e.target.closest('.ci-title,.sg-name'); if(!name) return;
-  if(name.scrollWidth>name.clientWidth) name.title=name.textContent; else name.removeAttribute('title');
+  const mark=name.closest('.chat-item-j,.sess-group-head')?.querySelector('.chat-mark');
+  const says=[name.scrollWidth>name.clientWidth?name.textContent:'',mark?mark.title:''].filter(Boolean).join('\n');
+  if(says) name.title=says; else name.removeAttribute('title');
 },{passive:true});
 // Right-click is what a desktop app's sidebar rows are expected to answer to.
 $('#sessionList').addEventListener('contextmenu',e=>{
@@ -3855,6 +4018,7 @@ function renderSessions(){
     const body=document.createElement('div'); body.id=key+'Body'; body.className='sess-group-chats'+(open?' open':'');
     wireDisclosure(head.querySelector('.sg-disclosure'),open,name.toLowerCase(),key+'-root',()=>{ toggle(); renderSessions(); });
     head.querySelector('.sg-disclosure').setAttribute('aria-controls',body.id);
+    head._chats=open?[]:key==='chats'?unaffiliated:Object.values(projChats).flat();
     group.append(head,body); list.appendChild(group);
     return {head,body};
   };
@@ -3873,7 +4037,7 @@ function renderSessions(){
     projects.forEach((p,projectIndex)=>{
       const chats=projChats[p.id], isOpen=state._openProjects.has(p.id), name=esc(p.name);
       const pHead=document.createElement('div'); pHead.className='sess-group-head sess-project'+(isOpen?' open':'');
-      pHead.dataset.project=p.id;
+      pHead.dataset.project=p.id; pHead._chats=isOpen?[]:chats;
       pHead.innerHTML='<button class="sg-disclosure" type="button">'+icon('i-folder','sg-folder')+'<span class="sg-name">'+name+'</span>'+icon('i-chevron-right','sm sg-caret')+'</button>'+
         '<button class="sg-new" type="button" title="New chat in this project" aria-label="New chat in '+name+'">'+icon('i-plus','sm')+'</button>'+
         '<button class="sg-menu" type="button" title="Project menu" aria-label="Open menu for '+name+'" aria-haspopup="menu" aria-expanded="false">'+icon('i-more','sm')+'</button>';
@@ -3914,7 +4078,97 @@ function renderSessions(){
   }
   if(found) list.querySelector('.chat-item-j.active')?.scrollIntoView({block:'nearest'});
   if(naming){ if(placeNaming()) naming.field.setSelectionRange(...typed); else _naming=null; naming.moving=false; }
-  paintProject(); saveFolds();
+  paintProject(); saveFolds(); paintMarks(); watchChats();
+}
+// ---- THE OTHER CHATS ----------------------------------------------------------
+// A reply goes on when its chat is left. The list says in which chat one is being written, which one
+// waits for the person, and where one has come that nobody has seen yet. Of several chats that are
+// folded away, the row over them says what needs the person most.
+const MARKS={waiting:'Waiting for you',answering:'Writing a reply',new:'New reply',helping:'A helper is at work'};
+function markOf(chats){ return Object.keys(MARKS).find(m=>chats.some(c=>c.mark===m&&c.id!==state.currentId))||''; }
+function setMark(button,mark){
+  const old=button.parentElement.querySelector(':scope > .chat-mark');
+  if((old?old.dataset.mark:'')===mark) return;
+  if(old) old.remove(); else button._name=button.getAttribute('aria-label')||button.textContent;
+  button.setAttribute('aria-label',button._name+(mark?', '+MARKS[mark].toLowerCase():''));
+  if(!mark) return;
+  const el=document.createElement('span'); el.className='chat-mark '+mark; el.dataset.mark=mark; el.title=MARKS[mark];
+  button.after(el);
+}
+// Said once, and not of a question that was on the screen when its chat was left.
+const _waitsKnown=new Set();
+function tellWaiting(){
+  state.chats.forEach(c=>{
+    if(c.mark!=='waiting'){ _waitsKnown.delete(c.id); return; }
+    if(c.id===state.currentId||_waitsKnown.has(c.id)) return;
+    _waitsKnown.add(c.id);
+    toast('\u201c'+plainTitle(c.title)+'\u201d is waiting for you.',false,{label:'Open',run:()=>loadChat(c.id)});
+  });
+}
+function paintMarks(){
+  const list=$('#sessionList'), known=new Map(state.chats.map(c=>[c.id,c])); tellWaiting();
+  list.querySelectorAll('.chat-item-j[data-id]').forEach(row=>{ const c=known.get(row.dataset.id); if(c) setMark(row.querySelector('.ci-title'),markOf([c])); });
+  list.querySelectorAll('.sess-group-head').forEach(head=>setMark(head.querySelector('.sg-disclosure'),markOf(head._chats)));
+  // With the sidebar away, the button that brings it back says it, where somebody is needed.
+  const mark=markOf(state.chats), show=$('#logsBtn'), news=mark==='waiting'?', a chat is waiting for you':mark==='new'?', there is a new reply':'';
+  show.dataset.mark=news?mark:''; show.setAttribute('aria-label','Show or hide the sidebar'+news);
+}
+// One small request for all of them, and only while something goes on in one that isn't shown.
+let _chatsTimer=0, _chatLeft=false;
+const goesOn=mark=>mark==='waiting'||mark==='answering', turns=mark=>goesOn(mark)||mark==='helping';
+function watchChats(){
+  clearTimeout(_chatsTimer);
+  if(_chatLeft||state.chats.some(c=>c.id!==state.currentId&&turns(c.mark))||waitingElsewhere().length) _chatsTimer=setTimeout(lookAtChats,document.hidden?10000:1500);
+}
+// A message waits for the reply before it in its own chat, also when that one has been left: it goes
+// out from here then. It used to be back in the box when the chat was opened again.
+function waitingElsewhere(){
+  return Object.entries(_drafts()).filter(([chat])=>chat!=='new'&&chat!==_draftKey)
+    .map(([chat,kept])=>({chat,...(_draftOf(kept).queue[0]||{held:true})})).filter(q=>!q.held);
+}
+const _goingOut=new Set();
+async function sendElsewhere(q){
+  const mine=_waitingOf(q), shown={chat:q.chat,empty:false};
+  if(!q.id||_goingOut.has(q.id)||[..._underway.values()].some(([at])=>at.chat===q.chat)) return;
+  _goingOut.add(q.id);
+  let res=null, no={}, refused='';
+  const ctrl=new AbortController();
+  try{
+    res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:mine.message,reply:q.id,chat:q.chat,away:true}),signal:ctrl.signal});
+    if(!res.ok) no=await res.json().catch(()=>({}));
+    // The reply goes on without a reader. Its first event says that the message was taken.
+    else await readSSE(res,ev=>{ if(ev.kind==='error'&&ev.data.refused) refused=ev.data.text; ctrl.abort(); });
+  }catch(e){}
+  _goingOut.delete(q.id); _chatLeft=true;
+  if(!res||no.code==='busy') return;
+  if(no.code==='held') changeWaiting(q,w=>({...w,held:true}));   // for the box, once the chat is opened
+  else if(no.code==='gone') forgetDraft(q.chat);
+  else if(res.status!==403){
+    changeWaiting(q,()=>null);
+    if(refused||(!res.ok&&no.code!=='sent')) await notSent(shown,mine.message,mine.presentation,refused||no.error||'');
+  }
+}
+// Only when the message was taken, or a page that is closed just then would lose it.
+function changeWaiting({chat,id},change){
+  if(chat===_draftKey){ _queue=_queue.filter(q=>q.id!==id||change(q)); saveDraft(); renderQueue(); syncHint(); return; }
+  const all=_drafts(), draft=_draftOf(all[chat]);
+  draft.queue=draft.queue.map(q=>q.id===id?change(q):q).filter(Boolean);
+  if(draft.text||draft.files.length||draft.queue.length) all[chat]=draft; else delete all[chat];
+  _keepDrafts(all);
+}
+async function lookAtChats(){
+  _chatLeft=false;
+  let marks; try{ marks=(await api('/api/chats/marks',undefined,8000)).marks; }catch(e){ _chatsTimer=setTimeout(lookAtChats,10000); return; }
+  // One that was left with its first message has just joined the list; one that is done has another
+  // name and another place in it.
+  let changed=Object.keys(marks).some(id=>id!==state.currentId&&goesOn(marks[id])&&!state.chats.some(c=>c.id===id));
+  state.chats.forEach(c=>{
+    const was=c.mark; c.mark=marks[c.id]||'';
+    if(c.id!==state.currentId&&was!==c.mark&&turns(was)&&!goesOn(c.mark)) changed=true;
+  });
+  await Promise.all(waitingElsewhere().filter(q=>!goesOn(marks[q.chat])).map(sendElsewhere));
+  if(changed) await refreshChats(); else paintMarks();
+  watchChats();
 }
 // What is folded away stays so after a restart.
 let _folds='';
@@ -3982,27 +4236,32 @@ function saveDraft(){
     // A slash command is an action, not a thought to come back to.
     text:commandIn(input.value)?'':input.value, files:files(_attachments),
     // A message waiting for the reply to end has not been sent either: closing the window lost it.
-    queue:_queue.map(q=>({text:q.presentation.displayText||'',files:files(q.presentation.attachments)})),
+    queue:_queue.map(q=>({id:q.id,text:q.presentation.displayText||'',files:files(q.presentation.attachments)})),
   };
   if(draft.text.trim()||draft.files.length||draft.queue.length) all[_draftKey]=draft; else delete all[_draftKey];
   // Bounded: drafts for chats long gone must not pile up for ever.
   const keys=Object.keys(all); if(keys.length>40) keys.slice(0,keys.length-40).forEach(k=>delete all[k]);
-  try{ localStorage.setItem(DRAFTS_KEY,JSON.stringify(all)); }catch(e){}
+  _keepDrafts(all);
 }
 function _draftFile({name,path,size,kind,chars}){ return {name,path,size,kind,chars}; }
 // Up to 0.7.0 a draft was its text.
 function _draftOf(kept){ return {text:'',files:[],queue:[],...(typeof kept==='string'?{text:kept}:kept)}; }
-// A file that was still being added when its chat was left waits there.
-function addToDraft(key,entry){
+// Something for the box of a chat that has been left: a file that was still being added, a message
+// that could not be sent.
+function addToDraft(key,{text='',files=[]}){
   const all=_drafts(), draft=_draftOf(all[key]);
-  draft.files.push(_draftFile(entry)); all[key]=draft;
-  try{ localStorage.setItem(DRAFTS_KEY,JSON.stringify(all)); }catch(e){}
+  draft.text=[text,draft.text].filter(t=>t.trim()).join('\n\n'); draft.files.push(...files.map(_draftFile)); all[key]=draft;
+  _keepDrafts(all);
 }
+function forgetDraft(key){ const all=_drafts(); delete all[key]; _keepDrafts(all); }
+function _keepDrafts(all){ try{ localStorage.setItem(DRAFTS_KEY,JSON.stringify(all)); }catch(e){} }
 function scheduleDraftSave(){ clearTimeout(_draftTimer); _draftTimer=setTimeout(saveDraft,300); }
 function clearDrafts(){ try{ localStorage.removeItem(DRAFTS_KEY); }catch(e){} }
+function _waitingOf({id,text,files}){ return {id:id||newReplyId(),message:withMentions(text,files),presentation:{displayText:text,attachments:files}}; }
+// Returns whether it is another one.
 function switchDraft(cur){
   const key=(cur.messages&&cur.messages.length)?cur.id:'new';
-  if(key===_draftKey) return;
+  if(key===_draftKey) return false;
   dropDictation();
   if(_draftKey) saveDraft();
   _draftKey=key;
@@ -4011,12 +4270,25 @@ function switchDraft(cur){
   // Attached files and waiting messages stay with the chat they were meant for. They used to stay
   // where they were, and went out in whichever chat was opened.
   _attachments=draft.files.map(a=>({...a,pending:false,error:null,thumb:null}));
-  _queue=draft.queue.map(q=>({message:withMentions(q.text,q.files),presentation:{displayText:q.text,attachments:q.files}})); _queueAt=null;
+  _queue=draft.queue.filter(q=>!cur.reply||q.id!==cur.reply.id).map(_waitingOf); _queueAt=null;
   renderAttachments(); renderQueue(); autoGrow();
-  // No reply left to wait for (the window was closed, or the chat was left): as after a stop.
-  if(!state.busy&&state.settings.model) unqueue(true);
+  return true;
 }
-window.addEventListener('pagehide',saveDraft);
+// A chat is opened in which messages wait and no reply is being written: the next one goes out now, or
+// is back in the box when the reply before it was stopped or failed.
+function goOnWaiting(messages){
+  if(!_queue.length||!state.settings.model) return;
+  const last=messages[messages.length-1];
+  if(last&&last.role!=='user'&&!/stopped|failed/.test((last.ending||{}).how)) setTimeout(sendWaiting,0); else unqueue(true);
+}
+// After a reload the window shows the chat it was showing, also when another window has opened a
+// different one since. One that was just being opened is the one that was wanted.
+const SHOWN_KEY='cagentic_shown';
+window.addEventListener('pagehide',()=>{
+  const here=state.creatingChat?{}:_openingId?{chat:_openingId}:shownChat();
+  saveDraft(); try{ sessionStorage.setItem(SHOWN_KEY,JSON.stringify(here)); }catch(e){}
+});
+function shownBefore(){ try{ return JSON.parse(sessionStorage.getItem(SHOWN_KEY))||{}; }catch(e){ return {}; } }
 
 // A saved chat goes through the code that draws the live one, step by step, so the two cannot
 // drift apart.
@@ -4029,13 +4301,15 @@ function drawSaved(messages){
   try{ messages.forEach(m=>{ try{
     if(m.role==='user'){
       endReply();
-      const row=addUser(m.content,{id:m.id,attachments:m.attachments}); row._replaced=m.replaced;
+      const row=addUser(m.content,{id:m.id,attachments:m.attachments}); row._versions=m.versions;
       if(m.summary_above) markSummary(row);
       if(m.note) addNote(m.note,{once:true});
     } else {
+      // What has ended in the background between two replies is no part of the one before it.
+      if(m.apart) endReply();
       liveThinking({text:(m.thinking||[]).join('\n\n'),ms:m.thinking_ms});
       addPlanBlock(m.plan,true);
-      if(m.content) showAnswer(m.content);
+      if(m.content&&!m.apart) showAnswer(m.content);
       // Chats from before the results were kept have only the names of their tools.
       const tools=m.tool_details||(m.tools||[]).map(t=>typeof t==='string'?{name:t,ok:true}:t);
       tools.forEach(t=>{
@@ -4045,6 +4319,7 @@ function drawSaved(messages){
         if(t.plan) addPart(planCard(t.plan.text,t.plan.approved));
         if(t.widget) renderWidget(t.widget);
       });
+      if(m.apart){ if(m.content) showAnswer(m.content); live.row.classList.add('apart'); endReply(); }
     }
     (m.notes||[]).forEach(n=>addNote(n.text,{once:true}));
     addEnding(m.ending);
@@ -4053,28 +4328,27 @@ function drawSaved(messages){
     // One message that can't be drawn must not keep the whole chat shut.
     console.error('A message could not be drawn:',e); addNote('Part of this chat can\u2019t be shown.',true);
   } }); } finally { _drawing=false; }
-  endReply(); syncAnswered(); if(_stick) scrollDown(true);
+  endReply(); syncAnswered();
+  getThread().querySelectorAll('.msg-row.user').forEach(row=>{ if(row._versions) drawVersions(row); });
+  if(_stick) scrollDown(true);
 }
 function setCurrent(cur){
-  // Leaving a chat ends its reply on the page as well. It used to go on into the chat that was
-  // opened, and the message waiting for it was sent there.
-  if(state.busy&&cur.id!==state.currentId){ if(_abortCtrl) _abortCtrl.abort(); clearThinking(); finishTurn(false,false); }
-  switchDraft(cur);
+  leaveReply(); const other=switchDraft(cur);
   state.currentId=cur.id; state.startedIn=cur.project_id||'';
   adoptModel(cur.model);
   _userMsgIdx=0;
   setConversationTitle(cur.title);
   const s=$('#jSession'); if(s) s.textContent=(cur.id||'--------').slice(0,8).toUpperCase();
   setOrbLabel(cur.title||'New Chat');
-  clearLog();
+  clearLog(); lookBeside();
   hideContextMeter();
-  if(!cur.messages||!cur.messages.length){ showEmpty(); compactOrb(false); return; }
+  if(!cur.messages||!cur.messages.length){ showEmpty(); compactOrb(false); if(other) goOnWaiting([]); return; }
   compactOrb(true);
   _stick=true;
   drawSaved(cur.messages);
-  offerOtherVersion([...getThread().querySelectorAll('.msg-row.user')].pop());
   scrollDown(true);
   refreshContextMeter();
+  if(cur.reply) joinReply(cur.reply); else if(other) goOnWaiting(cur.messages);
 }
 
 // ---- NETWORK ----------------------------------------------------------------
@@ -4130,6 +4404,7 @@ function takeLists(path,data,asked){
   const here=data.current&&state.chats.find(c=>c.id===data.current.id); if(here) data.current.title=here.title;
   clearTimeout(lists.timer); lists.timer=setTimeout(refreshChats,0);
 }
+const forChat=(path,{chat,empty}=shownChat())=>path+'?chat='+encodeURIComponent(chat||'')+(empty?'&empty=1':'');
 // *patience* is the longest to wait, for a question that is asked again and again: a connection can
 // die without a word (the computer slept), and one that waited for it for ever was the last. *stop*
 // ends the request from outside.
@@ -4213,14 +4488,13 @@ function setBootReady(ready){
 // because one screen divided by 1000s and the next by 1024s. Whatever a person reads now goes
 // through modelTitle() and fmtSize(); the exact tag is the tooltip. model_names.py has the same rules for
 // the sentences that Python writes, and a test holds the two together.
-const _MODEL_WORDS={deepseek:'DeepSeek',gpt:'GPT',oss:'OSS',glm:'GLM',vl:'VL',ocr:'OCR',moe:'MoE',qwq:'QwQ',
-  smollm:'SmolLM',smollm2:'SmolLM2',smollm3:'SmolLM3',minicpm:'MiniCPM',codellama:'Code Llama',llava:'LLaVA',
-  olmo:'OLMo',olmo2:'OLMo 2',starcoder:'StarCoder',starcoder2:'StarCoder2',exaone:'EXAONE',tinyllama:'TinyLlama',
-  lfm2:'LFM2','lfm2.5':'LFM2.5',bge:'BGE',qat:'QAT',embeddinggemma:'EmbeddingGemma',codegemma:'CodeGemma',medgemma:'MedGemma',
+const _MODEL_WORDS={deepseek:'DeepSeek',gpt:'GPT',oss:'OSS',glm:'GLM',lfm:'LFM',bge:'BGE',vl:'VL',ocr:'OCR',moe:'MoE',qwq:'QwQ',
+  qat:'QAT',smollm:'SmolLM',minicpm:'MiniCPM',codellama:'Code Llama',llava:'LLaVA',olmo:'OLMo',starcoder:'StarCoder',
+  exaone:'EXAONE',tinyllama:'TinyLlama',embeddinggemma:'EmbeddingGemma',codegemma:'CodeGemma',medgemma:'MedGemma',
   // Every model offered for chat is tuned to follow instructions; Google spells that "-it".
   it:'',latest:'',gguf:'',i1:''};
 // Families written with a space before the version ("Gemma 3"), unlike "Qwen3".
-const _MODEL_SPACED=/^(gemma|llama|mistral|mixtral|ministral|magistral|devstral|codestral|phi|granite|falcon|command|hermes|dolphin|small|nemotron|yi)(\d.*)$/i;
+const _MODEL_SPACED=/^(gemma|llama|mistral|mixtral|ministral|magistral|devstral|codestral|phi|granite|falcon|command|hermes|dolphin|small|nemotron|yi|glm|olmo|exaone)(\d.*)$/i;
 const _MODEL_BUILD=/(?:^|[-_.:@])((?:ud-)?(?:i?q\d+(?:_[a-z0-9]+)*|(?:bf|fp?)(?:16|32)|mxfp\d\w*|int[48]|[48]bit))$/i;
 function _modelWord(word){
   const low=word.toLowerCase();
@@ -4229,6 +4503,9 @@ function _modelWord(word){
   if(/^\d+x\d+b$/i.test(word)) return word.slice(0,-1).toLowerCase()+'B';
   const spaced=_MODEL_SPACED.exec(word);
   if(spaced) return _modelWord(spaced[1])+' '+spaced[2];
+  // "lfm2.5" and "smollm3" are LFM2.5 and SmolLM3, with the version right behind the name.
+  const versioned=/^([a-z]+)(\d.*)$/i.exec(word), family=versioned?versioned[1].toLowerCase():'';
+  if(Object.hasOwn(_MODEL_WORDS,family)&&_MODEL_WORDS[family]) return _MODEL_WORDS[family]+versioned[2];
   return /[A-Z]/.test(word)||!word?word:word[0].toUpperCase()+word.slice(1);
 }
 function _modelWords(text){ return text.split(/[-_\s]+/).map(_modelWord).filter(Boolean).join(' ').replace(/\bGPT OSS\b/,'GPT-OSS'); }
@@ -4335,13 +4612,13 @@ async function boot(){
   setBootReady(false);
   setConnectionState('loading'); showBootState('loading');
   try{
-    const b=await api('/api/bootstrap');
+    const b=await api(forChat('/api/bootstrap',shownBefore()));
     if(!b||!b.current||b.current.error||!b.settings) throw new Error((b&&b.current&&b.current.error)||'The answer from Cagentic was incomplete.');
     state.chats=b.chats||[]; state.settings=b.settings; state.projects=b.projects||[];
     state.userName=b.user_name||''; state.commands=b.commands||[]; paintFree();
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
     setBootReady(true);
-    setCurrent(b.current); noteStandIn(b.current); renderSessions(); setConnectionState('online');
+    setCurrent(b.current); takeBackUnsent(b.current); noteStandIn(b.current); renderSessions(); setConnectionState('online');
     stNoteFileProblem([b.settings.data_problem,b.settings.file_problem].filter(Boolean).join(' '));
     // What the model is doing, and which of the known ones are really installed: the header shows
     // both, so neither can wait until the menu is opened.
@@ -4365,12 +4642,7 @@ async function newChat(){
   state.creatingChat=true; setBootReady(true);
   const from=_draftKey;
   try{
-    // Starting over while a response is streaming first asks the engine to
-    // stop, then lets the server serialize the session swap behind that turn.
-    // This avoids the intermittent lock conflict users saw from a direct swap.
-    if(state.busy) await abortGeneration({announce:false,refresh:false});
-    // What is typed from here on is for the new chat. A model can take seconds to stop, and by the
-    // time the new chat opened, the next question had gone into the old one or into its box.
+    // What is typed from here on is for the new chat.
     switchDraft({});
     const r=await api('/api/chats/new',{}), current=requireCurrent(r); state.chats=r.chats; setCurrent(current); renderSessions();
     clearViewport(); closeSessions(false,false); input.focus(); setConnectionState('online');
@@ -4379,13 +4651,7 @@ async function newChat(){
     state.sendInNewChat=false;
     // Still in the old chat, so its box comes back, unless something has been typed since.
     if(input.value.trim()) _draftKey=from; else if(from&&from!=='new') switchDraft({id:from,messages:[1]});
-    if(e&&e.isNetworkError){
-      setConnectionState('offline'); addNote('Cagentic isn’t responding. Try New chat again.',true);
-    }else if(e&&e.status===409){
-      setConnectionState('online'); addNote('The last reply is still stopping. Try New chat again in a moment.',true);
-    }else{
-      addNote('Couldn’t start a new chat. '+((e&&e.message)||'Try again.'),true);
-    }
+    noteFailure('Couldn’t start a new chat.',e);
   }finally{
     state.creatingChat=false; setBootReady(state.bootReady);
     if(state.sendInNewChat){ state.sendInNewChat=false; submit(); }
@@ -4394,22 +4660,29 @@ async function newChat(){
 // Opening a chat is mostly done to go on with it. On a touch screen that would push the keyboard over
 // the conversation, so there the conversation gets the focus.
 function focusChat(){ if(!_naming) (matchMedia('(hover: hover)').matches?input:$('#mainContent')).focus(); }
+let _opening=0, _openingId='';
 async function loadChat(id){
   if(!state.bootReady) return;
+  const turn=++_opening; _openingId=id;
   try{
-    // As for New chat: the gateway ends the running reply to switch, and a reply that ends sends
-    // the message waiting for it, which then went to the chat being opened.
-    if(state.busy) await abortGeneration({announce:false,refresh:false});
-    const r=await api('/api/chats/load',{id}), current=requireCurrent(r); state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions(); closeSessions(false,false);
-    setConnectionState('online'); requestAnimationFrame(focusChat);
-  }catch(e){ await switchFailed('That chat could not be opened.',e); }
+    // Already here, and drawing it anew would only interrupt the reply that is being written.
+    if(id!==state.currentId||!state.busy){
+      const r=await api('/api/chats/load',{id}), current=requireCurrent(r);
+      if(turn!==_opening) return;   // another one was clicked since
+      state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions();
+    }
+    closeSessions(false,false); setConnectionState('online'); requestAnimationFrame(focusChat);
+  }catch(e){ await switchFailed('Couldn’t open the chat.',e); }
+  finally{ if(turn===_opening) _openingId=''; }
 }
 async function deleteChat(id){
   if(!state.bootReady) return;
+  const shown=id===state.currentId;
   try{
-    if(state.busy&&id===state.currentId) await abortGeneration({announce:false,refresh:false});
-    const r=await api('/api/chats/delete',{id}), current=requireCurrent(r); state.chats=r.chats; state.projects=r.projects||state.projects; setCurrent(current); renderSessions(); closeSessions(false,false);
-    setConnectionState('online'); requestAnimationFrame(()=>$('#mainContent').focus());
+    const r=await api('/api/chats/delete',{id,shown}), current=requireCurrent(r); state.chats=r.chats; state.projects=r.projects||state.projects;
+    // Only the window that showed it gets another chat, an empty one with the cursor in its box.
+    if(shown&&id===state.currentId){ clearViewport(); setCurrent(current); requestAnimationFrame(focusChat); }
+    forgetDraft(id); renderSessions(); closeSessions(false,false); setConnectionState('online');
   }catch(e){ await switchFailed('Couldn’t delete the chat.',e); }
 }
 // The list may be why: a chat deleted in the terminal, or in another window, still stood in it.
@@ -4420,8 +4693,8 @@ async function switchFailed(what,e){
 async function refreshChats(){
   const since=mm.changes;
   try{
-    const b=await api('/api/bootstrap'), current=requireCurrent(b); state.chats=b.chats||[]; state.projects=b.projects||[];
-    adoptModel(b.model,since);
+    const b=await api(forChat('/api/bootstrap')), current=requireCurrent(b); state.chats=b.chats||[]; state.projects=b.projects||[];
+    if(current.id===state.currentId) adoptModel(b.model,since);
     renderSessions(); setConversationTitle(currentTitle());
     adoptIds(current); setConnectionState('online');
   }catch(e){ setConnectionState('offline'); }
@@ -4434,16 +4707,21 @@ async function catchUp(){
   if(!state.bootReady||state.busy||state.creatingChat||Date.now()-_caughtUpAt<3000) return;
   _caughtUpAt=Date.now();
   let b;
-  try{ b=await api('/api/bootstrap'); requireCurrent(b); }catch(e){ return; }
+  try{ b=await api(forChat('/api/bootstrap')); requireCurrent(b); }catch(e){ return; }
   if(state.busy||state.creatingChat||!Array.isArray(b.chats)) return;
   const day=new Date().toDateString(), same=JSON.stringify([b.chats,b.projects])===JSON.stringify([state.chats,state.projects]);
-  if(same&&day===_listDay) return;   // drawing it again could swallow the click that brought them back
-  const turns=list=>(list.find(c=>c.id===state.currentId)||{}).turns, before=turns(state.chats);
+  // A message that was sent, asked again or taken back elsewhere, or another version of it: the last
+  // question here isn't the last one there.
+  const last=list=>[...list].pop(), row=last(getThread().querySelectorAll('.msg-row.user')), asked=last(b.current.messages.filter(m=>m.role==='user'));
+  const changed=b.current.id===state.currentId&&(b.current.reply||!row!==!asked||row&&row._id&&row._id!==asked.id);
+  if(same&&!changed&&day===_listDay) return;   // drawing it again could swallow the click that brought them back
   state.chats=b.chats; state.projects=b.projects||[];
-  if(b.current.id===state.currentId&&turns(state.chats)!==before) setCurrent(b.current);
+  if(changed) setCurrent(b.current);
   setConversationTitle(currentTitle()); renderSessions();
 }
 window.addEventListener('focus',()=>setTimeout(catchUp,300));
+// With two windows, what is chosen in this one (a model, a folder) is for the chat it shows.
+window.addEventListener('focus',()=>{ if(state.bootReady&&!state.creatingChat) api('/api/chats/shown',shownChat()).catch(()=>{}); });
 
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
@@ -5246,6 +5524,58 @@ $('#noticeList').addEventListener('click',e=>{
 document.addEventListener('click',e=>{ if(!e.target.closest('#noticeWrap,#appToast')) closeNotices(); });
 document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&state.bootReady) lookAtNotices(); });
 
+// ---- IN THE BACKGROUND ------------------------------------------------------
+/* What this chat has running beside the conversation: a helper, or a command such as a server. It was
+   nowhere to be seen, so nobody knew why the computer was busy, or could end it. And what a helper had
+   found was only there after the next message. */
+const beside={timer:0,seq:0,chat:'',busy:false,jobs:'',told:new Set()};
+async function lookBeside(answer){
+  clearTimeout(beside.timer); const seq=++beside.seq, chat=state.currentId;
+  if(chat!==beside.chat){
+    // From here on the bell says how the work in the chat before this one ends.
+    if(beside.busy) lookAtNotices();
+    beside.chat=chat; beside.busy=false; paintBeside([]);
+  }
+  const looking=!document.hidden&&document.hasFocus(); let r;
+  try{ r=await (answer||api('/api/background?chat='+encodeURIComponent(chat)+(looking?'&looking=1':''))); }
+  catch(e){ if(answer) toast(e.message||'That didn\u2019t work. Try again.',true); r=null; }
+  if(seq!==beside.seq||chat!==state.currentId) return;
+  if(r){
+    paintBeside(r.running); beside.busy=!!r.running.length||r.more;
+    // The bell has nothing to say any more about what is on the screen now.
+    if(looking&&(notices.items||[]).some(n=>n.kind==='background'&&n.chat===chat)) lookAtNotices();
+    // Not into the middle of a reply: its end looks again.
+    const news=state.busy?[]:r.ended.filter(m=>!beside.told.has(m.tool_details[0].job));
+    if(news.length){
+      drawSaved(news); scrollDown(); refreshContextMeter(); refreshChats();
+      $('#responseStatus').textContent=news.map(m=>m.tool_details[0].step+': '+m.tool_details[0].summary).join('. ');
+    }
+  }
+  if(beside.busy) beside.timer=setTimeout(lookBeside,2000);
+}
+function paintBeside(jobs){
+  const box=$('#besideBox'), list=$('#besideList'), now=jobs.map(j=>j.id).join();
+  box.classList.toggle('hidden',!jobs.length);
+  // Only what changes is written again: the Stop button under the pointer would be a new one each time.
+  if(now!==beside.jobs){
+    beside.jobs=now;
+    list.innerHTML=jobs.map(j=>'<li class="queue-row" data-job="'+esc(j.id)+'"><span class="tool-spin" aria-hidden="true"></span><span class="queue-text" title="'+esc(j.title)+'">'+esc(j.title)+'<span class="queue-now"></span></span><span class="queue-files"></span>'+
+      '<button class="icon-btn sm" type="button" title="Stop" aria-label="Stop: '+esc(j.title)+'"><svg class="ico" aria-hidden="true"><use href="#i-stop"/></svg></button></li>').join('');
+  }
+  jobs.forEach((j,i)=>{
+    const row=list.children[i];
+    row.querySelector('.queue-files').textContent=fmtSeconds(j.seconds*1000);
+    row.querySelector('.queue-now').textContent=j.now||'';
+  });
+}
+$('#besideList').addEventListener('click',e=>{
+  const b=e.target.closest('button'); if(!b||b.disabled) return;
+  b.disabled=true; lookBeside(api('/api/background',{stop:b.closest('li').dataset.job,chat:state.currentId}));
+  input.focus({preventScroll:true});
+});
+// Somebody who comes back to the window has seen it now, and then the bell needn't say it.
+window.addEventListener('focus',()=>{ if(state.bootReady) lookBeside(); });
+
 // ---- DRAWER / MODAL ---------------------------------------------------------
 const SIDEBAR_MEDIA=window.matchMedia('(min-width: 901px)');
 let _sidebarCollapsed=false;
@@ -5361,36 +5691,33 @@ function finishTurn(announce=true, refresh=true){
   settleStaleTurnUI(); _warmed='';
   // What is said from here on is not part of this reply.
   setBusy(false); resetLive(); refreshContextMeter();
+  if(beside.busy) lookBeside();
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
   else if(status) status.textContent='';
   takeBackCursor();
   _abortCtrl=null;
   // `announce` is true only for a reply that completed normally.
-  const next=unqueue(!announce);
-  if(next&&announce){
-    setTimeout(()=>send(next.message,{...next.presentation,waited:true}),0);
-    return;
-  }
+  if(!announce) unqueue(true);
+  else if(_queue.length){ setTimeout(sendWaiting,0); return; }
   if(refresh) refreshChats();
 }
-let _abortCtrl=null, _stopping=false;
-async function abortGeneration({announce=true,refresh=true}={}){
-  if(!state.busy||_stopping) return;
-  _stopping=true;
+let _abortCtrl=null;
+async function abortGeneration(){
+  if(!state.busy||live.stopping) return;
+  const mine=live, which={chat:state.currentId,reply:mine.id}; mine.stopping=true;
   // Let go of the stream before telling the gateway. The other way round, a reply that ended by
   // itself in between sent the waiting message, and this Stop then cut off its answer.
-  const own=_abortCtrl; if(own) own.abort();
+  hangUp();
   // The half-written reply stays on screen, so it has to stop looking live:
   // without this its block cursor kept blinking until the page was reloaded.
   clearThinking(); settleLiveBody(); settleStaleTurnUI();
-  try{ await fetch('/api/abort',{method:'POST'}); }catch(e){}
-  _stopping=false;
-  if(_abortCtrl!==own) return;   // another chat was opened while the gateway answered
+  try{ await fetch('/api/abort',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(which)}); }catch(e){}
+  if(live!==mine) return;   // another chat was opened while the gateway answered
   const undone=undoEmptyEdit();
-  if(announce&&!undone) addEnding({how:'stopped',text:'This reply was stopped.'});
-  finishTurn(false,refresh&&!undone);
-  if(announce&&undone){ undone(); toast('Stopped. The old reply is still here.'); }
+  if(!undone) addEnding({how:'stopped',text:'This reply was stopped.'});
+  finishTurn(false,!undone);
+  if(undone){ undone.reopen(); if(undone.answer) toast('Stopped. The old reply is still here.'); }
 }
 function restoreComposerDraft(text,presentation={}){
   const display=presentation.displayText!==undefined?presentation.displayText:_splitUserPayload(text).text;
@@ -5416,13 +5743,20 @@ function commandIn(text){
   if(known&&known.message) return '';
   return m[0]===text.trim()||name==='?'||known?name:'';
 }
-// A message on its way that the gateway hasn't taken yet. A page that goes away then keeps it as a
-// draft: "What you typed is kept" stood beside Reload before the message was back in the box.
-let _unsent=null;
+// Messages on their way that the gateway hasn't taken yet. A page that goes away then keeps them:
+// "What you typed is kept" stood beside Reload before the message was back in the box. They may
+// arrive all the same, so the next page looks first.
+const UNSENT_KEY='cagentic_unsent', _underway=new Map();
 window.addEventListener('pagehide',()=>{
-  if(_unsent){ removeOptimisticTurn(live.userRow); restoreComposerDraft(..._unsent); }
-  _unsent=null;
+  if(_underway.size) try{ sessionStorage.setItem(UNSENT_KEY,JSON.stringify([..._underway.values()])); }catch(e){}
 });
+function takeBackUnsent(cur){
+  let kept=[]; try{ kept=JSON.parse(sessionStorage.getItem(UNSENT_KEY))||[]; sessionStorage.removeItem(UNSENT_KEY); }catch(e){}
+  const last=(cur.messages||[]).filter(m=>m.role==='user').pop();
+  kept.forEach(([shown,text,presentation])=>{
+    if(shown.chat!==cur.id||!last||String(last.content||'').trim()!==text.trim()) giveBack(shown,text,presentation);
+  });
+}
 async function send(text,presentation={}){
   if(state.busy||!state.bootReady) return;
   // Slash commands → /api/cmd instead of /api/chat
@@ -5442,7 +5776,7 @@ async function send(text,presentation={}){
     try{
       const r=await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd,arg1,arg2,...shownChat()}),signal:_abortCtrl.signal});
       const d=await r.json();
-      if(!r.ok||d.error) throw new Error(d.error||('Command failed ('+r.status+').'));
+      if(!r.ok||d.error) throw new Error(d.error||('Cagentic answered with an error ('+r.status+').'));
       if(d.current){ if(d.current.error) throw new Error(d.current.error); setCurrent(d.current); }
       if(d.model) adoptModel(d.model);
       if(d.ok && d.action && d.action.type==='retry'){
@@ -5460,57 +5794,51 @@ async function send(text,presentation={}){
       addNote(String(d.text||'Done').replace(/(\S) {2,}/g,'$1\t'),!d.ok); done=true;
     }catch(e){
       if(e&&e.name==='AbortError') return;   // stopped: the page has already moved on
-      restoreComposerDraft(text,presentation); addNote('Command failed: '+(e.message||e),true);
+      restoreComposerDraft(text,presentation); noteFailure('Couldn’t run the command.',e);
     }
     clearThinking(); finishTurn(done);
     return;
   }
   const shown=shownChat();
   if(log.querySelector('.j-empty')) clearLog();
-  offerOtherVersion(null);
   const optimistic=addUser(text,presentation);
   // The first message gives a chat its id. What is typed from here on is filed under it: under
   // "new" it came back in the next new chat.
   if(_draftKey==='new') _draftKey=state.currentId;
-  resetLive(); live.userRow=optimistic;
-  showThinking(); setBusy(true); compactOrb(true);
-  const {signal}=_abortCtrl=new AbortController(); _unsent=[text,presentation];
-  if(!await choiceTaken()&&!signal.aborted){
-    _unsent=null; clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); finishTurn(false); return;
+  const ctrl=beginReply(optimistic,null,presentation.reply), mine=live;
+  let res=null, no={};
+  _underway.set(mine.id,[shown,text,presentation]);
+  const chosen=await choiceTaken();   // the model that was just chosen answers, so the gateway knows of it first
+  if(chosen) try{
+    res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,reply:mine.id,...shown}),signal:ctrl.signal});
+    if(!res.ok||!res.body) no=await res.json().catch(()=>({}));
+  }catch(e){}
+  mine.sending=false; _underway.delete(mine.id);
+  const taken=!!(res&&res.ok&&res.body), why=chosen?no.error||'Cagentic isn\u2019t responding.':'';
+  if(live!==mine){   // stopped, or the chat was left, while the message was on its way
+    if(taken) ctrl.abort(); else await notSent(shown,text,presentation,why);
+    return;
   }
-  let res;
-  try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,...shown}),signal}); }
-  catch(e){
-    _unsent=null;
-    if(e.name==='AbortError') return;   // Stop and leaving the chat tidy up themselves
-    setConnectionState('offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
-    addNote('Cagentic isn\u2019t responding. Your draft was restored.',true); finishTurn(false); return;
+  if(!taken){
+    setConnectionState(res||!chosen?'online':'offline'); clearThinking(); removeOptimisticTurn(optimistic);
+    // Another window has asked something in this chat. Its reply is shown, and this message waits
+    // for it like one that is sent while a reply is being written.
+    if(no.code==='busy'&&await reconcileCurrent()&&state.busy){ _queue.unshift({id:mine.id,message:text,presentation}); saveDraft(); renderQueue(); syncHint(); return; }
+    if(no.code==='sent'&&await reconcileCurrent()) return;   // by another window, where it waited too
+    restoreComposerDraft(text,presentation);
+    if(chosen&&(!res||res.status!==403)) addNote('Couldn’t send your message. '+why+' It is back in the box.',true);
+    if(state.busy) finishTurn(false);
+    return;
   }
-  if(res&&res.ok&&res.body) _unsent=null;
-  else{
-    let detail='';
-    if(res&&!res.ok) try{ detail=String((await res.json()).error||''); }catch(e){}
-    _unsent=null;
-    setConnectionState(detail?'online':'offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
-    if(!res||res.status!==403) addNote(detail?detail+' Your message was not sent and your draft was restored.':'Your message could not be sent'+(res?' ('+res.status+')':'')+'. Your draft was restored.',true); finishTurn(false); return;
-  }
-  setConnectionState('online');
+  setConnectionState('online'); live.began=Date.now();
   try{
-    const outcome=await readSSE(res, handle);
+    const outcome=await followReply(res,ctrl);
+    if(live!==mine) return;
     clearThinking();
-    if(outcome.hadError){
-      if(outcome.refused){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
-      if(state.busy) finishTurn(false,!outcome.refused);
-      if(outcome.refused) await reconcileCurrent(outcome.errorText+' Your message was not sent and your draft was restored.');
-      return;
-    }
-    if(state.busy) finishTurn(true);
-  }catch(e){
-    if(e&&e.name==='AbortError') return;
-    setConnectionState('offline'); settleLiveBody(); clearThinking();
-    if(state.busy) finishTurn(false,false);
-    await reconcileCurrent('The connection to Cagentic was cut, so the reply ended early.');
-  }
+    if(outcome.refused){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
+    if(state.busy) finishTurn(outcome.ok,!outcome.refused);
+    if(outcome.refused) await reconcileCurrent('Couldn’t send your message. '+outcome.errorText+' It is back in the box.');
+  }catch(e){ await replyLost(ctrl,mine); }
 }
 
 // ---- ATTACHMENTS ------------------------------------------------------------
@@ -5568,7 +5896,7 @@ function _readAsBase64(file){
 }
 async function addFiles(files){
   // Every file at once: they appeared one by one, each after the one before it had been read.
-  const home=_draftKey, added=Array.from(files||[]).map(file=>{
+  const home=_draftKey, shown=shownChat(), added=Array.from(files||[]).map(file=>{
     const entry={file,name:file.name,size:file.size,kind:'text',pending:true,path:null,thumb:null};
     if(file.size>MAX_ATTACH_BYTES){ entry.pending=false; entry.error='This file is larger than '+MAX_ATTACH_BYTES/1048576+' MB.'; }
     else if(/^image\//.test(file.type)){
@@ -5579,14 +5907,14 @@ async function addFiles(files){
   });
   _attachments.push(...added); renderAttachments();
   for(const entry of added){
-    if(!entry.error&&!entry.removed) await _added(entry,home,async()=>api('/api/upload',{name:entry.name,data:await _readAsBase64(entry.file)}));
+    if(!entry.error&&!entry.removed) await _added(entry,home,async()=>api('/api/upload',{name:entry.name,data:await _readAsBase64(entry.file),...shown}));
   }
 }
 async function _added(entry,home,send){
   try{
     const r=await send();
     Object.assign(entry,{name:r.name||entry.name,path:r.path,kind:r.kind||entry.kind,size:r.size,chars:r.chars||0,pending:false});
-    if(_draftKey!==home){ if(!entry.removed) addToDraft(home,entry); return; }
+    if(_draftKey!==home){ if(!entry.removed) addToDraft(home,{files:[entry]}); return; }
     if(r.unseen) entry.unseenBy=state.settings.model;
   }catch(e){
     // The gateway's own words say what is wrong with the file. "upload failed" hid all of them.
@@ -5601,7 +5929,7 @@ window.addEventListener('message',e=>{
   const page=e.data&&e.data.addPage; if(!page) return;
   const entry={name:page.title||page.url,size:0,kind:'document',pending:!page.problem,error:page.problem||null,path:null,thumb:null};
   _attachments.push(entry); renderAttachments(); input.focus({preventScroll:true});
-  if(entry.pending) _added(entry,_draftKey,()=>api('/api/context/page',page));
+  if(entry.pending) _added(entry,_draftKey,()=>api('/api/context/page',{...page,...shownChat()}));
 });
 // Turn ready attachments into @path mentions appended to the outgoing message.
 function consumeAttachments(text){
@@ -5742,7 +6070,8 @@ function autoGrow(){
 // is done. There used to be room for one: a second replaced the first without a word, and the only
 // way to change it was to cancel it. Stopping the reply, or a failed turn, sends nothing, since the
 // conversation didn't go the way the message assumed: the first goes back into the box and the rest
-// wait for the next reply.
+// wait for the next reply. Each has an `id`, which will be the name of its reply: two windows can
+// know of the same waiting message and both send it, and it is answered once.
 let _queue=[], _queueAt=null;   // _queueAt: the place of the one being edited in the box
 function renderQueue(){
   const box=$('#queueBox'); if(!box) return;
@@ -5770,7 +6099,7 @@ function fromComposer(){
   return {message:outgoing.message,presentation:{displayText:typed,attachments:outgoing.attachments}};
 }
 function enqueue(q){
-  _queue.splice(_queueAt==null?_queue.length:_queueAt,0,q); _queueAt=null;
+  _queue.splice(_queueAt==null?_queue.length:_queueAt,0,q); _queueAt=null; q.id=q.id||newReplyId();
   saveDraft(); renderQueue(); syncHint();
   const status=$('#responseStatus'); if(status) status.textContent='Message queued. '+$('#queueHead').textContent+'.';
 }
@@ -5799,7 +6128,7 @@ $('#queueList').addEventListener('click',e=>{
     return;
   }
   // Whatever is in the box takes the place of the one being edited, so neither is lost.
-  const mine=fromComposer(), [q]=_queue.splice(i,1,...(mine?[mine]:[]));
+  const mine=fromComposer(), [q]=_queue.splice(i,1,...(mine?[{...mine,id:newReplyId()}]:[]));
   _queueAt=mine?null:i;
   restoreComposerDraft(q.message,q.presentation); renderQueue(); syncHint();
   input.focus(); input.setSelectionRange(input.value.length,input.value.length);
@@ -5819,7 +6148,7 @@ function syncHint(){
 // A paste many times longer than the model can read went out without a word, and the answer was
 // about what was left of it. Four characters to a token is close enough to tell.
 async function tooLong(chars){
-  let d; try{ d=await api('/api/context'); }catch(e){ return ''; }
+  let d; try{ d=await api(forChat('/api/context')); }catch(e){ return ''; }
   const parts=d.parts||{}, room=(d.limit||0)-(parts.instructions||0)-(parts.tools||0), size=Math.round(chars/4);
   if(room<=0||size<room*.9) return '';
   return 'It is about '+fmtTokens(size)+' tokens long and the model has room for '+fmtTokens(room)+', so it would miss part of it. Shorten it, or '+
@@ -6363,11 +6692,14 @@ function stFillNeeds(){
     // Redrawn only when something about it changed: a half-typed token would go, and the focus.
     const now=JSON.stringify([g.enabled,has[g.name]]);
     if(box.dataset.now===now) return;
-    const was=box.contains(document.activeElement)?document.activeElement:null, same=was&&(was.id?'#'+was.id:'[data-do="'+was.dataset.do+'"]');
+    const was=box.contains(document.activeElement)?document.activeElement:null, of=was&&was.dataset.name&&'[data-name="'+CSS.escape(was.dataset.name)+'"]';
+    const same=was&&(was.id?'#'+was.id:'[data-do="'+was.dataset.do+'"]'+(of||'')), typed=box.querySelector('textarea');
     box.dataset.now=now;
     const html=g.enabled&&has[g.name]?ST_NEEDS[g.name](has[g.name]):'';
     box.innerHTML=html; box.hidden=!html;
-    if(was) (box.querySelector(same)||document.getElementById('tg-'+g.name)).focus({preventScroll:true});
+    // One server's news mustn't cost what is being pasted for the next.
+    if(typed&&box.querySelector('textarea')) box.querySelector('textarea').value=typed.value;
+    if(was) (box.querySelector(same)||of&&box.querySelector(of)||document.getElementById('tg-'+g.name)).focus({preventScroll:true});
   });
   stWatchChrome();
 }
@@ -6393,13 +6725,38 @@ function stNeedsGithub(has){
     (has.problem?'<small class="st-provider-note st-problem" role="status">'+esc(has.problem)+'</small>':'')+
     (has.login?'':'<small class="st-provider-note"><a href="https://github.com/settings/personal-access-tokens" target="_blank" rel="noopener noreferrer">Create a token on GitHub</a>. You choose there which repositories it may see.</small>');
 }
+// Which servers there are and how each one is doing. It was a list of names, and one that couldn't
+// start said so only in the middle of a chat.
 function stNeedsServers(has){
-  return (has.servers||[]).length?'':'<p class="st-needs-line">None is set up yet. <a href="https://github.com/Darthness2/Cagentic#configuring-mcp-servers" target="_blank" rel="noopener noreferrer">How to add one</a></p>';
+  const all=has.servers||[], of=s=>' data-name="'+esc(s.name)+'"';
+  const row=s=>'<div class="st-mem-row"><div class="st-mem-text"><span>'+esc(s.name)+'</span><small'+(s.state==='failed'?' class="pending"':'')+' role="status">'+esc(s.said)+'</small></div><div class="st-mem-acts">'+
+    (s.state==='idle'||s.state==='failed'?'<button class="st-btn" type="button" data-do="server-check"'+of(s)+'><span>'+(s.state==='idle'?'Check':'Try again')+'</span></button>':'')+
+    '<label class="toggle"><input type="checkbox" data-do="server-switch"'+of(s)+' aria-label="Use '+esc(s.name)+'"'+(s.state==='off'?'':' checked')+' /><span></span></label>'+
+    '<button class="icon-btn" type="button" data-do="server-remove"'+of(s)+' aria-label="Remove '+esc(s.name)+'" title="Remove"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>';
+  return (all.length?'<div class="st-servers">'+all.map(row).join('')+'</div>':'<p class="st-needs-line"><span class="st-dot" aria-hidden="true"></span>None is set up yet.</p>')+
+    (has.problem?'<small class="st-provider-note st-problem" role="status">'+esc(has.problem)+'</small>':'')+
+    '<div class="st-inline"><textarea id="setServer" class="st-textarea mono" rows="4" spellcheck="false" autocomplete="off" aria-label="Block or address of a server" placeholder="'+esc('{"mcpServers": {"notion": {"command": "npx", \u2026}}}')+'"></textarea>'+stDo('server-add','Add')+'</div>'+
+    '<small class="st-provider-note">Paste the block that the server\u2019s own page shows, with your key in it. It often begins with \u201cmcpServers\u201d. A server is a program that runs on this computer, so only add one you trust. <a href="https://github.com/Darthness2/Cagentic#configuring-mcp-servers" target="_blank" rel="noopener noreferrer">How to add one</a></small>';
 }
-// Chrome comes and goes while this page is open, and the page says so by itself.
+let _stServerAt=false;
+async function stServer(change){
+  // Not by disabling the button that was pressed: it would lose the focus.
+  if(!_stServerAt){
+    _stServerAt=true;
+    const since=mm.changes;
+    try{ adoptSettings(await api('/api/servers',change),since); if(change.do==='add') $('#setServer').value=''; stStatus(change.do==='check'?'':'Saved'); }
+    catch(e){ stStatus(e.message||'That didn\u2019t work. Try again.',true); }
+    _stServerAt=false;
+  }
+  $('#needs-mcp').dataset.now='';  // a switch that changed nothing goes back
+  stRenderToolGroups();
+}
+// Chrome comes and goes while this page is open, and a server takes a while to start. The page says
+// so by itself.
 let _stChromeTimer=null;
 function stWatchChrome(){
-  const looks=stToolsOn('browser')&&_stPane==='tools'&&!$('#settingsModal').classList.contains('hidden');
+  const starting=(((state.settings||{}).connections||{}).mcp||{}).servers||[];
+  const looks=(stToolsOn('browser')||stToolsOn('mcp')&&starting.some(s=>s.state==='starting'))&&_stPane==='tools'&&!$('#settingsModal').classList.contains('hidden');
   clearTimeout(_stChromeTimer); _stChromeTimer=null;
   if(looks) _stChromeTimer=setTimeout(async()=>{
     try{ const now=await api('/api/connections'); if(state.settings) state.settings.connections=now; }catch(e){}
@@ -6424,6 +6781,16 @@ $('#stPane-tools').addEventListener('click',e=>{
     if(!box.value.trim()){ box.focus(); stStatus('Paste the token first.',true); return; }
     stGithub(box.value.trim(),btn);
   }
+  else if(what==='server-check') stServer({do:'check',name:btn.dataset.name});
+  else if(what==='server-add'){
+    const box=$('#setServer');
+    if(!box.value.trim()){ box.focus(); stStatus('Paste the block first.',true); return; }
+    stServer({do:'add',text:box.value});
+  }
+  else if(what==='server-remove') showConfirm('Its settings are deleted, and the key in them too.',()=>stServer({do:'remove',name:btn.dataset.name}),{title:'Remove \u201c'+btn.dataset.name+'\u201d?',ok:'Remove server'});
+});
+$('#stPane-tools').addEventListener('change',e=>{
+  if(e.target.dataset.do==='server-switch') stServer({do:'switch',name:e.target.dataset.name,on:e.target.checked});
 });
 $('#stPane-tools').addEventListener('keydown',e=>{
   if(e.key==='Enter'&&e.target.id==='setGithubToken'){ e.preventDefault(); $('[data-do="github-save"]').click(); }

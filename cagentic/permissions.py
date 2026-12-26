@@ -41,8 +41,10 @@ import re
 import shutil
 import subprocess
 import time
+from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from .state import AppState
 
@@ -866,6 +868,10 @@ def can_use_tool(
     # A group the caller does not have is not a thing to approve or deny, it is
     # a thing that does not exist for them.
     if not tool_is_enabled(name, state):
+        if state.unattended:
+            # It isn't switched off, as the line for a chat says: this agent just hasn't got it.
+            there = tool_is_enabled(name, replace(state, tool_allowlist=None))
+            return False, NOBODY_TO_ASK if there else NOT_GIVEN
         return False, f"tool '{name}' is not in an enabled tool group"
 
     # Dry-run is stronger than every cached/session permission and cannot be
@@ -883,7 +889,7 @@ def can_use_tool(
             return False, f"denied by rule {rule}"
 
     cached = state.permissions.get(name)
-    if cached == "never" or (name == "bash_async" and state.permissions.get("run_bash") == "never"):
+    if _never(name, state):
         return False, NEVER_ALLOWED
 
     # Plan-mode gate: only read-only tools are allowed. Above every kind of
@@ -903,10 +909,7 @@ def can_use_tool(
         if cached == "always":
             return True, "permission cache: always"
         for rule in session_rules(state):
-            # "Changes to files in src" is what the button said, whichever of
-            # the editing tools makes the next one.
-            tool = _split_rule(rule)[0]
-            same = tool if tool in EDIT_TOOLS and name in EDIT_TOOLS else name
+            same = _split_rule(rule)[0] if _same_tool(rule, name) else name
             if _allow_rule_covers(rule, same, args, workspace):
                 return True, f"approved earlier: {rule}"
 
@@ -966,8 +969,51 @@ def can_use_tool(
     if answer == "yes":
         return True, "user approved"
     if answer == "unanswered":
-        return False, NOT_ANSWERED
+        return False, NOBODY_TO_ASK if state.unattended else NOT_ANSWERED
     return False, USER_DENIED
+
+
+def runs_unasked(name: str, state: AppState) -> bool:
+    """Whether a call of this tool can go through `can_use_tool` with nobody to ask. Some of them,
+    at least: a rule can name one command or one folder.
+
+    A helper is only given these. It used to be shown every tool of the chat, and a small model
+    spent its steps on calls that could not be approved.
+    """
+    rules = effective_rules(state)
+    if not tool_is_enabled(name, state) or _never(name, state):
+        return False
+    if any(_deny_rule_covers(rule, name, {}, state.workspace) for rule in rules["deny"]):
+        return False
+    if state.dry_run or state.plan_mode:
+        return name in READ_ONLY and not state.ask_all
+    if state.permissions.get(name) == "always":
+        return True
+    if any(_same_tool(rule, name) for rule in session_rules(state)):
+        return True
+    if state.ask_all:
+        return False
+    return (
+        name in READ_ONLY
+        or name in OWN_BOOKKEEPING
+        or state.yolo
+        or any(_split_rule(rule)[0] == name for rule in rules["allow"])
+        or (state.approval_mode == "accept_edits" and name in EDIT_TOOLS)
+    )
+
+
+def _never(name: str, state: AppState) -> bool:
+    answers = state.permissions
+    return answers.get(name) == "never" or (
+        name == "bash_async" and answers.get("run_bash") == "never"
+    )
+
+
+def _same_tool(rule: str, name: str) -> bool:
+    """ "Changes to files in src" is what the button said, whichever of the editing tools makes the
+    next one."""
+    tool = _split_rule(rule)[0]
+    return tool == name or (tool in EDIT_TOOLS and name in EDIT_TOOLS)
 
 
 # Reasons people see, in a tool row or after "permission denied:".
@@ -975,6 +1021,8 @@ USER_DENIED = "denied by the user"
 NEVER_ALLOWED = "denied by the user, who said never"
 ALREADY_DENIED = "denied by the user a moment ago"
 NOT_ANSWERED = "not approved, because nobody answered"
+NOBODY_TO_ASK = "not approved, because nobody can be asked here"
+NOT_GIVEN = "this is not one of the tools you were given"
 PLAN_MODE = "plan mode is on, so nothing can be changed yet"
 DRY_RUN = "dry run is on, so nothing is changed"
 
@@ -999,6 +1047,8 @@ def denial_text(reason: str, tool: str = "") -> str:
         advice = (
             "Do not try this again now. Say what you wanted to do and why, and let the user decide."
         )
+    elif reason in (NOBODY_TO_ASK, NOT_GIVEN):
+        advice = "Do not try it another way. Go on without it, and say in your answer what is left."
     elif reason == PLAN_MODE:
         advice = (
             "Read what you need, then call exit_plan_mode with your plan for the user to approve."
@@ -1080,7 +1130,7 @@ def change_target(name: str, args: dict, workspace: Path) -> dict[str, str]:
 REQUEST_MAX_CHARS = 4000
 
 # Alone, one of these needs no name in front: "Open this page?", then the address.
-_SAYS_IT_ALL = frozenset("url path text title message name query content question".split())
+_SAYS_IT_ALL = frozenset("url path text title message name query content question prompt".split())
 _SECRET_ARG = re.compile(r"password|passwd|secret|token|api_?key", re.IGNORECASE)
 # Direction marks and zero-width characters can make a command read as another one.
 _INVISIBLE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
@@ -1097,7 +1147,36 @@ def _in_words(name: str, args: dict) -> dict:
         return args
 
 
-def describe_request(name: str, args: dict) -> str:
+def _mcp_request(args: dict, state: AppState | None) -> str:
+    """A call to a connected tool: which one, what its server says it does, and what is sent there.
+
+    It was a line of JSON under two names, for something that can delete a page or write to a
+    colleague.
+    """
+    server, tool = str(args.get("server") or "?"), str(args.get("tool") or "?")
+    lines = [f"{tool} in {server}"]
+    about = getattr(getattr(state, "mcp", None), "about", None)
+    if about is not None and (said := about(server, tool)):
+        lines.append(f"What {server} says it does: {said}")
+    given = args.get("arguments")
+    if isinstance(given, dict) and given:
+        # What is empty too: an empty text can be what empties a page.
+        lines += ["", *_lines({k: '""' if v == "" else v for k, v in given.items()}.items())]
+    return "\n".join(lines)
+
+
+def _lines(items: Iterable[tuple[str, Any]]) -> list[str]:
+    lines = []
+    for key, value in items:
+        if _SECRET_ARG.search(str(key)):
+            value = "••••"
+        elif not isinstance(value, str):
+            value = json.dumps(value, ensure_ascii=False, default=str)
+        lines.append(f"{str(key).replace('_', ' ')}: {value}")
+    return lines
+
+
+def describe_request(name: str, args: dict, state: AppState | None = None) -> str:
     """Everything the call would do, in full, for an approval prompt.
 
     The one-line summary stops at 77 characters and is empty for a dozen tools,
@@ -1108,20 +1187,17 @@ def describe_request(name: str, args: dict) -> str:
         text = str(args.get("command") or "")
     elif name == "exit_plan_mode":
         text = str(args.get("plan") or "")
+    elif name == "mcp_call":
+        text = _mcp_request(args, state)
     else:
-        lines = []
-        for key, value in _in_words(name, args).items():
-            if value in (None, "", [], {}):
-                continue
-            if _SECRET_ARG.search(str(key)):
-                value = "••••"
-            elif not isinstance(value, str):
-                value = json.dumps(value, ensure_ascii=False, default=str)
-            lines.append((str(key), value))
-        if len(lines) == 1 and lines[0][0] in _SAYS_IT_ALL:
-            text = lines[0][1]
-        else:
-            text = "\n".join(f"{key.replace('_', ' ')}: {value}" for key, value in lines)
+        if name in ("agent_call", "agent_call_async") and args.get("prompt"):
+            # A name for the job and a narrower set of tools give nobody more to decide.
+            args = {k: v for k, v in args.items() if k not in ("title", "tools")}
+        said = {k: v for k, v in _in_words(name, args).items() if v not in (None, "", [], {})}
+        key = next(iter(said), "")
+        text = "\n".join(_lines(said.items()))
+        if len(said) == 1 and key in _SAYS_IT_ALL:
+            text = text.partition(": ")[2]
     text = _INVISIBLE.sub(lambda m: f"\\u{ord(m.group()):04x}", text).strip()
     if len(text) > REQUEST_MAX_CHARS:
         keep = REQUEST_MAX_CHARS // 2
@@ -1281,7 +1357,7 @@ def terminal_resolver(name: str, args: dict, state: AppState) -> str:
     # the biggest trust gap in the REPL. As much of it as leaves the question on the screen.
     rows = shutil.get_terminal_size((80, 24)).lines
     patch = describe_change(name, args, state, max_lines=min(PREVIEW_MAX_LINES, max(8, rows - 10)))
-    request = "" if patch else describe_request(name, args)
+    request = "" if patch else describe_request(name, args, state)
     if patch:
         print(patch)
     elif planned and request:

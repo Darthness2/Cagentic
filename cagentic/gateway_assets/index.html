@@ -95,9 +95,9 @@
       <svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg>
       <span>Settings</span>
     </button>
-    <div class="gateway-status" title="This gateway runs locally" role="status" aria-live="polite">
+    <div class="gateway-status" title="Cagentic is starting" role="status" aria-live="polite">
       <span id="gatewayStatusDot" class="gateway-status-dot loading" aria-hidden="true"></span>
-      <span id="gatewayStatusText">Connecting&#8230;</span>
+      <span id="gatewayStatusText">Starting&#8230;</span>
       <span class="gateway-version">v<span id="versionSpan">--</span></span>
     </div>
   </div>
@@ -207,6 +207,10 @@
   </main>
 
   <section class="cmd-area" aria-label="Message composer">
+    <div id="besideBox" class="queue hidden" role="group" aria-labelledby="besideHead">
+      <p id="besideHead" class="queue-head">In the background</p>
+      <ul id="besideList" class="queue-list"></ul>
+    </div>
     <div id="queueBox" class="queue hidden" role="group" aria-labelledby="queueHead">
       <p id="queueHead" class="queue-head"></p>
       <ul id="queueList" class="queue-list"></ul>

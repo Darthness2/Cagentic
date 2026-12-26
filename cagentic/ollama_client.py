@@ -502,6 +502,14 @@ def _explain_known_error(status: int, body: str) -> str:
         )
     if status == 503 and "server busy" in b:
         return "Ollama has too many requests waiting already. Wait a moment, then try again."
+    if status == 500 and "llama-server binary not found" in b:
+        # A virus scanner took it, or an update was cut short. The way out was "pick another model",
+        # and then the list of folders it had looked in.
+        return (
+            "Ollama is missing the part of itself that runs models, so none of them can answer. "
+            "Download Ollama again from ollama.com/download and install it over this one. Your "
+            "models stay."
+        )
     if status == 500 and "read gguf metadata" in b:
         return _explain_bad_file(body)
     # A GGUF that Ollama's bundled llama.cpp can't read, such as extra tensors (multi-token
@@ -1018,12 +1026,15 @@ class OllamaClient:
         for model in used_briefly(self.host):
             self.unload(model)
 
+    def memory_options(self) -> dict[str, Any]:
+        """What this client has a model loaded with. With others Ollama loads it again."""
+        return {**({"num_ctx": self.num_ctx} if self.num_ctx else {}), **self.load_options}
+
     def loads_again(self, m: dict) -> bool:
         """Whether our next message makes Ollama load a model again that is in memory (*m*, from
         `loaded_models`), because it has other memory options. False when that can't be told."""
         name = names_of(self.host, str(m.get("name") or ""), str(m.get("digest") or ""))[0]
-        wanted: dict[str, Any] = {"num_ctx": self.num_ctx} if self.num_ctx else {}
-        wanted.update(self.load_options)
+        wanted = self.memory_options()
         if _LAST_ASKED.get((self.host, model_key(name)), wanted) != wanted:
             return True
         loaded = int(m.get("context_length") or 0)

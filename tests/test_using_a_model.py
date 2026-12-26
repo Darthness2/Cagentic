@@ -103,6 +103,11 @@ def test_a_model_has_one_readable_name() -> None:
         "gpt-oss:20b": "GPT-OSS 20B",
         "deepseek-r1:8b": "DeepSeek R1 8B",
         "qwen3-vl:8b": "Qwen3 VL 8B",
+        "lfm2.5:8b": "LFM2.5 8B",
+        "smollm3:3b": "SmolLM3 3B",
+        "glm4:9b": "GLM 4 9B",
+        "glm-4.7-flash": "GLM 4.7 Flash",
+        "olmo3:7b": "OLMo 3 7B",
         "magnitude:local:My model:ab12": "My model",
         "anthropic:claude-haiku-4-5-20251001": "Claude Haiku 4.5",
         "anthropic:claude-3-5-sonnet-latest": "Claude 3.5 Sonnet",
@@ -405,6 +410,7 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     Stop after 3; and a model chosen in the middle of a wait began with the seconds of the first."""
     setup = r"""
     const kept={}, wait={phase:'loading',spec:'gemma3:12b',since:Date.now()-5000,again:false};
+    const clock=()=>Date.now();
     const LOAD_TIMES_KEY='k', localStorage={getItem:()=>kept.k||'{}',setItem:(k,v)=>{ kept.k=v; }};
     const live={thinking:{}}, mbKey=n=>n, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{};
     """
@@ -634,6 +640,7 @@ def _box(expr: str):
         f"(()=>{{ {expr} }})()",
         "fromComposer",
         "queueMessage",
+        "newReplyId",
         "enqueue",
         "commandIn",
         "unqueue",

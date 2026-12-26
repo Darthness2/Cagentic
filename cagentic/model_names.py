@@ -18,13 +18,11 @@ from collections.abc import Iterable
 from typing import NamedTuple
 
 _WORDS = {
-    **{"deepseek": "DeepSeek", "gpt": "GPT", "oss": "OSS", "glm": "GLM", "vl": "VL", "ocr": "OCR"},
-    **{"moe": "MoE", "qwq": "QwQ", "smollm": "SmolLM", "smollm2": "SmolLM2", "smollm3": "SmolLM3"},
-    **{"minicpm": "MiniCPM", "codellama": "Code Llama", "llava": "LLaVA", "olmo": "OLMo"},
-    **{"olmo2": "OLMo 2", "starcoder": "StarCoder", "starcoder2": "StarCoder2"},
-    **{"exaone": "EXAONE", "tinyllama": "TinyLlama", "lfm2": "LFM2", "lfm2.5": "LFM2.5"},
-    **{"bge": "BGE", "qat": "QAT", "embeddinggemma": "EmbeddingGemma"},
-    **{"codegemma": "CodeGemma", "medgemma": "MedGemma"},
+    **{"deepseek": "DeepSeek", "gpt": "GPT", "oss": "OSS", "glm": "GLM", "lfm": "LFM"},
+    **{"bge": "BGE", "vl": "VL", "ocr": "OCR", "moe": "MoE", "qwq": "QwQ", "qat": "QAT"},
+    **{"smollm": "SmolLM", "minicpm": "MiniCPM", "codellama": "Code Llama", "llava": "LLaVA"},
+    **{"olmo": "OLMo", "starcoder": "StarCoder", "exaone": "EXAONE", "tinyllama": "TinyLlama"},
+    **{"embeddinggemma": "EmbeddingGemma", "codegemma": "CodeGemma", "medgemma": "MedGemma"},
     # Every model offered for chat is tuned to follow instructions; Google spells that "-it".
     **{"it": "", "latest": "", "gguf": "", "i1": ""},
 }
@@ -32,7 +30,7 @@ _FLAGS = re.IGNORECASE | re.ASCII
 # Families written with a space before the version ("Gemma 3"), unlike "Qwen3".
 _SPACED = re.compile(
     r"(gemma|llama|mistral|mixtral|ministral|magistral|devstral|codestral|phi|granite|falcon"
-    r"|command|hermes|dolphin|small|nemotron|yi)(\d.*)",
+    r"|command|hermes|dolphin|small|nemotron|yi|glm|olmo|exaone)(\d.*)",
     _FLAGS,
 )
 _BUILD = re.compile(
@@ -60,6 +58,10 @@ def _word(word: str) -> str:
         return word[:-1].lower() + "B"
     if spaced := _SPACED.fullmatch(word):
         return f"{_word(spaced[1])} {spaced[2]}"
+    # "lfm2.5" and "smollm3" are LFM2.5 and SmolLM3, with the version right behind the name.
+    versioned = re.fullmatch(r"([a-z]+)(\d.*)", word, _FLAGS)
+    if versioned and (family := _WORDS.get(versioned[1].lower())):
+        return family + versioned[2]
     return word if re.search(r"[A-Z]", word) else word[:1].upper() + word[1:]
 
 

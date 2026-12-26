@@ -17,11 +17,20 @@ publishes a release.
   `localhost` took that long each time.
 - **An error is one plain sentence and stays with the chat.** A model without tool support can
   answer, and an example in JSON no longer runs as a tool.
+- **A reply goes on without you.** Open another chat and ask something there, reload the page or
+  close the window: the reply is written to its end, and is all there when you come back, with what
+  it wants to ask you. The sidebar shows where one is being written, where one waits for you and
+  where a new one is. All of these used to end it. Quitting asks first.
+- **A second window catches up when you turn to it,** Chrome's side panel beside the app for
+  instance. It joins the reply that is being written, and shows what was changed in the first one.
 - **The first message is never lost,** not even when Cagentic is closed during the reply. An app
   window, a terminal and a phone can use one chat: before, the last one to save won.
 - **A chat looks the same when you open it again.** Steps, times, cards and answered buttons stay as
   they were.
-- **Edit and Regenerate hit the right message,** and the earlier reply can be brought back.
+- **Every version of a reply and of a question stays.** "2/3" with two arrows under it leafs through
+  them, each with all that came after it, also when the chat is opened again. Editing an earlier
+  message removed everything below it for good.
+- Edit and Regenerate hit the right message, also in a long chat.
 - Opening a chat doesn't move it to the top, and chats are named after what they are about.
 - **Word, Excel, PowerPoint and PDF files can be read.** A file that can't be is refused with the
   reason, and Turkish and other letters in names and texts arrive as they are.
@@ -66,7 +75,8 @@ publishes a release.
 - **The top of the window follows the model during a chat too.** It says at once when Ollama stops, and
   "Waiting for Ollama to answer" with what helps when it hangs. It went on saying "Loading".
 - **A model that can't be loaded comes with the step that helps:** a lower context length, room in
-  memory, starting the engine, or a fresh download of a file that is damaged.
+  memory, starting the engine, a fresh download of a file that is damaged, or installing Ollama again
+  when the part of it that runs models is gone.
 - **Two big models no longer load at the same time,** one in Ollama and one in Magnitude, on a
   computer that has room for one. The second says what it waits for, and a model that another program
   pushed out is loaded again.
@@ -82,6 +92,21 @@ publishes a release.
 - A longer context length is only advised for models that can have one.
 - **What didn't work is said in one way:** "Couldn't delete the chat. Another program is using its
   file. Try again in a moment." Some of these sentences were about a gateway or an event stream.
+
+### ChatGPT and Claude models
+
+- **Current OpenAI models answer again,** use tools and show their thinking. Every one since GPT-5.6
+  failed on the first message.
+- **Claude shows its thinking,** and goes on with it after every step. "Think before answering" and
+  the effort setting reach the models of both services.
+- **They get the pictures you send.** Both were asked without them, and nothing said so.
+- **What went wrong is one sentence with what helps:** no credit left, a key that isn't accepted, a
+  school or office that looks into secure connections. It was the line of a web library.
+- **A limit per minute is waited out,** with a countdown and a working Stop, and a connection that was
+  gone for a moment is made again. Both ended the reply, also at step 20 of a job.
+- A chat goes on when you change from one company's model to another's, and after a reply that a
+  safety check stopped. Every later message was refused.
+- DeepSeek, Kimi, Gemini and Mistral models can finish a job with tools. They ended at the second step.
 
 ### One look
 
@@ -123,6 +148,22 @@ publishes a release.
   next message, with Undo. It used to be on screen for a blink.
 - A plan you approved, or didn't, stays in the chat, also after you open it again.
 - A question from the model takes an answer in your own words first, and has a Skip button.
+
+### Helpers and work in the background
+
+- **What was done in the background is there when it is done.** The answer comes into its chat by
+  itself, and the bell leads to it when that chat isn't open. It waited for your next message, and was
+  lost when Cagentic was closed before that.
+- **You see what a helper is at,** "Asking a helper · Read notes.txt, 3 lines", and above the message
+  box what still runs in the background, with Stop.
+- **A helper says what it really did.** One that failed, or wasn't allowed to save its file, was shown
+  as done, and the model reported success.
+- A helper can do no more than its chat may do without asking. It had the web where you had switched
+  it off.
+- With a local model a helper begins to work much sooner, in our test after 7 seconds instead of 86.
+- Quitting asks when something still runs, an update waits for it, and after a power cut the chat says
+  what was cut off.
+- Commands find programs that you installed while Cagentic was open.
 
 ### Reminders, calendar and routines
 
@@ -168,6 +209,26 @@ publishes a release.
   side panel shows your chat and can add the page you are looking at to your message. If you had the
   extension before, remove it once and add it again.
 - A link to a file on this computer, dropped into a message, tells the model which file it is.
+
+### MCP servers, calendars and mail
+
+- **The setup block on an MCP server's page works as you copied it.** Paste it under Settings > Tools >
+  MCP servers, which also says how each server is doing. Such a block was passed over without a word,
+  and a quotation mark that was missing in it kept Cagentic from opening.
+- **A server may take its time to start, and when it can't you read why:** "npx isn't installed on this
+  computer. It comes with Node.js". After ten seconds it was "timeout waiting for 'initialize'".
+- The question before a connected tool is used names the tool, its server and each value it is given.
+- **Connecting a calendar or a mailbox says whether it worked.** It is read at once, and what is wrong
+  comes with what helps, such as the app password that Google, Apple and Yahoo ask for. A wrong
+  password was "OK", and nothing ever arrived.
+- **Your mail password only goes to a server that proves who it is.** Anybody on the same network could
+  have asked for it.
+- **A calendar shows what repeats,** and what was moved or called off, at the hour it has where it was
+  written. A weekly meeting was there once, on its first day.
+- What you change or delete on your phone in a connected calendar stays that way. Cagentic undid it.
+- A mail you have read on the phone is no longer new here.
+- **The model can't read your keys out of the settings any more.** It could ask for some of them
+  without a question, and a cloud model then had them.
 
 ### Charts and cards
 

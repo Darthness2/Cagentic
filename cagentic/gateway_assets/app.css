@@ -496,6 +496,8 @@ body {
 .msg-row.assistant .msg-actions.reply { padding-left: 0; }
 .msg-row.assistant.tool-only .msg-actions.reply,
 .msg-row.assistant.tool-only .msg-body:empty { display: none; }
+/* What a helper found by itself is nobody's answer: there is no question to ask once more. */
+.msg-row.assistant.apart [data-act="regen"] { display: none; }
 /* The mark on its own, the way the app draws it beside a reply — it used to sit in a bordered,
    shadowed chip that nothing on iOS has, which made the same mark read as a different element. */
 .j-avatar {
@@ -2252,7 +2254,9 @@ kbd {
   .mb-head { flex-wrap: wrap; row-gap: var(--s-2); }
   .mb-head h2 { position: static; flex: 1; width: auto; height: auto; clip-path: none; }
   .mb-tabs { order: 1; flex: 1 0 100%; margin: 0; }
-  .mb-tab { flex: 1 1 auto; justify-content: center; padding-inline: 4px; font-size: var(--fs-xs); }
+  .mb-tab { flex: 1 1 auto; justify-content: center; padding-inline: 2px; font-size: var(--fs-xs); }
+  /* The line above the list says how many there are. Here the number pushed its tab over the edge. */
+  .mb-count { display: none; }
   .mb-head { padding-right: var(--s-3); }
   /* "Ge…" was left of the name beside all the buttons. Unload is behind the dots as well. */
   .mb-installed > .mb-btn.quiet { display: none; }
@@ -2415,6 +2419,11 @@ kbd {
 .st-needs[hidden] { display: none; }
 .st-needs + .st-row { border-top: 1px solid var(--border); }
 .st-needs .st-inline { align-self: stretch; max-width: 460px; }
+.st-needs .st-inline:has(> .st-textarea) { max-width: none; align-items: flex-end; }
+.st-inline > .st-textarea { flex: 1; min-width: 0; min-height: 0; font: var(--fs-xs)/1.5 var(--code); }
+.st-servers { align-self: stretch; border: 1px solid var(--border); border-radius: var(--r-control); }
+.st-servers .st-mem-acts { align-items: center; gap: var(--s-2); }
+.st-servers .st-mem-acts .toggle { margin-right: 0; }
 .st-needs-line { display: flex; align-items: center; gap: var(--s-2); color: var(--text-2); font-size: var(--fs-xs); line-height: 1.5; }
 .st-needs-line a { color: var(--text); text-underline-offset: 2px; }
 .st-needs-line .st-dot { margin: 0 3px; }
@@ -3120,8 +3129,8 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .tool-row:not(.pending):not(.bad) .tool-ok { display: block; }
 .tool-row.bad .tool-bad { display: block; color: var(--hot); }
 .tool-row.unrun .tool-bad { color: var(--text-dim); }
-.tool-row.pending .tool-spin {
-  display: block; width: 10px; height: 10px; border-radius: var(--r-pill);
+.tool-row.pending .tool-spin, .queue-row .tool-spin {
+  display: block; flex: none; width: 10px; height: 10px; border-radius: var(--r-pill);
   border: 1.5px solid var(--border-h); border-top-color: var(--text);
   animation: spin .8s linear infinite;
 }
@@ -3139,7 +3148,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .tool-view.prose pre { font-family: var(--ui); white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-view .cmd { color: var(--text); font-weight: 500; white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-view .dm { color: var(--text-dim); }
-.tool-view .step-note { display: block; margin-top: var(--s-2); color: var(--text-dim); font: var(--fs-xs)/1.5 var(--ui); white-space: normal; }
+.tool-view .step-note { display: block; margin-top: var(--s-2); color: var(--text-dim); font: var(--fs-xs)/1.5 var(--ui); white-space: pre-line; }
 .tool-view .cb-lang { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cb-acts { display: flex; gap: var(--s-4); flex-shrink: 0; margin-left: var(--s-3); }
 .cb-act { padding: 0; border: 0; background: none; color: var(--text-2); font: var(--fs-xs) var(--ui); text-decoration: none; cursor: pointer; transition: color var(--t-fast) var(--ease); }
@@ -3183,6 +3192,13 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 /* Which model wrote it and how fast is for the curious: on the latest reply, and on any reply you
    point at, beside the copy button instead of on a line of its own under every answer. */
 .msg-actions.reply { align-items: center; margin-left: -8px; }
+/* Which of several versions this is stays in sight: nothing else says that there are more. */
+.msg-row.versioned .msg-actions { opacity: 1; transform: none; }
+.versions { display: inline-flex; align-items: center; color: var(--text-dim); font: var(--fs-xs)/1.4 var(--ui); font-variant-numeric: tabular-nums; }
+.versions button { width: 24px; }
+.versions button:first-child .ico { transform: scaleX(-1); }
+.versions > span { padding: 0 var(--s-1); }
+.versions button:disabled { opacity: .35; pointer-events: none; }
 .msg-actions .done-stats { padding: 0; margin-left: var(--s-2); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: default; }
 .msg-row.assistant .done-stats { opacity: 0; transition: opacity var(--t-fast) var(--ease); }
 .msg-row.assistant:hover .done-stats,
@@ -3193,7 +3209,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 @media (prefers-reduced-motion: reduce) {
   .think-box.live .think-label,
   .thinking-row .thinking-label { animation: none; background: none; color: var(--text-2); }
-  .tool-row.pending .tool-spin { animation: none; }
+  .tool-row.pending .tool-spin, .queue-row .tool-spin { animation: none; }
   .cursor > :last-child::after, .cursor li:last-child::after { animation: none; }
 }
 
@@ -3269,6 +3285,8 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .queue-row { display: flex; align-items: center; gap: var(--s-1); min-height: 32px; font-size: var(--fs-sm); }
 .queue-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
 .queue-files { flex: none; margin-right: var(--s-2); color: var(--text-dim); font-size: var(--fs-xs); }
+.queue-row .tool-spin { margin-right: var(--s-1); }
+.queue-now { margin-left: var(--s-2); color: var(--text-dim); }
 .queue-row .icon-btn.sm { flex: none; width: 28px; height: 28px; }
 .queue-row .icon-btn.sm .ico { width: 14px; height: 14px; }
 
@@ -3341,6 +3359,20 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .naming > .sg-disclosure .sg-folder { margin-right: 0; }
 .sess-in-project .name-field { margin-left: calc(var(--row-in) - var(--s-2) + 2px); }
 .conversation-heading .name-field { flex: 0 1 360px; height: 32px; text-align: center; font-weight: 500; }
+/* What goes on in a chat that isn't open, told apart by shape as well as by colour: a ring that
+   turns, a dot with a halo, a plain dot. It ends where the shortcuts above the list end. Under the
+   pointer the row's buttons take its place: side by side they stood elsewhere than in other rows. */
+.chat-mark { flex: none; width: 8px; height: 8px; margin-right: var(--s-2); border-radius: var(--r-pill); background: var(--text); }
+.chat-mark.waiting { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent); }
+.chat-mark:is(.answering, .helping) { border: 1.5px solid var(--text-2); border-right-color: transparent; background: none; animation: spin 1.4s linear infinite; }
+:is(.chat-item-j, .sess-project):is(:hover, :focus-within, :has(> :is(.ci-menu-btn, .sg-menu)[aria-expanded="true"])) > .chat-mark { display: none; }
+#logsBtn { position: relative; }
+#logsBtn:is([data-mark="waiting"], [data-mark="new"])::after {
+  content: ""; position: absolute; top: 6px; right: 6px; width: 7px; height: 7px; border-radius: var(--r-pill);
+  background: var(--text); box-shadow: 0 0 0 2px var(--bg);
+}
+#logsBtn[data-mark="waiting"]::after { background: var(--warn); }
+@media (prefers-reduced-motion: reduce) { .chat-mark:is(.answering, .helping) { animation: none; } }
 @media (pointer: coarse) {
   .ci-menu-btn, .sess-project :is(.sg-menu, .sg-new) { opacity: 1; }
   .ci-menu-btn, .sess-group-head :is(.sg-menu, .sg-new, .sg-add) { width: 44px; min-width: 44px; height: 44px; }
@@ -3348,6 +3380,10 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
   .sess-project .sg-new { right: 44px; }
   .chat-item-j .ci-title, .chat-item-j:is(:hover, :focus-within, :has([aria-expanded="true"])) .ci-title { padding-right: 44px; }
   .sess-project .sg-disclosure, .sess-project:is(:hover, :focus-within, :has(.sg-menu[aria-expanded="true"])) .sg-disclosure { padding-right: 88px; }
+  /* Where the buttons always show, it stands before them. */
+  :is(.chat-item-j, .sess-project):not(#_) > .chat-mark { display: block; margin-right: 44px; }
+  .sess-project:not(#_) > .chat-mark { margin-right: 88px; }
+  .chat-item-j:has(> .chat-mark):not(#_) .ci-title, .sess-project:has(> .chat-mark):not(#_) .sg-disclosure { padding-right: var(--s-2); }
 }
 /* In a low window half the sidebar was buttons. The version is in Settings too. */
 @media (max-height: 640px) and (pointer: fine) {
@@ -3443,8 +3479,10 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .thinking-row .thinking-text { padding-top: 0; }
 .thinking-row .thinking-main { flex-wrap: nowrap; min-height: 28px; align-items: center; min-width: 0; }
 .thinking-row :is(.thinking-label, .thinking-timer) { flex: none; white-space: nowrap; }
-.thinking-about { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); }
-.thinking-about:empty, .thinking-row .thinking-timer:empty { display: none; }
+.thinking-about, .thinking-at { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); }
+/* Where there is little room, what a helper is at matters more than its whole job. */
+.thinking-about { flex-shrink: 3; }
+.thinking-row :is(.thinking-about, .thinking-at, .thinking-timer):empty { display: none; }
 .thinking-row.in-reply .j-avatar { display: none; }
 .msg-body:empty { display: none; }
 

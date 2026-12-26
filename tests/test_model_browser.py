@@ -2975,6 +2975,9 @@ def test_a_delete_starts_an_ollama_that_is_off(gateway, monkeypatch):
     monkeypatch.setattr(desktop, "wake_ollama", lambda _client: why)
     said, status = gateway.delete_local_model("qwen3:8b")
     assert (said, status) == ({"error": f"Nothing was deleted. {why}"}, 502)
+    why = ""  # it answered, and is gone again
+    said, status = gateway.delete_local_model("qwen3:8b")
+    assert status == 502 and said["error"].startswith("Ollama stopped again before")
 
     class Up(http.server.BaseHTTPRequestHandler):
         def do_DELETE(self):

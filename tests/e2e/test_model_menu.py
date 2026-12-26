@@ -426,8 +426,8 @@ def test_the_page_follows_a_switch_made_somewhere_else(gw, pg) -> None:
     expect(pg.locator("#msName")).to_have_text("Gemma 3 4B")
 
 
-def test_deleting_the_open_chat_brings_the_next_ones_model_along(gw, pg) -> None:
-    # The gateway opens the next chat, and with it that chat's model. The header kept the old one.
+def test_deleting_the_open_chat_leaves_an_empty_one_with_its_model(gw, pg) -> None:
+    # Another chat opened by itself, with a model of its own, and the next message went there.
     ids = []
     for model in (LLAMA, QWEN):
         chat = sessions.make(model, title=f"with {model}")
@@ -442,8 +442,9 @@ def test_deleting_the_open_chat_brings_the_next_ones_model_along(gw, pg) -> None
 
     pg.evaluate("id => deleteChat(id)", ids[1])
 
-    expect(pg.locator("#msName")).to_have_text("Llama 3.2 3B")
-    assert gw._model_spec == LLAMA
+    expect(pg.get_by_role("heading", name="What should we work on?")).to_be_visible()
+    expect(pg.locator("#msName")).to_have_text("Qwen3 0.6B")
+    assert gw.session["id"] not in ids and gw._model_spec == QWEN
 
 
 def test_the_settings_choose_a_model_like_the_menu_does(gw, pg, monkeypatch) -> None:
@@ -487,7 +488,7 @@ def test_a_chat_that_cant_be_opened_says_why(gw, pg, monkeypatch) -> None:
     # gateway had just answered and trying again couldn't help.
     monkeypatch.setattr(gw, "load_chat", lambda _id: {"error": "Add an OpenAI key first."})
     pg.evaluate("loadChat('abc')")
-    expect(pg.locator("#log")).to_contain_text("could not be opened. Add an OpenAI key first.")
+    expect(pg.locator("#log")).to_contain_text("Couldn’t open the chat. Add an OpenAI key first.")
     expect(pg.locator("#gatewayStatusText")).to_have_text("")
 
     pg.route("**/api/chats/**", lambda route: route.abort())
@@ -1360,11 +1361,9 @@ COVERED = """() => {
 
 
 @pytest.mark.parametrize("width", [1280, 760])
-def test_a_notice_covers_neither_the_question_nor_a_button(ollama, pg, width) -> None:
+def test_a_notice_covers_neither_the_question_nor_a_button(gw, pg, width) -> None:
     # It stood under the top line, where the question is while it is being answered, and in a
     # dialog across the line below the title.
-    # How many are installed comes a moment after the window and makes its tabs wider.
-    ollama.names += [f"another{i}:4b" for i in range(10)]
     pg.set_viewport_size({"width": width, "height": 600})
     pg.fill("#input", "a question that is long enough to reach across half of the window " * 3)
     pg.press("#input", "Enter")

@@ -243,7 +243,7 @@ def test_a_reminder_rings_to_the_second_even_while_a_calendar_hangs(monkeypatch)
         rang.set()
 
     monkeypatch.setattr(proactive, "_desktop_notify", notify)
-    monkeypatch.setattr(proactive.integrations, "sync_due", lambda: let_go.wait(20) and [])
+    monkeypatch.setattr(proactive.integrations, "sync_due", lambda **_: let_go.wait(20) and [])
     monitor = proactive.ProactiveMonitor({})
     monitor.start()
     try:

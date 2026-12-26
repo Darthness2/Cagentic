@@ -10,6 +10,7 @@ the prompt an untouched install sends.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -433,6 +434,23 @@ def test_a_key_saved_while_the_old_one_is_asked_has_its_models_in_the_menu(
     assert offered["openai"] == ["openai:gpt-5.6", "openai:gpt-5.6-mini"]
 
 
+def test_a_key_that_was_just_checked_is_not_asked_about_again(gw, monkeypatch) -> None:
+    # The list of models that is read after a check looked at the key once more by itself.
+    asked: list[str] = []
+
+    def ask(_client, provider, base):
+        asked.append(provider)
+        return providers._not_reached("OpenAI", base, Exception())
+
+    monkeypatch.setattr(providers, "_ask_cloud", ask)
+    gw.update_settings({"openai_api_key": "sk-good"})
+    before = set(threading.enumerate())
+    providers.look_again(gw.config)
+    for looking in set(threading.enumerate()) - before:
+        looking.join(5)
+    assert asked == ["openai"]
+
+
 def test_what_a_message_found_out_about_the_key_is_what_settings_says(gw, cloud) -> None:
     cloud[OPENAI] = {"sk-mine": _list("gpt-5.6")}
     gw.update_settings({"openai_api_key": "sk-mine"})
@@ -759,7 +777,7 @@ def test_every_tool_off_means_none_not_the_defaults(gw) -> None:
     assert not gw.engine.learning_allowed()
 
     chat = _save_chat("own engine")
-    assert gw._session_actor(chat)["engine"].state.tool_groups == set()
+    assert gw._find_chat(chat).engine.state.tool_groups == set()
 
 
 def test_charts_have_one_switch_and_it_does_both_halves(gw, monkeypatch) -> None:

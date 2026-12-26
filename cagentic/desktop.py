@@ -32,6 +32,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import errno
+import functools
 import io
 import json
 import logging
@@ -1215,7 +1216,7 @@ class DesktopApp:
         """What an update waits for, in `UpdateManager`'s words."""
         if self.gateway is None:
             return ""
-        if self._lost_by_quitting():
+        if self._warning("quit_warning"):
             return "download"
         return "reply" if self.gateway.is_busy() else ""
 
@@ -1309,8 +1310,16 @@ class DesktopApp:
             self._quit_now()
 
     def _lost_by_quitting(self) -> str:
-        """The gateway's sentence about the downloads a quit would throw away, or "" for nothing."""
-        warning = getattr(self.gateway, "quit_warning", None)
+        """The gateway's sentences about what a quit would throw away or end, or "" for nothing."""
+        return " ".join(filter(None, self._what_quitting_ends()))
+
+    def _what_quitting_ends(self) -> list[str]:
+        """Downloads first, then the replies being written, then the work in the background."""
+        which = ("quit_warning", "replies_warning", "background_warning")
+        return [self._warning(name) for name in which]
+
+    def _warning(self, which: str) -> str:
+        warning = getattr(self.gateway, which, None)
         try:
             return str(warning() or "") if callable(warning) else ""
         except Exception:
@@ -1329,11 +1338,13 @@ class DesktopApp:
         asked = False
         self._answered.clear()
         try:
-            while (lost := self._lost_by_quitting()) and not self._stop.is_set():
+            while any(ends := self._what_quitting_ends()) and not self._stop.is_set():
                 if not asked:
                     self.bring_forward()
                     asked = True
-                question = {"title": title, "message": lost, "yes": yes, "no": "Keep downloading"}
+                lost = " ".join(filter(None, ends))
+                no = "Keep downloading" if ends[0] else "Not now"
+                question = {"title": title, "message": lost, "yes": yes, "no": no}
                 if not self._ask_page(question):
                     return self._ask_in_a_box(title, f"{lost}\n\n{yes}?")
                 if self._answered.wait(ASK_AGAIN):
@@ -1688,6 +1699,10 @@ class DesktopApp:
         self.bring_forward()
         self._run_js("lookAtNotices().then(openNotices)")
 
+    def open_chat(self, chat_id: str) -> None:
+        self.bring_forward()
+        self._run_js(f"loadChat({json.dumps(chat_id)})")
+
     def _watch_prompts(self, gateway: Any) -> None:
         """Say it when an approval or a question waits in a window that nobody is looking at.
 
@@ -1700,7 +1715,8 @@ class DesktopApp:
             new = [waiting[prompt] for prompt in waiting if prompt not in known]
             known = set(waiting)
             if new and gateway.proactive_monitor.desktop_notifications and not self.in_front():
-                self.announce(new[:1], clicked=self.bring_forward)
+                # The window can show another chat than the one that waits.
+                self.announce(new[:1], clicked=functools.partial(self.open_chat, new[0]["chat"]))
 
     def _keep_awake(self, gateway: Any) -> None:
         """Keep Windows from sending the computer to sleep while Cagentic works.
@@ -1902,6 +1918,9 @@ def main(argv: list[str] | None = None) -> int:
         # Windows' folder at sign-in.
         with contextlib.suppress(OSError):
             os.chdir(Path.home())
+        if sys.platform == "darwin":
+            # For what is looked for by name here: git, ripgrep, Magnitude.
+            os.environ["PATH"] = processes.path_of_a_new_terminal()
     processes.hide_consoles()
     desktop_windows.be_dpi_aware()
     if "--self-test" in args:

@@ -130,27 +130,6 @@ def test_collama_requires_project_but_normal_new_chat_does_not(tmp_path, monkeyp
         gw.stop()
 
 
-def test_new_chat_lock_conflict_uses_http_409_without_listing_chats(tmp_path, monkeypatch):
-    gw = make_gateway(tmp_path, monkeypatch, 19008)
-    monkeypatch.setattr(
-        gw,
-        "new_chat",
-        lambda _project=None: {"error": "Cagentic is still working on the previous message."},
-    )
-    monkeypatch.setattr(
-        gw,
-        "list_chats",
-        lambda: pytest.fail("busy chat state must not be listed or saved"),
-    )
-    assert gw.start()
-    try:
-        status, payload = request(gw, "/api/chats/new", {})
-        assert status == 409
-        assert payload == {"error": "Cagentic is still working on the previous message."}
-    finally:
-        gw.stop()
-
-
 def test_web_chat_busy_conflict_is_json_409_before_streaming(tmp_path, monkeypatch):
     gw = make_gateway(tmp_path, monkeypatch, 19010)
     assert gw.start()
@@ -158,7 +137,8 @@ def test_web_chat_busy_conflict_is_json_409_before_streaming(tmp_path, monkeypat
     try:
         status, payload = request(gw, "/api/chat", {"message": "do not append me"})
         assert status == 409
-        assert payload == {"error": "Cagentic is still working on the previous message."}
+        assert payload["error"] == "Cagentic is still working on the previous message."
+        assert payload["code"] == "busy"  # the page keeps the message until that one is done
     finally:
         gw._turn_lock.release()
         gw.stop()
@@ -167,18 +147,26 @@ def test_web_chat_busy_conflict_is_json_409_before_streaming(tmp_path, monkeypat
 def test_a_message_for_another_chat_does_not_leak_the_main_turn_lock(tmp_path, monkeypatch):
     """Messaging a chat other than the open one left the app "still working" for good."""
     gw = make_gateway(tmp_path, monkeypatch, 19021)
+    another = {**sessions.make("test"), "messages": [{"role": "user", "content": "hello"}]}
+    sessions.save(another)
     ran = []
-    monkeypatch.setattr(gw, "run_session_turn", lambda sid, *_a, **_k: ran.append(sid))
+
+    def turn(message, emit, chat, *_a, **_k):
+        ran.append(chat.id)
+        chat.lock.release()
+
+    monkeypatch.setattr(gw, "run_turn", turn)
+    monkeypatch.setattr(gw, "_model_for_chat", lambda spec: spec)
     assert gw.start()
     try:
         req = urllib.request.Request(
             gw.url() + "/api/chat",
-            data=json.dumps({"message": "hi", "id": "another-chat"}).encode(),
+            data=json.dumps({"message": "hi", "id": another["id"]}).encode(),
             headers={"X-Cagentic-Token": gw.token, "Content-Type": "application/json"},
         )
         with urllib.request.urlopen(req) as response:
             assert '"end"' in response.read().decode()
-        assert ran == ["another-chat"]
+        assert ran == [another["id"]] != [gw.session["id"]]
         assert not gw._turn_lock.locked()
     finally:
         gw.stop()
@@ -223,16 +211,16 @@ def test_repository_and_folder_sessions_do_not_leak_workspace(tmp_path, monkeypa
     folder_id = gw.new_chat(gw.validate_project({"kind": "gatewayFolder", "value": str(folder)}))[
         "id"
     ]
-    assert gw.agent.state.workspace == folder
+    assert gw.engine.state.workspace == folder
     repo_id = gw.new_chat(gw.validate_project({"kind": "repository", "value": "owner/repo"}))["id"]
-    assert gw.agent.state.workspace == root
-    assert gw.agent.state.default_repository == "owner/repo"
+    assert gw.engine.state.workspace == root
+    assert gw.engine.state.default_repository == "owner/repo"
     gw.load_chat(folder_id)
-    assert gw.agent.state.workspace == folder
-    assert gw.agent.state.default_repository is None
+    assert gw.engine.state.workspace == folder
+    assert gw.engine.state.default_repository is None
     gw.load_chat(repo_id)
-    assert gw.agent.state.workspace == root
-    assert gw.agent.state.default_repository == "owner/repo"
+    assert gw.engine.state.workspace == root
+    assert gw.engine.state.default_repository == "owner/repo"
 
 
 def test_project_change_returns_http_409(tmp_path, monkeypatch):
@@ -277,7 +265,7 @@ def test_a_chat_whose_folder_is_gone_opens_and_says_so(tmp_path, monkeypatch):
     assert opened["id"] == gw.session["id"] == chat
     (note,) = opened["messages"][-1]["notes"]
     assert str(folder) in note["text"] and str(root) in note["text"]
-    assert (gw.agent.state.workspace, gw.agent.state.workspace_boundary) == (root, None)
+    assert (gw.engine.state.workspace, gw.engine.state.workspace_boundary) == (root, None)
     assert "working directory" not in gw.engine.project_context
     # A client that names the folder doesn't get another one in its place.
     with pytest.raises(WorkspaceError):
@@ -286,7 +274,7 @@ def test_a_chat_whose_folder_is_gone_opens_and_says_so(tmp_path, monkeypatch):
     folder.mkdir()
     gw.new_chat()
     assert "notes" not in gw.load_chat(chat)["messages"][-1]
-    assert gw.agent.state.workspace == gw.agent.state.workspace_boundary == folder
+    assert gw.engine.state.workspace == gw.engine.state.workspace_boundary == folder
 
 
 def test_a_chat_comes_back_in_the_folder_it_was_moved_to(tmp_path, monkeypatch):
@@ -298,20 +286,20 @@ def test_a_chat_comes_back_in_the_folder_it_was_moved_to(tmp_path, monkeypatch):
     chat = gw.session["id"]
     picture, _ = gw.save_upload("a.png", "aGk=")
     _said(gw)
-    gw.agent.state.update(workspace=site)  # what set_workspace does
+    gw.engine.state.update(workspace=site)  # what set_workspace does
     _said(gw)
 
     gw.new_chat()
-    assert gw.agent.state.workspace == root
+    assert gw.engine.state.workspace == root
     assert "notes" not in gw.load_chat(chat)["messages"][-1]
-    assert (gw.agent.state.workspace, gw.agent.state.workspace_boundary) == (site, None)
+    assert (gw.engine.state.workspace, gw.engine.state.workspace_boundary) == (site, None)
     assert gw.read_picture(picture["path"]) == (b"hi", "image/png")  # sent before the move
     assert site / gateway_module.UPLOAD_DIR in gw._upload_folders()
 
     gw.new_chat()
     site.rename(tmp_path / "elsewhere")
     assert str(site) in gw.load_chat(chat)["messages"][-1]["notes"][0]["text"]
-    assert gw.agent.state.workspace == root
+    assert gw.engine.state.workspace == root
     # Looking at it is not a move: the folder may be on a drive that isn't plugged in.
     _said(gw)
     gw.new_chat()
@@ -472,7 +460,7 @@ def test_a_chat_that_begins_with_a_file_is_not_called_by_its_path(tmp_path, monk
     assert "my lease.txt" in asked[0] and "uploads" not in asked[0]
 
 
-def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
+def test_new_chat_neither_waits_for_a_reply_nor_ends_it(tmp_path, monkeypatch):
     gw = make_gateway(tmp_path, monkeypatch, 19011)
     title_started = threading.Event()
     release_title = threading.Event()
@@ -498,26 +486,26 @@ def test_new_chat_is_not_held_up_by_a_title_in_progress(tmp_path, monkeypatch):
     busy_with = _watch(turn, title_started, 1)
     assert title_started.is_set(), busy_with
 
-    # New chat stops the waiting turn rather than queueing behind the model call.
+    began = time.monotonic()
     current = gw.new_chat()
-    assert "error" not in current
-    assert current["id"] != old_id
-    turn.join(2)
-    assert not turn.is_alive()
-    assert replies == []
-    # What was typed is still there, in a chat named after it.
+    assert current["id"] != old_id and time.monotonic() - began < 1
+    assert turn.is_alive() and replies == []
+    # What was typed is there already, in a chat named after it.
     kept = sessions.load(old_id)
-    said = kept["messages"]
-    assert (said[0]["content"], said[-1]["ending"]["how"]) == (
-        "First message of this chat",
-        "stopped",
-    )
+    assert [m["content"] for m in kept["messages"]] == ["First message of this chat"]
     assert kept["title"] == "First message of this chat"
+
+    release_title.set()
+    turn.join(5)
+    kept = sessions.load(old_id)
+    assert [m["content"] for m in kept["messages"]] == ["First message of this chat", "Done."]
+    assert kept["title"] == "Original Chat Title"
+    assert gw.current_chat()["id"] == current["id"] and not gw.current_chat()["messages"]
     release_title.set()
 
     # And the stop does not carry over into the next turn.
     gw.run_turn("Second message", lambda *_args: None)
-    assert replies == ["Second message"]
+    assert replies == ["First message of this chat", "Second message"]
 
 
 def test_the_title_asks_ollama_not_to_reason_and_survives_a_refusal(monkeypatch):

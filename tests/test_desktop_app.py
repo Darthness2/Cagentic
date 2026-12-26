@@ -1751,6 +1751,38 @@ def test_a_quit_that_throws_a_download_away_asks_first(tmp_path, monkeypatch):
     assert app._stop.is_set() and app.window.destroyed
 
 
+def test_a_quit_in_the_middle_of_a_reply_asks_first(tmp_path, monkeypatch):
+    # It ended the reply without a word, also one in a chat that wasn't on the screen.
+    app = downloading_app(tmp_path, monkeypatch, answers=[False])
+    app.gateway.quit_warning = lambda: ""
+    unfinished = 'The reply in "Heat pump" isn\'t finished. If you quit now, it ends there.'
+    app.gateway.replies_warning = lambda: unfinished
+    app.quit()
+    [question] = app.window.questions
+    assert (question["message"], question["no"]) == (unfinished, "Not now")
+    assert not app.window.destroyed
+
+    # Both at once: the update waits for the download first, and the question names the two.
+    app.gateway.quit_warning = lambda: LOST
+    assert app._restart_cuts_off() == "download"
+    app.window.answers = [True]
+    app.quit()
+    assert app.window.questions[-1]["message"] == f"{LOST} {unfinished}"
+    assert app.window.questions[-1]["no"] == "Keep downloading"
+    assert app.window.destroyed
+
+
+def test_a_quit_that_ends_a_helper_asks_first(tmp_path, monkeypatch):
+    app = downloading_app(tmp_path, monkeypatch, answers=[False])
+    app.gateway.quit_warning = lambda: ""
+    app.gateway.background_warning = lambda: "A helper is still at work."
+    app.quit()
+    [question] = app.window.questions
+    assert (question["message"], question["no"]) == ("A helper is still at work.", "Not now")
+    app.gateway.quit_warning = lambda: LOST
+    assert app._lost_by_quitting() == f"{LOST} A helper is still at work."
+
+
 def test_nothing_is_asked_when_nothing_is_lost(tmp_path, monkeypatch):
     app = downloading_app(tmp_path, monkeypatch, answers=[False])
     app.gateway.quit_warning = lambda: ""
@@ -2011,9 +2043,10 @@ def test_the_computer_stays_awake_while_cagentic_works(tmp_path, monkeypatch):
     assert works()
     download["waiting"] = True  # for the internet, which may be gone until tomorrow
     assert not works()
-    monkeypatch.setattr(gateway, "_answering", lambda: True)
+    marks = {"a chat": "answering"}
+    monkeypatch.setattr(gateway, "chat_marks", lambda: marks)
     assert works()
-    monkeypatch.setattr(gateway, "waiting", lambda: {"p1": {}})  # for the person
+    marks["a chat"] = "waiting"  # for the person
     assert not works()
     download["waiting"] = False
     assert works()
@@ -2085,12 +2118,18 @@ def test_a_question_in_a_window_behind_others_is_said(tmp_path, monkeypatch):
         turn.join(5)
         assert not turn.is_alive() and not gateway.waiting()
 
+    left = gateway._open
+    left.session["title"] = "Paint"
     try:
-        ask("Red", gateway.ask_user, "Which colour?", ["Red", "Blue"])
+        with left.lock:  # its reply is being written, while the window shows another chat
+            gateway.new_chat()
+            ask("Red", gateway.ask_user, "Which colour?", ["Red", "Blue"], left)
         assert app.tray.titles == ["Waiting for your answer"]
+        assert app.tray.notes == ["Cagentic has a question in \u201cPaint\u201d."]
         app.tray.clicked()
-        assert opened == ["window"] and "openNotices" not in app.window.scripts[-1]
-        ask("", gateway._resolve, "run_bash", {"command": "ls"}, agent.state)
+        assert opened == ["window"] and app.window.scripts[-1] == f'loadChat("{left.id}")'
+        gateway._active_emit = left.emit
+        ask("", gateway._resolve, "run_bash", {"command": "ls"}, gateway.engine.state)
         assert app.tray.titles[1:] == ["Waiting for your OK"], "once, however long it waits"
         app.window.focused = True
         ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"])

@@ -261,6 +261,8 @@ def _for_the_bell(item: dict) -> dict:
         routine = routines.get_routine(str(item.get("ref") or "")) or {}
         failed = bool(routine.get("last_error"))
         shown |= {"failed": failed, "chat": "" if failed else str(routine.get("chat") or "")}
+    elif item.get("kind") == "background":
+        shown["chat"] = str(item.get("ref") or "")
     return shown
 
 
@@ -292,6 +294,14 @@ def dismiss(notification_id: str) -> bool:
     item["updated_at"] = time.time()
     storage.put(_NS, str(item["id"]), item, float(item["updated_at"]))
     return True
+
+
+def dismiss_about(kind: str, ref: str = "") -> None:
+    """Take away the notices about something the person has looked at by now, or that is gone.
+    Without *ref*, all of that kind."""
+    for item in list_notifications(limit=200):
+        if item.get("kind") == kind and ref in ("", item.get("ref")):
+            dismiss(str(item["id"]))
 
 
 def prune(now: float) -> int:
@@ -667,9 +677,10 @@ class ProactiveMonitor:
                 _log.warning("proactive notification callback failed", exc_info=True)
 
     def sync(self) -> dict:
+        insecure = bool(self.config.get("insecure_ssl"))
         return {
-            "sync_results": integrations.sync_due(),
-            "email_results": inbox.sync_due_email(),
+            "sync_results": integrations.sync_due(insecure=insecure),
+            "email_results": inbox.sync_due_email(insecure=insecure),
         }
 
     def run_routines(self) -> list[dict]:
