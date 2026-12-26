@@ -425,7 +425,10 @@ class Downloads(model_hub.PullManager):
         noted = magnitude.engine.unfinished()
         with self._lock:
             for entry in self._pulls.values():
-                if entry["interrupted"] and bare(entry["model"]) in noted:
+                # It stays noted until Magnitude runs again, and the row may say already what
+                # became of its files: that sentence came once more with every start.
+                told = "What had arrived" in entry["error"]
+                if entry["interrupted"] and not told and bare(entry["model"]) in noted:
                     entry["error"] += " What had arrived is being removed."
 
     def clear_interrupted(self) -> int:
