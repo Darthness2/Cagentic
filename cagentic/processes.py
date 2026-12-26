@@ -188,13 +188,14 @@ class Command:
         cwd: "Path | str",
         shell: bool = False,
         input: "str | None" = None,
+        env: "dict[str, str] | None" = None,
     ) -> None:
         self.args = args
         self.proc = subprocess.Popen(
             args,
             shell=shell,
             cwd=str(cwd),
-            env=child_environment(),
+            env=child_environment() if env is None else env,
             stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

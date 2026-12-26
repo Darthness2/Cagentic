@@ -399,7 +399,7 @@ class Downloads(model_hub.PullManager):
         engine = magnitude.engine
         if magnitude.missing():
             self._busy(run, "Setting up Magnitude, once. This takes a few minutes…")
-            engine.install()
+            engine.install(lambda: not run.cancel.is_set())
         elif not magnitude.alive(magnitude.base_url()):
             self._busy(run, "Starting Magnitude…")
             if not engine.ensure():

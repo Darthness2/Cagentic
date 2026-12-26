@@ -48,7 +48,7 @@ from typing import Any
 
 import requests
 
-from . import magnitude_files, storage
+from . import magnitude_files, processes, storage
 from .fmt import fmt_bytes
 from .magnitude_client import NOT_RUNNING, explain, note_model
 from .model_hub import DAMAGED, IN_THE_WAY, PERHAPS, STAYS, WAIT, PullProblem
@@ -249,14 +249,17 @@ def install_command(script: str = "") -> list[str]:
     return ["sh", script, "--version", TESTED_VERSION]
 
 
-def _install_env() -> dict[str, str]:
+def _install_env(scratch: str = "") -> dict[str, str]:
     """The environment without PSModulePath, which only means something to one PowerShell.
 
     Started from a PowerShell 7 terminal, Cagentic passed version 7's folders on to the Windows
     PowerShell that runs the installer. It then couldn't find Get-FileHash and every install
     failed (seen on Mete's PC, Dec 2026). Without the variable it uses its own.
+
+    With *scratch* its temporary files go there: one that is ended can't clear them itself.
     """
-    return {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    return {**env, **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), scratch)} if scratch else env
 
 
 # ------------------------------------------------------------- its JSON, made flat ----
@@ -500,6 +503,7 @@ class Engine:
         self.trouble = NOT_RUNNING  # why it didn't start the last time that was tried
         self.broken = False  # and whether installing it again is what helps
         self._install_lock = threading.Lock()
+        self._awaited: list[Callable[[], bool]] = []  # whether each who waits for it still does
         self._live: set[str] = set()  # what this process is downloading right now
         self._ours: set[str] = set()  # what is in memory because this process asked for it
         self._over = False  # the app quits, and nobody would end a Magnitude started now
@@ -945,42 +949,55 @@ class Engine:
 
     # -- installing -----------------------------------------------------------
 
-    def install(self) -> None:
-        """Run Magnitude's installer and start it. Takes minutes; raises MagnitudeError."""
-        with self._install_lock:
-            if missing():
-                self._install()
+    def install(self, wanted: Callable[[], bool] = lambda: True) -> None:
+        """Run Magnitude's installer and start it. Takes minutes; raises MagnitudeError.
+
+        The installer is ended once nobody who asked for it *wanted* it any more. If that leaves
+        Magnitude half installed, the next download installs it again (`missing`).
+        """
+        self._awaited.append(wanted)
+        try:
+            with self._install_lock:
+                if wanted() and missing():
+                    self._install()
+        finally:
+            self._awaited.remove(wanted)
+        if not wanted():
+            raise MagnitudeError("Magnitude isn't needed any more.")
         if not self.ensure():
             raise MagnitudeError(self.trouble)
 
+    def _unwanted(self) -> bool:
+        return self._over or not any(wanted() for wanted in list(self._awaited))
+
     def _install(self) -> None:
         try:
-            with tempfile.TemporaryDirectory(prefix="cagentic-magnitude-") as scratch:
+            with tempfile.TemporaryDirectory(
+                prefix="cagentic-magnitude-", ignore_cleanup_errors=True
+            ) as scratch:
                 script = Path(scratch) / "install.sh"
                 if sys.platform != "win32":
                     reply = requests.get(f"{WEBSITE}/install.sh", timeout=30)
                     reply.raise_for_status()
                     script.write_bytes(reply.content)
-                done = subprocess.run(  # noqa: S603 - the publisher's installer, asked for
-                    install_command(str(script)),
-                    capture_output=True,
-                    stdin=subprocess.DEVNULL,
-                    timeout=INSTALL_TIMEOUT,
-                    cwd=scratch,
-                    env=_install_env(),
-                    **_quiet(),
+                installer = processes.Command(
+                    install_command(str(script)), cwd=scratch, env=_install_env(scratch)
                 )
+                done = installer.wait(INSTALL_TIMEOUT, stop=self._unwanted)
         except requests.RequestException as exc:
             raise MagnitudeError(
                 "magnitude.dev couldn't be reached. Check your internet, then try again."
             ) from exc
         except subprocess.TimeoutExpired as exc:
             raise MagnitudeError("The installer took too long and was stopped. Try again.") from exc
+        except processes.Stopped as exc:
+            _log.info("Magnitude's installer was ended: nobody wants it any more")
+            raise MagnitudeError("Magnitude's installer was stopped.") from exc
         except OSError as exc:
             _log.warning("Magnitude could not be installed", exc_info=True)
             raise MagnitudeError("Magnitude couldn't be installed on this computer.") from exc
         if done.returncode != 0 or executable() is None:
-            tail = done.stderr.decode("utf-8", "replace").strip()[-800:]
+            tail = done.stderr.strip()[-800:]
             _log.warning("Magnitude's installer failed (%s): %s", done.returncode, tail)
             raise MagnitudeError(
                 "Magnitude's installer didn't finish. The reason is in Cagentic's log."
