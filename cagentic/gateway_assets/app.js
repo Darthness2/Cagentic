@@ -2018,18 +2018,6 @@ function undoEmptyEdit(){
   if(!undo||kids.slice(kids.indexOf(live.userRow)+1).some(hasAnswer)) return null;
   return undo();
 }
-function takeVersions(d){
-  const row=[...getThread().querySelectorAll('.msg-row.user')].find(el=>el._id===d.id);
-  if(row){ row._versions=d.versions; drawVersions(row); }
-}
-// The arrows to the reply before come at the very end of an edit, and after a Stop nobody read on:
-// the good old reply seemed to be gone, with half a new one in its place.
-async function lateVersions({chat,reply},after){
-  try{
-    const said=await fetch('/api/chat/events?chat='+encodeURIComponent(chat)+'&reply='+encodeURIComponent(reply)+'&after='+after);
-    if(said.ok) await readSSE(said,ev=>{ if(ev.kind==='versions'&&state.currentId===chat) takeVersions(ev.data); });
-  }catch(e){}
-}
 const hasAnswer=el=>!!el.querySelector('.tool-row')||[...el.querySelectorAll('.msg-body')].some(b=>b.textContent.trim());
 // Resolves to false when the gateway refused and nothing was changed. `edit` is the editor the new
 // text came from: `cancel` puts the old text back, `reopen` offers the new one again.
@@ -3323,7 +3311,9 @@ function handle(ev){
   if(live.retrying&&!['info','warn','error','compact','chat_titled'].includes(k)) dropStep();
   if(k==='user'){
     if(d.id&&live.userRow) live.userRow._id=d.id;
-  } else if(k==='versions'){ takeVersions(d);
+  } else if(k==='versions'){
+    const row=[...getThread().querySelectorAll('.msg-row.user')].find(el=>el._id===d.id);
+    if(row){ row._versions=d.versions; drawVersions(row); }
   } else if(k==='delta'){
     if(!live.body) ensureLiveBody();
     live.raw+=d.text||'';
@@ -5722,7 +5712,7 @@ function finishTurn(announce=true, refresh=true){
 let _abortCtrl=null;
 async function abortGeneration(){
   if(!state.busy||live.stopping) return;
-  const mine=live, which={chat:state.currentId,reply:mine.id}, edited=!!mine.undoEdit; mine.stopping=true;
+  const mine=live, which={chat:state.currentId,reply:mine.id}; mine.stopping=true;
   // Let go of the stream before telling the gateway. The other way round, a reply that ended by
   // itself in between sent the waiting message, and this Stop then cut off its answer.
   hangUp();
@@ -5735,7 +5725,6 @@ async function abortGeneration(){
   if(!undone) addEnding({how:'stopped',text:'This reply was stopped.'});
   finishTurn(false,!undone);
   if(undone){ undone.reopen(); if(undone.answer) toast('Stopped. The old reply is still here.'); }
-  else if(edited) lateVersions(which,mine.seen||0);
 }
 function restoreComposerDraft(text,presentation={}){
   const display=presentation.displayText!==undefined?presentation.displayText:_splitUserPayload(text).text;
