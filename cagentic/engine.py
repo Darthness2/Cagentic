@@ -641,7 +641,10 @@ def _cannot_run(name: str, args: dict) -> str:
         # the person had refused a tool that doesn't exist.
         return dispatch(name, {}, None)  # type: ignore[arg-type]
     if isinstance(args, written_calls.Unreadable):
-        return "ERROR: the arguments have to be one JSON object. Nothing was run; call it again."
+        return (
+            r"ERROR: the arguments have to be one JSON object, with every \ in it written twice. "
+            "Nothing was run; call it again."
+        )
     return ""
 
 

@@ -102,6 +102,28 @@ def test_two_calls_in_one_message_are_both_there() -> None:
     assert _shown(text, native=True, size=5).strip() == ""
 
 
+@pytest.mark.parametrize(
+    "written, meant",
+    [
+        (r"C:\Users\Ada\notes.txt", r"C:\Users\Ada\notes.txt"),
+        (r"C:\Users\Ada\\", None),  # a mix of both can't be read
+        (r"C:\\new\\test.txt", r"C:\new\test.txt"),
+        (r"def \w+\(\d\)\n", "def \\w+\\(\\d\\)\n"),
+        (r"say \"\d\"", r'say "\d"'),
+        (r"del C:\Users\Ada\notes.txt", None),  # a line break in the middle of a command?
+    ],
+)
+def test_backslashes_that_were_not_written_twice(written, meant) -> None:
+    """What a model on Windows writes all day. It was told "not a JSON object", again and again."""
+    text = '<tool>{"name": "read_file", "arguments": {"path": "' + written + '"}}</tool> Done.'
+    calls, words = _text_calls(text, native=False)
+    assert words == "Done."
+    assert calls == [("read_file", {"path": meant} if meant else {})]
+    assert isinstance(calls[0][1], written_calls.Unreadable) is (meant is None)
+    with pytest.raises(ValueError):
+        written_calls.JSON.raw_decode('{"a": ' * 5000)  # and never a RecursionError
+
+
 def test_words_about_the_marks_are_words() -> None:
     for text in (
         "Mistral writes [TOOL_CALLS] before a call, and Llama <function=name>. That is how the "

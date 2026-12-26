@@ -26,6 +26,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+from json.scanner import py_make_scanner  # type: ignore[attr-defined]
 from typing import Any
 
 Call = tuple[str, dict]
@@ -82,8 +83,49 @@ _GLM_RX = re.compile(r"<arg_key>\s*(.*?)\s*</arg_key>\s*<arg_value>(.*?)</arg_va
 _XML_END_RX = re.compile("</function>|</invoke>|</tool_call>")
 _NAME_RX = re.compile(r'"name"\s*:\s*"([\w.-]+)"')
 _BETWEEN_RX = re.compile(r"[\s,;`]*")
-# Small models put a line break into the text of a file as it is, which strict JSON forbids.
-JSON = json.JSONDecoder(strict=False)
+_STRING_RX = re.compile(r'"((?:[^"\\]|\\.)*)"', re.DOTALL)
+_ESCAPE_RX = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
+_DRIVE_RX = re.compile(r"\b[A-Za-z]:\\(?!\\)")
+_PATH_RX = re.compile(r'"([A-Za-z]:(?:\\[^\\/:*?"<>|\n]+)+\\?)"')
+
+
+class _Decoder(json.JSONDecoder):
+    r"""JSON as small models write it: the line breaks of a file as they are, and C:\Users or \d+
+    with one backslash.
+
+    The second was answered with "not a JSON object", and then it came the same way again.
+    """
+
+    def raw_decode(self, s: str, idx: int = 0) -> tuple[Any, int]:
+        try:
+            return super().raw_decode(s, idx)
+        except ValueError:
+            try:
+                return _LOOSE.raw_decode(s, idx)
+            except RecursionError as err:  # hundreds of open brackets
+                raise ValueError(str(err)) from err
+
+
+def _string(text: str, at: int, strict: bool) -> tuple[str, int]:
+    """The string whose first letter is at `at`, and where it ends."""
+    try:
+        return _LINES.raw_decode(text, at - 1)
+    except ValueError:
+        # The "\n" of C:\Users\notes is no line break, and a folder's last backslash hides no quote.
+        if path := _PATH_RX.match(text, at - 1):
+            return path[1], path.end()
+        m = _STRING_RX.match(text, at - 1)
+        # In "del C:\Users\notes" it can be either, and a command must not be guessed.
+        if m is None or _DRIVE_RX.search(m[1]):
+            raise
+        twice = _ESCAPE_RX.sub(lambda e: e[0] if len(e[0]) > 1 else r"\\", m[0])
+        return _LINES.raw_decode(twice)[0], m.end()
+
+
+JSON = _Decoder(strict=False)
+_LINES, _LOOSE = json.JSONDecoder(strict=False), json.JSONDecoder(strict=False)
+_LOOSE.parse_string = _string  # type: ignore[attr-defined]
+_LOOSE.scan_once = py_make_scanner(_LOOSE)  # type: ignore[attr-defined]
 
 
 class Unreadable(dict):

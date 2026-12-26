@@ -249,6 +249,13 @@ def test_arguments_that_are_nearly_right(tool, sent, meant):
     assert tidy_arguments(tool, sent) == meant
 
 
+def test_a_windows_path_whose_backslashes_were_not_written_twice(monkeypatch):
+    r"""The \n of C:\notes came as a line break, and there is no file "C:", line break, "otes"."""
+    monkeypatch.setattr("cagentic.tools._WINDOWS", True)
+    sent = {"path": r"C:\Users\Ada" + "\notes" + "\temp.txt\n"}
+    assert tidy_arguments("read_file", sent) == {"path": r"C:\Users\Ada\notes\temp.txt"}
+
+
 @pytest.fixture()
 def run(ctx, tmp_path, monkeypatch):
     """Let a scripted model make these calls, one after the other; gives the events."""
