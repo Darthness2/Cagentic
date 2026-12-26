@@ -1311,6 +1311,36 @@ def test_a_load_that_two_chats_wait_for_goes_on_for_the_other(
     assert ollama.loads == (["big", "small"] if instead else ["big"])
 
 
+def test_a_chat_that_turns_to_another_model_leaves_the_one_a_message_waits_for(
+    gw, ollama, monkeypatch
+) -> None:
+    # The page calls off the load of the model it leaves. In a new chat that was the model of the
+    # question in the first one: "Loading Big was cancelled, so there is no answer."
+    monkeypatch.setattr(hardware, "detect", lambda: hardware.Hardware(ram=2 * hardware.GB))
+    ollama.can_load.clear()
+    first = Turn(gw, "Is a heat pump loud?")
+    _until(lambda: ("loading", "") in first.told())
+    gw.new_chat()
+    assert "error" not in gw.set_model("small")
+
+    assert gw.unload_model("big", unless_needed=True)[1] == 200
+    gw.load_model("small")
+    _until(lambda: [m["waits_for"] for m in gw.memory_status()["models"]] == ["", "load"])
+    ollama.can_load.set()
+
+    assert first.ends_within(5)
+    assert first.text("delta") == "Hello there.", first.text("error")
+    _until(lambda: ollama.loads == ["big", "small"])
+
+
+def test_a_load_that_nobody_waits_for_any_more_is_called_off(gw, ollama) -> None:
+    ollama.can_load.clear()
+    gw.load_model("big")
+    assert [m["state"] for m in gw.memory_status()["models"]] == ["loading"]
+    assert gw.unload_model("big", unless_needed=True)[1] == 200
+    _until(lambda: not gw.memory_status()["models"])
+
+
 def test_two_chats_do_not_push_out_each_others_model(gw, ollama) -> None:
     # Between two steps of a reply Ollama takes its model for free. So each step of both chats
     # began with loading: minutes, every time.

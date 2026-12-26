@@ -753,6 +753,25 @@ def test_a_reply_that_ends_leaves_the_open_menu_alone(gw, pg, ollama) -> None:
     assert pg.input_value("#input") == ""
 
 
+def test_a_model_picked_in_a_new_chat_leaves_the_question_of_another_alone(gw, pg, ollama) -> None:
+    # The page called off the load of the model it turned away from, also when a message in another
+    # chat was waiting for it. That one read "Loading Qwen3 0.6B was cancelled, so there is no
+    # answer.", and nobody had cancelled anything.
+    ollama.loading = 1.5
+    pg.fill("#input", "hi there")
+    pg.press("#input", "Enter")
+    until(pg, "modelState(state.settings.model).kind === 'loading'")
+    pg.evaluate("newChat()")
+
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    until(pg, f"state.settings.model === '{LLAMA}'")
+    pg.click("#sessionList .ci-title:has-text('hi there')")
+
+    expect(pg.locator("#log")).to_contain_text("Hello from the fake model.")
+    assert "cancelled" not in pg.inner_text("#log")
+
+
 def test_what_is_typed_in_the_open_menu_looks_for_a_model(gw, pg, ollama) -> None:
     # After a click on Unload the keyboard was on that button: the words of a sentence went nowhere,
     # and each space in it pressed the button, which by then said Load, then Cancel, then Load.

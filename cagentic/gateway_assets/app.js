@@ -5291,7 +5291,8 @@ async function takeModel(m){
   // Two models at once would fight over the memory in the middle of a reply. A message that still waits
   // for its model gets this one, and the gateway loads it.
   if(state.busy){ if(later) toast(modelTitle(state.settings.model)+' will answer your next message'); return {}; }
-  if(m!==before&&modelState(before).kind==='loading') await memAct('/api/models/unload',{model:before.replace(/^ollama:/,'')});
+  // The one before isn't loaded to the end for nobody. A message in another chat may wait for it, though.
+  if(m!==before&&modelState(before).kind==='loading') await memAct('/api/models/unload',{model:before.replace(/^ollama:/,''),unless_needed:true});
   loadModel(state.settings.model);
   return {};
 }
