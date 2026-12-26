@@ -466,9 +466,10 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     const clock=()=>Date.now();
     const LOAD_TIMES_KEY='k', localStorage={getItem:()=>kept.k||'{}',setItem:(k,v)=>{ kept.k=v; }};
     const live={thinking:{}}, mbKey=n=>n, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{};
-    const loadHeld=new Map();
+    const loadHeld=new Map(), loadWaited=new Map(), state={chats:[]};
+    const memKey=mbKey;
     """
-    names = ("loadTimes", "noteLoadTime", "setWaitPhase", "waitForModel")
+    names = ("loadTimes", "noteLoadTime", "setWaitPhase", "waitForModel", "noteHeld", "loadWaits")
 
     def learned(*steps: str) -> dict:
         said = f"({', '.join(steps)}, [loadTimes(), Math.round((Date.now()-wait.since)/1000)])"
@@ -485,10 +486,48 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     assert learned(begins, ready)[0] == {}
 
 
+@needs_node
+def test_the_clock_of_a_load_begins_with_the_loading() -> None:
+    """ "Waiting for the reply in “A lighthouse keeper” 2m 24s" went on as "Loading LFM2.5 350M into memory
+    2m 25s" in the first second of loading it."""
+    setup = r"""
+    const now=Date.now(), state={chats:[],busy:false}, live={thinking:{}};
+    const wait={phase:'loading',spec:'gemma3:12b',since:now-145000,waitsFor:'reply',size:0};
+    const mem={rows:new Map([['gemma3:12b',{name:'gemma3:12b',state:'loading',waits_for:'reply'}]]),
+      also:new Map(),since:new Map([['gemma3:12b',now-146000]])};
+    const mbKey=n=>n, plainTitle=t=>t, modelTitle=n=>n, clock=()=>Date.now();
+    const setWaitPhase=()=>{}, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{};
+    const loadHeld=new Map(), loadWaited=new Map(), secs=()=>Math.round((Date.now()-loadSince('gemma3:12b'))/1000);
+    const told=why=>{ mem.rows.get('gemma3:12b').waits_for=why; waitForModel({model:'gemma3:12b',state:'loading',waits_for:why}); return secs(); };
+    """
+    names = (
+        "isBig",
+        "memKey",
+        "memRow",
+        "memSince",
+        "loadSince",
+        "loadWaits",
+        "noteHeld",
+        "waitForModel",
+    )
+    # Its own steps, such as starting the engine, are part of the loading.
+    assert page("[secs(), told('reply'), told('engine'), told('')]", *names, before=setup) == [
+        146,
+        146,
+        0,
+        0,
+    ]
+    before = setup.replace("waitsFor:'reply'", "waitsFor:''").replace(
+        "waits_for:'reply'", "waits_for:''"
+    )
+    assert page("[secs(), told('engine'), told('')]", *names, before=before) == [146, 146, 146]
+
+
 _STATE = r"""
 const state={settings:{model:'gemma3:12b',models:[]},connection:'online'};
 const mm={catalog:{groups:[{models:MODELS}]}}, wait={phase:'',spec:'',since:0};
 const mem={known:true,available:OLLAMA,big:false,rows:new Map(ROWS),also:new Map(),since:new Map()};
+const loadWaited=new Map();
 mb.pulls=PULLS; mb.settling=new Set();
 """
 _STATES = (

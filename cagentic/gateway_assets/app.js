@@ -3141,7 +3141,12 @@ const LOAD_TIMES_KEY='cagentic_load_times';
 function loadTimes(){ try{ return JSON.parse(localStorage.getItem(LOAD_TIMES_KEY))||{}; }catch(e){ return {}; } }
 // When a load was last held up by something else. A model that takes four seconds was said to take
 // "about 2m 6s" from the day on which it had to wait for the end of a long answer.
-const loadHeld=new Map();
+// And when it last waited for something that is no step of its own, such as the reply in another chat:
+// the loading begins after that, and its clock with it.
+const loadHeld=new Map(), loadWaited=new Map();
+function noteHeld(spec,why,now){
+  loadHeld.set(mbKey(spec),now); if(loadWaits(spec,why)) loadWaited.set(memKey(spec),now);
+}
 function noteLoadTime(spec,since,now){
   const key=mbKey(spec), seconds=(now-Math.max(since,loadHeld.get(key)||0))/1000;
   if(!spec||seconds<2) return;
@@ -3233,7 +3238,7 @@ function syncWait(){
 function waitForModel(d){
   if(!live.thinking) return;
   if(wait.spec!==d.model) wait.since=clock(); // another one was chosen, and its load begins now
-  else if(wait.waitsFor) loadHeld.set(mbKey(d.model),clock());
+  else if(wait.waitsFor) noteHeld(d.model,wait.waitsFor,clock());
   wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||0; wait.chat={id:d.chat,title:d.title};
   // At the end of the line it says that it is this chat's turn, and nothing about its model.
   if(d.state==='ready'&&wait.phase!=='line') memHeard();
@@ -4800,8 +4805,11 @@ function memCan(name){ return isBig(name)?mem.big:mem.available||mem.ollama==='s
 function memSince(name){ return mem.since.get(memKey(name))||0; }
 // Since when, for the header and for the message that waits for it: they stood there with 7 and 8 seconds.
 function loadSince(spec){
-  const at=[memSince(spec),wait.phase==='loading'&&wait.spec===spec?wait.since:0].filter(Boolean);
-  return at.length?Math.min(...at):0;
+  const mine=wait.phase==='loading'&&wait.spec===spec, at=[memSince(spec),mine?wait.since:0].filter(Boolean);
+  if(!at.length) return 0;
+  // "Waiting for the reply in X 2m 24s" went on as "Loading Y into memory 2m 25s" in its first second.
+  const waits=loadWaits(spec,mine?wait.waitsFor:(memRow(spec)||{}).waits_for);
+  return Math.max(Math.min(...at),waits?0:loadWaited.get(memKey(spec))||0);
 }
 // -- what the model in use is doing --
 // The dot beside its name was green whenever this page could reach Cagentic: with the model not
@@ -4900,7 +4908,7 @@ function memApply(r){
   mem.also=new Map(r.models.flatMap(m=>(m.also||[]).map(n=>[mbKey(n),mbKey(m.name)])));
   for(const [key,m] of mem.rows){
     if(m.state==='loading'&&!mem.since.has(key)) mem.since.set(key,Date.now()-(+m.since||0)*1000);
-    if(m.state==='loading'&&m.waits_for) loadHeld.set(key,Date.now());
+    if(m.state==='loading'&&m.waits_for) noteHeld(m.name,m.waits_for,Date.now());
     if(m.state==='loaded'&&mem.since.has(key)) noteLoadTime(m.name,mem.since.get(key),Date.now());
   }
   // Anything on screen that already shows it needs no message on top of it: they used to land on
