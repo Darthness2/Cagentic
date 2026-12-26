@@ -4892,7 +4892,9 @@ function renderModelMenu(){
     // The one in use leads its group: it is what most visits here are about.
     [...g.models].sort((a,b)=>(b.spec===active)-(a.spec===active)).forEach(m=>{
       const on=m.spec===active, local=g.id==='local'&&!m.remote, facts=modelFacts(m);
-      const tip=[m.spec.replace(/^ollama:/,''),m.params?m.params+' parameters':'',m.quant,m.unsupported||m.fit_note].filter(Boolean).join('\n');
+      // Ollama counts all that is in the file, a table of n-grams too: "56B" under Qwen4 35B.
+      const size=m.params&&!/\d[BM]\b/.test(modelTitle(m.spec))?m.params+' parameters':'';
+      const tip=[m.spec.replace(/^ollama:/,''),size,m.quant,m.unsupported||m.fit_note].filter(Boolean).join('\n');
       html+='<div class="mm-row" role="presentation"><button class="mm-item'+(on?' active':'')+(m.unsupported?' cant':'')+'" type="button" role="option" tabindex="-1" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(tip)+'">'+
         '<span class="mm-tick" aria-hidden="true">'+(on?'<svg class="ico sm"><use href="#i-check"/></svg>':'')+'</span>'+
         '<span class="mm-text"><span class="mm-name">'+esc(modelTitle(m.spec))+'</span>'+

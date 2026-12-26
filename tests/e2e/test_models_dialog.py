@@ -305,6 +305,31 @@ def test_grey_boxes_say_what_they_wait_for(dialog: Dialog) -> None:
     assert slow not in page.inner_text("#mbDetail")
 
 
+def test_the_menu_does_not_give_a_model_a_second_size(dialog: Dialog) -> None:
+    """ "Qwen4 35B A3B" said "56B parameters" under the pointer: its file holds a table beside the
+    model, and Ollama counts all of it. The name says how big a model is; most people know no other
+    number, and two of them read like a mistake."""
+    rows = [
+        {
+            "spec": "ollama:qwen4:35b-a3b",
+            "name": "qwen4:35b-a3b",
+            "params": "56B",
+            "quant": "Q4_K_M",
+        },
+        {"spec": "ollama:phi4:latest", "name": "phi4:latest", "params": "14.7B", "quant": "Q4_K_M"},
+    ]
+    dialog.says[CATALOG] = {
+        "active": "ollama:phi4:latest",
+        "groups": [{"id": "local", "label": "On this computer", "models": rows}],
+    }
+    dialog.page.click("#modelSwitch")
+    row = dialog.page.locator("#mmList .mm-item")
+    sync_api.expect(row).to_have_count(2)
+    tips = {tip.split("\n")[0]: tip for tip in (r.get_attribute("title") for r in row.all())}
+    assert "56B" not in tips["qwen4:35b-a3b"] and "Q4_K_M" in tips["qwen4:35b-a3b"]
+    assert "14.7B parameters" in tips["phi4:latest"]
+
+
 def test_a_tab_whose_answer_is_late_shows_nothing_of_the_tab_before(dialog: Dialog) -> None:
     """The library left the last tab's rows on screen until it answered: installed models with Use
     and Delete under a library heading. Redrawn meanwhile, it read Hugging Face rows as families and
