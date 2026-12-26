@@ -1555,7 +1555,7 @@ def test_a_double_click_is_one_click(dialog: Dialog) -> None:
         return [path.rpartition("/")[2] for path, _ in dialog.asked if path.startswith(PULL + "/")]
 
     dialog.says[PULLS] = {"pulls": [row]}
-    page.locator("#firstModel [data-pull]").dblclick()
+    page.locator("#firstModel [data-pull]").click(click_count=3)  # nor does a third press
     page.wait_for_selector("#firstModel [data-cancel]")
     assert pressed() == []
     page.keyboard.type("Hi there")  # and the second one didn't take the keyboard to Cancel either

@@ -4943,7 +4943,7 @@ let _firstPress='';
 for(const type of ['mousedown','click']) document.addEventListener(type,e=>{
   const b=e.target.closest('button,a,[role="button"]');
   const says=b?[b.textContent.trim()||b.title,...['expanded','pressed','checked'].map(is=>b.getAttribute('aria-'+is))].join():'';
-  if(e.detail===2&&says!==_firstPress){ e.preventDefault(); e.stopPropagation(); } // nor does it take the focus
+  if(e.detail>1&&says!==_firstPress){ e.preventDefault(); e.stopPropagation(); } // nor does it take the focus
   if(type==='click'&&e.detail<2) _firstPress=says;
 },true);
 // And Enter held a moment too long is one press.
