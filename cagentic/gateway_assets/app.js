@@ -3726,10 +3726,13 @@ async function newChatInProject(projectId){
   }catch(e){ toast(e.message||'Couldn’t add the chat to the project. Try again.',true); }
 }
 $('#sessionList').addEventListener('scroll',e=>$('#sessionsPanel').classList.toggle('scrolled',e.target.scrollTop>0),{passive:true});
-// A name that doesn't fit is shown whole when the pointer rests on it. The others need no label.
+// A name that doesn't fit is shown whole when the pointer rests on it, with what its mark means: that
+// one makes room for the row's buttons just then. The others need no label.
 $('#sessionList').addEventListener('pointerover',e=>{
   const name=e.target.closest('.ci-title,.sg-name'); if(!name) return;
-  if(name.scrollWidth>name.clientWidth) name.title=name.textContent; else name.removeAttribute('title');
+  const mark=name.closest('.chat-item-j,.sess-group-head')?.querySelector('.chat-mark');
+  const says=[name.scrollWidth>name.clientWidth?name.textContent:'',mark?mark.title:''].filter(Boolean).join('\n');
+  if(says) name.title=says; else name.removeAttribute('title');
 },{passive:true});
 // Right-click is what a desktop app's sidebar rows are expected to answer to.
 $('#sessionList').addEventListener('contextmenu',e=>{

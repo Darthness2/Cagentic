@@ -3351,10 +3351,12 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .sess-in-project .name-field { margin-left: calc(var(--row-in) - var(--s-2) + 2px); }
 .conversation-heading .name-field { flex: 0 1 360px; height: 32px; text-align: center; font-weight: 500; }
 /* What goes on in a chat that isn't open, told apart by shape as well as by colour: a ring that
-   turns, a dot with a halo, a plain dot. */
-.chat-mark { flex: none; width: 8px; height: 8px; margin: 0 var(--s-1); border-radius: var(--r-pill); background: var(--text); }
+   turns, a dot with a halo, a plain dot. It ends where the shortcuts above the list end. Under the
+   pointer the row's buttons take its place: side by side they stood elsewhere than in other rows. */
+.chat-mark { flex: none; width: 8px; height: 8px; margin-right: var(--s-2); border-radius: var(--r-pill); background: var(--text); }
 .chat-mark.waiting { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent); }
 .chat-mark.answering { border: 1.5px solid var(--text-2); border-right-color: transparent; background: none; animation: spin 1.4s linear infinite; }
+:is(.chat-item-j, .sess-project):is(:hover, :focus-within, :has(> :is(.ci-menu-btn, .sg-menu)[aria-expanded="true"])) > .chat-mark { display: none; }
 #logsBtn { position: relative; }
 #logsBtn:is([data-mark="waiting"], [data-mark="new"])::after {
   content: ""; position: absolute; top: 6px; right: 6px; width: 7px; height: 7px; border-radius: var(--r-pill);
@@ -3369,6 +3371,10 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
   .sess-project .sg-new { right: 44px; }
   .chat-item-j .ci-title, .chat-item-j:is(:hover, :focus-within, :has([aria-expanded="true"])) .ci-title { padding-right: 44px; }
   .sess-project .sg-disclosure, .sess-project:is(:hover, :focus-within, :has(.sg-menu[aria-expanded="true"])) .sg-disclosure { padding-right: 88px; }
+  /* Where the buttons always show, it stands before them. */
+  :is(.chat-item-j, .sess-project):not(#_) > .chat-mark { display: block; margin-right: 44px; }
+  .sess-project:not(#_) > .chat-mark { margin-right: 88px; }
+  .chat-item-j:has(> .chat-mark):not(#_) .ci-title, .sess-project:has(> .chat-mark):not(#_) .sg-disclosure { padding-right: var(--s-2); }
 }
 /* In a low window half the sidebar was buttons. The version is in Settings too. */
 @media (max-height: 640px) and (pointer: fine) {

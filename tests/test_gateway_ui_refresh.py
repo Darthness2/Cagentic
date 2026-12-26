@@ -35,7 +35,7 @@ def test_compact_header_menu_exposes_state_and_keyboard_navigation() -> None:
 
 
 def test_connection_and_settings_failures_are_visible() -> None:
-    assert 'id="gatewayStatusText">Connecting' in _HTML
+    assert 'id="gatewayStatusText">Starting' in _HTML
     assert 'id="settingsStatus"' in _HTML
     assert "setConnectionState('offline'" in _JS
     assert "showBootState('error',e)" in _JS

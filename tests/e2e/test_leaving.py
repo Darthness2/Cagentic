@@ -644,6 +644,37 @@ def test_the_list_says_what_goes_on_in_another_chat(app, model, window):
     assert page.get_attribute("#logsBtn", "aria-label") == "Show or hide the sidebar"
 
 
+def test_a_mark_stands_in_line_and_makes_room_for_the_menu(app, model, window):
+    # Beside the dot the three dots stood elsewhere than in every other row, 4px from it.
+    page = window()
+    page.emulate_media(reduced_motion="reduce")  # a ring that turns is wider than it is
+    send(page, "tale one")
+    model.go("tale one")
+    until(lambda: answering(page), False)
+    new_chat(page)
+    send_and_leave(page, "tale two")
+    until(lambda: mark(page, "tale two"), "Writing a reply")
+
+    def sides(selector):
+        return page.evaluate(
+            """s => [...document.querySelectorAll(s)].map(e => {
+                const r = e.getBoundingClientRect();
+                return [Math.round(r.left), Math.round(r.right)];
+            })""",
+            selector,
+        )
+
+    assert sides(".chat-mark")[0][1] == sides("#sidebarNewChatBtn kbd")[0][1]
+    title = page.locator(".ci-title", has_text="tale two")
+    title.hover()
+    assert not page.locator(".chat-mark").is_visible()
+    assert title.get_attribute("title") == "Writing a reply"
+    assert len({tuple(row) for row in sides(".ci-menu-btn")}) == 1
+    page.mouse.move(700, 400)
+    assert page.locator(".chat-mark").is_visible()
+    model.go("tale two")
+
+
 def test_a_folded_project_says_it_for_the_chats_in_it(app, model, window):
     page = window()
     send(page, "tale one")
