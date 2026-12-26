@@ -2384,6 +2384,7 @@ function linked(el,text){
    left it to you to find out where. */
 function closeReply(row){
   row.classList.remove('live');
+  if(row===live.row&&!row._model) row._model=live.with;
   const files=new Map();
   row.querySelectorAll('.tool-row').forEach(step=>{ if(step._made) files.set(step._made.path,step._made); });
   if(!files.size||row.querySelector('.made-files')) return;
@@ -2894,7 +2895,7 @@ const newReplyId=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,
 // The page gets ready to draw the reply to the message in *row*: a new one, or *joined*, one that
 // was already being written when this chat was opened.
 function beginReply(row, joined, name){
-  resetLive(); live.userRow=row; live.chat=state.currentId; live.sending=!joined;
+  resetLive(); live.userRow=row; live.chat=state.currentId; live.sending=!joined; live.with=modelNamed();
   live.id=joined?joined.id:name||newReplyId(); live.old=joined?joined.events:0;
   live.began=Date.now()-(joined?joined.age:0);
   _eventAt=live.began; showThinking(); _eventAt=0;
@@ -4305,6 +4306,7 @@ function drawSaved(messages){
     (m.notes||[]).forEach(n=>addNote(n.text,{once:true}));
     addEnding(m.ending);
     const stats=m.stats&&statsRow(m.stats); if(stats) placeStats(live.row,stats);
+    if(m.stats&&live.row) live.row._model=m.stats.model;
   }catch(e){
     // One message that can't be drawn must not keep the whole chat shut.
     console.error('A message could not be drawn:',e); addNote('Part of this chat can\u2019t be shown.',true);
@@ -4315,18 +4317,18 @@ function drawSaved(messages){
 }
 function setCurrent(cur){
   leaveReply(); const other=switchDraft(cur);
-  state.currentId=cur.id; state.startedIn=cur.project_id||'';
+  state.currentId=cur.id; state.startedIn=cur.project_id||''; _chatWith=cur.model;
   adoptModel(cur.model);
   _userMsgIdx=0;
   setConversationTitle(cur.title);
   const s=$('#jSession'); if(s) s.textContent=(cur.id||'--------').slice(0,8).toUpperCase();
   setOrbLabel(cur.title||'New Chat');
-  clearLog(); lookBeside();
+  clearLog(); syncCloudNote(); lookBeside();
   hideContextMeter();
   if(!cur.messages||!cur.messages.length){ showEmpty(); compactOrb(false); if(other) goOnWaiting([]); return; }
   compactOrb(true);
   _stick=true;
-  drawSaved(cur.messages);
+  drawSaved(cur.messages); syncCloudNote();
   scrollDown(true);
   refreshContextMeter();
   if(cur.reply) joinReply(cur.reply); else if(other) goOnWaiting(cur.messages);
@@ -4575,7 +4577,7 @@ function fmtSize(n){
   return n>0?Math.max(1,Math.round(n/1e3))+' KB':'';
 }
 function setModelBadge(){
-  paintModelState(); syncModelNeed();
+  paintModelState(); syncModelNeed(); syncCloudNote();
   // Having a model or not changes what the first screen is for.
   if(log.querySelector('.j-empty')&&$('#app').classList.contains('no-model')===!!state.settings.model) showEmpty();
 }
@@ -5679,7 +5681,7 @@ function setBusy(on){
   // second time under the composer was noise. The label stays for screen readers.
   const bl=$('#busyLabel');
   if(bl){ bl.textContent=on&&live.thinking?waitLabel()+'…':''; }
-  syncHint(); syncComposerState(); renderQueue();
+  syncHint(); syncComposerState(); renderQueue(); syncCloudNote();
 }
 // A turn that ends early (Stop, an error, a dropped connection) can leave a tool row that says
 // "Running…" for ever, and a card with live buttons that nobody is waiting for any more.
@@ -5912,6 +5914,20 @@ function syncAttachNote(){
   note.classList.toggle('hidden',!blind);
 }
 $('#attachNote button').onclick=()=>toggleModelMenuSoon(0,null,true);
+// Each message goes to the model with everything before it. So the first one after a change to a cloud
+// model sends a chat away that was only on this computer until then, and all that said so was "Cloud"
+// at the top. It is said here before that happens, with the way back, and never of a chat it knows.
+let _chatWith='';   // who the open chat was with when it was opened, for replies that don't say it
+function syncCloudNote(){
+  const last=[...getThread().querySelectorAll('.msg-row.assistant')].pop(), now=modelNamed(), away=m=>!!m&&isCloudModel(m)&&!atHome(m);
+  const was=state.busy&&live.with||(last?last._model||_chatWith:''), goes=!!was&&away(now)&&!away(was)&&!(state.standIn&&state.standIn.isConnected);
+  const note=$('#cloudNote'), back=note.querySelector('button'), row=catalogRow(was);
+  if(goes){
+    note.firstElementChild.textContent='With your next message, all of this chat goes to '+(providerName(now)||'Ollama\u2019s cloud')+'.';
+    back.textContent='Stay with '+modelTitle(was); back.hidden=!row||!!row.missing; back.onclick=()=>switchModel(row.spec);
+  }
+  note.classList.toggle('hidden',!goes);
+}
 function _readAsBase64(file){
   return new Promise((resolve,reject)=>{
     const fr=new FileReader();
