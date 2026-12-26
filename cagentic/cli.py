@@ -2197,7 +2197,7 @@ def repl(
                 print()
                 ui.heading("Configuration")
                 print()
-                ui.code_block(_json.dumps(_redact(cfg), indent=2))
+                ui.code_block(_json.dumps(_redact(cfg), indent=2, ensure_ascii=False))
                 ui.meta(f"file · {config.config_path()}")
                 continue
             if cmd == "set":

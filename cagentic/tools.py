@@ -3511,7 +3511,7 @@ def t_config_get(args: dict, ctx: ToolContext) -> str:
     engine = getattr(ctx, "engine", None)
     if engine is None or engine.config is None:
         return "ERROR: config not available"
-    from .config import get_value
+    from .config import get_value, redact_secrets
 
     key = args["key"]
     if key == "model":
@@ -3522,13 +3522,11 @@ def t_config_get(args: dict, ctx: ToolContext) -> str:
         active = getattr(state, "active_model_spec", None) or getattr(engine, "model", None)
         if active:
             return f"model = {active}"
-    v = get_value(engine.config, key, None)
+    # Without the keys, and by what each value is: only the name that was asked for used to count,
+    # so "github.token" was masked, and "github" had the token in it.
+    v = get_value(redact_secrets(engine.config), key, None)
     if v is None:
         return f"(unset: {key})"
-    # Redact obvious secrets
-    if "token" in key.lower() or "secret" in key.lower() or "key" in key.lower():
-        s = str(v)
-        v = s[:4] + "…" + s[-4:] if len(s) > 8 else "••••"
     return f"{key} = {v}"
 
 

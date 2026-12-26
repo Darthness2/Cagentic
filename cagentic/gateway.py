@@ -6241,7 +6241,7 @@ class Gateway:
             # Redact ALL secret-bearing values (github token, provider api_keys,
             # SMTP/email password, MCP env secrets) before exposing the config.
             safe = _cfg.redact_secrets(cfg)
-            return {"ok": True, "text": json.dumps(safe, indent=2)}
+            return {"ok": True, "text": json.dumps(safe, indent=2, ensure_ascii=False)}
 
         if cmd == "set":
             if not arg1 or not arg2:

@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import __version__, mcp_config, mcp_text
-from .config import is_secret_key, reread
+from .config import is_secret_key, looks_like_key, reread
 from .mcp_transports import Http, MCPError, Program, SessionOver
 from .steps import STOPPED
 
@@ -345,9 +345,13 @@ class MCPServer:
 
     def _clean(self, text: str) -> str:
         """*text* without the keys this server was given, which it can quote back."""
-        keys = [value for name, value in self.env.items() if is_secret_key(name) or _is_key(value)]
+        keys = [
+            value
+            for name, value in self.env.items()
+            if is_secret_key(name) or looks_like_key(value)
+        ]
         keys += [part for value in self.headers.values() for part in value.split()]
-        keys += [part for part in re.split(r"[/?&=#]", self.url) if _is_key(part)]
+        keys += [part for part in re.split(r"[/?&=#]", self.url) if looks_like_key(part)]
         for key in sorted(keys, key=len, reverse=True):
             if len(key) >= 6 and key.lower() not in ("bearer", "basic"):
                 text = text.replace(key, "••••")
@@ -424,10 +428,6 @@ class MCPServer:
 
 def _quote(said: str) -> str:
     return f" It said: {said}" if said else ""
-
-
-def _is_key(value: str) -> bool:
-    return bool(re.fullmatch(r"(?=.*\d)(?=.*[A-Za-z])[\w+=~.-]{16,}", value))
 
 
 def _protocol_error(error: Any) -> str:

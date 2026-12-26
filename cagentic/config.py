@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import sys
@@ -534,10 +535,9 @@ def set_model_capability(cfg: dict, model_spec: str, capability: str, value: Any
 
 def _mask(value: Any) -> str:
     """Mask a secret value for display, keeping a short hint of its shape."""
-    s = str(value)
-    if len(s) > 8:
-        return s[:4] + "…" + s[-4:]
-    return "••••"
+    s = str(value) if isinstance(value, (str, int, float)) else ""
+    # Of a password with nine characters, this used to show eight.
+    return s[:4] + "…" + s[-4:] if len(s) >= 16 else "••••"
 
 
 _SECRET_KEY_NAMES = {
@@ -562,26 +562,50 @@ def is_secret_key(key: str) -> bool:
     )
 
 
-def redact_secrets(cfg: dict) -> dict:
-    """Return a deep copy of `cfg` with every secret-bearing value masked.
+_SIGN_IN = re.compile(r"://[^/\s@]+@")
 
-    Masks: github.token, providers.<name>.api_key, SMTP/email password,
-    and MCP server env secrets. Safe to print (e.g. /config) or expose to
-    the gateway. Never mutates the input.
+
+def looks_like_key(word: str) -> bool:
+    """Whether a word is probably a key, whatever it is called: long, with letters and digits."""
+    return bool(re.fullmatch(r"(?=.*\d)(?=.*[A-Za-z])[\w+=~.-]{16,}", word))
+
+
+def redact_secrets(cfg: dict) -> dict:
+    """A copy of `cfg` to show to somebody (/config) or to the model, without what gives access.
+
+    That isn't only what is called a token. The key of an MCP server or a hook can have any name,
+    and stand in the command line or in the address: there, only the program and the host are left.
     """
 
-    def visit(value: Any) -> Any:
+    def visit(value: Any, key: str) -> Any:
+        if value in (None, "", [], {}):
+            return copy.deepcopy(value)
+        if is_secret_key(key):
+            return _mask(value)
         if isinstance(value, dict):
+            hidden = key in ("env", "headers")
             return {
-                key: (
-                    _mask(item)
-                    if is_secret_key(str(key)) and item not in (None, "")
-                    else visit(item)
-                )
-                for key, item in value.items()
+                k: "••••" if hidden and not is_secret_key(str(k)) else visit(v, str(k))
+                for k, v in value.items()
             }
+        if key in ("command", "args"):
+            words = value if isinstance(value, list) else str(value).split()
+            first = [] if key == "args" else [str(words[0])]
+            more = [f"({len(words) - len(first)} more, not shown: there can be a key in it)"]
+            return " ".join(first + more * (len(words) > len(first)))
+        if key in ("url", "serverUrl", "httpUrl"):
+            at = re.match(r"(\w+://)(?:[^/\s@]*@)?([^/?#\s]+)(.*)", str(value))
+            return at[1] + at[2] + "/…" * (len(at[3]) > 1) if at else "••••"
         if isinstance(value, list):
-            return [visit(item) for item in value]
-        return copy.deepcopy(value)
+            return [visit(item, key) for item in value]
+        if isinstance(value, str):
+            value = _SIGN_IN.sub("://", value)
+            if key in ("allow", "deny", "ask"):  # a rule for a command that has a key in it
+                value = re.sub(r"[\w+=~.-]+", lambda m: _shown(m[0]), value)
+        return value
 
-    return visit(cfg)
+    return visit(cfg, "")
+
+
+def _shown(word: str) -> str:
+    return "••••" if looks_like_key(word) else word

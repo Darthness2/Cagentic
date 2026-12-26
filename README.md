@@ -254,7 +254,7 @@ Then ask for something the server can do, or look at it first:
 › summarize the last 5 docs I touched in google drive
 ```
 
-A server starts when it is first needed. With `npx` or `uvx` in front, the first start downloads it, which can take a few minutes. Every call to a tool asks first, with what will be sent. Only add servers you trust: each one is a program that runs on your computer, or a service that gets what is sent to it.
+A server starts when it is first needed. With `npx` or `uvx` in front, the first start downloads it, which can take a few minutes. Every call to a tool asks first, with what will be sent. Only add servers you trust: each one is a program that runs on your computer, or a service that gets what is sent to it. `/config` and the model see that a server is set up, never its keys.
 
 ## Slash commands
 
