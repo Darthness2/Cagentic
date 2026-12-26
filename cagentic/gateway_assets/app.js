@@ -4401,7 +4401,7 @@ window.addEventListener('focus',()=>setTimeout(catchUp,300));
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,wish:'',chosenAt:-1e9,why:''};
+const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,wish:'',why:''};
 const MM_GROUPS=[['local','On this computer'],['openai','OpenAI'],['anthropic','Anthropic']];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -4886,7 +4886,7 @@ async function switchModel(m){
   // The gateway would refuse it. Why is said in its row, and the menu stays open for another one.
   if((catalogRow(m)||{}).unsupported&&modelMenuOpen()&&m!==state.settings.model){ mm.why=m; refreshModelMenu(); return; }
   const then=mm.then;
-  closeModelMenu(); input.focus(); mm.chosenAt=performance.now();
+  closeModelMenu(); input.focus();
   const r=await takeModel(m);
   if(r&&r.error) toast(r.error.message||'The model could not be switched.',true);
   else if(r&&then) then();
@@ -4931,20 +4931,32 @@ function closeModelMenu(){
   $('#modelMenu').classList.add('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','false');
 }
-// A model is chosen with the first click of a double click and the menu is gone. The second one
-// would press what lay under it, such as a suggestion that writes itself into the message box.
-for(const type of ['mousedown','mouseup','click','dblclick']) document.addEventListener(type,e=>{
-  if(e.detail>1&&performance.now()-mm.chosenAt<600){ e.preventDefault(); e.stopPropagation(); }
-},true);
 // Many people double-click everything. Where the first click had put something else under the pointer,
-// the second one pressed that: Download became Cancel, and the download was gone before it began.
-// The same for a button that says the opposite now, and for a menu that would open and close.
-let _firstPress='';
+// the second one pressed that: Download became Cancel, and the download was gone before it began. The
+// same for a switch or a menu that says the opposite now, and for what lay under a menu that closed.
+// The words alone don't tell two buttons apart: the menu's "Delete" and the one in the question after
+// it, or the crosses of two rows. A number in a button with a name of its own may change by itself.
+const PRESSABLE='button,a,summary,label,input,[role="button"]';
+function pressOf(el){
+  const b=el.closest&&el.closest(PRESSABLE); if(!b) return '';
+  const says=b.getAttribute('aria-label')||b.textContent.trim()||b.title, box=b.control||b;
+  return [b.closest('[id]')?.id,b.closest('[data-row]')?.dataset.row,b.id?says.replace(/ ?\d+/g,''):says,box.checked,b.parentElement.open,
+    ...['expanded','pressed','checked'].map(is=>b.getAttribute('aria-'+is))].join('\n');
+}
+let _firstPress='', _begun=null;
 for(const type of ['mousedown','click']) document.addEventListener(type,e=>{
-  const b=e.target.closest('button,a,[role="button"]');
-  const says=b?[b.textContent.trim()||b.title,...['expanded','pressed','checked'].map(is=>b.getAttribute('aria-'+is))].join():'';
-  if(e.detail>1&&says!==_firstPress){ e.preventDefault(); e.stopPropagation(); } // nor does it take the focus
-  if(type==='click'&&e.detail<2) _firstPress=says;
+  const is=pressOf(e.target), other=e.detail>1&&is!==_firstPress;
+  if(other){ e.preventDefault(); e.stopPropagation(); } // nor does it take the focus
+  if(type==='click') return;
+  if(e.detail<2) _firstPress=is;
+  _begun=e.button||other||!is?null:{is,b:e.target.closest(PRESSABLE)};
+},true);
+// A list can be drawn again between the press and the release. The browser drops such a click, and
+// people press again: the same button in the same row has it after all.
+document.addEventListener('mouseup',e=>{
+  const was=_begun; _begun=null;
+  if(!was||was.b.isConnected||e.button||pressOf(e.target)!==was.is) return;
+  e.target.closest(PRESSABLE).dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window,detail:1,clientX:e.clientX,clientY:e.clientY}));
 },true);
 // And Enter held a moment too long is one press.
 document.addEventListener('keydown',e=>{ if(e.repeat&&e.key==='Enter'&&e.target.closest('button,a')) e.preventDefault(); },true);
