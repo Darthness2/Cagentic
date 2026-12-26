@@ -145,7 +145,8 @@ publishes a release.
 - **Models that can't call tools by themselves can use them now.** Gemma 3, Phi 4 and many from
   Hugging Face were never told how. Asked to read a file they made up what was in it, and asked for
   a reminder they said "I'll set it" and set none. They are shown how to write a call, one that is
-  nearly right is understood, and nothing they make up behind it is shown.
+  nearly right is understood, and nothing they make up behind it is shown. The same goes for SmolLM3
+  and the small DeepSeek R1, which are listed as able to use tools and never got to see one.
 - A call that Llama 3 writes behind a sentence is made. It stood there as code, and nothing happened.
 - A model asked to read a file "to the end" gets it. It asked for the lines up to "inf", and got an
   error.

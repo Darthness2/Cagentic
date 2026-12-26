@@ -260,8 +260,10 @@ has the same duty: a view must never hold a call without its result.
 `chat_stream`, `chat_stream_assembled`, `list_models`. Switching provider means
 rebuilding the client, in *both* directions — cloud→local included.
 
-Models without native tool calls raise `ToolsUnsupportedError`; the engine
-persists the fact per-model in config and falls back to a **text tool protocol**.
+`providers.takes_tools` says whether a model takes tools: Ollama lists what a model can do,
+and drops them without a word where its chat template doesn't hand them on
+(`ollama_client._shows_tools`). One that nobody can tell about raises `ToolsUnsupportedError`,
+and the engine notes that per model in the config. Without them it is a **text tool protocol**.
 `written_calls.py` tells such a model every tool with an example, as the last thing
 in its instructions, and reads what it makes of that: `<tool>{…}</tool>`, code blocks,
 Python calls, DeepSeek's `<|tool▁call▁begin|>`, JSON that is nearly right. A call ends

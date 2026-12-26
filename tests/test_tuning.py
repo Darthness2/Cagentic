@@ -306,7 +306,7 @@ def templates(monkeypatch) -> list[tuple[str, dict]]:
 
     monkeypatch.setattr("cagentic.ollama_client.requests.post", post)
     monkeypatch.setattr("cagentic.ollama_client.hang_up.post", post)
-    monkeypatch.setattr("cagentic.ollama_client._SKIPS_THOUGHTS", {})
+    monkeypatch.setattr("cagentic.ollama_client._TEMPLATES", {})
     return asked
 
 

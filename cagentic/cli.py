@@ -52,7 +52,7 @@ from . import (
 from .agent import Agent
 from .ollama_client import OllamaClient, OllamaError, _is_apple_silicon, _normalize_host
 from .prompt import ALL_COMMANDS, LEAVE_WORDS, Closed, Prompt, leave_open_prompt
-from .providers import CLOUD, service_name
+from .providers import CLOUD, service_name, takes_tools
 from .providers import (
     build_client as _build_client,
 )
@@ -584,10 +584,9 @@ def _configured_bool(cfg: dict, key: str, default: bool) -> bool:
 
 def _tools_supported(cfg: dict, model_spec: str) -> bool:
     raw = config.get_model_capability(cfg, model_spec, "tools_supported", True)
-    if isinstance(raw, bool):
-        return raw
-    ui.warn(f"ignoring invalid tools_supported metadata for {model_spec!r}; enabling tools")
-    return True
+    if not isinstance(raw, bool):
+        ui.warn(f"ignoring invalid tools_supported metadata for {model_spec!r}; enabling tools")
+    return takes_tools(model_spec, cfg)
 
 
 def _remember_tools_unsupported(cfg: dict, model_spec: str) -> None:

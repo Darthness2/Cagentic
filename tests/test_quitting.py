@@ -424,6 +424,7 @@ def test_a_model_without_tools_is_noted_and_the_rest_of_the_settings_stay(
         return chat(self, model, messages, tools=tools, **kwargs)
 
     monkeypatch.setattr(OllamaClient, "chat_stream_assembled", refuses_tools)
+    monkeypatch.setattr(cli, "takes_tools", lambda *_: True)  # an older one doesn't say before
     options = cli.RuntimeOptions(
         mode="run", prompt="hi", model="small", host=here.url, cwd=tmp_path / "work"
     )

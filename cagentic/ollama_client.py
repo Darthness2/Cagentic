@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, NamedTuple
 from urllib.parse import urlparse
 
 import requests
@@ -162,8 +162,20 @@ _WRITES_THOUGHTS = re.compile(r"<think>\s*\{\{-?\s*\.Thinking\s*-?\}\}\s*</think
 # Any chat template that knows thoughts, also where Ollama doesn't list "thinking" (Gemma 4).
 _KNOWS_THOUGHTS = re.compile(r"think|thought|reasoning", re.IGNORECASE)
 _NO_THOUGHTS = {"role": "assistant", "content": "", "thinking": "\n\n"}
-# What `_skips_thoughts` said, by server and file.
-_SKIPS_THOUGHTS: dict[tuple[str, str], bool | None] = {}
+# What such a template does, and what it only says.
+_TEMPLATE_CODE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.DOTALL)
+_TEMPLATE_TEXT = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*\"""", re.DOTALL)
+
+
+class _Template(NamedTuple):
+    """What a model's chat template makes of a request, which Ollama doesn't say."""
+
+    skips_thoughts: bool | None
+    shows_tools: bool
+
+
+# By server and file.
+_TEMPLATES: dict[tuple[str, str], _Template] = {}
 
 
 def _skips_thoughts(shown: dict) -> bool | None:
@@ -173,6 +185,31 @@ def _skips_thoughts(shown: dict) -> bool | None:
     if not _OPENS_THOUGHTS.search(template):
         return None
     return bool(_WRITES_THOUGHTS.search(template))
+
+
+def _shows_tools(shown: dict) -> bool:
+    """Whether a model (from `/api/show`) gets to see the tools it is sent.
+
+    Ollama lists "tools" for every template that knows a call. SmolLM3 and the small DeepSeek R1
+    from Hugging Face have one, and nothing in it hands the tools on (the same prompt with and
+    without, Dec 2026). So those said "I can't read files", or made up what was in one.
+    """
+    code = " ".join(_TEMPLATE_CODE.findall(str(shown.get("template") or "")))
+    words = set(re.findall(r"\w+", _TEMPLATE_TEXT.sub("", code)))
+    # One of Ollama's own says .Messages and .Tools, and there Ollama goes by the second. Without
+    # either word something else writes the prompt.
+    return "tools" in words or "messages" not in words
+
+
+def known_to_hide_tools(host: str, model: str) -> bool:
+    """`not OllamaClient.shows_tools` as far as it is known, for a caller that can't wait."""
+    told = _TEMPLATES.get(_file_of(host, model))
+    return told is not None and not told.shows_tools
+
+
+def _file_of(host: str, model: str) -> tuple[str, str]:
+    key = model_key(model)
+    return host, _LISTED.get(host, {}).get(key, ("", ""))[1] or key
 
 
 def known_facts(host: str, model: str) -> dict[str, Any]:
@@ -1025,18 +1062,27 @@ class OllamaClient:
         off, half a minute of thoughts stood there as the answer, and chats got no name. After an
         empty thought such a model answers at once.
         """
-        model = str(payload.get("model"))
-        digest = _LISTED.get(self.host, {}).get(model_key(model), ("", ""))[1]
-        file = (self.host, digest or model_key(model))
-        if file not in _SKIPS_THOUGHTS:
-            if not (shown := self._show(model)):
-                return
-            _SKIPS_THOUGHTS[file] = _skips_thoughts(shown)
-        skips, messages = _SKIPS_THOUGHTS[file], payload["messages"]
-        if skips is False:
+        template, messages = self._template(str(payload.get("model"))), payload["messages"]
+        if template is None:
+            return
+        if template.skips_thoughts is False:
             payload["think"] = True  # so that Ollama keeps them out of the answer at least
-        elif skips and messages and messages[-1].get("role") != "assistant":
+        elif template.skips_thoughts and messages and messages[-1].get("role") != "assistant":
             payload["messages"] = [*messages, _NO_THOUGHTS]
+
+    def _template(self, model: str) -> _Template | None:
+        """Asked for once. None while Ollama says nothing about the model."""
+        file = _file_of(self.host, model)
+        if file not in _TEMPLATES:
+            if not (shown := self._show(model)):
+                return None
+            _TEMPLATES[file] = _Template(_skips_thoughts(shown), _shows_tools(shown))
+        return _TEMPLATES[file]
+
+    def shows_tools(self, model: str) -> bool:
+        """Whether *model* sees the tools that go with a request. Yes where that isn't known."""
+        template = self._template(model)
+        return template is None or template.shows_tools
 
     def _stay(self, model: str) -> Any:
         """How long Ollama is told to keep *model* after this request."""

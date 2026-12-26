@@ -365,12 +365,19 @@ def takes_tools(model_spec: str, cfg: dict, *, ask: bool = True) -> bool:
     """Whether a model takes tool definitions as such, rather than described in its prompt.
 
     One that doesn't take them refuses the whole message, and it used to be asked all the same
-    (Dec 2026). `tools_supported` in the config, noted after such a refusal, counts where nobody
-    says beforehand.
+    (Dec 2026). Some take them and never get to see them, see `_shows_tools` there. `tools_supported`
+    in the config, noted after such a refusal, counts where nobody says beforehand.
     """
+    from .ollama_client import known_to_hide_tools
+
     can = abilities(model_spec, cfg, ask=ask)
     if can is not None:
-        return "tools" in can
+        if "tools" not in can:
+            return False
+        name = parse_model(model_spec)[1]
+        if ask:
+            return build_client(cfg, "ollama").shows_tools(name)
+        return not known_to_hide_tools(ollama_host(cfg), name)
     return _config.get_model_capability(cfg, model_spec, "tools_supported", True) is not False
 
 

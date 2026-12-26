@@ -1712,11 +1712,7 @@ class Gateway:
         # message out of its own chat for five seconds.
         if not known_facts(getattr(engine.client, "host", ""), engine.model)["context"]:
             engine.context_window()
-        engine.system_suffix = self._composed_suffix(
-            system_prompt=profile["system_prompt"] or None,
-            panels=panels,
-            engine=engine,
-        )
+        engine.system_suffix = self._chat_suffix(chat, panels)
         if profile["temperature"] is not None:
             engine.temperature = profile["temperature"]
         with engine.state.own(**own):
@@ -1726,6 +1722,11 @@ class Gateway:
                 yield config
             finally:
                 engine.temperature = self.agent.engine.temperature
+
+    def _chat_suffix(self, chat: _Chat, panels: bool | None) -> str:
+        """`_composed_suffix` for one turn of a chat, with its own instructions."""
+        own = self.chat_config(chat.session)["profile"]["system_prompt"]
+        return self._composed_suffix(system_prompt=own or None, panels=panels, engine=chat.engine)
 
     def set_chat_config(self, chat_id: str, mode=None, profile=None) -> dict:
         """Pin a profile and/or approval mode to one chat."""
@@ -2468,7 +2469,9 @@ class Gateway:
         row, _ = self._in_memory(self._spec_of(engine))
         if row.get("state") != "loaded" or row.get("reload"):
             return
-        engine.context_window()  # may ask Ollama, and a message must not wait for that
+        # These may ask Ollama, and a message must not wait for that.
+        engine.context_window()
+        takes_tools(self._spec_of(engine), engine.config or {})
         # Not between two steps of a reply either: a model keeps what it has read of one chat, and
         # the next step would find the other one there.
         replies = any(c.emit is not None and self._runs_here(c.engine) for c in self._all_chats())
@@ -2478,6 +2481,7 @@ class Gateway:
         try:
             if chat.deleted:
                 return
+            self._fit_to_model(engine, ask=False)
             self._rebuild_suffix(chat)
             with self._chat_settings_applied(chat):
                 request = engine.next_request()
@@ -5782,14 +5786,16 @@ class Gateway:
         return str(engine.state.active_model_spec or engine.model or "")
 
     @staticmethod
-    def _fit_to_model(engine, *, ask: bool = True) -> None:
+    def _fit_to_model(engine, *, ask: bool = True) -> bool:
         """Have *engine* offer its tools in the way its model can take them: named in the
         instructions instead of defined beside them when the model doesn't know tools, because it
-        refuses the whole message over those."""
+        refuses the whole message over those. Whether that is another way than before."""
         native = takes_tools(Gateway._spec_of(engine), engine.config or {}, ask=ask)
-        if native != engine.state.tools_enabled:
-            engine.state.update(tools_enabled=native)
-            engine.refresh_system_prompt()
+        if native == engine.state.tools_enabled:
+            return False
+        engine.state.update(tools_enabled=native)
+        engine.refresh_system_prompt()
+        return True
 
     def _begin_reply(self, emit: Any, chat: _Chat | None = None) -> None:
         chat = chat or self._open
@@ -6575,8 +6581,9 @@ class Gateway:
                 words = self._list_chat(engine, chat.session, emit, save)
                 self._wait_in_line(chat, call)
                 loading = self._bring_in_model(engine, emit, call)
-                if not call.ended:
-                    self._fit_to_model(engine)
+                if not call.ended and self._fit_to_model(engine):
+                    engine.system_suffix = self._chat_suffix(chat, panels)
+                    engine.refresh_system_prompt()
                 if words and not call.ended:
                     self._line_up(chat)
                     self._name_chat(chat, words, emit, call, save)

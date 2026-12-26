@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from cagentic import written_calls
+from cagentic import cli, providers, written_calls
 from cagentic.agent import Agent
 from cagentic.engine import QueryEngine, _Markup
 from cagentic.gateway import Gateway
@@ -221,3 +221,82 @@ def test_such_a_model_isnt_taught_to_draw_cards(tmp_path, monkeypatch) -> None:
     assert "Cards in your reply" in gw._composed_suffix()
     gw.engine.state.update(tools_enabled=False)
     assert "Cards in your reply" not in gw._composed_suffix()
+
+
+# -- a model that is said to know tools, and never sees any -----------------------------------------
+
+# Chat templates of real files, cut down to what they do with tools.
+TEMPLATES = {
+    # Only under names of its own, which nothing fills in. In a text the word stands all the same.
+    "smollm3": """{%- if xml_tools is defined -%}
+      {{- "You are provided with functions within <tools></tools> XML tags:\\n" -}}
+      {%- for tool in xml_tools -%}{{- (tool | string) + "\\n" -}}{%- endfor -%}
+    {%- endif -%}{%- for message in messages -%}{{ message.content }}{%- endfor -%}""",
+    # Knows a call in the chat, and that is all.
+    "r1": """{%- for message in messages %}{%- for tool in message['tool_calls']%}
+      {{'<｜tool▁call▁begin｜>' + tool['type'] + '<｜tool▁sep｜>' + tool['function']['name']}}
+    {%- endfor %}{%- endfor -%}""",
+    "granite4": """{%- if tools %}{%- for tool in tools %}{{- tool | tojson }}{%- endfor %}{%- endif %}
+      {%- for message in messages %}{{- message.content }}{%- endfor %}""",
+    # Ollama's own kind, and one whose prompt it writes itself.
+    "llama3.2": "{{- if .Tools }}{{ .Tools }}{{ end }}{{ range .Messages }}{{ .Content }}{{ end }}",
+    "gpt-oss": "{{ .Prompt }}",
+    "nothing said": "",
+}
+
+
+@pytest.fixture
+def an_ollama(monkeypatch) -> list[str]:
+    """One with the models of `TEMPLATES`, all listed as able to use tools. Whom it was asked about."""
+    asked: list[str] = []
+
+    class Reply:
+        status_code = 200
+
+        def __init__(self, model: str) -> None:
+            self.model = model
+
+        def json(self) -> dict:
+            can = ["completion", "tools"]
+            info = {"general.architecture": "x", "x.context_length": 65536}
+            return {"capabilities": can, "template": TEMPLATES[self.model], "model_info": info}
+
+    def post(url: str, json: dict, **_kw) -> Reply:
+        assert url.endswith("/api/show")
+        asked.append(json["model"])
+        return Reply(json["model"])
+
+    monkeypatch.setattr("cagentic.ollama_client.hang_up.post", post)
+    for noted in ("_FACTS", "_LISTED", "_TEMPLATES"):
+        monkeypatch.setattr(f"cagentic.ollama_client.{noted}", {})
+    return asked
+
+
+def test_a_model_that_never_sees_its_tools_is_told_in_words(an_ollama) -> None:
+    """Ollama takes the tools for SmolLM3 and drops them without a word: the prompt was as long with
+    them as without. It said that it can't read files."""
+    takes = {model: providers.takes_tools(model, {}) for model in TEMPLATES}
+    assert [model for model, yes in takes.items() if not yes] == ["smollm3", "r1"]
+    assert cli._tools_supported({}, "smollm3") is False  # the terminal asks the same
+
+
+def test_that_is_asked_once_and_never_waited_for_when_a_model_is_chosen(an_ollama) -> None:
+    assert providers.takes_tools("smollm3", {}, ask=False) is True and not an_ollama
+    assert providers.takes_tools("smollm3", {}) is False
+    asked = list(an_ollama)
+    assert providers.takes_tools("smollm3", {}, ask=False) is False
+    assert providers.takes_tools("smollm3", {}) is False
+    assert an_ollama == asked
+
+
+def test_a_model_found_out_at_its_first_message_is_told_right_then(tmp_path, monkeypatch) -> None:
+    """By then its instructions had been written for one that can call tools."""
+    monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path))
+    monkeypatch.setattr("cagentic.gateway.takes_tools", lambda spec, cfg, ask=True: not ask)
+    model = Model("Hello.")
+    gw = Gateway(Agent(model, "m", tmp_path), {"gateway": {"port": 19632}}, port=19632)
+    gw.run_turn("hi", lambda *_: None)
+    [first, *_] = model.sent
+    system = first["messages"][0]["content"]
+    assert first["tools"] is None
+    assert "HOW YOU USE A TOOL" in system and "Cards in your reply" not in system
