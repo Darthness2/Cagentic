@@ -3599,8 +3599,8 @@ def left_open(done: subprocess.CompletedProcess) -> list[str]:
     if not window:
         return []
     return [
-        f"NOTE: {window} has a window open. It stays open until the user closes it, so it wasn't "
-        "waited for. Whatever follows it in the command runs after that."
+        f"NOTE: {window} has a window open, so it wasn't waited for. It goes on until the user "
+        "closes it, or until it is done. Whatever follows it in the command runs after that."
     ]
 
 

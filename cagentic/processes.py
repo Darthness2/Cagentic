@@ -295,24 +295,28 @@ _ONLY_WAIT = frozenset("cmd.exe bash.exe sh.exe conhost.exe openconsole.exe py.e
 _POWERSHELL = frozenset({"powershell.exe", "pwsh.exe"})
 
 
-def _with_a_window() -> set[int]:
-    """The programs that show a window on this Windows computer."""
+def _with_a_window() -> dict[int, bool]:
+    """The programs that show a window on this Windows computer, and whether it is more than a
+    question: a message box, or "which file?"."""
     import ctypes
     from ctypes import wintypes
 
-    user32, found = ctypes.WinDLL("user32"), set()  # type: ignore[attr-defined]
+    user32 = ctypes.WinDLL("user32")  # type: ignore[attr-defined]
+    found: dict[int, bool] = {}
     user32.IsWindowVisible.argtypes = [wintypes.HWND]
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 
     def look(window: int, _: int) -> bool:
         if user32.IsWindowVisible(window):
-            pid = wintypes.DWORD()
+            pid, kind = wintypes.DWORD(), ctypes.create_unicode_buffer(64)
             user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
-            found.add(pid.value)
+            user32.GetClassNameW(window, kind, 64)
+            found[pid.value] = found.get(pid.value, False) or kind.value != "#32770"
         return True
 
-    kind = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)  # type: ignore[attr-defined]
-    user32.EnumWindows(kind(look), 0)
+    called = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)  # type: ignore[attr-defined]
+    user32.EnumWindows(called(look), 0)
     return found
 
 
@@ -360,21 +364,23 @@ class _Family:
         cmd.exe and Git Bash wait until the window is closed. "Open it in Notepad" held the chat for
         two minutes, and then the time-out ended Notepad, with whatever had been typed into it. So
         did a game written in Python that somebody was playing. An installer that works silently has
-        no window, and a server that opened the browser is a program of its own: both are waited for.
+        no window, a server that opened the browser is a program of its own, and a script that asks
+        something in a message box is there for the answer: these are waited for.
         """
-        open_now: set[int] | None = None
+        shown: dict[int, bool] | None = None
         by_kind: dict[bool, set[str]] = {True: set(), False: set()}
         others = set()
         for pid in self._pids():
             path, in_the_console = self._program(pid)
-            open_now = _with_a_window() if open_now is None else open_now
+            shown = _with_a_window() if shown is None else shown
             name = PureWindowsPath(path).name.lower()
-            if name and pid in open_now:
+            if name and pid in shown and (shown[pid] or not in_the_console):
                 by_kind[in_the_console].add(name)
-            elif in_the_console and name not in _ONLY_WAIT:
+            elif in_the_console and (name not in _ONLY_WAIT or pid in shown):
                 others.add(name)
-        # PowerShell waits only for the kind that belongs to the console.
-        found = by_kind[True] if others & _POWERSHELL else by_kind[True] | by_kind[False]
+        if others & _POWERSHELL and not by_kind[True]:
+            return ""  # It never waits for the other kind, so it is busy itself.
+        found = by_kind[True] | by_kind[False]
         # In a virtual environment, python.exe only starts the python.exe that has the window.
         return min(found) if found and others - _POWERSHELL <= found else ""
 
