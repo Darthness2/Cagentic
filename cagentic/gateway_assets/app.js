@@ -4661,6 +4661,8 @@ let _opening=0, _openingId='';
 async function loadChat(id,job){
   if(!state.bootReady) return;
   const turn=++_opening; _openingId=id;
+  // Its row at once. The one before it stood out until the chat had arrived, as if the click had missed.
+  document.querySelectorAll('#sessionList .chat-item-j').forEach(row=>row.classList.toggle('active',row.dataset.id===id));
   try{
     // Already here, and drawing it anew would only interrupt the reply that is being written.
     if(id!==state.currentId||!state.busy){
@@ -4669,7 +4671,7 @@ async function loadChat(id,job){
       state.chats=r.chats; hush(); setCurrent(current); renderSessions();
     }
     closeSessions(false,false); setConnectionState('online'); requestAnimationFrame(focusChat);
-  }catch(e){ await switchFailed('Couldn’t open the chat.',e); }
+  }catch(e){ renderSessions(); await switchFailed('Couldn’t open the chat.',e); }
   finally{ if(turn===_opening) _openingId=''; }
 }
 async function deleteChat(id){

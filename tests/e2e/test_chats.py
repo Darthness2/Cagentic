@@ -180,6 +180,32 @@ def test_a_chat_that_cannot_be_opened_says_why(app, window):
     assert page.inner_text("#gatewayStatusText") == ""
 
 
+def test_the_chat_that_was_clicked_stands_out_at_once(app, window, monkeypatch):
+    # The one before it stayed lit until the answer was there, as if the click had missed.
+    page = window()
+    say(page, "one about some trees")
+    page.click("#sidebarNewChatBtn")
+    say(page, "two about some rivers")
+    lit = lambda: page.locator("#sessionList .chat-item-j.active").all_inner_texts()  # noqa: E731
+    until(lit, ["About two about some rivers"])
+    opened, go = app.load_chat, threading.Event()
+    monkeypatch.setattr(app, "load_chat", lambda *how: go.wait(10) and opened(*how))
+
+    page.click(".ci-title:has-text('About one about some trees')")
+    until(lit, ["About one about some trees"], seconds=2)
+    assert page.inner_text("#conversationTitle") == "About two about some rivers"
+    go.set()
+    until(lambda: page.inner_text("#conversationTitle"), "About one about some trees")
+
+    def refuse(*_how):
+        raise OSError("The disk is full.")
+
+    monkeypatch.setattr(app, "load_chat", refuse)
+    page.click(".ci-title:has-text('About two about some rivers')")
+    page.wait_for_selector(".note-row.err")
+    assert lit() == ["About one about some trees"]
+
+
 def test_selecting_text_past_the_edge_does_not_close_the_dialog(app, window):
     """Letting go of the mouse outside the dialog counts as a click there, and closed it."""
     page = window()
