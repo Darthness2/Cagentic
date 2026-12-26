@@ -18,6 +18,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 from cloud_services import KEY, CloudServices, say
@@ -391,6 +392,37 @@ def test_stop_also_ends_the_wait_for_a_cloud_model(gw, ollama) -> None:
     _until(lambda: ollama.hung_up == ["/v1/chat/completions"])
     assert turn.ends_within(2)
     assert not turn.text("error")
+
+
+def test_a_reply_goes_on_after_the_computer_has_slept(gw, ollama, monkeypatch) -> None:
+    # Windows counts the hours in which the lid was closed. The reply ended when it was opened:
+    # "The model gave no sign of life for so long that Cagentic stopped waiting."
+    slept, awake = [0.0], time.monotonic
+    clock = SimpleNamespace(monotonic=lambda: awake() + slept[0])
+    monkeypatch.setattr(hang_up, "time", clock)
+    ollama.can_answer.clear()
+    turn = Turn(gw)
+    _until(lambda: any(path == "/api/chat" for path, _ in ollama.asked))
+    slept[0] = 8 * 3600
+    assert not turn.ends_within(0.5)
+    ollama.can_answer.set()
+    assert turn.ends_within(5)
+    assert (turn.text("delta"), turn.text("error")) == ("Hello there.", "")
+
+
+def test_a_server_elsewhere_is_not_waited_for_after_the_computer_has_slept(monkeypatch) -> None:
+    now = [100.0]
+    monkeypatch.setattr(hang_up, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    here, away = (
+        hang_up._Patience(600, SimpleNamespace(getpeername=lambda at=at: (at, 443)))
+        for at in ("127.0.0.1", "203.0.113.5")
+    )
+    now[0] += 8 * 3600
+    assert (here.left(), away.left()) == (600, 600 - 8 * 3600)
+    for _ in range(601):  # awake, and silent
+        now[0] += 1
+        said = here.left()
+    assert said <= 0
 
 
 def test_stop_right_after_send_is_not_lost(gw, ollama, monkeypatch) -> None:

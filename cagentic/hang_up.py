@@ -37,6 +37,8 @@ from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.util.ssl_ import create_urllib3_context
 
+from . import loopback
+
 
 class Call:
     """`post()` as `requests.post`; `hang_up()` ends it from any thread, whenever it comes."""
@@ -202,6 +204,30 @@ def listen(session: requests.Session) -> None:
 
 # The longest a hang-up goes unnoticed where shutting the socket down doesn't end the read.
 _GLANCE = 0.1
+# Between two of those glances it takes this long only when the computer has been asleep.
+_SLEPT = 30.0
+
+
+class _Patience:
+    """How long to wait for the next piece of an answer: *limit* seconds without a word.
+
+    On Windows the clock goes on while the computer sleeps. A reply that was being written when the
+    lid was closed ended as soon as it was opened, because the model had said nothing for hours. A
+    model on this computer slept as well, and goes on. A server elsewhere has given up long ago.
+    """
+
+    def __init__(self, limit: float, sock: socket.socket) -> None:
+        self._left, self._looked = limit, time.monotonic()
+        try:
+            self._slept_too = loopback.is_this_computer(str(sock.getpeername()[0]))
+        except (OSError, IndexError):
+            self._slept_too = False
+
+    def left(self) -> float:
+        since, self._looked = self._looked, time.monotonic()
+        if self._looked - since < _SLEPT or not self._slept_too:
+            self._left -= self._looked - since
+        return self._left
 
 
 def _watched(kind: type, call: Call) -> type:
@@ -214,15 +240,15 @@ def _watched(kind: type, call: Call) -> type:
             limit = self.gettimeout()
             if limit == 0:
                 return super().recv_into(*args, **kwargs)
-            until = None if limit is None else time.monotonic() + limit
+            patience = None if limit is None else _Patience(limit, self)
             try:
                 while call.holds(self):
-                    left = _GLANCE if until is None else until - time.monotonic()
+                    left = _GLANCE if patience is None else patience.left()
                     self.settimeout(min(_GLANCE, max(left, 0.001)))
                     try:
                         return super().recv_into(*args, **kwargs)
                     except TimeoutError:
-                        if until is not None and time.monotonic() >= until:
+                        if patience is not None and patience.left() <= 0:
                             raise
                 raise ConnectionAbortedError("hung up")
             finally:
