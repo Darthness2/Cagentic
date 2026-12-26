@@ -4456,6 +4456,13 @@ class Gateway:
         """What is in memory, whichever engine put it there. `available` is about Ollama. The
         answer to a click doesn't *wait* for it: see `ModelMemory.status`."""
         status = self.model_memory.status(wait)
+        if self._late_dials:
+            # Set during a reply, and used from its end on. The page puts how a model runs down to
+            # the settings, unless they aren't the ones it was loaded with.
+            later = _build_client(self.config, "ollama")
+            for row in status["models"]:
+                about = {"name": row["name"], "context_length": row["context"]}
+                row["reload"] |= row["state"] == "loaded" and later.loads_again(about)
         if magnitude.executable() is None:
             return {**status, "big": False}
         rows = [
