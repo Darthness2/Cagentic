@@ -856,6 +856,14 @@ def test_a_model_that_is_whole_in_the_folder_from_before_can_be_cancelled(
     assert _names(blobs) == ["b"] and (old / f"sha256-{NEW}").exists()
 
 
+def test_a_refused_model_s_file_is_left_to_a_download_that_still_writes_it(blobs):
+    # Ollama refused the model, which clears its file (`split_models._drop_refused`). Another
+    # download, of a terminal say, may be fetching the very same one.
+    _half(blobs, NEW)
+    pull_cleanup.drop(blobs, NEW)
+    assert _names(blobs) == ["a-partial", "a-partial-0", "b"]
+
+
 def test_the_models_folder_is_known_before_the_first_model_is_installed(monkeypatch):
     # With a folder chosen in Ollama's settings, nothing was noted about somebody's very first
     # download, so stopping it left the half model for good.

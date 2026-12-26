@@ -3026,6 +3026,22 @@ def test_a_delete_keeps_to_the_model_the_question_named(gateway, installed):
     assert result["model"] == other
 
 
+def test_a_model_that_this_ollama_cannot_run_never_takes_over(gateway, installed, monkeypatch):
+    from cagentic import ollama_support
+
+    installed.names = ["llama3.2:3b", "qwen99:8b"]
+    monkeypatch.setattr(
+        ollama_support,
+        "installed_problem",
+        lambda _client, name, *_a, **_k: "needs a newer Ollama" if "qwen99" in name else "",
+    )
+    listed = gateway.installed_models()
+    assert [bool(m["unsupported"]) for m in listed["models"]] == [False, True]
+    assert listed["after_delete"] == ""
+    result, status = gateway.delete_local_model("llama3.2:3b")
+    assert status == 200 and result["model"] == ""
+
+
 def test_a_deleted_model_is_not_what_new_chats_begin_with(gateway, installed):
     # An old chat was open, with a model of its own. Settings went on showing the deleted one as
     # the default, and the next chat took the open chat's model, also one of a cloud provider.

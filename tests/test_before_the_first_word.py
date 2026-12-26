@@ -614,6 +614,18 @@ def test_a_model_is_not_deleted_from_under_its_reply(gw, ollama) -> None:
     assert "big" not in ollama.models and gw._model_spec == "eyes"
 
 
+def test_a_model_is_not_deleted_from_under_a_reply_in_another_chat(gw, ollama) -> None:
+    assert Turn(gw).ends_within(5)  # the open chat is on "big"
+    writing = threading.Lock()
+    gw._actors["other chat"] = {"lock": writing, "model_spec": "eyes"}
+    with writing:
+        said, status = gw.delete_local_model("eyes")
+        assert status == 409 and "message is being answered" in said["error"]
+        assert "eyes" in ollama.models and "other chat" in gw._actors
+    assert gw.delete_local_model("eyes")[1] == 200
+    assert "eyes" not in ollama.models and "other chat" not in gw._actors
+
+
 def test_a_server_that_does_not_say_what_is_loaded_is_simply_asked(gw, ollama, monkeypatch) -> None:
     # /host can point at something that only speaks Ollama's chat, such as a proxy.
     monkeypatch.setattr(ollama, "tells_loaded", False)
