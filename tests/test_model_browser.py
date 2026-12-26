@@ -153,6 +153,33 @@ def test_a_file_is_as_large_as_what_its_download_fetches(monkeypatch):
     assert large["size"] == sum(part["size"] for part in fetched) == 58_852_786_720
 
 
+def test_the_part_that_reads_images_is_the_one_hugging_face_sends(monkeypatch):
+    # Qwen/Qwen3-VL-4B-Instruct-GGUF and unsloth's, Dec 2026, with what `ollama pull` fetched of
+    # them. "3.3 GB" in the list, 2.95 GB in the download bar.
+    qwen = {"F16": 836, "Q8_0": 454}
+    unsloth = {"BF16": 839, "F16": 836, "F32": 1661}
+    sent = [
+        (qwen, "Q4_K_M", 454),
+        (qwen, "Q8_0", 454),
+        (qwen, "F16", 836),
+        (unsloth, "UD-Q4_K_XL", 836),
+        (unsloth, "BF16", 839),
+    ]
+    for parts, quant, size in sent:
+        tree = _tree(
+            (f"Qwen3VL-4B-Instruct-{quant}.gguf", 2_497),
+            *(
+                (f"mmproj-Qwen3VL-4B-Instruct-{q}.gguf", megabytes)
+                for q, megabytes in parts.items()
+            ),
+            unit=MB,
+        )
+        monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None, tree=tree: tree)
+        model_hub.clear_cache()
+        (row,) = model_hub.hf_files("a/Qwen3-VL-4B-Instruct-GGUF")["quants"]
+        assert row["size"] == (2_497 + size) * MB, (parts, quant)
+
+
 def test_draft_heads_are_not_quants_and_split_ones_are_recommended(monkeypatch):
     # unsloth/Qwen4-35B-A3B-GGUF, Dec 2026: every real quant is two files, and the only single
     # files are speculative-decoding heads under MTP/. The 240 MB dflash head became the

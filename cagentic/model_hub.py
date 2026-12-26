@@ -1827,17 +1827,16 @@ def _in_folder(path: str, label: str) -> str:
     return f"{folders[-1]}/{label}"
 
 
-def _pick_projector(files: list[dict]) -> dict | None:
-    """The vision part to go with a model: F16 where there is a choice, as Ollama's own is."""
-    order = ["F16", "BF16", "F32"]
-    return min(
-        files,
-        key=lambda f: (
-            order.index(q) if (q := quant_of(f["path"])) in order else len(order),
-            f["path"],
-        ),
-        default=None,
-    )
+def _pick_projector(files: list[dict], quant: str) -> dict | None:
+    """The vision part to go with a model in *quant*, the one that Hugging Face sends with it: the
+    best that is no better than the model, or the smallest where all are."""
+
+    def rank(label: str) -> float:
+        return (_bits({"quant": label}) or 16) + ("BF16" in label) / 2
+
+    best_first = sorted(files, key=lambda f: (-rank(quant_of(f["path"])), f["path"]))
+    fitting = [f for f in best_first if rank(quant_of(f["path"])) <= rank(quant)]
+    return next(iter(fitting or best_first[-1:]), None)
 
 
 def split_files(model: str) -> dict | None:
@@ -1879,7 +1878,8 @@ def split_files(model: str) -> dict | None:
     if any(path not in files for path in group["files"]):
         raise HubError("The files of this model changed on Hugging Face. Open its page again.")
     parts = [files[path] for path in group["files"]]
-    projector = _pick_projector([f for path, f in files.items() if _is_projector(path)])
+    eyes = [f for path, f in files.items() if _is_projector(path)]
+    projector = _pick_projector(eyes, group["quant"])
     if projector:
         parts.append({**projector, "projector": True})
     return {"repo": repo, "parts": parts}
@@ -1945,9 +1945,9 @@ def hf_files(repo: str) -> dict:
             model["model"] = f"hf.co/{repo}:{model['model']}"
         # The part that reads images is fetched with each of them and loaded beside it. Without it
         # a file "of 15.7 GB" downloaded as 19.5 (Muse Glimmer 1.5).
-        projector = _pick_projector(projectors) or {"size": 0}
         for model in models:
-            model["size"] += projector["size"]
+            projector = _pick_projector(projectors, model["quant"])
+            model["size"] += projector["size"] if projector else 0
         quants = sorted(models, key=lambda m: (m["size"], m["label"]))
         if len(_smallest) > 2000:
             _smallest.clear()
