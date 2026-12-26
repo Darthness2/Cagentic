@@ -950,6 +950,24 @@ def test_a_size_that_there_is_not_leads_to_those_there_are(
     assert "and 26b suits this computer best" in said  # and nothing was asked
 
 
+def test_a_size_can_be_the_answer(chat, hub, ollama, answers) -> None:
+    """ "gemma4 comes as e2b, e4b, 12b, 26b, 31b… Download 26B? [Y/n]", and "12b" was a no."""
+    asked = answers("12B")
+    said, _ = chat("/pull gemma4")
+    assert ollama.models[-1]["name"] == "gemma4:12b" and "Gemma 4 12B is ready" in said
+    assert [default for _, default in asked] == ["Y/n, or a size"]
+
+    hub["unsloth/Qwen3-8B-GGUF"] = repository("unsloth/Qwen3-8B-GGUF", ("Q2_K", 3), ("Q4_K_M", 5))
+    answers("q2_k")
+    chat(f"/pull {HUB}")
+    assert ollama.models[-1]["name"] == f"{HUB}:Q2_K"
+
+    answers("99b", "no")
+    said, _ = chat("/pull gemma3", "/pull gemma3")
+    assert said.count("It doesn't come as 99b.") == 1
+    assert not any("gemma3" in m["name"] for m in ollama.models)
+
+
 def test_a_suggested_download_is_not_missing(ollama, hub, registry, answers, capsys) -> None:
     """ "! qwen3.5:4b isn't installed." was the answer to picking it from what can be downloaded."""
     answers("1")
