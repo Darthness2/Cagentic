@@ -157,6 +157,8 @@ of a turn must be in an event or in the saved chat (`versions` for the arrows, f
 Thinking and answer are two channels from the client to the screen (`thinking` and `delta`, saved
 as `thinking` beside `content`). `reasoning.py` is the only place that reads `<think>` tags, for
 models that write them into their answer and for old chats; nothing else may cut them out again.
+Thoughts that go round (`reasoning.in_circles`: one passage, letter by letter, again and again) end
+the request, and the rest of that turn goes without. An answer is never judged that way.
 A reply that was stopped, failed or cut off keeps what was written and says so in `ending`
 (`{how, text, code?}`, the codes are `ollama_client.ERROR_CODES`) on its last message, so it looks
 the same live and when the chat is opened again. Every user message has an `_id`: edits,

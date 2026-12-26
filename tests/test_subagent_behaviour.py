@@ -171,6 +171,7 @@ def test_what_a_helper_was_not_allowed_to_do_was_not_done(workspace, capsys):
     assert step["outcome"] == "1 step not done"
     assert step["body"] == {
         "prose": True,
+        "markdown": True,
         "text": "I could not save it.",
         "note": f"What it did:\n{undone}",
     }

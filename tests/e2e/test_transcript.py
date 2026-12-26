@@ -54,6 +54,22 @@ CASES: dict[str, list[tuple]] = {
         ("\n\nNow the notes.\n", "Reading them.", [READ]),
         ("Done.", "They say one and two.", []),
     ],
+    # The way Qwen3.5 and Gemma think.
+    "thinks": [
+        (
+            "A process: <img src=x>\n\n1.  **Analyze the Request:**\n    *   **Options:**\n"
+            "        *   A: 2130 euros\n        *   B: 1890 euros\n\n2.  **Compare:**\n"
+            + "".join(f"    *   *Point {i}* of many\n" for i in range(30)),
+            "Take B.",
+            [],
+        )
+    ],
+    "bold": [("", "Two days.\n\n- one [1]\n\n**Day 2: Belem, the river and back at night**", [])],
+    "advice": [("", "**B** is best:\n\n- *240 euros* less\n- in stock, by its o", [])],
+    "helper": [
+        ("", "", [call("agent_call", prompt="case advice", title="Read the offers")]),
+        ("", "Take B.", []),
+    ],
     "silent": [("", "", [READ]), ("", "", [call("list_dir", path=".")]), ("", "Looked.", [])],
     "together": [
         ("", "Three at once.", [READ, call("read_file", path="missing.txt"), READ | {}]),
@@ -72,6 +88,7 @@ CASES: dict[str, list[tuple]] = {
     # A name the model knows from elsewhere: the card says run_bash, the call says bash.
     "alias": [("", "Running it.", [call("bash", command="touch new.txt")]), ("", "Ran.", [])],
     "prints": [("", "", [call("run_bash", command="echo hi")]), ("", "It said hi.", [])],
+    "misused": [("", "", [call("list_files", path=".")]), ("", "I couldn't look.", [])],
     "ask": [
         (
             "",
@@ -337,6 +354,17 @@ def test_what_was_remembered_is_said_and_can_be_taken_back(page, case, said, kep
     assert "Undo" not in live and reloaded(page) == live
 
 
+def test_why_a_step_did_not_work_is_there_to_its_last_word(page) -> None:
+    """It had six tenths of its line, which is only as long as its words: "the wron…"."""
+    say(page, "misused")
+    finish(page)
+    assert page.inner_text(".tool-summary .tres") == "The model used this tool the wrong way"
+    for width in (1280, 360):
+        page.set_viewport_size({"width": width, "height": 800})
+        cut = "(said) => said.scrollWidth - said.clientWidth"
+        until(lambda: page.eval_on_selector(".tool-summary .tres", cut) <= 0)
+
+
 def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> None:
     app[1].pace = 0.15
     say(page, "steps")
@@ -353,6 +381,21 @@ def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> No
     assert page.evaluate(
         "document.querySelector('.assistant-content > .note-row.ending').nextElementSibling.className"
     ).startswith("msg-actions")
+
+
+def test_a_reply_stopped_in_a_bold_word_keeps_its_look(app, page) -> None:
+    """The bold line turned into "**Day 2: Bel" the moment it was stopped."""
+    app[1].pace = 0.15
+    say(page, "bold")
+    bold = page.locator(".msg-body strong")
+    until(lambda: "Day 2: Bel" in "".join(bold.all_inner_texts()))
+    page.click("#stopBtn")
+    page.wait_for_selector(".note-row")
+    until(lambda: not app[0].is_busy())
+    for _ in range(2):
+        assert "*" not in page.inner_text(".msg-body")
+        assert bold.inner_text().startswith("Day 2: Bel")
+        reloaded(page)
 
 
 def test_a_pause_of_a_cloud_service_counts_down_and_leaves_nothing(app, page) -> None:
@@ -682,6 +725,39 @@ def test_a_step_opens_to_what_came_of_it_live_and_after_a_reload(page) -> None:
     page.wait_for_selector(".tool-view", state="hidden")
     reloaded(page)
     assert opened() == live
+
+
+def test_thoughts_are_drawn_like_an_answer(app, page) -> None:
+    """ "1.  **Analyze the Request:**", with all its marks, is how most models think."""
+    app[1].pace = 0.01
+    say(page, "thinks")
+    page.wait_for_selector(".think-box.live")
+    page.click(".think-box > summary")
+    until(lambda: "Point 25 of many" in page.inner_text(".think-body"))
+    # What it is at stays in view, also for whoever opens it now.
+    left = "el => el.scrollTop > 0 && el.scrollHeight - el.scrollTop - el.clientHeight"
+    assert page.eval_on_selector(".think-body", left) < 40
+    finish(page)
+    page.click(".think-box > summary")
+    page.click(".think-box > summary")  # and later it is read from the start
+    until(lambda: page.eval_on_selector(".think-body", "el => el.scrollTop") == 0)
+    assert not set("*#") & set(page.inner_text(".think-body"))
+    assert page.locator(".think-body > ol > li").count() == 2
+    assert page.locator(".think-body li li li").all_inner_texts() == [
+        "A: 2130 euros",
+        "B: 1890 euros",
+    ]
+
+
+def test_what_a_helper_answered_is_drawn_like_an_answer(page) -> None:
+    say(page, "helper")
+    finish(page)
+    for _ in range(2):  # live, and when the chat is opened again
+        page.click(".tool-activity > summary")
+        view = page.locator(".tool-view > .md-small")
+        assert view.locator("p > strong").inner_text() == "B"
+        assert view.locator("li").first.inner_text() == "240 euros less"
+        reloaded(page)
 
 
 def test_each_of_several_steps_opens_by_itself(page) -> None:

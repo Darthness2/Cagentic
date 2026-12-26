@@ -32,6 +32,7 @@ _PROSE = re.compile(r"web_|agent_|chat_|note_|browser_read|personal_|skill$|mcp_
 _EXIT = re.compile(r"(?:PASS|FAIL) \(exit code (-?\d+)\)")
 _HTTP = re.compile(r"HTTP (\d{3})\b")
 _SIZE = re.compile(r".+ {2}\(([^()]+)\)(?: {2}(.+))?$")  # notes.md  (5 lines), or a time
+_A_FILE = re.compile(r".+ \([\d.]+ (?:bytes|[KMG]B)\)$")  # data.json (12 KB), and no web page
 _CHANGE = re.compile(r"\S+ .* \+(\d+) -(\d+)(?: |$)")  # wrote notes.md +3 -0
 _ITEMS = re.compile(r"(\d+) ([\w-]+)\(s\)")  # 2 todo(s):
 # The number a tool gave a thing. The model names it by that later; to anybody else it is noise.
@@ -193,11 +194,13 @@ def _helped(about: str, failed: bool, error: str, result: str) -> dict[str, Any]
     steps = [line.strip() for line in "\n".join(did).splitlines() if not line.startswith("[")]
     undone = sum(line.startswith("Not done: ") for line in steps)
     outcome = _count(undone, "step") + " not done" if undone else ""
-    body = {"prose": True, "text": "" if failed else answer.partition("\n")[2].strip()}
+    body: dict[str, Any] = {"prose": True, "text": ""}
     if failed:
         outcome = _reason(_FAILED, error)
         if len(whole := error.partition(": ")[2]) > len(outcome) + 1:
             body |= {"error": True, "text": whole}
+    elif said := answer.partition("\n")[2].strip():
+        body |= {"markdown": True, "text": said}
     if steps:
         body["note"] = "\n".join(["What it did:", *steps])
     shown = body if body["text"] or steps else None
@@ -317,7 +320,8 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
     `command` is what was run and `text` what came back. `diff` stands for `text` where a file was
     changed, and with `error` it is the tool's own message. `path` is the file that was read or,
     with `wrote`, written, and with `opens` one that a click may open. `url` is a page, `note` a
-    word about how a command was run, and `more` counts the characters that are left out.
+    word about how a command was run, and `more` counts the characters that are left out. With
+    `markdown` the text is drawn as a reply is.
     """
     if tool in _SHOWN_ELSEWHERE:
         return None
@@ -363,8 +367,18 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
     shown["text"] = text
     if _PROSE.match(tool):
         shown["prose"] = True
+        shown["markdown"] = not shown.get("error") and _is_markdown(tool, args, first)
     shown = {key: value for key, value in shown.items() if value}
     return shown if shown.keys() & {"command", "text", "diff", "path", "url"} else None
+
+
+def _is_markdown(tool: str, args: dict, first: str) -> bool:
+    """Whether this is written the way a reply is, with headings, lists and bold words."""
+    if tool == "skill":
+        return args.get("op") != "list" and str(args.get("file") or ".md").endswith(".md")
+    if tool in ("web_fetch", "browser_read"):
+        return args.get("view") != "source" and not _A_FILE.match(first)
+    return tool == "note_get"
 
 
 def _checklist(args: dict) -> list[tuple[str, str]]:

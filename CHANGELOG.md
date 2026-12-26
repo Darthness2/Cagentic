@@ -44,6 +44,9 @@ publishes a release.
 - **You can see what the model is doing.** A reply that waits for the model to be read from the
   disk says "Loading Qwen4 35B A3B into memory" with how long that usually takes, then "Reading
   your message", and "Thinking" only when it thinks.
+- **A model that thinks in circles is stopped** and asked for its answer, without more thoughts. A
+  small one went through the same paragraph thirty times in six minutes, and would have gone on until
+  its context was full. All there was to see was "Thinking".
 - **The dot beside the model is about the model:** green when it is in memory, hollow when it
   isn't, red when it is gone or its engine is off. It used to be green in all three cases.
 - **One readable name everywhere.** "Qwen4 35B A3B", not "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-
@@ -130,6 +133,7 @@ publishes a release.
 - **A step says what it was about and what came of it, once:** "Read notes.md · 5 lines", "Couldn't
   read plan.md · It isn't there". A command that ended in an error no longer gets a tick, and a
   step you said no to isn't told as if it had happened.
+- Why a step didn't work can be read to its last word. It ended in "…" with half of the window empty.
 - **Every step opens to what came of it:** what a command printed, the lines that changed in a file,
   what was found, the text of a page. All you could see before was one line, cut off.
 - **A file the model wrote stands at the end of the reply,** with Open and Show in folder. Open is
@@ -201,6 +205,8 @@ publishes a release.
 - **The model reads the article, not the page's source.** On 61 of 82 news pages we tried it got
   nothing of the article and made its summary up. Long pages are read in parts, PDF and Office files
   too, and a page that is blocked or gone is called that.
+- Code on a page comes whole. On nodejs.org and others the names in it were missing, and the model
+  read `const {  } = ('node:http');`.
 - **Search leaves out the ads and says so when it is blocked.** Without internet both ask whether
   this computer is online, and Stop ends them at once.
 - **Numbers like [1] in an answer lead to their source.**
@@ -297,6 +303,10 @@ publishes a release.
   running and for how long. There were three such lines in three places, and the text went up and
   down with every step.
 - What a model did stands where it did it. All of it was above the first word of the reply.
+- **What a model thinks is as readable as its answer.** Most think in lists and headings now, and
+  all of it stood there as "1.  **Analyze the Request:**", with its marks. A helper's answer, a web
+  page and a note open under their step the same way.
+- A reply that you stop in the middle of a bold word stays bold there. It turned into "**Day 2: Bel".
 - **Replies are easier to read:** even distances, lists with air between the points, headings that
   can be told apart, numbers that line up in tables, and no jump when the reply is done.
 - The Copy button of long code stays in view, and a long web address no longer runs out of the

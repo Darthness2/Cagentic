@@ -198,6 +198,21 @@ def test_text_keeps_its_headings_lists_tables_code_and_formulas():
     assert "Call `bake` with x^{2}." in text
 
 
+def test_code_is_read_whole_where_its_names_are_buttons():
+    """On nodejs.org every name in an example explains itself when the mouse is over it, and those
+    are buttons: "const {  } = ('node:http');"."""
+    line = (
+        "<span class='line'><span>const { </span><span><button class='twoslash-hover'>createServer"
+        "</button></span><span> } = </span><button data-state='closed'>require</button>"
+        "('node:http');</span>"
+    )
+    copy = "<button aria-label='Copy code'>Copy</button>"
+    body = f"<pre><code>{line}{copy}</code>{copy}</pre>{copy}{_article()}"
+    text = web_text.read(_page(body), "http://code.test/").text
+    assert "```\nconst { createServer } = require('node:http');\n```" in text
+    assert "Copy" not in text
+
+
 @pytest.mark.parametrize(
     "wrapped",
     [

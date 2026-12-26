@@ -258,9 +258,12 @@ def test_a_model_that_mentions_the_tags_does_not_think_out_loud(page, ask):
         assert [b.inner_text() for b in row.query_selector_all(".msg-body b")] == (
             ["How"] if ask == "quote the rules" else []
         )
+        # Thoughts are drawn like a reply, so the model's <i> is slanted there too.
+        assert [i.text_content() for i in row.query_selector_all(".think-body i")] == ["wrap"]
         thought = row.query_selector(".think-body").text_content()
         # An engine that cut at the tag swallowed the tag; everything around it is there.
-        assert thought.replace("</think>", "") == QUOTED_RULE.replace("</think>", "")
+        rule = QUOTED_RULE.replace("<i>wrap</i>", "wrap")
+        assert thought.replace("</think>", "") == rule.replace("</think>", "")
         assert row.query_selector(".think-label").inner_text() == "Thought for 1s"
 
     check()
