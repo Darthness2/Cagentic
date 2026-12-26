@@ -7,6 +7,7 @@ unless Playwright is installed, like test_browser_smoke.py.
 from __future__ import annotations
 
 import os
+import re
 import time
 
 import pytest
@@ -90,6 +91,7 @@ def test_the_sidebar_opens_the_one_search(page) -> None:
     ]
     hints = page.locator("#paletteList .pal-hint").all_inner_texts()
     assert hints[1] == "Yesterday" and hints[2].startswith("Lisbon trip · ")
+    assert re.fullmatch(r"[0-2]\d:[0-5]\d", hints[0])  # as reminders say it, in every country
     page.keyboard.press("Control+k")
     expect(page.locator("#paletteModal")).to_be_hidden()
 

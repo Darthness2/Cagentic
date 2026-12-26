@@ -4249,7 +4249,7 @@ function loadFolds(){
 }
 loadFolds();
 // The app speaks English on every computer, so its weekdays and months do too: on a German Windows
-// the list read "Yesterday", "Previous 7 days", "Dezember". The clock stays the computer's own.
+// the list read "Yesterday", "Previous 7 days", "Dezember".
 const UI_LANG='en';
 function daysAgo(then){
   const day=d=>new Date(d.getFullYear(),d.getMonth(),d.getDate()).getTime();
@@ -4271,7 +4271,8 @@ function chatDateBucket(ts){
 function chatWhen(ts){
   if(!ts) return '';
   const then=new Date(ts*1000), days=daysAgo(then);
-  if(days<=0) return then.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+  // As reminders and routines say it: "1:22 PM" stood beside "today at 13:22".
+  if(days<=0) return then.toLocaleTimeString(UI_LANG,{hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
   if(days===1) return 'Yesterday';
   if(days<7) return then.toLocaleDateString(UI_LANG,{weekday:'long'});
   const day={month:'short',day:'numeric'};
