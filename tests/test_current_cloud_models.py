@@ -923,9 +923,9 @@ def test_a_long_answer_is_not_lost_where_nobody_reads_along(cloud, model):
     assert message["content"].split() == ["One", "two", "three"]
     assert message["usage"]["output"] == 34
     # A router forgets a connection that is quiet for minutes, as one is while a model thinks.
-    adapter = client._session.get_adapter(cloud.url)
-    line = adapter.poolmanager.connection_from_url(cloud.url).pool.get_nowait().sock
-    assert line.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+    for turn in (None, hang_up.Call()):
+        with hang_up.on(turn), client._session.get(f"{cloud.url}/v1/models", stream=True) as r:
+            assert r.raw.connection.sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
 
 
 @pytest.mark.parametrize("answer", ['{"status": "ok"}', "<html><body>Please sign in</body></html>"])
