@@ -3152,15 +3152,19 @@ function noteLoadTime(spec,since,now){
 // Magnitude tries out what makes a model quickest here before it is used for the first time.
 function firstLoad(spec){ return isBig(spec)&&!usualLoadTime(spec); }
 function usualLoadTime(spec){ return loadTimes()[mbKey(spec)]||0; }
+// Two things are steps of the loading itself. The line goes on naming the model, and they stand below it:
+// for one message it read "Loading", "Starting Magnitude", "Making room in memory", "Starting Magnitude"
+// and "Loading" within thirteen seconds, to somebody who had chosen a model and no Magnitude.
+function loadStep(spec,why){
+  return why==='engine'?(isBig(spec)?'Magnitude':'Ollama')+', which runs this model, is starting.':why==='room'?'Making room in memory first.':'';
+}
 // What a load is held up by, in the same words here, in the header and in the lists; "" while the
 // model is on its way in.
 function loadWaits(spec,why){
   // "Another model" and "an answer" left it open which, and for whom.
   const first=why==='load'&&[...mem.rows.values()].find(r=>r.state==='loading'&&r.waits_for!=='load'&&memKey(r.name)!==memKey(spec));
   const chats=why==='reply'?state.chats.filter(c=>c.mark==='answering'&&c.id!==state.currentId):[];
-  return why==='engine'?'Starting '+(isBig(spec)?'Magnitude':'Ollama')
-    :why==='room'?'Making room in memory'
-    :why==='load'?'Waiting for '+(first?modelTitle(first.name):'another model')+' to load'
+  return why==='load'?'Waiting for '+(first?modelTitle(first.name):'another model')+' to load'
     :why==='reply'?chats.length===1&&!state.busy?'Waiting for the reply in \u201c'+plainTitle(chats[0].title)+'\u201d':'Waiting for an answer to finish'
     :why==='program'?'Waiting for another program’s answer to finish'
     :why==='silent'?'Waiting for Ollama to answer':'';
@@ -3183,8 +3187,8 @@ function waitHint(seconds){
   if(wait.phase==='pause') return wait.why;
   if(wait.phase==='loading'&&wait.waitsFor==='load') return seconds>=4?'Models are loaded one after the other.':'';
   if(wait.phase==='loading'&&wait.waitsFor==='program') return 'This model is loaded as soon as that is done.';
-  if(wait.phase==='loading'&&seconds>=4) return firstLoad(wait.spec)?'The first time can take a few minutes: Magnitude tries out what runs fastest here.'
-    :seconds>=60&&!usualLoadTime(wait.spec)&&!(wait.size&&wait.size<4e9)?'Large models can take a few minutes.':'The next messages won’t wait for this.';
+  if(wait.phase==='loading'&&seconds>=4) return loadStep(wait.spec,wait.waitsFor)||(firstLoad(wait.spec)?'The first time can take a few minutes: Magnitude tries out what runs fastest here.'
+    :seconds>=60&&!usualLoadTime(wait.spec)&&!(wait.size&&wait.size<4e9)?'Large models can take a few minutes.':'The next messages won’t wait for this.');
   if(wait.phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
     ?'It reads the whole chat before it answers.':'The first message takes longest: the model reads Cagentic’s instructions too.';
   return '';
@@ -3263,7 +3267,7 @@ function showStatus(phase){ statusLine(); wait.again=true; setWaitPhase(phase); 
 function showThinking(again){
   statusLine(); scrollDown();
   const spec=modelNamed(), row=memRow(spec);
-  wait.spec=spec; wait.again=!!again; wait.told=false; wait.waitsFor=''; wait.size=0;
+  wait.spec=spec; wait.again=!!again; wait.told=false; wait.waitsFor=''; wait.size=(catalogRow(spec)||{}).size||0;
   const local=spec&&!isCloudModel(spec)&&(!isBig(spec)||!mem.known||mem.big);
   if(local&&!isBig(spec)&&(ollamaOff()||mem.ollama==='starting')) wait.waitsFor='engine';
   const phase=!local?'thinking':row&&row.state==='loaded'?'reading':'loading';
@@ -4846,9 +4850,10 @@ function describeModel(spec){
   if(st.kind==='missing') return {dot:'bad',text:'Not installed',tip:name+' isn’t on this computer any more. Choose another model, or download it again.'};
   if(st.kind==='off') return {dot:'bad',text:isBig(spec)?'Can’t run':'Ollama is off',tip:isBig(spec)?name+' needs Magnitude, which isn’t installed.':mem.problem||'Ollama runs the models on this computer, and it isn’t running.'};
   if(st.kind==='silent') return {dot:'bad',text:'Ollama isn’t answering',tip:'Ollama is open but has stopped answering. If it stays like this, quit it and start it again.'};
-  if(st.kind==='loading'||st.kind==='starting'){
-    const why=st.row?st.row.waits_for:'engine', waits=loadWaits(spec,why);
-    return {dot:'busy',text:(why==='engine'?waits:waits?'Waiting':'Loading')+(secs>=2&&why!=='engine'?' '+fmtSeconds(secs*1000):'…'),tip:waits?waits+'.':name+' is being put into memory.'};
+  if(st.kind==='starting') return {dot:'busy',text:'Starting Ollama…',tip:loadStep(spec,'engine')};
+  if(st.kind==='loading'){
+    const waits=loadWaits(spec,st.row.waits_for), step=loadStep(spec,st.row.waits_for);
+    return {dot:'busy',text:(waits?'Waiting':'Loading')+(secs>=2?' '+fmtSeconds(secs*1000):'…'),tip:waits?waits+'.':name+' is being put into memory.'+(step?' '+step:'')};
   }
   if(st.kind==='unloading') return {dot:'busy',text:memDetail(st.row),tip:name+(st.row.waits_for?' leaves memory as soon as the reply is done.':' is leaving memory.')};
   if(st.kind==='error') return {dot:'bad',text:'Couldn’t load',tip:st.row.error||'Couldn’t load '+name+'.'};
@@ -4925,7 +4930,8 @@ function memApply(r){
 }
 function memDetail(row){
   if(!row) return '';
-  if(row.state==='loading') return row.waits_for?loadWaits(row.name,row.waits_for)+'…':firstLoad(row.name)?'Loading. The first time can take a few minutes.':'Loading into memory…';
+  const waits=row.state==='loading'?loadWaits(row.name,row.waits_for):'';
+  if(row.state==='loading') return waits?waits+'…':firstLoad(row.name)?'Loading. The first time can take a few minutes.':'Loading into memory…';
   if(row.state==='unloading') return row.waits_for==='reply'?'Unloads after the reply':'Unloading…';
   if(row.state==='error'||row.error) return row.error||'It couldn’t be loaded.';
   if(row.state!=='loaded') return '';

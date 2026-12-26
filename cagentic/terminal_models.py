@@ -205,7 +205,6 @@ def _yes(question: str, *, enter: bool = False) -> bool:
 
 # What a load waits for beside the loading, in the app's words (`loadWaits` in app.js).
 _WAITS = {
-    "room": "making room in memory",
     "load": "waiting for another model to finish loading",
     "reply": "waiting for an answer to finish",
     "program": "waiting for another program's answer to finish",
@@ -219,11 +218,12 @@ _SLOW = "Ollama is slow to answer. It may be busy; try again in a minute."
 def _on_its_way(spec: str, row: dict) -> str:
     """ "loading Qwen4-35B-A3B into memory (36 GB)", or what that waits for."""
     why = row.get("waits_for")
-    if why == "engine":
-        return "starting Magnitude" if local_models.is_big(spec) else "starting Ollama"
     size = size_text(row.get("file_size") or 0)
     loading = f"loading {display_name(spec)} into memory" + (f" ({size})" if size else "")
-    return _WAITS.get(str(why), loading)
+    # Two of them are steps of the loading, so the line goes on naming the model (`loadStep`).
+    if why == "engine":
+        return f"{loading}, starting {'Magnitude' if local_models.is_big(spec) else 'Ollama'} first"
+    return f"{loading}, making room first" if why == "room" else _WAITS.get(str(why), loading)
 
 
 def _how(row: dict) -> str:

@@ -947,12 +947,37 @@ def test_a_load_says_when_it_starts_magnitude_first(gateway, engine, monkeypatch
     monkeypatch.setattr(
         engine, "ensure", lambda: up.wait(5) and setattr(engine, "alive", 1) is None
     )
-    (first,) = gateway.load_model(BIG)[0]["models"]
-    assert first["waits_for"] == "engine"  # at once: a message shows the first thing it hears
+    gateway.load_model(BIG)
     until(lambda: _big_row(gateway)["waits_for"] == "engine")
     up.set()
     until(lambda: engine.asked == [("load", BIG_ID)])
     assert _big_row(gateway)["waits_for"] == ""
+
+
+def test_a_load_names_each_of_its_steps_once(gateway, engine, ollamas, monkeypatch):
+    # "Starting Magnitude", "Making room in memory", "Starting Magnitude": it was said to start while
+    # the load was still looking at what Ollama holds, and once more when it did start.
+    engine.alive, leave, up = False, threading.Event(), threading.Event()
+    monkeypatch.setattr(
+        engine, "ensure", lambda: up.wait(5) and setattr(engine, "alive", 1) is None
+    )
+    free = OllamaClient.unload
+    monkeypatch.setattr(OllamaClient, "unload", lambda *a, **k: leave.wait(5) and free(*a, **k))
+    said = []
+
+    def step():
+        now = (gateway.big_memory._ops.get(BIG_ID) or {}).get("waits_for", "")
+        if said[-1:] != [now]:
+            said.append(now)
+        return now
+
+    gateway.load_model(BIG)
+    until(lambda: step() == "room")
+    leave.set()
+    until(lambda: step() == "engine")
+    up.set()
+    until(lambda: step() == "" and engine.asked)
+    assert said in (["", "room", "engine", ""], ["room", "engine", ""])
 
 
 def test_a_load_that_is_called_off_stops_and_leaves_no_row(gateway, engine, monkeypatch):

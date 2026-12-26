@@ -381,7 +381,7 @@ const wait={phase:'loading',spec:'gemma3:12b',since:0,again:false};
 const LOAD_TIMES_KEY='k', localStorage={getItem:()=>SAVED,setItem(){}};
 const getThread=()=>({querySelectorAll:()=>({length:1})});
 """
-_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "waitLabel")
+_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "loadStep", "waitLabel")
 _WAITING += ("isBig", "firstLoad", "waitHint")
 
 
@@ -410,6 +410,30 @@ def test_a_model_that_is_loading_is_not_called_thinking() -> None:
     # After a step it goes on thinking, also while it reads what came back: one word, one clock.
     assert at("reading", 2, again=True)[0] == "Thinking"
     assert at("thinking", 2)[0] == "Thinking"
+
+
+@needs_node
+def test_the_line_keeps_the_model_while_its_engine_starts_and_room_is_made() -> None:
+    """Within thirteen seconds one message read "Loading LFM2.5", "Starting Magnitude", "Making room in
+    memory", "Starting Magnitude" and "Loading LFM2.5 into memory", in the chat and in the header.
+    Somebody had chosen a model, and no Magnitude."""
+    big = "magnitude:hf:LiquidAI/LFM2.5-350M-GGUF/LFM2.5-350M-Q4_K_M.gguf"
+    for spec, name, engine in (
+        (big, "LFM2.5 350M", "Magnitude"),
+        ("gemma3:12b", "Gemma 3 12B", "Ollama"),
+    ):
+        setup = _WAIT.replace("SAVED", json.dumps(json.dumps({spec.lower(): 9}))).replace(
+            "gemma3:12b", spec
+        )
+        steps = """['engine','room',''].map(why=>{ wait.waitsFor=why;
+            return [waitLabel(), waitHint(2), waitHint(5), memDetail({name:wait.spec,state:'loading',waits_for:why})]; })"""
+        names = (*_WAITING, "memStays", "memSlow", "memDetail")
+        line, menu = f"Loading {name} into memory", "Loading into memory…"
+        assert page(steps, *names, before=setup + "const mem={unified:false,rows:new Map()};") == [
+            [line, "", f"{engine}, which runs this model, is starting.", menu],
+            [line, "", "Making room in memory first.", menu],
+            [line, "", "The next messages won’t wait for this.", menu],
+        ]
 
 
 @needs_node
@@ -484,6 +508,7 @@ _STATES = (
     "providerName",
     "atHome",
     "loadWaits",
+    "loadStep",
     "isFirstPull",
     "firstPull",
     "comingModel",
@@ -512,6 +537,9 @@ def test_the_dot_beside_the_model_is_about_the_model() -> None:
     assert look(gemma) == ("idle", "")
     assert look(gemma, rows=[{"name": gemma, "state": "loaded"}]) == ("ready", "")
     assert look(gemma, rows=[{"name": gemma, "state": "loading"}]) == ("busy", "Loading…")
+    for step in ("engine", "room"):  # of the loading itself
+        steps = [{"name": gemma, "state": "loading", "waits_for": step}]
+        assert look(gemma, rows=steps) == ("busy", "Loading…")
     assert look(gemma, ollama=False) == ("bad", "Ollama is off")
     assert look(gemma, models=[{"spec": gemma, "missing": True}]) == ("bad", "Not installed")
     assert look("anthropic:claude-opus-5-6") == ("", "Cloud")

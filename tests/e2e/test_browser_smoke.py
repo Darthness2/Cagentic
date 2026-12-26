@@ -634,7 +634,7 @@ def test_the_page_says_what_a_message_waits_for(app, page, monkeypatch) -> None:
     sync_api.expect(label).to_have_text("Waiting for another program’s answer to finish")
     pg.wait_for_timeout(2300)  # a load of less than two seconds isn't noted
     steps["program"].set()
-    sync_api.expect(label).to_have_text("Starting Ollama")
+    sync_api.expect(label).to_have_text("Loading Qwen3 8B into memory")  # Ollama starts, or is off
     steps["engine"].set()
     sync_api.expect(label).to_have_text("Loading Qwen3 8B into memory (5.2 GB)")
     steps["loading"].set()
