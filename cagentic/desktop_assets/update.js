@@ -212,7 +212,7 @@
       var label = text('span', '', '');
       label.id = 'cu-settings-text';
       side.appendChild(label);
-      side.appendChild(text('small', '', 'Cagentic checks for a new version when it opens and every six hours.'));
+      side.appendChild(text('small', '', ''));
       var btn = text('button', 'st-btn', '');
       btn.id = 'cu-settings-btn';
       btn.type = 'button';
@@ -238,6 +238,9 @@
       restarting: 'Restarting to finish the update…',
       error: s && s.doing === 'install' ? 'The update didn’t work' : 'Couldn’t check for updates'
     }[step] || 'Updates';
+    // What went wrong is said here as well: the card that says it lies behind the dialog.
+    row.querySelector('small').textContent = (step === 'error' && s.message) ||
+      'Cagentic checks for a new version when it opens and every six hours.';
     btn2.disabled = step === 'checking' || step === 'restarting';
     // Primary only when there is something to install, as AnyGear's Settings row does.
     btn2.className = step === 'available' ? 'st-btn primary' : 'st-btn';

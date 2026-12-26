@@ -153,6 +153,19 @@ def test_settings_say_where_the_update_stands_after_remind_me_later(pg):
     assert called(pg) == [["cancel_update"]]
 
 
+def test_settings_say_why_the_look_for_an_update_failed(pg):
+    """The reason was only on the card, behind the dialog in which somebody had just asked."""
+    pg.evaluate("openSettings('about')")
+    row = pg.locator("#cu-settings")
+    update_is(pg, "checking")
+    usual = row.locator("small").inner_text()
+    update_is(pg, "error", doing="check", message="GitHub can't be reached.")
+    sync_api.expect(row).to_contain_text("Couldn’t check for updates")
+    sync_api.expect(row.locator("small")).to_have_text("GitHub can't be reached.")
+    update_is(pg, "current")
+    sync_api.expect(row.locator("small")).to_have_text(usual)
+
+
 def test_the_side_button_of_a_mouse_does_not_leave_the_app(pg):
     """It led back to the start screen, where "Starting…" stayed until the app was opened again."""
     app, script = pg.url, desktop._asset_path("update.js").read_text(encoding="utf-8")
