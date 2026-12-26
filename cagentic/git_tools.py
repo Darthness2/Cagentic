@@ -29,7 +29,6 @@ from pathlib import Path
 from . import processes
 from .fmt import fmt_ago
 from .tools import (
-    NO_WINDOW,
     PathEscapeError,
     ToolContext,
     _resolve_contained,
@@ -78,12 +77,13 @@ def _run_git(args: list[str], cwd: Path) -> tuple[int, str, str]:
             # Git writes UTF-8 everywhere; the default would be the Windows code page.
             encoding="utf-8",
             errors="replace",
-            # Nothing here can answer a question, and the terminal belongs to the chat.
+            # Nothing here can answer a question, and the terminal belongs to the chat: in a
+            # session of its own, an ssh that wants a passphrase can't ask there either.
             stdin=subprocess.DEVNULL,
             timeout=GIT_TIMEOUT,
             # Git answers in the computer's language; these answers are read by code.
             env={**processes.child_environment(), "LC_ALL": "C"},
-            **NO_WINDOW,
+            **processes.own_group(),
         )
     except subprocess.TimeoutExpired:
         return 124, "", f"git {args[0]} timed out after {GIT_TIMEOUT}s"

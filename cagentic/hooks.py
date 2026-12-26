@@ -129,10 +129,10 @@ def _fits(matcher: str, names: list[str]) -> bool:
         return True  # a guard that nobody can read watches everything, rather than nothing
 
 
-def _told(payload: dict, names: list[str]) -> str:
+def _told(event: str, payload: dict, names: list[str]) -> str:
     """The event as JSON: our fields, and the same under Claude Code's names."""
     folder, args = str(payload.get("workspace") or ""), payload.get("args")
-    told = {**payload, "hook_event_name": payload.get("event"), "cwd": folder}
+    told = {**payload, "hook_event_name": event, "cwd": folder}
     if names and isinstance(args, dict):
         told["tool_name"], told["tool_input"] = names[0], dict(args)
         if isinstance(path := args.get("path"), str):
@@ -199,7 +199,7 @@ def run_event(
     for hook in _read(cfg)[0].get(event, []):
         if names and not _fits(hook.matcher, names):
             continue
-        result = _run_command(hook, _told(payload, names), folder, stop)
+        result = _run_command(hook, _told(event, payload, names), folder, stop)
         if result["trouble"]:
             result["trouble"] = f"Your hook “{hook.command[:80]}” {result['trouble']}"
             logger.warning("%s: %s", event, result["trouble"])
