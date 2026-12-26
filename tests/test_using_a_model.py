@@ -71,6 +71,8 @@ _NAMING = (
     "_modelParts",
     "modelParts",
     "_knownModels",
+    "_titled",
+    "_sameTitle",
     "modelTitle",
     "mbKey",
 )
@@ -339,13 +341,25 @@ def test_two_hundred_models_are_named_without_reading_forty_thousand_names() -> 
     for a second on a slow computer."""
     specs = [f"hf.co/someone/Model-{n}B-GGUF:Q4_K_M" for n in range(200)]
     before = f"const state={{settings:{{models:{json.dumps(specs)}}}}}, mm={{catalog:null}};"
-    count = """(() => { let read=0; const lower=String.prototype.toLowerCase;
+    count = """(() => { let read=0, asked=0; const lower=String.prototype.toLowerCase, get=Map.prototype.get;
       String.prototype.toLowerCase=function(){ read++; return lower.call(this); };
+      Map.prototype.get=function(k){ asked++; return get.call(this,k); };
       const names=state.settings.models.map(modelTitle);
-      String.prototype.toLowerCase=lower; return [names[7], read]; })()"""
-    name, read = page(count, *_NAMING, before=before)
+      String.prototype.toLowerCase=lower; Map.prototype.get=get; return [names[7], read, asked]; })()"""
+    name, read, asked = page(count, *_NAMING, before=before)
     assert name == "Model 7B"
     assert read < 20 * len(specs)
+    assert asked < 20 * len(specs)  # nor is each one held against all the others
+
+
+@needs_node
+def test_a_model_that_comes_later_is_told_apart_from_its_twin() -> None:
+    # What shares a title is worked out once per list, so a new list has to be noticed.
+    here, there = (f"hf.co/a/Foo-7B-GGUF:{build}" for build in ("Q4_K_M", "Q8_0"))
+    before = f"const state={{settings:{{models:[{json.dumps(here)}]}}}}, mm={{catalog:null}};"
+    ask = f"modelTitle({json.dumps(here)})"
+    more = f"[{ask},(mb.pulls=[{{model:{json.dumps(there)}}}],{ask}),(mb.pulls=[],{ask})]"
+    assert page(more, *_NAMING, before=before) == ["Foo 7B", "Foo 7B (Q4_K_M)", "Foo 7B"]
 
 
 _WAIT = r"""
@@ -501,10 +515,11 @@ def test_the_corner_only_speaks_up_when_something_is_wrong() -> None:
 
 _CHOOSE = r"""
 const asked=[], said=[], input={value:TYPED,focus(){}};
-const state={settings:{model:'gemma3:12b',models:[]},bootReady:true,busy:BUSY};
+const state={settings:{model:'gemma3:12b',models:[]},currentId:'a',bootReady:true,busy:BUSY};
 const mm={catalog:null,changes:0,switching:false,wish:'',chosenAt:0}, wait={phase:'',spec:'',since:0};
 const mem={known:true,available:true,big:false,rows:new Map(ROWS),also:new Map(),since:new Map()};
-let _warmed='';
+let _warmed='', _openingId='';
+const shownChat=()=>({chat:state.currentId,empty:false});
 const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model,after_reply:LATER}; };
 const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
 const toast=text=>said.push(text), closeModelMenu=()=>{}, setModelBadge=()=>{}, refreshModelMenu=()=>{}, syncAttachNote=()=>{},
@@ -522,7 +537,7 @@ def _choosing(
         .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
     )
     wrapped = f"(async()=>{{ {expr}; return {{asked,said}}; }})()"
-    choosing = ("mbPull", "adoptModel", "chooseModel", "takeModel", "switchModel")
+    choosing = ("mbPull", "adoptModel", "choosing", "chooseModel", "takeModel", "switchModel")
     return page(wrapped, *_STATES, "loadModel", "warmModel", *choosing, before=setup)
 
 

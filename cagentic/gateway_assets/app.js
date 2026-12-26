@@ -4563,10 +4563,21 @@ function _knownModels(){
   mb.pulls.forEach(p=>specs.add(p.model));
   return [...specs];
 }
+// The known ones under each title, until one of the lists they come from is another one. Every row asked
+// all the others for theirs, three times: with 200 models a letter in the search took a quarter of a second.
+const _titled={from:[],by:new Map()};
+function _sameTitle(me){
+  const from=[state.settings&&state.settings.models,mm.catalog,mb.pulls], key=p=>p.provider+'\n'+p.title;
+  if(!_titled.by.size||from.some((list,i)=>list!==_titled.from[i])){
+    _titled.from=from; _titled.by=new Map();
+    for(const s of _knownModels()){ const k=key(modelParts(s)), got=_titled.by.get(k); if(got) got.push(s); else _titled.by.set(k,[s]); }
+  }
+  return _titled.by.get(key(me))||[];
+}
 function modelTitle(spec){
   if(!spec) return '';
   const me=modelParts(spec), bare=mbKey(spec);
-  const twins=_knownModels().filter(s=>mbKey(s)!==bare&&modelParts(s).title===me.title&&modelParts(s).provider===me.provider);
+  const twins=_sameTitle(me).filter(s=>mbKey(s)!==bare);
   if(!twins.length) return me.title;
   const same=twins.filter(s=>modelParts(s).build===me.build);
   // "qwen3:8b" and a copy of it called "qwen3-8b" are alike in all of that: then it is how they are spelled.
