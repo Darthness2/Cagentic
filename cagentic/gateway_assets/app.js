@@ -6266,6 +6266,7 @@ function stRenderProviders(){
       label=_stChecking.has(name)?'Checking…':off?(/isn.t installed/.test(mem.problem)?'Not installed':far?'Can’t be reached':'Not running')
         :on?count:mem.available?'No models yet':mem.ollama==='starting'?'Starting…':mem.ollama==='slow'?'Not answering':'Checking…';
       if(label==='Checking…') on=false;
+      card.querySelector('.st-provider-kind').textContent=p.elsewhere?'On another computer':'On this computer';
       const host=$('#setOllamaHost'), says=refused||(off&&far&&!_stTyped.has(host.id)?(p.host||'').replace(/^https?:\/\//,'')+' doesn’t answer. Ollama has to run there, with “Expose Ollama to the network” turned on in its settings.':'');
       if(wrong.textContent!==says) wrong.textContent=says;
       refused?host.setAttribute('aria-invalid','true'):host.removeAttribute('aria-invalid');
@@ -8219,7 +8220,7 @@ function mbTakeInstalled(r){
   const before=JSON.stringify([mb.known,mb.ollamaUp,mb.installed]);
   const had=mb.installed.filter(m=>!isBig(m.name)).map(m=>m.name);
   mb.asleep=r.available?[]:mb.known?had.concat(mb.asleep):(state.settings.models||[]).filter(n=>!isBig(n));
-  mb.installed=r.models||[]; mb.ollamaUp=!!r.available; mb.ollamaReason=r.reason||'';
+  mb.installed=r.models||[]; mb.ollamaUp=!!r.available; mb.ollamaReason=r.reason||''; mb.where=(r.where||'').replace(/^O/,'o');
   mb.after={active:r.active||'',next:r.after_delete||''};
   mb.known=true; mb.listError='';
   const c=$('#mbInstalledCount'); if(c) c.textContent=mb.installed.length?String(mb.installed.length):'';
@@ -8275,7 +8276,7 @@ function mbRenderInstalled(again){
   if(mb.order==='name') rows.sort((a,b)=>modelTitle(a.name).localeCompare(modelTitle(b.name)));
   if(again===true) inPlace(list,rows,m=>m.name);
   const here=mb.installed.filter(m=>!m.remote), away=mb.installed.length-here.length, total=here.reduce((a,m)=>a+(m.size||0),0); // Ollama's cloud models take no room
-  mbDraw(list,'<div class="mb-installed-summary"><span>'+here.length+' model'+(here.length===1?'':'s')+(total?' \u00b7 '+esc(fmtSize(total)):'')+' on this computer'+(away?', '+away+' in the cloud':'')+'</span>'+
+  mbDraw(list,'<div class="mb-installed-summary"><span>'+here.length+' model'+(here.length===1?'':'s')+(total?' \u00b7 '+esc(fmtSize(total)):'')+(here.length?' '+esc(mb.where||'on this computer'):'')+(away?', '+away+' in the cloud':'')+'</span>'+
     '<div class="mem-total hidden" data-mem-total><span></span><button class="mm-mem is-in" type="button" data-mem-all>Unload all</button></div></div>'+
     (mb.ollamaUp?'':'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+ollamaAway().title.replace(' yet','')+', so the models it runs aren’t listed.</span>'+ollamaAway().button('mb-btn')+'</div>')+
     rows.map(m=>{
@@ -8360,7 +8361,9 @@ async function mbSwitched(done,model){
 function mbDelete(model){
   model=mbOwnName(model);
   const label=modelTitle(model), row=mbInstalledRow(model), then=mbAfterDelete(model)||'';
-  showConfirm((row&&row.size?'This frees '+fmtSize(row.size)+'.':'It is removed from this computer.')+' You can download it again later.'+mbDeleteNote(model),async()=>{
+  // Others may use the Ollama of another computer, and it is their model as well.
+  const at=!isBig(model)&&(((state.settings.providers||{}).ollama)||{}).elsewhere?'the computer Ollama runs on':'this computer';
+  showConfirm((row&&row.size?'This frees '+fmtSize(row.size)+(at==='this computer'?'':' on '+at)+'.':'It is removed from '+at+'.')+' You can download it again later.'+mbDeleteNote(model),async()=>{
     const since=mm.changes, key=mbKey(model), redraw=()=>{ mbRerender(); mbRenderDownloads(); refreshModelMenu(); };
     const forNew=mbKey(state.settings.default_model)===key;
     // A model has to leave the memory first, and its files are large: seconds in which the row stood

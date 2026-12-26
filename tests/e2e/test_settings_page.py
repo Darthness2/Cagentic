@@ -1186,3 +1186,23 @@ def test_the_newest_save_of_a_service_says_how_it_ended(gw, pg, slow_saves):
     openai = pg.locator("[data-provider=openai] .st-provider-state")
     sync_api.expect(openai).to_contain_text("Key refused")
     slow_saves[3].set()
+
+
+def test_an_ollama_on_another_computer_is_not_called_this_one(gw, pg, monkeypatch):
+    # "On this computer" stood beside the address of another one, and over its models everywhere.
+    from cagentic import desktop
+
+    monkeypatch.setattr(desktop, "_is_local_host", lambda _host: False)
+    with SmallOllama() as there:
+        pg.evaluate("openSettings('models')")
+        pg.fill("#setOllamaHost", there)
+        pg.press("#setOllamaHost", "Enter")
+        kind = pg.locator("[data-provider=ollama] .st-provider-kind")
+        sync_api.expect(kind).to_have_text("On another computer")
+        pg.evaluate("closeSettings()")
+        pg.evaluate("openModels('installed')")
+        summary = pg.locator(".mb-installed-summary span").first
+        sync_api.expect(summary).to_contain_text("GB on another computer")
+        pg.evaluate("mbDelete('small:1b')")
+        question = pg.locator("#confirmModal")
+        sync_api.expect(question).to_contain_text("on the computer Ollama runs on.")
