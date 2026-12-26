@@ -188,8 +188,10 @@ def program(name: str) -> str | None:
     Never in the folder we stand in. Windows looks there first, and for the terminal app that is
     the project: a git.exe inside a cloned repository would have run on the first git_status.
     """
+    if os.name == "nt" and "." not in name:
+        name += ".exe"
     for place in path_of_a_new_terminal().split(os.pathsep):
-        found = os.path.join(place, f"{name}.exe" if os.name == "nt" else name)
+        found = os.path.join(place, name)
         if os.path.isabs(place) and os.path.isfile(found) and os.access(found, os.X_OK):
             return found
     return None

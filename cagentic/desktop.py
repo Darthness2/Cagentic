@@ -1787,7 +1787,7 @@ def _left_out() -> list[str]:
     import importlib
     import pkgutil
 
-    import requests
+    from requests import certs
 
     from . import __path__ as package
     from . import gateway
@@ -1802,7 +1802,7 @@ def _left_out() -> list[str]:
         except Exception as exc:
             lost.append(f"{name} can't be loaded: {exc}")
     needed = {
-        "the certificates for https": Path(requests.certs.where()).is_file(),
+        "the certificates for https": Path(certs.where()).is_file(),
         "the key that updates are signed with": updater.public_key() is not None,
         "the typefaces": bool(gateway._FONTS),
     }
