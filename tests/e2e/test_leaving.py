@@ -513,6 +513,38 @@ def test_a_waiting_message_goes_out_while_another_chat_is_open(app, model, windo
     assert [text for text in saved("tale one") if "First" not in text] == model.asked
 
 
+def test_a_message_that_waits_for_a_model_goes_out_though_its_chat_was_left(
+    app, model, window, monkeypatch
+):
+    """It said "Sent when Qwen3 8B is ready", was refused as soon as its chat was left, because there
+    was no model yet, and lay in the box there when the chat was opened again."""
+    page = window()
+    for tale in ("tale one", "tale two"):
+        model.go(tale)
+        send(page, tale)
+        until(lambda tale=tale: reply(page), f"First of {tale}. And the rest.")
+        new_chat(page)
+    monkeypatch.setattr(app, "_model_for_chat", lambda _spec: "")  # it was deleted
+    app._select_no_model()
+    page.reload()
+    page.wait_for_selector("#input:enabled")
+    open_chat(page, "tale one")
+    page.fill("#input", "tale three")
+    page.press("#input", "Enter")
+    until(lambda: waits(page), ["tale three"])
+    open_chat(page, "tale two")
+    page.wait_for_timeout(2500)  # the page looks at the other chats every second and a half
+    open_chat(page, "tale one")
+    assert waits(page) == ["tale three"] and page.input_value("#input") == ""
+    open_chat(page, "tale two")
+    model.go("tale three")
+    monkeypatch.setattr(app, "_model_for_chat", lambda spec: spec)
+    page.evaluate("() => { chooseModel('test-model'); }")  # as when its download is through
+    until(lambda: model.asked, ["tale one", "tale two", "tale three"])
+    open_chat(page, "tale one")
+    until(lambda: reply(page), "First of tale three. And the rest.")
+
+
 @pytest.mark.parametrize("how", ["stopped", "failed"])
 def test_a_waiting_message_is_back_in_the_box_after_a_reply_that_ended_badly(
     app, model, window, how

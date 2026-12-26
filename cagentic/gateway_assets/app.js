@@ -4122,7 +4122,9 @@ function watchChats(){
 }
 // A message waits for the reply before it in its own chat, also when that one has been left: it goes
 // out from here then. It used to be back in the box when the chat was opened again.
+// One that waits for a first model goes when there is one (`adoptModel`): sent before, it was refused.
 function waitingElsewhere(){
+  if(!state.settings.model) return [];
   return Object.entries(_drafts()).filter(([chat])=>chat!=='new'&&chat!==_draftKey)
     .map(([chat,kept])=>({chat,...(_draftOf(kept).queue[0]||{held:true})})).filter(q=>!q.held);
 }
@@ -4595,7 +4597,7 @@ function adoptModel(spec,since=mm.changes){
   if(typeof spec!=='string'||mm.switching||since!==mm.changes) return;
   const other=spec!==state.settings.model;
   if(other){ mm.changes++; state.standIn?.remove(); } // "X answers from here on" stood above another one's answers
-  if(spec&&!state.settings.model) setTimeout(sendWaiting,0);
+  if(spec&&!state.settings.model) setTimeout(()=>{ sendWaiting(); watchChats(); },0);
   state.settings.model=spec; if(mm.catalog) mm.catalog.active=spec;
   if(other) refreshContextMeter(); // which asks whether there is a model
   setModelBadge(); refreshModelMenu(); syncAttachNote();
