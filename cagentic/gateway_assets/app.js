@@ -5866,10 +5866,15 @@ let _attachments=[];
 const OTHER_PICTURE=/\.(heic|heif|avif|tiff?|bmp|jfif)$/i, BIG_PICTURE=4*1024*1024, SEEN_PIXELS=3.75e6;
 const isPicture=file=>/\.(jpe?g|png|webp|gif)$/i.test(file.name)||OTHER_PICTURE.test(file.name);
 async function fitPicture(file){
-  if(!isPicture(file)||(file.size<=BIG_PICTURE&&!OTHER_PICTURE.test(file.name))) return file;
-  const img=new Image(), url=URL.createObjectURL(file);
+  if(!isPicture(file)) return file;
+  const other=OTHER_PICTURE.test(file.name), img=new Image(), url=URL.createObjectURL(file);
   try{
-    img.src=url; await img.decode();
+    img.src=url; await img.decode().catch(e=>{
+      // One of a kind that every window can read. It went along unseen, or was "larger than 8 MB".
+      if(!img.naturalWidth&&!other) throw Object.assign(new Error('This picture can\u2019t be opened. The file is damaged, or it isn\u2019t a picture.'),{status:415});
+      throw e;
+    });
+    if(file.size<=BIG_PICTURE&&!other) return file;
     const {naturalWidth:w,naturalHeight:h}=img, scale=Math.min(1,Math.sqrt(SEEN_PIXELS/(w*h)));
     const c=document.createElement('canvas'), g=c.getContext('2d');
     c.width=Math.ceil(w*scale); c.height=Math.ceil(h*scale);
@@ -5877,7 +5882,7 @@ async function fitPicture(file){
     g.drawImage(img,0,0,c.width,c.height);   // the way up that the photo says, which a JPEG from here can't
     const blob=await new Promise(done=>c.toBlob(done,'image/jpeg',.9));
     return blob?new File([blob],file.name.replace(/\.\w+$/,'.jpg'),{type:'image/jpeg'}):file;
-  }catch(e){ return file; }   // the gateway says what is wrong with it, and what to do
+  }catch(e){ if(e.status) throw e; return file; }   // the gateway says what is wrong with it, and what to do
   finally{ URL.revokeObjectURL(url); }
 }
 function fmtBytes(n){

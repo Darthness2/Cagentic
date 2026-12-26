@@ -388,6 +388,16 @@ def test_a_refused_file_says_why_and_does_not_hold_up_the_message(page, app):
     assert saved(gw)[:2] == ["hello", "re: hello"]
 
 
+def test_a_damaged_picture_is_called_damaged(page):
+    # A small one was sent, for the model to trip over. One above 8 MB was "larger than 8 MB".
+    for size in (2_000, 9 * 1024 * 1024):
+        noise = {"name": f"{size}.jpg", "mimeType": "image/jpeg", "buffer": b"\xff\xd8" * size}
+        page.set_input_files("#fileInput", files=[noise])
+        assert until(lambda: "The file is damaged" in attached(page))
+        page.click("#attachBar .ac-x")
+        assert until(lambda: attached(page) == "")
+
+
 PIXEL = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 )
