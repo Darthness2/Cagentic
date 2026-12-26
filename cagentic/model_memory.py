@@ -214,7 +214,7 @@ class ModelMemory:
                 file_is_bad = True
         except Exception:
             _log.exception("loading a model failed")
-            error = "The model could not be loaded."
+            error = "Something went wrong. Try again."
         with self._lock:
             current = self._ops.get(key)
             if current is op:

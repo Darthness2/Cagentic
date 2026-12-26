@@ -910,6 +910,7 @@ class DesktopApp:
         self._loaded = threading.Event()
         self._screen = ""  # what the start screen shows, or will once it is loaded
         self._skipped = False  # open without Ollama: the person said so
+        self._for_a_key = False  # "Use ChatGPT or Claude instead" is what that button said
         self._runtime: threading.Thread | None = None
         self._runtime_code: int | None = None
         self._geometry: dict[str, int] = {}
@@ -997,6 +998,8 @@ class DesktopApp:
     def skip_setup(self) -> None:
         """Open the app as it is. Ollama can be installed or started later, from in there."""
         self._skipped = True
+        # The other screen, which has a title of its own, says "Open Cagentic anyway".
+        self._for_a_key = "title" not in json.loads(self._screen or "{}")
         self._retry.set()
 
     def set_theme(self, theme: str) -> None:
@@ -1583,6 +1586,8 @@ class DesktopApp:
         # 127.0.0.1 rather than the gateway's own localhost URL: on Windows "localhost" can try
         # ::1 first, and the gateway binds IPv4 — a second of nothing on every launch.
         url = f"http://127.0.0.1:{gateway.port}/?shell=desktop"
+        if self._for_a_key:
+            url += "&open=keys"
         # The webview may still be coming up. An address given to it before it has its first page
         # would race with that one.
         self._wait(self._loaded, 15.0)

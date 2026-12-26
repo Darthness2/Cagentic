@@ -89,6 +89,16 @@ def test_models_are_grouped_by_where_they_run(tmp_path, monkeypatch) -> None:
     assert _group(catalog, "openai")["models"][0]["name"] == "gpt-4o"
 
 
+def test_the_newest_cloud_model_comes_first(tmp_path, monkeypatch) -> None:
+    """The alphabet put GPT-5.2 first, and the first one is what Enter picks right after the key."""
+    named = "gpt-4.1 gpt-4o gpt-4o-mini gpt-5.2 gpt-5.5 gpt-5.5-mini o3 o4-mini".split()
+    gw = _gateway(tmp_path, monkeypatch, cloud={"openai": [f"openai:{name}" for name in named]})
+    order = [
+        m["spec"].removeprefix("openai:") for m in _group(gw.model_catalog(), "openai")["models"]
+    ]
+    assert order == "gpt-5.5 gpt-5.5-mini gpt-5.2 gpt-4.1 gpt-4o gpt-4o-mini o4-mini o3".split()
+
+
 def test_a_local_model_says_how_big_it_is(tmp_path, monkeypatch) -> None:
     catalog = _gateway(tmp_path, monkeypatch).model_catalog()
     row = next(m for m in _group(catalog, "local")["models"] if m["spec"] == "qwen3:8b")

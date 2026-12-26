@@ -284,6 +284,7 @@ _STATE = r"""
 const state={settings:{model:'gemma3:12b',models:[]},connection:'online'};
 const mm={catalog:{groups:[{models:MODELS}]}}, wait={phase:'',spec:'',since:0};
 const mem={known:true,available:OLLAMA,big:false,rows:new Map(ROWS),since:new Map()};
+mb.pulls=PULLS; mb.settling=new Set();
 """
 _STATES = (
     *_NAMING,
@@ -299,6 +300,9 @@ _STATES = (
     "modelState",
     "PROVIDER_NAMES",
     "loadWaits",
+    "firstPull",
+    "comingModel",
+    "mbPercent",
     "describeModel",
 )
 
@@ -308,9 +312,11 @@ def test_the_dot_beside_the_model_is_about_the_model() -> None:
     """It was green for a model that wasn't loaded, one that was deleted, and with Ollama stopped:
     it only said that the page had reached Cagentic."""
 
-    def look(spec: str, rows=(), models=(), ollama: bool = True) -> tuple[str, str]:
+    def look(spec: str, rows=(), models=(), ollama: bool = True, pulls=()) -> tuple[str, str]:
         setup = (
             _STATE.replace("MODELS", json.dumps(list(models)))
+            .replace("PULLS", json.dumps(list(pulls)))
+            .replace("model:'gemma3:12b'", f"model:{json.dumps(spec)}")
             .replace("ROWS", json.dumps([[r["name"], r] for r in rows]))
             .replace("OLLAMA", json.dumps(ollama))
         )
@@ -325,6 +331,12 @@ def test_the_dot_beside_the_model_is_about_the_model() -> None:
     assert look(gemma, models=[{"spec": gemma, "missing": True}]) == ("bad", "Not installed")
     assert look("anthropic:claude-opus-5-6") == ("", "Cloud")
     assert look("") == ("", "")
+    # The first one, on its way: it is taken as soon as it is here.
+    first = {"model": gemma, "state": "running", "total": 0, "completed": 0}
+    assert look("", pulls=[first]) == ("busy", "Downloading…")
+    assert look("", pulls=[{**first, "total": 9, "completed": 3}]) == ("busy", "Downloading 33%")
+    assert look("", pulls=[{**first, "total": 9, "waiting": True}]) == ("busy", "Waiting")
+    assert look("", pulls=[{**first, "state": "error"}]) == ("", "")
 
 
 def test_the_corner_only_speaks_up_when_something_is_wrong() -> None:

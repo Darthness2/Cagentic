@@ -39,7 +39,7 @@ def test_connection_and_settings_failures_are_visible() -> None:
     assert 'id="settingsStatus"' in _HTML
     assert "setConnectionState('offline'" in _JS
     assert "showBootState('error',e)" in _JS
-    assert "Settings could not be saved" in _JS
+    assert "Couldn’t save your settings" in _JS
 
 
 def test_streaming_markdown_is_painted_on_a_timer_not_per_delta() -> None:

@@ -841,7 +841,7 @@ def test_an_app_that_is_gone_says_nothing_about_the_model(gw, pg, ollama) -> Non
     assert pg.get_attribute("#modelSwitch", "title").startswith("Cagentic isn\u2019t responding")
     assert "ready" not in pg.get_attribute("#msDot", "class")
     expect(button).to_be_hidden()
-    assert "In memory" not in pg.inner_text("#mmList")
+    assert "Loaded" not in pg.inner_text("#mmList")
     assert "Ollama" not in pg.inner_text("#modelMenu")
 
     pg.unroute("**/api/**")

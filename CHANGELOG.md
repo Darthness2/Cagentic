@@ -59,6 +59,10 @@ publishes a release.
   models that can. If it was sent already, the same button asks your question again there. The model
   menu and the Models window name the ones that see pictures.
 - Ollama's cloud models have their own heading in the menu. They stood under "On this computer".
+- Buttons and states use the same words: Load and "Loaded", Unload and "Unloading…". It said "In
+  memory" and "Freeing its memory…".
+- **What didn't work is said in one way:** "Couldn't delete the chat. Another program is using its
+  file. Try again in a moment." Some of these sentences were about a gateway or an event stream.
 
 ### One look
 
@@ -223,7 +227,12 @@ publishes a release.
   button, a smaller one to start with if that is a big download, and how far it is. It used to lead
   to a window with four tabs.
 - **Write your first message while the model downloads.** It waits and is sent when the model is
-  ready, and the model is chosen by itself.
+  ready, and the model is chosen by itself. The top of the window names it and says how far it is,
+  instead of "Choose a model". A message written before there is any model waits in the same place;
+  Enter seemed to do nothing.
+- **"Use ChatGPT or Claude instead" opens the place where the key goes.** It opened a page that asked
+  for Ollama again. After the key you choose a model, with the newest first, and Ollama is not
+  asked for any more.
 - The start screen offers what helps: getting Ollama when it isn't there, and trying again when it is
   installed or on another computer but doesn't answer. It offered the download for all three.
 
@@ -237,7 +246,10 @@ publishes a release.
 - **When it is done, one button starts using it,** also from the message that says so. A download
   you stop is gone from the list at once, and past one gigabyte Cancel asks first.
 - Installed is a plain list: name, size, and Use. Loading, deleting, the model's page and its
-  exact name are behind "⋮". It can be sorted by age, size or name.
+  exact name are behind "⋮". It can be sorted by age, size or name. The space models take up is said
+  without the cloud models, which take none.
+- "Models up to about 9.4 GB run well here, some kinds up to 55 GB" says in one line what this
+  computer is good for.
 - Each tab comes back as you left it, with your search and the model you had open.
 - Installed no longer turns into a list of search results when a slow search is answered after you
   have gone there.

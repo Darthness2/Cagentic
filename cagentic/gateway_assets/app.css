@@ -1848,15 +1848,15 @@ kbd {
 .notice-wrap { position: relative; }
 .notice-wrap[hidden] { display: none; }
 .notice-count {
-  position: absolute; top: 4px; right: 3px; min-width: 15px; height: 15px; padding: 0 4px;
+  position: absolute; top: 2px; right: 1px; min-width: 17px; height: 17px; padding: 0 4px;
   border-radius: var(--r-pill); background: var(--accent); color: var(--on-accent);
-  font: 600 10px/15px var(--ui); text-align: center; font-variant-numeric: tabular-nums;
+  font: 600 var(--fs-xs)/17px var(--ui); text-align: center; font-variant-numeric: tabular-nums;
 }
 .notice-count:empty { display: none; }
 .notice-panel {
   position: absolute; z-index: 420; top: calc(100% + var(--s-1)); right: 0;
   width: min(360px, calc(100vw - var(--s-4))); max-height: min(520px, calc(100dvh - 90px)); overflow-y: auto;
-  background: var(--code-bg); border: 1px solid var(--border-h);
+  background: var(--elev-4); border: 1px solid var(--border-h);
   border-radius: var(--r-card); box-shadow: var(--e-3); animation: menuIn var(--t-slow) var(--ease-out);
 }
 .notice-panel.hidden { display: none; }
@@ -2089,7 +2089,7 @@ kbd {
 .mb-line { margin: 0; }
 .mb-detail-title .mb-line { margin-top: var(--s-1); }
 .mb-back { display: none; }
-.mb-ext { flex: none; display: inline-flex; align-items: center; gap: 6px; margin: -5px calc(-1 * var(--s-3)) 0 0; text-decoration: none; white-space: nowrap; }
+.mb-ext { flex: none; display: inline-flex; align-items: center; gap: 6px; margin: -3px 0 0; text-decoration: none; white-space: nowrap; }
 .mb-desc { margin: 0 0 var(--s-4); color: var(--text-2); font: var(--fs-sm)/1.6 var(--ui); max-width: 68ch; }
 .mb-section { margin: var(--s-5) 0 var(--s-2); font: 500 var(--fs-sm) var(--ui); color: var(--text-2); }
 .mb-callout {
@@ -2430,7 +2430,8 @@ kbd {
 /* Memory and learned skills: one row per item, edited in place. */
 .st-mem-row { display: flex; align-items: flex-start; gap: var(--s-3); padding: var(--s-3) var(--s-4); }
 .st-mem-row + .st-mem-row { border-top: 1px solid var(--border); }
-.st-mem-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.st-mem-text { flex: 1; min-width: 0; min-height: 40px; display: flex; flex-direction: column; justify-content: center; gap: 2px; } /* one line stands level with its buttons */
+.st-mem-text > small:empty { display: none; }
 .st-mem-text > span { color: var(--text); font-size: var(--fs-sm); line-height: 1.45; overflow-wrap: anywhere; }
 .st-mem-text > small { color: var(--text-dim); font-size: var(--fs-xs); }
 .st-mem-text > input { width: 100%; }
@@ -2493,8 +2494,8 @@ kbd {
 .st-block { display: flex; flex-direction: column; gap: var(--s-2); }
 .st-block-label { font-size: var(--fs-sm); font-weight: 500; color: var(--text); }
 .st-block-hint { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.5; }
-.st-block-foot { display: flex; justify-content: flex-end; min-height: 16px; }
-.st-count { color: var(--text-dim); font: var(--fs-xs) var(--code); }
+.st-block-foot { display: flex; justify-content: space-between; gap: var(--s-4); }
+.st-count { flex: none; color: var(--text-dim); font: var(--fs-xs)/1.5 var(--code); }
 
 /* Controls. One height (32px), one radius, one border, so a row of mixed
    controls lines up without per-control nudging. */
@@ -2515,7 +2516,9 @@ kbd {
   background-position: calc(100% - 15px) 14px, calc(100% - 11px) 14px; background-size: 4px 4px, 4px 4px; background-repeat: no-repeat;
 }
 .st-select option { background: var(--elev-4); color: var(--text); }
-.st-textarea { width: 100%; min-height: 150px; padding: var(--s-3); font: var(--fs-sm)/1.6 var(--ui); resize: vertical; }
+.st-textarea { width: 100%; min-height: 104px; padding: var(--s-3); font: var(--fs-sm)/1.6 var(--ui); resize: vertical; }
+/* As tall as what is in it, up to a third of the window. Eight empty rows pushed Memory out of view. */
+@supports (field-sizing: content) { .st-textarea { field-sizing: content; max-height: max(200px, 34vh); } .st-textarea[style] { max-height: none; } }
 .st-range { display: flex; align-items: center; gap: var(--s-3); width: 240px; max-width: 100%; }
 .st-range input[type=range] { flex: 1; min-width: 0; accent-color: var(--accent); height: 20px; }
 .st-range output { font: var(--fs-xs) var(--code); color: var(--text-2); width: 34px; text-align: right; }
@@ -2608,9 +2611,9 @@ kbd {
 .st-combo { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 
 /* About */
-.st-about { display: flex; align-items: center; gap: var(--s-4); padding: var(--s-2) var(--s-1) var(--s-3); }
+.st-about { display: flex; align-items: center; gap: var(--s-4); padding: var(--s-2) 0 var(--s-3); }
 .st-about .brand-mark { width: 44px; height: 44px; }
-.st-about .brand-mark .ico { width: 26px; height: 26px; }
+.st-about .brand-mark .ico { width: 44px; height: 44px; } /* on the edge the cards below have */
 .st-about strong { display: block; font-size: var(--fs-lg); font-weight: 600; letter-spacing: -.02em; }
 .st-about-version { color: var(--text-dim); font-size: var(--fs-xs); }
 .st-about-version code { font: var(--fs-xs) var(--code); color: var(--text-2); }

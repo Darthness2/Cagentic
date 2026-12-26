@@ -253,7 +253,7 @@ def test_tuning_shows_four_settings_and_keeps_the_rest_folded(gw, pg):
 
 def test_a_notice_stays_for_the_pointer_and_goes_with_a_click(pg):
     notice = pg.locator("#appToast")
-    pg.evaluate("toast('The chat couldn\u2019t be copied.',true)")
+    pg.evaluate("toast('Couldn\u2019t copy the chat.',true)")
     sync_api.expect(notice).to_have_class("mb-toast app-toast err show")
     notice.click()
     sync_api.expect(notice).to_have_class("mb-toast app-toast err")
@@ -297,7 +297,9 @@ def test_the_title_and_the_model_share_the_header_at_every_width(pg):
 def test_the_memory_list_talks_to_the_person_it_is_about(gw, pg):
     memory.remember("Sam drinks tea")
     pg.evaluate("openSettings('personalization')")
-    pg.wait_for_selector("#stMemList:has-text('About you')", timeout=5000)
+    pg.wait_for_selector("#stMemList:has-text('Sam drinks tea')", timeout=5000)
+    # Under it, only what is out of the ordinary is said. "user, told" is how it is filed.
+    assert pg.inner_text("#stMemList .st-mem-text").strip() == "Sam drinks tea"
     # Finding is for a long list. The box was marked hidden and drawn anyway.
     assert not pg.is_visible("#stMemFilter")
     for n in range(7):

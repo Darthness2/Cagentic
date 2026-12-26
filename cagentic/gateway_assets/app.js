@@ -174,7 +174,7 @@ document.addEventListener('click',e=>{
   img.className=gate.dataset.cls||'md-img';
   img.alt=gate.dataset.alt||'';
   // An inline onerror= would be dead under the page's CSP (script-src 'self').
-  img.addEventListener('error',()=>{ img.replaceWith(document.createTextNode(img.alt||'Image could not load')); });
+  img.addEventListener('error',()=>{ img.replaceWith(document.createTextNode(img.alt||'Picture not available')); });
   img.src=gate.dataset.src;
   gate.replaceWith(img);
 });
@@ -1766,12 +1766,14 @@ function drawFirstModel(){
   const without=going&&pull.ollama==='stopped'?ollamaAway(pull.problem):null; // nothing is on its way then
   const say=(el,text)=>{ if(el.textContent!==text) el.textContent=text; };
   say(box.parentElement.querySelector('.j-empty-title'),without?without.title:going?'Your model is on its way':'Choose a model to start');
-  say(box.parentElement.querySelector('.j-empty-sub'),without?without.text:going?'Write your first message now if you like. It is sent when '+name+' is ready.'
+  say(box.parentElement.querySelector('.j-empty-sub'),without?without.text:going?(_queue.length?'Nothing more to do: '+name+' answers as soon as it’s here.'
+      :'Write your first message now if you like. It is sent when '+name+' is ready.')
     :'A model is what answers you. It can run on this computer or in the cloud.');
   drawCards(waysToAModel());
   if(pull){ mbDraw(box,mbDownloadRow(pull)); mbBindDownloads(box); return; }
-  // Models to choose from make a download the second-best idea; the list below leads with them.
-  if(mmModels().some(m=>!isCloudModel(m.spec)&&!m.missing)){ box.innerHTML=''; return; }
+  // Models to choose from make a download the second-best idea; the list below leads with them. Those
+  // of a cloud service do too where there is no Ollama: it was asked for again right after the key.
+  if(readyModels().some(m=>!isCloudModel(m.spec)||ollamaOff())){ box.innerHTML=''; return; }
   if(ollamaOff()){
     const away=ollamaAway();
     mbDraw(box,'<div class="first-card" data-row="ollama"><div class="first-text"><strong>'+away.title+'</strong><span class="mb-line">'+esc(away.text)+'</span></div>'+away.button('mb-btn primary')+'</div>');
@@ -1793,7 +1795,7 @@ function drawFirstModel(){
 function firstPull(){ return mb.pulls.find(p=>p.state==='running')||mb.pulls.find(p=>p.state==='error'||p.warning||mb.settling.has(mbKey(p.model))); }
 // "Ask Cagentic\u2026" with nobody there to ask.
 function syncModelNeed(){
-  input.placeholder=state.settings.model?'Ask Cagentic\u2026':mb.pulls.some(p=>p.state==='running')?'Write your first message\u2026':'Choose a model first';
+  input.placeholder=state.settings.model?'Ask Cagentic\u2026':!mb.pulls.some(p=>p.state==='running')?'Choose a model first':_queue.length?'Write another message\u2026':'Write your first message\u2026';
 }
 // What was written before there was a model goes out now that there is one.
 function sendWaiting(){
@@ -1827,7 +1829,7 @@ function _wireCopy(btn, getText, getHTML=()=>''){
       // The label is hidden on the icon-only toolbar, so the icon answers too.
       if(icon) icon.setAttribute('href','#i-check');
       setTimeout(()=>{label.textContent=was;btn.classList.remove('did-copy'); if(icon) icon.setAttribute('href','#i-copy');},1400);
-    }).catch(()=>toast('This could not be copied. Select the text and press '+keyText('Mod C')+'.',true));
+    }).catch(()=>toast('Couldn’t copy this. Select the text and press '+keyText('Mod C')+'.',true));
   };
 }
 function wireMsgActions(row, idx, rawText, displayText){
@@ -1861,7 +1863,7 @@ function regenerate(replyRow){
   for(let i=kids.indexOf(replyRow)-1;i>=0;i--){
     if(kids[i].classList.contains('msg-row')&&kids[i].classList.contains('user')){ userRow=kids[i]; break; }
   }
-  if(!userRow){ addNote('Nothing to regenerate — no user message above this reply.',true); return; }
+  if(!userRow){ addNote('There is no message above this reply to answer again.',true); return; }
   const rows=[...thread.querySelectorAll('.msg-row.user')];
   const idx=rows.indexOf(userRow);
   const text=userRow._rawMessage||userRow.querySelector('.bubble').textContent||'';
@@ -2020,7 +2022,7 @@ function offerOtherVersion(row){
   regen.nextElementSibling.onclick=async()=>{
     if(waitForReply()) return;
     try{ setCurrent(await api('/api/chat/swap',{id:row._id,...shownChat()})); getThread().querySelector('[data-act="swap"]')?.focus({preventScroll:true}); }
-    catch(e){ toast(e.status?e.message:'The other version could not be opened. Try again.',true); }
+    catch(e){ toast(e.status?e.message:'Couldn’t open the other version. Try again.',true); }
   };
 }
 // Stopped or failed before a word was written, an edit is undone here as it is in the gateway.
@@ -2286,7 +2288,7 @@ function showMemoryLine(row,chip,done){
     button('Undo',async b=>{
       b.disabled=true;
       try{ _memData=await api('/api/memory/undo',done); over(); toast(chip.title.startsWith('Skill')?'The skill is as it was before':'Memory is as it was before'); }
-      catch(e){ b.disabled=false; toast(e.message||'That could not be undone.',true); }
+      catch(e){ b.disabled=false; toast(e.message||'Couldn’t undo that. Try again.',true); }
     });
     line.lastChild.classList.add('memory-undo');
   } else if(done===false) over();
@@ -2607,7 +2609,7 @@ function waysOut({how,code,text},note){
   if(code==='not_installed') return note.looked&&modelState(spec).kind!=='missing'?[again,other]:[other,['Download it',()=>findModel(spec,true)]];
   if(code==='cant_run'&&/download it again/.test(text)&&!isBig(spec)) return [['Download it again',()=>fetchAgain(spec.replace(/^ollama:/,''))],other];
   if(code==='cant_run'||says('Pick another model.')) return [other];
-  if(code==='no_memory'&&memOthers(spec).length) return [['Unload the others',async()=>{ await memAlone(spec); note.busy=false; regenerate(note); },'Freeing memory…'],other,...(isBig(spec)?[]:[tune('Lower the context length','num_ctx')])];
+  if(code==='no_memory'&&memOthers(spec).length) return [['Unload the others',async()=>{ await memAlone(spec); note.busy=false; regenerate(note); },'Unloading…'],other,...(isBig(spec)?[]:[tune('Lower the context length','num_ctx')])];
   if(says('Lower the context length')) return [tune('Lower the context length','num_ctx'),other,again];
   if(code==='no_memory') return isBig(spec)?[other,again]:[other,tune('Lower the context length','num_ctx'),again];
   if(code==='too_long') return [['Ask in a new chat',()=>askInNewChat(note)],...(says('context length')&&_ctxUsage?.adjustable?[tune('Raise the context length','num_ctx')]:[])];
@@ -3341,7 +3343,7 @@ if(SR){
   recog.onerror=e=>{
     setVoiceInputState(false); if(e.error==='aborted') return;   // see dropDictation
     announceVoiceError({'not-allowed':'Microphone access was denied.','audio-capture':'No microphone was found.','no-speech':'Nothing was heard. Try again.',
-      'service-not-allowed':'Voice input isn\u2019t available in this window.','network':'Voice input could not reach the speech service.'}[e.error]||'Voice input stopped. You can keep typing your draft.');
+      'service-not-allowed':'Voice input isn\u2019t available in this window.','network':'Voice input couldn’t reach the speech service.'}[e.error]||'Voice input stopped. You can keep typing.');
   };
   recog.onresult=e=>{
     let txt=''; for(let i=0;i<e.results.length;i++) txt+=e.results[i][0].transcript;
@@ -3360,7 +3362,7 @@ function toggleMic(){
     _dictationBase=input.value; _dictationStart=input.selectionStart??input.value.length; _dictationEnd=input.selectionEnd??_dictationStart;
     // It always listened for English, whatever the person speaks.
     recog.lang=navigator.language||'en-US';
-    try{ recog.start(); }catch(e){ setVoiceInputState(false); announceVoiceError('Voice input could not start. You can keep typing your draft.'); }
+    try{ recog.start(); }catch(e){ setVoiceInputState(false); announceVoiceError('Voice input couldn’t start. You can keep typing.'); }
   }
 }
 
@@ -3479,7 +3481,7 @@ document.addEventListener('click',e=>{
           const r=await api('/api/projects/delete',{id:projId});
           state.projects=r.projects; state.activeProjectId=null; renderSessions();
           toast('Project deleted');
-        }catch(e){ toast('The project could not be deleted. Try again.',true); }
+        }catch(e){ toast('Couldn’t delete the project. Try again.',true); }
       },{title:'Delete \u201c'+(p?p.name:'this project')+'\u201d?',ok:'Delete project'});
     }
     else if(action==='proj-config'){ showProjectConfig(projId); }
@@ -3509,7 +3511,7 @@ async function removeFromProject(chatId){
   try{
     const r=await api('/api/projects/remove_chat',{project_id:c.project_id,chat_id:chatId});
     state.projects=r.projects; state.chats=r.chats; renderSessions(); toast('Moved back to Chats');
-  }catch(e){ toast(e.message||'The chat could not be moved.',true); }
+  }catch(e){ toast(e.message||'Couldn’t move the chat. Try again.',true); }
 }
 // A project had no way to start a chat inside it: you made a chat, then filed it.
 async function newChatInProject(projectId){
@@ -3521,7 +3523,7 @@ async function newChatInProject(projectId){
     state.projects=r.projects; state.chats=r.chats; state.startedIn=projectId;
     state._openProjectsRoot=true; state._openProjects.add(projectId);
     renderSessions(); if(log.querySelector('.j-empty')) showEmpty();
-  }catch(e){ toast(e.message||'The chat could not be added to the project.',true); }
+  }catch(e){ toast(e.message||'Couldn’t add the chat to the project. Try again.',true); }
 }
 $('#sessionList').addEventListener('scroll',e=>$('#sessionsPanel').classList.toggle('scrolled',e.target.scrollTop>0),{passive:true});
 // A name that doesn't fit is shown whole when the pointer rests on it. The others need no label.
@@ -3587,7 +3589,7 @@ async function endNaming(keep,byKey=false){
     await api('/api/'+n.kind+'s/rename',{id:n.id,[key]:name});
     // A double click also opens the chat, and its answer can still bring the old name.
     if((_named(n)||{[key]:name})[key]!==name) show(name);
-  }catch(e){ show(before); toast(e.status?e.message:'The new name could not be saved. Try again.',true); }
+  }catch(e){ show(before); toast(e.status?e.message:'Couldn’t save the new name. Try again.',true); }
 }
 $('#sessionList').addEventListener('dblclick',e=>{
   const row=e.target.closest('.ci-title')&&e.target.closest('.chat-item-j');
@@ -3630,7 +3632,7 @@ async function showProjectPicker(chatId){
           // into a collapsed group, which looked like it had been deleted.
           state._openProjectsRoot=true; state._openProjects.add(p.id);
           renderSessions(); closeProjectPicker(); toast('Moved to '+p.name);
-        }catch(e){ toast(e.message||'The chat could not be moved.',true); }
+        }catch(e){ toast(e.message||'Couldn’t move the chat. Try again.',true); }
       };
       body.appendChild(d);
     });
@@ -4232,10 +4234,8 @@ function fmtSize(n){
   if(n>=1e6) return Math.round(n/1e6)+' MB';
   return n>0?Math.max(1,Math.round(n/1e3))+' KB':'';
 }
-function setModelBadge(m){
-  const n=$('#msName'); if(!n) return;
-  n.textContent=m?modelTitle(m):'Choose a model'; paintModelState();
-  syncModelNeed();
+function setModelBadge(){
+  paintModelState(); syncModelNeed();
   // Having a model or not changes what the first screen is for.
   if(log.querySelector('.j-empty')&&$('#app').classList.contains('no-model')===!!state.settings.model) showEmpty();
 }
@@ -4249,7 +4249,7 @@ function adoptModel(spec,since=mm.changes){
   if(other){ mm.changes++; refreshContextMeter(); }
   if(spec&&!state.settings.model) setTimeout(sendWaiting,0);
   state.settings.model=spec; if(mm.catalog) mm.catalog.active=spec;
-  setModelBadge(spec); refreshModelMenu(); syncAttachNote();
+  setModelBadge(); refreshModelMenu(); syncAttachNote();
   if(other&&tnOpen()) tnLoadStatus();
   const got=mbPull(spec); if(got&&got.state==='done'&&!got.warning) mbDismiss(got.model);
 }
@@ -4277,6 +4277,11 @@ async function boot(){
     // Ready to type on launch, like every chat app; the skip link stays first in
     // the tab order for anyone who starts with Tab.
     if(!_visibleDialog()) input.focus();
+    // "Use ChatGPT or Claude instead", said the button on the start screen. The page asked for Ollama
+    // again, with that as its last line.
+    if(IS_DESKTOP&&new URLSearchParams(location.search).get('open')==='keys'){
+      history.replaceState(null,'',location.pathname+'?shell=desktop'); NO_MODEL[1].run();
+    }
   }catch(e){
     console.error('Opening failed:',e);
     setBootReady(false);
@@ -4303,11 +4308,11 @@ async function newChat(){
     // Still in the old chat, so its box comes back, unless something has been typed since.
     if(input.value.trim()) _draftKey=from; else if(from&&from!=='new') switchDraft({id:from,messages:[1]});
     if(e&&e.isNetworkError){
-      setConnectionState('offline'); addNote('The local gateway could not be reached. Try New chat again.',true);
+      setConnectionState('offline'); addNote('Cagentic isn’t responding. Try New chat again.',true);
     }else if(e&&e.status===409){
-      setConnectionState('online'); addNote('The previous response is still stopping. Try New chat again in a moment.',true);
+      setConnectionState('online'); addNote('The last reply is still stopping. Try New chat again in a moment.',true);
     }else{
-      addNote('A new chat could not be created. '+((e&&e.message)||'Try again.'),true);
+      addNote('Couldn’t start a new chat. '+((e&&e.message)||'Try again.'),true);
     }
   }finally{
     state.creatingChat=false; setBootReady(state.bootReady);
@@ -4333,7 +4338,7 @@ async function deleteChat(id){
     if(state.busy&&id===state.currentId) await abortGeneration({announce:false,refresh:false});
     const r=await api('/api/chats/delete',{id}), current=requireCurrent(r); state.chats=r.chats; state.projects=r.projects||state.projects; setCurrent(current); renderSessions(); closeSessions(false,false);
     setConnectionState('online'); requestAnimationFrame(()=>$('#mainContent').focus());
-  }catch(e){ await switchFailed('The chat could not be deleted.',e); }
+  }catch(e){ await switchFailed('Couldn’t delete the chat.',e); }
 }
 // The list may be why: a chat deleted in the terminal, or in another window, still stood in it.
 async function switchFailed(what,e){
@@ -4397,7 +4402,7 @@ async function loadModelCatalog(){
     if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
     c.groups=cloudApart(c.groups); mm.catalog=c; syncAttachNote();
     if(since===mm.changes) state.settings.effort=c.effort||state.settings.effort;
-    adoptModel(c.active,since); setModelBadge(state.settings.model); refreshModelMenu(); stFillModels(); drawFirstModel();
+    adoptModel(c.active,since); setModelBadge(); refreshModelMenu(); stFillModels(); drawFirstModel();
   }catch(e){}
 }
 // -- what is in memory --
@@ -4444,7 +4449,10 @@ function modelState(spec){
 const PROVIDER_NAMES={openai:'OpenAI',anthropic:'Anthropic'};
 function describeModel(spec){
   const st=modelState(spec), name=modelTitle(spec), secs=st.since?Math.floor((Date.now()-st.since)/1000):0;
-  if(st.kind==='none') return {dot:'',text:'',tip:'Choose a model to chat with'};
+  if(st.kind==='none'){
+    const p=comingModel(); if(!p) return {dot:'',text:'',tip:'Choose a model to chat with'};
+    return {dot:'busy',text:p.waiting?'Waiting':'Downloading'+(p.total?' '+mbPercent(p)+'%':'…'),tip:'It answers your messages as soon as it is here.'};
+  }
   if(st.kind==='cloud') return {dot:'',text:'Cloud',tip:name+' runs on '+(PROVIDER_NAMES[modelParts(spec).provider]||'Ollama')+'’s servers. Your messages are sent there.'};
   if(st.kind==='missing') return {dot:'bad',text:'Not installed',tip:name+' isn’t on this computer any more. Choose another model, or download it again.'};
   if(st.kind==='off') return {dot:'bad',text:isBig(spec)?'Can’t run':'Ollama is off',tip:isBig(spec)?name+' needs Magnitude, which isn’t installed.':mem.problem||'Ollama runs the models on this computer, and it isn’t running.'};
@@ -4453,20 +4461,28 @@ function describeModel(spec){
     const why=st.row?st.row.waits_for:'engine', waits=loadWaits(spec,why);
     return {dot:'busy',text:(why==='engine'?waits:waits?'Waiting':'Loading')+(secs>=2&&why!=='engine'?' '+fmtSeconds(secs*1000):'…'),tip:waits?waits+'.':name+' is being put into memory.'};
   }
-  if(st.kind==='unloading') return {dot:'busy',text:'Freeing memory…',tip:name+' is leaving memory.'};
-  if(st.kind==='error') return {dot:'bad',text:'Couldn’t load',tip:st.row.error||name+' could not be loaded.'};
+  if(st.kind==='unloading') return {dot:'busy',text:'Unloading…',tip:name+' is leaving memory.'};
+  if(st.kind==='error') return {dot:'bad',text:'Couldn’t load',tip:st.row.error||'Couldn’t load '+name+'.'};
   if(st.kind==='loaded') return {dot:'ready',text:'',tip:name+' is in memory and ready.'};
   return {dot:'idle',text:'',tip:name+' isn’t in memory yet. Your next message loads it.'};
+}
+// While there is none to answer yet: the download that is taken as soon as it is here. The header said
+// "Choose a model" beside "Your model is on its way".
+function comingModel(){
+  const p=state.settings.model?null:firstPull();
+  return p&&p.state==='running'&&!p.stopping?p:null;
 }
 function paintModelState(){
   const sw=$('#modelSwitch'), dot=$('#msDot'), text=$('#msState'); if(!sw||!dot||!text||!state.settings) return;
   const spec=mm.switching?mm.wish:state.settings.model; // the one it names, not the one before it
   const now=appGone()?{dot:'bad',text:'',tip:'Cagentic isn’t responding'}:describeModel(spec);
+  const named=spec||(comingModel()||{}).model, title=named?modelTitle(named):'Choose a model', name=$('#msName');
+  if(name.textContent!==title) name.textContent=title;
   dot.className='ms-dot '+now.dot; dot.classList.toggle('hidden',!now.dot);
   if(text.textContent!==now.text) text.textContent=now.text;
   text.classList.toggle('hidden',!now.text); text.classList.toggle('is-bad',now.dot==='bad');
   sw.title=now.tip+(spec?'\n'+spec.replace(/^ollama:/,''):'');
-  sw.setAttribute('aria-label',(spec?'Model: '+modelTitle(spec):'Choose a model')+(now.text?', '+now.text:''));
+  sw.setAttribute('aria-label',(named?'Model: '+title:title)+(now.text?', '+now.text:''));
   paintLastEnding();
 }
 function memPending(){ return [...mem.rows.values()].some(r=>r.state==='loading'||r.state==='unloading'); }
@@ -4500,7 +4516,7 @@ function memApply(r){
       const fix=loadFix(now); toast(modelTitle(was.name)+' couldn’t be loaded. '+(now.error||'Try again.'),true,fix?{label:fix[0],run:fix[1]}:null);
     }
     else if(was.state==='unloading'&&now&&now.state==='loaded'&&now.error) toast(modelTitle(was.name)+' is still in memory. '+now.error,true);
-    else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is out of memory now');
+    else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is unloaded');
   }
   memPaint(); syncWait(); paintModelState();
   if(mem.ollama+mem.problem!==was) drawFirstModel();
@@ -4510,11 +4526,11 @@ function memApply(r){
 function memDetail(row){
   if(!row) return '';
   if(row.state==='loading') return row.waits_for?loadWaits(row.name,row.waits_for)+'…':isBig(row.name)?'Loading. The first time takes a few minutes.':'Loading into memory…';
-  if(row.state==='unloading') return 'Freeing its memory…';
-  if(row.state==='error'||row.error) return row.error||'It could not be loaded.';
+  if(row.state==='unloading') return 'Unloading…';
+  if(row.state==='error'||row.error) return row.error||'It couldn’t be loaded.';
   if(row.state!=='loaded') return '';
   // One line: how long it stays, or, when part of it is on the processor, why it is slow.
-  return ['In memory',fmtSize(row.size),memSlow(row)||memStays(row)].filter(Boolean).join(' · ');
+  return ['Loaded',fmtSize(row.size),memSlow(row)||memStays(row)].filter(Boolean).join(' · ');
 }
 function memSlow(row){ return row.cpu_percent>0&&!mem.unified?(row.cpu_percent<100?'partly ':'')+'on the processor':''; }
 // Why it is slow. With all of it on the processor there may be no graphics card to blame at all.
@@ -4588,7 +4604,7 @@ function memPaint(){
   document.querySelectorAll('[data-mem-total]').forEach(el=>{
     // One model in memory has its own Unload right there; a second button for it is only a puzzle.
     el.classList.toggle('hidden',inside.length<2);
-    if(inside.length>1) el.querySelector('span').textContent=inside.length+' models in memory'+(total?' · '+fmtSize(total):'');
+    if(inside.length>1) el.querySelector('span').textContent=inside.length+' models loaded'+(total?' · '+fmtSize(total):'');
   });
   paintOllamaStrip();
   if(tnOpen()) tnPaintStatus();
@@ -4630,7 +4646,7 @@ async function startOllama(){
   const asked=api('/api/ollama/start',{});
   memPoll();  // it says "starting" everywhere from now on
   try{ await asked; }
-  catch(e){ toast(e.message||'Ollama could not be started. Open it yourself, then try again.',true); }
+  catch(e){ toast(e.message||'Couldn’t start Ollama. Open it yourself, then try again.',true); }
   all.forEach(b=>{ b.disabled=false; b.textContent='Start Ollama'; });
   await memPoll();
   return mem.available;
@@ -4831,7 +4847,7 @@ function refreshModelMenu(){
 // header shows the choice at once. One made while another is on its way is sent after it, never
 // beside it, so that the last choice is the one that stands.
 async function chooseModel(spec){
-  const under=mm.switching; mm.wish=spec; mm.switching=true; setModelBadge(spec);
+  const under=mm.switching; mm.wish=spec; mm.switching=true; setModelBadge();
   if(under) return null;
   let sent, model, error;
   do{
@@ -4873,7 +4889,7 @@ async function switchModel(m){
   const then=mm.then;
   closeModelMenu(); input.focus();
   const r=await takeModel(m);
-  if(r&&r.error) toast(r.error.message||'The model could not be switched.',true);
+  if(r&&r.error) toast(r.error.message||'Couldn’t switch the model. Try again.',true);
   else if(r&&then) then();
 }
 // As with a model, the last of several quick choices is the one that stands, and a list that was asked
@@ -4888,7 +4904,7 @@ async function setMenuEffort(level){
     try{ is=(await api('/api/effort',{effort:sent})).effort; }catch(e){ error=e; }
   }while(mm.effort!==sent);
   mm.effort=''; show(is); loadModelCatalog();  // the list on its way was from before this, also about the model
-  if(error) toast(error.message||'Effort could not be changed.',true);
+  if(error) toast(error.message||'Couldn’t change the effort. Try again.',true);
 }
 function toggleModelMenu(open,sees=false){
   if(!state.bootReady) return;
@@ -5313,7 +5329,7 @@ async function send(text,presentation={}){
         clearThinking(); setBusy(false);
         const rows=[...getThread().querySelectorAll('.msg-row.user')];
         const idx=rows.length-1, row=rows[idx];
-        if(!row){ addNote('Nothing to retry in this chat.',true); return; }
+        if(!row){ addNote('There is nothing to try again in this chat.',true); return; }
         row._id=d.action.id||row._id;
         streamEdit(idx,String(d.action.message||''));
         return;
@@ -5451,7 +5467,7 @@ async function _added(entry,home,send){
     if(r.unseen) entry.unseenBy=state.settings.model;
   }catch(e){
     // The gateway's own words say what is wrong with the file. "upload failed" hid all of them.
-    entry.pending=false; entry.thumb=null; entry.error=e&&e.status?e.message:'This file could not be added. Try again.';
+    entry.pending=false; entry.thumb=null; entry.error=e&&e.status?e.message:'Couldn’t add this file. Try again.';
   }
   renderAttachments();
 }
@@ -5604,6 +5620,7 @@ let _queue=[], _queueAt=null;   // _queueAt: the place of the one being edited i
 function renderQueue(){
   const box=$('#queueBox'); if(!box) return;
   box.classList.toggle('hidden',!_queue.length);
+  if($('#firstModel')){ drawFirstModel(); syncModelNeed(); } // what it says to do next is done by now
   if(!_queue.length){ $('#queueList').innerHTML=''; return; }
   const first=!state.settings.model&&firstPull();
   $('#queueHead').textContent=state.busy?'Sent when this reply is done':first&&first.state==='running'?'Sent when '+modelTitle(first.model)+' is ready'
@@ -5701,8 +5718,9 @@ function submit(checked){
     return;
   }
   if(!state.settings.model&&!commandIn(input.value.trim())){
-    // One is on its way: the message waits for it. Otherwise, the way to one.
-    if(mb.pulls.some(p=>p.state==='running')){ queueMessage(); return; }
+    // It waits above the message box, where it says for what, and goes out by itself. Enter only moved
+    // the focus to the Download button, as if the message had been lost.
+    queueMessage(); if(mb.pulls.some(p=>p.state==='running')) return;
     const get=$('#firstModel button'); if(get) get.focus(); else toggleModelMenuSoon();
     return;
   }
@@ -5764,7 +5782,7 @@ $('#hmProject').onclick=()=>{ closeHeaderMenu(); showProjectPicker(state.current
 $('#hmUnfile').onclick=()=>{ closeHeaderMenu(true); removeFromProject(state.currentId); };
 $('#hmCopy').onclick=()=>{
   closeHeaderMenu(true);
-  copyText(...wholeChat()).then(()=>toast('Chat copied')).catch(()=>toast('The chat couldn\u2019t be copied.',true));
+  copyText(...wholeChat()).then(()=>toast('Chat copied')).catch(()=>toast('Couldn’t copy the chat.',true));
 };
 $('#hmDelete').onclick=()=>{ closeHeaderMenu(); confirmDeleteChat(state.currentId); };
 // The title is the chat's name; clicking it renames, as a file name would.
@@ -5787,7 +5805,7 @@ $('#newProjectOk').onclick=async()=>{
   let r;
   // The window waits for the answer: closed at once, it took the name along when that was refused.
   try{ r=await api('/api/projects/create',{name}); }
-  catch(e){ ok.disabled=false; newProjectSays(e.message||'The project could not be created.'); $('#newProjectInput').select(); return; }
+  catch(e){ ok.disabled=false; newProjectSays(e.message||'Couldn’t create the project. Try again.'); $('#newProjectInput').select(); return; }
   const forChat=_newProjectForChat; _newProjectForChat=null;
   closeNewProjectModal();
   try{
@@ -5802,7 +5820,7 @@ $('#newProjectOk').onclick=async()=>{
       toast('Moved to '+(made.name||name));
     }
     renderSessions();
-  }catch(e){ toast(e.message||'The project could not be created.',true); }
+  }catch(e){ toast(e.message||'Couldn’t create the project. Try again.',true); }
 };
 $('#newProjectInput').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing) $('#newProjectOk').click(); });
 $('#backdrop').onclick=()=>{closeSessions();};
@@ -5961,7 +5979,7 @@ async function saveSetting(patch){
     stAfterSave(); stStatus('Saved'); setConnectionState('online');
     return true;
   }catch(e){
-    stStatus(e.message||'Settings could not be saved. Try again.',true);
+    stStatus(e.message||'Couldn’t save your settings. Try again.',true);
     try{ const at=mm.changes; adoptSettings(await api('/api/settings'),at); }catch(_){}
     stFill();
     return false;
@@ -6153,7 +6171,7 @@ async function stCheckProvider(name){
   _stChecking.add(name); stRenderProviders();
   const since=mm.changes;
   try{ adoptSettings(await api('/api/providers/check',{provider:name}),since); loadModelCatalog(); }
-  catch(e){ stStatus(e.message||'It could not be checked. Try again.',true); }
+  catch(e){ stStatus(e.message||'Couldn’t check that. Try again.',true); }
   _stChecking.delete(name); stRenderProviders();
 }
 function stCheckUnknown(){
@@ -6461,7 +6479,7 @@ $('#stVoiceTest').onclick=()=>stHasVoice()&&speak('This is how Cagentic sounds w
 $('#setAutostart').onchange=e=>{
   const api_=window.pywebview&&window.pywebview.api; if(!api_||!api_.set_autostart) return;
   api_.set_autostart(e.target.checked).then(r=>{ e.target.checked=!!(r&&r.enabled); stStatus('Saved'); })
-    .catch(()=>stStatus('That could not be changed.',true));
+    .catch(()=>stStatus('Couldn’t change that. Try again.',true));
 };
 $('#stWorkspaceCopy').onclick=e=>{
   const btn=e.currentTarget;
@@ -6475,7 +6493,7 @@ $('#stWorkspaceChange').onclick=async e=>{
     const r=await pick()||{};
     if(r.workspace){ const since=mm.changes; adoptSettings(await api('/api/settings'),since); stFill(); }
     if(r.error) stStatus(r.error,true); else if(r.workspace) stStatus('Saved');
-  }catch(err){ stStatus('The folder could not be changed. Try again.',true); }
+  }catch(err){ stStatus('Couldn’t change the folder. Try again.',true); }
   btn.disabled=false; btn.focus();
 };
 $('#stOpenData').onclick=()=>{ const open=shellCall('open_data_folder'); if(open) open(); };
@@ -6497,7 +6515,7 @@ $('#stPairBtn').onclick=async()=>{
       $('#stPairLeft').textContent='Expires in '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0'); left--;
     };
     clearInterval(_stPairTimer); tick(); _stPairTimer=setInterval(tick,1000);
-  }catch(e){ stStatus(e.message||'Pairing could not be started.',true); }
+  }catch(e){ stStatus(e.message||'Couldn’t start pairing. Try again.',true); }
 };
 $('#stPairCancel').onclick=async()=>{ try{ await api('/api/pair/cancel',{}); }catch(e){} stPairStop(); stFill(); };
 // The desktop window asks where to put the file, so "Exported" came too early there, and was
@@ -6513,13 +6531,13 @@ $('#stExport').onclick=async()=>{
   try{
     const data=await api('/api/chats/export'), n=(data.chats||[]).length;
     stSaveFile('chats',data,'Exported '+n+' chat'+(n===1?'':'s'));
-  }catch(e){ stStatus(e.message||'The export could not be made.',true); }
+  }catch(e){ stStatus(e.message||'Couldn’t make the export. Try again.',true); }
   btn.disabled=false;
 };
 $('#stExportAll').onclick=async()=>{
   const btn=$('#stExportAll'); btn.disabled=true;
   try{ stSaveFile('everything',await api('/api/export/everything'),'Exported everything'); }
-  catch(e){ stStatus(e.message||'The export could not be made.',true); }
+  catch(e){ stStatus(e.message||'Couldn’t make the export. Try again.',true); }
   btn.disabled=false;
 };
 $('#stEraseAll').onclick=()=>{
@@ -6530,7 +6548,7 @@ $('#stEraseAll').onclick=()=>{
       stLoadMemory(); stLoadDevices();  // or this dialog goes on listing what was just erased
       clearDrafts(); clearViewport(); setCurrent(current); renderSessions();
       stStatus((r.left_behind||[]).length?'Erased, but some files were in use: '+r.left_behind.join(', '):'All data erased');
-    }catch(e){ stStatus(e.message||'The data could not be erased.',true); }
+    }catch(e){ stStatus(e.message||'Couldn’t erase the data. Try again.',true); }
   },{title:'Erase all Cagentic data?',ok:'Erase everything'});
 };
 $('#stDeleteAll').onclick=()=>{
@@ -6541,7 +6559,7 @@ $('#stDeleteAll').onclick=()=>{
       state.chats=r.chats||[]; state.projects=r.projects||state.projects;
       clearDrafts(); clearViewport(); setCurrent(current); renderSessions();
       stStatus('Deleted '+(r.removed||0)+' chat'+(r.removed===1?'':'s'));
-    }catch(e){ stStatus(e.message||'The chats could not be deleted.',true); }
+    }catch(e){ stStatus(e.message||'Couldn’t delete the chats. Try again.',true); }
   },{title:'Delete all '+n+' chat'+(n===1?'':'s')+'?',ok:'Delete all chats'});
 };
 
@@ -6699,7 +6717,7 @@ $('#stDevices').addEventListener('click',e=>{
   const d=(_devices||[]).find(x=>x.id===row.dataset.id); if(!d) return;
   showConfirm('It is signed out at once and has to pair again with a new code to come back.',async()=>{
     try{ _devices=(await api('/api/devices/remove',{id:d.id})).devices||[]; toast('Device removed'); }
-    catch(e){ toast(e.message||'That device could not be removed.',true); }
+    catch(e){ toast(e.message||'Couldn’t remove that device. Try again.',true); }
     stRenderDevices();
     ($('#stDevices button')||$('#stTab-devices')).focus();  // the button that was used is gone
   },{title:'Remove “'+d.name+'”?',ok:'Remove device'});
@@ -6708,7 +6726,7 @@ $('#stDevicesRemoveAll').onclick=()=>{
   const n=(_devices||[]).length;
   showConfirm('Every paired device is signed out at once and has to pair again to come back.',async()=>{
     try{ _devices=(await api('/api/devices/remove',{all:true})).devices||[]; toast('All devices removed'); }
-    catch(e){ toast(e.message||'Devices could not be removed.',true); }
+    catch(e){ toast(e.message||'Couldn’t remove the devices. Try again.',true); }
     stRenderDevices();
     ($('#stDevices button')||$('#stTab-devices')).focus();
   },{title:'Remove all '+n+' devices?',ok:'Remove all'});
@@ -6869,7 +6887,7 @@ function stMemEdit(row){
     if(save&&text&&text!==m.text){
       // Refused or not arrived: the box stays open with what was typed, Esc puts the old text back.
       try{ _memData=await api('/api/memory/update',{id:m.id,text}); toast('Memory updated'); }
-      catch(e){ toast(e.message||'That memory could not be saved.',true); done=false; return; }
+      catch(e){ toast(e.message||'Couldn’t save that. Try again.',true); done=false; return; }
     }
     input.remove(); stRenderMemory();
     // Back to the row's own Edit button, not to the top of the dialog.
@@ -6896,10 +6914,10 @@ $('#stMemList').addEventListener('click',e=>{
       _memData=await api('/api/memory/forget',{id:row.dataset.id});
       toast('Memory forgotten',false,m&&{label:'Undo',run:async()=>{
         try{ _memData=await api('/api/memory/restore',{text:m.text,kind:m.kind,folder:m.folder,source:m.source}); toast('Memory restored'); }
-        catch(e){ toast(e.message||'That memory could not be restored.',true); }
+        catch(e){ toast(e.message||'Couldn’t bring that back. Try again.',true); }
         stRenderMemory();
       }});
-    }catch(e){ toast(e.message||'That memory could not be forgotten.',true); }
+    }catch(e){ toast(e.message||'Couldn’t forget that. Try again.',true); }
     stRenderMemory();
     const f=nextId&&$('#stMemList .st-mem-row[data-id="'+CSS.escape(nextId)+'"] [data-act="forget"]');
     (f||$('#stMemTitle').closest('.st-section-head').querySelector('button:not([hidden])')||$('#setMemory')).focus();
@@ -6915,10 +6933,10 @@ $('#stSkillList').addEventListener('click',e=>{
         _memData=await api('/api/skills/delete',{name});
         toast('Skill removed',false,{label:'Undo',run:async()=>{
           try{ _memData=await api('/api/skills/restore',{name}); toast('Skill restored'); }
-          catch(e){ toast(e.message||'That skill could not be restored.',true); }
+          catch(e){ toast(e.message||'Couldn’t bring that back. Try again.',true); }
           stRenderMemory();
         }});
-      }catch(e){ toast(e.message||'That skill could not be removed.',true); }
+      }catch(e){ toast(e.message||'Couldn’t remove that skill. Try again.',true); }
       stRenderMemory();
       ($('#stSkillList button')||$('#setMemory')).focus();
     });
@@ -6933,7 +6951,7 @@ $('#stMemForgetAll').onclick=()=>{
   const n=((_memData&&_memData.memories)||[]).length;
   showConfirm('Everything in this list is gone. Your name, your instructions and the skills Cagentic wrote are kept. This can\'t be undone.',async()=>{
     try{ _memData=await api('/api/memory/forget',{all:true}); toast('All memories forgotten'); }
-    catch(e){ toast(e.message||'Memory could not be cleared.',true); }
+    catch(e){ toast(e.message||'Couldn’t clear the memory. Try again.',true); }
     stRenderMemory();
     $('#setMemory').focus();
   },{title:'Forget all '+n+' memor'+(n===1?'y':'ies')+'?',ok:'Forget all'});
@@ -8052,8 +8070,8 @@ function mbRenderInstalled(){
   // The gateway sends the newest first.
   if(mb.order==='size') rows.sort((a,b)=>(b.size||0)-(a.size||0));
   if(mb.order==='name') rows.sort((a,b)=>modelTitle(a.name).localeCompare(modelTitle(b.name)));
-  const here=mb.installed.filter(m=>!m.remote), total=here.reduce((a,m)=>a+(m.size||0),0); // Ollama's cloud models take no room
-  mbDraw(list,'<div class="mb-installed-summary"><span>'+here.length+' model'+(here.length===1?'':'s')+(total?' \u00b7 '+esc(fmtSize(total)):'')+' on this computer</span>'+
+  const here=mb.installed.filter(m=>!m.remote), away=mb.installed.length-here.length, total=here.reduce((a,m)=>a+(m.size||0),0); // Ollama's cloud models take no room
+  mbDraw(list,'<div class="mb-installed-summary"><span>'+here.length+' model'+(here.length===1?'':'s')+(total?' \u00b7 '+esc(fmtSize(total)):'')+' on this computer'+(away?', '+away+' in the cloud':'')+'</span>'+
     '<div class="mem-total hidden" data-mem-total><span></span><button class="mm-mem is-in" type="button" data-mem-all>Unload all</button></div></div>'+
     (mb.ollamaUp?'':'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+ollamaAway().title.replace(' yet','')+', so the models it runs aren’t listed.</span>'+ollamaAway().button('mb-btn')+'</div>')+
     rows.map(m=>{
@@ -8089,7 +8107,7 @@ function showModelCtx(e,name){
     ev.stopPropagation(); hideCtx(true);
     const act=b.dataset.do;
     if(act==='mem') memAct(inside?'/api/models/unload':'/api/models/load',{model:name});
-    else if(act==='copy') copyText(m.name).then(()=>mbToast('Name copied'),()=>mbToast('The name could not be copied.',true));
+    else if(act==='copy') copyText(m.name).then(()=>mbToast('Name copied'),()=>mbToast('Couldn’t copy the name.',true));
     else if(act==='delete') mbDelete(name);
   });
   requestAnimationFrame(()=>menu.querySelector('.ctx-item')?.focus());
@@ -8151,7 +8169,7 @@ function mbDelete(model){
       mbTakeInstalled(r); redraw();
       const first=forNew&&r.settings&&r.settings.default_model;
       if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label+'.'+(first?' New chats begin with '+modelTitle(first)+' now.':''));
-    }catch(e){ mb.deleting.delete(key); redraw(); mbToast(e.message||'The model could not be deleted.',true); }
+    }catch(e){ mb.deleting.delete(key); redraw(); mbToast(e.message||'Couldn’t delete the model. Try again.',true); }
   },{title:'Delete '+label+'?',ok:'Delete'});
 }
 async function mbRefreshSettings(){
@@ -8240,9 +8258,10 @@ function mbAfterCancel(p){
 // The row in the window tells how a download ended. A message is for when nobody is looking at it.
 async function mbEnded(p){
   const name=modelTitle(p.model), look={label:'Show why',run:()=>openModels()};
+  const waited=!state.settings.model&&_queue.length; // what was written goes out now, which says it all
   if(p.state==='cancelled'&&!mbNotGone(p)) mbToast('Stopped downloading '+name+'.');
   if(mbNotGone(p)) mbAfterCancel(p);
-  if(p.state==='error'&&!mbIsOpen()) toast(name+' could not be downloaded.',true,look);
+  if(p.state==='error'&&!mbIsOpen()) toast('Couldn’t download '+name+'.',true,look);
   if(p.state!=='done') return;
   // It isn't in the list of installed models yet, and its button would say Download again.
   mb.settling.add(mbKey(p.model));
@@ -8251,7 +8270,7 @@ async function mbEnded(p){
   mb.settling.delete(mbKey(p.model)); mbRenderDownloads(); mbRerender();
   if(p.warning){ if(!mbIsOpen()) toast(name+' is downloaded, but can’t run here.',true,look); return; }
   if(!state.settings.model) await takeModel(mbOwnName(p.model)); // nobody else to answer
-  if(mbKey(state.settings.model)===mbKey(p.model)) mbToast(name+' is ready.');
+  if(mbKey(state.settings.model)===mbKey(p.model)){ if(!waited||mbIsOpen()) mbToast(name+' is ready.'); }
   else if(!mbIsOpen()) toast(name+' is ready.',false,{label:'Use it',run:()=>takeModel(mbOwnName(p.model))});
 }
 function mbPercent(p){ return p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0; }
@@ -8298,6 +8317,7 @@ function mbPaintPulls(){
   const text=one&&running.length&&pct?one+' \u00b7 '+pct:one, badge=$('#sidebarPullBadge'), strip=$('#mmPulls');
   const short=running.length?pct||'\u2026':failed?(failed.warning?'Can’t run':'Failed'):ready?'Ready':'';
   badge.classList.toggle('hidden',!short); if(badge.textContent!==short) badge.textContent=short;
+  if(state.settings&&!state.settings.model) paintModelState();
   $('#sidebarModelsBtn').title=text;
   strip.classList.toggle('hidden',!text); if(strip.textContent!==text) strip.textContent=text;
 }
@@ -8319,7 +8339,7 @@ function mbRenderDownloads(){
   mbDraw(box,mb.pulls.map(mbDownloadRow).join(''));
   mbBindDownloads(box);
   // The first screen follows the same download, and so does what the message box says.
-  drawFirstModel(); if(!state.settings?.model){ syncModelNeed(); renderQueue(); }
+  if(state.settings?.model) drawFirstModel(); else { syncModelNeed(); renderQueue(); }
 }
 // The addresses in a reason are links, and "its page" is the model's: people were sent to a page
 // without being told which.

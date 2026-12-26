@@ -236,9 +236,14 @@ GATEWAY_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("set", "<key> <value>", "Change one configuration value"),
     ("diag", "", "Show diagnostics for troubleshooting"),
 )
-# Settings > Personalization > Response style. Like the effort dial, it steers a
-# model with no native knob by adding a short section to the system prompt;
-# "default" adds nothing, so an untouched install sends the prompt it always did.
+
+
+def _newest_first(name: str) -> tuple:
+    """GPT-5.5 before GPT-5.2. The alphabet put the oldest first, which is the one Enter picks."""
+    parts = re.split(r"(\d+(?:\.\d+)?)", name)  # words at the even places, numbers at the odd ones
+    return tuple(-float(part) if at % 2 else part for at, part in enumerate(parts))
+
+
 _MODEL_GROUP_LABELS = (
     ("local", "On this computer"),
     ("openai", "OpenAI"),
@@ -327,6 +332,9 @@ _CHAT_BUSY = (
     "It is still being answered in another window. Stop it there, or wait until it is done."
 )
 _SOME_CHAT_BUSY = _CHAT_BUSY.replace("It", "A chat", 1)  # for what is done to all of them
+# Settings > Personalization > Response style. Like the effort dial, it steers a
+# model with no native knob by adding a short section to the system prompt;
+# "default" adds nothing, so an untouched install sends the prompt it always did.
 RESPONSE_STYLES = ("default", "concise", "detailed")
 _RESPONSE_STYLE_PROMPTS = {
     "concise": (
@@ -2308,7 +2316,7 @@ class Gateway:
             target.write_bytes(raw)
         except OSError as exc:
             _log.warning("upload failed", exc_info=True)
-            return {"error": f"The file could not be saved: {exc.strerror or exc}."}, 500
+            return {"error": f"Couldn't save this file: {exc.strerror or exc}."}, 500
         problem, chars = ("", 0) if picture else documents.check(target)
         if problem:
             with contextlib.suppress(OSError):
@@ -2637,10 +2645,7 @@ class Gateway:
             except OSError:
                 # Windows won't delete a file another program has open, a backup for instance.
                 _log.warning("could not delete chat %s", chat_id, exc_info=True)
-                return {
-                    "error": "The chat could not be deleted: another program is using its file. "
-                    "Try again in a moment."
-                }
+                return {"error": "Another program is using its file. Try again in a moment."}
             for copies in attachments:
                 shutil.rmtree(copies, ignore_errors=True)
             # The page says the chat is deleted, and SQLite only marks its place as free: every
@@ -3389,7 +3394,7 @@ class Gateway:
         facts = {m["name"]: m for m in self._listed_models(found)}
         specs: dict[str, list[str]] = {
             "local": [name for name, m in facts.items() if m["can_chat"]],
-            "openai": list(listed.get("openai") or []),
+            "openai": sorted(listed.get("openai") or [], key=_newest_first),
             "anthropic": list(listed.get("anthropic") or []),
         }
         current = self._as_listed(self._model_spec)

@@ -408,7 +408,7 @@ def test_a_name_that_cannot_be_saved_goes_back_and_says_so(app, window):
     page.wait_for_selector(".name-field:focus")
     page.keyboard.type("Fruit")
     page.keyboard.press("Enter")
-    page.wait_for_selector("#appToast.show:has-text('The new name could not be saved. Try again.')")
+    page.wait_for_selector("#appToast.show:has-text('Couldn’t save the new name. Try again.')")
     assert listed(page) == ["About apples for a pie"]
     assert page.inner_text("#conversationTitle") == "About apples for a pie"
 

@@ -284,9 +284,7 @@ def _hf_ask(url: str, params: Any = None) -> requests.Response:
             headers={"User-Agent": f"cagentic/{__version__}", "Accept": "application/json"},
         )
     except requests.RequestException as exc:
-        raise HubError(
-            "Hugging Face could not be reached. Check your internet connection."
-        ) from exc
+        raise HubError("Couldn't reach Hugging Face. Check your internet connection.") from exc
     # Without an account a name that doesn't exist gets 401, and one that wants its terms accepted
     # answers: "private or gated" sent whoever had mistyped looking for a licence.
     if r.status_code in (401, 403, 404):
@@ -1504,9 +1502,7 @@ def _file_head(repo: str, path: str) -> bytes:
         with requests.get(url, headers=headers, timeout=_HF_TIMEOUT, stream=True) as r:
             return next(r.iter_content(65536), b"") if r.status_code == 206 else b""
     except requests.RequestException as exc:
-        raise HubError(
-            "Hugging Face could not be reached. Check your internet connection."
-        ) from exc
+        raise HubError("Couldn't reach Hugging Face. Check your internet connection.") from exc
 
 
 # What Hugging Face reports when the one file it looked at goes with a model and isn't one.

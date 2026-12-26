@@ -87,7 +87,7 @@ def test_settings_apply_as_they_change_with_no_save_button() -> None:
     failure = _JS[
         _JS.index("async function saveSetting(patch)") : _JS.index("function stAfterSave")
     ]
-    assert "Settings could not be saved" in failure
+    assert "Couldn’t save your settings" in failure
     assert "stFill()" in failure
 
 
