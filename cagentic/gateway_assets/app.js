@@ -4856,7 +4856,7 @@ function describeModel(spec){
   const st=modelState(spec), name=modelTitle(spec), secs=st.since?Math.floor((Date.now()-st.since)/1000):0;
   if(st.kind==='none'){
     const p=comingModel(); if(!p) return {dot:'',text:'',tip:'Choose a model to chat with'};
-    return {dot:'busy',text:p.waiting?'Waiting':p.usable?'Almost ready':'Downloading'+(p.total?' '+mbPercent(p)+'%':'…'),tip:'It answers your messages as soon as it is here.'};
+    return {dot:'busy',text:p.waiting?'Waiting':p.usable||p.state==='done'?'Almost ready':'Downloading'+(p.total?' '+mbPercent(p)+'%':'…'),tip:'It answers your messages as soon as it is here.'};
   }
   if(st.kind==='cloud'){
     const who=providerName(spec)||'Ollama';
@@ -4878,7 +4878,8 @@ function describeModel(spec){
 // "Choose a model" beside "Your model is on its way".
 function comingModel(){
   const p=state.settings.model?null:firstPull();
-  return p&&p.state==='running'&&!p.stopping?p:null;
+  // Also for the moment between its last byte and its being chosen.
+  return p&&!p.stopping&&(p.state==='running'||p.state==='done'&&!p.warning)?p:null;
 }
 function paintModelState(){
   const sw=$('#modelSwitch'), dot=$('#msDot'), text=$('#msState'); if(!sw||!dot||!text||!state.settings) return;

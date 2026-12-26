@@ -1778,7 +1778,13 @@ def test_a_first_model_is_one_click_away_and_the_first_message_can_wait_for_it(
     dialog.says[LOAD] = {"models": []}
     dialog.says[CATALOG] = {**dialog.says[CATALOG], "active": "qwen3:30b"}
     dialog.says[INSTALLED] = {"available": True, "reason": "", "models": [model("qwen3:30b")]}
+    dialog.hold(INSTALLED)
     dialog.says[PULLS] = {"pulls": [{**row, "state": "done", "status": "Ready"}]}
+    # Until it was chosen, the header asked to "Choose a model" once more.
+    dialog.wait_held(INSTALLED)
+    header = ["Qwen3 30B", "Almost ready"]
+    dialog.until(lambda: page.inner_text("#modelSwitch").split("\n") == header, "the header")
+    dialog.let_go(INSTALLED)
     dialog.until(lambda: sent == ["Hello there"], "the message that waited")
     assert page.inner_text("#msName") == "Qwen3 30B"
     # "Qwen3 30B is ready." stood over the chat while the line below it said that it was loading.
