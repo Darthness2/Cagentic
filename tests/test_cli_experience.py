@@ -61,6 +61,8 @@ class _ReplyClient:
 
 
 class _MCPStub:
+    file_problem = ""
+
     def names(self) -> list[str]:
         return []
 
