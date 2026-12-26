@@ -902,6 +902,7 @@ def test_ollamas_nanosecond_times_are_read_on_every_python() -> None:
 class _Answer:
     def __init__(self, status: int = 200, text: str = "{}") -> None:
         self.status_code, self.text = status, text
+        self.headers: dict[str, str] = {}
 
     def json(self) -> dict:
         return json.loads(self.text)
