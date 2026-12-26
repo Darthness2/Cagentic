@@ -62,6 +62,9 @@ publishes a release.
 - **The first word comes sooner.** Before a model answers it reads its instructions and the chat, and
   it only began when you sent. Now it reads while you type. With a small model on a processor and
   all the usual tools on, that was most of a minute.
+- **There is less to read, too.** Tools with nothing to work on aren't described to the model: Git
+  outside a repository, MCP without a server, PowerShell where there is none. That is a fifth of
+  what a new chat began with, and they are back as soon as there is something for them.
 - **A clearer model menu:** the whole name on its own line, then the size and whether it runs well on
   this computer, the model in use on top, and Load only where it means something. If Ollama is off
   there is a button to start it, and a name you don't have leads to its download.

@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -205,11 +207,43 @@ def test_a_calendar_that_is_connected_is_not_asked_for_again(tmp_path, monkeypat
 
 @pytest.mark.parametrize("limits", [0, 131072])
 def test_a_roomy_window_gets_every_chosen_tool(tmp_path, monkeypatch, limits):
+    (tmp_path / ".git").mkdir()
     engine = engine_for(tmp_path, monkeypatch, num_ctx=16384, limits=limits)
     list(engine.submit_message("hello"))
     names = {t["function"]["name"] for t in engine.client.request["tools"]}
     assert {"git_status", "run_bash", "task_create"} <= names
     assert not engine.context_usage()["fewer_tools"]
+
+
+def test_a_model_is_not_told_of_tools_with_nothing_to_work_on(tmp_path, monkeypatch):
+    """Git outside a repository, MCP without a server, PowerShell where there is none: 13 of 59
+    tools in every new chat, which a model on a slow computer read before its first word."""
+    monkeypatch.setattr(shutil, "which", lambda *_a, **_k: None)
+    engine = engine_for(tmp_path, monkeypatch, num_ctx=32768)
+
+    def told(text: str) -> tuple[set[str], str]:
+        list(engine.submit_message(text))
+        request = engine.client.request
+        return {t["function"]["name"] for t in request["tools"]}, request["messages"][0]["content"]
+
+    names, prompt = told("hello")
+    assert "run_bash" in names
+    assert not [n for n in names if n.startswith(("git_", "mcp_"))]
+    assert "**Git**" not in prompt and "working with Git" not in prompt
+    if sys.platform != "win32":  # every Windows has a PowerShell
+        assert "powershell" not in names and "**Shell** (run_bash):" in prompt
+    # What to say to "connect my Notion" is still in there.
+    assert "None is set up" in prompt and "Settings >\n  Tools > MCP servers" in prompt
+    assert not engine.context_usage()["fewer_tools"]  # that is said of a window that is too small
+
+    # Each is back as soon as there is something for it, also in a chat that is open.
+    (tmp_path / ".git").mkdir()
+    engine.config["mcpServers"] = {"tickets": {"command": "x"}}
+    monkeypatch.setattr(shutil, "which", lambda name, *_a, **_k: f"/usr/bin/{name}")
+    names, prompt = told("and now?")
+    assert {"git_status", "mcp_call", "powershell"} <= names
+    assert "**Git**" in prompt and "working with Git" in prompt
+    assert "Set up: tickets." in prompt and "(run_bash, powershell)" in prompt
 
 
 def test_an_8k_model_keeps_the_main_tools_and_half_of_its_window(tmp_path, monkeypatch):

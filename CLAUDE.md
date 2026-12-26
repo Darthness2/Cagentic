@@ -233,7 +233,8 @@ system depends on:
 - Images (`browser_screenshot`) travel via `ctx.pending_images`.
 - Which groups are on is `tools.active_groups()`, never `state.tool_groups` read directly (None
   there means the defaults). Their names on the page and in what the model is told are
-  `tool_labels.GROUP_LABELS`.
+  `tool_labels.GROUP_LABELS`. `engine.idle_tools()` names the ones with nothing to work on here (Git
+  outside a repository, MCP without a server), which the model isn't told of until there is.
 
 The tools stand on leaves that hold what went wrong before: `text_files.py` (a file keeps its
 encoding, byte order mark and line ends), `documents.py` (Office and PDF), `search.py` (glob and

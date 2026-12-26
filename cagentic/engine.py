@@ -11,6 +11,7 @@ import json
 import logging
 import queue
 import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -844,7 +845,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # MCP
     (
         "mcp",
-        "- **MCP** (mcp_list_tools, mcp_call, mcp_list_resources, mcp_read_resource): other\n  services, each behind a server. {servers}",
+        "- **MCP**{servers}",
     ),
     # Browser
     (
@@ -859,7 +860,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Shell
     (
         "shell",
-        "- **Shell** (run_bash, powershell): for opening apps, running scripts, etc.\n  Each call asks the user to approve.",
+        "- **Shell** (run_bash{powershell}): for opening apps, running scripts, etc.\n  Each call asks the user to approve.",
     ),
     # Background
     ("shell", "- **Background** (bash_async, task_status, task_wait): for slow commands."),
@@ -994,12 +995,14 @@ def _about_servers(names: list[str], user_name: str) -> str:
     believed it went looking for them, or promised them."""
     if names:
         return (
-            f"Set up: {', '.join(names)}. For something\n  one of them can do, see with "
-            "mcp_list_tools what it takes, then use mcp_call."
+            " (mcp_list_tools, mcp_call, mcp_list_resources, mcp_read_resource): other\n"
+            f"  services, each behind a server. Set up: {', '.join(names)}. For something\n"
+            "  one of them can do, see with mcp_list_tools what it takes, then use mcp_call."
         )
     return (
-        f"None is set up. If {user_name}\n  asks for one, such as Notion or Slack, say that it can "
-        "be added (Settings >\n  Tools > MCP servers in the app, /mcp in the terminal)."
+        f": other services, each behind a server. None is set up. If {user_name}\n  asks for one, "
+        "such as Notion or Slack, say that it can be added (Settings >\n  Tools > MCP servers in "
+        "the app, /mcp in the terminal)."
     )
 
 
@@ -1020,7 +1023,7 @@ def _about_accounts() -> str:
     return "\n  ".join([*there, f"The user connects {others}"])
 
 
-def _tool_sections(groups: set[str], user_name: str, servers: str = "") -> str:
+def _tool_sections(groups: set[str], user_name: str, servers: str, idle: set[str]) -> str:
     """Describe only the tools the model actually has this turn.
 
     The prompt used to list every tool group unconditionally — roughly a
@@ -1032,11 +1035,18 @@ def _tool_sections(groups: set[str], user_name: str, servers: str = "") -> str:
     """
     seen: set[str] = set()
     out: list[str] = []
+    powershell = "" if "powershell" in idle else ", powershell"
     for group, text in _TOOL_SECTIONS:
+        if group == "git" and "git_status" in idle:
+            continue
         if group in groups and text not in seen:
             seen.add(text)
             accounts = _about_accounts() if "{accounts}" in text else ""
-            out.append(text.format(user_name=user_name, servers=servers, accounts=accounts))
+            out.append(
+                text.format(
+                    user_name=user_name, servers=servers, accounts=accounts, powershell=powershell
+                )
+            )
     return "\n".join(out)
 
 
@@ -1092,6 +1102,34 @@ def groups_for_window(chosen: set[str], window: int) -> set[str]:
     if not 0 < window < SMALL_WINDOW:
         return chosen
     return chosen & (SMALL_WINDOW_GROUPS | ASSISTANT_GROUPS) if window >= TINY_WINDOW else set()
+
+
+def _servers(state: AppState, config: dict | None) -> list[str]:
+    """The MCP servers a model can use: those that are set up, and one that still runs."""
+    entries = mcp_config.servers_in(config or {})
+    running: list[str] = getattr(state.mcp, "names", list)()
+    on = [name for name, entry in entries.items() if mcp_config.switched_on(entry)]
+    return on + [name for name in running if name not in entries]
+
+
+def idle_tools(state: AppState, config: dict | None) -> set[str]:
+    """Tools with nothing to work on here, which the model isn't told of.
+
+    MCP without a server, Git outside a repository, PowerShell where there is none: 13 of the 59
+    tools a new chat has, a tenth of what a local model reads before its first word, and for a
+    small one 13 more to pick by mistake. They are there with the first server, and in a folder
+    that is a repository.
+    """
+    idle: set[str] = set()
+    if not _servers(state, config):
+        idle.update(TOOL_GROUPS["mcp"])
+    folder = state.workspace
+    if not any((place / ".git").exists() for place in (folder, *folder.parents)):
+        idle.update(TOOL_GROUPS["git"])
+    # Every Windows has one, and looking for it there goes through hundreds of names.
+    if sys.platform != "win32" and not (shutil.which("pwsh") or shutil.which("powershell")):
+        idle.add("powershell")
+    return idle
 
 
 def _memories(workspace: Path) -> dict[str, str]:
@@ -1218,12 +1256,15 @@ def fetch_system_prompt_parts(
             "- For ambiguous requests, ask ONE specific clarifying question rather than\n"
             "  guessing.\n"
         )
-    entries = mcp_config.servers_in(config or {})
-    servers = [name for name, entry in entries.items() if mcp_config.switched_on(entry)]
-    can = [what for group, what in _ABILITIES if group in groups and (servers or group != "mcp")]
+    servers, idle = _servers(state, config), idle_tools(state, config)
+    can = [
+        what
+        for group, what in _ABILITIES
+        if group in groups and not idle.issuperset(TOOL_GROUPS[group])
+    ]
     can.append("drafting messages, planning the day and answering questions")
     abilities = ", ".join(can[:-1]) + (", and " if can[1:] else "") + can[-1]
-    tool_sections = _tool_sections(groups, user_name, _about_servers(servers, user_name))
+    tool_sections = _tool_sections(groups, user_name, _about_servers(servers, user_name), idle)
     coding_workflow = _coding_section(groups)
     skills = ""
     if "system" in groups:
@@ -2192,9 +2233,10 @@ class QueryEngine:
         allowlist = getattr(self.state, "tool_allowlist", None)
         if allowlist is not None:
             schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) in allowlist]
-        if getattr(self.state, "panels_enabled", True):
-            return schemas
-        return [s for s in schemas if ((s.get("function") or {}).get("name")) not in _PANEL_TOOLS]
+        unused = idle_tools(self.state, self.config)
+        if not getattr(self.state, "panels_enabled", True):
+            unused |= _PANEL_TOOLS
+        return [s for s in schemas if ((s.get("function") or {}).get("name")) not in unused]
 
     def _tool_schema_tokens(self) -> int:
         """What the enabled tool definitions add to every request.
@@ -2454,7 +2496,8 @@ class QueryEngine:
             with contextlib.suppress(OSError):
                 stat = path.stat()
                 files.append((path, stat.st_mtime_ns, stat.st_size))
-        return _today(), self._spec, self.tool_groups(), files
+        usable = _servers(self.state, self.config), idle_tools(self.state, self.config)
+        return _today(), self._spec, self.tool_groups(), usable, files
 
     def instructions(self) -> list[Instructions]:
         """The files of instructions this chat goes by, as far as the model has room for them."""
