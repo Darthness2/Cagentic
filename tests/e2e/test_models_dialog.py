@@ -1792,7 +1792,7 @@ def test_of_two_first_downloads_the_sooner_one_is_waited_for(dialog: Dialog) -> 
     assert [asked["model"] for path, asked in dialog.asked if path == PULL] == ["qwen3:4b"]
     sync_api.expect(page.locator("#queueHead")).to_have_text("Sent when Qwen3 4B is ready")
     assert page.inner_text(".j-empty-title") == "Your models are on their way"
-    assert "when Qwen3 4B is ready" in page.inner_text(".j-empty-sub")
+    assert "Qwen3 4B answers as soon as" in page.inner_text(".j-empty-sub")
     assert "smaller" not in page.inner_text("#starterPromptList")
     boxes = [row.bounding_box() for row in page.locator("#firstModel .mb-dl").all()]
     assert boxes[1]["y"] > boxes[0]["y"] + boxes[0]["height"]  # two cards, not one on the other
