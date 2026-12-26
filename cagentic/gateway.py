@@ -3486,7 +3486,8 @@ class Gateway:
         for _provider, mlist in all_provider_models.items():
             models.extend(mlist)
         # Current model shown with provider prefix if cloud.
-        current, default = map(self._as_listed, (self._model_spec, self.default_model))
+        chat = self._open
+        current, default = map(self._as_listed, (chat.spec, self.default_model))
         models = list(dict.fromkeys(models))
         models = [m for m in dict.fromkeys((current, default)) if m and m not in models] + models
         raw_gw_cfg = self.config.get("gateway")
@@ -3501,7 +3502,8 @@ class Gateway:
         if not 1 <= gateway_port <= 65535:
             gateway_port = 8700
         return {
-            "model": current,  # answers in the open chat
+            "model": current,  # answers in the open chat, which another window may be showing
+            "chat": chat.id,
             "default_model": default,  # what new chats begin with
             "models": models,
             "temperature": self.agent.engine.temperature,
@@ -3834,7 +3836,8 @@ class Gateway:
             "openai": sorted(listed.get("openai") or [], key=_newest_first),
             "anthropic": list(listed.get("anthropic") or []),
         }
-        current = self._as_listed(self._model_spec)
+        chat = self._open
+        current = self._as_listed(chat.spec)
         if current and not any(current in group for group in specs.values()):
             # The model in use always has a row, or the menu would show nothing ticked.
             prefix = current.split(":", 1)[0]
@@ -3880,6 +3883,7 @@ class Gateway:
                 groups.append({"id": group_id, "label": label, "models": rows})
         return {
             "active": current,
+            "chat": chat.id,  # whose that is
             "effort": self.agent.state.effort or "",
             "local_available": found.running,
             "local_problem": found.problem,
@@ -5615,7 +5619,7 @@ class Gateway:
         except _Refused:  # deleted meanwhile
             chat = self._open
         settings = self.get_settings()
-        settings.update(model=chat.spec, workspace=str(chat.engine.state.workspace))
+        settings.update(model=chat.spec, chat=chat.id, workspace=str(chat.engine.state.workspace))
         return {
             "version": __import__("cagentic").__version__,
             "user_name": self.agent.state.user_name,
@@ -7515,9 +7519,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._json({"current": cur, "chats": gw.list_chats()})
             return
         if path == "/api/chats/shown":
-            # A window that is being used: what is chosen in it (the model) is for its chat.
-            self._shown_chat(self._body())
-            self._json({"ok": True})
+            # A window that is being used: what is chosen in it (the model) is for its chat, and
+            # another window or a phone may have chosen another one for that meanwhile.
+            chat = self._shown_chat(self._body())
+            self._json({"ok": True, "chat": chat.id, "model": gw._as_listed(chat.spec)})
             return
         if path == "/api/chats/config":
             b = self._body()
@@ -7646,7 +7651,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(result, status=status)
             return
         if path == "/api/model":
-            self._json(gw.set_model(str(self._body().get("model", ""))))
+            data = self._body()
+            self._shown_chat(data)  # the choice is for that one
+            self._json(gw.set_model(str(data.get("model", ""))))
             return
         if path == "/api/projects/create":
             b = self._body()

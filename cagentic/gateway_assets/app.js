@@ -4564,10 +4564,21 @@ function _knownModels(){
   mb.pulls.forEach(p=>specs.add(p.model));
   return [...specs];
 }
+// The known ones under each title, until one of the lists they come from is another one. Every row asked
+// all the others for theirs, three times: with 200 models a letter in the search took a quarter of a second.
+const _titled={from:[],by:new Map()};
+function _sameTitle(me){
+  const from=[state.settings&&state.settings.models,mm.catalog,mb.pulls], key=p=>p.provider+'\n'+p.title;
+  if(!_titled.by.size||from.some((list,i)=>list!==_titled.from[i])){
+    _titled.from=from; _titled.by=new Map();
+    for(const s of _knownModels()){ const k=key(modelParts(s)), got=_titled.by.get(k); if(got) got.push(s); else _titled.by.set(k,[s]); }
+  }
+  return _titled.by.get(key(me))||[];
+}
 function modelTitle(spec){
   if(!spec) return '';
   const me=modelParts(spec), bare=mbKey(spec);
-  const twins=_knownModels().filter(s=>mbKey(s)!==bare&&modelParts(s).title===me.title&&modelParts(s).provider===me.provider);
+  const twins=_sameTitle(me).filter(s=>mbKey(s)!==bare);
   if(!twins.length) return me.title;
   const same=twins.filter(s=>modelParts(s).build===me.build);
   // "qwen3:8b" and a copy of it called "qwen3-8b" are alike in all of that: then it is how they are spelled.
@@ -4591,9 +4602,11 @@ function setModelBadge(){
 // Which model answers is the gateway's to say: an opened chat brings its own along, another window
 // or /model changes it, a deleted one is replaced. Every answer that names it ends here, so the
 // header, the menu and the settings can't each believe something else. *since* is mm.changes from
-// before the request was sent: an answer from before the last change is out of date.
-function adoptModel(spec,since=mm.changes){
-  if(typeof spec!=='string'||mm.switching||since!==mm.changes) return;
+// before the request was sent: an answer from before the last change is out of date. *chat* is whose
+// model it is, for an answer about the chat that is open in the gateway: another window can have
+// opened that one, and its model stood in the header here, over a chat that another one answered.
+function adoptModel(spec,since=mm.changes,chat=state.currentId){
+  if(typeof spec!=='string'||choosing()||since!==mm.changes||chat!==state.currentId) return;
   const other=spec!==state.settings.model;
   if(other){ mm.changes++; state.standIn?.remove(); } // "X answers from here on" stood above another one's answers
   if(spec&&!state.settings.model) setTimeout(sendWaiting,0);
@@ -4607,7 +4620,7 @@ function adoptModel(spec,since=mm.changes){
 function adoptSettings(settings,since){
   const {model=settings.model,effort}=state.settings||{};
   state.settings={...settings,model,effort:since===mm.changes?settings.effort:effort};
-  adoptModel(settings.model,since); paintFree();
+  adoptModel(settings.model,since,settings.chat); paintFree();
 }
 async function boot(){
   setBootReady(false);
@@ -4640,13 +4653,13 @@ async function boot(){
 }
 async function newChat(){
   if(!state.bootReady||state.creatingChat) return;
-  state.creatingChat=true; setBootReady(true);
+  state.creatingChat=true; setBootReady(true); closeModelMenu(); // asked for from inside it, with the keys
   const from=_draftKey;
   try{
     // What is typed from here on is for the new chat.
     switchDraft({});
     const r=await api('/api/chats/new',{}), current=requireCurrent(r); state.chats=r.chats; setCurrent(current); renderSessions();
-    clearViewport(); closeSessions(false,false); input.focus(); setConnectionState('online');
+    clearViewport(); closeSessions(false,false); if(!movedOn()) input.focus(); setConnectionState('online');
     return true;
   }catch(e){
     state.sendInNewChat=false;
@@ -4660,7 +4673,10 @@ async function newChat(){
 }
 // Opening a chat is mostly done to go on with it. On a touch screen that would push the keyboard over
 // the conversation, so there the conversation gets the focus.
-function focusChat(){ if(!_naming) (matchMedia('(hover: hover)').matches?input:$('#mainContent')).focus(); }
+function focusChat(){ if(!_naming&&!movedOn()) (matchMedia('(hover: hover)').matches?input:$('#mainContent')).focus(); }
+// A chat takes a moment to arrive. Whoever is in the model menu or in a window by then stays there: the
+// menu closed under the pointer, and the rest of a word went into the message box.
+function movedOn(){ return modelMenuOpen()||!!_visibleDialog(); }
 let _opening=0, _openingId='';
 async function loadChat(id){
   if(!state.bootReady) return;
@@ -4722,12 +4738,15 @@ async function catchUp(){
 }
 window.addEventListener('focus',()=>setTimeout(catchUp,300));
 // With two windows, what is chosen in this one (a model, a folder) is for the chat it shows.
-window.addEventListener('focus',()=>{ if(state.bootReady&&!state.creatingChat) api('/api/chats/shown',shownChat()).catch(()=>{}); });
+window.addEventListener('focus',()=>{
+  const since=mm.changes;
+  if(state.bootReady&&!state.creatingChat) api('/api/chats/shown',shownChat()).then(r=>adoptModel(r.model,since,r.chat)).catch(()=>{});
+});
 
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,settled:null,wish:'',effort:'',why:'',sees:false};
+const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,chat:'',settled:null,wish:'',effort:'',why:'',sees:false};
 const MM_GROUPS=['local','openai','anthropic'];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -4753,7 +4772,7 @@ async function loadModelCatalog(){
     if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
     c.groups=cloudApart(c.groups); mm.catalog=c; syncAttachNote();
     if(since===mm.changes) state.settings.effort=c.effort||state.settings.effort;
-    adoptModel(c.active,since); setModelBadge(); refreshModelMenu(); stFillModels(); drawFirstModel();
+    adoptModel(c.active,since,c.chat); setModelBadge(); refreshModelMenu(); stFillModels(); drawFirstModel();
     // Another window gave OpenAI's place to somebody else, and who reads a message is in the settings.
     const there=c.groups.find(g=>g.id==='openai'), at=_stNewest;
     if(there&&there.label!==providerName('openai:')) api('/api/settings').then(s=>{ if(at===_stNewest) adoptSettings(s,since); }).catch(()=>{});
@@ -5237,26 +5256,31 @@ function refreshModelMenu(){
 // header shows the choice at once. One made while another is on its way is sent after it, never
 // beside it, so that the last choice is the one that stands.
 async function chooseModel(spec){
-  const under=mm.switching; mm.wish=spec; mm.switching=true; setModelBadge();
+  const under=mm.switching; mm.wish=spec; mm.switching=true; mm.chat=''; setModelBadge();
   if(under) return null;
-  let sent, model, error, later, done; mm.settled=new Promise(r=>{ done=r; });
+  let sent, model, error, later, done, here; mm.settled=new Promise(r=>{ done=r; });
   do{
-    sent=mm.wish; error=null;
+    // Chosen right after a click on another chat, it is for that one.
+    while(state.creatingChat||_openingId) await new Promise(r=>setTimeout(r,30));
+    sent=mm.wish; error=null; here=shownChat(); mm.chat=here.chat;
     // What somebody chooses is also what their new chats begin with.
-    try{ const r=await api('/api/model',{model:sent}); model=state.settings.default_model=r.model; later=!!r.after_reply; setConnectionState('online'); }
+    try{ const r=await api('/api/model',{model:sent,...here}); model=state.settings.default_model=r.model; later=!!r.after_reply; setConnectionState('online'); }
     catch(e){ error=e; if(e.isNetworkError) setConnectionState('offline'); }
   }while(mm.wish!==sent);
-  if(error) try{ model=(await api('/api/settings')).model; }catch(e){}
+  if(error) try{ const s=await api('/api/settings'); if(s.chat===here.chat) model=s.model; }catch(e){}
   mm.switching=false; mm.changes++;
-  adoptModel(model===undefined?state.settings.model:model);
+  adoptModel(model===undefined?state.settings.model:model,mm.changes,here.chat);
   done(!error);
-  return {error,later};
+  return {error,later,left:here.chat!==state.currentId};
 }
+// Is the gateway still taking a choice for the chat on screen? Another chat can be opened meanwhile, and
+// that one had the name of the choice in its header while its own model answered.
+function choosing(){ return mm.switching&&(!mm.chat||mm.chat===state.currentId); }
 // The model the header names: the one just chosen, also while the gateway is still taking the choice.
-function modelNamed(){ return mm.switching?mm.wish:state.settings.model; }
+function modelNamed(){ return choosing()?mm.wish:state.settings.model; }
 // A message sent right after a choice is for the model just chosen, so the gateway learns of that first.
 // False when it can't be had: the one before it may be another company's, and it wasn't asked.
-async function choiceTaken(){ return !mm.switching||mm.settled; }
+async function choiceTaken(){ return !choosing()||mm.settled; }
 // Reading a model from the disk is the longest wait there is, and it only began when a message was
 // sent. It begins with the first words typed now, so much of it is over by then. Once per model and
 // message: someone who cancels or unloads it while writing doesn't get it back at the next key.
@@ -5273,7 +5297,7 @@ function warmModel(){
 // Null when another choice came after this one, else {error} with what went wrong, if anything did.
 async function takeModel(m){
   const before=state.settings.model; let later=false;
-  if(m!==before||mm.switching){ const r=await chooseModel(m); if(!r||r.error) return r; later=r.later; }
+  if(m!==before||mm.switching){ const r=await chooseModel(m); if(!r||r.error||r.left) return r; later=r.later; }
   // Two models at once would fight over the memory in the middle of a reply. A message that still waits
   // for its model gets this one, and the gateway loads it.
   if(state.busy){ if(later) toast(modelTitle(state.settings.model)+' will answer your next message'); return {}; }
@@ -5289,7 +5313,7 @@ async function switchModel(m){
   closeModelMenu(); input.focus();
   const r=await takeModel(m);
   if(r&&r.error) toast(r.error.message||'Couldn’t switch the model. Try again.',true);
-  else if(r&&then) then();
+  else if(r&&!r.left&&then) then();
 }
 // As with a model, the last of several quick choices is the one that stands, and a list that was asked
 // for before it doesn't put the old one back (the menu asks for one each time it opens).
