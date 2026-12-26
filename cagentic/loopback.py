@@ -73,6 +73,10 @@ def create_connection(
             connection = _create_connection((at, port), patience, *args, **kwargs)
         except OSError:
             continue
+        # The half second is for connecting. Left on the socket it was all the time there was to send
+        # the request too, and copying a big model to an Ollama that had to wait for its disk broke off.
+        settled = timeout is None or isinstance(timeout, (int, float))
+        connection.settimeout(timeout if settled else socket.getdefaulttimeout())
         _answers_at[port] = at
         return connection
     raise ConnectionRefusedError(errno.ECONNREFUSED, f"nothing listens at {host}:{port}")
