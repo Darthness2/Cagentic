@@ -33,14 +33,16 @@ END:VCALENDAR
 
 
 class FakeResponse:
-    def __init__(self, text="", status=200):
-        self.text = text
+    def __init__(self, text="", status=200, **headers):
         self.content = text.encode()
-        self.status = status
+        self.status_code = status
+        self.headers = {name.replace("_", "-"): value for name, value in headers.items()}
 
-    def raise_for_status(self):
-        if self.status >= 400:
-            raise RuntimeError(f"HTTP {self.status}")
+    def iter_content(self, size):
+        yield self.content
+
+    def close(self):
+        pass
 
 
 class FakeSession:
@@ -77,8 +79,9 @@ def test_ical_parse_export_and_feed_sync(tmp_path, monkeypatch):
     connection = integrations.create_connection(
         "Work", "ical", "webcal://example.com/private/calendar.ics"
     )
-    assert "private/calendar.ics" in connection["endpoint"]
-    assert "url" not in connection
+    # Whoever has the private address reads the whole calendar: only the host is shown.
+    assert connection["endpoint"] == "example.com"
+    assert "private" not in str(connection)
 
     result = integrations.sync_connection(connection["id"], session=FakeSession())
     assert result["ok"] is True

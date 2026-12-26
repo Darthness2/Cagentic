@@ -4760,10 +4760,11 @@ class Gateway:
         store = scrub(_storage.export_all(exclude=self._EXPORT_SKIP))
         for calendar in store.get(_integrations._NS, []):
             # A calendar's private address is its password: whoever has it can read everything.
-            # The note about a failed update quotes the whole address.
+            # The note an older version made about a failed update quotes the whole address.
             if isinstance(calendar, dict) and calendar.get("url"):
-                calendar["url"] = urlparse(str(calendar["url"])).hostname or ""
-                calendar.pop("last_error", None)
+                calendar["url"] = _integrations.host_of(calendar)
+                for inner in ("last_error", "home", "push_to", "tags", "sent", "etag"):
+                    calendar.pop(inner, None)
         return {
             "app": "Cagentic",
             "kind": "everything",

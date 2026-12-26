@@ -212,6 +212,25 @@ def edit(
 
 
 @_survives_damage
+def edit_all(
+    namespace: str,
+    change: Callable[[dict[str, str]], tuple[Iterable[tuple[str, str, float]], Iterable[str]]],
+) -> None:
+    """`edit` for everything in a namespace: *change* gets each stored text by its key, and returns
+    the rows to write and the keys to delete."""
+    with _LOCK, _connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        rows = db.execute(
+            "SELECT key, payload FROM objects WHERE namespace=?", (namespace,)
+        ).fetchall()
+        written, gone = change({str(key): str(payload) for key, payload in rows})
+        db.executemany(_UPSERT, [(namespace, *row) for row in written])
+        db.executemany(
+            "DELETE FROM objects WHERE namespace=? AND key=?", [(namespace, key) for key in gone]
+        )
+
+
+@_survives_damage
 def text(namespace: str, key: str) -> str | None:
     """One record exactly as it is stored."""
     with _LOCK, _connect() as db:
