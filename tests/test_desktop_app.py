@@ -1635,14 +1635,14 @@ def test_the_self_test_passes_from_source(monkeypatch, capsys):
 
 def test_the_self_test_misses_what_nobody_would_notice_at_first(tmp_path, monkeypatch):
     """A build without the certificates starts, chats with Ollama, and can't open one web page."""
-    import requests
+    import certifi
 
     from cagentic import gateway, updater
 
     assert desktop._left_out() == []
     monkeypatch.setitem(sys.modules, "cagentic.documents", None)
     monkeypatch.setitem(sys.modules, "pypdf", None)
-    monkeypatch.setattr(requests.certs, "where", lambda: str(tmp_path / "cacert.pem"))
+    monkeypatch.setattr(certifi, "where", lambda: str(tmp_path / "cacert.pem"))
     monkeypatch.setattr(updater, "public_key", lambda: None)
     monkeypatch.setattr(gateway, "_FONTS", {})
     said = "\n".join(desktop._left_out())
