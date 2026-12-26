@@ -562,6 +562,9 @@ def _ending(
         "endingText",
         "isBig",
         "memOthers",
+        "providerOf",
+        "providerName",
+        "BILLING",
         "waysOut",
         before=setup,
     )
@@ -655,6 +658,13 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
     ]
     # One made for 2,048 tokens can't be given more, and in a new chat it may be too much as well.
     assert _ending(full_chat, longer=False)[1:] == ["Ask in a new chat", "Try another model"]
+    # "Add some on their website", and where that is was left to find out.
+    unpaid, _again = openai_client.explain_refusal("OpenAI", 429, "insufficient_quota", "gpt-9")
+    assert _ending(RuntimeError(unpaid), model="openai:gpt-9")[1:] == [
+        "Add credit",
+        "Try again",
+        "Try another model",
+    ]
     assert _ending(engine.STOPPED) == ["This reply was stopped.", "Try again"]
 
 

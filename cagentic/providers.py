@@ -768,7 +768,7 @@ def _no_credit(service: str, models: tuple[str, ...] = ()) -> Cloud:
 
 
 def _is_unpaid(status: int, body: str) -> bool:
-    return status in (400, 402, 429) and bool(re.search(r"quota|credit|billing", body))
+    return status == 402 or status in (400, 429) and bool(re.search("quota|credit|billing", body))
 
 
 def _wrong_address(service: str) -> tuple[str, str]:

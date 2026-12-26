@@ -436,6 +436,9 @@ def test_what_a_message_found_out_about_the_key_is_what_settings_says(gw, cloud)
     assert gw.check_provider("openai")["providers"]["openai"]["status"] == "no_credit"
     assert gw.check_provider("openai")["providers"]["openai"]["models"] == 1
     assert reply(200) == "works"
+    # DeepSeek's words for it, "Payment Required" by its number.
+    assert reply(402, '{"error": {"message": "Insufficient Balance"}}') == "no_credit"
+    assert reply(200) == "works"
 
 
 def test_a_service_of_its_own_gets_its_own_key_and_no_other(gw, cloud) -> None:

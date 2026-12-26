@@ -2824,6 +2824,7 @@ function waysOut({how,code,text},note){
   if(code==='too_long') return [['Ask in a new chat',()=>askInNewChat(note)],says('context length')&&_ctxUsage?.adjustable?tune('Raise the context length','num_ctx'):other];
   if(says('Turn thinking off')) return [tune('Change it in Tuning','think'),again,other];
   if(says('"Give up after"')) return [again,other,tune('Wait longer','read_timeout')];
+  if(says('has no credit left')&&BILLING[providerName(spec)]) return [['Add credit',()=>openSite(BILLING[providerName(spec)])],again,other];
   if(says('refused the API key')) return [setup('Change the key','#stProviders'),other];
   if(/address in Settings > Models/.test(text)) return [again,setup('Change the address',modelParts(spec).provider==='openai'?'#setOpenaiBase':'#setOllamaHost')];
   return [again,other];
@@ -4556,6 +4557,8 @@ function modelState(spec){
 // and "Your messages are sent to OpenAI" was said of an LM Studio on the same desk. "" for Ollama's.
 function providerOf(spec){ return ((state.settings&&state.settings.providers)||{})[modelParts(spec).provider]||{}; }
 function providerName(spec){ return providerOf(spec).name||{openai:'OpenAI',anthropic:'Anthropic'}[modelParts(spec).provider]||''; }
+// Where their accounts are topped up. A service in OpenAI's place has a page that nobody here knows.
+const BILLING={OpenAI:'https://platform.openai.com/settings/organization/billing/overview',Anthropic:'https://platform.claude.com/spending/billing'};
 function atHome(spec){ return modelParts(spec).provider==='openai'&&!!providerOf(spec).at_home; }
 function describeModel(spec){
   const st=modelState(spec), name=modelTitle(spec), secs=st.since?Math.floor((Date.now()-st.since)/1000):0;
@@ -4761,7 +4764,8 @@ document.addEventListener('click',e=>{
   else if(at('address')){ closeModelMenu(); closeModels(); openSettings('models',{focus:'#setOllamaHost'}); }
 },true);
 // A click on a link, which the desktop window opens in the browser.
-function getOllama(){ Object.assign(document.createElement('a'),{href:'https://ollama.com/download',target:'_blank',rel:'noopener noreferrer'}).click(); }
+function openSite(url){ Object.assign(document.createElement('a'),{href:url,target:'_blank',rel:'noopener noreferrer'}).click(); }
+function getOllama(){ openSite('https://ollama.com/download'); }
 async function memPoll(){
   clearTimeout(mem.timer); const seq=++mem.seq;
   try{ const r=await apiNewest('loaded','/api/models/loaded',mem.patience); if(seq===mem.seq){ memFound(); memApply(r); } }
@@ -6127,7 +6131,9 @@ function stRenderProviders(){
       if(wrong.previousElementSibling!==at.closest('.st-inline')) at.closest('.st-inline').after(wrong,again.parentElement); // under the box it is about
       if(wrong.textContent!==says) wrong.textContent=says;
       // Asking again says nothing new about credit: only an answered message does.
-      again.parentElement.hidden=!saved||!says||/^(works|no_credit)$/.test(p.status);
+      const topUp=p.status==='no_credit'&&BILLING[p.name];
+      again.textContent=topUp?'Add credit':'Check again';
+      again.parentElement.hidden=!saved||!says||p.status==='works'||p.status==='no_credit'&&!topUp;
       [key,base].forEach(box=>{ if(box) says&&box===at&&p.problem_field?box.setAttribute('aria-invalid','true'):box.removeAttribute('aria-invalid'); });
       key.placeholder=p.from_env?'Set by an environment variable':p.has_key?'Enter a new key to replace it':saved?'None needed so far':name==='openai'?'sk-...':'sk-ant-...';
       key.disabled=!!p.from_env;
@@ -6409,7 +6415,11 @@ $('#stProviders').addEventListener('click',async e=>{
   const card=btn.closest('.st-provider'), provider=card.dataset.provider, act=btn.dataset.act;
   const key=card.querySelector('input[type="password"]'), base=provider==='openai'?$('#setOpenaiBase'):null;
   const now=()=>(state.settings.providers||{})[provider]||{};
-  if(act==='check'){ stCheckProvider(provider); return; }
+  if(act==='check'){
+    const p=((state.settings||{}).providers||{})[provider]||{};
+    if(p.status==='no_credit'&&BILLING[p.name]) openSite(BILLING[p.name]); else stCheckProvider(provider);
+    return;
+  }
   let patch=null;
   if(act==='save-host') patch={ollama_host:$('#setOllamaHost').value.trim()};
   else if(act==='save-base') patch={openai_base_url:base.value.trim()};
