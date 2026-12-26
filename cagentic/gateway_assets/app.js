@@ -6349,7 +6349,7 @@ function sendsMessage(e){
 input.addEventListener('keydown', e=>{ if(sendsMessage(e)){ e.preventDefault(); if(!approveByKey(e)&&!e.repeat) submit(); } });
 // Up in an empty composer edits your last message, as in the other chat apps.
 input.addEventListener('keydown',e=>{
-  if(e.key!=='ArrowUp'||input.value||state.busy||e.isComposing) return;
+  if(e.key!=='ArrowUp'||input.value||state.busy||e.shiftKey||e.ctrlKey||e.altKey||e.metaKey) return;
   const rows=getThread().querySelectorAll('.msg-row.user'), last=rows[rows.length-1];
   const edit=last&&last.querySelector('[data-act="edit"]');
   if(edit){ e.preventDefault(); edit.click(); }
@@ -6458,7 +6458,9 @@ function scrollsChat(e){
   if(own||long||e.altKey||e.shiftKey) return false;
   const page=log.clientHeight*.9;
   if(!e.ctrlKey&&!e.metaKey&&(e.key==='PageUp'||e.key==='PageDown')){ log.scrollBy({top:e.key==='PageUp'?-page:page}); return true; }
-  if((e.ctrlKey||e.metaKey)&&!input.value&&(e.key==='Home'||e.key==='End')){ if(e.key==='End') scrollDown(true); else log.scrollTo({top:0}); return true; }
+  // A small Mac has no Home and End, and goes there with Cmd and an arrow.
+  const cmd=IS_MAC&&e.metaKey, top=e.key==='Home'||cmd&&e.key==='ArrowUp', end=e.key==='End'||cmd&&e.key==='ArrowDown';
+  if((e.ctrlKey||e.metaKey)&&!input.value&&(top||end)){ if(end) scrollDown(true); else log.scrollTo({top:0}); return true; }
   return false;
 }
 document.addEventListener('keydown',e=>{

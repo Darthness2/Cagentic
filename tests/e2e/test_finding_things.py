@@ -261,6 +261,17 @@ def test_the_shortcuts_work_with_every_keyboard_and_leave_a_macs_own_alone(windo
     expect(sidebar).not_to_have_attribute("inert", "")
     page.keyboard.press("Meta+b")
     expect(sidebar).to_have_attribute("inert", "")
+    # To the beginning and the end of a chat, where a keyboard has no Home and no End.
+    page.fill("#input", LONG)
+    page.keyboard.press("Enter")
+    expect(page.locator(".msg-row.assistant")).to_contain_text("needle is here")
+    page.wait_for_timeout(300)
+    page.keyboard.press("Meta+ArrowUp")
+    page.wait_for_timeout(300)
+    assert page.evaluate("log.scrollTop") == 0 and not page.query_selector(".edit-area")
+    page.keyboard.press("Meta+ArrowDown")
+    page.wait_for_timeout(600)
+    assert page.evaluate("log.scrollHeight - log.clientHeight - log.scrollTop") < 40
     page.keyboard.press("Meta+k")
     expect(search).to_be_focused()
 
