@@ -21,6 +21,9 @@ from .tools import ToolContext, was_cut
 
 class Agent:
     answer_apart = False  # the answer is wanted by itself, not among what is drawn
+    # Called wherever a chat can be stored in the middle of a turn: once the message is in it, and
+    # at each step, when every tool call has its result.
+    on_step: Optional[Callable[["Agent"], None]] = None
 
     def __init__(
         self,
@@ -166,6 +169,10 @@ class Agent:
                 elif msg.kind in ("context", "done"):
                     bar.on_done(self.engine.context_usage()["used"])
                 render_event(msg, rs)
+                # A message that a hook refused has no id: it isn't in the chat.
+                asked = msg.kind == "user" and "id" in msg.data
+                if self.on_step and (asked or msg.kind == "context"):
+                    self.on_step(self)
                 if msg.kind == "tool_call":
                     self._say_unconfined(msg.data.get("name", ""), rs)
                 # POSIX Ctrl-C reaches the reader thread as \x03 rather than a

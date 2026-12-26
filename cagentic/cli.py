@@ -900,6 +900,10 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
                 "ok": not content.startswith("ERROR"),
             }
             render_event(Message("tool_result", result), shown)
+    last = convo[-1]
+    if last.get("role") == "tool" or is_turn_start(last):
+        # The window was closed, or the program killed, while it was answered.
+        ui.warn("This was not answered to the end. /retry asks it again.")
     ui.hr()
 
 
@@ -1049,6 +1053,16 @@ def repl(
             logger.warning("could not save the chat after a turn", exc_info=True)
             ui.warn(f"this chat can't be saved right now, so closing this window loses it: {exc}")
 
+    def _on_step(a):
+        """Store the chat while it is being answered, as the app does. Windows ends a program at once
+        when its window is closed, and with it went the question and all the work so far."""
+        try:
+            if not a.state.dry_run and sessions.newer(session) is None:
+                _autosave(session, a)
+        except Exception:  # told at the end of the turn, if it still can't be done by then
+            logger.warning("could not save the chat during a turn", exc_info=True)
+
+    agent.on_step = _on_step
     agent.on_turn_complete = _on_turn
     agent.engine.session_id = session["id"]
 

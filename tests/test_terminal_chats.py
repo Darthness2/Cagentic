@@ -290,3 +290,32 @@ def test_a_chat_that_cannot_be_saved_is_said(folders, monkeypatch, capsys):
     monkeypatch.setattr(cli.sessions, "save", full)
     _talk(_agent(folders[0]), monkeypatch, "hello")
     assert "can't be saved right now" in " ".join(capsys.readouterr().out.split())
+
+
+def test_a_window_closed_in_the_middle_of_an_answer_loses_nothing(folders, monkeypatch, capsys):
+    """Windows ends the program at once then. The question was stored only with its answer."""
+    one, _two = folders
+    (one / "a.txt").write_text("hello", encoding="utf-8")
+    stored: list[list[dict]] = []  # the chat as it is on the disk whenever the model is asked
+
+    class Working(_Client):
+        def chat_stream_assembled(self, *_args, **_kwargs):
+            stored.append(sessions.load(sessions.list_all()[0]["id"])["messages"])
+            if len(stored) > 1:
+                yield from super().chat_stream_assembled()
+                return
+            call = {"id": "1", "function": {"name": "read_file", "arguments": {"path": "a.txt"}}}
+            yield "done", {"message": {"role": "assistant", "content": "", "tool_calls": [call]}}
+
+    _talk(Agent(Working(), "test-model", one, config={}), monkeypatch, "what is in a.txt?")
+    assert [[m["role"] for m in chat] for chat in stored] == [
+        ["user"],
+        ["user", "assistant", "tool"],
+    ]
+
+    for chat in stored:
+        capsys.readouterr()
+        cli._replay_conversation(chat)
+        assert "/retry asks it again" in capsys.readouterr().out
+    cli._replay_conversation(sessions.load(sessions.list_all()[0]["id"])["messages"])
+    assert "/retry" not in capsys.readouterr().out
