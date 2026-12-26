@@ -27,8 +27,8 @@ PORT = 18983
 class Storyteller:
     """Writes the first half of an answer, and the second once the test lets it (`go`).
 
-    A message with "write" in it asks for a file first, one with "ask" for a colour, and one with
-    "run" for a command that takes a while."""
+    A message with "write" in it asks for a file first, one with "ask" for a colour, one with "run"
+    for a command that takes a while, and one with "plan" for a yes to a plan."""
 
     host = "http://127.0.0.1:1"
 
@@ -70,6 +70,8 @@ class Storyteller:
             calls = [{"name": "ask_user_question", "arguments": {"question": "Which colour?"}}]
         elif messages[-1]["role"] != "tool" and "run" in said:
             calls = [{"name": "run_bash", "arguments": {"command": "sleep 3"}}]
+        elif messages[-1]["role"] != "tool" and "plan" in said:
+            calls = [{"name": "exit_plan_mode", "arguments": {"plan": "1. Pack\n2. Drive"}}]
         else:
             yield "thinking", "Let me see."
             text = f"First of {said}. "
@@ -222,6 +224,19 @@ def test_a_question_waits_for_the_next_window(model, window):
     page.wait_for_selector(".perm-box.decided:has-text('Blue')")
     model.go("ask me")
     until(lambda: reply(page), "First of ask me. And the rest.")
+
+
+def test_the_plan_that_was_agreed_on_is_still_there_after_a_reload(app, model, window):
+    app.engine.state.update(plan_mode=True)
+    page = window()
+    send(page, "plan the move")
+    page.click(".perm-box .yes")
+    until(lambda: reply(page), "First of plan the move.")
+    page.reload()
+    until(lambda: reply(page), "First of plan the move.")
+    assert page.locator(".plan-kept li").all_inner_texts() == ["Pack", "Drive"]
+    assert page.inner_text(".plan-kept-head span") == "Approved"
+    assert page.locator(".perm-box").count() == 0
 
 
 def test_the_time_a_step_takes_begins_with_the_answer(app, window):

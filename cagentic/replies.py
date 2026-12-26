@@ -111,8 +111,8 @@ def _told(events: list[tuple[float, str, str]], first: int, answers: dict[str, s
         if kind in ("permission", "question"):
             asked = json.loads(text)
             if asked.get("id") in answers:
-                if kind == "permission":
-                    continue  # its card goes when the tool is done, so there is nothing to show
+                if kind == "permission" and not asked.get("plan"):
+                    continue  # its step says how it went; only a plan stays to be read
                 text = json.dumps({**asked, "answer": answers[asked["id"]]})
         elif at < len(events) and events[at][1] == kind and _is_piece(kind, text):
             data = json.loads(text)
