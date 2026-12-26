@@ -78,6 +78,8 @@ class Reply:
         """An approval or a question isn't waiting any more. Every page that shows it has to hear
         that, and one that comes later must not ask for it again."""
         with self._news:
+            if prompt in self._answers:
+                return  # by whoever answered, and now by the turn that waited for it
             self._answers[prompt] = answer
         self("answered", {"id": prompt, "answer": answer})
 

@@ -74,6 +74,10 @@ def info_plist(ver: str) -> dict:
         # without ever asking the person.
         "NSMicrophoneUsageDescription": "Cagentic listens when you use voice input in chat.",
         "NSSpeechRecognitionUsageDescription": "Cagentic turns your voice input into text.",
+        # "Put milk on my shopping list" is a command that talks to Reminders. Without this macOS
+        # refuses it to everything the app starts (-1743), and asks nobody.
+        "NSAppleEventsUsageDescription": "Cagentic uses other apps when you ask it to, like "
+        "adding something to your reminders.",
         # The chat links out to the web; nothing here is served over plain HTTP but the app's
         # own gateway on 127.0.0.1, which App Transport Security already exempts.
         "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},

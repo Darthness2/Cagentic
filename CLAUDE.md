@@ -161,7 +161,8 @@ Thoughts that go round (`reasoning.in_circles`: one passage, letter by letter, a
 the request, and the rest of that turn goes without. An answer is never judged that way.
 A reply that was stopped, failed or cut off keeps what was written and says so in `ending`
 (`{how, text, code?}`, the codes are `ollama_client.ERROR_CODES`) on its last message, so it looks
-the same live and when the chat is opened again. Every user message has an `_id`: edits,
+the same live and when the chat is opened again. One in which the app was killed has none, and
+`gateway._left_off` tells it by that. Every user message has an `_id`: edits,
 regenerations and a queue name the message by it, never by a position. What an edit or a regenerate
 takes out of the chat stays with the message that took its place (`versions.py`, the "2/3" with two
 arrows), so nothing that rewrites a chat may drop `_versions`.
@@ -236,7 +237,8 @@ system depends on:
   `tool_labels.GROUP_LABELS`.
 
 The tools stand on leaves that hold what went wrong before: `text_files.py` (a file keeps its
-encoding, byte order mark and line ends), `documents.py` (Office and PDF), `search.py` (glob and
+encoding, byte order mark and line ends), `documents.py` (Office and PDF, with `aes.py` for a PDF
+that anybody may open and nobody may change), `search.py` (glob and
 grep, the same with and without ripgrep), `processes.py`, `web.py` and `web_text.py` (a page as the
 article a person reads; every hop checked, every wait with an end).
 
@@ -256,9 +258,11 @@ has the same duty: a view must never hold a call without its result.
 rebuilding the client, in *both* directions — cloud→local included.
 
 Models without native tool calls raise `ToolsUnsupportedError`; the engine falls
-back to a **text tool protocol** (`<tool>{…}</tool>`, fenced JSON, DeepSeek's
-`<|tool▁call▁begin|>` — see the extractors at the top of `engine.py`) and
-persists the fact per-model in config.
+back to a **text tool protocol** (`<tool>{…}</tool>` or fenced JSON) and
+persists the fact per-model in config. `written_calls.py` also knows how each
+family of models writes a call by itself (`<function=…>`, `[TOOL_CALLS]`, …):
+Ollama often passes those on as text for a file from Hugging Face. A new way goes
+there, into `CALL_RX` and `BLOCKS` (what stays off the screen) together.
 
 ### Context, tokens, effort
 
@@ -425,7 +429,9 @@ Stop can end it. `hang_up.py` is how another thread ends a request: `requests` c
 interrupted, and Ollama drops a load only when the connection goes. A turn runs under one
 `hang_up.Call`, so Stop reaches whatever it is doing: a request, a load, a command, a page. What
 nobody is waiting for never pushes a model out and gives way to a message (`Gateway._go_first`):
-routines and helpers are `hang_up.Errand`s (`Gateway._errand`), and a learning pass just ends. Every
+routines and helpers are `hang_up.Errand`s (`Gateway._errand`), and a learning pass just ends. So does
+`read_ahead.py`: while somebody types, a model in memory reads what their message will come with, so
+`QueryEngine.next_request()` has to stay the same as what a turn sends. Every
 request to this computer goes through `loopback.py`: no proxy, and no two seconds per request on
 Windows for `localhost`.
 

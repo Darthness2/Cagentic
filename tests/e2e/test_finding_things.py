@@ -230,6 +230,83 @@ def test_without_a_chat_the_same_keys_search_everything(window) -> None:
     expect(page.locator("#paletteInput")).to_be_focused()
 
 
+def test_the_shortcuts_work_with_every_keyboard_and_leave_a_macs_own_alone(window) -> None:
+    """A Russian keyboard sends "л" for Ctrl+K, and none of the shortcuts did anything. On a Mac
+    Ctrl+K, Ctrl+F and Ctrl+B edit the line being written, and Cmd+M is for the window."""
+    page = window()
+    press = """([key, code, more]) => document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
+      {key, code, bubbles: true, cancelable: true, ...more}))"""
+    search, sidebar = page.locator("#paletteInput"), page.locator("#sessionsPanel")
+    page.evaluate(press, ["л", "KeyK", {"ctrlKey": True}])
+    expect(search).to_be_focused()
+    page.evaluate(press, ["λ", "KeyK", {"ctrlKey": True}])
+    expect(search).to_be_hidden()
+    page.evaluate(press, ["б", "Comma", {"ctrlKey": True}])
+    expect(page.locator("#settingsModal")).to_be_visible()
+    page.keyboard.press("Escape")
+    # What AltGr writes on such a keyboard is a letter, not a shortcut.
+    page.evaluate(press, ["−", "KeyK", {"ctrlKey": True, "altKey": True}])
+    expect(search).to_be_hidden()
+
+    page.context.add_init_script(
+        "Object.defineProperty(navigator, 'platform', {get: () => 'MacIntel'})"
+    )
+    page.reload()
+    expect(page.locator("#micBtn")).to_have_attribute("title", "Voice input (⌃ M)")
+    page.fill("#input", "a line")
+    for key in ("k", "f", "b"):
+        page.keyboard.press(f"Control+{key}")
+        expect(page.locator("#input")).to_be_focused()
+    assert page.evaluate(press, ["m", "KeyM", {"metaKey": True}]), "Cmd+M was taken from the window"
+    expect(sidebar).not_to_have_attribute("inert", "")
+    page.keyboard.press("Meta+b")
+    expect(sidebar).to_have_attribute("inert", "")
+    # To the beginning and the end of a chat, where a keyboard has no Home and no End.
+    page.fill("#input", LONG)
+    page.keyboard.press("Enter")
+    expect(page.locator(".msg-row.assistant")).to_contain_text("needle is here")
+    page.wait_for_timeout(300)
+    page.keyboard.press("Meta+ArrowUp")
+    page.wait_for_timeout(300)
+    assert page.evaluate("log.scrollTop") == 0 and not page.query_selector(".edit-area")
+    page.keyboard.press("Meta+ArrowDown")
+    page.wait_for_timeout(600)
+    assert page.evaluate("log.scrollHeight - log.clientHeight - log.scrollTop") < 40
+    page.keyboard.press("Meta+k")
+    expect(search).to_be_focused()
+
+
+@pytest.mark.parametrize("how", ["isComposing: true", "keyCode: 229"])  # the second is Safari
+def test_the_keys_that_put_a_word_together_do_nothing_else(window, how) -> None:
+    """In Japanese, Enter takes the word on offer and the arrows go through the others. It opened
+    the first result, and in the Mac app it sent half a message."""
+    page = window()
+
+    def press(where: str, key: str) -> None:
+        page.evaluate(
+            "([where, key]) => document.querySelector(where).dispatchEvent(new KeyboardEvent("
+            "'keydown', {key, bubbles: true, cancelable: true, %s}))" % how,
+            [where, key],
+        )
+
+    page.keyboard.press("Control+k")
+    page.fill("#paletteInput", "settings")
+    first = page.locator(".pal-item.active").inner_text()
+    press("#paletteInput", "ArrowDown")
+    assert page.locator(".pal-item.active").inner_text() == first
+    press("#paletteInput", "Enter")
+    press("#paletteInput", "Escape")
+    page.wait_for_timeout(200)
+    expect(page.locator("#paletteInput")).to_be_visible()
+    page.keyboard.press("Escape")
+    page.fill("#input", "にほん")
+    press("#input", "Enter")
+    page.wait_for_timeout(200)
+    assert page.input_value("#input") == "にほん" and page.locator(".msg-row").count() == 0
+    page.press("#input", "Enter")
+    expect(page.locator(".msg-row.user")).to_have_count(1)
+
+
 # -- the search over everything --------------------------------------------------------------------
 def look_for(page, words: str) -> dict[str, list[str]]:
     """What the search has once the messages are searched too, group by group in their order."""

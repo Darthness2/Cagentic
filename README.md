@@ -17,7 +17,7 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
   reaches a hosted one over Streamable HTTP (JSON or SSE, session id carried for
   you). The protocol revision is negotiated, falling back for older servers.
 - **Controls your browser** — a companion Chrome extension lets Cagentic read pages, open tabs, click links, and fill forms in your actual browser.
-- **Desktop app, and the gateway** — the full assistant in its own window, with tool approvals shown right in the conversation. While it runs (window open or in the tray) it is also the gateway the Chrome extension's side panel and paired phones connect to.
+- **Desktop app, and the gateway** — the full assistant in its own window, with tool approvals shown right in the conversation. While it runs (window open or in the tray) it is also the gateway that the Chrome extension's side panel connects to.
 - **Charts and cards in the answer** — bar, line and pie charts, tables, key numbers, progress bars and the weather are drawn in the reply, where they belong, instead of as an ASCII table.
 - **Personal OS data** — goals, calendar events, deadlines, a unified inbox and scheduled AI routines are stored locally and available to the assistant as tools (the `life` group). Ask for them in chat; there is no separate dashboard to keep in sync.
 - **Conversations persist** — sessions auto-save to `~/.config/cagentic/sessions/`. `/resume` to come back to one.
@@ -45,7 +45,7 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
   entirely) or declare an MCP server (which is a command Cagentic spawns). Both are
   honoured only from the gitignored `settings.local.json`. Denies work from either.
 - **Multi-provider** — use Ollama locally, or connect OpenAI and Anthropic for cloud models when you need more power.
-- **LAN access & phone pairing** — `/token` (in the terminal or the app) turns on LAN mode with your consent and shows a pairing code; the desktop app has to be running, since it is the gateway. LAN exposure is off by default and the token is required on every request.
+- **Only on this computer** — the app answers this computer alone. Pairing a phone over Wi-Fi is paused until those connections are encrypted; it comes back with the phone app.
 
 ## Requirements
 
@@ -151,7 +151,7 @@ when it opens and every six hours; when there is one, a card in the window says
 downloads the installer (on a Mac, the new app), checks it, installs it and
 reopens Cagentic. A Mac app can only replace itself from the Applications folder
 of an account that can write there; otherwise the card links to the download. **Remind me later** puts it
-off for three days; Settings → Updates and the tray menu both have **Check for updates**. The installer isn't
+off for three days; **Settings > About** and the tray menu both have **Check for updates**. The installer isn't
 code-signed, so each release is signed with the project's own key instead, and the app runs nothing that
 doesn't carry that signature. Releasing is in
 [`packaging/release/README.md`](packaging/release/README.md).
@@ -226,7 +226,7 @@ When you launch Cagentic, overdue reminders are surfaced in the greeting so they
 
 ## Configuring MCP servers
 
-[Model Context Protocol](https://modelcontextprotocol.io/) servers let Cagentic talk to outside services. A server's own page usually shows a block that starts with `"mcpServers"`, for Claude Desktop, Cursor or VS Code. Paste it into **Settings > Tools > MCP servers** in the app, with your own key in it. Settings also shows how each server is doing, and has its switch.
+[Model Context Protocol](https://modelcontextprotocol.io/) servers let Cagentic talk to outside services. A server's own page usually shows a block that starts with `"mcpServers"`, for Claude Desktop, Cursor or VS Code. Paste it into **Settings > Tools > MCP servers** in the app, with your own key in it. The command that many pages show instead, such as `claude mcp add …` or `npx …`, works there too. Settings also shows how each server is doing, and has its switch.
 
 Or put the block into `~/.config/cagentic/config.json` as it is (on Windows: `%USERPROFILE%\.config\cagentic\config.json`). It counts at once, without a restart:
 
@@ -285,7 +285,7 @@ A server starts when it is first needed. With `npx` or `uvx` in front, the first
 | `/mcp` | the MCP servers and how each one is doing |
 | `/mcp <server>` | start that server and list its tools |
 | `/browser` | Chrome extension status + setup steps |
-| `/token` | pair a phone with the desktop app (`/token off` to cancel) |
+| `/token` | pair a phone with the desktop app (paused for now, see [below](#the-gateway--the-desktop-app)) |
 
 ### Conversation
 | | |
@@ -394,15 +394,14 @@ config (default `8700`), loopback only unless LAN mode is on. If that port is
 busy it tries the next 20, then any free one; set `gateway.auto_port` to `false`
 to fail instead.
 
-Type `/help` in its composer for its focused command list. Chat saving is
-automatic, and the message **resend**, **edit**, and **delete** controls
-replace `/save` and `/undo`; `/retry` regenerates the latest reply.
+Type `/help` in its message box for its short list of commands. Chats are saved by
+themselves. **Edit and resend** under a message and **Regenerate** (or `/retry`) under a
+reply keep what was there before: two arrows lead back to it.
 
-**Pairing a phone:** run `/token` in the terminal or in the app. It asks before
-turning on LAN mode, pins a token so pairings survive restarts, and shows a
-six-digit code that works once, for two minutes. The phone finds the computer
-over mDNS. If `/token` just switched LAN mode on, quit the app from the tray and
-open it again first.
+**Pairing a phone** is paused: connections over Wi-Fi aren't encrypted yet, so anyone
+on the same network could read the key. It comes back, encrypted, with the phone app.
+Whoever sets `gateway.lan` to `true` in `config.json` anyway gets it as it was: `/token`
+shows a six-digit code that works once, for two minutes.
 
 ### Automation
 
@@ -586,8 +585,8 @@ cagentic --login openai
 cagentic --login anthropic
 
 # Switch to a cloud model
-cagentic -m openai:gpt-4o
-cagentic -m anthropic:claude-sonnet-4-20250514
+cagentic -m openai:gpt-6.2-sol
+cagentic -m anthropic:claude-sonnet-5-6
 
 # Remove a saved key
 cagentic --logout openai
@@ -614,6 +613,7 @@ Something leaves your computer only in these cases:
 | The assistant searches the web | The search words | DuckDuckGo (Bing as a fallback) |
 | The assistant opens a page, or you load an image in a reply | An ordinary request for that address | That site |
 | You browse or download models | Your search words; the download itself | Hugging Face, Ollama |
+| You dictate a message, or pick a voice marked as online | What you say; the text it reads out | The speech service of your browser or system |
 | The desktop app checks for updates (on start and every 6 hours) | A request for the release list, no identifiers | GitHub |
 | You connect a calendar, email account, GitHub or an MCP server | What that connection needs | The service you connected |
 

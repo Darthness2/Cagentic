@@ -96,7 +96,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
         [
             ("/mcp", "[server]", "MCP servers, or one server's tools"),
             ("/browser", "", "Chrome extension status + setup"),
-            ("/token", "[off]", "pair a phone with the desktop app"),
+            ("/token", "[off]", "pair a phone with the desktop app (paused for now)"),
             ("/login", "<service>", "save a key using a hidden prompt"),
             ("/logout", "<service>", "remove a saved key"),
             ("/whoami", "", "show the authenticated GitHub user"),
@@ -105,7 +105,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
     (
         "models",
         [
-            ("/model", "[name|number]", "show or switch the model"),
+            ("/model", "[name|number]", "choose another model"),
             ("/models", "", "list the models there are"),
             ("/pull", "[name]", "download a model, or see which suit this computer"),
             ("/load", "[name]", "put a model in memory now, so its first reply is quick"),
@@ -190,30 +190,44 @@ def _toolbar_text(context: dict[str, object], columns: int) -> str:
     if len(branch) > 20:
         branch = branch[:19] + "…"
 
-    if len(model) > 24:
-        model = model[:23] + "…"
-    if len(workspace) > 28:
-        workspace = "…" + workspace[-27:]
+    # A model's file can have any name at all.
+    if len(model) > 40:
+        model = model[:39] + "…"
+    # Where there is no room for the way to a folder: its own name.
+    last = max(workspace.rfind("/"), workspace.rfind(os.sep))
+    folder = "…" + workspace[last:] if last > 1 and len(workspace) - last > 1 else workspace
+    if len(folder) > 28:
+        folder = "…" + folder[-27:]
 
     # Branch sits next to the workspace: together they answer "where am I?",
     # which is what people get wrong when several sessions are open.
-    where = f"{workspace} ({branch})" if branch else workspace
-    if columns >= 104:
-        parts = [mode, approval, tools, *beside, model, where]
-        controls = "Enter send · Esc+Enter newline · / commands · @ files"
-    elif columns >= 72:
-        parts = [mode, approval, *beside, model, where]
-        controls = "/ commands · @ files"
-    elif columns >= 48:
-        parts = [mode, approval, *beside, where]
-        controls = "/ · @"
-    else:
-        parts = [mode, approval, *beside]
-        controls = "/ · @"
-
+    places = [f"{place} ({branch})" if branch else place for place in (workspace, folder)]
     separator = "  |  "
-    status_budget = max(1, columns - len(separator) - len(controls) - 2)
-    status = " · ".join(parts)
+    # The fullest of these that has room. It went by the width alone: "Qwen3 0.6B (Q4_K_M, uns…"
+    # at 120 columns with room for all of it, and a folder that ended before its own name at 80.
+    room = columns - len(separator) - len("/ · @") - 2
+    for parts in (
+        [mode, approval, tools, *beside, model, places[0]],
+        [mode, approval, *beside, model, places[0]],
+        [mode, approval, *beside, model, places[1]],
+        [mode, approval, *beside, places[1]],
+        [mode, approval, *beside],
+    ):
+        status = " · ".join(parts)
+        if len(status) <= room:
+            break
+    # The longest hints that leave the state whole. They took their room first, and all that was
+    # left of the folder at 110 columns was "…".
+    for controls in (
+        "Enter send · Esc+Enter newline · / commands · @ files",
+        "/ commands · @ files",
+    ):
+        status_budget = columns - len(separator) - len(controls) - 2
+        if len(status) <= status_budget:
+            break
+    else:
+        controls = "/ · @"
+        status_budget = max(1, columns - len(separator) - len(controls) - 2)
     if len(status) > status_budget:
         status = status[: max(0, status_budget - 1)] + "…"
     text = " " + status + separator + controls + " "

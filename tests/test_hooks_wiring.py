@@ -234,6 +234,14 @@ def test_a_script_written_for_claude_code_finds_its_fields(tmp_path):
     assert (told["tool"], told["args"]) == ("write_file", args)  # ours stay
 
 
+def test_a_guard_hears_where_a_path_leads(tmp_path):
+    """One for ~/.ssh was told of a file in the project, in a folder called "~"."""
+    payload = {"args": {"path": "~/.ssh/id_rsa"}, "workspace": str(tmp_path)}
+    told = json.loads(hooks._told("PreToolUse", payload, ["Read", "read_file"]))
+    assert Path(told["tool_input"]["file_path"]) == Path.home() / ".ssh" / "id_rsa"
+    assert told["tool_input"]["path"] == "~/.ssh/id_rsa"
+
+
 @pytest.mark.parametrize(
     "answer, expected",
     [

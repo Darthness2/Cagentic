@@ -146,10 +146,8 @@ def run(cfg: dict) -> dict:
     if sandbox_setting == "off":
         add("shell_sandbox", False, "disabled by config (shell.sandbox=off)")
     else:
-        kind = _sandbox.backend(cfg)
-        add(
-            "shell_sandbox",
-            kind != "none",
-            f"{_sandbox.describe(cfg)}; network {network_setting}",
-        )
+        # Without one nothing keeps a command from the network, whatever the setting says.
+        confined = _sandbox.backend(cfg) != "none"
+        network = f"; network {network_setting}" if confined else ""
+        add("shell_sandbox", confined, f"{_sandbox.describe(cfg)}{network}")
     return {"ok": all(item["ok"] for item in checks), "checks": checks}

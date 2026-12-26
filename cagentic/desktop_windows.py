@@ -184,13 +184,15 @@ MENU = frozenset(
 ZOOMS = (0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0)  # a browser's steps
 
 
-def menu_leaves_out(entries: list[tuple[str, str]]) -> list[int]:
+def menu_leaves_out(
+    entries: list[tuple[str, str]], stays: Callable[[str], bool] = MENU.__contains__
+) -> list[int]:
     """Which of the menu's (name, kind) go, and with them the lines that then divide nothing."""
     out: list[int] = []
     line: int | None = None  # a line that has nothing below it so far
     begun = False
     for i, (name, kind) in enumerate(entries):
-        if kind != "Separator" and name in MENU:
+        if kind != "Separator" and stays(name):
             begun, line = True, None
         elif kind == "Separator" and begun and line is None:
             line = i
@@ -217,6 +219,22 @@ def _in_window(form: Any, do: Callable[[], None]) -> None:
     from System import Func, Type  # .NET's, which pywebview has loaded
 
     form.Invoke(Func[Type](do))
+
+
+def take_the_front(form: Any) -> None:
+    """Above every other window and at once down again, which leaves it in front of them.
+
+    On the window's own thread. pywebview does it on the thread that asks, and pythonnet doesn't
+    let go of Python's lock while a property is set: Windows then waits for the window's thread,
+    and that one, just told that its window is the active one now, waits for the lock. The whole
+    app stands still for good, with everything the gateway was doing.
+    """
+
+    def up_and_down() -> None:
+        form.TopMost = True
+        form.TopMost = False
+
+    _in_window(form, up_and_down)
 
 
 def watch_browser(form: Any, on_failed: Callable[[str], None]) -> None:

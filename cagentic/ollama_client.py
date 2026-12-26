@@ -145,6 +145,13 @@ def is_ours(host: str, model: str) -> bool:
     return (host, memory_key(host, model)) in _LAST_ASKED and not used_elsewhere(host, model)
 
 
+def asks(host: str, model: str) -> bool:
+    """Whether a request of ours to *model* is under way."""
+    with _uses:
+        use = _USES.get((host, memory_key(host, model)))
+        return use is not None and use.running > 0
+
+
 def used_briefly(host: str) -> list[str]:
     """The models used under "Unload right away" since this was last asked."""
     used = [(where, model) for where, model in list(_BRIEFLY_USED) if where == host]
@@ -910,7 +917,8 @@ class OllamaClient:
             (self.host, memory_key(self.host, str(payload.get("model")))),
         )
         _LAST_ASKED[used] = {name: asked[name] for name in MEMORY_OPTIONS if name in asked}
-        (_STAYING.add if never_frees(payload.get("keep_alive")) else _STAYING.discard)(used)
+        if "keep_alive" in payload:  # else it stays as long as it would have (see `read_ahead`)
+            (_STAYING.add if never_frees(payload["keep_alive"]) else _STAYING.discard)(used)
 
     @contextlib.contextmanager
     def _noted(self, payload: dict) -> Iterator[Callable[[], None]]:
@@ -1826,6 +1834,21 @@ class OllamaClient:
             if hang_up.stopped():
                 return  # Stop: nothing broke, the reply just ends here
             raise _chat_connection_error(self.host, e, began) from e
+
+    def read_ahead(
+        self, model: str, messages: list[dict], tools: list[dict] | None, options: dict | None
+    ) -> None:
+        """Have a model that is in memory read a request, for one that begins the same way.
+
+        It is asked the way it will be then, except that it ends after one word and that nothing is
+        said about how long the model stays: Ollama leaves that as it is.
+        """
+        client = copy.copy(self)
+        client.keep_alive = None
+        for _ in client.chat_stream_assembled(
+            model, messages, tools, {**(options or {}), "num_predict": 1}
+        ):
+            pass
 
     def chat_stream_assembled(
         self,

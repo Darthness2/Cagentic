@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from cagentic import projects, sessions
+from cagentic import projects, sessions, storage
 from cagentic.gateway import Gateway
 
 
@@ -47,6 +47,25 @@ def test_a_projects_name_finds_its_chats(home):
     projects.save({**project, "name": "Ukulele"})
     assert sessions.search("guitar") == []
     assert [c["id"] for c in sessions.search("ukulele")] == [inside]
+
+
+def test_the_next_key_reads_only_the_chat_that_changed(home, monkeypatch):
+    """Each key that is pressed is a search, and each read every chat with all its pictures."""
+    pears, plums = seed("Pears?", "Ripe."), seed("Plums?", "Ripe.")
+    assert found("ripe")["results"]
+    read, text = [], storage.text
+    monkeypatch.setattr(storage, "text", lambda space, key: read.append(key) or text(space, key))
+    monkeypatch.setattr(storage, "texts", lambda space: pytest.fail("read them all again"))
+    assert len(found("ripe p")["results"]) == 2 and not found("ripest")["results"]
+    assert read == []
+    chat = sessions.load(plums)
+    chat["messages"].append({"role": "user", "content": "And damsons?"})
+    sessions.save(chat)
+    read.clear()
+    assert [c["id"] for c in found("damsons")["results"]] == [plums]
+    assert read == [plums]
+    sessions.delete(pears)
+    assert [c["id"] for c in found("ripe")["results"]] == [plums]
 
 
 def test_a_search_leads_to_the_message_that_has_all_the_words(home):

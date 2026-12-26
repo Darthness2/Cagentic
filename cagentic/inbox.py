@@ -397,9 +397,9 @@ def not_possible(address: str, password: str, host: str = "") -> str:
     address, host = clean(address), clean(host)
     provider = imap.provider_of(address, host)
     if not address:
-        return "The e-mail address of the mailbox is needed."
+        return "The email address of the mailbox is needed."
     if not host and "." not in imap.domain_of(address):
-        return f"'{address}' isn't a whole e-mail address."
+        return f"'{address}' isn't a whole email address."
     wants = f"{provider.who} {provider.wants}" if provider and provider.wants else ""
     if imap.closed(provider):
         return wants
@@ -506,7 +506,7 @@ def behind(now: float | None = None) -> list[str]:
 def about_mail() -> list[str]:
     """What has to be known before saying "you have no new mail"."""
     if not _connections():
-        return ["No mailbox is connected, so this says nothing about the user's e-mail."]
+        return ["No mailbox is connected, so this says nothing about the user's email."]
     return behind()
 
 

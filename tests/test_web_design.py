@@ -265,7 +265,7 @@ class TestHistoryParity(unittest.TestCase):
             "showAnswer(",
             "addToolRow(",
             "finishToolRow(",
-            "addNote(",
+            "addTurnNote",
             "addEnding(",
             "renderWidget(",
             "showQuestion(",
@@ -303,6 +303,35 @@ class TestOneLook(unittest.TestCase):
         for button in ("btn-primary", "btn-ghost", "btn-danger"):
             heights = re.findall(rf"^\.{button} \{{[^}}]*min-height: (\d+)px", _CSS, re.M)
             self.assertEqual(heights, [], button)
+
+    def test_an_older_mac_can_read_the_scripts(self) -> None:
+        """The Mac app opens from macOS 11 on, and the page gets the web engine of that system.
+
+        Before 13.3 that one refuses a whole script for one expression that looks behind itself:
+        the window would open, and nothing in it would do anything.
+        """
+        shell = _ASSETS.parent / "desktop_assets"
+        scripts = {
+            "app.js": _JS,
+            "update.js": (shell / "update.js").read_text(encoding="utf-8"),
+            "splash.html": (shell / "splash.html").read_text(encoding="utf-8"),
+        }
+        for name, script in scripts.items():
+            self.assertNotRegex(script, r"\(\?<[=!]", name)
+        # Its selectors are asked at run time, where :has() is an error before macOS 12.3.
+        self.assertNotIn(":has(", _JS)
+        # That one doesn't know the unit either, and the height of a dialog counted for nothing.
+        used = re.sub(r"/\*.*?\*/", "", _CSS, flags=re.S).count("dvh")
+        self.assertEqual(used, 2, "use var(--page-h)")
+
+    def test_a_mac_gets_the_styles_that_it_knows_by_an_older_name(self) -> None:
+        """Safari before 18 blurs nothing without -webkit-, and has user-select only with it. In
+        the Mac app the chat stood sharp behind every dialog."""
+        for rule in re.findall(r"\{[^{}]*\}", _CSS):
+            for name in ("backdrop-filter", "user-select"):
+                plain = re.findall(rf"(?<![-\w]){name}: ([^;}}]+)", rule)
+                older = re.findall(rf"-webkit-{name}: ([^;}}]+)", rule)
+                self.assertEqual([v.strip() for v in plain], [v.strip() for v in older], rule)
 
 
 if __name__ == "__main__":

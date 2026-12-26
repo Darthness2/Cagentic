@@ -53,12 +53,16 @@ _NETWORK_DENIAL_MARKERS = (
     "could not resolve host",
     "temporary failure in name resolution",
     "network is unreachable",
-    "operation not permitted",
     "nodename nor servname provided",
     "connection refused",
     "name or service not known",
     "failed to establish a new connection",
 )
+
+
+# The Mac's word for a file outside the workspace, a connection, and a folder the person hasn't let
+# the app into; and Linux's for the first of them. On their own they don't say which.
+REFUSALS = ("operation not permitted", "read-only file system")
 
 
 def windows_sandbox_enabled(config: object = None) -> bool:
@@ -266,6 +270,8 @@ def run(
     config: object = None,
     stop: "Callable[[], bool] | None" = None,
     started: "Callable[[processes.Command], None] | None" = None,
+    variables: "dict[str, str] | None" = None,
+    leave_windows: bool = False,
 ) -> "tuple[subprocess.CompletedProcess, str]":
     """Run a command confined per config: (completed process, confinement note).
 
@@ -273,16 +279,22 @@ def run(
     both with what was printed until then and with the whole tree ended. On
     Windows with the AppContainer on, a failure to start the container raises
     OSError rather than running the command unconfined. `started` is handed the
-    running command, for a caller that wants to watch or end it.
+    running command, for a caller that wants to watch or end it. `variables` go
+    into its environment with the usual ones. `leave_windows` is explained at
+    processes.Command.wait.
     """
     args, shell, note = wrap(
         run_cmd, use_shell, workspace=cwd, network=network, enabled=enabled, config=config
     )
+    env = {**processes.child_environment(), **(variables or {})}
     if enabled and _kind(config) == "appcontainer":
         from . import appcontainer
 
-        return appcontainer.run(args, cwd=cwd, timeout=timeout, network=network, stop=stop), note
-    command = processes.Command(args, cwd=cwd, shell=shell)
+        done = appcontainer.run(
+            args, cwd=cwd, timeout=timeout, network=network, stop=stop, base_env=env
+        )
+        return done, note
+    command = processes.Command(args, cwd=cwd, shell=shell, env=env)
     if started is not None:
         started(command)
-    return command.wait(timeout, stop), note
+    return command.wait(timeout, stop, leave_windows=leave_windows), note

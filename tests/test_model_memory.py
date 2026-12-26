@@ -14,6 +14,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import requests
@@ -129,6 +130,52 @@ def _why(memory: ModelMemory, model: str) -> str:
     return rows[model]["waits_for"] if model in rows else "no row"
 
 
+@pytest.mark.parametrize("vram, says", [(16, "program"), (48, "")])
+def test_a_load_behind_the_second_answer_of_another_program_says_so_too(
+    monkeypatch, vram, says
+) -> None:
+    """Then `/api/ps` goes on telling the time from its first answer. An idle model would have gone
+    at once, though, if there can't be room for both. Where there may be, nothing is claimed."""
+    fake, _, memory = _beside_a_reply(monkeypatch, vram)
+    fake.files = [{"name": "second", "size": 14 * GB}]
+    fake.inside["first"]["expires_at"] = _in(240)
+    memory._answering = lambda model: False  # it is another program that asks it
+    fake.gate.clear()
+    memory.load("second")
+    _until(lambda: fake.asked == ["second"])
+    assert _why(memory, "second") == ""  # it may be on its way out
+    time.sleep(1.7)
+    _until(lambda: _why(memory, "second") == says)
+    # An older Ollama lists a model while it comes in, and then it does.
+    fake.inside["second"] = {"name": "second", "size": 14 * GB, "size_vram": 14 * GB}
+    _until(lambda: _why(memory, "second") == "")
+    fake.gate.set()
+    _until(lambda: not _loading_threads())
+
+
+def test_a_load_behind_another_programs_answer_does_not_claim_to_be_loading(monkeypatch) -> None:
+    """`ollama run` writes a long answer in a terminal, and there is room for one model: the app said
+    "Loading 1m 3s" with nothing loading. Ollama never says that a load waits. The model that has to
+    go for it has no time left from then on, though, and is there all the same."""
+    fake = FakeOllama()
+    fake.gate.clear()
+    fake.inside["theirs"] = {"name": "theirs", "size": 100, "size_vram": 100}
+    fake.inside["theirs"]["expires_at"] = _in(240)
+    memory = ModelMemory(lambda: fake)
+    memory.load("mine")
+    _until(lambda: fake.asked == ["mine"])
+    assert _why(memory, "mine") == ""  # for all we know there is room for both
+    fake.inside["theirs"]["expires_at"] = _in(0)
+    _until(lambda: _why(memory, "mine") == "program")
+    ours = {(fake.host, "theirs"): ollama_client._Use(running=1)}
+    monkeypatch.setattr(ollama_client, "_USES", ours)
+    assert _why(memory, "mine") == "reply"
+    del fake.inside["theirs"]
+    _until(lambda: _why(memory, "mine") == "")
+    fake.gate.set()
+    _until(lambda: _states(memory) == {"mine": "loaded"})
+
+
 def test_a_model_that_is_to_go_after_the_reply_is_loaded_until_then() -> None:
     # "Unload right away" with two chats at once: the end of the first reply is where the model was
     # to go, and "Unloading…" stood over it for as long as it wrote the second one.
@@ -228,6 +275,38 @@ def test_two_loads_that_messages_wait_for_do_not_wait_for_each_other(monkeypatch
     _until(lambda: _states(memory).get("first") == "loaded")
     busy.discard("first")
     _until(lambda: _states(memory).get("second") == "loaded")
+
+
+@pytest.mark.parametrize("asked", [True, False], ids=["a message", "its first letter"])
+def test_a_load_that_nobody_waits_for_ends_when_another_is_asked_for(monkeypatch, asked) -> None:
+    # A model picked in a second chat, where nothing was asked. Then a message in the first one
+    # waited a minute until it was in, and its own model threw it out again (Dec 2026).
+    fake, busy, memory = _beside_a_reply(monkeypatch, vram=8)
+    fake.inside.clear()
+    fake.files.append({"name": "first", "size": 6 * GB})
+    fake.gate.clear()
+    if not asked:
+        busy.clear()
+    memory.load("second")
+    _until(lambda: fake.asked == ["second"])
+    memory.load("first")
+    _until(lambda: fake.asked == ["second", "first"])
+    assert _states(memory) == {"first": "loading"}
+    fake.gate.set()
+    _until(lambda: _states(memory) == {"first": "loaded"})
+
+
+def test_a_load_goes_on_beside_the_one_for_a_message_where_both_fit(monkeypatch) -> None:
+    fake, _busy, memory = _beside_a_reply(monkeypatch, vram=24)
+    fake.inside.clear()
+    fake.files.append({"name": "first", "size": 6 * GB})
+    fake.gate.clear()
+    memory.load("second")
+    _until(lambda: fake.asked == ["second"])
+    memory.load("first")
+    _until(lambda: fake.asked == ["second", "first"])
+    fake.gate.set()
+    _until(lambda: _states(memory) == {"first": "loaded", "second": "loaded"})
 
 
 def test_cancel_ends_a_load_at_once() -> None:
@@ -520,6 +599,40 @@ def test_starting_ollama_is_only_offered_where_it_can_help(monkeypatch, host, co
     fake.up = False
     said = memory.status()["problem"]
     assert said.startswith(problem) and bool(said) == bool(problem)
+
+
+@pytest.mark.parametrize(
+    "error, why",
+    [
+        ("certificate verify failed", "this computer doesn't trust its certificate."),
+        ("wrong version number", "it takes no secure connection."),
+    ],
+)
+def test_an_https_address_that_is_refused_is_not_an_ollama_that_hangs(error, why) -> None:
+    # "Ollama is open but has stopped answering. If it stays like this, quit it and start it
+    # again" stood at the top, "Not answering" in Settings. Only a reply gave the reason.
+    fake = FakeOllama()
+    fake.host = "https://ollama.example:11434"
+
+    def refused(*_args, **_kwargs) -> Any:
+        exc = requests.exceptions.SSLError(error)
+        raise ollama_client._no_connection(fake.host, exc) from exc
+
+    fake.loaded_models = fake.load = refused
+    status = ModelMemory(lambda: fake).status()
+    assert (status["ollama"], status["available"]) == ("stopped", False)
+    said = f"Ollama can't be reached at {fake.host}, because {why}"
+    assert status["problem"].startswith(said) and "http://" in status["problem"]
+
+    memory = ModelMemory(lambda: fake)
+    memory.load("m")
+    _until(lambda: _states(memory) == {"m": "error"})
+    # The page has the button for that by these words.
+    error = memory.status()["models"][0]["error"]
+    assert error.startswith(said) and error.endswith("Check the address in Settings > Models.")
+    fake.host = "http://ollama.example:11434"  # corrected
+    del fake.loaded_models
+    assert _states(memory) == {}
 
 
 def test_no_ollama_is_only_said_while_there_is_none() -> None:

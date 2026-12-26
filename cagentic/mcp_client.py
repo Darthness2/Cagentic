@@ -37,7 +37,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import __version__, mcp_config, mcp_text
+from . import __version__, hang_up, mcp_config, mcp_text
 from .config import is_secret_key, looks_like_key, reread
 from .mcp_transports import Http, MCPError, Program, SessionOver
 from .steps import STOPPED
@@ -267,12 +267,16 @@ class MCPServer:
             params = {**params, "_meta": {"progressToken": key}}
         try:
             link.send({"jsonrpc": "2.0", "id": key, "method": method, "params": params})
+            looked = waiting.heard
             while not waiting.done.wait(0.1):
                 if stopping():
                     raise Stopped()
                 if not link.running and not waiting.done.wait(3):  # its last words take a moment
                     raise MCPError(f"{self.name} has ended.")
-                if time.monotonic() - waiting.heard > seconds:
+                before, looked = looked, time.monotonic()
+                if looked - before > hang_up.SLEPT:
+                    waiting.heard += looked - before  # the server slept as well, and goes on
+                if looked - waiting.heard > seconds:
                     raise MCPError(self._too_long(method, seconds, link))
         finally:
             self._waiting.pop(str(key), None)

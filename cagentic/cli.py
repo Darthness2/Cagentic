@@ -159,9 +159,7 @@ def _search_sessions(query: str) -> list[dict]:
                 "title": data.get("title", "untitled"),
                 "model": data.get("model", "?"),
                 "updated_at": data.get("updated_at", 0),
-                "turns": sum(
-                    1 for message in data.get("messages", []) if message.get("role") == "user"
-                ),
+                "turns": data.get("turns", 0),
             }
         )
     return results
@@ -186,7 +184,8 @@ def _setup_wizard(cfg: dict, *, named: str | None = None, dry_run: bool = False)
     name = ui.input_prompt("Your name", str(cfg.get("user_name") or "")).strip()
     if name:
         cfg["user_name"] = name
-    roots = ui.input_prompt("Allowed workspace roots (separate with OS path separator)").strip()
+    between = f'Folders the app may work in, with "{os.pathsep}" between them'
+    roots = ui.input_prompt(between).strip()
     if roots:
         config.set_value(cfg, "gateway.workspace_roots", roots.split(os.pathsep))
     # No LAN question any more: network access is plain HTTP until it is
@@ -799,10 +798,19 @@ def _use_model_of(agent: Agent, cfg: dict, session: dict) -> None:
         ui.meta(f"{now} answers instead · /model chooses another")
 
 
-def _autosave(session: dict, agent: Agent) -> None:
+def _autosave(
+    session: dict,
+    agent: Agent,
+    answering: bool = False,
+    replaced: tuple[list[dict], int] | None = None,
+) -> None:
+    # In the middle of an /edit or /retry, with the first step of another reply there, or not at all.
+    kept = agent.engine.edit_so_far(*replaced) if replaced else agent.messages
+    if kept is None:
+        return
     messages = [
         m
-        for m in agent.messages
+        for m in kept
         if m.get("role") != "system" or SUMMARY_MARKER in str(m.get("content") or "")
     ]
     # A new name, or leaving a chat that was only read, doesn't make it today's.
@@ -810,12 +818,22 @@ def _autosave(session: dict, agent: Agent) -> None:
     session["model"] = agent.state.active_model_spec or agent.model
     session["messages"] = messages
     sessions.keep_checklist(session, agent.state.todos)
+    sessions.answering(session, answering)
     if talked:
         # The app opens a chat in the folder it was held in, and so does /resume.
         session["workspace"] = str(agent.state.workspace)
     sessions.save(session, touch=talked)
     if session["messages"] is not messages:
         agent.load_messages(session["messages"])  # the app had added to this chat
+
+
+def _open_stored(session: dict, agent: Agent) -> None:
+    """Go on with a stored chat, also one whose reply ended with the program that wrote it."""
+    agent.load_messages(session.get("messages") or [])
+    if sessions.was_cut_off(session):
+        agent.engine.settle_cut_off()
+        session["messages"] = agent.messages[1:]
+    agent.state.update(todos=sessions.checklist_of(session))
 
 
 def _catch_up(session: dict, agent: Agent) -> bool:
@@ -828,8 +846,7 @@ def _catch_up(session: dict, agent: Agent) -> bool:
         return False
     session.clear()
     session.update(newer)
-    agent.load_messages(newer["messages"])
-    agent.state.update(todos=sessions.checklist_of(newer))
+    _open_stored(session, agent)
     ui.meta("this chat was continued in the app; what was said there is included")
     return True
 
@@ -1210,6 +1227,23 @@ def repl(
             print()
         return None
 
+    def _choose_model() -> model_choice.Model | None:
+        """`/model` alone: the list and the question of a first start, where Enter keeps the model
+        in use. It said the name of that one and sent people to `/models`, then back again."""
+        nonlocal shown_models
+        numbers: list[str] = []  # for a "/load 3" below the list, whatever came of the question
+        try:
+            return model_choice.choose(cfg, current=_active_spec(), numbers=numbers)
+        except model_choice.Unusable as exc:
+            ui.warn(str(exc))
+            if exc.in_chat:
+                ui.meta(exc.in_chat)
+        except (EOFError, KeyboardInterrupt):
+            print()
+        finally:
+            shown_models = numbers or shown_models
+        return None
+
     def _download_for(name: str) -> model_choice.Model | None:
         try:
             fetched = model_choice.fetch(name, cfg)
@@ -1302,11 +1336,9 @@ def repl(
     def _on_step(a):
         """Store the chat while it is being answered, as the app does. Windows ends a program at once
         when its window is closed, and with it went the question and all the work so far."""
-        if replaced:  # until there is another reply, the chat as it was is the one to keep
-            return
         try:
             if not a.state.dry_run and sessions.newer(session) is None:
-                _autosave(session, a)
+                _autosave(session, a, answering=True, replaced=replaced)
         except Exception:  # told at the end of the turn, if it still can't be done by then
             logger.warning("could not save the chat during a turn", exc_info=True)
 
@@ -2266,12 +2298,16 @@ def repl(
                 ui.info(f"streaming: {'on' if agent.engine.stream else 'off'} (saved)")
                 continue
             if cmd == "model":
-                if not full_arg:
+                if not full_arg and not ui.keyboard_attached():
+                    # The next line of a script is its next command, not the answer.
                     ui.info(f"current model: {_active_name()}")
                     ui.meta("use /models, then /model <number|unique words>")
                     continue
-                picked = _pick_model(full_arg)
+                picked = _pick_model(full_arg) if full_arg else _choose_model()
                 if picked is None:
+                    continue
+                if not full_arg and model_choice.same(picked.spec, _active_spec()):
+                    ui.info(f"{picked.name} stays")
                     continue
                 try:
                     _activate_live_model(picked.spec)
@@ -2543,11 +2579,13 @@ def repl(
                 entry = hist[-1]
                 reverted, problems = _revert_edits([entry])
                 for problem in problems:
-                    ui.error(f"undo refused: {problem}")
+                    ui.error(f"not undone: {problem}")
                 if not reverted:
                     continue
                 agent.state.update(edit_history=hist[:-1])
-                ui.info(f"reverted {entry.get('op', 'edit')} on {Path(entry['path'])}")
+                was_new = entry.get("op") == "create"
+                name = _in_workspace(agent, str(entry["path"]))
+                ui.info(f"{name} {'was new, and is gone again' if was_new else 'is as it was'}")
                 continue
             if cmd == "rewind":
                 hist = list(agent.state.edit_history or [])
@@ -2633,16 +2671,14 @@ def repl(
                 _use_model_of(agent, cfg, data)
                 session.clear()
                 session.update(data)
-                saved_messages = data.get("messages", [])
-                agent.load_messages(saved_messages)
-                agent.state.update(todos=sessions.checklist_of(data))
+                _open_stored(session, agent)
                 agent.on_turn_complete = _on_turn
                 agent.engine.session_id = session["id"]
                 last_user_input = ""
                 ui.info(f"resumed {session['id']} — {session.get('title', '')}")
                 if folder := _chat_folder(agent, session):
                     _change_folder(agent, cfg, folder)
-                _replay_conversation(saved_messages)
+                _replay_conversation(session["messages"])
                 continue
             if cmd == "sessions":
                 shown_chats = _print_sessions(active_id=session.get("id"))
@@ -3022,8 +3058,7 @@ def _resume_session(agent: Agent, args: RuntimeOptions) -> dict | None:
         return None
     if not args.model:
         _use_model_of(agent, agent.engine.config or {}, loaded)
-    agent.load_messages(loaded.get("messages", []))
-    agent.state.update(todos=sessions.checklist_of(loaded))
+    _open_stored(loaded, agent)
     agent.engine.session_id = loaded["id"]
     if folder := _chat_folder(agent, loaded, stay=args.cwd is not None):
         agent.state.update(workspace=folder)

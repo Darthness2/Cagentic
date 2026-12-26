@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from cagentic import gateway as gateway_module
 from cagentic import (
     permissions,
     personal_os,
@@ -329,6 +330,47 @@ def test_a_model_that_is_gone_is_told_at_once(monkeypatch):
     )
     assert monitor.run_routines()[0]["error"] == '"m" isn\'t installed.'
     assert proactive.board()["items"][0]["failed"]
+
+
+def test_a_routine_that_waits_for_a_reply_says_so_and_can_be_stopped(gateway, monkeypatch):
+    # "Starting…" for as long as the reply took, beside a Stop that did nothing: it ran afterwards.
+    replying = [True]
+    monkeypatch.setattr(gateway, "_replying", lambda: replying[0])
+    routine = routines.create_routine("Plan", prompt="Plan my day")
+    routines.run_now(routine["id"])
+    monitor = gateway.proactive_monitor
+    assert monitor.run_routines() == []
+    (row,) = gateway.planned()["routines"]
+    assert row["running"] and row["state"] == "It starts when the reply is done."
+
+    (row,) = gateway.change_planned({"id": routine["id"], "action": "stop"})["routines"]
+    assert not row["running"] and row["state"] == "Not run yet"
+    replying[0] = False
+    assert monitor.run_routines() == []
+
+
+def test_a_missing_model_has_its_name_from_the_lists(gateway, monkeypatch):
+    # '"qwen3:14b" isn't installed' stood in Settings and in the notice, for "Qwen3 14B".
+    spec = "hf.co/unsloth/Qwen3-14B-GGUF:Q4_K_M"
+    told = f'"{spec}" isn\'t installed. Download it under Models, or pick another one.'
+
+    def run(*_args, **_kwargs):
+        raise routine_agent.RoutineFailed(told, "not_installed")
+
+    monkeypatch.setattr(routine_agent, "run_routine", run)
+    monkeypatch.setattr(gateway, "_spec_of", lambda _engine: spec)
+    monkeypatch.setattr(gateway, "_runs_here", lambda _worker: False)
+    monkeypatch.setattr(
+        gateway_module,
+        "_on_this_computer",
+        lambda *_a, **_k: SimpleNamespace(ollama=[], magnitude=[], problem=""),
+    )
+    routine = routines.create_routine("Morning plan", prompt="Plan my day")
+    routines.run_now(routine["id"])
+    gateway.proactive_monitor.run_routines()
+    why = "Qwen3 14B isn't on this computer. Download it under Models, or choose another one."
+    assert gateway.planned()["routines"][0]["state"].endswith(f". {why}")
+    assert proactive.board()["items"][0]["detail"] == f"This didn't run. {why}"
 
 
 def test_without_a_model_it_says_so_instead_of_never_running(gateway):

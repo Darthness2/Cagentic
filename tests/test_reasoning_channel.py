@@ -31,6 +31,16 @@ CASES = {
     "one block": ("<think>\nLet me see.\n</think>\n\nIt is 4.", "Let me see.", "It is 4."),
     "the other spelling": ("<thinking>x</thinking>\ny", "x", "y"),
     "mistral's spelling": ("[THINK]x[/THINK]Hello", "x", "Hello"),
+    "gemma's": ("<|channel>thought\nx\n<channel|>Hello", "x", "Hello"),
+    "gemma's, with nothing in it": ("<|channel>thought\n<channel|>Hello", "", "Hello"),
+    "seed's": ("<seed:think>x</seed:think>Hello", "x", "Hello"),
+    "kimi's": ("\u25c1think\u25b7x\u25c1/think\u25b7Hello", "x", "Hello"),
+    "others": ("<thought>x</thought>\n<reasoning>y</reasoning>Hello", "x\n\ny", "Hello"),
+    "a file that a call is to write": (
+        "<tool_call>\n<function=write_file>\n<parameter=content>\n<think>\n</parameter>",
+        "",
+        "<tool_call>\n<function=write_file>\n<parameter=content>\n<think>\n</parameter>",
+    ),
     "the reported bug": (f"<think>{QUOTED}</think>Hi Mete!", QUOTED, "Hi Mete!"),
     "opened by the template": (
         "The user wants X.\n</think>\n\nDone.",
@@ -316,6 +326,9 @@ def test_thoughts_that_go_round_in_circles_are_noticed() -> None:
     seen = next(n for n in range(len(text)) if reasoning.in_circles(text[:n]))
     assert 3 * len(longer) <= seen - len(start) <= 4 * len(longer)
     assert reasoning.in_circles(start + "Wait, " * 2000)
+    # Asked for countries with an x: the list goes on, the thought doesn't.
+    listed = "".join(f"{n}. United States - no 'x'\n" for n in range(37, 400))
+    assert reasoning.in_circles(start + listed)
     assert reasoning.in_circles(start + "\n" * 5000)
 
 
@@ -329,6 +342,7 @@ def test_thoughts_that_go_round_in_circles_are_noticed() -> None:
         "| 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |\n" * 30,  # an empty board
         "-" * 400,
         "".join(f"Line {n}: that is {n * n}.\n" for n in range(900)),
+        "".join(f"{n}. {n} x 7 = {n * 7}\n" for n in range(900)),  # somebody has to try them all
         "".join(f"{ROUND}So offer {n} is out.\n" for n in range(20)),  # it does get further
     ],
 )

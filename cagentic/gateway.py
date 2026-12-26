@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import errno
 import functools
 import hashlib
@@ -136,6 +137,7 @@ from .providers import (
 from .providers import (
     warm_model_cache as _warm_model_cache,
 )
+from .read_ahead import ReadAhead
 from .replies import Reply
 from .services import transcript as _transcript
 from .services.compact import (
@@ -149,7 +151,14 @@ from .services.compact import (
 from .state import ChatState
 from .token_count import count_messages
 from .tool_labels import FOLDED_GROUPS, GROUP_LABELS
-from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups, revert_edits, widget_call
+from .tools import (
+    DEFAULT_GROUPS,
+    TOOL_GROUPS,
+    active_groups,
+    resolve_groups,
+    revert_edits,
+    widget_call,
+)
 from .workspaces import WorkspaceError, WorkspacePolicy, in_words
 
 if TYPE_CHECKING:
@@ -378,6 +387,15 @@ def _load(engine, messages: list[dict]) -> None:
     _name_user_messages(engine.messages)
 
 
+def _open_stored(chat: _Chat) -> None:
+    """The messages of a chat that was read from the store, for its engine."""
+    cut_off = sessions.was_cut_off(chat.session)
+    if chat.session.get("messages"):
+        _load(chat.engine, chat.session["messages"])
+        if cut_off:
+            chat.engine.settle_cut_off()
+
+
 def _last_asked(messages: list[dict]) -> str:
     """The id of the person's last message, "" in a chat without one."""
     visible = _visible_user_indices(messages)
@@ -547,7 +565,7 @@ class _Refused(Exception):
 
 def _in_plain_words(exc: Exception) -> str:
     """What the person reads when something failed that nobody had foreseen."""
-    if cannot_save := storage.cannot_save():
+    if cannot_save := storage.cannot_save(exc):
         return cannot_save
     if isinstance(exc, storage.InUse):
         return str(exc)
@@ -647,12 +665,21 @@ def _first_words(message: str) -> str:
     return sessions.derive_title([{"role": "user", "content": message}])
 
 
+_EMPHASIS = re.compile(
+    r"(^|[^\w*/\\])(\*{1,3}|_)(?=[^\W_]|[\"'“(])([^*]*?[^\s*])\2(?![\w*/])",
+)
+
+
 def _as_title(text: str) -> str:
     """The chat title in a model's reply; "" when what it wrote isn't one."""
     line = next((ln for ln in text.splitlines() if ln.strip()), "")
     # A model often answers in Markdown even when asked for plain words, and
-    # "**Binary search**" then sat in the sidebar with its asterisks.
-    line = re.sub(r"[*_`#]+", "", line).strip().strip("\"'“”").rstrip(".,;:").strip()
+    # "**Binary search**" then sat in the sidebar with its asterisks. Only marks go, though:
+    # "Fix my_file_name.py" was called "Fix myfilename.py" (the page's `plainTitle` is the same).
+    line = re.sub(r"^\s*(?:#{1,6}|[-*+>])\s+|`+", "", line).strip()
+    line = _EMPHASIS.sub(r"\1\3", line).rstrip(".,;:").strip()
+    if not re.search('["“”]', line[1:-1]):  # around all of it, not around its first word
+        line = line.strip("\"'“”").rstrip(".,;:").strip()
     # Asked for 3-6 words. A template that ignores "don't think" answers with the start of its
     # reasoning, unmarked: "Okay, the user is asking for the capital of France. I need t".
     return line if len(line.split()) <= 10 and len(line) <= 80 else ""
@@ -687,14 +714,15 @@ class _ReplyRecord:
     def note(self, kind: str, data: dict) -> None:
         """Take one event of the turn, before the page gets it."""
         if kind in ("info", "warn"):
-            if data["text"] == SENT_IN_PART or data.get("topic") or data.get("wait"):
+            if data["text"] == SENT_IN_PART or data.get("topic") == "attached" or "wait" in data:
                 # The message itself shows it: read in part, or the files it came with. Or it is
                 # about the moment: a pause that is over by the time anybody reads this.
                 return
+            note = {key: data[key] for key in ("text", "topic") if data.get(key)}
             if self._arriving and not data.get("restart"):
-                self._held.append({"text": data["text"]})  # it belongs below what is arriving
+                self._held.append(note)  # it belongs below what is arriving
             else:
-                self._keep({"text": data["text"]})
+                self._keep(note)
         elif kind in ("user", "delta") or (kind == "thinking" and data.get("delta")):
             self._arriving = True
         else:
@@ -1137,6 +1165,7 @@ class Gateway:
             answering=self._in_use,
         )
         self._what_runs = model_memory.Latest(self._ask_what_runs)
+        self._ahead = ReadAhead()
 
         # Permission prompt bridge. Each prompt gets a unique id; the client
         # must echo that id back when answering, so a stale/duplicate answer
@@ -1315,6 +1344,7 @@ class Gateway:
 
     def stop(self) -> None:
         background.close_all()  # before the errands: a helper is one, and has its own way to end
+        self._ahead.stop()
         self._stop_learning()
         for errand in list(self._errands):  # a routine that isn't done is due at the next start
             errand.hang_up()
@@ -1551,11 +1581,13 @@ class Gateway:
         question that has already gone away must not silently answer the next one.
         """
         with self._ask_cv:
-            if prompt_id not in self._ask_pending:
+            engine = self._ask_pending.pop(prompt_id, None)
+            if engine is None:
                 return False
             self._ask_answers[prompt_id] = str(answer)
             self._ask_cv.notify_all()
-            return True
+        self._tell_answered(engine, prompt_id, str(answer))
+        return True
 
     def deliver_permission(self, answer: str, prompt_id: str, rule: str | None = None) -> bool:
         """Hand an answer to the turn waiting on that prompt. False when none is.
@@ -1567,7 +1599,8 @@ class Gateway:
         /rules call so a single click can't silently edit config on disk.
         """
         with self._perm_cv:
-            if prompt_id not in self._perm_pending:
+            engine = self._perm_pending.pop(prompt_id, None)
+            if engine is None:
                 _log.warning("ignoring permission answer for stale/unknown prompt id")
                 return False
             if answer == "rule" and rule != self._perm_rules.get(prompt_id):
@@ -1579,7 +1612,16 @@ class Gateway:
                 answer = "no"
             self._perm_answers[prompt_id] = answer
             self._perm_cv.notify_all()
-            return True
+        self._tell_answered(engine, prompt_id, answer)
+        return True
+
+    def _tell_answered(self, engine: object, prompt_id: str, answer: str) -> None:
+        """Have it known before the page that answered hears that it has. The turn said so once it
+        was awake: until then a second window could answer as well, and one that was just opened
+        asked again."""
+        emit = next((chat.emit for chat in self._all_chats() if chat.engine is engine), None)
+        if isinstance(emit, Reply):
+            emit.answered(prompt_id, answer)
 
     @property
     def panels_enabled(self) -> bool:
@@ -1737,11 +1779,7 @@ class Gateway:
             "profile": existing["profile"] if profile is None else profile,
         }
         normalised = self.chat_config(data)
-        data["chat_config"] = {**normalised, "mode": own_mode}
-        if target is None:
-            sessions.save(data, touch=False)
-        else:
-            self._save_current(target)
+        self._note_in_chat(data["id"], chat_config={**normalised, "mode": own_mode})
         return {"ok": True, "chat_config": normalised}
 
     def _rebuild_suffix(self, chat: _Chat | None = None) -> None:
@@ -1800,6 +1838,32 @@ class Gateway:
         if not enabled:
             self.config["yolo"] = False
 
+    def _follow_settings_file(self) -> None:
+        """Take over what a terminal has set since: the name, the tools, whether to learn.
+
+        The app read the file when it started, and it stays in the tray for weeks. "Learning from
+        chats is off", said a terminal, and the app went on learning.
+        """
+        keys = ("user_name", "tool_groups", "memory", "system_prompt", "response_style")
+        before = {key: copy.deepcopy(self.config.get(key)) for key in keys}
+        _config.reread(self.config, *keys)
+        new = {key: self.config.get(key) for key in keys if self.config.get(key) != before[key]}
+        if not new:
+            return
+        if "user_name" in new:
+            self._apply_shared_runtime_setting("user_name", new["user_name"])
+        if "tool_groups" in new:
+            groups = new["tool_groups"]
+            named = [g for g in groups if isinstance(g, str)] if isinstance(groups, list) else []
+            known = resolve_groups(named) & set(TOOL_GROUPS)
+            if known or not groups:  # none by a known name: a slip in a file edited by hand
+                self._apply_shared_runtime_setting("tool_groups", None if groups is None else known)
+        if "system_prompt" in new:
+            self._user_system_prompt = str(new["system_prompt"] or "").strip()
+        if new.get("response_style") in RESPONSE_STYLES:
+            self._response_style = str(new["response_style"])
+        self._refresh_shared_prompts()
+
     def _persist_command_config(self) -> str | None:
         """Save the settings. Returns what to tell the person when that fails."""
         try:
@@ -1813,11 +1877,11 @@ class Gateway:
     # -- chats --------------------------------------------------------------
 
     @staticmethod
-    def _stored_messages(engine) -> list[dict]:
+    def _stored_messages(engine, messages: list[dict] | None = None) -> list[dict]:
         """An engine's conversation without the system prompt, which is built anew each time."""
         return [
             m
-            for m in engine.messages
+            for m in (engine.messages if messages is None else messages)
             if m.get("role") != "system" or SUMMARY_MARKER in str(m.get("content") or "")
         ]
 
@@ -1900,8 +1964,7 @@ class Gateway:
             self._fit_to_model(engine, ask=False)
         engine.system_suffix = self._composed_suffix(engine=engine)
         self._activate_session_project(chat, needed)
-        if session.get("messages"):
-            _load(engine, session["messages"])
+        _open_stored(chat)
         chat.saved_mark = self._chat_mark(chat)
         return chat
 
@@ -2040,11 +2103,19 @@ class Gateway:
 
     @staticmethod
     def _setup_mark(session: dict) -> str:
-        kept = ("model", "title", "project_id", "project", "chat_config", "uploads", "todos")
+        kept = (
+            *("model", "title", "project_id", "project", "chat_config", "uploads", "todos"),
+            "answering",
+        )
         return json.dumps([session.get(key) for key in kept], default=str)
 
     def _save_current(
-        self, chat: _Chat | None = None, *, allow_empty: bool = False, touch: bool = True
+        self,
+        chat: _Chat | None = None,
+        *,
+        allow_empty: bool = False,
+        touch: bool = True,
+        replaces: tuple[list[dict], int] | None = None,
     ) -> None:
         """Store a chat if anything in it has changed; the open one when none is named.
 
@@ -2059,11 +2130,14 @@ class Gateway:
         session, engine = chat.session, chat.engine
         with self._chat_lock:
             sessions.keep_checklist(session, engine.state.todos)
+            sessions.answering(session, chat.emit is not None)
             # Before it is stored, and before the list is taken that will be. A chat can be named by
             # another thread while its reply is written: what that reply added in those milliseconds
             # counted as stored, and never was.
             mark = self._chat_mark(chat)
             messages = self._stored_messages(engine)
+            if replaces:  # in the middle of an edit, see `_reply_in`
+                messages = self._stored_messages(engine, engine.edit_so_far(*replaces) or [])
             if not messages and not allow_empty:
                 return  # don't persist empty chats
             if mark == chat.saved_mark or (chat.emit is not None and sessions.newer(session)):
@@ -2084,17 +2158,19 @@ class Gateway:
         done in the usual folder, where the file isn't."""
         at = chat.engine.state.workspace
         if at != chat.opened_in:
+            # What it made before that is still in the chat, to be opened from there.
+            storage.put(_WORKED_IN, str(chat.opened_in), str(chat.opened_in))
             chat.opened_in, chat.missing_folder = at, ""
             chat.session["workspace"] = "" if at == self._default_workspace else str(at)
 
-    def _save_step(self, chat: _Chat) -> None:
+    def _save_step(self, chat: _Chat, replaces: tuple[list[dict], int] | None = None) -> None:
         """Store a chat in the middle of a turn.
 
         A turn can run for many minutes, and what the app is closed or killed in the middle of was
         only stored at its end: the question and all the work so far were gone. A step begins with
         every message complete and every tool call answered."""
         try:
-            self._save_current(chat)
+            self._save_current(chat, replaces=replaces)
         except Exception:
             _log.warning("failed to save chat during a turn", exc_info=True)
 
@@ -2122,7 +2198,7 @@ class Gateway:
                 _log.warning("could not read chat %s again", chat.id, exc_info=True)
                 return
             chat.session = newer
-            _load(chat.engine, newer["messages"])
+            _open_stored(chat)
             self._activate_session_project(chat)
             chat.saved_mark = self._chat_mark(chat)
 
@@ -2428,6 +2504,7 @@ class Gateway:
 
     def _go_first(self, spec: str) -> None:
         """A message for a local model is next, before everything that nobody waits for."""
+        self._ahead.stop()
         self._stop_learning()
         for errand in list(self._errands):
             if self._model_id(errand.model) == self._model_id(spec):
@@ -2438,6 +2515,7 @@ class Gateway:
     def _end_errands(self, why: str, only: str = "", but: str = "") -> None:
         """Somebody has decided about the memory, so what goes on unseen there is over: all of it,
         what *only* one model does, or all *but* what that one does."""
+        self._ahead.stop()
         self._stop_learning()
         for errand in list(self._errands):
             same = self._model_id(errand.model) == self._model_id(only or but)
@@ -2445,6 +2523,38 @@ class Gateway:
                 continue
             errand.why = why
             errand.hang_up()
+
+    def read_ahead(self, chat: _Chat) -> None:
+        """Have the model of *chat* read what comes with the next message there, if it is in memory
+        and nobody needs it (read_ahead.py). Asked for by the page: when the model has come in, and
+        when somebody begins to write."""
+        self._ahead.begin((chat, chat.spec), lambda: self._read_ahead(chat))
+
+    def _read_ahead(self, chat: _Chat) -> None:
+        engine = chat.engine
+        read = getattr(engine.client, "read_ahead", None)
+        if read is None or not self._runs_here(engine):
+            return
+        row, _ = self._in_memory(self._spec_of(engine))
+        if row.get("state") != "loaded" or row.get("reload"):
+            return
+        engine.context_window()  # may ask Ollama, and a message must not wait for that
+        # Not between two steps of a reply either: a model keeps what it has read of one chat, and
+        # the next step would find the other one there.
+        replies = any(c.emit is not None and self._runs_here(c.engine) for c in self._all_chats())
+        errands = any(not errand.ended for errand in list(self._errands))
+        if replies or errands or _learn.passes.using() or not chat.lock.acquire(blocking=False):
+            return
+        try:
+            if chat.deleted:
+                return
+            self._rebuild_suffix(chat)
+            with self._chat_settings_applied(chat):
+                request = engine.next_request()
+        finally:
+            chat.lock.release()
+        if request is not None:
+            read(**request)
 
     # -- in the background ----------------------------------------------------
 
@@ -2531,6 +2641,7 @@ class Gateway:
                 {
                     "id": job.id,
                     "title": job.label,
+                    "command": job.kind == "bash",
                     "now": job.now,
                     "seconds": int(now - job.started_at),
                 }
@@ -2567,7 +2678,7 @@ class Gateway:
     def list_chats(self) -> list[dict]:
         self._flush()
         out, marks = [], self.chat_marks()
-        for s in sessions.list_all():
+        for s in [*self._never_stored(), *sessions.list_all()]:
             out.append(
                 {
                     "id": s["id"],
@@ -2583,6 +2694,21 @@ class Gateway:
             if mark == "new":  # and deleted, in the terminal
                 self._seen(chat_id)
         return out
+
+    def _never_stored(self) -> list[dict]:
+        """Chats that are only in memory, because the disk is full. They stood in no list, so
+        another click and there was no way back to them, although nothing was lost yet."""
+        with self._chat_lock:
+            kept = [
+                (chat.session, self._stored_messages(chat.engine))
+                for chat in self._chats.values()
+                if not (chat.saved_mark[0] or chat.emit or chat.deleted)
+            ]
+        return [
+            {**session, "turns": len(_visible_user_indices(messages))}
+            for session, messages in kept
+            if messages
+        ]
 
     def render_messages(
         self, messages: list[dict], uploads: dict | None = None, edits: Collection[dict] = ()
@@ -2691,13 +2817,14 @@ class Gateway:
             if not undone:
                 return {"error": problems[0].replace(path, name) + "."}
             state.update(edit_history=[e for e in state.edit_history if e is not change])
-            step["content"] = f"{step['content']}\n{steps.UNDONE}"
+            gone = change["op"] == "create"
+            step["content"] += f"\n{steps.DELETED_AGAIN if gone else steps.UNDONE}"
             step.pop("_sent", None)
             self._save_current(chat, touch=False)
         finally:
             chat.lock.release()
-        back = "is deleted again" if change["op"] == "create" else "is as it was before"
-        return {"ok": True, "said": f"{name} {back}"}
+        back = "was deleted again" if gone else "is as it was before"
+        return {"ok": True, "said": f"{name} {back}", "gone": gone}
 
     def add_page(self, page: dict, chat: _Chat | None = None) -> tuple[dict, int]:
         """Keep the page beside the extension's side panel as a file for the next message.
@@ -2730,12 +2857,12 @@ class Gateway:
                 found = sessions.search_close(query, limit=limit)
         except Exception:
             _log.warning("chat search failed", exc_info=True)
-            return {"query": query, "results": [], "close": False}
+            return {"error": "Your chats couldn't be searched. Try again."}
         names = {p["id"]: p["name"] for p in projects.list_all()} if found else {}
         results = []
         for data, words in found:
             known = f"{data['title']} {names.get(data.get('project_id'), '')}"
-            around = sessions.snippets(data["messages"], words, title=known)
+            around = sessions.snippets(data["said"], words, title=known)
             results.append(
                 {
                     "id": data["id"],
@@ -2857,7 +2984,7 @@ class Gateway:
 
         found: Path | None = None
         workspace = (chat or self._open).engine.state.workspace
-        for folder in (workspace, *self._remembered(_WORKED_IN)):
+        for folder in (workspace, self._default_workspace, *self._remembered(_WORKED_IN)):
             try:
                 there = _resolve_contained(path, folder)
                 found = there if found is None or there.exists() else found
@@ -2875,7 +3002,8 @@ class Gateway:
             (open_file.open_file if opens else open_file.show_in_folder)(found)
         except (OSError, ValueError):
             _log.warning("could not open a file", exc_info=True)
-            return {"error": f"{found.name} couldn\u2019t be opened."}, 500
+            instead = " You can still show it in its folder." if how == "open" else ""
+            return {"error": f"{found.name} couldn\u2019t be opened.{instead}"}, 500
         return {"ok": True}, 200
 
     def _note_upload_folder(self, workspace: Path) -> None:
@@ -3117,15 +3245,14 @@ class Gateway:
             attachments = [kept / folder for kept in self._upload_folders()] if folder else []
             try:
                 sessions.delete(chat_id)
-            except OSError:
+            except OSError as exc:
                 # Windows won't delete a file another program has open, a backup for instance.
                 _log.warning("could not delete chat %s", chat_id, exc_info=True)
-                return {"error": "Another program is using its file. Try again in a moment."}
+                in_use = "Another program is using its file. Try again in a moment."
+                return {"error": storage.cannot_save(exc) or in_use}
             for copies in attachments:
                 shutil.rmtree(copies, ignore_errors=True)
-            # The page says the chat is deleted, and SQLite only marks its place as free: every
-            # word stayed readable in the file. A third of a second for 400 long chats.
-            storage.compact()
+            storage.compact(worth=0.25)
             # Remove from any project
             for proj in projects.list_all():
                 if chat_id in proj.get("chats", []):
@@ -3173,10 +3300,13 @@ class Gateway:
             if not hang_up.stopped():
                 _log.warning("autotitle: model call failed, falling back", exc_info=True)
             return ""
-        # A small model can repeat what it was asked for: a chat was called "3-6 plain words".
+        # A small model can repeat what it was asked for: a chat was called "3-6 plain words". With a
+        # 3 in the message as well, the whole request was taken for a name.
         words, asked, said = (
             set(re.findall(r"\w+", text.casefold())) for text in (title, _NAME_IT, convo)
         )
+        if len(words) > 2 and title.casefold() in _NAME_IT.casefold():
+            return ""
         return title if words - asked or words & said else ""
 
     def _list_chat(self, engine, session: dict, emit, save) -> str:
@@ -3282,18 +3412,19 @@ class Gateway:
         return session["title"] != given
 
     def rename_chat(self, chat_id: str, title: str) -> dict:
-        title = (title or "").strip()
-        chat = self._known(chat_id)
-        if chat is not None:
-            with self._chat_lock:  # a step of its reply can be on its way to the disk
-                chat.session["title"] = title or "New chat"
-                self._save_current(chat)
-        else:
-            data = sessions.load(chat_id)
-            if data:
-                data["title"] = title or "New chat"
-                sessions.save(data, touch=False)
+        if self._note_in_chat(chat_id, title=(title or "").strip() or "New chat") is None:
+            return {"error": _CHAT_GONE}
         return {"chats": self.list_chats()}
+
+    def _note_in_chat(self, chat_id: str, **fields: Any) -> dict | None:
+        """Change what stands beside the messages of a chat, open or not, also while a reply is
+        written in it. Returns the chat, None when there is no such chat."""
+        with self._chat_lock:  # a step of its reply can be on its way to the disk
+            chat = self._known(chat_id)
+            session = chat.session if chat is not None else sessions.load(chat_id)
+            if session is not None:
+                sessions.note(session, **fields)
+        return session
 
     # -- projects ------------------------------------------------------------
 
@@ -3315,7 +3446,11 @@ class Gateway:
         return {"project": proj, "projects": self.list_projects()}
 
     def delete_project(self, project_id: str) -> dict:
-        projects.delete(project_id)
+        try:
+            projects.delete(project_id)
+        except OSError:
+            _log.warning("could not delete project %s", project_id, exc_info=True)
+            return {"error": "Another program is using its file. Try again in a moment."}
         self._apply_project_texts()
         return {"projects": self.list_projects()}
 
@@ -3330,6 +3465,8 @@ class Gateway:
         return {"project": proj, "projects": self.list_projects()}
 
     def add_chat_to_project(self, project_id: str, chat_id: str) -> dict:
+        if self._known(chat_id) is None and sessions.load(chat_id) is None:
+            return {"error": _CHAT_GONE}  # "Moved to Garden", it said, and nothing was there
         proj = projects.add_chat(project_id, chat_id)
         if proj is None:
             # Filing into a project that is gone used to stamp the chat with its id anyway,
@@ -3340,17 +3477,10 @@ class Gateway:
         for other in projects.list_all():
             if other["id"] != project_id and chat_id in other.get("chats", []):
                 projects.remove_chat(other["id"], chat_id)
-        # Also update the session's project_id
-        data = sessions.load(chat_id)
-        if data:
-            data["project_id"] = project_id
-            sessions.save(data, touch=False)
-        chat = self._known(chat_id)
-        if chat is not None:
-            # What is in memory is flushed back to disk (`_save_current`), so without
-            # this the write above was overwritten at once and filing the open chat
-            # did nothing.
-            chat.session["project_id"] = project_id
+        # In the chat as well, and in the copy that is in memory: what is there is flushed back to
+        # disk (`_save_current`), and filing the open chat did nothing.
+        self._note_in_chat(chat_id, project_id=project_id)
+        if (chat := self._known(chat_id)) is not None:
             self._apply_project_text(chat.engine, chat.session)
         return {
             "project": proj,
@@ -3360,16 +3490,11 @@ class Gateway:
 
     def remove_chat_from_project(self, project_id: str, chat_id: str) -> dict:
         proj = projects.remove_chat(project_id, chat_id)
-        data = sessions.load(chat_id)
-        if data and data.get("project_id") == project_id:
-            data["project_id"] = ""
-            sessions.save(data, touch=False)
         chat = self._known(chat_id)
+        data = sessions.load(chat_id) if chat is None else chat.session
+        if data and data.get("project_id") == project_id:
+            self._note_in_chat(chat_id, project_id="")
         if chat is not None:
-            # Same in-memory copy as in add_chat_to_project: clear it too, or
-            # the next flush files the chat straight back.
-            if chat.session.get("project_id") == project_id:
-                chat.session["project_id"] = ""
             self._apply_project_text(chat.engine, chat.session)
         return {
             "project": proj,
@@ -3443,7 +3568,9 @@ class Gateway:
                 self._routine_call = call
                 try:
                     if self._runs_here(worker):
-                        if not self._routine_may_load(self._routine_id, spec):
+                        # "Run now" is the person's own word, as a message to that model is.
+                        asked = routine.get("asked")
+                        if not asked and not self._routine_may_load(self._routine_id, spec):
                             return None
                         self._bring_in_model(worker, lambda *_: None, call)
                     if not call.ended:
@@ -3460,8 +3587,12 @@ class Gateway:
                             web=web,
                             stop_asked=self._routine_stop.is_set,
                         )
-                except Exception:
+                except Exception as exc:
                     if not call.ended:
+                        gone = getattr(exc, "code", "") == "not_installed"
+                        # That reason has the exact name, which is what a terminal needs typed.
+                        if gone and (why := self._why_not(spec)):
+                            raise routine_agent.RoutineFailed(why, "not_installed") from exc
                         raise
             if run is None or (call.ended and not run.actions):
                 if self._routine_stop.is_set():
@@ -3514,6 +3645,8 @@ class Gateway:
         # Also with the notifications off. The page doesn't ask for `chat_marks` all day because of
         # a server, and the list of chats said nothing of its end until the page was loaded again.
         board["chats"] = list(self._unseen)
+        # Turned on in another window, the browser's side panel said nothing of it.
+        board["free"] = bool(self.agent.state.yolo)
         return board
 
     def answer_notice(self, data: dict) -> dict:
@@ -3544,7 +3677,9 @@ class Gateway:
         if running:
             state = "Running now…"
         elif routines.is_asked(rid):
-            state = "Starting…"
+            # Models on this computer answer one after the other.
+            waits = self._model_in_use() and _parse_model(self._model_spec)[0] not in CLOUD
+            state = "It starts when the reply is done." if waits else "Starting…"
         elif failing:
             state = f"It couldn't run yet, and is tried again in a few minutes. {failing[2]}"
         elif routines.is_due(routine):
@@ -3587,6 +3722,7 @@ class Gateway:
         elif action in ("on", "off"):
             found = routines.update_routine(item, enabled=action == "on")
         elif action in ("stop", "delete"):
+            routines.not_now(item)
             if self._routine_id == item:
                 self._routine_stop.set()
                 self._routine_call.hang_up()
@@ -3600,6 +3736,7 @@ class Gateway:
     # -- settings -----------------------------------------------------------
 
     def get_settings(self) -> dict:
+        self._follow_settings_file()
         # Collect models from all configured providers, flattened to one list.
         all_provider_models = _all_models(self.config, cached_only=True)
         models: list[str] = []
@@ -3969,17 +4106,27 @@ class Gateway:
         """The models of both engines, each with what any list says about it."""
         hw, context = self._computer()
         if not found.problem:
-            self.model_memory.are_here(str(m["name"]) for m in found.ollama)
+            self.model_memory.are_here((str(m["name"]) for m in found.ollama), found.asked)
 
         def fits(size: int, name: str, architecture: str = "", longest: int = 0) -> dict[str, str]:
             return hardware.verdict(
                 hw, size, name=name, architecture=architecture, context=context, longest=longest
             )
 
+        # What was downloaded for Magnitude is a mixture of experts, though not every name says so
+        # (Inkling 2 Mini, "Runs well" in the search and slow once it was here). Magnitude doesn't
+        # say what kind it is. A file of another program's it only found can be of any kind.
         models = [
-            {**m, "also": [], "can_chat": can_chat(m), **fits(m["size"], m["title"])}
+            {
+                **m,
+                "also": [],
+                "can_chat": can_chat(m),
+                **fits(m["size"], m["title"], "" if m.get("external") else "moe"),
+            }
             for m in found.magnitude
         ]
+        for m in models:
+            m["identity"] = model_hub.which_model(m["name"], m["size"])
         host = self._ollama_client().host
         for m in found.ollama:
             raw_details = m.get("details")
@@ -4006,6 +4153,8 @@ class Gateway:
                     "source": "huggingface" if name.startswith(_HF_PREFIXES) else "ollama",
                     # Nobody else has a model that was made here, from another one or from a file.
                     "again": not details.get("parent_model") and model_hub.is_published(name),
+                    # The search results say the same word of the same model from anybody else.
+                    "identity": model_hub.which_model(name, size),
                     "unsupported": m.get("unsupported") or "",
                     **(
                         {"fit": "", "fit_note": ""}
@@ -4084,6 +4233,9 @@ class Gateway:
             "effort": self.agent.state.effort or "",
             "local_available": found.running,
             "local_problem": found.problem,
+            # How many are on this computer, those that can't chat included. Without an answer from
+            # Ollama this list holds what it had earlier, so nobody knows.
+            "installed": None if found.problem or not found.running else len(facts),
             "groups": groups,
         }
 
@@ -4244,7 +4396,15 @@ class Gateway:
         }
 
     def library_search(self, query: str) -> dict:
-        return {"results": model_hub.search_library(query, *self._computer())}
+        """The library families for *query*. `better` has, by size, another file of the model that
+        runs well here where the library's own doesn't."""
+        hw, context = self._computer()
+        rows = model_hub.search_library(query, hw, context)
+        for row in rows:
+            slow = [size for size, fit in row["fits"].items() if fit in ("slow", "no")]
+            found = {s: local_models.runs_better(row["identities"][s], hw, context) for s in slow}
+            row["better"] = {size: better for size, better in found.items() if better}
+        return {"results": rows}
 
     def _memory_unused(self, besides: str = "") -> bool:
         """Whether nothing but *besides* is in memory or on its way there, in either engine, and
@@ -4388,13 +4548,19 @@ class Gateway:
         ]
         return {**status, "big": True, "models": rows, "total": sum(r["size"] for r in rows)}
 
-    def unload_model(self, model: str, everything: bool = False) -> tuple[dict, int]:
+    def unload_model(
+        self, model: str, everything: bool = False, unless_needed: bool = False
+    ) -> tuple[dict, int]:
+        """*unless_needed*: for a chat that has turned to another model. What a message in another
+        chat waits for, or is being answered by, stays."""
         provider, name = _parse_model((model or "").strip())
         big = provider == "magnitude" and magnitude.valid_model(name)
         if not (everything or big) and (
             provider != "ollama" or not model_hub.valid_model_name(name)
         ):
             return {"error": "That isn't a model on this computer."}, 400
+        if unless_needed and self._at_work(model):
+            return self.memory_status(wait=False), 200
         self._end_errands("Its model was unloaded meanwhile.", only="" if everything else model)
         if everything or not big:
             self.model_memory.unload_all() if everything else self.model_memory.unload(name)
@@ -5451,6 +5617,7 @@ class Gateway:
         from . import integrations as _integrations
         from . import memory as _memory
         from . import notes as _notes
+        from . import skills as _skills
         from . import storage as _storage
 
         self._flush()
@@ -5491,6 +5658,7 @@ class Gateway:
             "exported_at": int(time.time()),
             "store": store,
             "notes": {note.name: note.body for note in _notes.list_all()},
+            "skills": _skills.texts(),  # files too, so the store above has none of them
             "settings": scrub(self.config, settings=True),
         }
 
@@ -5597,34 +5765,44 @@ class Gateway:
                 "projects": self.list_projects(),
             }
 
-    def set_model(self, model: str) -> dict:
-        """Choose the model of the open chat, and with it of the new chats from now on.
+    def set_model(self, model: str, chat: _Chat | None = None) -> dict:
+        """Choose the model of a chat, the open one if none is named, and with it of the new chats
+        from now on.
 
         Accepts plain model names (Ollama) or 'provider:model' strings
         (e.g. 'openai:gpt-4o', 'anthropic:claude-opus-4-8'). One that can't answer is refused, and
         the model there is stays.
         """
-        model = (model or "").strip()
+        model, chat = (model or "").strip(), chat or self._open
         if not model:
-            return {"model": self._model_spec}
+            return {"model": chat.spec}
         problem = self._why_not(model)
         if problem:
-            return {"error": problem, "model": self._model_spec}
-        return self._choose(model)
+            return {"error": problem, "model": chat.spec}
+        return self._choose(model, chat)
 
-    def _choose(self, model: str) -> dict:
+    def _choose(self, model: str, chat: _Chat | None = None) -> dict:
+        self._ahead.stop()  # another one answers now
         with self._model_lock:  # so that chat, default and client are of one choice
-            error = self._activate_model(model)
+            chat = chat or self._open
+            with self._chat_lock:
+                # Looking the model up took a moment, in which another chat may have been opened and
+                # this one put away. The choice went to the one that was open by then (Dec 2026).
+                if chat.deleted:
+                    raise _Refused(409, _CHAT_GONE, "gone")
+                chat = self._chats.setdefault(chat.id, chat)
+            error = self._activate_model(model, chat)
             if error:
-                return {"error": error, "model": self._model_spec}
-            self.session["model"] = self._model_spec
-            save_error = self._set_default(self._model_spec)
+                return {"error": error, "model": chat.spec}
+            chat.session["model"] = chat.spec
+            save_error = self._set_default(chat.spec)
+        self._let_go(chat)  # stored, unless it is the open one or being answered
         if save_error:
-            return {"error": save_error, "model": self._model_spec}
-        if self._open.emit is not None and (self._open.asked or not self._open.waiting):
+            return {"error": save_error, "model": chat.spec}
+        if chat.emit is not None and (chat.asked or not chat.waiting):
             # The reply on screen is still the other model's, so the page can say from when on.
-            return {"model": self._model_spec, "after_reply": True}
-        return {"model": self._model_spec}
+            return {"model": chat.spec, "after_reply": True}
+        return {"model": chat.spec}
 
     def _set_default_model(self, model: str) -> str | None:
         """Choose the model of new chats alone (Settings). The open chat keeps the one it has,
@@ -5664,8 +5842,9 @@ class Gateway:
             return f"{name} is still being downloaded."
         return f"{name} isn't on this computer. Download it under Models, or choose another one."
 
-    def _activate_model(self, model_spec: str) -> str | None:
-        """Have the open chat answered by this model, from the next message on."""
+    def _activate_model(self, model_spec: str, chat: _Chat | None = None) -> str | None:
+        """Have a chat, the open one if none is named, answered by this model, from the next
+        message on."""
         model_spec = self._as_listed(str(model_spec or "").strip())
         provider, model_name = _parse_model(model_spec)
         if not model_name:
@@ -5675,9 +5854,11 @@ class Gateway:
         except RuntimeError as exc:
             return client_problem(provider, exc, self.config)
         with self._model_lock:
-            chat = self._open
-            self.agent.client = self.agent.engine.client = chat.client = new_client
-            self.agent.model = chat.model = model_name
+            chat = chat or self._open
+            chat.client, chat.model = new_client, model_name
+            if chat is self._open:
+                self.agent.client = self.agent.engine.client = new_client
+                self.agent.model = model_name
             chat.spec = model_spec if provider != "ollama" else model_name
             if chat.emit is None:
                 self._use_chosen_model(chat)
@@ -5820,7 +6001,9 @@ class Gateway:
         """What the composer lists when "/" is typed: the catalogue _handle_cmd answers to, then
         the commands of the folder the chat works in, which are sent like any other message."""
         rows: list[dict] = [
-            {"name": name, "args": args, "hint": hint} for name, args, hint in GATEWAY_COMMANDS
+            {"name": name, "args": args, "hint": hint}
+            for name, args, hint in GATEWAY_COMMANDS
+            if name != "token" or self.lan  # as Settings leaves out Devices while that is paused
         ]
         for name, summary in command_summaries(self.engine.state.workspace).items():
             if name not in GATEWAY_COMMAND_NAMES:
@@ -5858,7 +6041,9 @@ class Gateway:
         window. That may lie anywhere, unlike a path that comes in over HTTP (`set_workspace`).
         """
         if not self._turn_lock.acquire(blocking=False):
-            return {"error": "Cagentic is still working on a reply. Change the folder after it."}
+            return {
+                "error": "Cagentic is still working on a reply. Change the folder when it is done."
+            }
         try:
             try:
                 folder = self.workspace_policy.allow(path)
@@ -6249,9 +6434,8 @@ class Gateway:
         """
         try:
             self._begin_reply(emit, chat)
-            # An edit is stored when it is done: until then the chat as it was is the one to keep.
-            save = (lambda: None) if replaces else (lambda: self._save_step(chat))
-            self._answer(chat, message, emit, save, panels)
+            # Until an edit has the first step of a new answer, the chat as it was is the one to keep.
+            self._answer(chat, message, emit, lambda: self._save_step(chat, replaces), panels)
         finally:
             try:
                 self._end_reply(chat)
@@ -6349,6 +6533,8 @@ class Gateway:
                 if waiting and state == "error":
                     raise _NoReply(row["error"], row["code"])
                 if waiting and known and not row:
+                    if call.ended:
+                        break  # by the person's own Stop, which is no failure to tell in red
                     if self._memory_of(spec).was_cancelled(_parse_model(spec)[1]):
                         name = self._called(spec)
                         raise _NoReply(f"Loading {name} was cancelled, so there is no answer.")
@@ -6541,6 +6727,7 @@ class Gateway:
             engine.get_ready = get_ready
             place = 0  # in the line, when the model was last asked
             try:
+                self._follow_settings_file()
                 # Refresh the user's live goals/calendar context before every turn.
                 self._rebuild_suffix(chat)
                 with self._chat_settings_applied(chat, panels=panels):
@@ -7803,10 +7990,16 @@ class _Handler(BaseHTTPRequestHandler):
             result, status = gw.load_model(str(self._body().get("model") or ""))
             self._json(result, status=status)
             return
+        if path == "/api/models/ahead":
+            gw.read_ahead(self._shown_chat(self._body(), away=True))
+            self._json({"ok": True})
+            return
         if path == "/api/models/unload":
             data = self._body()
             result, status = gw.unload_model(
-                str(data.get("model") or ""), everything=data.get("all") is True
+                str(data.get("model") or ""),
+                everything=data.get("all") is True,
+                unless_needed=data.get("unless_needed") is True,
             )
             self._json(result, status=status)
             return
@@ -7819,8 +8012,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/model":
             data = self._body()
-            self._shown_chat(data)  # the choice is for that one
-            self._json(gw.set_model(str(data.get("model", ""))))
+            self._json(gw.set_model(str(data.get("model", "")), self._shown_chat(data)))
             return
         if path == "/api/projects/create":
             b = self._body()

@@ -197,6 +197,16 @@ def test_a_reminder_says_when_it_rings():
     assert "tomorrow at 09:00" in said and kept.id in said
 
 
+def test_the_time_that_is_left_is_the_time_that_was_asked_for():
+    """ "in 2 hours" came back with "in 1h": a blink later 1 hour and 59 minutes are left."""
+    for said, left in (
+        ("in 2 hours", "in 2h"),
+        ("in 110 minutes", "in 1h 50m"),
+        ("in 5 min", "5m"),
+    ):
+        assert _call("reminder_add", text=said, when=said).endswith(f"{left})"), said
+
+
 def test_a_time_that_is_not_understood_saves_nothing_and_says_how():
     for said in ("whenever", "every 2 hours", "2023-12-26 09:00"):
         answer = _call("reminder_add", text="Call the dentist", when=said)

@@ -422,6 +422,10 @@ def test_several_models_in_one_repository_are_told_apart(monkeypatch):
         # (mradermacher/Voidspark-26B-A4B-i1-GGUF).
         ({"Voidspark-26B-A4B.imatrix.gguf": 0.02}, []),
         ({"imatrix.gguf": 0.02, "Holo-3.1-35B-A3B-Q4_K_M.gguf": 22}, ["Q4_K_M"]),
+        # The words that a model knows, without the model: "Recommended for this computer" was all
+        # there is in Kuberwastaken/Kimi-K3-GGUF.
+        ({"Kimi-K3-tokenizer.gguf": 0.9}, []),
+        ({"ggml-vocab.gguf": 0.01, "Tokenizer-Free-7B-Q4_K_M.gguf": 4}, ["Q4_K_M"]),
         # A kind of helper that no list knows yet is still named after its model and tiny beside
         # it (unsloth/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF). A distilled model isn't one.
         (
@@ -747,6 +751,7 @@ def test_search_maps_hub_fields_and_falls_back_without_expand(monkeypatch):
         "architecture": "",
         "context_length": 32768,
         "completes": False,
+        "read_whole": True,
         "vision": True,
         "cannot_chat": "",
     }
@@ -1023,6 +1028,13 @@ def test_a_search_begins_with_what_was_meant(monkeypatch, typed, first):
         assert len(names) == len(first.split())
 
 
+def test_a_result_says_which_model_it_is_whoever_packed_it(monkeypatch):
+    # So that the page can say of one from Ollama that it is here already.
+    _hugging_face(monkeypatch, *SHELF)
+    found = model_hub.find("qwen3 8b")["results"]
+    assert found[0]["identity"] == model_hub.which_model("qwen3:8b") == "qwen3 8b"
+
+
 def test_an_order_that_was_asked_for_is_kept(monkeypatch):
     _hugging_face(monkeypatch, *SHELF)
     loads = [row["downloads"] for row in model_hub.find("qwen3 8b", "downloads")["results"]]
@@ -1166,9 +1178,15 @@ def test_a_search_says_what_is_too_big_before_it_is_opened(monkeypatch):
     assert giant["fit_note"] == (
         "Needs at least 132 GB; this computer has 64 GB of memory and 16 GB on the graphics card"
     )
-    # What fits takes a look at the files, so nothing is said of it yet.
-    assert {row["fit"] for name, row in rows.items() if row is not giant} == {"unknown"}
-    assert all(row["fit_note"] == "" for row in rows.values() if row is not giant)
+    # What one looks for is what runs well, and a click on each row was the way to learn it. It is
+    # said where any file of that size does. 284 billion parameters take a look at the files.
+    small = {name: row["fit"] for name, row in rows.items() if row is not giant}
+    assert small == {
+        "DeepSeek-V4-GGUF": "unknown",
+        "DeepSeek-Q-14B-GGUF": "good",
+        "DeepSeek-7B-GGUF": "good",
+    }
+    assert rows["DeepSeek-7B-GGUF"]["fit_note"] == "Fits your graphics card"
     # With the models on another computer nothing is known.
     away = model_hub.Here(Hardware(elsewhere=True))
     assert {row["fit"] for row in model_hub.find("", here=lambda: away)["results"]} == {"unknown"}
@@ -1195,9 +1213,9 @@ def test_a_build_that_fits_stands_for_one_that_does_not(monkeypatch):
         rows = model_hub.find("deepseek 7b", here=lambda: here)["results"]
         return rows[0]["author"], rows[0]["fit"], [row["fit"] for row in rows[0]["variants"]]
 
-    # The maker's has 16 bits: 15 GB.
-    assert leader(BIG_PC) == ("deepseek-ai", "unknown", ["unknown"])
-    assert leader(LAPTOP) == ("bartowski", "unknown", ["no"])
+    # The maker's has 16 bits, 15 GB: slow on the card's 16, where the other one runs well.
+    assert leader(BIG_PC) == ("bartowski", "good", ["slow"])
+    assert leader(LAPTOP) == ("bartowski", "slow", ["no"])
 
 
 def test_a_part_of_a_model_says_nothing_about_the_model(monkeypatch):
@@ -1215,6 +1233,46 @@ def test_a_part_of_a_model_says_nothing_about_the_model(monkeypatch):
     model_hub.clear_cache()
     row = model_hub.find("deepseek", here=lambda: here)["results"][0]
     assert row["unsupported"] == "no deepseek9"
+
+
+def test_a_split_model_without_a_size_in_its_name_is_not_said_to_run_well(monkeypatch):
+    # Kimi K3 on 26 December 2026: "Runs well" in the first row of the results, and 541 GB on its
+    # page. Hugging Face had read the first of its parts, and that one holds next to nothing.
+    parts = [f"UD-IQ1_S/Kimi-K3-UD-IQ1_S-{n:05}-of-00012.gguf" for n in range(1, 13)]
+    first = {"architecture": "kimi3", "total": 2_100_000_000, "context_length": 1048576}
+    giant = {**_found("unsloth/Kimi-K3-GGUF", *parts), "gguf": first}
+    # Somebody's toy of that name says nothing about it either.
+    toy = {**_found("somebody/Kimi-K3-GGUF", "Kimi-K3-Q4_K_M.gguf"), "gguf": first}
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: [giant, toy])
+    rows = model_hub.find("kimi k3", here=lambda: BIG_PC)["results"]
+    found = {row["author"]: row["fit"] for r in rows for row in (r, *r["variants"])}
+    assert found == {"unsloth": "unknown", "somebody": "good"}
+    # With its size in the name there is something to hold against what was read.
+    named = [f"Qwen4-32B-Q4_K_M-{n:05}-of-00002.gguf" for n in (1, 2)]
+    known = {**first, "total": 32_000_000_000, "architecture": "llama"}
+    repo = {**_found("bartowski/Qwen4-32B-GGUF", *named), "gguf": known}
+    model_hub.clear_cache()
+    monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None: [repo])
+    assert model_hub.find("qwen4", here=lambda: BIG_PC)["results"][0]["fit"] == "slow"
+
+
+def test_the_parts_of_a_model_that_cannot_run_are_not_said_to_run_well(monkeypatch):
+    # Baekpica/MiniMax-M3.1-Flash-VQ-GGUF: two parts of a kind that no Ollama knows. Its page says
+    # that, and once it had been open the row beside it said "Runs well".
+    name, sees = "a/MiniMax-M3.1-Flash-VQ-GGUF", "image-text-to-text"
+    repo = _found(name, "vision-bf16.gguf", "embed-tokens-bf16.gguf", purpose=sees)
+    repo["gguf"] = {"architecture": "minimax_m3_vq", "total": 900_000_000}
+    tree = _tree(("vision-bf16.gguf", 1.7), ("embed-tokens-bf16.gguf", 2.5), unit=GB)
+    says = lambda path, params=None: tree if "/tree/" in path else [repo]  # noqa: E731
+    monkeypatch.setattr(model_hub, "_hf_get", says)
+
+    def fit(cannot_run) -> str:
+        here = BIG_PC._replace(cannot_run=lambda kind, _repo: cannot_run)
+        return model_hub.find("minimax", here=lambda: here)["results"][0]["fit"]
+
+    model_hub.hf_files(repo["id"])
+    assert fit("Ollama can't run this model yet") == "unknown"
+    assert fit("") == "good"  # of a kind that it does know
 
 
 def test_what_cannot_run_is_marked_and_comes_last(monkeypatch):
@@ -1430,6 +1488,43 @@ def test_library_search_matches_name_and_description():
 )
 def test_the_library_is_searched_the_way_people_remember_a_name(typed, first):
     assert [m["name"] for m in model_hub.search_library(typed)][:1] == [first]
+
+
+@pytest.mark.parametrize(
+    "typed, asked",
+    [
+        ("gpt-oss 120b", "120b"),
+        ("gemma 27b", "27b"),
+        ("ollama run llama3.1:8b", "8b"),
+        ("qwen4 35b", "35b-a3b"),
+        ("gpt-oss", ""),
+        ("gpt-oss 7b", ""),
+    ],
+)
+def test_a_library_search_says_which_size_was_asked_for(typed, asked):
+    # The page answered "gpt-oss 120b" with "20B runs well".
+    assert model_hub.search_library(typed)[0]["asked"] == asked
+
+
+@pytest.mark.parametrize(
+    "typed, listed",
+    [
+        ("mistral small", False),  # answered with Ministral 3 and Devstral Small 2
+        ("mistral-small3.2:24b", False),
+        ("llama 4", False),
+        ("qwen4 8b", False),
+        ("mistral", True),
+        ("gemma 27b", True),
+        ("gpt-oss:20b", True),
+        ("qwem3", True),  # a slip of the finger
+        # What a model can do is no name that could be missing.
+        ("coding", True),
+        ("qwen vision", True),
+        ("", True),
+    ],
+)
+def test_a_library_search_says_when_the_model_that_was_named_is_not_listed(typed, listed):
+    assert {row["only_close"] for row in model_hub.search_library(typed)} == {not listed}
 
 
 def test_a_library_search_puts_names_before_descriptions():
@@ -1970,7 +2065,9 @@ def test_a_waiting_download_says_what_for_and_goes_on_at_once_when_asked():
     assert row["state"] == "running" and row["rate"] is None and row["eta"] is None
     assert row["status"] == ("The connection to the download server dropped. Trying again in 60s…")
     assert (row["completed"], row["total"]) == (40, 100)
-    manager.start("phi4")  # "Try now"
+    # "Try now": the row went on counting down until somebody looked again, so the press did nothing.
+    said = manager.start("phi4")["status"]
+    assert said == "The connection to the download server dropped. Trying again…"
     _until(lambda: script.connections == 2 and "is kept" in manager.list()[0]["status"])
     assert "goes on as soon as it can" in manager.list()[0]["status"]  # no more counting down
     manager.start("phi4")

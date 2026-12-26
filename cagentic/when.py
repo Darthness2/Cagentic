@@ -12,13 +12,30 @@ caller can still ask for a date. Everything is local time, on the clock of this 
 from __future__ import annotations
 
 import calendar
+import contextlib
 import re
+import sys
 import time
 import unicodedata
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
 MORNING = 9  # when only a day is named
+
+
+def follow_the_zone() -> None:
+    """Take over the time zone the computer has now.
+
+    On Windows and on Linux a program goes on with the one it was started in, and the app is in the
+    tray for weeks: after a flight, "at 15:00" still meant 15:00 at home.
+    """
+    if sys.platform != "win32":
+        time.tzset()
+        return
+    import ctypes
+
+    with contextlib.suppress(AttributeError, OSError):
+        ctypes.CDLL("ucrtbase")._tzset()  # which Python only offers elsewhere
 
 
 @dataclass(frozen=True)

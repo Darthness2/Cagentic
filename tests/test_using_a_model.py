@@ -63,6 +63,7 @@ def page(expr: str, *names: str, before: str = ""):
 
 
 _NAMING = (
+    "isBig",
     "_MODEL_WORDS",
     "_MODEL_SPACED",
     "_MODEL_BUILD",
@@ -139,10 +140,25 @@ def test_two_builds_of_one_model_can_be_told_apart() -> None:
         "Qwen3 8B (qwen3:8b)",
         "Qwen3 8B (qwen3-8b)",
     ]
+    # One model in both engines was told apart by "(Qwen4-35B-A3B-UD-Q4_K_M.gguf)", or not at all.
+    big = "magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf"
+    for ours in (q4, "qwen4:35b-a3b"):
+        both = ["Qwen4 35B A3B (Ollama)", "Qwen4 35B A3B (Magnitude)"]
+        assert titles(ours, big, installed=(ours, big)) == both
+    assert titles(q4, q6, big, installed=(q4, q6, big)) == [
+        "Qwen4 35B A3B (Q4_K_M, Ollama)",
+        "Qwen4 35B A3B (Q6_K)",
+        "Qwen4 35B A3B (Magnitude)",
+    ]
 
 
+_BOLT = (
+    "magnitude:hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF/"
+    "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf"
+)
 # As the two engines, Hugging Face, OpenAI, Anthropic and the services in their place spell names.
 _SPELLINGS = [
+    *(_BOLT, "hf.co/x/Foo-30B-A3B-24GB-Q4_K_M-GGUF:Q4_K_M", "foo:7b-16gb", "24gb", "me/x-8GB"),
     *("qwen4:35b-a3b", "ollama:qwen4:35b-a3b", "llama3.2", "llama3.2:latest", "gemma4:e4b-it-qat"),
     *("llama3.1:8b-instruct-q4_K_M", "llama3.2:3b-text-fp16", "mixtral:8x7b", "command-r7b"),
     *("phi4-mini-reasoning:3.8b", "deepseek-coder-v2:16b", "gpt-oss:120b-cloud", "me/my-model:v2"),
@@ -204,8 +220,15 @@ def test_a_name_is_read_right_however_it_is_put_together() -> None:
         "constructor:7b": "Constructor 7B",
         "lfm2.5:8b": "LFM2.5 8B",  # as Hugging Face's copy of it reads
         "gemma4:12b-it-qat": "Gemma 4 12B QAT",
+        # "24GB" is the graphics card it was made to fit. The heading said it above "About 22 GB",
+        # so the model had two sizes.
+        _BOLT: "NVIDIA Nemotron 3.5 Bolt 74B A9B",
+        "hf.co/x/Foo-30B-A3B-24GB-Q4_K_M-GGUF:Q4_K_M": "Foo 30B A3B",
     }
     assert dict(zip(names, titles(*names))) == names
+    # Where it is all that tells two files apart it is said, as any other build.
+    bigger = _BOLT.replace("24GB", "32GB")
+    assert titles(_BOLT, installed=(_BOLT, bigger)) == ["NVIDIA Nemotron 3.5 Bolt 74B A9B (24GB)"]
 
 
 @needs_node
@@ -369,7 +392,7 @@ const wait={phase:'loading',spec:'gemma3:12b',since:0,again:false};
 const LOAD_TIMES_KEY='k', localStorage={getItem:()=>SAVED,setItem(){}};
 const getThread=()=>({querySelectorAll:()=>({length:1})});
 """
-_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "waitLabel")
+_WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "loadStep", "waitLabel")
 _WAITING += ("isBig", "firstLoad", "waitHint")
 
 
@@ -401,6 +424,30 @@ def test_a_model_that_is_loading_is_not_called_thinking() -> None:
 
 
 @needs_node
+def test_the_line_keeps_the_model_while_its_engine_starts_and_room_is_made() -> None:
+    """Within thirteen seconds one message read "Loading LFM2.5", "Starting Magnitude", "Making room in
+    memory", "Starting Magnitude" and "Loading LFM2.5 into memory", in the chat and in the header.
+    Somebody had chosen a model, and no Magnitude."""
+    big = "magnitude:hf:LiquidAI/LFM2.5-350M-GGUF/LFM2.5-350M-Q4_K_M.gguf"
+    for spec, name, engine in (
+        (big, "LFM2.5 350M", "Magnitude"),
+        ("gemma3:12b", "Gemma 3 12B", "Ollama"),
+    ):
+        setup = _WAIT.replace("SAVED", json.dumps(json.dumps({spec.lower(): 9}))).replace(
+            "gemma3:12b", spec
+        )
+        steps = """['engine','room',''].map(why=>{ wait.waitsFor=why;
+            return [waitLabel(), waitHint(2), waitHint(5), memDetail({name:wait.spec,state:'loading',waits_for:why})]; })"""
+        names = (*_WAITING, "memStays", "memSlow", "memDetail")
+        line, menu = f"Loading {name} into memory", "Loading into memory…"
+        assert page(steps, *names, before=setup + "const mem={unified:false,rows:new Map()};") == [
+            [line, "", f"{engine}, which runs this model, is starting.", menu],
+            [line, "", "Making room in memory first.", menu],
+            [line, "", "The next messages won’t wait for this.", menu],
+        ]
+
+
+@needs_node
 def test_the_first_load_of_a_big_model_says_that_it_takes_minutes() -> None:
     """The menu said so at every load, also at the tenth, and the chat, where somebody was waiting,
     never: a model of 229 MB stood there as "Loading" for four minutes."""
@@ -413,8 +460,10 @@ def test_the_first_load_of_a_big_model_says_that_it_takes_minutes() -> None:
         row = json.dumps({"name": model, "state": "loading", "waits_for": ""})
         return page(f"[waitHint(5), waitHint(70), memDetail({row})]", *names, before=setup)
 
-    first = "The first time takes a few minutes."
-    assert said({}) == [first, first, f"Loading. {first}"]
+    # Why, too: under a model of 229 MB the minutes alone looked like a mistake.
+    first = "The first time can take a few minutes"
+    why = f"{first}: Magnitude tries out what runs fastest here."
+    assert said({}) == [why, why, f"Loading. {first}."]
     later = "The next messages won’t wait for this."
     assert said({model.lower(): 40}) == [later, later, "Loading into memory…"]
 
@@ -428,8 +477,11 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     const clock=()=>Date.now();
     const LOAD_TIMES_KEY='k', localStorage={getItem:()=>kept.k||'{}',setItem:(k,v)=>{ kept.k=v; }};
     const live={thinking:{}}, mbKey=n=>n, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{};
+    const loadHeld=new Map(), loadWaited=new Map(), state={chats:[]};
+    const memKey=mbKey, mm={catalog:{groups:[{models:[{spec:'gemma3:12b',size:8e9}]}]}};
     """
-    names = ("loadTimes", "noteLoadTime", "setWaitPhase", "waitForModel")
+    names = ("loadTimes", "noteLoadTime", "setWaitPhase", "waitForModel", "noteHeld", "loadWaits")
+    names += ("catalogRow",)
 
     def learned(*steps: str) -> dict:
         said = f"({', '.join(steps)}, [loadTimes(), Math.round((Date.now()-wait.since)/1000)])"
@@ -441,6 +493,51 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     assert learned(ready)[0] == {"gemma3:12b": 5}
     assert learned(other) == [{}, 0]
     assert learned(other, other.replace("loading", "ready"))[0] == {}
+    # What a load waited for before it began, such as the reply in another chat, is no part of it.
+    begins = "(wait.waitsFor='reply', waitForModel({model:'gemma3:12b',state:'loading'}))"
+    assert learned(begins, ready)[0] == {}
+    # "(8 GB)" stands there before Ollama has been asked for it, or it came a second or two later.
+    begins = "waitForModel({model:'gemma3:12b',state:'loading',size:0})"
+    assert page(f"({begins}, wait.size)", *names, before=setup) == 8e9
+
+
+@needs_node
+def test_the_clock_of_a_load_begins_with_the_loading() -> None:
+    """ "Waiting for the reply in “A lighthouse keeper” 2m 24s" went on as "Loading LFM2.5 350M into memory
+    2m 25s" in the first second of loading it."""
+    setup = r"""
+    const now=Date.now(), state={chats:[],busy:false}, live={thinking:{}};
+    const wait={phase:'loading',spec:'gemma3:12b',since:now-145000,waitsFor:'reply',size:0};
+    const mem={rows:new Map([['gemma3:12b',{name:'gemma3:12b',state:'loading',waits_for:'reply'}]]),
+      also:new Map(),since:new Map([['gemma3:12b',now-146000]])};
+    const mbKey=n=>n, plainTitle=t=>t, modelTitle=n=>n, clock=()=>Date.now();
+    const setWaitPhase=()=>{}, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{};
+    const mm={catalog:null}, loadHeld=new Map(), loadWaited=new Map(), secs=()=>Math.round((Date.now()-loadSince('gemma3:12b'))/1000);
+    const told=why=>{ mem.rows.get('gemma3:12b').waits_for=why; waitForModel({model:'gemma3:12b',state:'loading',waits_for:why}); return secs(); };
+    """
+    names = (
+        "isBig",
+        "memKey",
+        "memRow",
+        "memSince",
+        "loadHeldBy",
+        "loadSince",
+        "loadWaits",
+        "noteHeld",
+        "waitForModel",
+        "catalogRow",
+    )
+    # Its own steps, such as starting the engine, are part of the loading.
+    assert page("[secs(), told('reply'), told('engine'), told('')]", *names, before=setup) == [
+        146,
+        146,
+        0,
+        0,
+    ]
+    before = setup.replace("waitsFor:'reply'", "waitsFor:''").replace(
+        "waits_for:'reply'", "waits_for:''"
+    )
+    assert page("[secs(), told('engine'), told('')]", *names, before=before) == [146, 146, 146]
 
 
 _STATE = r"""
@@ -455,6 +552,8 @@ _STATES = (
     "memKey",
     "memRow",
     "memSince",
+    "loadHeld",
+    "loadHeldBy",
     "loadSince",
     "isBig",
     "memCan",
@@ -466,6 +565,7 @@ _STATES = (
     "providerName",
     "atHome",
     "loadWaits",
+    "loadStep",
     "isFirstPull",
     "firstPull",
     "comingModel",
@@ -494,6 +594,9 @@ def test_the_dot_beside_the_model_is_about_the_model() -> None:
     assert look(gemma) == ("idle", "")
     assert look(gemma, rows=[{"name": gemma, "state": "loaded"}]) == ("ready", "")
     assert look(gemma, rows=[{"name": gemma, "state": "loading"}]) == ("busy", "Loading…")
+    for step in ("engine", "room"):  # of the loading itself
+        steps = [{"name": gemma, "state": "loading", "waits_for": step}]
+        assert look(gemma, rows=steps) == ("busy", "Loading…")
     assert look(gemma, ollama=False) == ("bad", "Ollama is off")
     assert look(gemma, models=[{"spec": gemma, "missing": True}]) == ("bad", "Not installed")
     assert look("anthropic:claude-opus-5-6") == ("", "Cloud")
@@ -504,6 +607,41 @@ def test_the_dot_beside_the_model_is_about_the_model() -> None:
     assert look("", pulls=[{**first, "total": 9, "completed": 3}]) == ("busy", "Downloading 33%")
     assert look("", pulls=[{**first, "total": 9, "waiting": True}]) == ("busy", "Waiting")
     assert look("", pulls=[{**first, "state": "error"}]) == ("", "")
+
+
+@needs_node
+def test_the_clock_of_a_load_starts_when_the_load_does() -> None:
+    """ "Loading Gemma 3 12B into memory 1m 21s", and for a minute of that it had waited until the
+    reply in another chat was done. It looked like a load that takes four times as long as usual."""
+    gemma = "gemma3:12b"
+
+    def header(row: dict, *, waiting: str = "null") -> str:
+        setup = _STATE.replace("MODELS", "[]").replace("PULLS", "[]").replace("OLLAMA", "true")
+        setup = setup.replace("ROWS", json.dumps([[gemma, {"name": gemma, **row}]]))
+        clocks = (
+            f"mem.since.set('{gemma}',Date.now()-81000), loadWaited.set('{gemma}',Date.now()-21000)"
+        )
+        return page(
+            f"(state.chats=[], {clocks}, Object.assign(wait,{waiting}), describeModel('{gemma}').text)",
+            *_STATES,
+            before=setup,
+        )
+
+    loading = {"state": "loading", "waits_for": ""}
+    assert header(loading) == "Loading 21s"
+    assert header({**loading, "waits_for": "reply"}) == "Waiting 1m 21s"  # all of it so far
+    # The message that waits for the model hears of it before the list does, which is asked once a
+    # second: the header said "Waiting 6s" above a chat that said "Loading".
+    told = "{phase:'loading',spec:'gemma3:12b',told:true,waitsFor:'',since:Date.now()-81000}"
+    assert header({**loading, "waits_for": "reply"}, waiting=told) == "Loading 21s"
+
+
+def test_thinking_and_taking_a_model_have_one_name_each() -> None:
+    """A model "Reasons first" on its page, was to "Think before answering" in Tuning, and was
+    "Thinking" in the chat. And one button had four texts: Use, Use it, Use now, Start using it."""
+    assert "thinking:'Thinks first'" in JS and '<label for="tn-think">Thinking</label>' in HTML
+    for other in ("Reasons first", "Think before", "Use it'", "Use now", "Start using it"):
+        assert other not in JS + HTML, other
 
 
 def test_the_corner_only_speaks_up_when_something_is_wrong() -> None:
@@ -519,7 +657,7 @@ const asked=[], said=[], input={value:TYPED,focus(){}};
 const state={settings:{model:'gemma3:12b',models:[]},currentId:'a',bootReady:true,busy:BUSY};
 const mm={catalog:null,changes:0,switching:false,wish:'',chosenAt:0}, wait={phase:'',spec:'',since:0};
 const mem={known:true,available:true,big:false,rows:new Map(ROWS),also:new Map(),since:new Map()};
-let _warmed='', _openingId='';
+let _warmed='', _readFor='', _openingId='';
 const shownChat=()=>({chat:state.currentId,empty:false});
 const api=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); return {model:body.model,after_reply:LATER}; };
 const memAct=async(path,body)=>{ asked.push(path.split('/').pop()+' '+body.model); };
@@ -539,7 +677,8 @@ def _choosing(
     )
     wrapped = f"(async()=>{{ {expr}; return {{asked,said}}; }})()"
     choosing = ("mbPull", "adoptModel", "choosing", "chooseModel", "takeModel", "switchModel")
-    return page(wrapped, *_STATES, "loadModel", "warmModel", *choosing, before=setup)
+    warming = ("loadModel", "warmModel", "readAhead")
+    return page(wrapped, *_STATES, *warming, *choosing, before=setup)
 
 
 @needs_node
@@ -583,8 +722,18 @@ def test_the_model_loads_while_the_message_is_written() -> None:
     assert _choosing("warmModel()", typed="/mod")["asked"] == []
     assert _choosing("warmModel()", typed=" ")["asked"] == []
     assert _choosing("warmModel()", typed="hi", busy=True)["asked"] == []
+    # One that is there reads what it will be sent, once for every message, chat and model.
     there = [{"name": "gemma3:12b", "state": "loaded"}]
-    assert _choosing("warmModel()", typed="hi", rows=there)["asked"] == []
+
+    def asked(expr: str, **how) -> int:
+        calls = _choosing(expr, typed="hi", rows=there, **how)["asked"]
+        assert all(call.startswith("ahead") for call in calls)
+        return len(calls)
+
+    assert asked("warmModel(); warmModel()") == 1
+    assert asked("warmModel(); state.currentId='b'; warmModel()") == 2
+    assert asked("warmModel(); input.value=''; warmModel(); input.value='h'; warmModel()") == 2
+    assert asked("warmModel()", busy=True) == 0
 
 
 def test_the_menu_says_whether_a_model_suits_this_computer(home, monkeypatch) -> None:
@@ -641,7 +790,8 @@ def test_the_menu_says_whether_a_model_suits_this_computer(home, monkeypatch) ->
 
 _BOX = r"""
 let _queue=[], _queueAt=null, _attachments=[];
-const state={busy:true}, input={value:''};
+const state={busy:true}, input={value:'',focus(){ keyboard=true; }}; let keyboard=false, inUse=()=>false;
+const FIELDS='', document={}, _visibleDialog=()=>null, menuOpen=()=>false;
 const $=id=>id==='#queueHead'?{textContent:''}:null, renderQueue=()=>{}, syncHint=()=>{}, saveDraft=()=>{}, autoGrow=()=>{};
 const syncComposerState=()=>{}, dropDictation=()=>{};
 const consumeAttachments=text=>({message:text,attachments:[]});
@@ -693,6 +843,9 @@ def test_a_waiting_message_is_never_lost() -> None:
         "half",
         ["one"],
     ]
+    # The keyboard comes along with it, unless something is being typed elsewhere.
+    assert _box("type('one'); unqueue(true); return keyboard") is True
+    assert _box("type('one'); inUse=()=>true; unqueue(true); return keyboard") is False
 
 
 def test_the_message_box_grows_and_long_messages_fold() -> None:
@@ -913,7 +1066,7 @@ def test_no_failure_sends_anybody_looking_for_a_setting() -> None:
 # -- what a reply did on the way ---------------------------------------------
 
 _ROW = """
-const row=(name,how,on='')=>({_tool:{...TOOLS[name],summary:on},
+const row=(name,how,on='',said='')=>({_tool:{...TOOLS[name],summary:on},querySelector:()=>({textContent:said}),
   classList:{contains:c=>c===how||c==='bad'&&how==='unrun'}});
 """
 
@@ -977,6 +1130,10 @@ def test_steps_that_failed_or_never_ran_are_not_told_as_done() -> None:
     assert _activity(read, lost) == "Read a file, 1 failed"
     assert _activity(read, refused) == "Read a file, 1 not run"
     assert _activity(refused, refused) == "2 steps not run"
+    # A command had been at work for a while when Stop came: "not run" was not true.
+    cut = ("run_bash", "unrun", "npm test", "Stopped")
+    assert _activity(read, cut) == "Read a file, 1 stopped"
+    assert _activity(refused, cut) == "1 step not run, 1 stopped"
     # Naming two of many beside "6 failed" left open which six of how many.
     assert _activity(read, read, lost, lost, refused) == "5 steps, 2 failed, 1 not run"
 

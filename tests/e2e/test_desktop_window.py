@@ -119,6 +119,27 @@ def test_an_update_can_be_cancelled_and_the_right_thing_tried_again(pg):
     assert called(pg) == [["check_for_updates"]]
 
 
+def test_an_update_that_waits_says_for_what_and_need_not_wait(pg):
+    """Behind a dev server it said "as soon as Cagentic has finished its reply", for ever."""
+    card = pg.locator("#cagentic-update")
+    pg.evaluate("openSettings('about')")
+    for reason, words in (
+        ("download", "your model has finished downloading"),
+        ("reply", "Cagentic has finished its reply"),
+        ("background", "what runs in the background has ended"),
+        ("terminal", "you close Cagentic in your terminal"),
+    ):
+        update_is(pg, "waiting", reason=reason)
+        sync_api.expect(card).to_contain_text(f"It installs as soon as {words}, then reopens here.")
+        if reason != "terminal":  # only its owner can close that one
+            sync_api.expect(pg.locator("#cu-settings")).to_contain_text(f"when {words}")
+        assert pg.locator("#cagentic-update .cu-primary").count() == (reason != "terminal")
+    update_is(pg, "waiting", reason="background")
+    pg.evaluate("closeSettings()")
+    pg.click("#cagentic-update .cu-primary:has-text('Restart now')")
+    assert called(pg) == [["restart_now"]]
+
+
 def test_settings_say_where_the_update_stands_after_remind_me_later(pg):
     update_is(pg, "available", later=True)
     pg.evaluate("openSettings('about')")
@@ -130,6 +151,19 @@ def test_settings_say_where_the_update_stands_after_remind_me_later(pg):
     sync_api.expect(row).to_contain_text("Downloading version 0.8.0")
     pg.click("#cu-settings-btn:has-text('Cancel')")
     assert called(pg) == [["cancel_update"]]
+
+
+def test_settings_say_why_the_look_for_an_update_failed(pg):
+    """The reason was only on the card, behind the dialog in which somebody had just asked."""
+    pg.evaluate("openSettings('about')")
+    row = pg.locator("#cu-settings")
+    update_is(pg, "checking")
+    usual = row.locator("small").inner_text()
+    update_is(pg, "error", doing="check", message="GitHub can't be reached.")
+    sync_api.expect(row).to_contain_text("Couldn’t check for updates")
+    sync_api.expect(row.locator("small")).to_have_text("GitHub can't be reached.")
+    update_is(pg, "current")
+    sync_api.expect(row.locator("small")).to_have_text(usual)
 
 
 def test_the_side_button_of_a_mouse_does_not_leave_the_app(pg):
@@ -163,3 +197,16 @@ def test_the_zoom_keys_reach_the_window(pg):
     pg.keyboard.type("1-0=1")
     pg.keyboard.press("Control+Alt+0")  # AltGr writes a sign on many keyboards
     assert called(pg) == [] and pg.input_value("#input").startswith("1-0=1")
+
+
+def test_the_zoom_keys_on_a_mac_are_with_cmd(pg):
+    pg.add_init_script("Object.defineProperty(navigator, 'platform', {get: () => 'MacIntel'})")
+    pg.reload()
+    pg.wait_for_selector("#input:enabled")
+    pg.evaluate(desktop._asset_path("update.js").read_text(encoding="utf-8"))
+    pg.click("#input")
+    for key, step in (("Meta+Equal", 1), ("Meta+Minus", -1), ("Meta+0", 0)):
+        pg.keyboard.press(key)
+        assert called(pg) == [["zoom", step]]
+    pg.keyboard.press("Control+Minus")
+    assert called(pg) == []
