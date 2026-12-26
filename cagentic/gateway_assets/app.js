@@ -4718,10 +4718,10 @@ async function catchUp(){
   try{ b=await api(forChat('/api/bootstrap')); requireCurrent(b); }catch(e){ return; }
   if(state.busy||state.creatingChat||!Array.isArray(b.chats)) return;
   const day=new Date().toDateString(), same=JSON.stringify([b.chats,b.projects])===JSON.stringify([state.chats,state.projects]);
-  // A message that was sent, asked again or taken back elsewhere, or another version of it: the last
-  // question here isn't the last one there.
-  const last=list=>[...list].pop(), row=last(getThread().querySelectorAll('.msg-row.user')), asked=last(b.current.messages.filter(m=>m.role==='user'));
-  const changed=b.current.id===state.currentId&&(b.current.reply||!row!==!asked||row&&row._id&&row._id!==asked.id);
+  // A message that was sent, asked again or taken back elsewhere, or another version of it. All of
+  // them count, not only the last: one that was sent there just before one from here stayed unseen.
+  const rows=[...getThread().querySelectorAll('.msg-row.user')], asked=b.current.messages.filter(m=>m.role==='user');
+  const changed=b.current.id===state.currentId&&(b.current.reply||rows.length!==asked.length||rows.some((row,i)=>row._id&&row._id!==asked[i].id));
   if(same&&!changed&&day===_listDay) return;   // drawing it again could swallow the click that brought them back
   state.chats=b.chats; state.projects=b.projects||[];
   if(changed) setCurrent(b.current);

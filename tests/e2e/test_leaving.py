@@ -287,6 +287,25 @@ def test_a_window_shows_what_another_one_has_done_to_its_chat(app, model, window
     assert versions(here) == ["2/3"] and not answering(here) and len(model.asked) == asked
 
 
+def test_a_message_from_another_window_is_seen_before_one_from_here(model, window):
+    """Only the last question was compared, so the one just before it stayed unseen for good."""
+
+    def ask(page, text):
+        send(page, text)
+        model.go(text)
+        until(lambda: answering(page), False)
+
+    here = window()
+    ask(here, "first")
+    ask(window(), "from there")
+    ask(here, "from here")
+    to_front(here)
+    until(
+        lambda: here.locator(".user-message-text").all_inner_texts(),
+        ["first", "from there", "from here"],
+    )
+
+
 def test_a_question_waits_for_the_next_window(model, window):
     page = window()
     send(page, "ask me")
