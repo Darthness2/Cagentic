@@ -67,6 +67,7 @@ from . import (
     sessions,
     storage,
     tuning,
+    versions,
     web,
     when,
 )
@@ -1805,7 +1806,7 @@ class Gateway:
         rest = json.dumps([*setup, messages], default=str)
         return sessions.said(messages), rest
 
-    def _save_current(self, *, allow_empty: bool = False) -> None:
+    def _save_current(self, *, allow_empty: bool = False, touch: bool = True) -> None:
         """Store the open chat if anything in it has changed.
 
         Every switch and every refresh of the list comes through here. Writing it each time gave
@@ -1824,7 +1825,7 @@ class Gateway:
                 return
             self.session["messages"] = messages
             self._note_folder()
-            sessions.save(self.session, touch=mark[0] != self._saved_mark[0])
+            sessions.save(self.session, touch=touch and mark[0] != self._saved_mark[0])
             if self.session["messages"] is not messages:
                 _load(self.engine, self.session["messages"])  # somebody else added to it
             self._saved_mark = self._chat_mark()
@@ -2156,8 +2157,8 @@ class Gateway:
                     attachments = _attachments(text, uploads)
                     if m.get("_id"):
                         shown["id"] = m["_id"]
-                    if m.get("_replaced"):
-                        shown["replaced"] = True
+                    if places := versions.places(m, _display_user_content):
+                        shown["versions"] = places
                     if attachments:
                         shown["attachments"] = attachments
                     if summarised is not None and visible_users.index(i) == summarised:
@@ -5486,11 +5487,11 @@ class Gateway:
         self.engine.messages = before[:target]
         self._run_on_main(message, emit, page=page, replaces=(before, target))
 
-    def _settle_edit(self, before: list[dict], target: int) -> None:
+    def _settle_edit(self, before: list[dict], target: int) -> dict | None:
         """What becomes of the messages that an edit or a regenerate took out of the chat.
 
         With a new answer there, they stay with the message that took their place, one click away
-        (swap_version) until the next message is sent. Stopped or failed before a word was
+        (see versions.py), and the page is told what to draw. Stopped or failed before a word was
         written, the edit is undone: a good reply was gone, with nothing in its place.
         """
         messages, removed = self.engine.messages, before[target:]
@@ -5502,30 +5503,25 @@ class Gateway:
         if at is not None and any(
             str(m.get("content") or "").strip() or m.get("tool_calls") for m in answer
         ):
-            messages[at]["_replaced"] = [
-                {k: v for k, v in m.items() if k != "_replaced"} for m in removed
-            ]
-        else:
-            self.engine.messages = messages[:at] + removed
+            self.engine.messages = versions.keep(removed, messages, at)
+            new = self.engine.messages[at]
+            return {"id": new["_id"], "versions": versions.places(new, _display_user_content)}
+        self.engine.messages = messages[:at] + removed
+        return None
 
-    def swap_version(self, message_id: str) -> dict:
-        """Show what the last Edit or Regenerate replaced, and keep what replaced it instead."""
+    def show_version(self, message_id: str, version: int) -> dict:
+        """Go back to an earlier version of a message, or forward again, with all that followed."""
         if not self._interrupt_turn():
             return {"error": STILL_WORKING}
         try:
+            self._catch_up()
             messages = self.engine.messages
             target = _find_user_message(messages, -1, message_id) if message_id else None
-            other = messages[target].get("_replaced") if target is not None else None
-            if target is None or not other:
-                return {"error": "The other version is no longer in the saved chat."}
-            shown = [dict(m) for m in messages[target:]]
-            shown[0].pop("_replaced", None)
-            self.engine.messages = [
-                *messages[:target],
-                {**other[0], "_replaced": shown},
-                *other[1:],
-            ]
-            self._save_current()
+            chosen = None if target is None else versions.show(messages, target, version)
+            if chosen is None:
+                return {"error": "This version is no longer in the saved chat."}
+            self.engine.messages = chosen
+            self._save_current(touch=False)  # to look at another one is not to write in the chat
             return self.current_chat()
         finally:
             self._turn_lock.release()
@@ -5578,9 +5574,11 @@ class Gateway:
         finally:
             try:
                 self._end_reply()
-                if replaces:
-                    self._settle_edit(*replaces)
+                kept = self._settle_edit(*replaces) if replaces else None
                 self._save_after_turn(self._save_current, emit)
+                if kept:
+                    with contextlib.suppress(_ClientGone):
+                        emit("versions", kept)
             except Exception:
                 # The lock is given back whatever happens: without that, every message was refused
                 # as "still working on the previous message" until the app was started again.
@@ -5729,9 +5727,6 @@ class Gateway:
         leaves the message and what was written of the reply in the chat. *save* stores the chat
         as it stands: when the message is in it, and before each step of the reply.
         """
-        # Going on from this version is the choice between the two (see _settle_edit).
-        for earlier in engine.messages:
-            earlier.pop("_replaced", None)
         record = _ReplyRecord(engine)
         is_first = self._is_first_message(engine.messages)
         self._unanswered.add(id(engine))
@@ -6605,9 +6600,9 @@ class _Handler(BaseHTTPRequestHandler):
         return data
 
     @staticmethod
-    def _index(body: dict) -> int:
-        """Which message is meant, for a client that doesn't know its id."""
-        index = body.get("index") or 0
+    def _index(body: dict, of: str = "index") -> int:
+        """Which message is meant, for a client that doesn't know its id, or which version."""
+        index = body.get(of) or 0
         if not isinstance(index, int):
             raise _Refused(400, UNREADABLE)
         return index
@@ -6849,11 +6844,11 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self._stream_chat_edit(index, str(b.get("message", "")).strip(), message_id)
             return
-        if path == "/api/chat/swap":
+        if path == "/api/chat/version":
             b = self._body()
             if self._refuse_other_chat(b):
                 return
-            self._json(gw.swap_version(str(b.get("id") or "")))
+            self._json(gw.show_version(str(b.get("id") or ""), self._index(b, "version")))
             return
         if path == "/api/chat/delete-msg":
             b = self._body()

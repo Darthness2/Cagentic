@@ -3183,6 +3183,13 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 /* Which model wrote it and how fast is for the curious: on the latest reply, and on any reply you
    point at, beside the copy button instead of on a line of its own under every answer. */
 .msg-actions.reply { align-items: center; margin-left: -8px; }
+/* Which of several versions this is stays in sight: nothing else says that there are more. */
+.msg-row.versioned .msg-actions { opacity: 1; transform: none; }
+.versions { display: inline-flex; align-items: center; color: var(--text-dim); font: var(--fs-xs)/1.4 var(--ui); font-variant-numeric: tabular-nums; }
+.versions button { width: 24px; }
+.versions button:first-child .ico { transform: scaleX(-1); }
+.versions > span { padding: 0 var(--s-1); }
+.versions button:disabled { opacity: .35; pointer-events: none; }
 .msg-actions .done-stats { padding: 0; margin-left: var(--s-2); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: default; }
 .msg-row.assistant .done-stats { opacity: 0; transition: opacity var(--t-fast) var(--ease); }
 .msg-row.assistant:hover .done-stats,

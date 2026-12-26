@@ -152,7 +152,9 @@ models that write them into their answer and for old chats; nothing else may cut
 A reply that was stopped, failed or cut off keeps what was written and says so in `ending`
 (`{how, text, code?}`, the codes are `ollama_client.ERROR_CODES`) on its last message, so it looks
 the same live and when the chat is opened again. Every user message has an `_id`: edits,
-regenerations and a queue name the message by it, never by a position.
+regenerations and a queue name the message by it, never by a position. What an edit or a regenerate
+takes out of the chat stays with the message that took its place (`versions.py`, the "2/3" with two
+arrows), so nothing that rewrites a chat may drop `_versions`.
 
 ### State and permissions
 

@@ -21,7 +21,10 @@ publishes a release.
   window, a terminal and a phone can use one chat: before, the last one to save won.
 - **A chat looks the same when you open it again.** Steps, times, cards and answered buttons stay as
   they were.
-- **Edit and Regenerate hit the right message,** and the earlier reply can be brought back.
+- **Every version of a reply and of a question stays.** "2/3" with two arrows under it leafs through
+  them, each with all that came after it, also when the chat is opened again. Editing an earlier
+  message removed everything below it for good.
+- Edit and Regenerate hit the right message, also in a long chat.
 - Opening a chat doesn't move it to the top, and chats are named after what they are about.
 - **Word, Excel, PowerPoint and PDF files can be read.** A file that can't be is refused with the
   reason, and Turkish and other letters in names and texts arrive as they are.
