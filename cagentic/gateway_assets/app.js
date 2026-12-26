@@ -547,12 +547,23 @@ function gapBelow(){ return chatEnd()-log.scrollTop-log.clientHeight; }
 // beginning: four tenths of the window are for the answer.
 function fitRoom(){
   const thread=log.querySelector('.j-thread'); if(!thread) return;
-  const asked=_asked&&_asked.isConnected, was=_askedTop, there=asked&&_stick&&Math.abs(log.scrollTop-was)<2;
+  const asked=_asked&&_asked.isConnected, was=_askedTop, there=asked&&_stick&&Math.abs(_lastTop-was)<2, look=getComputedStyle(log);
   _askedTop=asked?Math.max(0,topOf(_asked)-TOP_GAP,topOf(_asked)+_asked.offsetHeight-Math.round(log.clientHeight*.6)):0;
-  const room=asked?Math.max(0,_askedTop+log.clientHeight-END_GAP)+'px':'';
+  const room=asked?Math.max(0,_askedTop+log.clientHeight-parseFloat(look.paddingTop)-parseFloat(look.paddingBottom))+'px':'';
   if(thread.style.minHeight!==room) thread.style.minHeight=room;
-  // Something above it changed its height: a wider window, or old messages that were taken off.
-  if(there&&_askedTop!==was&&_glide.to===null){ log.scrollTop=_askedTop; _lastTop=log.scrollTop; }
+  // Something above it changed its height: a wider window, or old messages that were taken off. Or
+  // the message box gave a line back, and there was too little room for a moment.
+  if(there&&_glide.to===null&&Math.abs(log.scrollTop-_askedTop)>=.5){ log.scrollTop=_askedTop; _lastTop=log.scrollTop; }
+}
+// The browser takes the view up by itself when the chat gets shorter (a card closes) or its window
+// taller (the message box is empty again). It says so a frame later, when there may be more below
+// already, and that counted as the person moving up: after a question of three lines the reply was
+// written out of sight.
+function moved(){ if(log.scrollTop<_lastTop) _lastTop=log.scrollTop; }
+// A box is measured by making it small first, and the view gets back what it lost by that.
+function keepView(measure){
+  const top=log.scrollTop; measure(); fitRoom();
+  if(log.scrollTop<top) log.scrollTop=top;
 }
 // While the mouse button is down in the chat, or something in it is selected, it keeps still: the
 // sentence somebody was marking ran away under the pointer.
@@ -624,7 +635,7 @@ let _drawing=false;      // a saved chat is being put together: measured once, a
 function scrollDown(force){
   if(force===true){ _stick=true; dropSelection(); }
   if(_drawing) return;
-  fitRoom();
+  fitRoom(); moved();
   if(_stick){ if(holding()) _held=true; else moveTo(chatEnd()-log.clientHeight,force!==true); }
   syncJump();
 }
@@ -633,7 +644,7 @@ function scrollDown(force){
 function showAsked(row,waited){
   _asked=row; if(_drawing) return;
   if(!waited){ _stick=true; dropSelection(); }
-  fitRoom(); if(_stick) moveTo(_askedTop,true);
+  fitRoom(); moved(); if(_stick) moveTo(_askedTop,true);
   syncJump();
 }
 function dropSelection(){
@@ -2086,7 +2097,7 @@ async function editMsg(idx,row,origText){
   const showFiles=()=>chips.replaceChildren(...files.map(a=>attachChip(a,()=>{ files=files.filter(f=>f!==a); showFiles(); ta.focus(); })));
   showFiles(); bubble.replaceChildren(ta,chips);
   ta.style.height=Math.min(ta.scrollHeight,200)+'px';
-  ta.addEventListener('input',()=>{ ta.style.height='auto'; ta.style.height=Math.min(ta.scrollHeight,200)+'px'; });
+  ta.addEventListener('input',()=>keepView(()=>{ ta.style.height='auto'; ta.style.height=Math.min(ta.scrollHeight,200)+'px'; }));
   ta.focus(); ta.setSelectionRange(ta.value.length,ta.value.length);
   // The label says what the button does (it sends), and the pair is the app's
   // usual solid + ghost, not a green and a red outline.
@@ -6133,9 +6144,11 @@ if(THEME_MEDIA.addEventListener){
 // line again, and it would jump to and fro.
 function autoGrow(){
   const box=$('#cmdBox'), look=getComputedStyle(input);
-  box.classList.remove('tall'); input.style.height='auto';
-  box.classList.toggle('tall',!!input.value&&input.scrollHeight>parseFloat(look.lineHeight)*1.6+parseFloat(look.paddingTop)+parseFloat(look.paddingBottom));
-  input.style.height=Math.min(input.scrollHeight,Math.max(130,Math.round(window.innerHeight*.4)))+'px';
+  keepView(()=>{
+    box.classList.remove('tall'); input.style.height='auto';
+    box.classList.toggle('tall',!!input.value&&input.scrollHeight>parseFloat(look.lineHeight)*1.6+parseFloat(look.paddingTop)+parseFloat(look.paddingBottom));
+    input.style.height=Math.min(input.scrollHeight,Math.max(130,Math.round(window.innerHeight*.4)))+'px';
+  });
   scrollDown();
 }
 // ---- QUEUED MESSAGES --------------------------------------------------------

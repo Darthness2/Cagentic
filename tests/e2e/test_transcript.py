@@ -194,6 +194,14 @@ CASES: dict[str, list[tuple]] = {
         ),
         ("", "Done.", []),
     ],
+    "long-ask": [
+        (
+            "",
+            "\n\n".join(f"Line {i}." for i in range(40)),
+            [call("ask_user_question", question="Which?", options=["Red", "Blue"])],
+        ),
+        ("", "\n\n".join(f"More {i}." for i in range(40)), []),
+    ],
     "retried": [("", "", [READ]), ("Now the answer.", "The full ans", ConnectionResetError())],
     "markdown": [
         (
@@ -728,6 +736,48 @@ def test_the_question_goes_to_the_top_and_nothing_moves_after_that(app, page) ->
         *("msg-body", "tool-activity"),
         *("msg-body", "msg-actions"),
     ]
+
+
+# Whether the button that leads back to the reply was there at any moment.
+WATCH_PILL = """() => { window.lost = 0; const p = document.querySelector('#jumpBtn');
+  (function look() { if (!p.classList.contains('hidden')) lost++; requestAnimationFrame(look); })(); }"""
+
+
+def test_the_view_stays_with_the_reply_whatever_is_typed(app, page) -> None:
+    """The message box grows and gives its lines back, and the browser moves the view for it. That
+    counted as the person scrolling up: the answer to a question of three lines was written out of
+    sight, and so was the rest of a reply once the next message had a second line."""
+    say(page, "plain")
+    finish(page)
+    page.evaluate(WATCH_PILL)
+    more = "and here is what I am after, so that you know before I ask. " * 5
+    page.fill("#input", "case long " + more)
+    page.press("#input", "Enter")
+    app[1].pace = 0.02
+    asked = page.locator(".msg-row.user").nth(1)
+    until(lambda: asked.count() and asked.evaluate("row => row.offsetTop - log.scrollTop") < 150)
+    until(lambda: "Line 25." in page.inner_text(".j-thread"))
+    page.keyboard.type("case plain " + more, delay=1)
+    assert page.evaluate("input.offsetHeight") > 60
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#queueBox .queue-row, #queueBox :text('case plain')")
+    until(lambda: "Line 60." in page.inner_text(".j-thread"))
+    assert page.evaluate("lost") == 0
+    # A key is the person's.
+    page.keyboard.press("PageUp")
+    until(lambda: view(page)["pill"] == "Jump to latest message")
+
+
+def test_an_answer_does_not_send_the_view_away_from_the_reply(app, page) -> None:
+    """The card got smaller, the status line came below it, and the reply went on out of sight."""
+    say(page, "long-ask")
+    page.wait_for_selector(".ask-box:not(.fresh)")
+    page.evaluate(WATCH_PILL)
+    app[1].pace = 0.01
+    page.click(".ask-options button")
+    finish(page)
+    until(lambda: view(page)["below"] <= 1)
+    assert "More 39." in page.inner_text(".j-thread") and page.evaluate("lost") == 0
 
 
 def test_nothing_moves_under_a_selection_or_a_reader(app, page) -> None:
