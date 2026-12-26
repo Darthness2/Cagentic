@@ -93,6 +93,7 @@ publishes a release.
   can be told apart, numbers that line up in tables, and no jump when the reply is done.
 - The Copy button of long code stays in view, and a long web address no longer runs out of the
   column.
+- In a chat of more than 320 messages, sending one made the page go far back and race down again.
 
 ### Without a model yet
 
@@ -145,9 +146,14 @@ publishes a release.
 
 ### Finding a chat
 
-- **One search instead of two.** "Search chats" in the sidebar and Ctrl+K open the same window. It
-  finds chats by name and by what was said in them, models and actions, and shows when each chat
-  was last used. The box in the sidebar and that window used to find different things.
+- **One search instead of two.** "Search" in the sidebar and Ctrl K open the same window. It finds
+  chats by name and by what was said in them, and shows when each was last used. The box in the
+  sidebar and that window used to find different things.
+- **It finds the rest of the app too:** projects, models, actions for the open chat, and every
+  setting, also by other words for it ("font" finds Text size), and it opens right there. One slip
+  in a word is forgiven, and what comes closest stands under "Close matches".
+- **Ctrl F finds in the open chat.** It counts what it found, goes from one to the next with Enter
+  or F3, opens a folded thought or step that holds a match, and gives the cursor back at the end.
 - What was found in messages is added at the end, so nothing moves under the pointer, and Enter
   waits for it when nothing else matches.
 - Letters typed right after Ctrl+K all arrive. The first ones could get lost, and Enter then opened
@@ -158,7 +164,10 @@ publishes a release.
 - A project's chats are indented under it, with "New chat" one click away, and opening one from
   the search opens its project in the list.
 - More chats fit in the list, above all in a small window, which had the tallest rows.
-- Renaming selects the old name, and a new project says what a project is for.
+- **A chat or project is renamed right where its name stands,** with a double click, F2, or a click
+  on the title at the top. It took a window over the whole app.
+- A new project says what a project is for.
+- Shortcuts are written one way everywhere, "Ctrl Shift O", and "⌘ ⇧ O" on a Mac.
 - Weekdays and months are in English like the rest of the app, also on a German or Turkish computer.
 
 ### Projects

@@ -2101,31 +2101,39 @@ class Gateway:
         return "\n\n".join(blocks) + "\n\n" + message
 
     def search_chats(self, query: str, limit: int = 40) -> dict:
-        """Title+content search over saved chats, for the sidebar's search box.
+        """The chats a search over everything finds beyond the titles the page has itself.
 
         Reuses `sessions.search` (the same index behind `/search` and
         `--search`) so the three surfaces can't disagree about what matches.
+        With nothing found, a word may have been typed with a slip. Then `close` is true and each
+        result has the words that are really in it.
         """
         query = (query or "").strip()
         if not query:
-            return {"query": "", "results": []}
+            return {"query": "", "results": [], "close": False}
         try:
-            found = sessions.search(query, limit=limit)
+            found = [(chat, query) for chat in sessions.search(query, limit=limit)]
+            close = not found
+            if close:
+                found = sessions.search_close(query, limit=limit)
         except Exception:
             _log.warning("chat search failed", exc_info=True)
-            return {"query": query, "results": []}
+            return {"query": query, "results": [], "close": False}
+        names = {p["id"]: p["name"] for p in projects.list_all()} if found else {}
         results = []
-        for data in found:
-            around = sessions.snippets(data["messages"], query)
+        for data, words in found:
+            known = f"{data['title']} {names.get(data.get('project_id'), '')}"
+            around = sessions.snippets(data["messages"], words, title=known)
             results.append(
                 {
                     "id": data["id"],
                     "title": data["title"] if data["title"] != "untitled" else "New chat",
                     "project_id": data.get("project_id"),
                     "snippet": around[0][1] if around else "",
+                    "words": words,
                 }
             )
-        return {"query": query, "results": results}
+        return {"query": query, "results": results, "close": close and bool(results)}
 
     # -- attachments ---------------------------------------------------------
 

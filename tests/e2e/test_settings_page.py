@@ -406,7 +406,7 @@ def test_every_change_says_saved(pg):
         assert saved(), click
     pg.click("#stTab-general")
     assert pg.inner_text("#stSendHint") == "Enter starts a new line."
-    assert pg.evaluate("sendBtn.title") in ("Send (Ctrl+Enter)", "Send (\u2318Enter)")
+    assert pg.evaluate("sendBtn.title") in ("Send (Ctrl Enter)", "Send (\u2318 Enter)")
 
 
 class Local:

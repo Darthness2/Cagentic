@@ -71,17 +71,17 @@
       <span class="brand-mark" aria-hidden="true"><svg class="ico"><use href="#i-mark"/></svg></span>
       <span><strong>Cagentic</strong><small>Local AI workspace</small></span>
     </div>
-    <button id="closeSessionsBtn" class="icon-btn" type="button" title="Hide the sidebar (Ctrl+B)" aria-label="Hide the sidebar"><svg class="ico" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
+    <button id="closeSessionsBtn" class="icon-btn" type="button" title="Hide the sidebar" data-keys="Mod B" aria-label="Hide the sidebar"><svg class="ico" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
   </div>
   <button id="sidebarNewChatBtn" class="sidebar-new-chat" type="button">
     <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
     <span>New chat</span>
-    <kbd id="newChatKbd">Ctrl Shift O</kbd>
+    <kbd data-keys="Mod Shift O">Ctrl Shift O</kbd>
   </button>
   <button id="sidebarSearchBtn" class="sidebar-new-chat" type="button" aria-haspopup="dialog">
     <svg class="ico" aria-hidden="true"><use href="#i-search"/></svg>
-    <span>Search chats</span>
-    <kbd><span class="mod-key">Ctrl</span> K</kbd>
+    <span>Search</span>
+    <kbd data-keys="Mod K">Ctrl K</kbd>
   </button>
   <div id="sessionList" class="session-list"></div>
   <div class="sidebar-foot">
@@ -111,7 +111,7 @@
        [bracket] framing were all HUD decoration rather than information. -->
   <header class="hud-header" aria-label="Conversation controls">
     <div class="hdr-left">
-      <button class="icon-btn hdr-icon" id="logsBtn" type="button" title="Show or hide the sidebar (Ctrl+B)" aria-label="Show or hide the sidebar" aria-controls="sessionsPanel" aria-expanded="false">
+      <button class="icon-btn hdr-icon" id="logsBtn" type="button" title="Show or hide the sidebar" data-keys="Mod B" aria-label="Show or hide the sidebar" aria-controls="sessionsPanel" aria-expanded="false">
         <svg class="ico" aria-hidden="true"><use href="#i-sidebar"/></svg>
       </button>
       <span class="wordmark"><span class="brand-mark mini" aria-hidden="true"><svg class="ico"><use href="#i-mark"/></svg></span>Cagentic</span>
@@ -154,7 +154,7 @@
     </div>
     <div class="hdr-right">
       <button class="hdr-free hidden" id="freeBadge" type="button" title="Cagentic changes files and runs commands without asking you. Click to have it ask again."><span class="hdr-free-dot" aria-hidden="true"></span><span>Acts without asking</span></button>
-      <button class="icon-btn hdr-icon" id="newMissionBtn" type="button" title="New chat (Ctrl+Shift+O)" aria-label="New chat">
+      <button class="icon-btn hdr-icon" id="newMissionBtn" type="button" title="New chat" data-keys="Mod Shift O" aria-label="New chat">
         <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
       </button>
       <div class="header-actions">
@@ -178,6 +178,13 @@
   <main class="main-area" id="mainContent" tabindex="-1">
     <div class="chat-stage">
       <div class="center-stack" id="centerStack">
+        <div id="findBar" class="find-bar hidden" role="search" aria-label="Find in this chat">
+          <input id="findInput" type="text" placeholder="Find in this chat" aria-label="Find in this chat" autocomplete="off" spellcheck="false">
+          <span id="findCount" class="find-count" role="status"></span>
+          <button id="findPrev" class="icon-btn sm" type="button" title="Previous match" data-keys="Shift Enter" aria-label="Previous match" disabled><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
+          <button id="findNext" class="icon-btn sm" type="button" title="Next match" data-keys="Enter" aria-label="Next match" disabled><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
+          <button id="findClose" class="icon-btn sm" type="button" title="Close" data-keys="Esc" aria-label="Close"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>
+        </div>
         <div id="log" class="chat-log" role="region" aria-label="Conversation"></div>
         <span id="responseStatus" class="sr-only" role="status" aria-live="polite"></span>
         <button id="jumpBtn" class="jump-btn hidden" type="button" title="Jump to latest" aria-label="Jump to latest message">
@@ -202,7 +209,7 @@
       <input id="fileInput" type="file" multiple hidden />
       <label class="sr-only" for="input">Message Cagentic</label>
       <textarea id="input" rows="1" placeholder="Ask Cagentic&#8230;" aria-controls="slashMenu" aria-autocomplete="list"></textarea>
-      <button id="micBtn" class="icon-action" type="button" title="Voice input (Ctrl+M)" aria-label="Voice input">
+      <button id="micBtn" class="icon-action" type="button" title="Voice input" data-keys="Mod M" aria-label="Voice input">
         <svg class="ico" aria-hidden="true"><use href="#i-mic"/></svg>
       </button>
       <button id="send" class="exec-btn" type="button" title="Send (Enter)" aria-label="Send message">
@@ -313,7 +320,7 @@
               <div class="st-label"><span id="lblSendKey">Send messages with</span><small id="stSendHint"></small></div>
               <div class="seg" role="radiogroup" aria-labelledby="lblSendKey" data-pref="sendKey">
                 <button type="button" role="radio" data-value="enter">Enter</button>
-                <button type="button" role="radio" data-value="mod"><span class="mod-key">Ctrl</span>+Enter</button>
+                <button type="button" role="radio" data-value="mod"><span data-keys="Mod Enter">Ctrl Enter</span></button>
               </div>
             </div>
             <div class="st-row">
@@ -853,8 +860,8 @@
   <div class="modal-card pal-card">
     <div class="pal-search">
       <svg class="ico" aria-hidden="true"><use href="#i-search"/></svg>
-      <label class="sr-only" for="paletteInput">Search chats, models and actions</label>
-      <input id="paletteInput" type="text" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" placeholder="Search chats, models and actions" autocomplete="off" spellcheck="false" />
+      <label class="sr-only" for="paletteInput">Search chats, projects and settings</label>
+      <input id="paletteInput" type="text" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" placeholder="Search chats, projects and settings" autocomplete="off" spellcheck="false" />
       <kbd>Esc</kbd>
     </div>
     <div id="paletteList" class="pal-list" role="listbox" aria-label="Results"></div>
@@ -875,24 +882,6 @@
     <div class="modal-foot">
       <button id="confirmCancel" class="btn-ghost" type="button">Cancel</button>
       <button id="confirmOk" class="btn-danger" type="button">Delete</button>
-    </div>
-  </div>
-</div>
-
-<!-- Rename modal -->
-<div id="renameModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="renameTitle">
-  <div class="modal-card md">
-    <div class="modal-head">
-      <span class="modal-title" id="renameTitle">Rename</span>
-      <button id="renameClose" class="icon-btn" type="button" aria-label="Close rename dialog"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
-    </div>
-    <div class="modal-body">
-      <label class="sr-only" for="renameInput">New name</label>
-      <input id="renameInput" type="text" class="modal-input" autocomplete="off" />
-    </div>
-    <div class="modal-foot">
-      <button id="renameCancel" class="btn-ghost" type="button">Cancel</button>
-      <button id="renameOk" class="btn-primary" type="button">Rename</button>
     </div>
   </div>
 </div>

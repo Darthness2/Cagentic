@@ -30,6 +30,19 @@ let state = {
   _openProjects: new Set(), _openUnaffiliated: true, _openProjectsRoot: true, startedIn: '',
 };
 
+// ---- KEYS ---------------------------------------------------------------------
+// One way to write a shortcut, wherever it stands: "Ctrl Shift O", and "⌘ ⇧ O" on a Mac. The
+// sidebar said "Ctrl Shift O", its tooltip "Ctrl+Shift+O", and a menu on a Mac had a third order.
+const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
+const KEY_NAMES=IS_MAC?{Mod:'\u2318',Shift:'\u21e7',Alt:'\u2325'}:{Mod:'Ctrl'};
+function keyList(combo){ return combo.split(' ').map(k=>KEY_NAMES[k]||k); }
+function keyText(combo){ return keyList(combo).join(' '); }
+function keyCaps(combo){ return '<span class="st-combo">'+keyList(combo).map(k=>'<kbd>'+esc(k)+'</kbd>').join('')+'</span>'; }
+function sendKey(){ return keyText(prefs.sendKey==='mod'?'Mod Enter':'Enter'); }
+// What a button does and the keys for it: "Hide the sidebar (Ctrl B)".
+function keyTitle(el,what){ el.title=what+' ('+keyText(el.dataset.keys)+')'; }
+document.querySelectorAll('[data-keys]').forEach(el=>{ if(el.title) keyTitle(el,el.title); else el.textContent=keyText(el.dataset.keys); });
+
 // ---- PREFERENCES (this device) ------------------------------------------------
 // How the app looks and feels on this screen: text size, width, density, the
 // send key. Kept in localStorage rather than the gateway's config because a
@@ -38,8 +51,6 @@ let state = {
 const PREF_DEFAULTS={textSize:'default',width:'default',density:'comfortable',codeWrap:false,
   showStats:true,reduceMotion:false,sendKey:'enter',starters:true,voiceRate:'1'};
 let prefs={...PREF_DEFAULTS};
-const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
-const MOD_KEY=IS_MAC?'⌘':'Ctrl', SHIFT_KEY=IS_MAC?'⇧':'Shift';
 try{
   const saved=JSON.parse(localStorage.getItem('cagentic_prefs')||'{}');
   for(const k of Object.keys(PREF_DEFAULTS)) if(typeof saved[k]===typeof PREF_DEFAULTS[k]) prefs[k]=saved[k];
@@ -532,7 +543,7 @@ function trimThread(){
   const thread=log.querySelector('.j-thread');
   // Never while a saved chat is drawn: the note below sends people there to see it whole.
   if(_drawing||!thread||thread.children.length<=MAX_THREAD_NODES) return;
-  const before=log.scrollHeight;
+  const before=log.scrollHeight, top=log.scrollTop;
   let drop=thread.children.length-TRIM_TO;
   while(drop-- > 0 && thread.firstElementChild){
     if(thread.firstElementChild.classList.contains('thread-trimmed')) break;
@@ -541,11 +552,12 @@ function trimThread(){
   if(!thread.querySelector('.thread-trimmed')){
     const note=document.createElement('div');
     note.className='note-row thread-trimmed';
-    note.textContent='Earlier messages hidden to keep this page fast — reopen the chat to see them all.';
+    note.textContent='Earlier messages are hidden to keep this page quick. Open the chat again to see them.';
     thread.insertBefore(note,thread.firstChild);
   }
-  // Keep the viewport where the user was reading rather than jumping.
-  log.scrollTop=Math.max(0,log.scrollTop-(before-log.scrollHeight)); _lastTop=log.scrollTop;
+  // What was in view stays there. Read after the rows had gone, the position was one the browser had
+  // already moved up, so the chat raced past from thousands of pixels above at every message sent.
+  log.scrollTop=Math.max(0,top-(before-log.scrollHeight)); _lastTop=log.scrollTop;
 }
 function getThread(){ let t=log.querySelector('.j-thread'); if(!t){t=document.createElement('div');t.className='j-thread';log.appendChild(t);_sizes.disconnect();_sizes.observe(log);_sizes.observe(t);} return t; }
 function setEmptyMode(empty){
@@ -2089,7 +2101,7 @@ function _wireCopy(btn, getText){
       // The label is hidden on the icon-only toolbar, so the icon answers too.
       if(icon) icon.setAttribute('href','#i-check');
       setTimeout(()=>{label.textContent=was;btn.classList.remove('did-copy'); if(icon) icon.setAttribute('href','#i-copy');},1400);
-    }).catch(()=>toast('This could not be copied. Select the text and press '+MOD_KEY+'+C.',true));
+    }).catch(()=>toast('This could not be copied. Select the text and press '+keyText('Mod C')+'.',true));
   };
 }
 function wireMsgActions(row, idx, rawText, displayText){
@@ -2331,7 +2343,7 @@ function editMsg(idx,row,origText){
   // The label says what the button does (it sends), and the pair is the app's
   // usual solid + ghost, not a green and a red outline.
   actions.innerHTML='<button class="msg-act-btn edit-cancel" type="button" title="Cancel (Esc)"><span>Cancel</span></button>'+
-    '<button class="msg-act-btn edit-save" type="button" title="Send ('+(prefs.sendKey==='mod'?MOD_KEY+'+Enter':'Enter')+')"><svg class="ico sm" aria-hidden="true"><use href="#i-send"/></svg><span>Send</span></button>';
+    '<button class="msg-act-btn edit-save" type="button" title="Send ('+sendKey()+')"><svg class="ico sm" aria-hidden="true"><use href="#i-send"/></svg><span>Send</span></button>';
   const save=()=>{
     if(!ta.value.trim()){cancel();return;}
     if(!waitForReply()) confirmRewind(row,{title:'Send the edited message?',ok:'Send'},resend);
@@ -2906,7 +2918,7 @@ function showPermission(d){
     const b=document.createElement('button'); b.type='button'; b.className=cls;
     b.innerHTML=esc(label)+(key?'<kbd>'+esc(key)+'</kbd>':''); b.onclick=()=>answer(...how); return b;
   };
-  btns.append(button('yes','Approve',prefs.sendKey==='mod'?MOD_KEY+'+Enter':'Enter','yes'),
+  btns.append(button('yes','Approve',sendKey(),'yes'),
     button('no',d.plan?'Keep planning':'Deny','Esc','no'));
   // Offer the narrow standing grant ahead of the blanket one — "allow git status" is a
   // far smaller decision than "allow every command". Both end with the app, and say so.
@@ -3487,7 +3499,7 @@ let recog=null, recognizing=false;
 let _dictationBase='', _dictationStart=0, _dictationEnd=0;
 function setVoiceInputState(active){
   recognizing=active; const mic=$('#micBtn'); mic.classList.toggle('listening',active); $('#cmdBox').classList.toggle('listening',active);
-  if(active) mic.title='Listening\u2026'; else if(mic.title==='Listening\u2026') mic.title='Voice input (Ctrl+M)';
+  if(active) mic.title='Listening\u2026'; else if(mic.title==='Listening\u2026') keyTitle(mic,'Voice input');
   document.body.classList.toggle('listening',active);
 }
 function announceVoiceError(message){
@@ -3634,11 +3646,11 @@ document.addEventListener('click',e=>{
     const chatId=_ctxChatId, projId=_projCtxId;
     hideCtx(true);
     if(action==='delete'){ confirmDeleteChat(chatId); }
-    else if(action==='rename'){ showRename(chatId); }
+    else if(action==='rename'){ startNaming('chat',chatId); }
     else if(action==='project'){ showProjectPicker(chatId); }
     else if(action==='unfile'){ removeFromProject(chatId); }
     else if(action==='proj-new-chat'){ newChatInProject(projId); }
-    else if(action==='proj-rename'){ showRenameProject(projId); }
+    else if(action==='proj-rename'){ startNaming('project',projId); }
     else if(action==='proj-delete'){
       const p=state.projects.find(p=>p.id===projId);
       showConfirm('Its chats are kept and move back to Chats. The project\u2019s instructions are deleted.',async()=>{
@@ -3706,46 +3718,68 @@ $('#sessionList').addEventListener('contextmenu',e=>{
   if(chat) showCtx(at,chat.dataset.id); else showProjectCtx(at,head.dataset.project);
 });
 
-// ---- RENAME MODAL -----------------------------------------------------------
-let _renameId=null;
-let _renameMode='chat'; // 'chat' or 'project'
-function showRename(chatId){
-  _renameId=chatId; _renameMode='chat';
-  const c=state.chats.find(c=>c.id===chatId);
-  askNewName('Rename chat',c?plainTitle(c.title):'');
+// ---- RENAME -------------------------------------------------------------------
+// A name turns into a field where it stands: with a double click, F2, or Rename in a menu. It took a
+// window over the whole app to change three words. Enter or a click elsewhere keeps what was
+// typed, Esc keeps the old name.
+let _naming=null;   // {kind,id,was,field,head}
+const _named=n=>(n.kind==='chat'?state.chats:state.projects).find(it=>it.id===n.id);
+function nameRow(n){
+  return [...document.querySelectorAll('#sessionList '+(n.kind==='chat'?'.chat-item-j':'.sess-project'))].find(row=>(n.kind==='chat'?row.dataset.id:row.dataset.project)===n.id);
 }
-function showRenameProject(projectId){
-  _renameId=projectId; _renameMode='project';
-  const p=state.projects.find(p=>p.id===projectId);
-  askNewName('Rename project',p?p.name:'');
+// `head` is the title at the top, for the open chat. Otherwise it is the row in the sidebar.
+function startNaming(kind,id,head=false){
+  endNaming(true);
+  const n={kind,id,head:head&&!!$('#conversationTitle').offsetParent}, it=_named(n); if(!it) return;
+  n.was=kind==='chat'?plainTitle(it.title):it.name;
+  const field=n.field=document.createElement('input');
+  Object.assign(field,{type:'text',className:'name-field',value:n.was,autocomplete:'off',spellcheck:false});
+  field.setAttribute('aria-label',kind==='chat'?'Name of this chat':'Name of this project');
+  field.addEventListener('keydown',e=>{
+    if(e.isComposing) return;
+    if(!e.ctrlKey&&!e.metaKey) e.stopPropagation();   // around the field these keys mean something else
+    if(e.key==='Enter'||e.key==='Escape'){ e.preventDefault(); endNaming(e.key==='Enter',true); }
+  });
+  field.addEventListener('blur',()=>{ if(_naming===n&&!n.moving) endNaming(true); });
+  // The list may be folded away or closed, as when F2 is pressed in the chat of a narrow window.
+  if(!n.head&&!nameRow(n)){ openSessions(); _listedChat=''; renderSessions(); }
+  _naming=n; if(!placeNaming()) _naming=null; else field.select();
 }
-// The old name is selected, so typing replaces it.
-function askNewName(title,name){
-  $('#renameTitle').textContent=title; $('#renameInput').value=name; $('#renameOk').disabled=!name.trim();
-  openDialog('#renameModal','#renameInput'); $('#renameInput').select();
+function placeNaming(){
+  const n=_naming, host=n.head?$('.conversation-heading'):nameRow(n); if(!host) return false;
+  host.classList.add('naming');
+  if(n.kind==='project') host.querySelector('.sg-disclosure').after(n.field); else if(n.head) host.append(n.field); else host.prepend(n.field);
+  n.field.focus({preventScroll:n.head});
+  return true;
 }
-function closeRename(){ closeDialog('#renameModal'); _renameId=null; _renameMode='chat'; }
-$('#renameClose').onclick=closeRename;
-$('#renameCancel').onclick=closeRename;
-$('#renameOk').onclick=async()=>{
-  const val=$('#renameInput').value.trim(); if(!val||!_renameId) return;
+async function endNaming(keep,byKey=false){
+  const n=_naming; if(!n) return;
+  _naming=null; n.field.closest('.naming')?.classList.remove('naming'); n.field.remove();
+  const name=n.field.value.trim(), it=_named(n), key=n.kind==='chat'?'title':'name', before=it&&it[key];
+  const show=value=>{ const now=_named(n); if(now) now[key]=value; if(n.kind==='chat'&&n.id===state.currentId) setConversationTitle(value); renderSessions(); };
+  const changed=keep&&it&&name&&name!==n.was;
+  // The new name stands there at once, not after the old one has flashed up again.
+  if(changed) show(name);
+  if(byKey) (n.head?input:nameRow(n)?.querySelector('.ci-title,.sg-disclosure')||input).focus({preventScroll:true});
+  if(!changed) return;
   try{
-    if(_renameMode==='project'){
-      const r=await api('/api/projects/rename',{id:_renameId,name:val});
-      state.projects=r.projects;
-    } else {
-      const r=await api('/api/chats/rename',{id:_renameId,title:val});
-      state.chats=r.chats;
-      if(_renameId===state.currentId) setConversationTitle(val);
-    }
-    renderSessions(); closeRename();
-  }catch(e){ toast(e.status?e.message:'The new name could not be saved. Try again.',true); }
-};
-$('#renameInput').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing) $('#renameOk').click(); });
-// Without a name these buttons did nothing and didn't say why.
-$('#renameInput').addEventListener('input',e=>{ $('#renameOk').disabled=!e.target.value.trim(); });
+    await api('/api/'+n.kind+'s/rename',{id:n.id,[key]:name});
+    // A double click also opens the chat, and its answer can still bring the old name.
+    if((_named(n)||{[key]:name})[key]!==name) show(name);
+  }catch(e){ show(before); toast(e.status?e.message:'The new name could not be saved. Try again.',true); }
+}
+$('#sessionList').addEventListener('dblclick',e=>{
+  const row=e.target.closest('.ci-title')&&e.target.closest('.chat-item-j');
+  if(row&&row.dataset.id) startNaming('chat',row.dataset.id);
+});
+// F2, on whatever has the focus in the sidebar and otherwise on the open chat.
+function nameByKey(){
+  const at=document.activeElement, chat=at.closest('.chat-item-j'), project=at.closest('.sess-project');
+  if(chat&&chat.dataset.id) startNaming('chat',chat.dataset.id);
+  else if(project) startNaming('project',project.dataset.project);
+  else if(state.chats.some(c=>c.id===state.currentId)) startNaming('chat',state.currentId,true);
+}
 $('#newProjectInput').addEventListener('input',e=>{ $('#newProjectOk').disabled=!e.target.value.trim(); });
-$('#renameModal').addEventListener('click',e=>{ if(e.target.id==='renameModal') closeRename(); });
 $('#newProjectModal').addEventListener('click',e=>{ if(e.target.id==='newProjectModal') closeNewProjectModal(); });
 
 // ---- PROJECT PICKER MODAL ---------------------------------------------------
@@ -3848,6 +3882,7 @@ function setConversationTitle(value){
   // "untitled" is the stored placeholder until a title is written; the list
   // already maps it, the header showed it raw while the first reply streamed.
   if(/^(new chat|untitled)$/i.test(title)) title='New chat';
+  if(_naming&&_naming.head&&_naming.id!==state.currentId) endNaming(true);
   const heading=$('#conversationTitle'); if(heading) heading.textContent=title;
   paintProject();
   document.title=title==='New chat'?'Cagentic':title+' · Cagentic';
@@ -3894,7 +3929,11 @@ function wireDisclosure(el,isOpen,label,focusKey,onToggle){
 let _listDay='';   // the day "Today" stood for when the list was drawn
 let _listedChat='';   // the chat whose row was last brought into view
 function renderSessions(){
-  const list=$('#sessionList'); if(!list) return; list.innerHTML='';
+  const list=$('#sessionList'); if(!list) return;
+  // The list is drawn anew while a name in it is being typed, say when a title arrives.
+  const naming=_naming&&!_naming.head?_naming:null, typed=naming&&[naming.field.selectionStart,naming.field.selectionEnd];
+  if(naming) naming.moving=true;
+  list.innerHTML='';
   _listDay=new Date().toDateString();
   // Opening a chat shows where it is, also from the search: its project opens and its row comes
   // into view. Once per chat, so the project can be closed again.
@@ -3976,6 +4015,7 @@ function renderSessions(){
     });
   }
   if(found) list.querySelector('.chat-item-j.active')?.scrollIntoView({block:'nearest'});
+  if(naming){ if(placeNaming()) naming.field.setSelectionRange(...typed); else _naming=null; naming.moving=false; }
   paintProject(); saveFolds();
 }
 // What is folded away stays so after a restart.
@@ -4022,7 +4062,8 @@ function makeChatItem(c){
   const item=document.createElement('div'); item.className='chat-item-j'+(c.id===state.currentId?' active':'');
   item.dataset.id=c.id;
   item.innerHTML='<button class="ci-title" type="button"'+(c.id===state.currentId?' aria-current="page"':'')+'>'+esc(plainTitle(c.title))+'</button><button class="ci-menu-btn" type="button" title="Chat menu" aria-label="Open menu for '+esc(plainTitle(c.title))+'" aria-haspopup="menu" aria-expanded="false"><svg class="ico sm" aria-hidden="true"><use href="#i-more"/></svg></button>';
-  item.querySelector('.ci-title').onclick=()=>loadChat(c.id);
+  // The second click of a double click is for the name (see startNaming).
+  item.querySelector('.ci-title').onclick=e=>{ if(e.detail<2) loadChat(c.id); };
   item.querySelector('.ci-menu-btn').onclick=e=>{ e.stopPropagation(); showCtx(e,c.id); };
   return item;
 }
@@ -4411,7 +4452,7 @@ async function newChat(){
 }
 // Opening a chat is mostly done to go on with it. On a touch screen that would push the keyboard over
 // the conversation, so there the conversation gets the focus.
-function focusChat(){ (matchMedia('(hover: hover)').matches?input:$('#mainContent')).focus(); }
+function focusChat(){ if(!_naming) (matchMedia('(hover: hover)').matches?input:$('#mainContent')).focus(); }
 async function loadChat(id){
   if(!state.bootReady) return;
   try{
@@ -5185,8 +5226,7 @@ function syncComposerState(){
   sendBtn.classList.toggle('hidden',state.busy&&!next);
   $('#stopBtn').classList.toggle('hidden',!state.busy); $('#stopBtn').classList.toggle('aside',next);
   sendBtn.disabled=!state.bootReady||uploading||!something;
-  const key=prefs.sendKey==='mod'?(IS_MAC?'\u2318Enter':'Ctrl+Enter'):'Enter';
-  sendBtn.title=uploading?'Your file is still being added':(state.busy?'Send when this reply is done':'Send')+' ('+key+')';
+  sendBtn.title=uploading?'Your file is still being added':(state.busy?'Send when this reply is done':'Send')+' ('+sendKey()+')';
 }
 function setBusy(on){
   state.busy=on; log.setAttribute('aria-busy',on?'true':'false');
@@ -5504,13 +5544,6 @@ function desktopThemeChanged(dark){
   if(window.pywebview&&window.pywebview.api) send();
   else window.addEventListener('pywebviewready',send,{once:true});
 }
-// The shortcut hint used to say ⌘ K everywhere; the handler accepts Ctrl or ⌘, so the hint
-// names whichever key this keyboard actually has.
-(function(){
-  const kbd=document.getElementById('newChatKbd');
-  const mac=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
-  if(kbd) kbd.textContent=mac?'\u21e7 \u2318 O':'Ctrl Shift O';
-})();
 function applyTheme(t){
   document.documentElement.setAttribute('data-theme',t);
   syncThemeChrome(t);
@@ -5613,7 +5646,7 @@ $('#queueList').addEventListener('click',e=>{
 // The one line under the composer: which key sends, or what Enter does right now.
 function syncHint(){
   const el=$('#hintText'); if(!el) return;
-  const mod=prefs.sendKey==='mod', key=mod?MOD_KEY+'+Enter':'Enter', other=mod?'Enter':'Shift+Enter';
+  const mod=prefs.sendKey==='mod', key=sendKey(), other=keyText(mod?'Enter':'Shift Enter');
   const card=openCard(), field=card&&card.querySelector('.ask-input'), at=document.activeElement;
   let text='';
   if(field) text=at===field?'Enter to answer'+(field.value.trim()?'':' \u00b7 Esc to skip'):(somethingToSend()?key+' to send next \u00b7 ':'')+'Esc to skip';
@@ -5705,7 +5738,7 @@ function conversationText(){
     return text?'Cagentic:\n'+text:'';
   }).filter(Boolean).join('\n\n');
 }
-$('#hmRename').onclick=()=>{ closeHeaderMenu(); showRename(state.currentId); };
+$('#hmRename').onclick=()=>{ closeHeaderMenu(); startNaming('chat',state.currentId,true); };
 $('#hmProject').onclick=()=>{ closeHeaderMenu(); showProjectPicker(state.currentId); };
 $('#hmUnfile').onclick=()=>{ closeHeaderMenu(true); removeFromProject(state.currentId); };
 $('#hmCopy').onclick=()=>{
@@ -5714,7 +5747,7 @@ $('#hmCopy').onclick=()=>{
 };
 $('#hmDelete').onclick=()=>{ closeHeaderMenu(); confirmDeleteChat(state.currentId); };
 // The title is the chat's name; clicking it renames, as a file name would.
-$('#conversationTitle').onclick=()=>{ if(state.chats.some(c=>c.id===state.currentId)) showRename(state.currentId); };
+$('#conversationTitle').onclick=()=>startNaming('chat',state.currentId,true);
 $('#jumpBtn').onclick=()=>{
   const card=openCard();
   scrollDown(true); input.focus({preventScroll:true});
@@ -5787,7 +5820,11 @@ document.addEventListener('keydown',e=>{
   // Ctrl+S used to open Settings too; it means "save" everywhere else, and
   // Ctrl+, is the settings key people already know.
   if((e.ctrlKey||e.metaKey)&&e.key===','){ e.preventDefault(); openSettings(); return; }
-  if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='f'){ e.preventDefault(); openPalette(); return; }
+  // In this chat, or over everything while there is no chat to look in.
+  if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='f'){ e.preventDefault(); if(getThread().querySelector('.msg-row')) findOpen(); else openPalette(); return; }
+  if(e.key==='F2'&&!_visibleDialog()&&!menuOpen()){ e.preventDefault(); nameByKey(); return; }
+  // F3 and Ctrl/Cmd+G go on from match to match, as they do in a browser.
+  if(findIsOpen()&&(e.key==='F3'||(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='g')){ e.preventDefault(); findGo(e.shiftKey?-1:1); return; }
   if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='b'){ e.preventDefault(); toggleSessions(); return; }
   if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='c'){ e.preventDefault(); copyLastReply(); return; }
   if(!_visibleDialog()&&!menuOpen()&&!inUse(e.target,FIELDS)){
@@ -5801,7 +5838,6 @@ document.addEventListener('keydown',e=>{
     if(!$('#confirmModal').classList.contains('hidden')){ closeDialog('#confirmModal'); _confirmCb=null; }
     else if(!$('#ctxMenu').classList.contains('hidden')) hideCtx(true);
     else if(!$('#newProjectModal').classList.contains('hidden')) closeNewProjectModal();
-    else if(!$('#renameModal').classList.contains('hidden')) closeRename();
     else if(!$('#projectModal').classList.contains('hidden')) closeProjectPicker();
     else if(!$('#projConfigModal').classList.contains('hidden')) closeProjectConfig();
     else if(!$('#paletteModal').classList.contains('hidden')) closePalette();
@@ -5811,6 +5847,7 @@ document.addEventListener('keydown',e=>{
     else if(!$('#modelMenu').classList.contains('hidden')) closeModelMenu();
     else if(!$('#ctxPanel').classList.contains('hidden')) closeContextPanel(true);
     else if($('#sessionsPanel').classList.contains('open')) closeSessions();
+    else if(findIsOpen()) findClose();
     // With nothing open, Escape mid-reply means "stop", as it does in the other chat apps, unless
     // the reply is waiting for a yes or a no. Held down, the no must not become a stop.
     else if(!refuseByKey(e)&&state.busy&&!e.repeat) abortGeneration();
@@ -6199,29 +6236,26 @@ $('#stPane-tools').addEventListener('click',async e=>{
 $('#stPane-tools').addEventListener('keydown',e=>{
   if(e.key==='Enter'&&e.target.id==='setGithubToken'){ e.preventDefault(); $('[data-do="github-save"]').click(); }
 });
-document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
 function stRenderKeys(){
-  const send=prefs.sendKey==='mod';
+  const mod=prefs.sendKey==='mod';
   const keys=[
-    ['Send a message',send?[MOD_KEY,'Enter']:['Enter']],
-    ['New line',send?['Enter']:[SHIFT_KEY,'Enter']],
-    ['Stop the reply',['Esc']],
-    ['Search chats, models and actions',[MOD_KEY,'K']],
-    ['New chat',[MOD_KEY,SHIFT_KEY,'O']],
-    ['Switch model',[MOD_KEY,SHIFT_KEY,'M']],
-    ['Show or hide the sidebar',[MOD_KEY,'B']],
-    ['See the commands',['/']],
-    ['Edit your last message',['\u2191']],
-    ['Copy the last reply',[MOD_KEY,SHIFT_KEY,'C']],
-    ['Open settings',[MOD_KEY,',']],
-    ['Voice input',[MOD_KEY,'M']],
-    ['Close a dialog or menu',['Esc']],
+    ['Send a message',mod?'Mod Enter':'Enter'],
+    ['New line',mod?'Enter':'Shift Enter'],
+    ['Stop the reply','Esc'],
+    ['Search everything','Mod K'],
+    ['Find in this chat','Mod F'],
+    ['New chat','Mod Shift O'],
+    ['Switch model','Mod Shift M'],
+    ['Show or hide the sidebar','Mod B'],
+    ['See the commands','/'],
+    ['Edit your last message','\u2191'],
+    ['Rename the chat','F2'],
+    ['Copy the last reply','Mod Shift C'],
+    ['Open settings','Mod ,'],
+    ['Voice input','Mod M'],
+    ['Close a dialog or menu','Esc'],
   ];
-  $('#stKeys').innerHTML=keys.map(([what,combo])=>'<div class="st-row"><div class="st-label"><span>'+esc(what)+'</span></div>'+
-    '<span class="st-combo">'+combo.map(k=>k.length>6?'<span class="st-combo-text">'+esc(k)+'</span>':'<kbd>'+esc(k)+'</kbd>').join('')+'</span></div>').join('');
-  document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
-  // Not "the other combination": with Enter chosen, Ctrl+Enter sends as well.
-  $('#stSendHint').textContent=(send?'Enter':'Shift+Enter')+' starts a new line.';
+  $('#stKeys').innerHTML=keys.map(([what,combo])=>'<div class="st-row"><div class="st-label"><span>'+esc(what)+'</span></div>'+keyCaps(combo)+'</div>').join('');
 }
 let _stAsked=0; // opened twice in a row, the answer to the first may be the last to come
 function openSettings(pane,opts={}){
@@ -6796,73 +6830,198 @@ $('#stMemForgetAll').onclick=()=>{
 };
 
 // ---- SEARCH -------------------------------------------------------------------
-// "Search chats" in the sidebar and Ctrl/Cmd+K: one box that finds a chat, switches model, or runs
-// an action. There were two, a box in the sidebar and this window, and they found different things.
-// Titles match instantly from what the sidebar already holds; what was said is searched on the
-// gateway after a short pause and added at the end, so nothing moves under the pointer.
-const pal={items:[],at:0,timer:null,seq:0,looking:false,go:false};
+// "Search" in the sidebar and Ctrl/Cmd+K: one box that finds a chat, a project, a setting or
+// a model, or runs an action. There were two, a box in the sidebar and this window, and they found
+// different things. Names match instantly from what the page already holds; what was said is
+// searched on the gateway after a short pause and added at the end, so nothing moves under the pointer.
+const pal={items:[],at:0,timer:null,seq:0,looking:false,go:false,settings:null};
+// What people call it who don't know the name it has here: a section of Settings, or a row by the
+// id its label is for. "font", "bigger" and "key" found nothing.
+const SEARCH_WORDS={
+  general:'preferences options', setName:'nickname me', lblSendKey:'enter return keyboard', prefStarters:'ideas examples start home',
+  stFolderTitle:'workspace directory files path project', setAutostart:'startup boot launch login automatically background', setGwPort:'network address',
+  appearance:'look design', lblTheme:'dark light night mode colours colors black white', lblTextSize:'font bigger smaller larger letters zoom',
+  lblWidth:'wide narrow', lblDensity:'spacing compact tight', prefStats:'tokens speed time model', prefMotion:'animations',
+  personalization:'about me tone', setSysPrompt:'system prompt language tone rules', lblStyle:'tone short long length words',
+  setMemory:'facts about me', stMemTitle:'memories facts about me forget delete', stSkillTitle:'delete',
+  models:'ai provider cloud local chatgpt claude', setModel:'ai llm', lblEffort:'thinking reasoning', setStream:'typing live streaming', setOllamaHost:'server host url',
+  setOpenaiKey:'password token secret chatgpt gpt login account', setOpenaiBase:'server host url endpoint', setAnthropicKey:'password token secret claude login account',
+  tuning:'advanced speed slow performance memory', 'tn-num_ctx':'memory tokens window', 'tn-think':'reasoning', setTemp:'creative random',
+  'tn-keep_alive':'ram vram unload', 'tn-num_gpu':'gpu vram', 'tn-num_thread':'cpu cores', 'tn-read_timeout':'timeout wait', 'tn-num_predict':'tokens length',
+  tools:'permissions abilities plugins', setYolo:'permission ask confirm approve approval allow yolo', setWinSandbox:'sandbox',
+  'tg-shell':'terminal shell bash powershell', 'tg-browser':'extension websites', 'tg-github':'token', 'tg-mcp':'connect connectors', 'tg-life':'events appointments',
+  voice:'speech speak talk sound audio', prefVoiceOut:'speak talk sound voice', setVoice:'speaker language', lblRate:'faster slower voice', stVoiceTest:'voice test',
+  notifications:'alerts', setProactive:'calendar notifications', setDesktopNotifications:'alerts popups quiet mute reminders',
+  devices:'phone mobile tablet network', setLan:'phone wifi wlan', stPairBtn:'phone tablet connect', stDevicesRemoveAll:'phone tablet remove',
+  shortcuts:'keyboard keys hotkeys', data:'privacy backup files', stExport:'save download backup', stExportAll:'save download backup',
+  stOpenData:'files where backup', stOpenLogs:'problem error debug', stDeleteAll:'clear remove history', stEraseAll:'delete clear remove reset wipe',
+  about:'version update licence license help', 'cu-settings-text':'version upgrade',
+};
+// The sections and rows of Settings as they stand in the page, so that a new one is found without
+// being listed anywhere. What is hidden here (a switch only Windows has) is left out.
+function paletteSettings(){
+  const list=[], shown=(el,pane)=>{ for(let n=el;n&&n!==pane;n=n.parentElement) if(getComputedStyle(n).display==='none') return false; return true; };
+  stFill();
+  for(const pane of document.querySelectorAll('.st-pane')){
+    const key=pane.dataset.pane, section=ST_PANES[key], tab=$('#stTab-'+key), icon=tab.querySelector('use').getAttribute('href').slice(1);
+    if(tab.hidden) continue;
+    list.push({icon,label:section,words:SEARCH_WORDS[key],run:()=>openSettings(key)});
+    for(const el of pane.querySelectorAll('h4, .st-block-label, .st-mini-label, .st-row > .st-label > :first-child')){
+      const own=[...el.childNodes].filter(n=>n.nodeType===3).map(n=>n.data).join('').trim(), provider=el.closest('.st-provider');
+      const row=el.closest('.st-row,.st-provider,.st-block')||el, id=el.htmlFor||el.id||(row.querySelector('button[id]')||{}).id||'';
+      const label=id==='cu-settings-text'?'Updates':provider?provider.querySelector('strong').textContent+' '+own.replace(/^[A-Z](?=[a-z])/,c=>c.toLowerCase()):own;
+      if(!label||label===section||key==='shortcuts'||!shown(row,pane)) continue;
+      // What a tool is for says it in the words people look for: "Chrome", "repositories", "Slack".
+      const hint=key==='tools'&&el.parentElement.querySelector('small');
+      list.push({icon,label,hint:section,words:[SEARCH_WORDS[id],hint&&hint.textContent].filter(Boolean).join(' '),run:()=>openSettingsAt(key,()=>(id&&document.getElementById(id))||el)});
+    }
+  }
+  return list.map(it=>({group:'Settings',...it}));
+}
+// Settings, at one row of them, lit up for a moment like a place in a chat.
+function openSettingsAt(pane,find){
+  openSettings(pane);
+  const el=find(), row=el.closest('.st-row,.st-block,.st-provider')||el.closest('.st-section-head')||el, fold=row.closest('details');
+  if(fold) fold.open=true;
+  requestAnimationFrame(()=>{
+    row.scrollIntoView({block:'center'});
+    const field=el.matches('input,select,textarea')?el:row.querySelector('[aria-checked="true"]')||row.querySelector('input,select,textarea,button:not([hidden])');
+    if(field) field.focus({preventScroll:true});
+    lightUp(row);
+  });
+}
+function lightUp(el){ el.classList.add('found'); setTimeout(()=>el.classList.remove('found'),2500); }
+// `name` is what an action is about where its label begins with another word.
 function paletteActions(){
   const chosen=document.documentElement.dataset.theme||'auto';
   const theme=chosen==='auto'?(THEME_MEDIA.matches?'dark':'light'):chosen;
+  const here=state.chats.find(c=>c.id===state.currentId), filed=here&&state.projects.some(p=>p.id===here.project_id);
   const acts=[
-    {icon:'i-plus',label:'New chat',hint:MOD_KEY+' '+SHIFT_KEY+' O',run:()=>newChat()},
+    {icon:'i-plus',label:'New chat',keys:'Mod Shift O',words:'start conversation',run:()=>newChat()},
     // Once the palette has closed: closing hands focus back, and the menu's search box wants it.
-    {icon:'i-cube',label:'Switch model',hint:MOD_KEY+' '+SHIFT_KEY+' M',run:()=>toggleModelMenuSoon(60)},
-    {icon:'i-settings',label:'Open settings',hint:MOD_KEY+' ,',run:()=>openSettings()},
-    {icon:'i-download',label:'Get models',run:()=>openModels('recommended')},
-    {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',run:()=>applyTheme(theme==='dark'?'light':'dark')},
-    {icon:'i-sidebar',label:'Show or hide the sidebar',hint:MOD_KEY+' B',run:()=>toggleSessions()},
-    {icon:'i-folder',label:'New project',run:()=>showNewProjectModal()},
-    {icon:'i-volume',label:(state.voiceOut?'Stop reading':'Read')+' replies aloud',run:()=>toggleVoiceOut()},
-    {icon:'i-keyboard',label:'Keyboard shortcuts',run:()=>openSettings('shortcuts')},
-    {icon:'i-gauge',label:'Tune local models: context, sampling, memory',run:()=>openSettings('tuning')},
-    {icon:'i-theme',label:'Appearance settings',run:()=>openSettings('appearance')},
-    {icon:'i-user',label:'Custom instructions',run:()=>openSettings('personalization')},
-    {icon:'i-user',label:'What Cagentic remembers',run:()=>openSettings('personalization',{focus:'#stMemTitle'})},
+    {icon:'i-cube',label:'Switch model',name:'model',keys:'Mod Shift M',words:'change ai llm',run:()=>toggleModelMenuSoon(60)},
+    {icon:'i-settings',label:'Open settings',name:'settings',keys:'Mod ,',words:'preferences options',run:()=>openSettings()},
+    {icon:'i-download',label:'Get models',words:'download install ai llm',run:()=>openModels('recommended')},
+    {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',name:'theme',words:'dark light night mode colours colors',run:()=>applyTheme(theme==='dark'?'light':'dark')},
+    {icon:'i-sidebar',label:'Show or hide the sidebar',name:'sidebar',keys:'Mod B',words:'list panel',run:()=>toggleSessions()},
+    {icon:'i-folder',label:'New project',words:'create folder',run:()=>showNewProjectModal()},
+    {icon:'i-volume',label:(state.voiceOut?'Stop reading':'Read')+' replies aloud',words:'voice speak speech sound',run:()=>toggleVoiceOut()},
   ];
+  if(here) acts.push(
+    {icon:'i-search',label:'Find in this chat',keys:'Mod F',words:'search',run:()=>findOpen()},
+    {icon:'i-edit',label:'Rename this chat',keys:'F2',words:'title name',run:()=>startNaming('chat',here.id,true)},
+    {icon:'i-folder',label:filed?'Move this chat to another project':'Add this chat to a project',words:'folder',run:()=>showProjectPicker(here.id)},
+    ...(filed?[{icon:'i-close',label:'Remove this chat from its project',words:'folder',run:()=>removeFromProject(here.id)}]:[]),
+    {icon:'i-copy',label:'Copy this chat',words:'export text',run:()=>$('#hmCopy').click()},
+    {icon:'i-trash',label:'Delete this chat',words:'remove',run:()=>confirmDeleteChat(here.id)});
   mmModels().filter(m=>canAnswer(m)||m.spec===state.settings.model).map(m=>m.spec).forEach(m=>{
     const chosen=m===state.settings.model;
-    acts.push({icon:'i-cube',label:(chosen?'':'Use ')+modelTitle(m),hint:chosen?'Selected':'',group:'Models',run:()=>{ if(!chosen) switchModel(m); }});
+    acts.push({icon:'i-cube',label:(chosen?'':'Use ')+modelTitle(m),name:modelTitle(m),hint:chosen?'Selected':'',group:'Models',run:()=>{ if(!chosen) switchModel(m); }});
   });
   return acts.map(a=>({group:'Actions',...a}));
 }
+// How well something answers what was typed: 0 it starts with it, 1 its words do, 2 it has it
+// somewhere, 3 it is about it in other words. -1 is not at all. `close` forgives a slip.
+function paletteRank(it,words,close){
+  const flat=foldText(it.label).replace(/[^\p{L}\p{N}]+/gu,' '), also=foldText(it.words).split(' ');
+  if(!close&&[it.label,it.name].some(n=>n&&foldText(n).startsWith(words.join(' ')))) return 0;
+  let rank=1;
+  for(const w of words){
+    if((' '+flat).includes(' '+w)) continue;
+    if(foldText(it.label).includes(w)) rank=Math.max(rank,2);
+    else if(also.some(a=>a.startsWith(w))||(close&&w.length>3&&[...flat.split(' '),...also].some(a=>oneSlip(w,a)))) rank=3;
+    else return -1;
+  }
+  return rank;
+}
+// Whether what was typed is this word with one letter wrong, missing, too many, or swapped with the
+// next (sessions.one_slip does the same with what was said).
+function oneSlip(typed,word){
+  if(/[^\p{L}]/u.test(typed)) return false;
+  const same=(rest,of)=>rest===of||(typed.length>5&&rest.length>2&&of.startsWith(rest));
+  let i=0; while(i<typed.length&&i<word.length&&typed[i]===word[i]) i++;
+  const a=typed.slice(i), b=word.slice(i);
+  return same(a.slice(1),b.slice(1))||same(a,b.slice(1))||same(a.slice(1),b)||(a.length>1&&a[0]===b[1]&&a[1]===b[0]&&same(a.slice(2),b.slice(2)));
+}
 function paletteCompute(q,found){
   const needle=q.trim(), words=foldText(needle).split(/\s+/).filter(Boolean);
-  const hit=text=>{ const flat=foldText(text); return words.every(w=>flat.includes(w)); };
   const row=c=>{
     const project=state.projects.find(p=>p.id===c.project_id);
-    return {icon:'i-chat',label:plainTitle(c.title),hint:(project?project.name+' \u00b7 ':'')+chatWhen(c.updated_at),run:()=>loadChat(c.id)};
+    return {group:'Chats',icon:'i-chat',id:c.id,label:plainTitle(c.title),words:project?project.name:'',hint:chatWhen(c.updated_at),run:()=>loadChat(c.id)};
   };
-  const chats=[...state.chats].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0));
-  const actions=paletteActions().filter(a=>hit(a.label));
+  const chats=[...state.chats].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0)), actions=paletteActions();
   if(!needle){
-    const [first,...rest]=actions.filter(a=>a.group==='Actions');
-    return [{...first,group:''},...chats.slice(0,6).map(c=>({group:'Recent chats',...row(c)})),...rest.slice(0,3)];
+    const [first,...rest]=actions;
+    return [{...first,group:''},...chats.slice(0,6).map(c=>({...row(c),group:'Recent chats'})),...rest.slice(0,3)];
   }
-  const titled=chats.filter(c=>hit(plainTitle(c.title))), known=new Set(titled.map(c=>c.id));
-  const said=(found||[]).filter(r=>!known.has(r.id))
-    .map(r=>({group:'In messages',...row({...r,...chats.find(c=>c.id===r.id)}),sub:r.snippet?plainTitle(r.snippet):'',run:()=>openFound(r.id,needle)}));
-  return [...titled.slice(0,40).map(c=>({group:'Chats',...row(c)})),...actions,...said];
+  const all=[
+    ...state.projects.map(p=>{
+      const n=chats.filter(c=>c.project_id===p.id).length;
+      return {group:'Projects',icon:'i-folder',label:p.name,hint:n===1?'1 chat':(n||'No')+' chats',run:()=>showProject(p.id)};
+    }),
+    ...chats.map(row),...actions,
+    // Where an action does the same, it is enough.
+    ...(pal.settings||(pal.settings=paletteSettings())).filter(it=>!actions.some(a=>a.label===it.label)),
+  ];
+  const search=close=>all.map(it=>({...it,rank:paletteRank(it,words,close)})).filter(it=>it.rank>=0).sort((a,b)=>a.rank-b.rank);
+  // What was meant, to be marked in it.
+  const meant=it=>words.map(w=>foldText(it.label+' '+it.words).split(/[^\p{L}\p{N}]+/u).find(a=>a.startsWith(w)||oneSlip(w,a))||w).join(' ');
+  let hits=search(false);
+  const close=!hits.length&&found&&(found.close||!found.results.length);
+  if(close) hits=search(true).map(it=>({...it,mark:meant(it)}));
+  // What starts with what was typed comes first, an action before a chat: "new" and Enter used to
+  // open an old one with "new" in its name.
+  const groups=['Projects','Chats','Actions','Settings','Models'], best={}, many={Chats:40,Settings:8};
+  hits.forEach(it=>{ best[it.group]=Math.min(best[it.group]??9,it.rank); });
+  const at=g=>best[g]*10+(best[g]===0&&g==='Actions'?-1:groups.indexOf(g));
+  const named=groups.filter(g=>g in best).sort((a,b)=>at(a)-at(b)).flatMap(g=>hits.filter(it=>it.group===g).slice(0,many[g]));
+  const known=new Set(named.map(it=>it.id));
+  const said=!found||(found.close&&!close)?[]:found.results.filter(r=>!known.has(r.id))
+    .map(r=>({...row({...r,...chats.find(c=>c.id===r.id)}),group:'In messages',sub:plainTitle(r.snippet),mark:r.words,run:()=>openFound(r.id,r.words)}));
+  // Nothing has the word as it was typed. That is said, and not only shown.
+  return [...named,...said].map(it=>close?{...it,group:'Close matches'}:it);
 }
-// A chat opens at its end, and what was found is somewhere above it. It opens there instead, with the
-// paragraph lit up for a moment. The words are looked for the way sessions.snippets does it.
+// A project is a place in the sidebar: there, open, with its chats in view.
+function showProject(id){
+  state._openProjectsRoot=true; state._openProjects.add(id);
+  openSessions(); renderSessions();
+  const head=[...document.querySelectorAll('#sessionList .sess-project')].find(n=>n.dataset.project===id); if(!head) return;
+  head.nextElementSibling.scrollIntoView({block:'nearest'}); head.scrollIntoView({block:'nearest'});
+  head.querySelector('.sg-disclosure').focus({preventScroll:true});
+}
+// The words that stand together in a text, the most of them that do.
+function foundRun(text,words){
+  for(let n=words.length;n>1;n--) for(let i=0;i+n<=words.length;i++) if(text.includes(words.slice(i,i+n).join(' '))) return words.slice(i,i+n);
+  return words.filter(w=>text.includes(w)).sort((a,b)=>b.length-a.length).slice(0,1);
+}
+// How well a text answers a search: how many of the words it has, those nobody knows from the title
+// first, then how many of them stand together. sessions._fit chooses the excerpt the same way.
+function foundFit(text,words,known){
+  const here=words.filter(w=>text.includes(w));
+  return here.filter(w=>!known.includes(w)).length*1e4+here.length*100+foundRun(text,words).length;
+}
+// A chat opens at its end, and what was found is somewhere above it. It opens there instead: at the
+// first message that has all the words, or else the one with most of them, with the paragraph lit
+// up for a moment. The longest word used to decide: "garden week 12" went to week 1.
 async function openFound(id,q){
   await loadChat(id);
   if(state.currentId!==id) return;
-  const words=foldText(q).split(/\s+/).filter(Boolean), flat=el=>foldText(el.textContent).replace(/\s+/g,' ');
+  const words=foldText(q).split(/\s+/).filter(Boolean), chat=state.chats.find(c=>c.id===id)||{};
+  const known=foldText(chat.title+' '+(state.projects.find(p=>p.id===chat.project_id)||{}).name);
   const places=[...getThread().querySelectorAll('.user-message-text, .msg-row.assistant :is(p,li,pre,td,th,h1,h2,h3,h4,h5,h6,blockquote)')]
-    .filter(el=>!el.closest('details,.msg-actions'));
-  let place=null;
-  for(const wanted of [words.join(' '),...[...words].sort((a,b)=>b.length-a.length)]){
-    // The last of several that hold one another is the innermost.
-    place=places.find((el,i)=>flat(el).includes(wanted)&&!(places[i+1]&&el.contains(places[i+1])&&flat(places[i+1]).includes(wanted)));
-    if(place) break;
-  }
+    .filter(el=>!el.closest('details,.msg-actions')).map(el=>({el,row:el.closest('.msg-row'),text:foldText(el.textContent).replace(/\s+/g,' ')}));
+  const rows=new Map(); places.forEach(p=>rows.set(p.row,(rows.get(p.row)||'')+' '+p.text));
+  let top=0, message=null, place=null;
+  rows.forEach((text,row)=>{ const fit=foundFit(text,words,known); if(fit>top){ top=fit; message=row; } });
+  top=0;
+  // Of several that hold one another it is the innermost.
+  for(const p of places) if(p.row===message){ const fit=foundFit(p.text,words,known); if(fit>top||(fit&&fit===top&&place.contains(p.el))){ top=fit; place=p.el; } }
   if(!place) return;
   if(place.classList.contains('folded')) place.parentElement.querySelector('.fold-btn')?.click();
   _stick=false; place.scrollIntoView({block:'center'}); _lastTop=log.scrollTop; syncJump();
-  const lit=place.closest('.bubble')||place;
-  lit.classList.add('found'); setTimeout(()=>lit.classList.remove('found'),2500);
+  lightUp(place.closest('.bubble')||place);
+  // Ctrl/Cmd+F goes on from here with what stands there.
+  $('#findInput').value=foundRun(places.find(p=>p.el===place).text,words).join(' ');
 }
 function paletteRender(){
   const list=$('#paletteList'), q=$('#paletteInput').value;
@@ -6876,9 +7035,10 @@ function paletteRender(){
     if(it.group!==group){ group=it.group; html+='<div class="pal-group">'+esc(group)+'</div>'; }
     html+='<button class="pal-item'+(i===pal.at?' active':'')+'" type="button" role="option" id="pal-'+i+'" aria-selected="'+(i===pal.at)+'" data-i="'+i+'">'+
       '<svg class="ico sm" aria-hidden="true"><use href="#'+it.icon+'"/></svg>'+
-      '<span class="pal-text"><span class="pal-label">'+_highlightSnippet(it.label,q.trim())+'</span>'+
-      (it.sub?'<span class="pal-sub">'+_highlightSnippet(it.sub,q.trim())+'</span>':'')+'</span>'+
-      (it.hint?'<span class="pal-hint">'+esc(it.hint)+'</span>':'')+'</button>';
+      '<span class="pal-text"><span class="pal-label">'+_highlightSnippet(it.label,it.mark||q.trim())+'</span>'+
+      (it.sub?'<span class="pal-sub">'+_highlightSnippet(it.sub,it.mark||q.trim())+'</span>':'')+'</span>'+
+      // The project a chat is in, which may be what was looked for.
+      (it.keys?keyCaps(it.keys):it.hint?'<span class="pal-hint">'+(it.id&&it.words?_highlightSnippet(it.words,it.mark||q.trim())+' \u00b7 ':'')+esc(it.hint)+'</span>':'')+'</button>';
   });
   list.innerHTML=html;
   $('#paletteInput').setAttribute('aria-activedescendant','pal-'+pal.at);
@@ -6891,8 +7051,8 @@ function paletteUpdate(){
   pal.items=paletteCompute(q); pal.at=0; paletteRender();
   if(!pal.looking) return;
   pal.timer=setTimeout(async()=>{
-    let found=[];
-    try{ found=(await api('/api/chats/search',{query:q.trim()})).results||[]; }catch(e){}
+    let found={results:[]};
+    try{ found=await api('/api/chats/search',{query:q.trim()}); }catch(e){}
     if(seq!==pal.seq) return;   // a newer keystroke already replaced this query
     const top=$('#paletteList').scrollTop;
     pal.looking=false; pal.items=paletteCompute(q,found); paletteRender(); $('#paletteList').scrollTop=top;
@@ -6901,7 +7061,7 @@ function paletteUpdate(){
 }
 function openPalette(){
   if(!state.bootReady||!$('#paletteModal').classList.contains('hidden')) return;
-  $('#paletteInput').value='';
+  $('#paletteInput').value=''; pal.settings=null;
   openDialog('#paletteModal','#paletteInput');
   paletteUpdate();
 }
@@ -6930,6 +7090,191 @@ $('#paletteList').addEventListener('mousemove',e=>{
 });
 $('#paletteModal').addEventListener('click',e=>{ if(e.target.id==='paletteModal') closePalette(); });
 $('#sidebarSearchBtn').onclick=()=>openPalette();
+
+// ---- FIND IN THIS CHAT --------------------------------------------------------
+// Ctrl/Cmd+F with a chat open. Matches are marked with the CSS Custom Highlight API, which paints
+// over the text and leaves the page as it is: nothing is wrapped in a tag, so a reply that is still
+// being written, the colours of code and what a copy picks up are not touched. WebView2 has it, and
+// WKWebView from Safari 17.2 on; an older web view gets a frame around the match one is at.
+const FIND_SKIP='.msg-actions,.cb-head,summary,button,svg,input,textarea,.hidden,[hidden],[aria-hidden="true"]';
+const FIND_BLOCKS='p,li,pre,td,th,h1,h2,h3,h4,h5,h6,blockquote,div,details';
+const find={list:[],at:-1,text:null,opened:[],back:null,chat:null,timer:null,took:0};
+const _findMarks=typeof Highlight==='function'&&window.CSS&&CSS.highlights;
+function findIsOpen(){ return !$('#findBar').classList.contains('hidden'); }
+// The chat as one folded string and where each piece of it stands, so that a match may run over a
+// bold word or the coloured parts of a line of code. A new block starts a new line in it, which
+// nothing typed into the field can match.
+function findText(){
+  const pieces=[]; let flat='', last=null;
+  const walk=document.createTreeWalker(getThread(),NodeFilter.SHOW_ELEMENT|NodeFilter.SHOW_TEXT,{acceptNode:n=>
+    n.nodeType===3||n.tagName==='BR'?NodeFilter.FILTER_ACCEPT:n.matches(FIND_SKIP)?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_SKIP});
+  for(let n;(n=walk.nextNode());){
+    if(n.nodeType!==3){ flat+=' '; continue; }
+    const block=n.parentElement.closest(FIND_BLOCKS);
+    if(block!==last){ flat+='\n'; last=block; }
+    const piece={node:n,at:flat.length,places:null};
+    if(/^[\x00-\x7f]*$/.test(n.data)) flat+=n.data.toLowerCase().replace(/\s/g,' ');
+    else{
+      // Folding makes some letters longer and drops accents, so each one remembers where it was.
+      let i=0; piece.places=[];
+      for(const c of n.data){ const f=_foldChar(c); flat+=f; for(let k=0;k<f.length;k++) piece.places.push(i); i+=c.length; }
+    }
+    pieces.push(piece);
+  }
+  return {flat,pieces};
+}
+const _foldedChars=new Map();
+function _foldChar(c){
+  let f=_foldedChars.get(c);
+  if(f===undefined) _foldedChars.set(c,f=foldText(c).replace(/\s/g,' '));
+  return f;
+}
+function findMatches(query){
+  const wanted=foldText(query).replace(/\s/g,' '), list=[];
+  if(!wanted.trim()) return list;
+  const {flat,pieces}=find.text||(find.text=findText());
+  // The piece a place in the string belongs to; places only go up, so the search goes on from the last.
+  let p=0;
+  const piece=i=>{ while(p+1<pieces.length&&pieces[p+1].at<=i) p++; return pieces[p]; };
+  for(let i=flat.indexOf(wanted);i>=0;i=flat.indexOf(wanted,i+wanted.length)){
+    const a=piece(i), from=a.places?a.places[i-a.at]:i-a.at;
+    const end=i+wanted.length, b=piece(end-1), k=end-b.at;
+    const to=b.places&&k<b.places.length?b.places[k]:b.places?b.node.length:k;
+    if(from!==undefined) list.push([a.node,Math.min(from,a.node.length),b.node,Math.min(to,b.node.length)]);
+  }
+  return list;
+}
+function findRange(m){ const r=document.createRange(); r.setStart(m[0],m[1]); r.setEnd(m[2],m[3]); return r; }
+function findAfter(m,node,offset){
+  if(m[0]===node) return m[1]>=offset;
+  return !!(node.compareDocumentPosition(m[0])&Node.DOCUMENT_POSITION_FOLLOWING);
+}
+// Where to begin: at the first match on the screen or below it, as a browser does, else at the top.
+function findStart(){
+  const top=log.getBoundingClientRect().top;
+  const row=[...getThread().children].find(r=>r.getBoundingClientRect().bottom>top);
+  if(!row) return 0;
+  const at=find.list.findIndex(m=>{
+    if(!row.contains(m[0])) return findAfter(m,row,0);
+    const r=findRange(m).getBoundingClientRect(); return r.height>0&&r.bottom>top;
+  });
+  return Math.max(0,at);
+}
+// Looks again: what was typed changed, or the chat did (`keep`), and then the view stays where it is.
+function findUpdate(keep=false){
+  const now=find.list[find.at], was=find.at, began=performance.now();
+  find.list=findMatches($('#findInput').value);
+  if(!find.list.length) find.at=-1;
+  else if(now&&now[0].isConnected){
+    const at=find.list.findIndex(m=>findAfter(m,now[0],now[1]));
+    find.at=at<0?(keep?find.list.length-1:0):at;
+  }
+  else find.at=keep&&was>=0?Math.min(was,find.list.length-1):findStart();
+  if(_findMarks){
+    const all=new Highlight(); find.list.forEach(m=>all.add(new StaticRange({startContainer:m[0],startOffset:m[1],endContainer:m[2],endOffset:m[3]})));
+    CSS.highlights.set('find',all);
+  }
+  find.took=performance.now()-began;
+  findShow(!keep);
+}
+function findGo(step){
+  const n=find.list.length; if(!n) return;
+  find.at=(find.at+step+n)%n; findShow(true);
+}
+function findShow(go){
+  const n=find.list.length, m=find.list[find.at];
+  $('#findCount').textContent=n?(find.at+1).toLocaleString()+' of '+n.toLocaleString():$('#findInput').value.trim()?'No matches':'';
+  $('#findPrev').disabled=$('#findNext').disabled=!n;
+  if(go) findUnfold(m&&m[0]);
+  if(m&&go) findScroll(m);
+  if(_findMarks){ const now=new Highlight(...(m?[findRange(m)]:[])); now.priority=1; CSS.highlights.set('find-now',now); }
+  else findFrame(m);
+}
+// A match in the thoughts or in a long message opens them. Going on closes them again, or a walk
+// through a chat would leave everything open behind it.
+function findUnfold(node){
+  find.opened=find.opened.filter(o=>(node&&o.box.contains(node))||(o.box.isConnected&&o.shut(),false));
+  if(!node) return;
+  for(let box=node.parentElement.closest('details:not([open])');box;box=box.parentElement.closest('details:not([open])')){
+    const it=box; it.open=true; find.opened.push({box:it,shut:()=>{ it.open=false; }});
+  }
+  const long=node.parentElement.closest('.folded'), more=long&&long.parentElement.querySelector('.fold-btn');
+  if(more){ more.click(); find.opened.push({box:long,shut:()=>{ if(!long.classList.contains('folded')) more.click(); }}); }
+}
+function findScroll(m){
+  const range=findRange(m), view=log.getBoundingClientRect();
+  // Sideways first: a long line of code and a wide table scroll in a box of their own.
+  for(let n=m[0].parentElement;n&&n!==log;n=n.parentElement){
+    if(n.scrollWidth<=n.clientWidth+1) continue;
+    const r=range.getBoundingClientRect(), box=n.getBoundingClientRect();
+    if(r.left<box.left||r.right>box.right) n.scrollLeft+=r.left-box.left-box.width/3;
+  }
+  const r=range.getBoundingClientRect();
+  // Not under the bar at the top or the "Latest" button at the bottom.
+  if(r.top<view.top+64||r.bottom>view.bottom-56) log.scrollTop+=r.top-view.top-view.height*.4;
+  _stick=false; _lastTop=log.scrollTop; syncJump();
+}
+function findFrame(m){
+  log.querySelector('.find-frames')?.remove();
+  if(!m) return;
+  // Inside the message, so that it moves along when the chat scrolls.
+  const range=findRange(m), from=range.startContainer, row=(from.nodeType===1?from:from.parentElement)?.closest('.msg-row');
+  if(!row) return;
+  const box=document.createElement('div'); box.className='find-frames'; row.prepend(box);
+  const at=box.getBoundingClientRect();
+  for(const r of range.getClientRects()){
+    const f=document.createElement('i'); f.style.cssText='left:'+(r.left-at.left-2)+'px;top:'+(r.top-at.top-1)+'px;width:'+(r.width+4)+'px;height:'+(r.height+2)+'px';
+    box.append(f);
+  }
+}
+// The chat changes while the bar is open: a reply is being written, or a message is sent.
+const _findWatch=new MutationObserver(list=>{
+  if(list.every(c=>c.target.closest?.('.find-frames')||[...c.addedNodes,...c.removedNodes].some(n=>n.className==='find-frames'))) return;
+  if((find.chat&&find.chat!==state.currentId)||!getThread().querySelector('.msg-row')){ findClose(false); return; }
+  find.text=null;
+  // At once, or the marks in the line being written would blink. In a chat so long that looking
+  // through it takes a while, only now and then.
+  if(find.took<12) findUpdate(true);
+  else if(!find.timer) find.timer=setTimeout(()=>{ find.timer=null; findUpdate(true); },300);
+});
+function findOpen(){
+  const field=$('#findInput');
+  if(!findIsOpen()){
+    const was=document.activeElement;
+    find.back=was&&was!==document.body?was:null; find.chat=state.currentId; find.text=null; find.at=-1; find.list=[];
+    // Room for the bar above the first message. Further down the text stays where it is.
+    const before=log.scrollHeight;
+    $('#findBar').classList.remove('hidden'); $('#centerStack').classList.add('finding');
+    if(log.scrollTop>0) log.scrollTop+=log.scrollHeight-before;
+    _findWatch.observe(log,{childList:true,subtree:true,characterData:true});
+  }
+  const picked=getSelection();
+  if(!picked.isCollapsed&&log.contains(picked.anchorNode)&&picked.toString().trim().length<=80&&!picked.toString().trim().includes('\n')) field.value=picked.toString().trim();
+  field.focus({preventScroll:true}); field.select(); findUpdate();
+}
+function findClose(focus=true){
+  if(!findIsOpen()) return;
+  _findWatch.disconnect(); clearTimeout(find.timer); find.timer=null;
+  const before=log.scrollHeight, back=find.back;
+  $('#findBar').classList.add('hidden'); $('#centerStack').classList.remove('finding');
+  if(log.scrollTop>0) log.scrollTop+=log.scrollHeight-before;
+  if(_findMarks){ CSS.highlights.delete('find'); CSS.highlights.delete('find-now'); } else findFrame(null);
+  find.list=[]; find.at=-1; find.text=null; find.opened=[];
+  if(gapBelow()<=END_SLACK) _stick=true;
+  _lastTop=log.scrollTop; syncJump();
+  if(focus) (back&&back.isConnected&&back.offsetParent?back:input).focus({preventScroll:true});
+}
+$('#findInput').addEventListener('input',()=>findUpdate());
+$('#findBar').addEventListener('keydown',e=>{
+  if(e.isComposing) return;
+  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); findClose(); }
+  else if(e.key==='Enter'&&e.target===$('#findInput')){ e.preventDefault(); findGo(e.shiftKey?-1:1); }
+});
+// The field keeps the cursor, so one can go on typing after a click.
+$('#findBar').addEventListener('mousedown',e=>{ if(e.target!==$('#findInput')) e.preventDefault(); });
+$('#findPrev').onclick=()=>findGo(-1);
+$('#findNext').onclick=()=>findGo(1);
+$('#findClose').onclick=()=>findClose();
 
 // ---- SLASH COMMANDS -----------------------------------------------------------
 // Typing "/" lists what the gateway accepts, so the commands are discoverable

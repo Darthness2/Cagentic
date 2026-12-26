@@ -420,7 +420,9 @@ body {
 .qcard-sub   { font-size: var(--fs-xs); color: var(--text-2); line-height: 1.5; }
 
 /* messages */
-.msg-row { margin: 10px 0; }
+/* Positioned, because the caret at the end of a reply being written is laid out against it. Without
+   that the caret belongs to the window: it stayed behind while the text scrolled. */
+.msg-row { position: relative; margin: 10px 0; }
 /* Only a message just sent moves in. A whole chat did, one row after another, when it was opened. */
 .msg-row.arriving { animation: messageIn 220ms var(--ease-out); }
 @keyframes messageIn { from { opacity: 0; transform: translateY(8px); } }
@@ -3058,7 +3060,6 @@ kbd {
 /* Shortcuts */
 .st-keys .st-row { min-height: 46px; }
 .st-combo { display: inline-flex; align-items: center; gap: 4px; flex: none; }
-.st-combo-text { color: var(--text-dim); font-size: var(--fs-xs); }
 
 /* About */
 .st-about { display: flex; align-items: center; gap: var(--s-4); padding: var(--s-2) var(--s-1) var(--s-3); }
@@ -3150,7 +3151,8 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .pal-search { display: flex; align-items: center; gap: var(--s-3); height: 52px; padding: 0 var(--s-4); border-bottom: 1px solid var(--border); color: var(--text-dim); }
 .pal-search input { flex: 1; min-width: 0; height: 100%; background: transparent; border: 0; outline: 0; color: var(--text); font: var(--fs-base) var(--ui); }
 .pal-search input::placeholder { color: var(--text-dim); }
-.pal-list { max-height: min(56vh, 480px); overflow-y: auto; padding: var(--s-2); }
+/* One height whatever is typed: the window used to jump with every letter. */
+.pal-list { height: min(56vh, 480px); overflow-y: auto; padding: var(--s-2); }
 .pal-group { padding: var(--s-3) var(--s-2) var(--s-1); color: var(--text-dim); font-size: var(--fs-xs); font-weight: 500; }
 .pal-group:first-child { padding-top: var(--s-1); }
 .pal-item {
@@ -3169,6 +3171,8 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 /* Where the search found it. */
 .msg-body .found { background: var(--surface-2); box-shadow: 0 0 0 6px var(--surface-2); border-radius: 2px; }
 .msg-row.user .bubble.found { box-shadow: 0 0 0 2px var(--text-dim); border-radius: var(--r-card); }
+.st-body .found { background: var(--surface-2); }
+.st-body :is(.st-row, .st-block, .st-provider, .st-section-head) { transition: background var(--t-slow) var(--ease); }
 .msg-row :is(p, li, pre, td, th, h1, h2, h3, h4, h5, h6, blockquote, .bubble) { transition: background var(--t-slow) var(--ease), box-shadow var(--t-slow) var(--ease); }
 .pal-empty { padding: var(--s-6) var(--s-4); text-align: center; color: var(--text-dim); font-size: var(--fs-sm); }
 .pal-foot { display: flex; gap: var(--s-4); padding: var(--s-2) var(--s-4); border-top: 1px solid var(--border); color: var(--text-dim); font-size: var(--fs-xs); }
@@ -3741,6 +3745,17 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .chat-item-j.active .ci-menu-btn:hover { background: var(--border-h); }
 .sess-project :is(.sg-menu, .sg-new) { opacity: 0; transition: opacity var(--t-fast) var(--ease); }
 .sess-project:is(:hover, :focus-within) :is(.sg-menu, .sg-new), :is(.sg-menu, .ci-menu-btn)[aria-expanded="true"] { opacity: 1; }
+/* A name being changed. The field takes the place of the name, letter on letter. */
+.name-field {
+  flex: 1; min-width: 0; height: calc(var(--row-h) - 4px); margin: 0 2px; padding: 0 calc(var(--s-2) - 3px);
+  background: var(--bg); border: 1px solid var(--text-dim); border-radius: var(--r-control); outline: 0;
+  color: var(--text); font: inherit;
+}
+.naming > :is(.ci-title, .ci-menu-btn, .sg-menu, .sg-new, h1), .naming > .sg-disclosure > :not(.sg-folder) { display: none; }
+.naming > .sg-disclosure { flex: none; }
+.naming > .sg-disclosure .sg-folder { margin-right: 0; }
+.sess-in-project .name-field { margin-left: calc(var(--row-in) - var(--s-2) + 2px); }
+.conversation-heading .name-field { flex: 0 1 360px; height: 32px; text-align: center; font-weight: 500; }
 @media (pointer: coarse) {
   .ci-menu-btn, .sess-project :is(.sg-menu, .sg-new) { opacity: 1; }
   .ci-menu-btn, .sess-group-head :is(.sg-menu, .sg-new, .sg-add) { width: 44px; min-width: 44px; height: 44px; }
@@ -3830,3 +3845,27 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .thinking-about:empty, .thinking-row .thinking-timer:empty { display: none; }
 .thinking-row.in-reply .j-avatar { display: none; }
 .msg-body:empty { display: none; }
+
+/* ===== Find in this chat ===================================================
+   A small bar over the top right corner of the chat. The chat makes room above its first message
+   while the bar is open, or it would cover what was found there. */
+.find-bar {
+  position: absolute; z-index: 41; top: var(--s-2); right: var(--s-4);
+  display: flex; align-items: center; width: 344px; max-width: calc(100% - 2 * var(--s-3)); height: 44px;
+  padding: 0 6px 0 var(--s-3); background: var(--elev-4); border: 1px solid var(--border-h);
+  border-radius: var(--r-card); box-shadow: var(--e-3); animation: fadeIn var(--t-fast) var(--ease);
+}
+.find-bar.hidden { display: none; }
+.find-bar:focus-within { border-color: var(--text-dim); }
+.find-bar input { flex: 1; min-width: 0; height: 100%; padding: 0; background: transparent; border: 0; outline: 0; color: var(--text); font: var(--fs-sm) var(--ui); }
+.find-bar input::placeholder { color: var(--text-dim); }
+.find-count { flex: none; padding: 0 var(--s-2); color: var(--text-dim); font: var(--fs-xs) var(--ui); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.find-bar .icon-btn { flex: none; }
+#findPrev .ico { transform: rotate(180deg); }
+.finding .j-thread { padding-top: 44px; }
+/* Mid grey over black and over white: both keep the text readable. */
+::highlight(find) { background-color: rgba(128, 128, 128, .42); }
+::highlight(find-now) { background-color: var(--accent); color: var(--on-accent); }
+.find-frames { position: absolute; top: 0; left: 0; width: 0; height: 0; pointer-events: none; }
+.find-frames i { position: absolute; border-radius: 2px; box-shadow: 0 0 0 2px var(--accent); }
+@media (max-width: 600px) { .find-bar { right: var(--s-3); } }

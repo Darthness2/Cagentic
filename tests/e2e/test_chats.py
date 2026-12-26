@@ -17,7 +17,7 @@ import pytest
 sync_api = pytest.importorskip("playwright.sync_api")
 
 from cagentic import gateway as gateway_module  # noqa: E402
-from cagentic import sessions  # noqa: E402
+from cagentic import projects, sessions  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 
@@ -297,3 +297,78 @@ def test_coming_back_to_the_window_shows_what_was_added_elsewhere(app, window):
         lambda: page.locator(".user-message-text").all_inner_texts(),
         ["one", "asked in the terminal"],
     )
+
+
+def test_a_chat_is_renamed_where_its_name_stands(app, window):
+    """It took a window over the whole app. A double click opened the chat a second time, and the
+    name that was typed after it went out as a message."""
+    page = window()
+    say(page, "apples")
+    until(lambda: listed(page), ["About apples"])
+    page.click("#sidebarNewChatBtn")
+    say(page, "pears")
+    until(lambda: listed(page), ["About pears", "About apples"])
+    field = page.locator(".name-field")
+
+    page.locator(".ci-title", has_text="About apples").dblclick()
+    page.wait_for_selector("#sessionList .name-field:focus")
+    assert page.evaluate("getSelection().toString()") == "About apples"
+    page.keyboard.type("Fruit")
+    # The list is drawn again while a reply comes in or a title is found. The field stays.
+    page.evaluate("() => { _listedChat = ''; state.chats[0].title += '!'; renderSessions(); }")
+    assert field.input_value() == "Fruit"
+    page.keyboard.type(" and nuts")
+    page.keyboard.press("Enter")
+    until(lambda: page.inner_text("#conversationTitle"), "Fruit and nuts")
+    until(
+        lambda: sorted(c["title"] for c in sessions.list_all()), ["About pears", "Fruit and nuts"]
+    )
+    assert field.count() == 0
+    said = [m["content"] for c in sessions.list_all() for m in sessions.load(c["id"])["messages"]]
+    assert sorted(said) == ["apples", "pears", "re: apples", "re: pears"]
+
+    # The open chat, from the message box: its title at the top turns into the field.
+    page.click("#input")
+    page.keyboard.press("F2")
+    page.wait_for_selector(".conversation-heading .name-field:focus")
+    page.keyboard.type("Not this")
+    page.keyboard.press("Escape")
+    assert field.count() == 0 and page.inner_text("#conversationTitle") == "Fruit and nuts"
+    assert page.evaluate("document.activeElement === input")
+    # A click elsewhere keeps what was typed, and an empty name isn't one.
+    page.click("#conversationTitle")
+    page.keyboard.type("Nuts")
+    page.click("#log")
+    until(lambda: page.inner_text("#conversationTitle"), "Nuts")
+    page.click("#conversationTitle")
+    page.keyboard.press("Delete")
+    page.keyboard.press("Enter")
+    assert page.inner_text("#conversationTitle") == "Nuts"
+    until(lambda: sorted(c["title"] for c in sessions.list_all()), ["About pears", "Nuts"])
+
+
+def test_a_name_that_cannot_be_saved_goes_back_and_says_so(app, window):
+    page = window()
+    say(page, "apples")
+    until(lambda: listed(page), ["About apples"])
+    page.route("**/api/chats/rename", lambda route: route.abort())
+    page.locator(".ci-title").dblclick()
+    page.wait_for_selector(".name-field:focus")
+    page.keyboard.type("Fruit")
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#appToast.show:has-text('The new name could not be saved. Try again.')")
+    assert listed(page) == ["About apples"]
+    assert page.inner_text("#conversationTitle") == "About apples"
+
+
+def test_a_project_is_renamed_where_its_name_stands(app, window):
+    page = window()
+    page.evaluate("api('/api/projects/create', {name: 'Trip'}).then(refreshChats)")
+    page.wait_for_selector(".sess-project")
+    page.locator(".sess-project .sg-menu").click(force=True)
+    page.click("#ctxMenu [data-action='proj-rename']")
+    page.wait_for_selector(".sess-project .name-field:focus")
+    page.keyboard.type("Lisbon trip")
+    page.keyboard.press("Enter")
+    until(lambda: page.inner_text(".sess-project .sg-name"), "Lisbon trip")
+    until(lambda: [p["name"] for p in projects.list_all()], ["Lisbon trip"])

@@ -556,6 +556,48 @@ def test_a_file_a_reply_wrote_stands_at_its_end(app, page, monkeypatch) -> None:
     page.wait_for_selector("#appToast.show:has-text('new.txt isn’t there any more.')")
 
 
+def test_the_dot_stays_at_the_end_of_the_text_in_a_chat_that_has_scrolled(app, page) -> None:
+    """It was laid out against the window and not the message, so it hung in the empty space below
+    the reply, as far down as the chat had scrolled."""
+    say(page, "plain")
+    finish(page)
+    app[1].pace = 0.3
+    page.fill("#input", "case plain")
+    page.press("#input", "Enter")
+    page.wait_for_selector(".cursor > :last-child")
+    until(lambda: view(page)["top"] > 50)
+    # Whatever belongs to the line being written, but isn't where that line is.
+    astray = page.evaluate(
+        """() => {
+          const ends = '.cursor > :last-child, .cursor > ol > li:last-child';
+          const line = [...document.querySelectorAll(ends)].pop(), at = line.getBoundingClientRect();
+          const all = log.getBoundingClientRect(), found = [];
+          for (let y = all.top + 1; y < all.bottom; y += 4) for (let x = all.left + 1; x < all.right; x += 4)
+            if ((y < at.top || y > at.bottom) && document.elementFromPoint(x, y) === line) found.push([x, y]);
+          return found; }"""
+    )
+    assert astray == []
+    app[1].pace = 0.0
+    finish(page)
+
+
+def test_sending_in_a_long_chat_does_not_race_through_it(page) -> None:
+    """The rows at the top go once there are more than 320. The place in the chat was noted after
+    that, and the height of what had gone was taken off once more: with every message sent, the
+    page went back thousands of pixels and ran down again."""
+    many = [{"role": r, "content": f"{r} {i}"} for i in range(200) for r in ("user", "assistant")]
+    page.evaluate("many => { clearLog(); drawSaved(many); }", many)
+    page.evaluate(
+        "() => { window.seen = []; (function look() { seen.push(gapBelow());"
+        " requestAnimationFrame(look); })(); }"
+    )
+    page.fill("#input", "case plain")
+    page.press("#input", "Enter")
+    page.wait_for_selector(".thread-trimmed", state="attached")
+    finish(page)
+    assert max(page.evaluate("seen")) < page.evaluate("log.clientHeight")
+
+
 def test_a_long_chat_opens_whole(page) -> None:
     """Past 320 messages the top was cut off as it opened, under a note to open the chat again."""
     many = [{"role": r, "content": f"{r} {i}"} for i in range(200) for r in ("user", "assistant")]

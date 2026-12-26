@@ -2854,7 +2854,9 @@ class PullManager:
                 return f"{problem.text} {goes_on}"
             left = run.next_try - time.monotonic()
             if run.at == WAITING and left > 0:
-                return f"{problem.text} Trying again in {math.ceil(left)}s…"
+                # A clock that stands still between two looks, as on Windows, makes 60 seconds
+                # 60.000000000001, and those are not 61.
+                return f"{problem.text} Trying again in {math.ceil(left - 0.001) or 1}s…"
             return f"{problem.text} Trying again…"
         if silent >= self.QUIET:
             if run.at == LOOKING:

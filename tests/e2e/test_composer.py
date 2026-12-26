@@ -145,6 +145,7 @@ def saved(gw) -> list[str]:
 
 
 def act(pg, row: int, name: str) -> None:
+    assert until(lambda: pg.evaluate("_glide.to === null"))  # the question has reached the top
     pg.locator(".msg-row").nth(row).locator(f'[data-act="{name}"]').click(force=True)
 
 
