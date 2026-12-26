@@ -1136,6 +1136,7 @@ body {
   background: var(--elev-4); border: 1px solid var(--border);
   border-radius: var(--r-sheet); width: 440px; max-width: calc(100vw - var(--s-5));
   box-shadow: var(--e-3); animation: modalIn 140ms var(--ease-out);
+  min-width: 0; /* a long project name made it wider than a narrow window */
 }
 @keyframes modalIn { from { transform: scale(.98) translateY(6px); } }
 .modal-card:is(.sm, .md) { width: 420px; }
@@ -1144,8 +1145,10 @@ body {
 .modal-input:focus { outline: 0; border-color: var(--accent); }
 .modal-textarea { width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-control); color: var(--text); padding: var(--s-2) var(--s-3); font: var(--fs-sm)/1.5 var(--ui); resize: vertical; box-sizing: border-box; }
 .modal-textarea:focus { outline: 0; border-color: var(--accent); }
-.modal-title { font-size: var(--fs-sm); color: var(--text); }
-.modal-msg { color: var(--text-2); font-size: var(--fs-sm); margin: 0; }
+/* A chat is often called after a link. One long word ran out of the question about it, and pushed its
+   close button off the window. */
+.modal-title { font-size: var(--fs-sm); color: var(--text); min-width: 0; overflow-wrap: anywhere; }
+.modal-msg { color: var(--text-2); font-size: var(--fs-sm); margin: 0; overflow-wrap: anywhere; }
 .empty-hint { color: var(--text-dim); font-size: var(--fs-xs); padding: 6px 22px; }
 .empty-hint.md { font-size: var(--fs-sm); padding: 0; }
 #projectModalNewBtn { margin-right: auto; }
@@ -2369,7 +2372,7 @@ kbd {
 .st-mem-text { flex: 1; min-width: 0; min-height: 40px; display: flex; flex-direction: column; justify-content: center; gap: 2px; } /* one line stands level with its buttons */
 .st-mem-text > small:empty { display: none; }
 .st-mem-text > span { color: var(--text); font-size: var(--fs-sm); line-height: 1.45; overflow-wrap: anywhere; }
-.st-mem-text > small { color: var(--text-dim); font-size: var(--fs-xs); }
+.st-mem-text > small { color: var(--text-dim); font-size: var(--fs-xs); overflow-wrap: anywhere; }
 .st-mem-text > input { width: 100%; }
 .st-mem-acts { display: flex; gap: 2px; flex-shrink: 0; opacity: .55; transition: opacity var(--t-fast) var(--ease); }
 .st-mem-row:hover .st-mem-acts, .st-mem-row:focus-within .st-mem-acts { opacity: 1; }
@@ -2830,7 +2833,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 /* -- The app-wide toast. Same component as the Models dialog's, pinned to the
    window instead of a card. Above dialogs, because "Copied" can come from one. */
 /* Under the header, not at the bottom: down there it sat on the composer's edge. */
-.mb-toast.app-toast { position: fixed; top: calc(60px + var(--s-2)); bottom: auto; z-index: 1200; width: max-content; max-width: min(420px, calc(100vw - var(--s-6))); transform: translate(-50%, -8px); }
+.mb-toast.app-toast { overflow-wrap: anywhere; position: fixed; top: calc(60px + var(--s-2)); bottom: auto; z-index: 1200; width: max-content; max-width: min(420px, calc(100vw - var(--s-6))); transform: translate(-50%, -8px); }
 .mb-toast.app-toast.show { transform: translate(-50%, 0); pointer-events: auto; }
 
 /* -- Reply actions wait until the reply is finished. Their row is there from the first word on: it

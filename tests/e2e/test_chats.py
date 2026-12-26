@@ -226,6 +226,37 @@ def test_selecting_text_past_the_edge_does_not_close_the_dialog(app, window):
     until(saved, {project: "five minutes of writing"})
 
 
+def test_a_chat_called_after_a_link_fits_into_what_is_asked_about_it(app, window):
+    # One long word ran out of the dialog, and pushed its close button far beside it.
+    link = (
+        "https://www.example.com/kitchen/washing-machines?brand=bosch&energy=a&width=60&sort=price"
+    )
+    page = window()
+    say(page, "one")
+    app.rename_chat(sessions.list_all()[0]["id"], link)
+    projects.create(
+        "University_Theoretical_Computer_Science_II_winter_term_2026_2027_exam_preparation"
+    )
+    page.reload()
+    page.wait_for_selector("#input:enabled")
+    page.set_viewport_size({"width": 420, "height": 800})
+    page.evaluate("confirmDeleteChat(state.chats[0].id)")
+    inside = (
+        "([a, b]) => { const r = document.querySelector(a).getBoundingClientRect(), "
+        "w = document.querySelector(b).getBoundingClientRect(); "
+        "return r.width > 0 && r.left >= w.left && r.right <= w.right; }"
+    )
+    for part in ("#confirmTitle", "#confirmClose"):
+        assert page.evaluate(inside, [part, "#confirmModal .modal-card"]), part
+    page.keyboard.press("Escape")
+    page.evaluate("showProjectPicker(state.chats[0].id)")
+    card = page.locator("#projectModal .modal-card").bounding_box()
+    assert card["x"] > 0 and card["x"] + card["width"] < 420
+    page.keyboard.press("Escape")
+    page.evaluate("toast(state.chats[0].title + ' is waiting for you.', false, {label: 'Open'})")
+    assert page.evaluate(inside, [".toast-act", "#appToast"])
+
+
 def test_what_is_written_about_a_project_is_kept(app, window, monkeypatch):
     # Esc, Cancel and the x closed the window, and three sentences were gone without a question.
     page = window()
