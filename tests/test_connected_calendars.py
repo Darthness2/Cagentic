@@ -12,10 +12,9 @@ import re
 import socket
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
-from zoneinfo import ZoneInfo
 
 import pytest
 import requests
@@ -42,13 +41,14 @@ def _calendar(*events: str, before: str = "") -> str:
     return "\r\n".join([*(line for line in lines if line), "END:VCALENDAR", ""])
 
 
-def _at(*moment: int, zone: str = "UTC") -> float:
-    return datetime(*moment, tzinfo=ZoneInfo(zone)).timestamp()
+# In UTC, never by the name of a place: Windows has no list of those.
+def _at(*moment: int) -> float:
+    return datetime(*moment, tzinfo=timezone.utc).timestamp()
 
 
-def _starts(text: str, now: float, zone: str = "UTC", title: str = "") -> list[str]:
+def _starts(text: str, now: float, title: str = "") -> list[str]:
     return [
-        datetime.fromtimestamp(event["start_at"], ZoneInfo(zone)).strftime("%Y-%m-%d %H:%M")
+        datetime.fromtimestamp(event["start_at"], timezone.utc).strftime("%Y-%m-%d %H:%M")
         for event in sorted(ical.read(text, now).events, key=lambda e: e["start_at"])
         if title in event["title"]
     ]
@@ -72,6 +72,22 @@ RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=2SU;BYMONTH=3
 END:DAYLIGHT
 END:VTIMEZONE"""
 
+BERLIN = """BEGIN:VTIMEZONE
+TZID:Europe/Berlin
+BEGIN:DAYLIGHT
+TZOFFSETFROM:+0100
+TZOFFSETTO:+0200
+DTSTART:19700329T020000
+RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU
+END:DAYLIGHT
+BEGIN:STANDARD
+TZOFFSETFROM:+0200
+TZOFFSETTO:+0100
+DTSTART:19701025T030000
+RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU
+END:STANDARD
+END:VTIMEZONE"""
+
 
 def test_a_meeting_that_is_every_week_is_there_every_week():
     # It was there once, on the first Monday there ever was.
@@ -92,14 +108,15 @@ def test_a_meeting_that_is_every_week_is_there_every_week():
         DTSTART;TZID=Europe/Berlin:20260406T093000
         STATUS:CANCELLED
         SUMMARY:Standup""",
+        before=BERLIN,
     )
     now = _at(2026, 3, 1)
-    starts = _starts(text, now, "Europe/Berlin")
+    starts = _starts(text, now)
     assert [day for day in starts if "2026-03-09" <= day < "2026-04-15"] == [
-        "2026-03-09 09:30",
-        "2026-03-23 09:30",  # the 16th was left out
-        "2026-03-31 14:00",  # the 30th was moved, and the clocks went on in between
-        "2026-04-13 09:30",  # the 6th was called off
+        "2026-03-09 08:30",  # half past nine in Berlin
+        "2026-03-23 08:30",  # the 16th was left out
+        "2026-03-31 12:00",  # the 30th was moved to two o'clock, and the clocks went on in between
+        "2026-04-13 07:30",  # the 6th was called off, and it is still half past nine there
     ]
     assert starts[-1] > "2027-03"  # it has no end, so it is told for a year ahead
     # A moved one is still the same one, and each has a name of its own.
@@ -161,8 +178,10 @@ def test_an_hour_in_new_york_is_an_hour_in_new_york(monkeypatch, knows_places):
     assert ical.read(text, now).unknown == []
 
 
-def test_a_place_with_a_program_s_name_before_it_is_that_place():
+def test_a_place_with_a_program_s_name_before_it_is_that_place(monkeypatch):
     # The path in front made the whole event disappear.
+    places = {"Europe/Istanbul": timezone(timedelta(hours=3))}
+    monkeypatch.setattr(ical, "ZoneInfo", places.__getitem__)
     name = "/freeassociation.sourceforge.net/Tzfile/Europe/Istanbul"
     text = _calendar(f"UID:x\nDTSTART;TZID={name}:20260115T090000\nSUMMARY:Bakkal")
     assert _starts(text, _at(2026, 1, 1)) == ["2026-01-15 06:00"]
@@ -612,7 +631,7 @@ def test_changed_on_both_sides_the_later_one_counts():
     path, text = next(iter(cloud.objects.items()))
     for minutes, expected in ((-30, "here"), (30, "there")):
         personal_os.update_event(event["id"], title="here")
-        stamp = datetime.fromtimestamp(time.time() + 60 * minutes, ZoneInfo("UTC"))
+        stamp = datetime.fromtimestamp(time.time() + 60 * minutes, timezone.utc)
         changed = text.replace("SUMMARY:Kuaför", "SUMMARY:there")
         cloud.objects[path] = re.sub(r"DTSTAMP:\S+", f"DTSTAMP:{stamp:%Y%m%dT%H%M%SZ}", changed)
         _again(cloud)

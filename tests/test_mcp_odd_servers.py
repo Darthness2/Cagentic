@@ -47,6 +47,8 @@ def send(message):
 def read():
     line = sys.stdin.buffer.readline()
     if not line:
+        if how == "waits for its child":
+            child.wait()
         sys.exit(0)
     log.write(line.decode("utf-8"))
     return json.loads(line)
@@ -60,7 +62,7 @@ if how == "greets":
     print("Welcome!\n\nlistening on stdio", flush=True)
 if how == "deaf":
     time.sleep(3600)
-if how == "has a child":
+if how.endswith(" its child"):
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)"])
     log.write(f"child {child.pid}\n")
 while True:
@@ -147,11 +149,9 @@ def alive(pid: int) -> bool:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    try:  # dead, and only waiting to be collected
-        with open(f"/proc/{pid}/stat") as about:
-            return about.read().rsplit(")", 1)[1].split()[0] != "Z"
-    except OSError:
-        return True
+    # One that is dead still has its number until it is collected, and nobody waits for that here.
+    listed = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return bool(listed.stdout.strip()) and not listed.stdout.lstrip().startswith("Z")
 
 
 def after(seconds: float):
@@ -300,12 +300,25 @@ def test_a_server_that_dies_at_work_says_why_and_comes_back(program):
     assert log.started() == 2
 
 
-def test_nothing_stays_behind(program):
-    server, log = program("has a child")
+@pytest.mark.parametrize(
+    "how",
+    [
+        "waits for its child",  # npx
+        pytest.param(
+            "forgets its child",
+            marks=pytest.mark.skipif(os.name == "nt", reason="stays there, see kill_tree"),
+        ),
+    ],
+)
+def test_nothing_stays_behind(program, how):
+    server, log = program(how)
     server.start()
     pids = [int(log.wait_for(who).split()[1]) for who in ("started", "child")]
     assert all(map(alive, pids))
     server.stop()
+    until = time.monotonic() + 5  # Windows ends them after it has said so
+    while any(map(alive, pids)) and time.monotonic() < until:
+        time.sleep(0.05)
     assert not any(map(alive, pids))
 
 

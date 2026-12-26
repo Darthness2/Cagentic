@@ -201,7 +201,11 @@ def own_group() -> dict[str, Any]:
 
 
 def kill_tree(proc: subprocess.Popen) -> None:
-    """End a command started with own_group(), and everything it started."""
+    """End a command started with own_group(), and everything it started.
+
+    On Windows that takes the command itself: what it left behind when it ended stays. It can be the
+    person's browser, which a server opened for its sign-in.
+    """
     if os.name == "nt":
         try:
             subprocess.run(

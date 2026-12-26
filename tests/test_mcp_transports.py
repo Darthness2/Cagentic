@@ -447,7 +447,7 @@ def test_a_variable_is_filled_in(monkeypatch):
 @pytest.mark.parametrize(
     "entry, said",
     [
-        ({"command": "npx -y 'foo"}, "quotation mark"),
+        ({"command": 'npx -y "foo'}, "quotation mark"),
         ({"command": "npx", "env": {"KEY": "${CAGENTIC_TEST_GONE}"}}, "CAGENTIC_TEST_GONE"),
         ({"command": "npx", "env": {"KEY": "${input:key}"}}, "Put the value itself there"),
         ({"command": "npx", "args": ["${workspaceFolder}"]}, "only an editor"),
@@ -576,7 +576,7 @@ def test_how_a_server_is_doing_is_told_in_one_place(stdio_server):
     manager = MCPManager(
         {
             "mcpServers": {
-                "bad": {"command": "npx 'x"},
+                "bad": {"command": 'npx "x'},
                 "good": {"command": stdio_server.command},
                 "gone": {"command": "no-such-program-here"},
                 "off": {"command": "x", "disabled": True},
