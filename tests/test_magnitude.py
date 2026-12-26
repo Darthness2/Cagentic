@@ -925,9 +925,17 @@ def test_a_magnitude_that_cannot_start_does_not_ask_for_patience(
     assert magnitude.engine.ensure() is False
     said = magnitude.engine.trouble
     assert says in said and "in a minute" not in said and "models stay" in said
+    # The next download installs it again, which its file being there had ruled out.
+    tried = []
+    monkeypatch.setattr(magnitude.Engine, "_install", lambda _self: tried.append(1))
+    assert magnitude.missing()
+    monkeypatch.setattr(magnitude, "alive", lambda _url: True)
+    assert magnitude.missing() is not installed  # somebody else has repaired it meanwhile
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
     if installed:  # and after an install that brought nothing better
         with pytest.raises(magnitude.MagnitudeError, match=says):
             magnitude.engine.install()
+        assert tried == [1]
 
 
 def test_an_engine_that_was_already_running_is_left_alone(monkeypatch):

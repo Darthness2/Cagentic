@@ -3348,12 +3348,13 @@ class Gateway:
         """Download a model with the engine its name belongs to.
 
         `needs_setup` in the answer means nothing was started: this model needs Magnitude, which
-        isn't here yet, and a second program is only installed after somebody said yes (`setup`).
+        isn't here yet or can't start as it is, and a second program is only installed after
+        somebody said yes (`setup`).
         """
         try:
             if not local_models.is_big(model):
                 entry = self.pulls.start(model, label, anyway)
-            elif magnitude.executable() is None and not setup:
+            elif magnitude.missing() and not setup:
                 return {"needs_setup": True, "pulls": self.list_pulls()}, 200
             else:
                 entry = self.big_pulls.start(model, label)

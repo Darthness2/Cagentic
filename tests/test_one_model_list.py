@@ -55,6 +55,7 @@ class Engine:
         self.alive = True
         self.trouble = "Magnitude, which runs this model, didn't start."
         self.installed = self.started = 0
+        self.broken = False
         self.noted: set[str] = set()
         self.thrown_away: list[str] = []
 
@@ -1208,6 +1209,17 @@ def test_a_load_says_it_makes_room_only_when_there_is_something_to_free(
     engine.shown = []
     until(lambda: engine.asked == [("stop", BIG_ID)] and reason() == "")
     gateway.unload_model("qwen3:8b")
+
+
+def test_a_download_repairs_a_magnitude_that_cannot_start(gateway, engine):
+    # Its file was there, so nothing installed it any more, and it never started: each download
+    # of a big model ended with "didn't start" (a half installed 0.3.51, Dec 2026).
+    engine.broken, engine.alive = True, False
+    result, status = gateway.start_pull(BIG)
+    assert status == 200 and result["needs_setup"] is True
+    assert engine.installed == 0
+    gateway.start_pull(BIG, setup=True)
+    until(lambda: engine.installed == 1)
 
 
 def test_delete_is_the_same_button_too(gateway, engine):

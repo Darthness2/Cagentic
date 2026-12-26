@@ -134,6 +134,11 @@ def idle_minutes() -> int | None:
     return minutes if isinstance(minutes, int) and minutes > 0 else None
 
 
+def missing() -> bool:
+    """Does Magnitude have to be installed before it can run, for the first time or again?"""
+    return executable() is None or (engine.broken and not alive(base_url()))
+
+
 def _hub() -> Path:
     """Its folder of models from Hugging Face. There is no setting for another one."""
     return _home() / "models" / "hub"
@@ -493,6 +498,7 @@ class Engine:
         self._lock = threading.Lock()
         self._process: subprocess.Popen | None = None
         self.trouble = NOT_RUNNING  # why it didn't start the last time that was tried
+        self.broken = False  # and whether installing it again is what helps
         self._install_lock = threading.Lock()
         self._live: set[str] = set()  # what this process is downloading right now
         self._ours: set[str] = set()  # what is in memory because this process asked for it
@@ -526,10 +532,11 @@ class Engine:
                 )
             except OSError:
                 _log.warning("could not start Magnitude", exc_info=True)
-                self.trouble = _REFUSED
+                self.trouble, self.broken = _REFUSED, True
                 return False
             self._process = process  # before the look at `_over`: `stop` does it in reverse
             if self._answers(url, START_TIMEOUT):
+                self.broken = False
                 self._discard_cut_off()
                 return True
             code = process.poll()
@@ -537,7 +544,9 @@ class Engine:
                 _log.warning("Magnitude did not start (exit code %s)", code)
             self._end_process()
             self.trouble = NOT_RUNNING if code is None else _CLOSES
+            self.broken = code is not None
             if _health(url) is not None and not alive(url):
+                self.broken = False
                 self.trouble = (
                     f"Another program is using the port of Magnitude, which runs this model "
                     f"({url.rpartition(':')[2]}). Close that program, or pick another model."
@@ -939,7 +948,7 @@ class Engine:
     def install(self) -> None:
         """Run Magnitude's installer and start it. Takes minutes; raises MagnitudeError."""
         with self._install_lock:
-            if executable() is None:
+            if missing():
                 self._install()
         if not self.ensure():
             raise MagnitudeError(self.trouble)
