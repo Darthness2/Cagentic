@@ -225,19 +225,23 @@ def _born_on_windows(pid: int) -> str:
     from ctypes import wintypes
 
     kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
-    times = [wintypes.FILETIME() for _ in range(4)]
+    times, code = [wintypes.FILETIME() for _ in range(4)], wintypes.DWORD()
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4]
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     process = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not process:
         return ""
     try:
         known = kernel32.GetProcessTimes(process, *map(ctypes.byref, times))
+        known = known and kernel32.GetExitCodeProcess(process, ctypes.byref(code))
     finally:
         kernel32.CloseHandle(process)
-    return f"{times[0].dwHighDateTime}.{times[0].dwLowDateTime}" if known else ""
+    if not known or code.value != 259:  # STILL_ACTIVE. One that is over can be asked for a while.
+        return ""
+    return f"{times[0].dwHighDateTime}.{times[0].dwLowDateTime}"
 
 
 def end_left_behind(pid: int, started: str) -> None:
