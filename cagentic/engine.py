@@ -2812,7 +2812,10 @@ class QueryEngine:
         )
         if prompt_verdict == "deny":
             yield Message("user", {"text": visible_prompt})
-            yield Message("error", {"text": f"Your hook stopped this message: {prompt_note}"})
+            # `refused`: it isn't in the chat, so the page puts it back in the box. It stood there
+            # as if it had been sent, with a button to ask another model, and a reload took it away.
+            text = f"Your hook stopped this message: {prompt_note}"
+            yield Message("error", {"text": text, "refused": True})
             yield Message(
                 "done",
                 {

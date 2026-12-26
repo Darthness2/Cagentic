@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -847,6 +848,25 @@ def test_a_refused_message_is_not_lost_with_the_page(page, app):
     page.click(".note-row.err button:has-text('Reload')")
     page.wait_for_selector("#input:enabled")
     assert until(lambda: page.input_value("#input") == "Is it still raining?")
+
+
+def test_a_message_that_a_hook_stopped_is_back_in_the_box(page, app):
+    # It stood in the chat as if it had been sent, with "Try another model" under it, and was gone
+    # after a reload.
+    gw, _workspace = app
+    say(page, "one")
+    guard = (
+        f'"{sys.executable}" -c "import sys; sys.stderr.write(\'No names, please\'); sys.exit(2)"'
+    )
+    gw.config["hooks"] = {"UserPromptSubmit": [{"command": guard}]}
+    page.fill("#input", "Write to Ada")
+    page.press("#input", "Enter")
+    assert until(lambda: page.is_visible(".note-row.err"))
+    said = "Couldn\u2019t send your message. Your hook stopped this message: No names, please. "
+    assert page.inner_text(".note-row.err") == said + "It is back in the box."
+    assert until(lambda: page.input_value("#input") == "Write to Ada")
+    assert rows(page) == ["one", "re: one"]
+    assert saved(gw) == ["one", "re: one"]
 
 
 def test_a_link_from_another_program_lands_in_the_message(page) -> None:

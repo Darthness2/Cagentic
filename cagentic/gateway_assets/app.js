@@ -3362,7 +3362,8 @@ function handle(ev){
     keepThinkingLast();
   } else if(k==='error'){
     live.retrying=false; settleLiveBody();
-    addEnding({how:'failed',text:d.text||'Something went wrong. Try again.',code:d.code});
+    // A refused message isn't in the chat: `send` and `streamEdit` say why, where it went back to.
+    if(!d.refused) addEnding({how:'failed',text:d.text||'Something went wrong. Try again.',code:d.code});
   } else if(k==='widget'){
     renderWidget(d);
   } else if(k==='chat_titled'){
@@ -4430,8 +4431,10 @@ function apiStop(kind){ _asking.get(kind)?.abort(); }
 function noteFailure(what,e){
   setConnectionState(e&&e.isNetworkError?'offline':'online');
   const why=String((e&&e.message)||'Try again.').trim();
-  addNote(what+' '+why.charAt(0).toUpperCase()+why.slice(1)+(/[.!?]$/.test(why)?'':'.'),true);
+  addNote(what+' '+why.charAt(0).toUpperCase()+why.slice(1)+fullStop(why),true);
 }
+// The one that is missing there. What a hook says, for one, comes without.
+function fullStop(text){ return /[.!?\u2026]$/.test(text)?'':'.'; }
 function requireCurrent(result){
   const current=result&&result.current;
   if(!current||current.error){
@@ -5841,7 +5844,7 @@ async function send(text,presentation={}){
     clearThinking();
     if(outcome.refused){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
     if(state.busy) finishTurn(outcome.ok,!outcome.refused);
-    if(outcome.refused) await reconcileCurrent('Couldn’t send your message. '+outcome.errorText+' It is back in the box.');
+    if(outcome.refused) await reconcileCurrent('Couldn’t send your message. '+outcome.errorText+fullStop(outcome.errorText)+' It is back in the box.');
   }catch(e){ await replyLost(ctrl,mine); }
 }
 
