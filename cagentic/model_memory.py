@@ -142,7 +142,7 @@ class ModelMemory:
     def __init__(
         self,
         client: Callable[[], Any],
-        make_room: Callable[[Callable[[str], bool]], None] | None = None,
+        make_room: Callable[[Callable[[str], bool], float], None] | None = None,
         answering: Callable[[str], bool] = lambda model: False,
         start_ollama: Callable[[], str] | None = None,
     ):
@@ -183,6 +183,12 @@ class ModelMemory:
             target=self._load, args=(key, op), name="cagentic-model-load", daemon=True
         ).start()
 
+    def loading_since(self, model: str) -> float | None:
+        """When the load of *model* that is under way was asked for (`time.monotonic`)."""
+        with self._lock:
+            op = self._ops.get(model_key(model)) or {}
+            return op["since"] if op.get("state") == "loading" else None
+
     def was_cancelled(self, model: str) -> bool:
         """Whether *model* isn't there because somebody ended its last load."""
         with self._lock:
@@ -202,7 +208,7 @@ class ModelMemory:
             while key in self._freeing and not op["call"].wait(0.1):
                 pass
             if self._make_room is not None:
-                self._make_room(hold)
+                self._make_room(hold, op["since"])
             self._bring_in(op)
             if not op["call"].ended:
                 file_is_bad = False

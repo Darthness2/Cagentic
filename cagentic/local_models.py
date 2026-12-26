@@ -510,7 +510,7 @@ class Memory:
 
     def __init__(
         self,
-        make_room: Callable[[Callable[[str], bool]], None] | None = None,
+        make_room: Callable[[Callable[[str], bool], float], None] | None = None,
         answering: Callable[[str], bool] = lambda spec: False,
     ) -> None:
         self._make_room = make_room
@@ -562,7 +562,7 @@ class Memory:
 
         try:
             if hold("") and self._make_room is not None:
-                self._make_room(hold)
+                self._make_room(hold, op["since"])
             if hold(""):
                 running = engine.ensure()
                 if not running:
@@ -588,6 +588,17 @@ class Memory:
             else:
                 # From here Magnitude's own list says how far it is, and why if it fails.
                 op["state"] = "watched"
+
+    def loading_since(self, model: str) -> float | None:
+        """When the load of *model* that is under way was asked for; see `ModelMemory`."""
+        with self._lock:
+            op = self._ops.get(model) or {}
+        return {"loading": op.get("since"), "watched": op.get("began")}.get(op.get("state", ""))
+
+    def leaving(self) -> bool:
+        """Is a load that was called off still on its way out? It has no row any more."""
+        with self._lock:
+            return any(op["state"] == "cancelled" for op in self._ops.values())
 
     def _another_answers(self, model: str) -> bool:
         """Is a reply of ours being written by another model that Magnitude has in memory?"""

@@ -1059,6 +1059,72 @@ def test_a_load_says_that_it_waits_for_a_reply_and_can_be_cancelled(gateway, eng
     assert engine.asked == []  # and nobody freed the other one for it
 
 
+def test_two_loads_that_are_both_waited_for_take_turns(gateway, engine, monkeypatch):
+    # A message waited for Magnitude's model, and Load was pressed on one of Ollama's: both went
+    # into memory side by side, 36 and 35 GB on a computer of 63 (reproduced Dec 2026).
+    inside, brought = {}, []
+    monkeypatch.setattr(OllamaClient, "loaded_models", lambda _self, **_k: list(inside.values()))
+    monkeypatch.setattr(OllamaClient, "load", lambda _self, name, _call: brought.append(name))
+    waited_for = [BIG]
+    monkeypatch.setattr(gateway, "_at_work", lambda spec: spec in waited_for)
+    engine.shown = [row(state="loading")]
+    gateway.load_model(BIG)
+    until(lambda: engine.asked == [("load", BIG_ID)])
+    gateway.load_model("qwen3:8b")
+
+    def waits():
+        return [m["waits_for"] for m in gateway.model_memory.rows() if m["name"] == "qwen3:8b"]
+
+    until(lambda: waits() == ["load"])
+    engine.shown = [row(state="loaded")]  # it is in, and answers
+    until(lambda: waits() == ["reply"])
+    assert not brought and engine.asked == [("load", BIG_ID)]
+    waited_for.clear()
+    until(lambda: engine.asked[1:] == [("stop", BIG_ID)] and waits() == ["room"])
+    engine.shown = []
+    until(lambda: brought == ["qwen3:8b"])
+
+
+def test_of_two_loads_that_are_waited_for_the_first_does_not_wait(gateway, engine, monkeypatch):
+    # Each waiting for the other would never end.
+    calls = []
+
+    def load(_self, name, call):
+        calls.append(name)
+        call.wait(5)
+
+    monkeypatch.setattr(OllamaClient, "loaded_models", lambda _self, **_k: [])
+    monkeypatch.setattr(OllamaClient, "load", load)
+    monkeypatch.setattr(gateway, "_at_work", lambda _spec: True)
+    engine.shown = [row("hf:a/b/last-Q4_K_M.gguf", state="unloading")]
+    gateway.load_model("qwen3:8b")  # waits for the one that is leaving
+    gateway.load_model(BIG)
+    engine.shown = []
+    until(lambda: calls == ["qwen3:8b"])
+    time.sleep(0.3)
+    assert engine.asked == []  # and this one waits for it
+    until(lambda: [m["waits_for"] for m in gateway.big_memory.rows()] == ["load"])
+    gateway.unload_model("qwen3:8b")
+    until(lambda: engine.asked == [("load", BIG_ID)])
+
+
+def test_a_load_waits_until_one_that_was_called_off_has_left(gateway, engine, monkeypatch):
+    # A load that is called off has no row any more, so the next one didn't wait for the 20 GB
+    # that had arrived: Ollama fitted its model into what was free beside them.
+    brought = []
+    monkeypatch.setattr(OllamaClient, "loaded_models", lambda _self, **_k: [])
+    monkeypatch.setattr(OllamaClient, "load", lambda _self, name, _call: brought.append(name))
+    engine.shown = [row(state="loading")]
+    gateway.load_model(BIG)
+    until(lambda: engine.asked == [("load", BIG_ID)])
+    gateway.load_model("qwen3:8b")
+    until(lambda: engine.asked[1:] == [("stop", BIG_ID)])
+    time.sleep(0.3)
+    assert not brought
+    engine.shown = [row()]
+    until(lambda: brought == ["qwen3:8b"])
+
+
 def test_a_load_says_it_makes_room_only_when_there_is_something_to_free(
     gateway, engine, monkeypatch
 ):

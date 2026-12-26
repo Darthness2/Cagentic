@@ -307,11 +307,11 @@ class Engines:
         self.big_pulls = local_models.Downloads(closes="its terminal")
         self.memory: model_memory.ModelMemory = model_memory.ModelMemory(
             self._ollama,
-            make_room=lambda hold: self._make_room(self.big_memory, hold),
+            make_room=lambda hold, _since: self._make_room(self.big_memory, hold),
             start_ollama=self._wake_ollama,
         )
         self.big_memory: local_models.Memory = local_models.Memory(
-            make_room=lambda hold: self._make_room(self.memory, hold)
+            make_room=lambda hold, _since: self._make_room(self.memory, hold)
         )
 
     def _ollama(self) -> Any:
