@@ -7508,31 +7508,47 @@ function mbLibraryIntro(){ return '<p class="mb-intro">Choose a model to see its
 // {name} for one of Ollama's, or {words} to search for, which is all a text naming neither can be.
 const MB_HUB_PAGES=/^(?:api|blog|chat|collections|datasets|docs|enterprise|join|learn|login|models|new|organizations|papers|posts|pricing|search|settings|spaces|tasks)$/i;
 const MB_OLLAMA_PAGES=/^(?:about|blog|cloud|connect|contact|docs|download|library|models|pricing|privacy|public|search|settings|signin|signup|terms|turbo)$/i;
+const MB_HUB_PAGE=/^(?:hf:(?:\/\/)?|(?:https?:\/\/)?(?:www\.)?(?:huggingface\.co|hf\.co)(?=[/?#]|$)\/?)([^?#]*)\??([^#]*)/i;
+const MB_OLLAMA_PAGE=/^(?:https?:\/\/)?(?:www\.)?(?:registry\.)?ollama\.(?:com|ai)(?=[/?#]|$)\/?([^?#]*)\??([^#]*)/i;
+// Line by line what `read_pasted` in model_hub.py does; a test compares the two.
 function mbRead(text){
-  const words=(text||'').trim().split(/\s+/).map(w=>w.replace(/^[`"'“”‘’(<[]+|[`"'“”‘’)>\],;]+$/g,'')).filter(Boolean);
-  const file=w=>/\.gguf$/i.test(w||'')?w:'';
+  const plain=(text||'').normalize('NFKC').replace(/[\u200b-\u200d\u2060\ufeff]/g,'').replace(/[\u2010-\u2015\u2212]/g,'-').replace(/\]\(/g,' ');
+  const words=plain.split(/\s+/).map(w=>w.replace(/^[`"'“”‘’(<[]+|[`"'“”‘’)>\],;.!?]+$/g,'')).filter(Boolean);
+  const file=names=>names.find(n=>/\.gguf$/i.test(n||'')&&!n.includes('*'))||'';
+  const address=(at,pages)=>{
+    let path=at[1]; try{ path=decodeURIComponent(path); }catch(e){} // a lone % is a % then
+    path=path.split('/').filter(Boolean);
+    return {path,owner:path.length&&!pages.test(path[0])?path[0]:'',asks:new URLSearchParams(at[2])};
+  };
   for(let i=0;i<words.length;i++){
     // `-hf` and `download` are how llama.cpp and Hugging Face's own tool name a repository.
-    const bare=words.length===1?/^([^/:]+\/[^/:]+-gguf)(?::([^/:]+))?$/i.exec(words[i])
-      :/^(?:-hfr?|--hf-repo|download)$/.test(words[i-1])&&/^([^/:]+\/[^/:]+)(?::([^/:]+))?$/.exec(words[i]);
-    if(bare) return {hub:bare[1],file:bare[2]||file(words[i+1])};
-    const at=/^(?:hf:\/\/|(?:https?:\/\/)?(?:www\.)?(?:huggingface\.co|hf\.co)\/)([^?#]*)\??([^#]*)/i.exec(words[i]); if(!at) continue;
-    const path=at[1].split('/').filter(Boolean), asked=new URLSearchParams(at[2]);
-    if(path.length<2||MB_HUB_PAGES.test(path[0])) return {words:asked.get('search')||(path.length===1&&!MB_HUB_PAGES.test(path[0])?path[0]:'')};
-    const [name,tag]=path[1].split(':'), inside=/^(?:blob|resolve|raw)$/i.test(path[2])?path.slice(4):path.slice(2);
-    return {hub:path[0]+'/'+name,file:tag||file(inside.join('/'))||file(asked.get('show_file_info'))};
+    const repo=/^([^/:]+\/[^/:]+?(-gguf)?)(?::([^/:]+))?$/i.exec(words[i]), told=i&&/^(?:-hfr?|--hf-repo|download)$/.test(words[i-1]);
+    if(repo&&(repo[2]||told)) return {hub:repo[1],file:repo[3]||file(words.slice(i+1))};
+    const at=MB_HUB_PAGE.exec(words[i]); if(!at) continue;
+    const {path,owner,asks}=address(at,MB_HUB_PAGES);
+    if(!owner||path.length<2) return {words:asks.get('search')||owner};
+    const [name,tag]=path[1].split(':'), inside=/^(?:blob|resolve|raw)$/.test(path[2])?path.slice(4):path.slice(2);
+    return {hub:owner+'/'+name,file:tag||file([inside.join('/'),asks.get('show_file_info')])};
   }
-  const run=words.findIndex((w,i)=>/^(?:run|pull|show)$/i.test(w)&&/^ollama(?:\.exe)?$/i.test(words[i-1]));
-  let name=words.length===1?words[0]:run<0?'':words.slice(run+1).find((w,i,all)=>!w.startsWith('-')&&!/^--(?:keepalive|format)$/.test(all[i-1]))||'';
-  const at=/^(?:https?:\/\/)?(?:www\.)?(?:registry\.)?ollama\.(?:com|ai)(?:\/([^?#]*))?\??([^#]*)/i.exec(name);
+  let name=words.length===1?words[0]:'';
+  for(let i=1;i<words.length;i++){
+    // "C:\Users\me>ollama run qwen3:8b", as it stands in a terminal.
+    if(!/^(?:run|pull|show|launch)$/i.test(words[i])||!/^(?:.*[\\/>])?ollama(?:\.exe)?$/i.test(words[i-1])) continue;
+    const launch=/^launch$/i.test(words[i]); // another program, with a model of Ollama's
+    const given=words.find((w,k)=>k>i&&(launch?words[k-1]==='--model':!w.startsWith('-')&&!/^--(?:keepalive|format|dimensions)$/.test(words[k-1])));
+    if(!given) return {words:''};
+    name=given; break;
+  }
+  const at=MB_OLLAMA_PAGE.exec(name);
   if(at){
-    const path=(at[1]||'').split('/').filter(Boolean);
+    const {path,owner,asks}=address(at,MB_OLLAMA_PAGES);
     if(path.length>1&&/^library$/i.test(path[0])) name=path[1];
-    else if(path.length>1&&!MB_OLLAMA_PAGES.test(path[0])) name=path[0]+'/'+path[1];
-    else return {words:new URLSearchParams(at[2]).get('q')||(path.length&&!MB_OLLAMA_PAGES.test(path[0])?path[0]:'')};
+    else if(path.length>1&&owner) name=owner+'/'+path[1];
+    else return {words:asks.get('q')||owner};
   }
+  if(/^https?:\//i.test(name)) return {words:''}; // a page of some other site
   name=name.replace(/^library\//i,'');
-  return name?{name}:{words:run<0?words.join(' '):''};
+  return name?{name}:{words:words.join(' ')};
 }
 // Ollama has said that there is no such model, so its name isn't offered for download again.
 function mbNoSuch(name){ const p=mbPull(name); return !!p&&p.state==='error'&&/file does not exist/.test(p.detail||''); }

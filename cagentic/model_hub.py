@@ -123,7 +123,7 @@ def valid_model_name(name: str) -> bool:
 # What is around a name in a chat, a post or a terminal.
 _AROUND_RX = re.compile(r"""^[`"'“”‘’(<\[]+|[`"'“”‘’)>\],;.!?]+$""")
 _HUB_PAGE_RX = re.compile(
-    r"(?:hf://|(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)(?=[/?#]|$)/?)([^?#]*)\??([^#]*)",
+    r"(?:hf:(?://)?|(?:https?://)?(?:www\.)?(?:huggingface\.co|hf\.co)(?=[/?#]|$)/?)([^?#]*)\??([^#]*)",
     re.IGNORECASE,
 )
 _OLLAMA_PAGE_RX = re.compile(

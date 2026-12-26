@@ -1262,6 +1262,8 @@ PASTED: dict[str, dict] = {
     "[Tiny, 4 bits](https://huggingface.co/acme/Tiny-GGUF)": {"hub": TINY, "file": ""},
     "huggingface.co/acme/Tiny-GGUF:Q4_K_M": {"hub": TINY, "file": "Q4_K_M"},
     "hf://acme/Tiny-GGUF/Tiny-Q8_0.gguf": {"hub": TINY, "file": "Tiny-Q8_0.gguf"},
+    # Magnitude's name for a file there.
+    "hf:acme/Tiny-GGUF/Tiny-Q8_0.gguf": {"hub": TINY, "file": "Tiny-Q8_0.gguf"},
     "https://huggingface.co/acme/Tiny-GGUF/resolve/main/Tiny-Q8_0.gguf?download=true": {
         "hub": TINY,
         "file": "Tiny-Q8_0.gguf",

@@ -21,6 +21,7 @@ import pytest
 sync_api = pytest.importorskip("playwright.sync_api")
 
 from cagentic import gateway as gateway_module  # noqa: E402
+from cagentic import model_hub  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 
@@ -1033,6 +1034,41 @@ def test_what_a_pasted_text_names(dialog: Dialog) -> None:
     """What people paste is a command or a page's address more often than a name."""
     read = dialog.page.evaluate("texts => texts.map(mbRead)", list(PASTED))
     assert dict(zip(PASTED, read)) == PASTED
+
+
+def test_the_page_reads_a_pasted_text_as_the_gateway_does(dialog: Dialog) -> None:
+    """The same rules are written down twice, and the page's had stayed behind: it offered to
+    download "qwen3:8b." with the full stop of the sentence that the name was copied from."""
+    texts = [
+        *PASTED,
+        *("Try qwen3:8b.", "qwen3:8b.", "acme/Tiny-GGUF.", "qwen3:8b!", "hf.co/acme/Tiny-GGUF)."),
+        *(
+            "C:\\Users\\me>ollama run qwen3:8b",
+            "$ ollama run qwen3:8b --verbose",
+            "ollama show x:1b",
+        ),
+        *("ollama launch claude --model qwen4:35b-a3b", "ollama launch claude", "ollama run"),
+        *(
+            "\uff51wen3\uff1a8b",
+            "qwen3\u200b:8b",
+            "llama\u20113.2:3b",
+            "[Tiny](https://hf.co/acme/Tiny-GGUF)",
+        ),
+        *(
+            "https://huggingface.co",
+            "https://hf.co?search=x",
+            "https://ollama.com?q=x",
+            "ollama.com",
+        ),
+        *("https://ollama.com/library/qwen3%3A8b", "https://github.com/ggml-org/llama.cpp"),
+        *(
+            "hf:acme/Tiny-GGUF/Tiny-Q8_0.gguf",
+            "magnitude models pull hf:acme/Tiny-GGUF/Tiny-Q8_0.gguf",
+        ),
+        *("hf download acme/Tiny --include *.gguf Tiny-Q8_0.gguf", "lms get acme/Tiny-GGUF:Q8_0"),
+    ]
+    read = dialog.page.evaluate("texts => texts.map(mbRead)", texts)
+    assert dict(zip(texts, read)) == {text: model_hub.read_pasted(text) for text in texts}
 
 
 def test_a_pasted_link_opens_its_repository_at_the_file_it_names(dialog: Dialog) -> None:
