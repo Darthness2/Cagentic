@@ -668,7 +668,9 @@ class LogFile(io.TextIOBase):
 
     def __init__(self, path: Path) -> None:
         self._path = path
-        self._lock = threading.Lock()
+        # One that lets the same thread in again: Python cleans up in the middle of anything, and
+        # what that has to say lands here too. It would have waited for itself, for ever.
+        self._lock = threading.RLock()
         self._file: io.FileIO | None = None
         self._open()
 
@@ -685,8 +687,9 @@ class LogFile(io.TextIOBase):
                 if self._file is not None:
                     self._file.write(text.replace("\n", os.linesep).encode("utf-8", "replace"))
                     if self._file.tell() > LOG_BYTES:
-                        self._file.close()  # or Windows doesn't let it be renamed
+                        full, self._file = self._file, None
                         try:
+                            full.close()  # or Windows doesn't let it be renamed
                             os.replace(self._path, self._path.with_suffix(".log.1"))
                         finally:
                             self._open()
@@ -997,6 +1000,8 @@ class DesktopApp:
         that shows nothing of the app: a white window, and not a word about why.
         """
         self.no_webview2 = sys.platform == "win32" and renderer != "edgechromium"
+        if self.no_webview2:
+            _log.error("WebView2 is missing; all there is to show the window with is %s", renderer)
         return not self.no_webview2
 
     def on_before_show(self) -> None:

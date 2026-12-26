@@ -1327,6 +1327,22 @@ def test_a_log_that_cant_be_written_stops_nobody(tmp_path):
     print("no folder for it", file=desktop.LogFile(tmp_path / "a file" / "desktop.log"))
 
 
+def test_a_message_in_the_middle_of_another_does_not_hang_the_log(tmp_path):
+    """Python cleans up at any moment, and what that has to say goes to the log as well."""
+    log = desktop.LogFile(tmp_path / "desktop.log")
+
+    class CleansUp(str):
+        def replace(self, *args) -> str:
+            log.write("in between\n")
+            return str(self).replace(*args)
+
+    writer = threading.Thread(target=log.write, args=(CleansUp("said\n"),), daemon=True)
+    writer.start()
+    writer.join(5)
+    assert not writer.is_alive()
+    assert (tmp_path / "desktop.log").read_text().split("\n") == ["in between", "said", ""]
+
+
 def test_the_log_starts_over_while_the_app_runs(tmp_path, monkeypatch):
     """It was looked at when the app started, and in the tray the app runs for weeks."""
     monkeypatch.setattr(desktop, "LOG_BYTES", 2000)
