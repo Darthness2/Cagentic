@@ -126,6 +126,11 @@ TOO_LONG = (
     "This chat is too long for this model, even with the older messages summed up. Give the model "
     "a longer context length, or start a new chat."
 )
+# Only a local model has a context length to give it.
+TOO_LONG_FOR_CLOUD = (
+    "This chat is too long for this model, even with the older messages summed up. Start a new "
+    "chat, or pick a model that can read more."
+)
 # The parts of a usage record that add up to the whole request, whether it was read or cached.
 _PROMPT_COUNTS = ("input", "cache_read", "cache_write")
 
@@ -2077,13 +2082,16 @@ class QueryEngine:
         The refusal says how long the request really was and how much fits. With those numbers
         `_make_room` shortens it before the next attempt.
         """
-        overflow = _context_overflow(str(error))
-        if overflow is None or self._refusals >= MAX_REFUSALS:
+        if self._refusals >= MAX_REFUSALS:
             return False
         from .providers import context_window_for
 
         self._refusals += 1
-        counted, limit = overflow
+        # LM Studio and OpenAI's newer API don't say by how much. A good part shorter, then, and
+        # shorter again if that wasn't enough.
+        sent = int(self._request_tokens * self._token_scale.get(self._spec, 1.0))
+        guess = sent, int(min(sent, self.context_window() or sent) * 0.7)
+        counted, limit = _context_overflow(str(error)) or guess
         self._learn_size(counted)
         self._refused_window[self._spec] = (
             limit,
@@ -2553,13 +2561,15 @@ class QueryEngine:
                     )
                 continue
             except OllamaError as e:
-                if _context_overflow(str(e)) is None:
+                if e.code != "too_long" and _context_overflow(str(e)) is None:
                     yield Message("error", {"text": str(e), "code": e.code})
                     return
                 # The refusal says how much too long the request was, so the next one is shorter.
                 if self._too_long(e):
                     continue
-                yield Message("error", {"text": TOO_LONG, "code": "too_long"})
+                local = self.context_usage()["adjustable"]
+                text = TOO_LONG if local else TOO_LONG_FOR_CLOUD
+                yield Message("error", {"text": text, "code": "too_long"})
                 return
 
             msg, usage = reply.message, reply.usage

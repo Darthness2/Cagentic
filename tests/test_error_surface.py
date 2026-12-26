@@ -24,6 +24,7 @@ from unittest import mock
 
 import pytest
 import requests
+from cloud_services import CloudServices
 
 
 class TestRequestErrorMessages(unittest.TestCase):
@@ -603,7 +604,7 @@ class _Reply:
 
     def __init__(self, lines=(), status=200, body="", breaks=None):
         self.lines, self.status_code, self.text, self.breaks = lines, status, body, breaks
-        self.ok = status < 400
+        self.ok, self.headers = status < 400, {}
 
     def __enter__(self):
         return self
@@ -785,7 +786,7 @@ class TestWhatAFailedChatSays(unittest.TestCase):
                 ]
             )
         )
-        self.assertIn("overloaded", str(err))
+        self.assertIn("too much to do", str(err))
 
     def test_a_cloud_reply_reports_its_tokens_and_why_it_ended(self) -> None:
         from cagentic.openai_client import OpenAIClient
@@ -816,3 +817,163 @@ class TestWhatAFailedChatSays(unittest.TestCase):
             _kind, done = list(client.chat_stream_assembled("m", []))[-1]
         paths = [c["function"]["arguments"]["path"] for c in done["message"]["tool_calls"]]
         self.assertEqual(paths, ["a.txt", "b.txt"])
+
+
+# -- what a cloud service answers, said so that a person knows what to do ------
+
+
+def _claude_says(status: int, kind: str, message: str, code: str = "", **headers: str) -> list:
+    from cloud_services import fail
+
+    return [fail(status, kind, message, code, **headers)]
+
+
+@pytest.mark.parametrize(
+    ("reply", "says"),
+    [
+        (
+            _claude_says(
+                400,
+                "invalid_request_error",
+                "Your credit balance is too low to access the Anthropic API. Please go to Plans & "
+                "Billing to upgrade or purchase credits.",
+            ),
+            "Your Anthropic account has no credit left. Add some on their website, or pick "
+            "another model.",
+        ),
+        (
+            _claude_says(
+                400,
+                "invalid_request_error",
+                "You have reached your specified API usage limits. You will regain access on "
+                "2027-01-01 at 00:00 UTC.",
+            ),
+            "Your Anthropic account has reached its spending limit, until 1 January 2027. Raise "
+            "the limit on their website, or pick another model.",
+        ),
+        (
+            _claude_says(429, "rate_limit_error", "Spend cap.", "enforced_spend_limit_reached"),
+            "Your Anthropic account has reached its spending limit. Raise the limit on their "
+            "website, or pick another model.",
+        ),
+        (
+            _claude_says(403, "permission_error", "Your API key does not have permission."),
+            'Anthropic doesn\'t let this key use "claude-opus-5-6" (Your API key does not have '
+            "permission). Pick another model.",
+        ),
+        (
+            _claude_says(500, "api_error", "Internal server error"),
+            "Anthropic has a problem on its side (Internal server error). Try again in a minute.",
+        ),
+        (
+            _claude_says(529, "overloaded_error", "Overloaded"),
+            "Anthropic has too much to do right now. Try again in a minute.",
+        ),
+    ],
+)
+@pytest.mark.parametrize("streamed", [True, False])
+def test_what_anthropic_refuses_is_a_sentence_with_a_next_step(reply, says, streamed, monkeypatch):
+    # "Anthropic streaming error: 400 Client Error: Bad Request for url:
+    # https://api.anthropic.com/v1/messages" was all there was for an account without credit.
+    from cagentic import anthropic_client
+
+    monkeypatch.setattr(anthropic_client, "_API_URL", "")  # put back afterwards
+    asked = "claude-opus-5-6", [{"role": "user", "content": "Hello"}]
+    with CloudServices() as cloud:
+        client = cloud.anthropic()
+        cloud.replies = [list(reply)]
+        with pytest.raises(anthropic_client.AnthropicError) as caught:
+            client.chat(*asked) if not streamed else list(client.chat_stream_assembled(*asked))
+    assert str(caught.value) == says
+
+
+def test_a_wrong_key_and_an_unknown_model_are_named(monkeypatch):
+    from cagentic import anthropic_client
+
+    monkeypatch.setattr(anthropic_client, "_API_URL", "")
+    ask = [{"role": "user", "content": "Hello"}]
+    with CloudServices() as cloud:
+        client = cloud.anthropic()
+        with pytest.raises(anthropic_client.AnthropicError, match='doesn.t offer "claude-9"'):
+            client.chat("claude-9", ask)
+        client._session.headers["x-api-key"] = "a-secret-key"
+        with pytest.raises(anthropic_client.AnthropicError) as caught:
+            client.chat("claude-opus-5-6", ask)
+    assert str(caught.value) == "Anthropic refused the API key. Check it in Settings > Models."
+
+
+def test_an_error_in_the_middle_of_anthropics_answer_is_not_skipped(monkeypatch):
+    # The event was read past, so half an answer looked like all of it.
+    from cloud_services import fail_in_stream, say
+
+    from cagentic import anthropic_client
+
+    monkeypatch.setattr(anthropic_client, "_API_URL", "")
+    got = []
+    with CloudServices() as cloud:
+        client = cloud.anthropic()
+        cloud.replies = [[say("Half an"), fail_in_stream("overloaded_error", "Overloaded")]]
+        with pytest.raises(anthropic_client.AnthropicError, match="too much to do") as caught:
+            for piece in client.chat_stream_assembled(
+                "claude-opus-5-6", [{"role": "user", "content": "Hello"}]
+            ):
+                got.append(piece)
+    assert "".join(text for kind, text in got if kind == "delta") == "Half an"
+    assert caught.value.retry
+    # "Try again" would throw the first half away.
+    assert str(caught.value).endswith('Say "continue" in a minute to go on.')
+
+
+@pytest.mark.parametrize(
+    ("service", "status", "body", "says"),
+    [
+        ("OpenAI", 429, {"code": "credit_balance_exhausted"}, "no credit left"),
+        ("OpenAI", 429, {"code": "project_spend_limit_exceeded"}, "spending limit"),
+        ("OpenAI", 403, {"code": "unsupported_country_region_territory"}, "from where you are"),
+        ("OpenAI", 503, {"code": "server_is_overloaded"}, "too much to do"),
+        ("openrouter.ai", 402, {"message": "Insufficient credits"}, "no credit left"),
+        ("api.deepseek.com", 402, {"message": "Insufficient Balance"}, "no credit left"),
+        # A tool or a model with money in its name is not an empty account.
+        ("OpenAI", 400, {"message": "Invalid schema for 'credit_card_check'"}, "credit_card_check"),
+    ],
+)
+def test_money_places_and_busy_services_are_told_apart(service, status, body, says):
+    from cagentic.openai_client import explain_refusal
+
+    words, _again = explain_refusal(service, status, json.dumps({"error": body}), "gpt-9")
+    assert says in words
+    assert words.endswith((".", "?"))
+
+
+def test_what_a_provider_behind_openrouter_said_is_what_is_shown():
+    # "Provider returned error" says nothing; the reason is beside it.
+    from cagentic.openai_client import explain_refusal
+
+    inner = {"error": {"message": "messages[1].content must be a string"}}
+    error = {"message": "Provider returned error", "code": 400}
+    error["metadata"] = {"raw": json.dumps(inner), "provider_name": "Groq"}
+    words, _again = explain_refusal("openrouter.ai", 400, json.dumps({"error": error}), "llama")
+    assert "messages[1].content must be a string" in words
+    assert "Provider returned error" not in words
+
+
+@pytest.mark.parametrize(
+    ("headers", "body", "seconds"),
+    [
+        ({"retry-after": "20"}, "", 20),
+        ({"retry-after-ms": "1500"}, "", 1.5),
+        ({}, "Rate limit reached. Please try again in 1m30.5s. Visit example.com", 90.5),
+        ({}, "Please retry in 33.4s.", 33.4),
+        ({}, "Slow down", 0),
+    ],
+)
+def test_a_limit_says_how_long_it_lasts(headers, body, seconds):
+    # "Wait a minute" was said for eight seconds and for five hours alike.
+    from cagentic.openai_client import asked_to_wait, explain_refusal
+
+    wait = asked_to_wait(headers, body)
+    assert wait == pytest.approx(seconds)
+    words, _again = explain_refusal(
+        "OpenAI", 429, json.dumps({"error": {"message": body}}), "", wait
+    )
+    assert ("Wait a minute" in words) is (not seconds)

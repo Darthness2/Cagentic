@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import uuid
 from typing import Any, Iterator
 
 import requests
 
-from .ollama_client import OllamaError
+from .openai_client import CloudError, explain_no_answer, refusal, refused_midway
 
 _log = logging.getLogger(__name__)
 
@@ -29,7 +30,7 @@ _log = logging.getLogger(__name__)
 _DEFAULT_MAX_TOKENS = 32000
 
 
-class AnthropicError(OllamaError):
+class AnthropicError(CloudError):
     """Raised on Anthropic API errors."""
 
 
@@ -41,6 +42,10 @@ _BUILTIN_MODELS = [
 
 _API_URL = "https://api.anthropic.com/v1/messages"
 _API_VERSION = "2023-06-01"
+_NOT_ANTHROPIC = (
+    "Something else answered instead of Anthropic, most likely a sign-in page of your network or a "
+    "filter. Open a website in your browser to check, then try again."
+)
 
 # Anthropic allows at most 4 cache breakpoints per request. We spend them on
 # the two stable prefixes (tools, system) and a rolling pair at the tail of the
@@ -392,6 +397,19 @@ class AnthropicClient:
             self._apply_cache_control(body)
         return body
 
+    def _send(self, body: dict, *, stream: bool = False) -> requests.Response:
+        """Post a request; the response is a good one, or an AnthropicError says why not."""
+        try:
+            r = self._session.post(_API_URL, json=body, stream=stream, timeout=self.timeout)
+            if r.ok:
+                return r
+            with r:
+                status, text, headers = r.status_code, r.text[:20_000], r.headers
+        except requests.RequestException as e:
+            words, retry = explain_no_answer("Anthropic", e)
+            raise AnthropicError(words, retry=retry) from e
+        raise refusal(AnthropicError, "Anthropic", status, text, body["model"], headers)
+
     # ------------------------------------------------------------------
     # Non-streaming chat
     # ------------------------------------------------------------------
@@ -405,14 +423,11 @@ class AnthropicClient:
     ) -> dict:
         body = self._build_body(model, messages, tools, options, stream=False)
         try:
-            r = self._session.post(_API_URL, json=body, timeout=self.timeout)
-            r.raise_for_status()
-            data = r.json()
-        except requests.RequestException as e:
-            raise AnthropicError(f"Anthropic API error: {e}") from e
-        except ValueError as e:
-            # Non-JSON body (e.g. an HTML error page from a gateway/proxy).
-            raise AnthropicError(f"Anthropic returned a non-JSON response: {e}") from e
+            data = self._send(body).json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise AnthropicError(_NOT_ANTHROPIC, retry=False)
         return self._parse_response(data)
 
     # ------------------------------------------------------------------
@@ -428,6 +443,7 @@ class AnthropicClient:
     ) -> Iterator[tuple[str, Any]]:
         body = self._build_body(model, messages, tools, options, stream=True)
 
+        started = time.monotonic()
         full = ""
         tool_blocks: dict[str, dict] = {}  # tool_use_id -> {name, input_str}
         current_id: str | None = None
@@ -436,32 +452,33 @@ class AnthropicClient:
         cache_read = 0
         cache_write = 0
         stop_reason: str | None = None
-        saw_message_stop = False
+        understood = saw_message_stop = False
 
-        try:
-            with self._session.post(_API_URL, json=body, stream=True, timeout=self.timeout) as r:
-                try:
-                    r.raise_for_status()
-                except requests.RequestException as e:
-                    raise AnthropicError(f"Anthropic streaming error: {e}") from e
-
+        with self._send(body, stream=True) as r:
+            try:
                 for raw_line in r.iter_lines():
-                    if not raw_line:
-                        continue
-                    line = raw_line.decode() if isinstance(raw_line, bytes) else raw_line
-
-                    if line.startswith("event: "):
-                        continue  # event-type lines — handled by the data line below
-
-                    if not line.startswith("data: "):
-                        continue
-                    payload = line[6:]
+                    line = (
+                        raw_line.decode("utf-8", "replace")
+                        if isinstance(raw_line, bytes)
+                        else raw_line
+                    )
+                    if not line.startswith("data:"):
+                        continue  # the event's name; its data says it again
                     try:
-                        event = json.loads(payload)
+                        event = json.loads(line[5:])
                     except json.JSONDecodeError:
                         continue
-
+                    if not isinstance(event, dict):
+                        continue
+                    understood = True
                     etype = event.get("type")
+
+                    if etype == "error":
+                        # The status is spent once a reply has begun, so a failure arrives as an
+                        # event. It was skipped, and the reply just stopped.
+                        raise refused_midway(
+                            AnthropicError, "Anthropic", event.get("error"), model, full
+                        )
 
                     if etype == "content_block_start":
                         block = event.get("content_block") or {}
@@ -500,8 +517,11 @@ class AnthropicClient:
 
                     elif etype == "message_stop":
                         saw_message_stop = True
-        except requests.RequestException as e:
-            raise AnthropicError(f"Anthropic streaming error: {e}") from e
+            except requests.RequestException as e:
+                words, retry = explain_no_answer("Anthropic", e, began=True)
+                raise AnthropicError(words, retry=retry) from e
+        if not understood:
+            raise AnthropicError(_NOT_ANTHROPIC, retry=False)
 
         tcs = []
         for cid, tb in tool_blocks.items():
@@ -528,7 +548,7 @@ class AnthropicClient:
             },
             "eval_count": out_tokens,
             "prompt_eval_count": in_tokens,
-            "total_duration_ns": 0,
+            "total_duration_ns": int((time.monotonic() - started) * 1e9),
             # Anthropic reports cached input separately from input_tokens, so
             # these are additional to prompt_eval_count, not a subset of it.
             "cache_read_count": cache_read,
