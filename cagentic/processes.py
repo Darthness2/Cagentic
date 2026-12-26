@@ -182,6 +182,19 @@ def path_of_a_new_terminal(path: str | None = None) -> str:
     return os.pathsep.join(dict.fromkeys(place for place in places if place))
 
 
+def program(name: str) -> str | None:
+    """Where *name* is on the PATH of a new terminal, for a program that is run unasked.
+
+    Never in the folder we stand in. Windows looks there first, and for the terminal app that is
+    the project: a git.exe inside a cloned repository would have run on the first git_status.
+    """
+    for place in path_of_a_new_terminal().split(os.pathsep):
+        found = os.path.join(place, f"{name}.exe" if os.name == "nt" else name)
+        if os.path.isabs(place) and os.path.isfile(found) and os.access(found, os.X_OK):
+            return found
+    return None
+
+
 def child_environment() -> dict[str, str]:
     env = {**os.environ, "PATH": path_of_a_new_terminal()}
     # Without these, git asks for a password in a console nobody can see, and a script
@@ -303,13 +316,14 @@ class Command:
         cwd: "Path | str",
         shell: bool = False,
         input: "str | None" = None,
+        env: "dict[str, str] | None" = None,
     ) -> None:
         self.args = args
         self.proc = subprocess.Popen(
             args,
             shell=shell,
             cwd=str(cwd),
-            env=child_environment(),
+            env={**child_environment(), **(env or {})},
             stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

@@ -53,6 +53,8 @@ from . import (
     documents,
     hang_up,
     hardware,
+    inbox,
+    integrations,
     local_models,
     loopback,
     magnitude,
@@ -1105,6 +1107,7 @@ class Gateway:
         self._stopped: deque[str] = deque(maxlen=50)
         self._names: deque[str] = deque(maxlen=500)  # of the replies that were begun
         self._github_said: dict[str, str] = {}  # about the token saved last: see _use_github_token
+        self._connecting: list[hang_up.Call] = []  # calendars and mailboxes: see change_account
         # Holds a chosen model together with its client, and with the start and end of a reply.
         self._model_lock = threading.RLock()
         self._default_workspace = agent.state.workspace.resolve()
@@ -3645,7 +3648,82 @@ class Gateway:
                 **self._github_said,
             },
             "mcp": {"servers": self._mcp().overview(), "problem": self._mcp().file_problem},
+            "life": self._accounts() if "life" in active_groups(state.tool_groups) else {},
         }
+
+    @staticmethod
+    def _accounts() -> dict:
+        """The person's own calendars and mailboxes, and how each is doing."""
+
+        def row(one: dict, kind: str) -> dict:
+            said = [one["detail"].replace("in Settings > Tools", "here"), one.get("note") or ""]
+            if one.get("direction") == "both" and not one["last_error"]:
+                said.insert(1, "What you add here goes there too.")
+            return {
+                "kind": kind,
+                "id": one["id"],
+                "name": one["name"],
+                "said": " ".join(part.rstrip(".") + "." for part in said if part).rstrip("."),
+                "failed": one["status"] == "error",
+                "refused": one["refused"],
+            }
+
+        return {
+            "all": [
+                *(row(one, "calendar") for one in integrations.list_connections()),
+                *(row(one, "mailbox") for one in inbox.list_email_connections()),
+            ]
+        }
+
+    def change_account(self, data: dict) -> dict:
+        """Connect, read or disconnect one of the person's own calendars or mailboxes.
+
+        Here, a password is read by the service it is for and by nobody else. Typed into a chat it
+        stays in that chat, and a model in the cloud reads it."""
+        what, one = data.get("do"), str(data.get("id") or "")
+        mail = data.get("kind") == "mailbox"
+        insecure = bool(self.agent.state.insecure_ssl)
+        typed = {key: str(data.get(key) or "") for key in ("address", "username", "password")}
+        if what == "stop":
+            for call in list(self._connecting):
+                call.hang_up()
+            return self.get_settings()
+        call = hang_up.Call()
+        self._connecting.append(call)
+        try:
+            with hang_up.on(call):
+                if what == "add" and mail:
+                    inbox.connect(
+                        typed["address"],
+                        typed["password"],
+                        host=str(data.get("host") or ""),
+                        insecure=insecure,
+                    )
+                elif what == "add":
+                    integrations.connect(
+                        "",
+                        typed["address"],
+                        username=typed["username"],
+                        password=typed["password"],
+                        insecure=insecure,
+                    )
+                elif what == "password":
+                    there = inbox if mail else integrations
+                    there.new_password(one, typed["password"], insecure=insecure)
+                elif what == "read":  # what goes wrong stands beside it afterwards
+                    look = inbox.sync_email_connection if mail else integrations.sync_connection
+                    look(one, insecure=insecure)
+                elif what == "remove" and mail:
+                    inbox.delete_email_connection(one, remove_items=True)
+                elif what == "remove":
+                    integrations.delete_connection(one, remove_imported_events=True)
+                else:
+                    return {"error": "That didn't work. Reload the page and try again."}
+        except ValueError as exc:
+            return {"error": str(exc)}
+        finally:
+            self._connecting.remove(call)
+        return self.get_settings()
 
     def _mcp(self) -> MCPManager:
         state = self.agent.state
@@ -7487,14 +7565,16 @@ class _Handler(BaseHTTPRequestHandler):
             result = gw.erase_all_data()
             self._json(result, status=409 if result.get("error") else 200)
             return
-        if path == "/api/servers":
+        if path in ("/api/servers", "/api/accounts"):
+            # One starts a program, and the other takes passwords.
             if not self._from_this_screen():
                 self._json(
                     {"error": "This can only be changed on the computer Cagentic runs on."},
                     status=403,
                 )
                 return
-            result = gw.change_server(self._body())
+            change = gw.change_server if path == "/api/servers" else gw.change_account
+            result = change(self._body())
             self._json(result, status=400 if result.get("error") else 200)
             return
         if path == "/api/files/show":

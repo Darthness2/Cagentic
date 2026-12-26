@@ -259,6 +259,16 @@ def test_no_error_of_python_reaches_the_person(error, words, caplog):
     assert "app-password" not in said + caplog.text
 
 
+def test_no_password_is_sent_after_a_stop(server):
+    server.late = 0.4  # twice: a secure connection is tried first
+    call = hang_up.Call()
+    threading.Timer(0.1, call.hang_up).start()
+    with hang_up.on(call), pytest.raises(integrations.Problem):
+        _connect(server)
+    time.sleep(1.2)
+    assert server.sign_ins == 0 and not any("app-password" in line for line in server.heard)
+
+
 def test_stop_ends_the_wait_for_a_server_that_says_nothing(server):
     # It was waited for until the server had been silent for fifteen seconds.
     server.silent = True
@@ -402,7 +412,7 @@ def test_a_new_password_goes_to_the_mailbox_that_is_there(server):
     cid = _connect(server, name="Work mail")["connection"]["id"]
     server.people[ME] = "new-one"
     result = inbox.sync_email_connection(cid)
-    assert result["error"].endswith("connect this mailbox again with the new one.")
+    assert result["error"].endswith("type the new one in Settings > Tools.")
     again = _connect(server, "new-one")
     assert again["again"] and again["connection"]["name"] == "Work mail"
     assert [item["id"] for item in inbox.list_email_connections()] == [cid]
@@ -477,7 +487,36 @@ def test_a_mistake_is_told_and_nothing_is_connected(server):
     assert said.endswith("on their website. Nothing was connected.")
     row = steps.told("email_connection_create", {"username": ME}, said)
     assert row["outcome"].startswith("The user name or the password was not accepted by 127")
-    assert _call("email_connection_list") == "(no mailboxes are connected)"
+    assert "an app password" in row["body"]["text"], "what to do about it opens under the step"
+    assert _call("email_connection_list").startswith("(no mailboxes are connected)\n[")
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("email_connection_create", {}),
+        ("email_connection_create", {"username": "me@gmail.com"}),
+        ("calendar_connection_create", {"name": "Work"}),
+        ("email_connection_list", {}),
+        ("calendar_connection_list", {}),
+        ("inbox_list", {}),
+        ("calendar_event_list", {}),
+    ],
+)
+def test_the_model_sends_people_to_the_settings_with_a_password(name, args):
+    """Asked to connect a mailbox, it asked for the password in the chat, where it stays, and where
+    a model in the cloud reads it."""
+    ctx = tools.ToolContext(Path.cwd())
+    said = tools.call_problem(name, args, ctx) or _call(name, **args)
+    assert "Settings > Tools, 'Add a" in said and "don't ask for a password" in said
+    row = steps.told(name, args, said)
+    assert "Tell them so" not in str(row), "that is said to the model, not to the person"
+
+
+def test_a_mailbox_that_can_not_be_connected_is_not_sent_to_the_settings():
+    ctx = tools.ToolContext(Path.cwd())
+    said = tools.call_problem("email_connection_create", {"username": "me@hotmail.com"}, ctx)
+    assert "Hotmail" in said and "Settings" not in said
 
 
 def test_disconnecting_takes_its_mail_along(server):

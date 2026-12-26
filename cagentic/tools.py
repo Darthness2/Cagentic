@@ -1946,24 +1946,33 @@ def t_calendar_event_add(args: dict, ctx: ToolContext) -> str:
 def t_calendar_event_list(args: dict, ctx: ToolContext) -> str:
     try:
         # Whole days: "today" to "today" was no time at all, and never had anything in it.
-        start, end, _ = _personal_os.event_span(
+        start, end = _personal_os.asked_span(
             args.get("start") or "today",
             args.get("end") or (None if args.get("start") else "in 30 days"),
-            all_day=True,
-            ahead=False,  # last January can be asked for
         )
+        other = ""
     except ValueError:  # "this week": showing more than was asked beats an error
-        start, end, _ = _personal_os.event_span("today", "in 30 days", all_day=True)
+        start, end = _personal_os.asked_span("today", "in 30 days")
+        # "Last week" was answered with the month to come, as if that was it.
+        other = (
+            "\n[Those days weren't understood, so this is from today on, for 30 days. For others "
+            "give start and end as YYYY-MM-DD.]"
+        )
     events = _personal_os.list_events(start_at=start + 1, end_at=end - 1)
     behind = "".join(f"\n[{line}]" for line in _integrations.behind())
     if not events:
         span = {"start_at": start, "end_at": end, "all_day": True}
         said = _personal_os.say_span(span).removesuffix(", all day")
-        return f"(no calendar events {said}){behind}"
+        if not _integrations.names():  # "nothing tomorrow" was said with a full day on the phone
+            behind = (
+                "\n[None of the user's own calendars is connected: this knows only what was added "
+                f"here. {_join_there('calendar')}]"
+            )
+        return f"(no calendar events {said}){other}{behind}"
     calendars = _integrations.names()
     more = f"\n… {len(events) - 100} more" if len(events) > 100 else ""
     lines = [f"{e['id']}  {_event_line(e, calendars)}" for e in events[:100]]
-    return "\n".join(lines) + more + behind
+    return "\n".join(lines) + more + other + behind
 
 
 def _event_to_change(args: dict) -> tuple[str, str]:
@@ -2026,9 +2035,18 @@ def t_personal_briefing(args: dict, ctx: ToolContext) -> str:
     return "\n".join(lines)
 
 
+def _join_there(what: str) -> str:
+    """A password or a private address that is typed into a chat stays in it, and a model in the
+    cloud reads it. So the way that needs neither is named, instead of asking for them."""
+    return (
+        f"The user connects a {what} in the Cagentic app: Settings > Tools, 'Add a {what}' under "
+        f"'Calendar and goals'. Tell them so, and don't ask for a password or an address here."
+    )
+
+
 def t_calendar_connection_create(args: dict, ctx: ToolContext) -> str:
     if not args.get("url"):
-        return "ERROR: missing argument 'url': the address of the calendar"
+        return f"ERROR: the address of the calendar is needed\n[{_join_there('calendar')}]"
     try:
         result = _integrations.connect(
             str(args.get("name") or ""),
@@ -2068,7 +2086,7 @@ def t_calendar_connection_create(args: dict, ctx: ToolContext) -> str:
 def t_calendar_connection_list(args: dict, ctx: ToolContext) -> str:
     connections = _integrations.list_connections()
     if not connections:
-        return "(no calendars are connected)"
+        return f"(no calendars are connected)\n[{_join_there('calendar')}]"
     return "\n".join(
         f"{item['id']}  {item['name']}  ({_calendar_words(item)}: {item['detail']})"
         + (f" {item['note']}" if item["note"] else "")
@@ -2187,7 +2205,10 @@ def t_inbox_list(args: dict, ctx: ToolContext) -> str:
     }
     if hidden := ", ".join(f"{n} {what}" for what, n in left.items() if n):
         lines.append(f"[Not listed: {hidden}. status='all' lists these too.]")
-    lines += [f"[{line}]" for line in _inbox.about_mail()]
+    known = _inbox.about_mail()
+    if not _inbox.list_email_connections():
+        known.append(_join_there("mailbox"))
+    lines += [f"[{line}]" for line in known]
     return "\n".join(lines + _elsewhere(ctx, "inbox_list"))
 
 
@@ -2280,7 +2301,7 @@ def t_email_connection_create(args: dict, ctx: ToolContext) -> str:
 def t_email_connection_list(args: dict, ctx: ToolContext) -> str:
     connections = _inbox.list_email_connections()
     if not connections:
-        return "(no mailboxes are connected)"
+        return f"(no mailboxes are connected)\n[{_join_there('mailbox')}]"
     return "\n".join(
         f"{item['id']}  {item['name']}  ({item['endpoint']}: {item['detail']})"
         for item in connections
@@ -2529,8 +2550,22 @@ def call_problem(name: str, args: dict, ctx: ToolContext) -> str:
     if name in ("calendar_event_update", "calendar_event_delete"):
         return _event_to_change(args)[1]
     if name == "email_connection_create":
-        problem = _inbox.not_possible(*(str(args.get(key) or "") for key in _MAILBOX))
-        return f"ERROR: {problem}" if problem else ""
+        address, password, host = (str(args.get(key) or "") for key in _MAILBOX)
+        if not (problem := _inbox.not_possible(address, password, host)):
+            return ""
+        # Outlook.com can't be connected there either.
+        could = not _inbox.not_possible(address or "a@example.com", "x", host)
+        return f"ERROR: {problem}" + (f"\n[{_join_there('mailbox')}]" if could else "")
+    if name == "calendar_connection_create" and not args.get("url"):
+        return t_calendar_connection_create(args, ctx)
+    if name in ("gh_create_issue", "github_api"):
+        from . import github
+
+        return github.problem(name, args, ctx)
+    if name == "git_commit":
+        from .git_tools import commit_problem
+
+        return commit_problem(args, ctx)
     if name != "mcp_call":
         return change_problem(name, args, ctx)
 
@@ -3102,7 +3137,9 @@ def windows_posix_shell() -> str | None:
     none. Cached — this stats the disk and runs before every shell command."""
     for name in ("bash", "sh"):
         found = shutil.which(name)
-        if found and not _is_wsl_launcher(found):
+        # Not one in the folder we stand in, where Windows looks first: at the terminal that is
+        # the project, and it would get to run every command.
+        if found and os.path.isabs(found) and not _is_wsl_launcher(found):
             return found
     # Git for Windows ships bash but frequently isn't on PATH under that name
     # (only <install>\cmd is added, which holds git.exe but not bash.exe).
@@ -4742,7 +4779,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_connection_create",
-            "description": "Connect the user's calendar. kind ical: the secret iCal address of a Google or Outlook calendar, only read. kind caldav: an account with a password, like iCloud (caldav.icloud.com), Fastmail or Nextcloud, both ways; most want an app password.",
+            "description": "Connect the user's calendar. kind ical: the secret iCal address of a Google or Outlook calendar, only read. kind caldav: an account with a password, like iCloud (caldav.icloud.com), Fastmail or Nextcloud, both ways; most want an app password. Only for an address the user has typed here by themselves: otherwise they connect it in the app, in Settings > Tools.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4907,7 +4944,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "Connect the user's mailbox (IMAP), so that inbox_list shows their unread mail: who "
                 "wrote, when and about what, not the text. Needs their e-mail address and a "
                 "password. Gmail, iCloud and Yahoo want an app password, made on their website. "
-                "Outlook.com and Hotmail can't be connected."
+                "Outlook.com and Hotmail can't be connected. Only for a password the user has typed "
+                "here by themselves: otherwise they connect it in the app, in Settings > Tools."
             ),
             "parameters": {
                 "type": "object",
@@ -5913,6 +5951,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "gh_get_repo",
         "gh_get_file",
         "gh_list_issues",
+        "gh_get_issue",
         "gh_create_issue",
         "gh_list_pulls",
         "gh_get_pull",
@@ -6116,6 +6155,7 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
         "directory",
         "dir",
         "folder",
+        "endpoint",
     ),
     "paths": ("files", "file_paths", "path", "file"),
     "content": ("text", "contents", "file_content", "file_text", "message", "body"),
@@ -6152,6 +6192,17 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "role": ("description", "persona", "instructions", "prompt"),
     "prompt": ("task", "instructions", "instruction", "description", "text", "content", "what"),
     "web": ("internet", "web_access", "use_web", "needs_web"),
+    "message": ("commit_message", "msg", "title", "subject", "text"),
+    "all": ("add_all", "all_files"),
+    "staged": ("cached",),
+    "count": ("limit", "n", "max_count", "number"),
+    "limit": ("count", "max_results", "num_results", "per_page", "n"),
+    "repo": ("repository", "repo_name", "full_name"),
+    "number": ("issue_number", "pull_number", "pr_number", "issue", "pull_request", "pr", "id"),
+    "body": ("description", "content", "text"),
+    "state": ("status",),
+    "ref": ("branch", "commit", "sha", "tag"),
+    "commit": ("commit_hash", "hash", "sha", "revision", "rev", "ref"),
 }
 # One moment, as models spread it over fields of their own: the day apart from the hour.
 _TIME_ALIASES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -6250,7 +6301,8 @@ def _tidy(args: dict, schema: dict) -> dict:
     for right, wrong in _ARGUMENT_ALIASES.items():
         if right in takes and tidy.get(right) is None:
             sent = next((w for w in wrong if w not in takes and tidy.get(w) is not None), None)
-            if sent:
+            # A text is no object, but one field of it: github_api takes what stands beside `body`.
+            if sent and _can_be(tidy[sent], takes[right]):
                 tidy[right] = tidy.pop(sent)
     for key, spec in takes.items():
         if key not in tidy:
@@ -6263,6 +6315,11 @@ def _tidy(args: dict, schema: dict) -> dict:
         elif key == "paths" and isinstance(tidy[key], list):
             tidy[key] = [_plain_path(p) if isinstance(p, str) else p for p in tidy[key]]
     return tidy
+
+
+def _can_be(value: Any, spec: dict) -> bool:
+    """False for a plain text where an object is asked for."""
+    return spec.get("type") != "object" or isinstance(_as_type(value, spec), dict)
 
 
 def _as_type(value: Any, spec: dict) -> Any:
@@ -6327,6 +6384,8 @@ def dispatch(name: str, args: dict, ctx: ToolContext) -> str:
                     "tool %r (alias %r) missing argument %s", canonical, name, e, exc_info=True
                 )
                 return f"ERROR: missing argument {e}"
+            except ToolError as e:
+                return f"ERROR: {e}"
             except Exception as e:
                 logger.warning(
                     "tool %r (alias %r) raised %s", canonical, name, type(e).__name__, exc_info=True
@@ -6354,6 +6413,8 @@ def dispatch(name: str, args: dict, ctx: ToolContext) -> str:
     except KeyError as e:
         logger.warning("tool %r missing argument %s", name, e, exc_info=True)
         return f"ERROR: missing argument {e}"
+    except ToolError as e:
+        return f"ERROR: {e}"
     except Exception as e:
         logger.warning("tool %r raised %s", name, type(e).__name__, exc_info=True)
         return f"ERROR: {type(e).__name__}: {e}"

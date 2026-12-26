@@ -671,6 +671,16 @@ def _summarize_args(name: str, args: dict) -> str:
         return url if len(url) < 80 else url[:77] + "…"
     if name in ("calendar_event_add", "goal_create", "routine_create"):
         return str(args.get("title") or args.get("name") or args.get("prompt") or "")[:60]
+    if name in ("gh_get_issue", "gh_get_pull"):
+        number = str(args.get("number") or "").lstrip("#")
+        number = f"#{number}" if number.isdigit() else number
+        return " in ".join(part for part in (number, str(args.get("repo") or "")) if part)
+    if name == "github_api":
+        from .github import in_words
+
+        return in_words(args)[0]
+    if name.startswith("gh_") and args.get("repo") and not (args.get("path") or args.get("title")):
+        return str(args["repo"])
     # Every other tool says what it is about in one of these. "Replaced lines" without the
     # file, and "Used a skill" without its name, left the reader to guess.
     about = next((str(args[key]) for key in _ABOUT if args.get(key)), "")
@@ -824,7 +834,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Personal OS
     (
         "life",
-        '- **Personal OS** (goal_create, goal_list, goal_update, goal_delete,\n  calendar_event_add, calendar_event_list, calendar_event_update,\n  calendar_event_delete, personal_briefing, calendar_connection_create,\n  calendar_connection_list, calendar_connection_sync, inbox_capture, inbox_list,\n  inbox_update, email_connection_create, email_connection_list,\n  email_connection_sync, routine_create, routine_list, routine_update): maintain the user\'s goals and\n  schedule as durable structured data. Use these whenever the user sets a\n  goal, reports progress, plans an event, or asks what deserves attention.\n  Check personal_briefing when planning the day and proactively mention real\n  conflicts or urgent deadlines without manufacturing urgency. Calendar\n  connections support iCalendar feeds and CalDAV; never expose stored\n  credentials, and get approval before adding or syncing a connection. The\n  unified inbox stores quick captures and email headers locally; IMAP sync does\n  not download message bodies. For something the user wants done every day or\n  week by itself ("every weekday at 8 give me the news"), use routine_create.',
+        '- **Personal OS** (goal_create, goal_list, goal_update, goal_delete,\n  calendar_event_add, calendar_event_list, calendar_event_update,\n  calendar_event_delete, personal_briefing, calendar_connection_create,\n  calendar_connection_list, calendar_connection_sync, inbox_capture, inbox_list,\n  inbox_update, email_connection_create, email_connection_list,\n  email_connection_sync, routine_create, routine_list, routine_update): maintain the user\'s goals and\n  schedule as durable structured data. Use these whenever the user sets a\n  goal, reports progress, plans an event, or asks what deserves attention.\n  Check personal_briefing when planning the day and proactively mention real\n  conflicts or urgent deadlines without manufacturing urgency.\n  {accounts} in the app\n  (Settings > Tools, under "Calendar and goals"; there is no form for it in the terminal):\n  tell them so instead of asking for a password or a private address, which would stay in\n  the chat.\n  The unified inbox stores quick captures and email headers locally; IMAP sync does\n  not download message bodies. For something the user wants done every day or\n  week by itself ("every weekday at 8 give me the news"), use routine_create.',
     ),
     # Web
     (
@@ -993,6 +1003,23 @@ def _about_servers(names: list[str], user_name: str) -> str:
     )
 
 
+def _about_accounts() -> str:
+    """What the prompt says about the user's own calendar and mail.
+
+    It only said where they are connected, and a small model answered "connect your calendar
+    first" to somebody who had.
+    """
+    from . import inbox, integrations
+
+    there = []
+    if integrations.names():
+        there.append("Their calendar is connected: calendar_event_list has its events.")
+    if inbox.list_email_connections():
+        there.append("Their mailbox is connected: inbox_list has the unread mail.")
+    others = "others" if there else "their own calendar or mailbox"
+    return "\n  ".join([*there, f"The user connects {others}"])
+
+
 def _tool_sections(groups: set[str], user_name: str, servers: str = "") -> str:
     """Describe only the tools the model actually has this turn.
 
@@ -1008,7 +1035,8 @@ def _tool_sections(groups: set[str], user_name: str, servers: str = "") -> str:
     for group, text in _TOOL_SECTIONS:
         if group in groups and text not in seen:
             seen.add(text)
-            out.append(text.format(user_name=user_name, servers=servers))
+            accounts = _about_accounts() if "{accounts}" in text else ""
+            out.append(text.format(user_name=user_name, servers=servers, accounts=accounts))
     return "\n".join(out)
 
 
@@ -1023,6 +1051,7 @@ _ABILITIES: tuple[tuple[str, str], ...] = (
     ("shell", "opening apps and running commands"),
     ("browser", "using their Chrome browser"),
     ("git", "working with Git"),
+    ("github", "reading and opening issues, pull requests and files on GitHub"),
     ("mcp", "reaching other services (Notion, Google Drive, Slack, …) through MCP"),
 )
 
@@ -1609,6 +1638,7 @@ class StreamingToolExecutor:
         # refused call word for word, and nobody should have to say no twice.
         self._refused: set[tuple[str, str]] = set()
         self._refused_turn = -1
+        self._hooks_told: set[str] = set()
 
     def _history(self) -> list[dict] | None:
         engine = self.engine
@@ -1627,6 +1657,14 @@ class StreamingToolExecutor:
                 self.waited += time.monotonic() - since
 
         return asked
+
+    def about_hooks(self, trouble: list[str]) -> Iterator[Message]:
+        """Say once in a chat that a hook didn't work. It was only in the log, so a guard that
+        wasn't there looked like one that had nothing against it."""
+        for said in trouble:
+            if said not in self._hooks_told:
+                self._hooks_told.add(said)
+                yield Message("warn", {"text": said})
 
     def execute(self, calls):
         if not calls:
@@ -1724,7 +1762,12 @@ class StreamingToolExecutor:
             "args": args,
             "workspace": str(self.state.workspace),
         }
-        verdict, note = hooks.decision("PreToolUse", payload, cfg)
+        stopping = getattr(self.engine, "stopping", None) or (lambda: False)
+        trouble: list[str] = []
+        verdict, note = hooks.decision("PreToolUse", payload, cfg, stopping, trouble)
+        if stopping():
+            raise _Stopped
+        yield from self.about_hooks(trouble)
         if verdict == "deny":
             # Checked before can_use_tool on purpose: a hook that blocks a
             # command should not first make the user answer an approval prompt
@@ -1739,7 +1782,7 @@ class StreamingToolExecutor:
         def ask(name: str, args: dict, state: AppState) -> str:
             # Nobody should be asked about a change that can't be made. They approved an edit
             # that came without a diff, and then read that its text wasn't in the file.
-            ctx = ToolContext(state.workspace, state=state, engine=self.engine)
+            ctx = ToolContext(**state.to_tool_ctx_kwargs(), state=state, engine=self.engine)
             if problem := call_problem(name, args, ctx):
                 impossible.append(problem)
                 return "no"
@@ -1812,17 +1855,10 @@ class StreamingToolExecutor:
         if note:
             label = "hook warning" if verdict == "warn" else "hook"
             result = f"{result}\n[{label}] {note}"
-        hooks.emit(
-            "PostToolUse",
-            {
-                "event": "PostToolUse",
-                "tool": tool,
-                "args": args,
-                "result": result,
-                "workspace": str(self.state.workspace),
-            },
-            cfg,
-        )
+        payload.update(event="PostToolUse", result=result)
+        trouble.clear()
+        if said := hooks.emit("PostToolUse", payload, cfg, stopping, trouble):
+            result = f"{result}\n[hook] {said}"
 
         ok = not result.startswith("ERROR")
         first_line = result.splitlines()[0] if result else ""
@@ -1847,6 +1883,7 @@ class StreamingToolExecutor:
             },
             task_id=tid,
         )
+        yield from self.about_hooks(trouble)
 
 
 class QueryEngine:
@@ -2758,14 +2795,17 @@ class QueryEngine:
         _poke_browser(self.state, model=self.model, activity="thinking")
 
         visible_prompt = prompt if display_prompt is None else display_prompt
+        trouble: list[str] = []
         prompt_verdict, prompt_note = hooks.decision(
             "UserPromptSubmit",
             self._hook_payload(event="UserPromptSubmit", prompt=visible_prompt),
             self.config,
+            self.stopping,
+            trouble,
         )
         if prompt_verdict == "deny":
             yield Message("user", {"text": visible_prompt})
-            yield Message("error", {"text": f"blocked by hook: {prompt_note}"})
+            yield Message("error", {"text": f"Your hook stopped this message: {prompt_note}"})
             yield Message(
                 "done",
                 {
@@ -2789,6 +2829,7 @@ class QueryEngine:
         self._turn_open = True
         yield Message("user", {"text": visible_prompt, "id": user_msg["_id"]})
         yield from notes
+        yield from self.executor.about_hooks(trouble)
 
         self._record_transcript("user", visible_prompt)
         # Stamp edits made from here on with this turn's number, so /rewind can

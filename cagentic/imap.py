@@ -32,6 +32,8 @@ from typing import Any, NamedTuple
 
 from requests.utils import DEFAULT_CA_BUNDLE_PATH
 
+from . import hang_up
+
 _ANSWER = 15.0  # seconds for one answer
 _KNOCK = 6.0  # for a server whose name is only a guess
 # Where a connection begins in the open and is secured before the sign-in, and what the attempt to
@@ -269,8 +271,15 @@ def _connected(server: Server, check: bool) -> imaplib.IMAP4:
 def _open(candidates: list[Server], check: bool) -> tuple[imaplib.IMAP4, Server]:
     failed: Exception | None = None
     for server in candidates:
+        if hang_up.stopped():
+            break
         try:
-            return _connected(server, check), server
+            client = _connected(server, check)
+            if (call := hang_up.current()) is not None:
+                call.connected(
+                    client.sock
+                )  # cut at once after a Stop, before the password goes out
+            return client, server
         except (OSError, imaplib.IMAP4.error) as exc:
             if server.sure:
                 raise

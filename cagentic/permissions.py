@@ -46,6 +46,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
+from . import processes
 from .state import AppState
 
 _log = logging.getLogger(__name__)
@@ -112,6 +113,7 @@ READ_ONLY: set[str] = {
     "gh_get_repo",
     "gh_get_file",
     "gh_list_issues",
+    "gh_get_issue",
     "gh_list_pulls",
     "gh_get_pull",
     "gh_search_code",
@@ -617,21 +619,23 @@ def is_own_settings(filename: str, workspace: Path) -> bool:
     now = time.monotonic()
     cached = _TRACKED_CACHE.get(str(path))
     if cached is None or now - cached[0] > _TRACKED_TTL:
-        try:
-            proc = subprocess.run(
-                # No fsmonitor: that is a command the folder's own git config names.
-                ["git", "-c", "core.fsmonitor=false", "ls-files", "--error-unmatch", filename],
-                cwd=str(path.parent),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=10,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            # 1 is "not one of ours". Anything else is git not being able to say,
-            # and then asking once too often is the better mistake.
-            tracked = proc.returncode != 1
-        except (OSError, subprocess.SubprocessError):
-            tracked = True
+        # Only an exit code of 1 is "not one of ours". Anything else is git not being able to
+        # say, and then asking once too often is the better mistake.
+        tracked, git = True, processes.program("git")
+        if git is not None:
+            try:
+                proc = subprocess.run(
+                    # No fsmonitor: that is a command the folder's own git config names.
+                    [git, "-c", "core.fsmonitor=false", "ls-files", "--error-unmatch", filename],
+                    cwd=str(path.parent),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=processes.NO_WINDOW,
+                )
+                tracked = proc.returncode != 1
+            except (OSError, subprocess.SubprocessError):
+                pass
         cached = (now, tracked)
         _TRACKED_CACHE[str(path)] = cached
     return not cached[1]
@@ -863,6 +867,10 @@ def can_use_tool(
     # aliases by itself, so a rule or a "never" for run_bash used to be skipped
     # by a model that simply called it `bash`.
     name = canonical_name(name)
+    if name.startswith("gh_"):
+        from .github import with_repository
+
+        args = with_repository(args, state)
 
     # Before any permission question: is this tool even available to this agent?
     # A group the caller does not have is not a thing to approve or deny, it is
@@ -1176,6 +1184,13 @@ def _lines(items: Iterable[tuple[str, Any]]) -> list[str]:
     return lines
 
 
+def _to_be_committed(args: dict, state: AppState) -> str:
+    """The files a commit takes. "all: true" and a message were all there was to say yes to."""
+    from .git_tools import commit_preview
+
+    return commit_preview(args, state.workspace)
+
+
 def describe_request(name: str, args: dict, state: AppState | None = None) -> str:
     """Everything the call would do, in full, for an approval prompt.
 
@@ -1189,6 +1204,13 @@ def describe_request(name: str, args: dict, state: AppState | None = None) -> st
         text = str(args.get("plan") or "")
     elif name == "mcp_call":
         text = _mcp_request(args, state)
+    elif name == "github_api":
+        from .github import in_words
+
+        what, sent = in_words(args)
+        text = "\n".join([what, *_lines(sent.items())])
+    elif name == "git_commit" and state is not None and (files := _to_be_committed(args, state)):
+        text = f"{args.get('message') or ''}\n\n{files}"
     else:
         if name in ("agent_call", "agent_call_async") and args.get("prompt"):
             # A name for the job and a narrower set of tools give nobody more to decide.

@@ -2109,6 +2109,10 @@ def repl(
                     gate = " (can block)" if hook_event in _hooks.GATING_EVENTS else ""
                     detail = f"{count} handler{'s' if count != 1 else ''}{gate}"
                     ui.field(hook_event, detail if count else f"—{gate}")
+                    for hook_line in _hooks.listed(cfg, hook_event):
+                        ui.meta(f"  {hook_line}")
+                for problem in _hooks.problems(cfg):
+                    ui.warn(f"never runs: {problem}")
                 if not configured:
                     print()
                     ui.meta('none configured. Add them under "hooks" in config.json:')
@@ -3346,7 +3350,10 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
             daemon=True,
         ).start()
     else:
-        _hooks.emit("SessionStart", started, cfg)
+        trouble: list[str] = []
+        _hooks.emit("SessionStart", started, cfg, None, trouble)
+        for said in trouble:
+            ui.warn(said)
 
     saved_groups = config.get_value(cfg, "tool_groups", None)
     if isinstance(saved_groups, list):

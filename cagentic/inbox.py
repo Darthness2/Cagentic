@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from . import hang_up, imap, secret_store, storage, when
-from .integrations import Problem, Stopped, _whole_seconds, alone, clean
+from .integrations import CHANGED, LATER, Problem, Stopped, _whole_seconds, alone, clean
 
 _log = logging.getLogger(__name__)
 
@@ -266,7 +266,6 @@ def put_aside() -> list[dict]:
 # ------------------------------------------------------------- mailboxes ----
 
 EVERY = 900  # seconds from one look to the next
-_LATER = 6 * 3600  # until a password that was refused is tried again: some lock the account
 _SECONDS = 60.0  # for one look, all of it
 _NEWEST = 50
 _REMEMBERED = 90 * 86400.0  # how long a mail that has been read stays listed
@@ -376,6 +375,23 @@ def connect(
     return {**_kept(cid, found), "again": known is not None}
 
 
+def new_password(connection_id: str, password: str, *, insecure: bool = False) -> dict:
+    """Go on with a mailbox whose password has changed."""
+    known = _match(CONNECTION_NS, connection_id)
+    if known is None:
+        raise Problem("There is no such mailbox any more.")
+    if not clean(password):
+        raise Problem("Type the new password first.")
+    return connect(
+        str(known.get("address") or known["username"]),
+        password,
+        host=str(known["host"]),
+        port=known.get("port"),
+        folder=str(known.get("folder") or ""),
+        insecure=insecure,
+    )
+
+
 def not_possible(address: str, password: str, host: str = "") -> str:
     """Why a mailbox can't be connected, as far as that is known without asking its server."""
     address, host = clean(address), clean(host)
@@ -435,6 +451,7 @@ def _public_connection(connection: dict) -> dict:
         "sync_interval": int(connection.get("sync_interval") or EVERY),
         "last_synced_at": read,
         "last_error": problem,
+        "refused": bool(connection.get("refused")),
         "created_at": connection.get("created_at"),
         "updated_at": connection.get("updated_at"),
     }
@@ -504,36 +521,31 @@ def _look(
 ) -> imap.Found:
     """`imap.read`, but not on after Stop, and not for ever. The waiting is done by another thread:
     Windows leaves one that is waiting for a server where it is, whatever is done to the connection."""
-    reply = hang_up.current()
+    reply, look = hang_up.current(), hang_up.Call()
     answer: queue.Queue[imap.Found | Exception] = queue.Queue(1)
+    how: dict[str, Any] = {"folder": folder, "newest": newest, "check": check, "connect": connect}
 
     def work() -> None:
         try:
-            answer.put(
-                imap.read(
-                    servers,
-                    user,
-                    password,
-                    folder=folder,
-                    newest=newest,
-                    check=check,
-                    connect=connect,
-                )
-            )
+            with hang_up.on(look):
+                answer.put(imap.read(servers, user, password, **how))
         except Exception as exc:  # noqa: BLE001 - handed to who asked
             answer.put(exc)
 
     threading.Thread(target=work, daemon=True, name="mail").start()
     until = time.monotonic() + _SECONDS
-    while time.monotonic() < until:
-        with contextlib.suppress(queue.Empty):
-            found = answer.get(timeout=0.1)
-            if isinstance(found, Exception):
-                raise found
-            return found
-        if reply is not None and reply.ended:
-            raise Stopped
-    raise Problem(f"The answer of {servers[0].host} took too long.")
+    try:
+        while time.monotonic() < until:
+            with contextlib.suppress(queue.Empty):
+                found = answer.get(timeout=0.1)
+                if isinstance(found, Exception):
+                    raise found
+                return found
+            if reply is not None and reply.ended:
+                raise Stopped
+        raise Problem(f"The answer of {servers[0].host} took too long.")
+    finally:
+        look.hang_up()
 
 
 def _why(exc: Exception, host: str, address: str) -> str:
@@ -613,12 +625,12 @@ def sync_email_connection(
         connection = _match(CONNECTION_NS, cid) or connection
         host, address = str(connection["host"]), str(connection.get("address") or "")
         storage.amend(CONNECTION_NS, cid, {"last_attempt_at": time.time(), "status": "syncing"})
+        password = secret_store.unprotect(connection.get("password"))
         try:
-            password = secret_store.unprotect(connection.get("password"))
             if not password:
                 raise Problem(
-                    "Its password isn't here, or was locked to another Windows account. Connect "
-                    "this mailbox again."
+                    "Its password isn't here, or was locked to another Windows account. Type it "
+                    "again in Settings > Tools."
                 )
             found = _look(
                 [imap.Server(host, int(connection.get("port") or 993))],
@@ -633,12 +645,9 @@ def sync_email_connection(
             problem = _why(exc, host, address)
             new: dict[str, Any] = {"status": connection.get("status")}
             if not isinstance(exc, Stopped):
-                refused = isinstance(exc, imap.Refused)
-                if refused:
-                    problem += (
-                        " If you changed it there, connect this mailbox again with the new one."
-                    )
-                new = {"status": "error", "problem": problem, "refused": refused}
+                if refused := isinstance(exc, imap.Refused):
+                    problem += f" {CHANGED}"
+                new = {"status": "error", "problem": problem, "refused": refused or not password}
             stored = storage.amend(CONNECTION_NS, cid, new, forget=("last_error",))
             return {
                 "ok": False,
@@ -747,7 +756,7 @@ def due_email_connections(now: float | None = None) -> list[dict]:
     for item in _connections():
         last, every = float(item.get("last_attempt_at") or 0), int(item.get("sync_interval") or 0)
         if item.get("refused"):
-            every = max(every, _LATER)
+            every = max(every, LATER)
         # A clock that was wrong and is right again: "last" lies ahead, and nothing was ever due.
         if item.get("auto_sync", True) and (now - last >= (every or EVERY) or last > now):
             due.append(item)

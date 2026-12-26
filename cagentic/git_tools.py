@@ -21,52 +21,76 @@ outside it are counted but not shown.
 
 from __future__ import annotations
 
-import os
 import posixpath
+import re
 import subprocess
 from pathlib import Path
 
-from .tools import NO_WINDOW, PathEscapeError, ToolContext, _resolve_contained, _truncate_ends
+from . import processes
+from .fmt import fmt_ago
+from .tools import (
+    PathEscapeError,
+    ToolContext,
+    _resolve_contained,
+    _truncate_ends,
+    stop_requested,
+)
 
 # Long enough for a real review diff, short enough not to swallow the context
 # window when the model asks for the whole working tree at once.
 MAX_DIFF_CHARS = 20000
 GIT_TIMEOUT = 30
 # A commit runs the repository's own hooks, and a hook that lints or tests takes minutes.
-# Killing it halfway leaves index.lock behind, which blocks every later commit.
 COMMIT_TIMEOUT = 300
 
 # quotePath: names with an accent come back as "na\303\257ve.txt", which no tool can open.
 # fsmonitor: it starts a background process that keeps our pipes open, or runs a program the
 # repository names, and reading the state of a folder must do neither.
-_FLAGS = ("--no-pager", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false")
+# showSignature: a signature is checked by the program the repository names.
+_FLAGS = (
+    *("--no-pager", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false"),
+    *("-c", "log.showSignature=false"),
+)
 
 
-def _run_git(args: list[str], cwd: Path, timeout: int = GIT_TIMEOUT) -> tuple[int, str, str]:
-    """Run one git command in `cwd`. Never raises; returns (rc, stdout, stderr)."""
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true"}
-    if args[0] != "commit":
-        # Git answers in the computer's language; these answers are read by code. A commit keeps
-        # the person's own settings, because their hooks run under them.
-        env["LC_ALL"] = "C"
+# Git's own file for work that was stopped halfway, in the order git itself looks.
+_HALF_DONE = (
+    ("rebase-merge", "git rebase"),
+    ("rebase-apply/applying", "git am"),
+    ("rebase-apply", "git rebase"),
+    ("MERGE_HEAD", "git merge"),
+    ("CHERRY_PICK_HEAD", "git cherry-pick"),
+    ("REVERT_HEAD", "git revert"),
+)
+_GOES_ON = ("git rebase", "git am")  # with --continue; a commit finishes the others
+# What a merge writes around the two versions of a line. Not the ======= between them, which is
+# also how a heading is underlined.
+_MARKS = re.compile(rb"^(?:<{7}|>{7})(?: |\r?$)", re.MULTILINE)
+
+
+def _run_git(args: list[str], cwd: Path) -> tuple[int, str, str]:
+    """Ask git something in `cwd`. Never raises; returns (rc, stdout, stderr)."""
+    program = processes.program("git")
+    if program is None:
+        return 127, "", "git is not installed"
     try:
         proc = subprocess.run(
-            ["git", *_FLAGS, *args],
+            [program, *_FLAGS, *args],
             cwd=str(cwd),
             capture_output=True,
             # Git writes UTF-8 everywhere; the default would be the Windows code page.
             encoding="utf-8",
             errors="replace",
-            # Nothing here can answer a question, and the terminal belongs to the chat.
+            # Nothing here can answer a question, and the terminal belongs to the chat: in a
+            # session of its own, an ssh that wants a passphrase can't ask there either.
             stdin=subprocess.DEVNULL,
-            timeout=timeout,
-            env=env,
-            **NO_WINDOW,
+            timeout=GIT_TIMEOUT,
+            # Git answers in the computer's language; these answers are read by code.
+            env={**processes.child_environment(), "LC_ALL": "C"},
+            **processes.own_group(),
         )
-    except FileNotFoundError:
-        return 127, "", "git is not installed"
     except subprocess.TimeoutExpired:
-        return 124, "", f"git {args[0]} timed out after {timeout}s"
+        return 124, "", f"git {args[0]} timed out after {GIT_TIMEOUT}s"
     except OSError as exc:
         return 1, "", str(exc)
     return proc.returncode, proc.stdout, proc.stderr
@@ -88,6 +112,13 @@ def _repo(ctx: ToolContext) -> tuple[str, str]:
     return (lines[1] if len(lines) > 1 else ""), ""
 
 
+def _is_there(path: str, root: Path) -> bool:
+    try:
+        return _resolve_contained(path, root).exists()
+    except (PathEscapeError, ValueError, OSError):  # outside, or longer than any name can be
+        return False
+
+
 def _pathspecs(args: dict, ctx: ToolContext) -> tuple[list[str], str]:
     """The `paths` argument as pathspecs, or an error.
 
@@ -98,6 +129,10 @@ def _pathspecs(args: dict, ctx: ToolContext) -> tuple[list[str], str]:
     if isinstance(raw, str):
         raw = [raw]
     root = Path(ctx.root).resolve()
+    if len(raw) == 1 and not _is_there(str(raw[0]), root):
+        # "a.py, b.py" in one piece, which is how small models write a list.
+        parts = [part.strip() for part in str(raw[0]).split(",")]
+        raw = parts if all(part and _is_there(part, root) for part in parts) else raw
     specs: list[str] = []
     for item in raw:
         try:
@@ -121,33 +156,44 @@ def _unknown_paths(specs: list[str], root: Path) -> list[str]:
     return missing
 
 
-def _entries(ctx: ToolContext, prefix: str) -> tuple[str, list[tuple[str, str]], int, str]:
-    """(branch header, [(two-letter state, path)], changes outside the workspace, error)."""
+def _from_here(path: str, prefix: str) -> str:
+    """A path from the top of the repository as one from the workspace: ../x is outside it."""
+    if prefix.startswith(path):
+        return "./"  # the workspace itself is new to the repository
+    return posixpath.relpath(f"/{path}", f"/{prefix}") + ("/" if path.endswith("/") else "")
+
+
+def _entries(ctx: ToolContext, prefix: str) -> tuple[str, list[tuple[str, str]], str]:
+    """(branch header, [(two-letter state, path)], error)."""
     rc, out, err = _run_git(["status", "--porcelain=v1", "--branch", "-z"], Path(ctx.root))
     if rc != 0:
-        return "", [], 0, f"ERROR: git status failed: {(err or out).strip()}"
+        return "", [], f"ERROR: git status failed: {(err or out).strip()}"
     # -z: names exactly as they are, no quoting. A rename is followed by its old name.
     fields = iter(out.split("\0"))
     header = ""
     entries: list[tuple[str, str]] = []
-    outside = 0
     for field in fields:
         if field.startswith("## "):
             header = field[3:]
-            continue
-        if len(field) < 4:
-            continue
-        state, path = field[:2], field[3:]
-        old = next(fields, "") if state[0] in "RC" else ""
-        if prefix and prefix.startswith(path):
-            path = "./"  # the workspace itself is new to the repository
-        elif not path.startswith(prefix):
-            outside += 1
-            continue
-        else:
-            path = path[len(prefix) :]
-        entries.append((state, f"{old.removeprefix(prefix)} -> {path}" if old else path))
-    return header, entries, outside, ""
+        elif len(field) >= 4:
+            state, path = field[:2], _from_here(field[3:], prefix)
+            old = _from_here(next(fields, ""), prefix) if state[0] in "RC" else ""
+            entries.append((state, f"{old} -> {path}" if old else path))
+    return header, entries, ""
+
+
+def _in_conflict(state: str) -> bool:
+    return "U" in state or state in ("AA", "DD")
+
+
+def _half_done(root: Path) -> str:
+    """What was stopped in the middle: "git merge", another of `_HALF_DONE`, or ""."""
+    asked = [arg for name, _ in _HALF_DONE for arg in ("--git-path", name)]
+    rc, out, _ = _run_git(["rev-parse", *asked], root)
+    places = out.splitlines() if rc == 0 else []
+    return next(
+        (kind for place, (_, kind) in zip(places, _HALF_DONE) if (root / place).exists()), ""
+    )
 
 
 def _branch(header: str, root: Path) -> str:
@@ -161,12 +207,14 @@ def _branch(header: str, root: Path) -> str:
 
 def t_git_status(args: dict, ctx: ToolContext) -> str:
     """Branch, tracking, and what is staged / modified / untracked."""
+    root = Path(ctx.root)
     prefix, problem = _repo(ctx)
     if problem:
         return problem
-    header, entries, outside, problem = _entries(ctx, prefix)
+    header, everything, problem = _entries(ctx, prefix)
     if problem:
         return problem
+    entries = [(state, path) for state, path in everything if not path.startswith("../")]
 
     staged: list[str] = []
     unstaged: list[str] = []
@@ -175,17 +223,26 @@ def t_git_status(args: dict, ctx: ToolContext) -> str:
     for state, path in entries:
         if state == "??":
             untracked.append(path)
-        elif "U" in state or state in ("AA", "DD"):
+        elif _in_conflict(state):
             conflicts.append(path)
         else:
             if state[0] != " ":
                 staged.append(f"{state[0]}  {path}")
             if state[1] != " ":
-                unstaged.append(f"{state[1]}  {path}")
+                # Git only keeps files, so a folder here is a submodule. Without a word about it
+                # "commit everything" found nothing to commit, again and again.
+                inner = "  (a repository of its own: commit inside it)"
+                unstaged.append(f"{state[1]}  {path}{inner if (root / path).is_dir() else ''}")
 
-    parts = [f"branch: {_branch(header, Path(ctx.root))}"]
+    parts = [f"branch: {_branch(header, root)}"]
     if prefix:
         parts.append(f"workspace: the {prefix} folder of a bigger repository")
+    if halfway := _half_done(root):
+        next_ = f"`{halfway} --continue` goes on"
+        if halfway not in _GOES_ON:
+            next_ = "git_commit finishes it"
+        first = "once no file is in conflict, " if conflicts else ""
+        parts.append(f"halfway through a {halfway}: {first}{next_}, `{halfway} --abort` undoes it")
 
     def section(title: str, rows: list[str]) -> None:
         if not rows:
@@ -201,14 +258,62 @@ def t_git_status(args: dict, ctx: ToolContext) -> str:
     section("untracked", untracked)
     if not entries:
         parts.append("\nworking tree clean")
-    if outside:
+    if outside := len(everything) - len(entries):
         noun = "change is" if outside == 1 else "changes are"
         parts.append(f"\n({outside} more {noun} in this repository, outside the workspace)")
     return _truncate_ends("\n".join(parts))
 
 
+# --relative: paths from the workspace, and nothing outside it. No colour: escape codes are noise a
+# model pays for by the token. No programs either: a folder that came as a zip has settings of its
+# own for git, and those can name one to run for every file that is compared. Nobody is asked here.
+_AS_IT_IS = ("--relative", "--no-color", "--no-ext-diff", "--no-textconv")
+
+
+def _whole_or_cut(diff: str, note: str = "") -> str:
+    """A diff, with what to do about one that is too long to show."""
+    if len(diff) > MAX_DIFF_CHARS:
+        note = (
+            f"(This diff is {len(diff):,} characters, too long to show whole. Use stat=true for "
+            "the list of files, then paths=[...] for a few at a time.)"
+            + (f"\n{note}" if note else "")
+        )
+    return _truncate_ends(diff.rstrip("\n"), MAX_DIFF_CHARS) + (f"\n\n{note}" if note else "")
+
+
+def _of_commit(named: str, specs: list[str], stat: bool, root: Path) -> str:
+    """What one commit changed, below what was written about it.
+
+    "What did I do in the last commit?" was answered from the files as they are now: nothing.
+    """
+    rc, found = 1, ""
+    if not named.startswith("-"):  # an option of git's, and "--output=x" writes a file
+        rc, found, _ = _run_git(["rev-parse", "--verify", "--quiet", f"{named}^{{commit}}"], root)
+    if rc != 0:
+        return (
+            f"ERROR: there is no commit {named} here. git_log lists them. HEAD is the newest, "
+            "HEAD~1 the one before it."
+        )
+    cmd = ["show", *_AS_IT_IS, "--date=short"]
+    # A merge changed what it brought in, which is how it differs from the side it was made on.
+    cmd += [
+        "-m",
+        "--first-parent",
+        "--format=%h  %ad  %an%n%n%B%x00",
+        *(["--stat"] if stat else []),
+    ]
+    rc, out, err = _run_git([*cmd, found.strip(), "--", *(specs or ["."])], root)
+    if rc != 0:
+        return f"ERROR: git show failed: {(err or out).strip()}"
+    about, _, changes = out.partition("\0")
+    if not changes.strip():
+        where = ", ".join(s.removeprefix("./") for s in specs if s != ".") or "this folder"
+        return f"(commit {named} changed nothing in {where})"
+    return f"{about.strip()}\n\n" + _whole_or_cut(changes.lstrip("\n"))
+
+
 def t_git_diff(args: dict, ctx: ToolContext) -> str:
-    """The actual changes — unstaged by default, staged with staged=true."""
+    """The actual changes — unstaged by default, staged with staged=true, or one commit's."""
     root = Path(ctx.root)
     _prefix, problem = _repo(ctx)
     if problem:
@@ -216,12 +321,11 @@ def t_git_diff(args: dict, ctx: ToolContext) -> str:
     specs, problem = _pathspecs(args, ctx)
     if problem:
         return problem
+    if commit := str(args.get("commit") or "").strip():
+        return _of_commit(commit, specs, bool(args.get("stat")), root)
 
     staged = bool(args.get("staged", False))
-    # --relative: paths from the workspace, and nothing outside it.
-    # No colour: this is going to a model, and escape codes are noise it pays
-    # for by the token.
-    cmd = ["diff", "--relative", "--no-color", "--no-ext-diff"]
+    cmd = ["diff", *_AS_IT_IS]
     if staged:
         cmd.append("--cached")
     if args.get("stat"):
@@ -252,13 +356,7 @@ def t_git_diff(args: dict, ctx: ToolContext) -> str:
             )
         where = "staged" if staged else "unstaged"
         return f"(no {where} changes)" + (f"\n{note}" if note else "")
-    if len(out) > MAX_DIFF_CHARS:
-        note = (
-            f"(This diff is {len(out):,} characters, too long to show whole. Use stat=true for "
-            "the list of files, then paths=[...] for a few at a time.)"
-            + (f"\n{note}" if note else "")
-        )
-    return _truncate_ends(out.rstrip("\n"), MAX_DIFF_CHARS) + (f"\n\n{note}" if note else "")
+    return _whole_or_cut(out, note)
 
 
 def t_git_log(args: dict, ctx: ToolContext) -> str:
@@ -287,102 +385,195 @@ def t_git_log(args: dict, ctx: ToolContext) -> str:
     return _truncate_ends(out.strip())
 
 
+_NOTHING_STAGED = (
+    "ERROR: nothing staged to commit. Stage specific files with paths=[...] (new files need "
+    "this), or pass all=true to include every tracked change."
+)
+
+
 def _file_list(names: list[str], limit: int = 10) -> str:
     more = len(names) - limit
     return ", ".join(names[:limit]) + (f" and {more} more" if more > 0 else "")
 
 
-def t_git_commit(args: dict, ctx: ToolContext) -> str:
-    """Commit staged changes, or `paths`, or everything already tracked."""
+def _has_marks(path: Path) -> bool:
+    try:
+        return bool(_MARKS.search(path.read_bytes()))
+    except OSError:
+        return False  # deleted on one side
+
+
+def _to_commit(args: dict, ctx: ToolContext) -> tuple[dict[str, str], str]:
+    """({path: "", "new" or "deleted"} of what a git_commit would record, why it can't be made)."""
     root = Path(ctx.root)
     prefix, problem = _repo(ctx)
     if problem:
-        return problem
-
-    message = str(args.get("message") or "").strip()
-    if not message:
-        return "ERROR: missing argument 'message'"
+        return {}, problem
     specs, problem = _pathspecs(args, ctx)
     if problem:
-        return problem
+        return {}, problem
+    _header, entries, problem = _entries(ctx, prefix)
+    if problem:
+        return {}, problem
 
+    everything = bool(args.get("all"))
+    here = [(state, path) for state, path in entries if not path.startswith("../")]
+    tracked = {path for state, path in here if state != "??"}
+    new = [path for state, path in here if state == "??"]
+    chosen: dict[str, str] = {}
+    for state, path in entries:
+        # `all` is every change below the workspace; what is staged goes along from anywhere.
+        last = state[1] if everything and path in tracked and state[1] != " " else state[0]
+        if last not in " ?":
+            chosen[path] = "deleted" if last == "D" else "new" if state[0] == "A" else ""
+    added: set[str] = set()
     if specs:
-        rc, out, err = _run_git(["add", "--", *specs], root)
+        rc, out, err = _run_git(["add", "--dry-run", "--", *specs], root)
         if rc != 0:
-            return f"ERROR: git add failed: {(err or out).strip()}".replace("'./", "'")
-    if args.get("all"):
-        # -u, not -A: stage changes to files git already tracks. Sweeping up
-        # every untracked file is how build output and stray scratch files end
-        # up in history, and the model cannot see what is in .gitignore's blind
-        # spots as well as the user can.
-        rc, out, err = _run_git(["add", "-u", "--", "."], root)
-        if rc != 0:
-            return f"ERROR: git add -u failed: {(err or out).strip()}"
+            return {}, _refused("add", (err or out).strip(), root)
+        for line in out.splitlines():
+            verb, _, name = line.partition(" ")
+            path = _from_here(name[1:-1], prefix)
+            added.add(path)
+            if verb == "remove":
+                chosen[path] = "deleted"
+            chosen.setdefault(path, "" if path in tracked else "new")
 
-    rc, staged_out, _ = _run_git(["diff", "--cached", "--name-only", "-z"], root)
-    files = [posixpath.relpath(name, prefix or ".") for name in staged_out.split("\0") if name]
-    if rc == 0 and not files:
-        return (
-            "ERROR: nothing staged to commit. Stage specific files with "
-            "paths=[...] (new files need this), or pass all=true to include every "
-            "tracked change."
+    conflicts = [path for state, path in here if _in_conflict(state)]
+    if marked := [path for path in conflicts if _has_marks(root / path)]:
+        # Git takes a file that is added for solved, so both versions and the marks between them
+        # went into the commit, and the merge was over.
+        return {}, (
+            "ERROR: the marks of a conflict (<<<<<<< and >>>>>>>) are still in "
+            f"{_file_list(marked)}. Nothing was committed. Decide what stays, take the marks out, "
+            "then commit."
         )
+    if unsolved := [path for path in conflicts if not everything and path not in added]:
+        return {}, (
+            f"ERROR: still in conflict: {_file_list(unsolved)}. Nothing was committed. When what "
+            "is inside is right, name them in paths=[...] and commit again."
+        )
+    if chosen or _half_done(root) == "git merge":  # can come to nothing new, and still counts
+        return chosen, ""
+    if everything and new:
+        return {}, (
+            "ERROR: nothing to commit but new files, and those are only taken when they are named "
+            f"in paths=[...]: {_file_list(new)}"
+        )
+    if specs:
+        names = _file_list([spec.removeprefix("./") for spec in specs])
+        return {}, f"ERROR: nothing to commit, no change since the last commit in: {names}"
+    return {}, _NOTHING_STAGED if here else "ERROR: nothing to commit, no file has changed."
 
-    rc, out, err = _run_git(["commit", "-m", message], root, timeout=COMMIT_TIMEOUT)
-    if rc != 0:
-        detail = "\n".join(part.strip() for part in (err, out) if part.strip())
-        return f"ERROR: git commit failed: {detail}"
+
+def commit_problem(args: dict, ctx: ToolContext) -> str:
+    """What a git_commit would come back with whatever the person answers, or ""."""
+    if not str(args.get("message") or "").strip():
+        return "ERROR: missing argument 'message'"
+    return _to_commit(args, ctx)[1]
+
+
+def commit_preview(args: dict, root: Path) -> str:
+    """The files a git_commit would record, for the person who is asked. "" when it can't tell."""
+    chosen, _problem = _to_commit(args, ToolContext(root=root))
+    rows = [f"  {path}{f' ({what})' if what else ''}" for path, what in sorted(chosen.items())]
+    if not rows:
+        return ""
+    more = [f"  … {len(rows) - 20} more"] if len(rows) > 20 else []
+    return "\n".join([f"{len(rows)} file{'' if len(rows) == 1 else 's'}:", *rows[:20], *more])
+
+
+def _refused(what: str, said: str, root: Path, rc: int = 0) -> str:
+    """The answer when git said no, with a way on for what everybody runs into."""
+    lock = root / _run_git(["rev-parse", "--git-path", "index.lock"], root)[1].strip()
+    if lock.is_file():
+        return (
+            "ERROR: another git is busy in this repository, or one was stopped halfway and left its "
+            f"lock behind ({fmt_ago(lock.stat().st_mtime)}). Nothing was committed. If no other git "
+            f"is running, delete {lock} and try again."
+        )
+    if what == "commit":
+        if _run_git(["var", "GIT_COMMITTER_IDENT"], root)[0] != 0:
+            return (
+                "ERROR: git doesn't know whose name goes on a commit, so nothing was committed. Ask "
+                "the user which name and email address to use, then run `git config --global "
+                "user.name NAME` and `git config --global user.email ADDRESS`, and commit again."
+            )
+        if rc == 1:
+            # Git's own failures end with 128. What is printed is the hook's, and with nothing
+            # around it nobody knew who was talking, or that there was no commit.
+            return (
+                "ERROR: a check before the commit (a git hook) said no, so nothing was committed."
+                f"\n{said or '(it gave no reason)'}"
+            )
+    return f"ERROR: git {what} failed: {said}".replace("'./", "'")
+
+
+def _commit(message: str, ctx: ToolContext) -> str:
+    """Run `git commit`. "" once it is made, or why it wasn't."""
+    root = Path(ctx.root)
+    head = ["rev-parse", "--verify", "--quiet", "HEAD"]
+    before = _run_git(head, root)
+    rc, ended = 0, ""
+    try:
+        # Its hooks can take minutes, start programs and ask questions at the terminal, so it runs
+        # like any command: with an empty input, and Stop ends all of it.
+        proc = processes.Command(
+            [processes.program("git") or "git", *_FLAGS, "commit", "-m", message], cwd=root
+        ).wait(COMMIT_TIMEOUT, stop_requested(ctx))
+        rc, out, err = proc.returncode, proc.stdout, proc.stderr
+    except processes.Stopped as exc:
+        ended, out, err = "stopped by the user", exc.stdout, exc.stderr
+    except subprocess.TimeoutExpired as exc:
+        ended, out, err = processes.timed_out(COMMIT_TIMEOUT), str(exc.output), str(exc.stderr)
+    except OSError as exc:
+        rc, out, err = -1, "", str(exc)
+    if rc == 0 and not ended or _run_git(head, root) != before:
+        return ""  # also when only the hook that runs after a commit was ended
+    said = _truncate_ends("\n".join(part.strip() for part in (err, out) if part.strip()))
+    if ended:
+        return f"ERROR: {ended}, so nothing was committed." + (f"\n{said}" if said else "")
+    return _refused("commit", said, root, rc)
+
+
+def t_git_commit(args: dict, ctx: ToolContext) -> str:
+    """Commit staged changes, or `paths`, or everything already tracked."""
+    root = Path(ctx.root)
+    if problem := commit_problem(args, ctx):
+        return problem
+    message = str(args["message"]).strip()
+
+    # -u, not -A: stage changes to files git already tracks. Sweeping up every untracked file is
+    # how build output and stray scratch files end up in history, and the model cannot see what is
+    # in .gitignore's blind spots as well as the user can.
+    specs, _ = _pathspecs(args, ctx)
+    for asked, which in ((specs, ["--", *specs]), (args.get("all"), ["-u", "--", "."])):
+        rc, out, err = _run_git(["add", *which], root) if asked else (0, "", "")
+        if rc != 0:
+            return _refused("add", (err or out).strip(), root)
+
+    prefix, _ = _repo(ctx)
+    rc, staged_out, _ = _run_git(["diff", "--cached", "--name-only", "-z"], root)
+    files = [_from_here(name, prefix) for name in staged_out.split("\0") if name]
+    halfway = _half_done(root)
+    if rc == 0 and not files and halfway != "git merge":
+        return _NOTHING_STAGED  # all that changed is inside a submodule
+
+    if problem := _commit(message, ctx):
+        return problem
 
     _rc, sha, _ = _run_git(["rev-parse", "--short", "HEAD"], root)
     noun = "file" if len(files) == 1 else "files"
-    done = (
-        f"OK: committed {sha.strip() or 'HEAD'}  ({len(files)} {noun}: {_file_list(files)})\n"
-        f"{message.splitlines()[0]}"
-    )
+    what = f"  ({len(files)} {noun}: {_file_list(files)})" if files else ""
+    done = f"OK: committed {sha.strip() or 'HEAD'}{what}\n{message.splitlines()[0]}"
+    if halfway in _GOES_ON:
+        return f"{done}\nNote: the {halfway} is still halfway. `{halfway} --continue` goes on."
     if _run_git(["symbolic-ref", "--quiet", "HEAD"], root)[0] != 0:
         done += (
             "\nNote: HEAD is detached, so this commit is on no branch and git will drop it in "
             "time. Tell the user; `git switch -c <name>` keeps it."
         )
     return done
-
-
-def commit_preview(args: dict, root: Path) -> str:
-    """The files a git_commit would record, for the approval prompt. "" when it can't tell."""
-    ctx = ToolContext(root=root)
-    prefix, problem = _repo(ctx)
-    if problem:
-        return ""
-    specs, problem = _pathspecs(args, ctx)
-    if problem:
-        return ""
-    _header, entries, _outside, problem = _entries(ctx, prefix)
-    if problem:
-        return ""
-    chosen = {path: state[0] for state, path in entries if state[0] not in " ?"}
-    if args.get("all"):
-        chosen.update({path: state[1] for state, path in entries if state[1] not in " ?"})
-    if specs:
-        rc, out, _ = _run_git(["add", "--dry-run", "--", *specs], root)
-        for line in out.splitlines() if rc == 0 else []:
-            verb, _, name = line.partition(" ")
-            path = name.strip("'")
-            if path.startswith(prefix):
-                chosen.setdefault(path[len(prefix) :], "D" if verb == "remove" else "M")
-        known = dict((path, state) for state, path in entries)
-        for path in chosen:
-            if known.get(path) == "??":
-                chosen[path] = "A"
-    if not chosen:
-        return ""
-    rows = [f"  {state}  {path}" for path, state in sorted(chosen.items())]
-    more = len(rows) - 20
-    noun = "file" if len(rows) == 1 else "files"
-    return (
-        f"  {len(rows)} {noun}\n"
-        + "\n".join(rows[:20])
-        + (f"\n  … {more} more" if more > 0 else "")
-    )
 
 
 GIT_TOOLS = {
@@ -410,13 +601,15 @@ GIT_TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "git_diff",
             "description": (
-                "The changes, line by line: what is not staged yet, or staged=true for "
-                "what a commit would take. stat=true shows only how much per file."
+                "The changes, line by line: what is not staged yet, staged=true for what a "
+                "commit would take, or commit=HEAD for what the newest commit did (HEAD~1 the "
+                "one before). stat=true shows only how much per file."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "staged": {"type": "boolean"},
+                    "commit": {"type": "string"},
                     "stat": {"type": "boolean"},
                     "paths": {"type": "array", "items": {"type": "string"}},
                 },

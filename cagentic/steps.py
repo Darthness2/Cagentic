@@ -29,7 +29,7 @@ _SHOWN_ELSEWHERE = frozenset(
 )
 # These answer with something to read. The rest is code or a list, and keeps its columns.
 _PROSE = re.compile(
-    r"web_|agent_|chat_|note_|browser_read|skill$|mcp_|memory$|"
+    r"web_|agent_|chat_|note_|browser_read|skill$|mcp_|memory$|gh_get_issue|"
     r"personal_|task_|inbox_|reminder_|goal_|calendar_|routine_|team|coordinator_"
 )
 
@@ -62,6 +62,10 @@ _ROWS = {
     "calendar_event_list": ("event",),
     "task_list": ("task",),
     "inbox_list": ("item",),
+    "gh_list_repos": ("repository", "repositories"),
+    "gh_list_issues": ("issue",),
+    "gh_list_pulls": ("pull request",),
+    "gh_search_code": ("match", "matches"),
 }
 
 # An answer that only says again what the step is called.
@@ -91,13 +95,15 @@ _NOT_RUN: tuple[tuple[str, str], ...] = (
 # What the model reads of a call that Stop came before.
 STOPPED = "not finished, because the reply was stopped."
 
-_SPEAKS = ("mcp_", "calendar_connection_", "email_connection_")
+_SPEAKS = ("mcp_", "calendar_connection_", "email_connection_", "gh_", "github_")
 # Stands between a helper's answer and what it did, in the result of `agent_call`. The second one
 # is how chats from before Dec 26 2026 have it.
 HELPER_DID = "[What the helper did]"
 _HELPER_DID = re.compile(rf"\n+(?:{re.escape(HELPER_DID)}|\[what it did\])\n")
 
 _WRONG_WAY = "The model used this tool the wrong way"
+# Said to the model by every kind of tool, also by those that speak for themselves.
+_MISCALLED = re.compile(r"missing argument|unsupported method|body has to be an object", re.I)
 _UNREACHED = "The page couldn\u2019t be reached"
 
 # Why a step failed, by the beginning of the tool's own message. The first match counts, and
@@ -194,6 +200,7 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
         # A connected tool speaks for itself: its "invalid token" isn't the model's mistake. What is
         # wrong with a calendar or a mailbox is said to the person in the first place.
         known = "" if tool.startswith(_SPEAKS) else _reason(_FAILED, error)
+        known = _WRONG_WAY if _MISCALLED.match(error) else known
         outcome = known or _sentence(error) or "It didn\u2019t work"
         name = "ok" if tool in SHELL_TOOLS and error.startswith("timed out") else "bad"
     else:
@@ -349,10 +356,14 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
             shown["note"] = "Nothing limited what this command could reach."
     elif first.startswith("ERROR"):
         text = RAISED.sub("", first[6:].strip()) + ("\n" + rest if rest else "")
-        if _sentence(text, 10_000) == outcome:
-            return None
         if _HAS_IDS.match(tool):
-            text = _ID.sub("", text)
+            text = _FOR_THE_MODEL.sub("", _ID.sub("", text)).rstrip("\n")
+        # What a mailbox or a connected tool says after its first sentence is meant for the person.
+        all_said = _sentence(text, 10_000)
+        if tool.startswith(_SPEAKS) and len(" ".join(text.split()).rstrip(".")) > len(all_said):
+            all_said = text
+        if all_said == outcome:
+            return None
         shown["error"] = shown["prose"] = True
     elif tool in EDIT_TOOLS:
         shown["wrote"], shown["diff"] = True, _change(tool, args)
@@ -364,11 +375,11 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
         )
         text = rest if said_already else result
         if _HAS_IDS.match(tool):
-            text = _FOR_THE_MODEL.sub("", _ID.sub("", text)).strip("\n")
-        if first.startswith("(no ") and "\n" not in text or text.strip() == "(empty)":
-            text = ""
-        if tool == "note_get":
+            text = _FOR_THE_MODEL.sub("", _ID.sub("", text))
+        elif tool == "note_get":
             text = re.sub(r"^--- .+ ---\n", "", text)  # the file it is kept in
+        if first.startswith("(no ") and "\n" not in text.strip() or text.strip() == "(empty)":
+            text = ""
         text = textwrap.dedent(text)
         if tool == "checklist":
             text = "\n".join(f"{mark} {item}" for mark, item in _checklist(args))

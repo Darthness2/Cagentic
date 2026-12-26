@@ -41,6 +41,8 @@ _log = logging.getLogger(__name__)
 KINDS = {"ical", "caldav"}
 DIRECTIONS = {"pull", "push", "both"}
 EVERY = 900  # seconds from one update to the next
+CHANGED = "If you changed it there, type the new one in Settings > Tools."
+LATER = 6 * 3600  # until a password that was refused is tried again: some lock the account
 _NS = "os_integrations"
 _LOCKS: dict[str, threading.Lock] = {}
 _MOST = 30_000_000  # bytes of a feed
@@ -155,6 +157,7 @@ def _public(connection: dict) -> dict:
         "sync_interval": int(connection.get("sync_interval") or EVERY),
         "last_synced_at": read,
         "last_error": problem,
+        "refused": bool(connection.get("refused")),
         "created_at": connection.get("created_at"),
         "updated_at": connection.get("updated_at"),
     }
@@ -257,9 +260,18 @@ def connect(
     if not result["ok"]:
         delete_connection(str(made["id"]), remove_imported_events=True)
         raise Problem(str(result["error"]))
-    if not str(name or "").strip() and result["called"]:
-        update_connection(str(made["id"]), name=result["called"])
+    if not str(name or "").strip():
+        host = f".{made['endpoint']}"
+        known = [called for ends, called in _CALLED.items() if host.endswith(ends)]
+        for called in [result["called"], *known]:
+            if called:
+                update_connection(str(made["id"]), name=called)
+                break
     return {**result, "connection": _public(_match(str(made["id"])) or {})}
+
+
+# An account has many calendars, so none of their names is its own.
+_CALLED = {".icloud.com": "iCloud", ".fastmail.com": "Fastmail", ".yahoo.com": "Yahoo"}
 
 
 def _with_new_password(known: dict, password: str, session: Any, insecure: bool) -> dict:
@@ -271,6 +283,16 @@ def _with_new_password(known: dict, password: str, session: Any, insecure: bool)
         _note(cid, password=known.get("password"))
         raise Problem(str(result["error"]))
     return result
+
+
+def new_password(connection_id: str, password: str, *, insecure: bool = False) -> dict:
+    """Go on with a calendar whose password has changed."""
+    known = _match(connection_id)
+    if known is None:
+        raise Problem("There is no such calendar any more.")
+    if not clean(password):
+        raise Problem("Type the new password first.")
+    return _with_new_password(known, clean(password), None, insecure)
 
 
 def clean(typed: Any) -> str:
@@ -672,7 +694,10 @@ def _sync_connection(connection: dict, session: Any) -> dict:
         if isinstance(exc, Stopped):
             stored = _note(cid, status=connection.get("status"))
         else:
-            stored = _note(cid, status="error", problem=problem)
+            refused = isinstance(exc, caldav.Refused) and exc.status == 401
+            if refused and connection.get("last_synced_at"):
+                problem += f" {CHANGED}"
+            stored = _note(cid, status="error", problem=problem, refused=refused)
         return {
             "ok": False,
             "error": problem,
@@ -682,9 +707,8 @@ def _sync_connection(connection: dict, session: Any) -> dict:
             "removed": gone,
             "pushed": 0,
         }
-    stored = _note(
-        cid, status="synced", last_synced_at=time.time(), problem="", note=got.note, **got.remember
-    )
+    done = {"status": "synced", "last_synced_at": time.time(), "problem": "", "refused": False}
+    stored = _note(cid, **done, note=got.note, **got.remember)
     if stored is None:  # disconnected meanwhile
         personal_os.forget_events(source)
     return {
@@ -810,9 +834,14 @@ def due_connections(now: float | None = None) -> list[dict]:
     for raw in storage.list_values(_NS):
         if not isinstance(raw, dict) or not raw.get("auto_sync", True):
             continue
-        last = float(raw.get("last_attempt_at") or 0)
+        last, every = (
+            float(raw.get("last_attempt_at") or 0),
+            _whole_seconds(raw.get("sync_interval")),
+        )
+        if raw.get("refused"):
+            every = max(every, LATER)
         # A clock that was wrong and is right again: "last" lies ahead, and nothing was ever due.
-        if now - last >= _whole_seconds(raw.get("sync_interval")) or last > now:
+        if now - last >= every or last > now:
             due.append(raw)
     return due
 

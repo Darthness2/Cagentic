@@ -2387,6 +2387,7 @@ function stepButton(row,line){
 }
 // Built when it is opened: a long chat has hundreds of these, and most stay closed.
 function openStep(row,open){
+  if(!row._view) return;   // nothing came of it; a search in the page opens it all the same
   const line=row.querySelector('.tool-line'), view=row.querySelector('.tool-view')||(open?row.appendChild(row._view()):null);
   line.setAttribute('aria-expanded',open?'true':'false'); if(view) view.hidden=!open;
 }
@@ -6676,22 +6677,23 @@ function stRenderToolGroups(){
 }
 // What a tool still needs before it can do anything, under its own switch. Browser, GitHub and MCP
 // could be switched on and said "Saved", and nothing told the person that this wasn't all.
-const ST_NEEDS={browser:stNeedsChrome,github:stNeedsGithub,mcp:stNeedsServers};
+const ST_NEEDS={browser:stNeedsChrome,github:stNeedsGithub,mcp:stNeedsServers,life:stNeedsAccounts};
 function stFillNeeds(){
   const s=state.settings||{}, has=s.connections||{};
   (s.tool_groups||[]).forEach(g=>{
     const box=ST_NEEDS[g.name]&&document.getElementById('needs-'+g.name); if(!box) return;
     // Redrawn only when something about it changed: a half-typed token would go, and the focus.
-    const now=JSON.stringify([g.enabled,has[g.name]]);
+    const now=JSON.stringify([g.enabled,has[g.name],g.name==='life'&&[_stJoin,_stAccountAt]]);
     if(box.dataset.now===now) return;
     const was=box.contains(document.activeElement)?document.activeElement:null, of=was&&was.dataset.name&&'[data-name="'+CSS.escape(was.dataset.name)+'"]';
-    const same=was&&(was.id?'#'+was.id:'[data-do="'+was.dataset.do+'"]'+(of||'')), typed=box.querySelector('textarea');
+    const same=was&&(was.id?'#'+was.id:'[data-do="'+was.dataset.do+'"]'+(of||'')), typed=[...box.querySelectorAll('[data-keep]')].map(f=>[f.id,f.value]);
     box.dataset.now=now;
     const html=g.enabled&&has[g.name]?ST_NEEDS[g.name](has[g.name]):'';
     box.innerHTML=html; box.hidden=!html;
     // One server's news mustn't cost what is being pasted for the next.
-    if(typed&&box.querySelector('textarea')) box.querySelector('textarea').value=typed.value;
-    if(was) (box.querySelector(same)||of&&box.querySelector(of)||document.getElementById('tg-'+g.name)).focus({preventScroll:true});
+    typed.forEach(([id,text])=>{ const field=document.getElementById(id); if(field) field.value=text; });
+    // On the switch of the whole group, the next press of Space would turn it off.
+    if(was) (box.querySelector(same)||of&&box.querySelector(of)||box.querySelector('button')||document.getElementById('tg-'+g.name)).focus({preventScroll:true});
   });
   stWatchChrome();
 }
@@ -6727,7 +6729,7 @@ function stNeedsServers(has){
     '<button class="icon-btn" type="button" data-do="server-remove"'+of(s)+' aria-label="Remove '+esc(s.name)+'" title="Remove"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>';
   return (all.length?'<div class="st-servers">'+all.map(row).join('')+'</div>':'<p class="st-needs-line"><span class="st-dot" aria-hidden="true"></span>None is set up yet.</p>')+
     (has.problem?'<small class="st-provider-note st-problem" role="status">'+esc(has.problem)+'</small>':'')+
-    '<div class="st-inline"><textarea id="setServer" class="st-textarea mono" rows="4" spellcheck="false" autocomplete="off" aria-label="Block or address of a server" placeholder="'+esc('{"mcpServers": {"notion": {"command": "npx", \u2026}}}')+'"></textarea>'+stDo('server-add','Add')+'</div>'+
+    '<div class="st-inline"><textarea id="setServer" data-keep class="st-textarea mono" rows="4" spellcheck="false" autocomplete="off" aria-label="Block or address of a server" placeholder="'+esc('{"mcpServers": {"notion": {"command": "npx", \u2026}}}')+'"></textarea>'+stDo('server-add','Add')+'</div>'+
     '<small class="st-provider-note">Paste the block that the server\u2019s own page shows, with your key in it. It often begins with \u201cmcpServers\u201d. A server is a program that runs on this computer, so only add one you trust. <a href="https://github.com/Darthness2/Cagentic#configuring-mcp-servers" target="_blank" rel="noopener noreferrer">How to add one</a></small>';
 }
 let _stServerAt=false;
@@ -6742,6 +6744,63 @@ async function stServer(change){
   }
   $('#needs-mcp').dataset.now='';  // a switch that changed nothing goes back
   stRenderToolGroups();
+}
+// The person's own calendars and mailboxes. A password typed into a chat stays in that chat, and a
+// model in the cloud reads it. Typed here it goes to the service it is for, and nowhere else.
+const ST_JOIN={
+  calendar:{add:'Add a calendar',fields:[['address','Address','https://\u2026'],['username','User name','Only for iCloud, Fastmail and the like'],['password','Password','']],
+    help:'<ul class="st-steps st-provider-note"><li>Google: open <a href="https://calendar.google.com/calendar/r/settings" target="_blank" rel="noopener noreferrer">your calendar\u2019s settings</a>, choose the calendar on the left, and copy \u201cSecret address in iCal format\u201d.</li>'+
+      '<li>Outlook: in the browser, under Settings, Calendar, Shared calendars, publish the calendar and copy the ICS link.</li>'+
+      '<li>iCloud: <code>caldav.icloud.com</code>, with your Apple account and an <a href="https://account.apple.com" target="_blank" rel="noopener noreferrer">app-specific password</a>.</li></ul>'},
+  mailbox:{add:'Add a mailbox',fields:[['address','E-mail','you@example.com'],['password','Password',''],['host','Mail server','Only if it isn\u2019t found']],
+    help:'<small class="st-provider-note">Gmail, iCloud and Yahoo want an app password, which you create in your account there (<a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener noreferrer">the page for Gmail</a>). Outlook.com and Hotmail can\u2019t be connected. Cagentic reads who wrote, when and about what, and changes nothing in the mailbox.</small>'},
+};
+let _stJoin={kind:'',error:'',busy:false}, _stAccountAt='';
+function stNeedsAccounts(has){
+  const all=has.all||[], of=a=>' data-name="'+esc(a.id)+'" data-kind="'+a.kind+'"', join=ST_JOIN[_stJoin.kind];
+  const secret=id=>'<input id="'+id+'" data-keep class="st-input" type="password" autocomplete="off" spellcheck="false"';
+  const row=a=>'<div class="st-mem-row"><div class="st-mem-text"><span>'+esc(a.name)+'</span><small'+(a.failed&&_stAccountAt!==a.id?' class="pending"':'')+' role="status">'+(_stAccountAt===a.id?'Reading\u2026':esc(a.said))+'</small>'+
+    (a.refused?'<div class="st-inline">'+secret('newPassword-'+esc(a.id))+of(a)+' aria-label="New password for '+esc(a.name)+'" placeholder="New password" /><button class="st-btn" type="button" data-do="account-password"'+of(a)+'><span>Save</span></button></div>':'')+
+    '</div><div class="st-mem-acts"><button class="st-btn" type="button" data-do="account-read"'+of(a)+'><span>Read now</span></button>'+
+    '<button class="icon-btn" type="button" data-do="account-remove"'+of(a)+' aria-label="Disconnect '+esc(a.name)+'" title="Disconnect"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>';
+  const field=([key,label,hint])=>'<label class="st-mini-label" for="join-'+key+'">'+label+'</label>'+
+    (key==='password'?secret('join-password'):'<input id="join-'+key+'" data-keep class="st-input" type="text" autocomplete="off" spellcheck="false"')+' placeholder="'+esc(hint)+'" />';
+  return (all.length?'<div class="st-servers">'+all.map(row).join('')+'</div>':'<p class="st-needs-line"><span class="st-dot" aria-hidden="true"></span>Your own calendar and mail aren\u2019t connected yet.</p>')+
+    (join?'<div class="st-provider-body st-join" role="group" aria-label="'+join.add+'">'+join.fields.map(field).join('')+
+        '<small class="st-provider-note st-problem" role="alert">'+esc(_stJoin.error)+'</small>'+
+        '<div class="st-btns st-provider-note">'+stDo('account-add',_stJoin.busy?'Connecting\u2026':'Connect')+stDo('account-cancel','Cancel','quiet')+'</div>'+join.help+'</div>'
+      :'<div class="st-btns">'+Object.keys(ST_JOIN).map(kind=>'<button class="st-btn" type="button" data-do="account-open" data-name="'+kind+'"><span>'+ST_JOIN[kind].add+'</span></button>').join('')+'</div>');
+}
+function stJoin(kind){
+  const was=_stJoin, here=$('#needs-life').contains(document.activeElement); _stJoin={kind,error:'',busy:false};
+  if(was.busy) api('/api/accounts',{do:'stop'}).catch(()=>{});
+  // What was typed for the other one goes, the password first of all.
+  document.querySelectorAll('.st-join [data-keep]').forEach(field=>{ field.value=''; });
+  stFillNeeds();
+  const at=kind?$('#join-address'):$('[data-do="account-open"][data-name="'+was.kind+'"]');
+  if(at&&here) at.focus();  // it can end while somebody is writing a message
+}
+async function stJoinNow(){
+  if(_stJoin.busy) return;
+  const change={do:'add',kind:_stJoin.kind};
+  ST_JOIN[_stJoin.kind].fields.forEach(([key])=>{ change[key]=$('#join-'+key).value; });
+  if(!change.address.trim()){ $('#join-address').focus(); stStatus(change.kind==='mailbox'?'Type the e-mail address first.':'Paste the address first.',true); return; }
+  const mine=_stJoin={..._stJoin,error:'',busy:true}, since=mm.changes;
+  stStatus(''); stFillNeeds();
+  try{
+    adoptSettings(await api('/api/accounts',change),since);
+    if(_stJoin===mine){ mine.busy=false; stJoin(''); stStatus('Connected'); }
+  }catch(e){ if(_stJoin===mine) _stJoin={...mine,error:e.message||'That didn\u2019t work. Try again.',busy:false}; }
+  stRenderToolGroups();
+}
+async function stAccount(change){
+  if(_stAccountAt) return;
+  _stAccountAt=change.id; stStatus('');
+  if(change.do!=='remove') stFillNeeds();  // the question before it gives the focus back to its button first
+  const since=mm.changes;
+  try{ adoptSettings(await api('/api/accounts',change),since); stStatus(change.do==='read'?'':change.do==='remove'?'Disconnected':'Saved'); }
+  catch(e){ stStatus(e.message||'That didn\u2019t work. Try again.',true); }
+  _stAccountAt=''; stRenderToolGroups();
 }
 // Chrome comes and goes while this page is open, and a server takes a while to start. The page says
 // so by itself.
@@ -6780,12 +6839,28 @@ $('#stPane-tools').addEventListener('click',e=>{
     stServer({do:'add',text:box.value});
   }
   else if(what==='server-remove') showConfirm('Its settings are deleted, and the key in them too.',()=>stServer({do:'remove',name:btn.dataset.name}),{title:'Remove \u201c'+btn.dataset.name+'\u201d?',ok:'Remove server'});
+  else if(what==='account-open') stJoin(btn.dataset.name);
+  else if(what==='account-cancel') stJoin('');
+  else if(what==='account-add') stJoinNow();
+  else if(what==='account-read') stAccount({do:'read',kind:btn.dataset.kind,id:btn.dataset.name});
+  else if(what==='account-password'){
+    const box=$('#newPassword-'+btn.dataset.name);
+    if(!box.value.trim()){ box.focus(); stStatus('Type the new password first.',true); return; }
+    stAccount({do:'password',kind:btn.dataset.kind,id:btn.dataset.name,password:box.value});
+  }
+  else if(what==='account-remove'){
+    const mail=btn.dataset.kind==='mailbox', name=btn.closest('.st-mem-row').querySelector('span').textContent;
+    showConfirm(mail?'Its mails leave the inbox in Cagentic. The mailbox itself stays as it is.':'Its events leave Cagentic. The calendar itself stays as it is.',
+      ()=>stAccount({do:'remove',kind:btn.dataset.kind,id:btn.dataset.name}),{title:'Disconnect \u201c'+name+'\u201d?',ok:'Disconnect'});
+  }
 });
 $('#stPane-tools').addEventListener('change',e=>{
   if(e.target.dataset.do==='server-switch') stServer({do:'switch',name:e.target.dataset.name,on:e.target.checked});
 });
 $('#stPane-tools').addEventListener('keydown',e=>{
-  if(e.key==='Enter'&&e.target.id==='setGithubToken'){ e.preventDefault(); $('[data-do="github-save"]').click(); }
+  if(e.key!=='Enter'||e.target.tagName!=='INPUT') return;
+  const go=e.target.id==='setGithubToken'?$('[data-do="github-save"]'):e.target.closest('.st-join')?$('[data-do="account-add"]'):/^newPassword-/.test(e.target.id)?e.target.nextElementSibling:null;
+  if(go){ e.preventDefault(); go.click(); }
 });
 function stRenderKeys(){
   const mod=prefs.sendKey==='mod';
