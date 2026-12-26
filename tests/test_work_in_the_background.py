@@ -243,7 +243,10 @@ def test_what_a_helper_found_is_there_without_another_message(gw, ollama) -> Non
     assert gw.current_chat()["messages"][-1] == shown
     # The model hears of it with the next message, once.
     assert Turn(gw, "What did it find?").ends_within(5)
-    assert str(ollama.chats()[-1]["messages"]).count("The helper for") == 1
+    asked = ollama.chats()[-1]["messages"]
+    assert str(asked).count("The helper for") == 1
+    # The two go out as one message, and only the first part is "not a message from the user".
+    assert asked[-1]["content"].endswith("All done.\n\n[The user's message]\nWhat did it find?")
     assert gw.beside(chat)["ended"] == []  # that was before this message
 
 

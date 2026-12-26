@@ -1449,7 +1449,11 @@ def normalize_messages_for_api(
             # models insist on taking turns. The same text twice is one request sent again.
             if role == "assistant" or cleaned["content"] != out[-1]["content"]:
                 texts = (out[-1]["content"], cleaned["content"])
-                out[-1]["content"] = "\n\n".join(t for t in texts if t.strip())
+                # What a helper found is "not a message from the user", and what the person wrote
+                # next read as a part of it.
+                reported = bool(shown[i - 1].get("_job")) and not m.get("_job")
+                between = "\n\n[The user's message]\n" if reported else "\n\n"
+                out[-1]["content"] = between.join(t for t in texts if t.strip())
             if cleaned.get("images"):
                 out[-1]["images"] = [*out[-1].get("images", []), *cleaned["images"]]
             continue
