@@ -236,6 +236,7 @@ def test_a_part_that_hangs_holds_up_neither_the_quit_nor_the_other_parts(
     settings(host=here.url, model="big")
     for_ever = threading.Event()
     monkeypatch.setattr(cli, "SHUTDOWN_PATIENCE", 1.0)
+    really_stop = gateway.Gateway.stop
     monkeypatch.setattr(gateway.Gateway, "stop", lambda self: for_ever.wait(60))
     with the_app(tmp_path, "big") as app:
         load(app, "big", here)
@@ -243,6 +244,8 @@ def test_a_part_that_hangs_holds_up_neither_the_quit_nor_the_other_parts(
     assert time.monotonic() - begun < 8
     assert here.loaded == {}, "freed, although the gateway never came to its end"
     for_ever.set()
+    # Its look for what is due went on, and took the reminder of a test in another file.
+    really_stop(app.gateway)
 
 
 def test_an_ollama_that_does_not_answer_costs_a_quit_a_few_seconds_at_most(
