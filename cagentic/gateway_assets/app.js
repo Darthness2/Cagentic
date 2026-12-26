@@ -16,10 +16,12 @@ window.fetch = (resource, options={}) => {
 };
 // The page's token is made anew each time the app starts. A page left open over a restart was
 // refused everything it asked, as "failed (403)", with no word on what to do.
-let _saidRestarted=false;
+let _saidRestarted=false, _saidGone=null;
 function sayRestarted(){
   if(_saidRestarted) return;
   _saidRestarted=true;
+  _saidGone?.remove();   // it answers again
+  setConnectionState('restarted');
   addNote('Cagentic was restarted. Reload this page to go on. What you typed is kept.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
 }
 let state = {
@@ -1951,21 +1953,22 @@ function truncateAfter(row, includeSelf){
 
 // Draws the chat again from what is saved, where a failed reply says why it failed. `message` is
 // for what the chat doesn't know, such as a message that was never accepted.
-let _lostNote=null;   // what says that the app is out of reach, until it isn't any more
 async function reconcileCurrent(message){
   const shown=shownChat();
   try{
     const b=await api(forChat('/api/bootstrap',shown)), current=requireCurrent(b);
     if(shown.chat!==state.currentId) return false;   // left meanwhile
     state.chats=b.chats||[]; state.projects=b.projects||[];
-    if(_lostNote){ _lostNote=null; setBootReady(true); }
+    if(_saidGone){ _saidGone=null; setBootReady(true); }
     hush(); setCurrent(current); renderSessions(); setConnectionState('online');
     const last=(current.messages||[]).at(-1);
     if(message&&!(last&&last.ending&&last.ending.text===message)) addNote(message,true);
     return true;
   }catch(e){
-    setConnectionState('offline'); setBootReady(false);
-    if(!_lostNote?.isConnected) _lostNote=addNote('Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
+    setConnectionState(_saidRestarted?'restarted':'offline'); setBootReady(false);
+    // "Cagentic was restarted" and, below it, "Cagentic isn't responding".
+    if(_saidRestarted) return false;
+    if(!_saidGone?.isConnected) _saidGone=addNote('Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
     if(!mem.failed) mem.failed=1;   // from now on it is asked every few seconds
     clearTimeout(mem.timer); mem.timer=setTimeout(memPoll,memEvery());
     return false;
@@ -5084,7 +5087,7 @@ function memBroke(){ lastWord.at=0; return memPoll(); }
 function memFound(){
   const gone=mem.failed>1; mem.failed=0;
   if(state.bootReady&&appGone()) setConnectionState('online');
-  if(_lostNote) comeBack();
+  if(_saidGone) comeBack();
   if(gone){ loadModelCatalog(); mbPoll(); }
 }
 // Every second while something is moving, a few seconds while a list of models is open, and now and
