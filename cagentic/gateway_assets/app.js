@@ -1,5 +1,10 @@
 
 // Cagentic
+// On a Mac the page gets the web engine of the system, and the app opens from macOS 11 on. So what
+// Safari has had only since 2022 is added here, and no expression in this file may look behind
+// itself: before macOS 13.3 not one line of the script would run (test_web_design.py).
+for(const kind of [Array,String]) if(!kind.prototype.at) kind.prototype.at=function(i){ return this[i<0?this.length+i:i]; };
+if(!Object.hasOwn) Object.hasOwn=(thing,key)=>Object.prototype.hasOwnProperty.call(thing,key);
 const $ = s => document.querySelector(s);
 const log = $('#log'), input = $('#input'), sendBtn = $('#send');
 const _nativeFetch = window.fetch.bind(window);
@@ -372,7 +377,7 @@ function _inline(s){
   const plainly=t=>t.replace(/\x01(\d+)\x01/g,(m,n)=>held[+n].replace(/<[^>]*>/g,''));
   s=s.replace(/(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g,(m,t,c)=>hold('<code>'+c.replace(/^ (.*\S.*) $/,'$1')+'</code>'));
   // C:\Users\me\.config is a path, not escapes.
-  s=s.replace(/(?:\b[A-Za-z]:|%\w+%|(?<![^\s(])(?:~|\.{1,2})|\\\\[\w.$-]+)\\(?:(?!&(?:quot|lt|gt|#39);)[^\s|*?\x01])*/g,m=>hold(m));
+  s=s.replace(/(?:\b[A-Za-z]:|%\w+%|(^|[\s(])(?:~|\.{1,2})|\\\\[\w.$-]+)\\(?:(?!&(?:quot|lt|gt|#39);)[^\s|*?\x01])*/g,(m,before='')=>before+hold(m.slice(before.length)));
   s=s.replace(/\\\(([\s\S]+?)\\\)|\\\[([\s\S]+?)\\\]|\$\$([\s\S]+?)\$\$/g,(m,a,b,c)=>hold('<span class="tex">'+_tex(a||b||c)+'</span>'));
   // One dollar is mostly money. Maths has something a price does not.
   s=s.replace(/(^|[^\w$\\])\$(?=\S)([^$\n]*?[^\s$\\])\$(?![\w$])/g,(m,p,t)=>/[\\^_=]|^[A-Za-z]$|^[A-Za-z]\W/.test(t)?p+hold('<span class="tex">'+_tex(t)+'</span>'):m);
@@ -541,7 +546,7 @@ function plain(text){
     .replace(/^ {0,3}\[[^\]\n]+\]:\s+\S.*$/gm,'').replace(/\[(?:\d+|\^[^\]\n]+)\](?:\([^)\n]*\))?/g,'')
     .replace(/!?\[([^\]]*)\]\([^)]+\)/g,'$1').replace(/<(?=https?:)([^\s>]+)>/g,'$1').replace(/https?:\/\/(?:www\.)?([^\s\/?#)]+)[^\s)]*?(?=[.,;:!?]*(?:[\s)]|$))/g,'$1')
     .replace(/^[ \t|:-]*-[ \t|:-]*$/gm,'').replace(/^[ \t]*\|.*$/gm,row=>row.split('|').map(c=>c.trim()).filter(Boolean).join(', '))
-    .replace(/^\s*(?:#{1,6}|>|[-*+\u2022])\s+(?:\[[ xX]\]\s+)?/gm,'').replace(/\*+(?=\S)|(?<=\S)\*+|[`_]/g,'')
+    .replace(/^\s*(?:#{1,6}|>|[-*+\u2022])\s+(?:\[[ xX]\]\s+)?/gm,'').replace(/\*+(?=\S)|[`_]/g,'').replace(/(\S)\*+/g,'$1')
     .split('\n').map(l=>l.replace(/\s+/g,' ').replace(/ (?=[.,;:!?])/g,'').trim()).filter(Boolean).map(l=>/[.,;:!?\u2026]["')\u201d]?$/.test(l)?l:l+'.').join(' ');
 }
 /* What is in view. A question goes to the top of the window when it is sent, with the space below it

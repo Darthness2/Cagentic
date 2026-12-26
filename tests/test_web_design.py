@@ -304,6 +304,23 @@ class TestOneLook(unittest.TestCase):
             heights = re.findall(rf"^\.{button} \{{[^}}]*min-height: (\d+)px", _CSS, re.M)
             self.assertEqual(heights, [], button)
 
+    def test_an_older_mac_can_read_the_scripts(self) -> None:
+        """The Mac app opens from macOS 11 on, and the page gets the web engine of that system.
+
+        Before 13.3 that one refuses a whole script for one expression that looks behind itself:
+        the window would open, and nothing in it would do anything.
+        """
+        shell = _ASSETS.parent / "desktop_assets"
+        scripts = {
+            "app.js": _JS,
+            "update.js": (shell / "update.js").read_text(encoding="utf-8"),
+            "splash.html": (shell / "splash.html").read_text(encoding="utf-8"),
+        }
+        for name, script in scripts.items():
+            self.assertNotRegex(script, r"\(\?<[=!]", name)
+        # Its selectors are asked at run time, where :has() is an error before macOS 12.3.
+        self.assertNotIn(":has(", _JS)
+
 
 if __name__ == "__main__":
     unittest.main()
