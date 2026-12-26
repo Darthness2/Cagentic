@@ -139,6 +139,9 @@ def _pathspecs(args: dict, ctx: ToolContext) -> tuple[list[str], str]:
             rel = _resolve_contained(str(item), root).relative_to(root).as_posix()
         except (PathEscapeError, ValueError) as exc:
             return [], f"ERROR: {exc}"
+        if any(len(name) > 255 for name in rel.split("/")):
+            # No system has such a name. Git on Windows dies of it and leaves its lock behind.
+            return [], f"ERROR: this is no path: {rel[:60]}…"
         # "./" keeps a name that starts with ":" from being read as pathspec magic.
         specs.append("." if rel == "." else f"./{rel}")
     return specs, ""

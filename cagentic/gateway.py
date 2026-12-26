@@ -2456,18 +2456,23 @@ class Gateway:
         ends meanwhile, except during its last step.
         """
         ended = self.engine.background.untold(chat_id)
-        if all(note["kind"] == "bash" for note in ended):
-            return self._put_into(chat_id)
-        self._just_back.append(chat_id)
+        # Only a helper has a mark while it works. It stays until the news is there.
+        marked = [chat_id] if any(note["kind"] != "bash" for note in ended) else []
+        self._just_back += marked
         try:
-            self._put_into(chat_id)
+            news = self._put_into(chat_id)
         finally:
-            self._just_back.remove(chat_id)
+            for chat in marked:
+                self._just_back.remove(chat)
+        if news:
+            self._keep_unseen(chat_id)
+            self._ring(chat_id, news, True)
 
-    def _put_into(self, chat_id: str) -> None:
+    def _put_into(self, chat_id: str) -> list[dict]:
+        """What of it has become news: nobody is looking at the chat."""
         while (told := self._take_in(chat_id)) is None:
             if self._quitting:
-                return  # the next start says it: see `background.catch_up`
+                return []  # the next start says it: see `background.catch_up`
             time.sleep(0.1)
         # Nobody sees by looking at the chat what stands in another version of it.
         self._ring(chat_id, [message for message, on_show in told if not on_show], False)
@@ -2477,10 +2482,9 @@ class Gateway:
             time.sleep(0.1)
         with self._chat_lock:
             if not ended or chat_id in self._looked_at:
-                return
+                return []
             self._unseen.add(chat_id)
-        self._keep_unseen(chat_id)
-        self._ring(chat_id, ended, True)
+        return ended
 
     def _ring(self, chat_id: str, ended: list[dict], on_show: bool) -> None:
         with self._chat_lock:  # not while the page says that it is looking

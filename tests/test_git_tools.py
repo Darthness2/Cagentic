@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from cagentic import processes
 from cagentic.git_tools import t_git_commit, t_git_diff, t_git_log, t_git_status
 from cagentic.state import AppState
 from cagentic.tools import ToolContext
@@ -375,6 +376,7 @@ def test_reading_starts_no_program_that_the_folder_names(ctx, repo, tmp_path_fac
 
 def test_a_missing_git_is_named(ctx, monkeypatch):
     monkeypatch.setenv("PATH", "/nonexistent")
+    monkeypatch.setattr(processes, "_places_of_a_new_terminal", lambda: [])  # a Mac's /usr/bin
     assert "git is not installed" in t_git_status({}, ctx)
 
 

@@ -2171,6 +2171,9 @@ def test_a_long_reply_in_a_window_behind_others_is_said_once(tmp_path, monkeypat
 
     try:
         reply("Matt paint, in *two* coats.")
+        deadline = time.monotonic() + 5  # a busy computer looks later
+        while not app.tray.notes and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert app.tray.titles == ["\u201cPaint\u201d is answered"], "once"
         assert app.tray.notes == ["Matt paint, in two coats."]
         app.tray.clicked()

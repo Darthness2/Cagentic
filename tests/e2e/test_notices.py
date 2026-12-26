@@ -48,7 +48,7 @@ def pg(gw):
         browser = p.chromium.launch(executable_path=exe)
         page = browser.new_page()
         page.goto(f"http://127.0.0.1:{gw.port}/")
-        page.wait_for_selector("#input")
+        page.wait_for_selector("#input:enabled")
         until(lambda: page.evaluate("state.bootReady"))
         yield page
         browser.close()
