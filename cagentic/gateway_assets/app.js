@@ -7147,6 +7147,11 @@ function mbBringBack(kept){
 function mbSkeleton(n){
   return Array.from({length:n},()=>'<div class="mb-row mb-skel" aria-hidden="true"><span class="mb-skel-lines"><i></i><i></i></span></div>').join('');
 }
+// Grey boxes say that something is coming. After a few seconds of them people want to know from where.
+function mbIfSlow(box){
+  const first=box.querySelector('.mb-skel');
+  setTimeout(()=>{ if(first&&first.isConnected) first.insertAdjacentHTML('beforebegin','<div class="mb-callout" role="status"><svg class="ico sm" aria-hidden="true"><use href="#i-info"/></svg><span>Hugging Face is slow to answer. Still waiting…</span></div>'); },3000);
+}
 // Lists here are drawn again while somebody is in them: a download moves on, a model is deleted. The
 // buttons are thrown away with that, and the keyboard focus went with them, back to the top of the
 // page. It stays on the same button of the same row now, or on that row's first one.
@@ -7247,7 +7252,7 @@ async function mbSearchHf(){
   // The words are noted now: by the time the answer comes, more may have been typed, and what was
   // found for "" was then kept as what "qwen" had found.
   const seq=++mb.seq, words=mb.query.hf, at=mbRead(words), sort=mb.sort; mb.loading=true; mb.error=''; mb.later=null;
-  $('#mbList').innerHTML=mbSkeleton(7);
+  $('#mbList').innerHTML=mbSkeleton(7); mbIfSlow($('#mbList'));
   if(!mb.selected) $('#mbDetail').innerHTML=mbHfIntro();
   let later=null;
   const ask=async q=>{
@@ -7397,7 +7402,7 @@ async function mbOpenRepo(m,group,want,byKey){
   box.querySelectorAll('[data-all]').forEach(b=>b.onclick=()=>{
     mb.more.add('uploads'); b.remove(); const more=box.querySelectorAll('.mb-variant.hidden'); more.forEach(v=>v.classList.remove('hidden')); more[0]?.focus();
   });
-  mbLoadFiles(m.id);
+  mbIfSlow($('#mbQuants')); mbLoadFiles(m.id);
 }
 // The files known from last time are shown at once and asked for again. Which engine a file goes to
 // and whether this Ollama can run it change with Ollama's version, with what is installed and with
@@ -7407,7 +7412,7 @@ async function mbLoadFiles(repo,wait=1500){
   if(had) mbShowFiles(repo);
   try{ r=await apiNewest('files','/api/models/hf/files?repo='+encodeURIComponent(repo)); }
   catch(e){
-    if(mb.selected===repo&&seq===mb.fileSeq&&!had) mbFail($('#mbQuants'),'Files couldn’t be listed',mbWhy(e),()=>{ $('#mbQuants').innerHTML=mbSkeleton(4); mbLoadFiles(repo); });
+    if(mb.selected===repo&&seq===mb.fileSeq&&!had) mbFail($('#mbQuants'),'Files couldn’t be listed',mbWhy(e),()=>{ $('#mbQuants').innerHTML=mbSkeleton(4); mbIfSlow($('#mbQuants')); mbLoadFiles(repo); });
     return;
   }
   if(mb.selected===repo&&seq!==mb.fileSeq) return; // asked again meanwhile, and that answer is newer

@@ -285,6 +285,26 @@ def test_an_answer_that_comes_while_somebody_types_is_not_kept_for_the_new_words
     dialog.until(lambda: (SEARCH, {"q": "qwen", "sort": "trending"}) in dialog.asked, "the search")
 
 
+def test_grey_boxes_say_what_they_wait_for(dialog: Dialog) -> None:
+    """With Hugging Face slow the window was seven grey bars for up to half a minute, without a word
+    about whom it waits for, or whether it still does."""
+    page, slow = dialog.page, "Hugging Face is slow to answer"
+    dialog.hold(SEARCH)
+    dialog.open("Hf")
+    dialog.wait_held(SEARCH)
+    page.wait_for_timeout(1000)
+    assert slow not in page.inner_text("#mbList")  # a moment is nothing to talk about
+    sync_api.expect(page.locator("#mbList")).to_contain_text(slow)
+    dialog.hold(FILES)
+    dialog.let_go(SEARCH)
+    page.click("#mbList .mb-row:has-text('Tiny')")
+    assert slow not in page.inner_text("#mbList")
+    sync_api.expect(page.locator("#mbQuants")).to_contain_text(slow)
+    dialog.let_go(FILES)
+    sync_api.expect(page.locator("#mbQuants [data-pull]")).to_be_visible()
+    assert slow not in page.inner_text("#mbDetail")
+
+
 def test_a_tab_whose_answer_is_late_shows_nothing_of_the_tab_before(dialog: Dialog) -> None:
     """The library left the last tab's rows on screen until it answered: installed models with Use
     and Delete under a library heading. Redrawn meanwhile, it read Hugging Face rows as families and
