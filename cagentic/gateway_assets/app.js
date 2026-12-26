@@ -3958,14 +3958,17 @@ function wireDisclosure(el,isOpen,label,focusKey,onToggle){
   el.setAttribute('aria-expanded',isOpen?'true':'false');
   el.setAttribute('aria-label',(isOpen?'Collapse ':'Expand ')+label);
   el.dataset.focusKey=focusKey;
-  el.onclick=()=>{
-    onToggle();
-    requestAnimationFrame(()=>{
-      const next=[...$('#sessionList').querySelectorAll('.sg-disclosure')]
-        .find(node=>node.dataset.focusKey===focusKey);
-      if(next) next.focus();
-    });
-  };
+  el.onclick=onToggle;
+}
+// The list is drawn anew whenever something in it changes, which threw out whoever was in it with the
+// keyboard: when a reply ended, and after each chat they deleted. They keep the button they were on, and
+// where that is gone the one that has taken its place.
+function heldInList(list){
+  const at=document.activeElement; if(!list.contains(at)||!at.classList.length) return ()=>{};
+  const alike=()=>[...list.querySelectorAll('.'+at.classList[0])].filter(el=>el.offsetParent);
+  const name=el=>el.dataset.focusKey||(el.closest('[data-id]')||{dataset:{}}).dataset.id||(el.closest('[data-project]')||{dataset:{}}).dataset.project;
+  const was=name(at), place=alike().indexOf(at);
+  return ()=>{ const now=alike(); (now.find(el=>name(el)===was)||now[Math.min(place,now.length-1)]||$('#sidebarNewChatBtn')).focus({preventScroll:true}); };
 }
 let _listDay='';   // the day "Today" stood for when the list was drawn
 let _listedChat='';   // the chat whose row was last brought into view
@@ -3974,6 +3977,7 @@ function renderSessions(){
   // The list is drawn anew while a name in it is being typed, say when a title arrives.
   const naming=_naming&&!_naming.head?_naming:null, typed=naming&&[naming.field.selectionStart,naming.field.selectionEnd];
   if(naming) naming.moving=true;
+  const holdOn=naming?null:heldInList(list);
   list.innerHTML='';
   _listDay=new Date().toDateString();
   // Opening a chat shows where it is, also from the search: its project opens and its row comes
@@ -4057,8 +4061,10 @@ function renderSessions(){
     });
   }
   if(found) list.querySelector('.chat-item-j.active')?.scrollIntoView({block:'nearest'});
-  if(naming){ if(placeNaming()) naming.field.setSelectionRange(...typed); else _naming=null; naming.moving=false; }
+  if(naming){ if(placeNaming()) naming.field.setSelectionRange(...typed); else _naming=null; naming.moving=false; } else holdOn();
   paintProject(); saveFolds(); paintMarks(); watchChats();
+  // The first screen names the project too, and went on doing so when that was renamed or deleted.
+  const title=log.querySelector('.j-empty-title'); if(title&&state.settings.model&&title.textContent!==emptyTitle()) showEmpty();
 }
 // ---- THE OTHER CHATS ----------------------------------------------------------
 // A reply goes on when its chat is left. The list says in which chat one is being written, which one

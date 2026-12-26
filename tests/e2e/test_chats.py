@@ -180,6 +180,42 @@ def test_a_chat_that_cannot_be_opened_says_why(app, window):
     assert page.inner_text("#gatewayStatusText") == ""
 
 
+def test_the_keyboard_keeps_its_place_in_the_sidebar(app, window):
+    # The list is drawn anew at each change, and the keyboard was at the top of the page after
+    # every chat that was deleted.
+    page = window()
+    for n in ("one", "two", "three"):
+        page.click("#sidebarNewChatBtn")
+        say(page, f"{n} about some trees")
+    left = ["About three about some trees", "About one about some trees"]
+    gone = "About two about some trees"
+    until(lambda: listed(page), [left[0], gone, left[1]])
+    at = "document.activeElement.getAttribute('aria-label')"
+    page.focus(f"[aria-label='Open menu for {gone}']")
+    page.evaluate("renderSessions()")
+    assert page.evaluate(at) == f"Open menu for {gone}"
+    for key in ("Enter", "End", "Enter", "Tab", "Enter"):
+        page.keyboard.press(key)
+        page.wait_for_timeout(60)
+    until(lambda: listed(page), left)
+    until(lambda: page.evaluate(at), f"Open menu for {left[1]}")
+
+
+def test_a_first_screen_forgets_a_project_that_was_deleted(app, window):
+    project = projects.create("House")["id"]
+    page = window()
+    page.evaluate("id => newChatInProject(id)", project)
+    page.wait_for_selector(".j-empty-title:has-text('New chat in House')")
+    page.evaluate("id => startNaming('project', id)", project)
+    page.keyboard.type("Garden")
+    page.keyboard.press("Enter")
+    page.wait_for_selector(".j-empty-title:has-text('New chat in Garden')")
+    page.click("#sessionList .sg-menu")
+    page.click("#ctxMenu [data-action=proj-delete]")
+    page.click("#confirmOk")
+    page.wait_for_selector(".j-empty-title:has-text('What should we work on')")
+
+
 def test_the_chat_that_was_clicked_stands_out_at_once(app, window, monkeypatch):
     # The one before it stayed lit until the answer was there, as if the click had missed.
     page = window()
