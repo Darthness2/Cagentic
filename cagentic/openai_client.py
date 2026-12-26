@@ -1231,8 +1231,6 @@ class OpenAIClient:
         norm = self._tidy(model, messages)
         # OpenAI keeps what is sent there for thirty days unless it is told not to.
         body: dict[str, Any] = {"model": model, "store": False}
-        if len(norm) > 1 and norm[0]["role"] == "system":
-            body["instructions"] = norm.pop(0)["content"]
         if tools:
             functions = [t.get("function") or {} for t in tools]
             body["tools"] = [{"type": "function", "strict": False, **fn} for fn in functions]
@@ -1240,8 +1238,12 @@ class OpenAIClient:
             body["reasoning"] = {"summary": "auto", **self._effort(model, options or {})}
         elif options and "temperature" in options:
             body["temperature"] = options["temperature"]
-        name = json.dumps([model, body.get("instructions"), body.get("tools")])
         items: list[dict] = []
+        if norm and norm[0]["role"] == "system":
+            # Not as `instructions`: models since GPT-6.2 read those behind everything else, where no
+            # cache helps, and they were paid in full again with every step.
+            items.append({"role": "developer", "content": norm.pop(0)["content"]})
+        name = json.dumps([model, items, body.get("tools")])
         for m in norm:
             name = name_of(name, m)
             items += (m["role"] == "assistant" and self._replies.get(name)) or self._items(m)

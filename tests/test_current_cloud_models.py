@@ -157,10 +157,45 @@ def test_a_model_picks_up_its_reasoning_where_it_left_off(cloud):
     chat.ask("And in b.txt?")
     kinds = [item.get("type", item.get("role")) for item in cloud.asked[-1]["input"]]
     step = ["reasoning", "message", "function_call", "function_call_output"]
-    assert kinds == ["user", *step, "reasoning", "message", "user"]
+    assert kinds == ["developer", "user", *step, "reasoning", "message", "user"]
     # What the service sealed is nobody else's business: not the chat's, nor a file's on the disk.
     assert "sealed" not in json.dumps(chat.messages)
     assert chat.text("thinking") == "I should read it.It says one."
+
+
+def _as_it_is_read(body: dict) -> list:
+    """A request as the pieces that a service's cache compares, in the order the model reads them."""
+    if "input" in body:
+        # Models since GPT-6.2 read `instructions` behind the input, so no cache holds them.
+        late = [body["instructions"]] if "instructions" in body else []
+        return [body.get("reasoning"), body["tools"], *body["input"], *late]
+    blocks = [[m["role"], b] for m in body["messages"] for b in m["content"]]
+    pieces = [body.get("thinking"), body.get("output_config"), body["tools"], body["system"]]
+    return json.loads(json.dumps([*pieces, *blocks]), object_hook=_unmarked)
+
+
+def _unmarked(piece: dict) -> dict:
+    return {key: value for key, value in piece.items() if key != "cache_control"}
+
+
+@pytest.mark.parametrize("model", [*CLAUDE, *GPT])
+def test_every_step_begins_with_all_of_the_step_before(cloud, agent, model) -> None:
+    """What a request shares with the one before costs a tenth or less. Cagentic's instructions
+    were behind the chat for GPT-6.2 and later: a third of the price of a job of forty steps."""
+    look = [think("Let me look."), say("One moment."), call("read_file", path="a.txt")]
+    cloud.replies = [
+        look,
+        [call("glob", pattern="*")],
+        [say("It says one.")],
+        [say("You're welcome.")],
+    ]
+    engine = agent(model)
+    ask(engine)
+    ask(engine, "Thanks!")
+    assert not cloud.refusals and len(cloud.asked) == 4
+    requests = [_as_it_is_read(body) for body in cloud.asked]
+    for before, after in zip(requests, requests[1:]):
+        assert after[: len(before)] == before and len(after) > len(before)
 
 
 def test_reasoning_that_went_with_other_instructions_stays_out(cloud):
