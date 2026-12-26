@@ -1183,6 +1183,33 @@ def change_problem(name: str, args: dict, ctx: ToolContext) -> str:
     return ""
 
 
+def _for_windows_programs(change: Change) -> tuple[text_files.Encoding | None, str]:
+    """How to save a text that has just got its first letters beyond ASCII, and what to say of it.
+
+    Windows PowerShell, Excel and cmd.exe take UTF-8 for the computer's old code page unless they
+    are told. A "–" ends in a quotation mark then, so a script with one in it broke off with
+    "unexpected token", a folder was called "Åžubat" and Excel, where we send every table, showed
+    "MÃ¼ller". The first two read the mark that says UTF-8. A project's tables are for its programs,
+    which stumble over that mark.
+    """
+    kind, text, encoding = change.file.suffix.lower(), change.after, change.encoding
+    if encoding not in (None, text_files.UTF8) or not change.before.isascii() or text.isascii():
+        return encoding, ""
+    if kind in (".ps1", ".psm1", ".psd1") and not text.startswith("#!"):
+        return text_files.MARKED, ""
+    if kind == ".csv" and not any((folder / ".git").exists() for folder in change.file.parents):
+        return text_files.MARKED, (
+            "NOTE: It starts with a byte order mark, for Excel. In Python read it with "
+            "encoding='utf-8-sig'."
+        )
+    if kind in (".bat", ".cmd") and "65001" not in text:
+        return encoding, (
+            "NOTE: Opened with a double click it shows the wrong letters for some of its text. "
+            "The line `chcp 65001 >nul` at the top prevents that."
+        )
+    return encoding, ""
+
+
 def apply_change(name: str, args: dict, ctx: ToolContext) -> str:
     """The body of every tool that changes one text file."""
     try:
@@ -1196,12 +1223,14 @@ def apply_change(name: str, args: dict, ctx: ToolContext) -> str:
         return "ERROR: user denied edit"
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        recoded = _write_text_raw(p, after, change.encoding)
+        encoding, letters = _for_windows_programs(change)
+        recoded = _write_text_raw(p, after, encoding)
     except OSError as exc:
         return f"ERROR: {_not_saved(change.path, p, exc)}"
     _record_edit(ctx, p, before, after, change.op, change.encoding)
     adds, dels = _diff.stats(before, after)
-    notes = "".join(f"\n{note}" for note in (change.note, recoded and f"NOTE: {recoded}") if note)
+    said = (change.note, recoded and f"NOTE: {recoded}", letters)
+    notes = "".join(f"\n{note}" for note in said if note)
     return f"OK: {change.done} +{adds} -{dels}{notes}" + _syntax_note(p, before, after)
 
 

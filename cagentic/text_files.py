@@ -35,10 +35,11 @@ class Encoding(NamedTuple):
 
 
 UTF8 = Encoding("utf-8")
+MARKED = Encoding("utf-8", codecs.BOM_UTF8)
 
 # UTF-32 first: its little-endian mark starts with UTF-16's.
 _MARKS = (
-    Encoding("utf-8", codecs.BOM_UTF8),
+    MARKED,
     Encoding("utf-32-le", codecs.BOM_UTF32_LE),
     Encoding("utf-32-be", codecs.BOM_UTF32_BE),
     Encoding("utf-16-le", codecs.BOM_UTF16_LE),

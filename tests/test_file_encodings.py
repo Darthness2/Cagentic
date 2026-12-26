@@ -76,6 +76,53 @@ def test_undo_knows_the_encoding_after_the_last_accent_is_gone(ctx):
     assert path.read_bytes() == "café\n".encode("cp1252")
 
 
+def test_windows_own_programs_read_the_letters_of_a_new_file(ctx):
+    """PowerShell and Excel take UTF-8 without a mark for the computer's old code page."""
+    script, table = 'Write-Host "Done – café"\n', "Name,Stadt\nMüller,Köln\n"
+    for name, text in (("tidy.ps1", script), ("people.csv", table)):
+        said = t_write_file({"path": name, "content": text}, ctx)
+        path = ctx.root / name
+        assert path.read_bytes() == text.encode("utf-8-sig"), name
+        assert ("utf-8-sig" in said) == name.endswith(".csv")
+        old = text.split()[-1]
+        t_edit_file({"path": name, "old_string": old, "new_string": "Işık"}, ctx)
+        assert path.read_bytes() == text.replace(old, "Işık").encode("utf-8-sig"), name
+        assert "\ufeff" not in t_read_file({"path": name}, ctx)
+    said = t_write_file({"path": "tidy.bat", "content": "echo café\n"}, ctx)
+    assert "`chcp 65001 >nul`" in said
+    assert (ctx.root / "tidy.bat").read_bytes() == "echo café\r\n".encode()
+    said = t_write_file({"path": "tidy2.bat", "content": "chcp 65001 >nul\necho café\n"}, ctx)
+    assert "NOTE" not in said
+
+
+def test_a_file_for_other_programs_gets_no_mark(ctx):
+    (ctx.root / "project" / ".git").mkdir(parents=True)
+    for name, text in (
+        ("notes.md", "café\n"),
+        ("plain.ps1", "Write-Host hello\n"),
+        ("plain.csv", "a,b\n1,2\n"),
+        ("for_unix.ps1", "#!/usr/bin/env pwsh\n'café'\n"),  # the kernel wants "#!" first
+        ("project/people.csv", "Name\nMüller\n"),
+    ):
+        said = t_write_file({"path": name, "content": text}, ctx)
+        assert (ctx.root / name).read_bytes() == text.encode(), name
+        assert "NOTE" not in said
+
+
+def test_a_script_gets_its_mark_with_its_first_letter_and_the_undo_takes_it_away(ctx):
+    path = ctx.root / "tidy.ps1"
+    path.write_bytes(b"'done'\r\n")
+    t_read_file({"path": "tidy.ps1"}, ctx)
+    t_edit_file({"path": "tidy.ps1", "old_string": "done", "new_string": "fertig ✓"}, ctx)
+    assert path.read_bytes() == "'fertig ✓'\r\n".encode("utf-8-sig")
+    _revert_edits(ctx.state.edit_history)
+    assert path.read_bytes() == b"'done'\r\n"
+    path.write_bytes("'é'\r\n".encode())  # somebody has it like this, whatever for
+    t_read_file({"path": "tidy.ps1"}, ctx)
+    t_edit_file({"path": "tidy.ps1", "old_string": "é", "new_string": "è"}, ctx)
+    assert path.read_bytes() == "'è'\r\n".encode()
+
+
 def test_a_letter_the_encoding_does_not_have_never_costs_the_file(ctx):
     path = ctx.root / "notes.txt"
     path.write_bytes("café\n".encode("cp1252"))
