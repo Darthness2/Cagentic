@@ -16,10 +16,12 @@ window.fetch = (resource, options={}) => {
 };
 // The page's token is made anew each time the app starts. A page left open over a restart was
 // refused everything it asked, as "failed (403)", with no word on what to do.
-let _saidRestarted=false;
+let _saidRestarted=false, _saidGone=null;
 function sayRestarted(){
   if(_saidRestarted) return;
   _saidRestarted=true;
+  _saidGone?.remove();   // it answers again
+  setConnectionState('restarted');
   addNote('Cagentic was restarted. Reload this page to go on. What you typed is kept.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
 }
 let state = {
@@ -1981,8 +1983,9 @@ async function reconcileCurrent(message){
     if(message&&!(last&&last.ending&&last.ending.text===message)) addNote(message,true);
     return true;
   }catch(e){
-    setConnectionState('offline'); setBootReady(false);
-    addNote('Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
+    setConnectionState(_saidRestarted?'restarted':'offline'); setBootReady(false);
+    // "Cagentic was restarted" and, below it, "Cagentic isn't responding".
+    if(!_saidRestarted) _saidGone=addNote('Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
     return false;
   }
 }

@@ -862,7 +862,16 @@ def test_after_a_restart_the_page_says_to_reload(page, app):
     # Every action failed with "(403)": the token is a new one each time the app starts.
     gw, _workspace = app
     say(page, "hello")
+    # It didn't answer, and then it was there again: one of the two is said.
+    page.route("**/api/bootstrap*", lambda route: route.abort())
+    page.evaluate("reconcileCurrent()")
+    page.wait_for_selector(".note-row.err:has-text('responding')")
+    page.unroute("**/api/bootstrap*")
     gw.token = "made anew"
+    page.evaluate("reconcileCurrent()")
+    page.wait_for_selector(".note-row.err:has-text('was restarted')")
+    assert page.locator(".note-row.err").count() == 1
+    page.evaluate("setBootReady(true)")
     page.fill("#input", "still there?")
     page.press("#input", "Enter")
     page.click(".note-row.err button:has-text('Reload')")
