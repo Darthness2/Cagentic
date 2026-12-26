@@ -3639,16 +3639,16 @@ class Gateway:
         else:
             lost = "If you quit now, what has arrived is deleted."
         if len(rows) > 1:
-            names = [f"{p['label']} ({_percent(p)}%)" for p in rows[:3]]
+            names = [f"{self._called(p['model'])} ({_percent(p)}%)" for p in rows[:3]]
             if len(rows) > 3:
                 names.append(f"{len(rows) - 3} more")
             listed = f"{', '.join(names[:-1])} and {names[-1]}"
             return f"{len(rows)} models are still downloading: {listed}. {lost}"
-        row = rows[0]
+        row, name = rows[0], self._called(rows[0]["model"])
         if not row["completed"]:
-            return f"{row['label']} is still downloading. {lost}"
+            return f"{name} is still downloading. {lost}"
         so_far = f"{fmt_bytes(row['completed'])} of {fmt_bytes(row['total'])}"
-        return f"{row['label']} is still downloading: {_percent(row)}%, {so_far}. {lost}"
+        return f"{name} is still downloading: {_percent(row)}%, {so_far}. {lost}"
 
     def cancel_pull(self, model: str) -> dict:
         (self.big_pulls if local_models.is_big(model) else self.pulls).cancel(model)
