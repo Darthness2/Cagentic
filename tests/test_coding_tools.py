@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
 
+from cagentic import config
 from cagentic.coding_tools import (
     t_brief,
     t_check_syntax,
@@ -33,6 +34,7 @@ from cagentic.tools import (
     ToolContext,
     _all_tools,
     all_tool_schemas,
+    call_problem,
     dispatch,
     mark_file_seen,
     t_config_get,
@@ -124,6 +126,31 @@ def test_config_get_model_reports_the_active_runtime_model(tmp_path):
 
     tool_ctx = ToolContext(root=tmp_path, state=Engine.state, engine=Engine())
     assert t_config_get({"key": "model"}, tool_ctx) == "model = openai:active-session-model"
+
+
+def test_only_a_setting_that_counts_at_once_is_said_to_be_changed(tmp_path):
+    """ "OK: theme = dark (saved)": the model said that dark mode is on. Nothing reads that key."""
+    state = AppState(workspace=tmp_path, home=tmp_path)
+    engine = SimpleNamespace(config={}, model="m", state=state)
+    ctx = ToolContext(root=tmp_path, state=state, engine=engine)
+    for key, place in (
+        ("theme", "Settings > Appearance"),
+        ("model", "the model menu"),
+        ("yolo", "Settings > Tools"),
+        ("ollama.num_ctx", "Settings > Tuning"),
+        ("something", "Settings"),
+    ):
+        args = {"key": key, "value": "x"}
+        said = dispatch("config_set", args, ctx)
+        assert said.startswith("ERROR: nothing was changed") and place in said, said
+        assert call_problem("config_set", args, ctx) == said, "nobody is asked for it either"
+    assert engine.config == {}
+
+    mine = {"key": "user_name", "value": " Ada "}
+    assert not call_problem("config_set", mine, ctx)
+    assert dispatch("config_set", mine, ctx) == "OK: the user is called Ada from now on"
+    assert state.user_name == "Ada" and config.load()["user_name"] == "Ada"
+    assert dispatch("config_set", {"key": "user_name", "value": "A\nB"}, ctx).startswith("ERROR")
 
 
 def test_collama_coding_groups_are_default_enabled():

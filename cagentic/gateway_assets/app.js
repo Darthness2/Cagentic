@@ -3335,6 +3335,7 @@ function handle(ev){
     const row=toolRowFor(d); if(row) finishToolRow(row,d);
     if(state.busy) showStatus(toolNow()?'tool':'thinking');
     if(/_async$/.test(d.name)) lookBeside();
+    if(d.name==='config_set') mbRefreshSettings();   // the name the greeting says
   } else if(k==='tool_progress'){
     // "Asking a helper" stood there for minutes, and nothing said whether it got anywhere.
     const row=live.toolRows.get(d.id); if(row){ row._at=d.text; if(live.thinking) paintWait(); }

@@ -2627,6 +2627,8 @@ def call_problem(name: str, args: dict, ctx: ToolContext) -> str:
         from . import github
 
         return github.problem(name, args, ctx)
+    if name == "config_set":
+        return _setting_problem(args)
     if name == "git_commit":
         from .git_tools import commit_problem
 
@@ -3942,23 +3944,40 @@ def t_config_get(args: dict, ctx: ToolContext) -> str:
     return f"{key} = {v}"
 
 
-# Keys the model is allowed to set via the config_set tool. Anything that
-# affects security posture (insecure_ssl), networking (ports/hosts), secrets
-# (tokens/keys), or process execution (MCP commands) is deliberately excluded —
-# those must be edited in the config file by the user directly.
-_CONFIG_SET_ALLOWLIST = frozenset(
-    {
-        "model",
-        "temperature",
-        "max_tokens",
-        "system_prompt",
-        "theme",
-        "editor",
-        "default_workspace",
-        "yolo",
-        "auto_continue",
-    }
-)
+# All that the model itself may change: it counts from the next message on, in every chat, and gives
+# no permission away. "theme", "editor" and "yolo" were among eight more. Nothing reads some of
+# them, and the others count from the next start only: "dark mode is on now", said the model, and
+# the page stayed light.
+_CONFIG_SET_ALLOWLIST = frozenset({"user_name"})
+# Where the user finds the others, by the words a model may ask with.
+_SETTING_PLACES = {
+    "theme appearance dark light color colour font text_size": "in Settings > Appearance",
+    "keep_alive num_ctx temperature top_ think tuning token": "in Settings > Tuning",
+    "effort": "in Settings > Models, or in the terminal with /effort",
+    "model provider api_key": "in the model menu and in Settings > Models, or in the terminal with /model",
+    "prompt instruction style tone language memory": "in Settings > Personalization",
+    "yolo approv permission sandbox tool mcp github": "in Settings > Tools",
+    "notif proactive sound": "in Settings > Notifications",
+    "voice speech": "in Settings > Voice",
+    "workspace folder director": "in Settings > General",
+}
+
+
+def _setting_problem(args: dict) -> str:
+    """Why the model can't make this change, "" when it can."""
+    key = str(args.get("key") or "").strip()
+    if key in _CONFIG_SET_ALLOWLIST:
+        name = args.get("value")
+        name = name.strip() if isinstance(name, str) else name
+        if name is not None and (not isinstance(name, str) or len(name) > 60 or "\n" in name):
+            return f"ERROR: {key} is a name, on one short line."
+        return ""
+    asked = key.casefold()
+    place = next(
+        (at for words, at in _SETTING_PLACES.items() if any(w in asked for w in words.split())),
+        "in Settings",
+    )
+    return f"ERROR: nothing was changed. '{key}' is for the user to change, {place}."
 
 
 def t_config_set(args: dict, ctx: ToolContext) -> str:
@@ -3967,20 +3986,19 @@ def t_config_set(args: dict, ctx: ToolContext) -> str:
         return "ERROR: config not available"
     from .config import save, set_value
 
-    key = args["key"]
-    val = args["value"]
-    if key not in _CONFIG_SET_ALLOWLIST:
-        return (
-            f"ERROR: config_set refuses to write '{key}'. Only user-facing keys "
-            f"are settable here ({', '.join(sorted(_CONFIG_SET_ALLOWLIST))}). "
-            f"Security/networking/secret/MCP keys must be edited in the config "
-            f"file manually."
-        )
-    if not ctx.confirm("config set", f"{key} = {val}"):
+    if problem := _setting_problem(args):
+        return problem
+    name = str(args.get("value") or "").strip() or None
+    if not ctx.confirm("config set", f"user_name = {name}"):
         return "ERROR: user denied"
-    set_value(engine.config, key, val)
+    set_value(engine.config, "user_name", name)
     save(engine.config)
-    return f"OK: {key} = {val} (saved)"
+    # The next message is asked with it. Building the prompt anew right here would make a local
+    # model read the whole chat again in the middle of its answer.
+    engine.state.update(user_name=name)
+    return (
+        f"OK: the user is called {name} from now on" if name else "OK: the user's name is removed"
+    )
 
 
 def t_sleep(args: dict, ctx: ToolContext) -> str:
@@ -5756,7 +5774,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "config_get",
-            "description": "Read a value from the persistent config (e.g. 'user_name').",
+            "description": "Read a setting (e.g. 'user_name', 'model').",
             "parameters": {
                 "type": "object",
                 "properties": {"key": {"type": "string"}},
@@ -5768,7 +5786,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "config_set",
-            "description": "Set a config value. Asks for approval.",
+            "description": (
+                "Change what the user is called: key user_name. The user changes every other "
+                "setting; for those the answer says where they find it."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
