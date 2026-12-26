@@ -561,6 +561,7 @@ class TestTagCoercion(unittest.TestCase):
 
     def test_list_tags(self) -> None:
         self.assertEqual(_as_tag_list(["work", " home "]), ["work", "home"])
+        self.assertEqual(_as_tag_list(["work, home"]), ["work", "home"])
 
     def test_empty(self) -> None:
         self.assertEqual(_as_tag_list(None), [])

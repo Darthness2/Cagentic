@@ -82,7 +82,11 @@ def _cloud(name: str) -> tuple[str, str]:
         return " ".join(w[:1].upper() + w[1:] for w in name.split("-")), build
     name = re.sub(r"^(chat)?gpt-", lambda m: "ChatGPT-" if m[1] else "GPT-", name, flags=_FLAGS)
     head = re.fullmatch(r"(\S*?\d\w*(?:\.\d+)?)-(.*)", name, re.ASCII)
-    return f"{head[1]} {head[2].replace('-', ' ')}" if head else name, build
+    if not head:
+        return name, build
+    # OpenAI writes "GPT-5.5 mini", and "GPT-5.5 Codex".
+    rest = (w if w in ("mini", "nano", "preview") else _word(w) for w in head[2].split("-"))
+    return " ".join([head[1], *rest]), build
 
 
 @functools.lru_cache(maxsize=4096)

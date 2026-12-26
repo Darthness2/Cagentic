@@ -21,7 +21,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Generator, Iterator, Literal, NamedTuple
 
-from . import hang_up, hooks, learn, mcp_config, permissions, reasoning, text_files, tuning, ui
+from . import (
+    hang_up,
+    hooks,
+    learn,
+    mcp_config,
+    permissions,
+    reasoning,
+    text_files,
+    tuning,
+    ui,
+    versions,
+)
 from .background import BackgroundExecutor
 from .background import message as background_message
 from .config import set_model_capability
@@ -91,6 +102,9 @@ _NO_USAGE = {
     "load_ms": 0,
     "write_ms": 0,
 }
+# What the requests came to in dollars, how much of it was for helpers, and how many went to a
+# model whose price isn't known.
+_NO_BILL = {"spent": 0.0, "saved": 0.0, "helpers": 0.0, "unpriced": 0}
 
 # How many identical tool-call/result repeats to tolerate before steering
 # the model. Was 2 — far too eager: any innocent duplicate tripped a steer.
@@ -111,6 +125,11 @@ COMPACT_FRACTION = tuning.BY_NAME["compact_at"].default / 100
 # for the reply, and the conversation gets at least CHAT_SHARE of it.
 REPLY_SHARE = 0.25
 CHAT_SHARE = 0.2
+# Where every message is paid for by its length, a chat is condensed as if its model read no more
+# than this at once. At 60% of a million tokens, a "thanks" to Claude Opus would cost three dollars
+# before anything got condensed. This makes it 150,000, where Anthropic's own condensing starts,
+# too, and keeps a chat below the length from which OpenAI charges double.
+PAID_WINDOW = 250_000
 # What a long file or the model's own last answer may not use up: a reasoning model needs a few
 # thousand tokens before it writes the first word.
 LONG_REPLY_SHARE = 0.2
@@ -127,6 +146,14 @@ SENT_IN_PART = (
     "the end. To have all of it read, send it in parts, raise the context length, or pick a model "
     "that can read more."
 )
+# LM Studio's usual length is 4,096, and everybody who had left it at that had an assistant that
+# can't open a file, without a word about why.
+NO_ROOM_FOR_TOOLS = (
+    "This model was loaded with only {window:,} tokens of context, too few for Cagentic's tools. It "
+    "can chat, but not open files, search the web or run anything. In the program that runs it, "
+    "load it again with a context length of 16,000 or more."
+)
+_told_no_tools: set[tuple[str, int]] = set()  # which model and length, once while Cagentic runs
 TOO_LONG = (
     "This chat is too long for this model, even with the older messages summed up. Give the model "
     "a longer context length, or start a new chat."
@@ -607,6 +634,8 @@ def _summarize_args(name: str, args: dict) -> str:
         return str(args.get("name", ""))
     if name == "note_search":
         return str(args.get("query", ""))
+    if name == "send_message":
+        return str(args.get("to", ""))
     if name == "reminder_add":
         # Without its time: the approval shows that in full, and the result as it was understood.
         return str(args.get("text", ""))[:60]
@@ -642,6 +671,16 @@ def _summarize_args(name: str, args: dict) -> str:
         return url if len(url) < 80 else url[:77] + "…"
     if name in ("calendar_event_add", "goal_create", "routine_create"):
         return str(args.get("title") or args.get("name") or args.get("prompt") or "")[:60]
+    if name in ("gh_get_issue", "gh_get_pull"):
+        number = str(args.get("number") or "").lstrip("#")
+        number = f"#{number}" if number.isdigit() else number
+        return " in ".join(part for part in (number, str(args.get("repo") or "")) if part)
+    if name == "github_api":
+        from .github import in_words
+
+        return in_words(args)[0]
+    if name.startswith("gh_") and args.get("repo") and not (args.get("path") or args.get("title")):
+        return str(args["repo"])
     # Every other tool says what it is about in one of these. "Replaced lines" without the
     # file, and "Used a skill" without its name, left the reader to guess.
     about = next((str(args[key]) for key in _ABOUT if args.get(key)), "")
@@ -790,12 +829,12 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Reminders
     (
         "reminders",
-        '- **Reminders** (reminder_add, reminder_list, reminder_done, reminder_delete,\n  reminder_update): always use reminder_add when the user says "remind me to\n  X", with the time in their words. It rings while the Cagentic app is running,\n  also in the tray, once or on days of the week. Tell them the time it is set for.',
+        '- **Reminders** (reminder_add, reminder_list, reminder_done, reminder_delete,\n  reminder_update): always use reminder_add when the user says "remind me to\n  X", with the time in their words. It rings while the Cagentic app is running,\n  also in the tray, once or on days of the week. Tell them the time it is set for.\n  Their to-do list is the same list: what has no time just stays on it.',
     ),
     # Personal OS
     (
         "life",
-        '- **Personal OS** (goal_create, goal_list, goal_update, goal_delete,\n  calendar_event_add, calendar_event_list, calendar_event_update,\n  calendar_event_delete, personal_briefing, calendar_connection_create,\n  calendar_connection_list, calendar_connection_sync, inbox_capture, inbox_list,\n  inbox_update, email_connection_create, email_connection_list,\n  email_connection_sync, routine_create, routine_list, routine_update): maintain the user\'s goals and\n  schedule as durable structured data. Use these whenever the user sets a\n  goal, reports progress, plans an event, or asks what deserves attention.\n  Check personal_briefing when planning the day and proactively mention real\n  conflicts or urgent deadlines without manufacturing urgency. Calendar\n  connections support iCalendar feeds and CalDAV; never expose stored\n  credentials, and get approval before adding or syncing a connection. The\n  unified inbox stores quick captures and email headers locally; IMAP sync does\n  not download message bodies. For something the user wants done every day or\n  week by itself ("every weekday at 8 give me the news"), use routine_create.',
+        '- **Personal OS** (goal_create, goal_list, goal_update, goal_delete,\n  calendar_event_add, calendar_event_list, calendar_event_update,\n  calendar_event_delete, personal_briefing, calendar_connection_create,\n  calendar_connection_list, calendar_connection_sync, inbox_capture, inbox_list,\n  inbox_update, email_connection_create, email_connection_list,\n  email_connection_sync, routine_create, routine_list, routine_update): maintain the user\'s goals and\n  schedule as durable structured data. Use these whenever the user sets a\n  goal, reports progress, plans an event, or asks what deserves attention.\n  Check personal_briefing when planning the day and proactively mention real\n  conflicts or urgent deadlines without manufacturing urgency.\n  {accounts} in the app\n  (Settings > Tools, under "Calendar and goals"; there is no form for it in the terminal):\n  tell them so instead of asking for a password or a private address, which would stay in\n  the chat.\n  The unified inbox stores quick captures and email headers locally; IMAP sync does\n  not download message bodies. For something the user wants done every day or\n  week by itself ("every weekday at 8 give me the news"), use routine_create.',
     ),
     # Web
     (
@@ -848,7 +887,17 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Persistent tasks
     (
         "tasks",
-        "- **Persistent tasks** (task_create, task_update, task_get, task_list,\n  task_delete, brief): a cross-session task graph for multi-step projects —\n  create tasks with dependencies, mark them done as you go.",
+        "- **Persistent tasks** (task_create, task_update, task_get, task_list,\n"
+        "  task_delete, brief): your own steps in a project that takes more than one chat.\n"
+        "  Mark each one done as you go.",
+    ),
+    # Teams
+    (
+        "teams",
+        "- **Teams** (team_create, teammate_create, send_message, coordinator_run): helpers that\n"
+        "  stay, each with a role, and know what you wrote to them before. send_message hands\n"
+        "  one its job, coordinator_run has them work and brings their answers. Like any helper,\n"
+        "  a teammate can't ask {user_name}.",
     ),
 )
 
@@ -954,6 +1003,23 @@ def _about_servers(names: list[str], user_name: str) -> str:
     )
 
 
+def _about_accounts() -> str:
+    """What the prompt says about the user's own calendar and mail.
+
+    It only said where they are connected, and a small model answered "connect your calendar
+    first" to somebody who had.
+    """
+    from . import inbox, integrations
+
+    there = []
+    if integrations.names():
+        there.append("Their calendar is connected: calendar_event_list has its events.")
+    if inbox.list_email_connections():
+        there.append("Their mailbox is connected: inbox_list has the unread mail.")
+    others = "others" if there else "their own calendar or mailbox"
+    return "\n  ".join([*there, f"The user connects {others}"])
+
+
 def _tool_sections(groups: set[str], user_name: str, servers: str = "") -> str:
     """Describe only the tools the model actually has this turn.
 
@@ -969,7 +1035,8 @@ def _tool_sections(groups: set[str], user_name: str, servers: str = "") -> str:
     for group, text in _TOOL_SECTIONS:
         if group in groups and text not in seen:
             seen.add(text)
-            out.append(text.format(user_name=user_name, servers=servers))
+            accounts = _about_accounts() if "{accounts}" in text else ""
+            out.append(text.format(user_name=user_name, servers=servers, accounts=accounts))
     return "\n".join(out)
 
 
@@ -984,6 +1051,7 @@ _ABILITIES: tuple[tuple[str, str], ...] = (
     ("shell", "opening apps and running commands"),
     ("browser", "using their Chrome browser"),
     ("git", "working with Git"),
+    ("github", "reading and opening issues, pull requests and files on GitHub"),
     ("mcp", "reaching other services (Notion, Google Drive, Slack, …) through MCP"),
 )
 
@@ -1366,7 +1434,13 @@ def process_user_input(raw: str, workspace: Path | None = None, home: Path | Non
         selected = lines[lo:hi]
         numbered = "\n".join(f"{lo + i + 1:>5}  {ln}" for i, ln in enumerate(selected))
         range_hdr = f":{s}-{e}" if s else ""
-        attachments.append(f"--- @{p}{range_hdr}  ({len(lines)} lines total) ---\n{numbered}")
+        total = f"{len(lines)} lines total"
+        if _documents.goes_on(text):
+            # A contract of 120 pages said "1105 lines total", and those were its first 24. The
+            # last line is the note that says so, and stands where the next one comes.
+            n = len(lines)
+            total = f"the first {n - 1} lines, read_file shows more from start_line={n}"
+        attachments.append(f"--- @{p}{range_hdr}  ({total}) ---\n{numbered}")
     if not attachments:
         return {"role": "user", "content": raw}
     body = raw + "\n\n" + "\n\n".join(attachments)
@@ -1453,7 +1527,11 @@ def normalize_messages_for_api(
             # models insist on taking turns. The same text twice is one request sent again.
             if role == "assistant" or cleaned["content"] != out[-1]["content"]:
                 texts = (out[-1]["content"], cleaned["content"])
-                out[-1]["content"] = "\n\n".join(t for t in texts if t.strip())
+                # What a helper found is "not a message from the user", and what the person wrote
+                # next read as a part of it.
+                reported = bool(shown[i - 1].get("_job")) and not m.get("_job")
+                between = "\n\n[The user's message]\n" if reported else "\n\n"
+                out[-1]["content"] = between.join(t for t in texts if t.strip())
             if cleaned.get("images"):
                 out[-1]["images"] = [*out[-1].get("images", []), *cleaned["images"]]
             continue
@@ -1566,6 +1644,7 @@ class StreamingToolExecutor:
         # refused call word for word, and nobody should have to say no twice.
         self._refused: set[tuple[str, str]] = set()
         self._refused_turn = -1
+        self._hooks_told: set[str] = set()
 
     def _history(self) -> list[dict] | None:
         engine = self.engine
@@ -1584,6 +1663,14 @@ class StreamingToolExecutor:
                 self.waited += time.monotonic() - since
 
         return asked
+
+    def about_hooks(self, trouble: list[str]) -> Iterator[Message]:
+        """Say once in a chat that a hook didn't work. It was only in the log, so a guard that
+        wasn't there looked like one that had nothing against it."""
+        for said in trouble:
+            if said not in self._hooks_told:
+                self._hooks_told.add(said)
+                yield Message("warn", {"text": said})
 
     def execute(self, calls):
         if not calls:
@@ -1681,7 +1768,12 @@ class StreamingToolExecutor:
             "args": args,
             "workspace": str(self.state.workspace),
         }
-        verdict, note = hooks.decision("PreToolUse", payload, cfg)
+        stopping = getattr(self.engine, "stopping", None) or (lambda: False)
+        trouble: list[str] = []
+        verdict, note = hooks.decision("PreToolUse", payload, cfg, stopping, trouble)
+        if stopping():
+            raise _Stopped
+        yield from self.about_hooks(trouble)
         if verdict == "deny":
             # Checked before can_use_tool on purpose: a hook that blocks a
             # command should not first make the user answer an approval prompt
@@ -1696,7 +1788,7 @@ class StreamingToolExecutor:
         def ask(name: str, args: dict, state: AppState) -> str:
             # Nobody should be asked about a change that can't be made. They approved an edit
             # that came without a diff, and then read that its text wasn't in the file.
-            ctx = ToolContext(state.workspace, state=state, engine=self.engine)
+            ctx = ToolContext(**state.to_tool_ctx_kwargs(), state=state, engine=self.engine)
             if problem := call_problem(name, args, ctx):
                 impossible.append(problem)
                 return "no"
@@ -1769,17 +1861,10 @@ class StreamingToolExecutor:
         if note:
             label = "hook warning" if verdict == "warn" else "hook"
             result = f"{result}\n[{label}] {note}"
-        hooks.emit(
-            "PostToolUse",
-            {
-                "event": "PostToolUse",
-                "tool": tool,
-                "args": args,
-                "result": result,
-                "workspace": str(self.state.workspace),
-            },
-            cfg,
-        )
+        payload.update(event="PostToolUse", result=result)
+        trouble.clear()
+        if said := hooks.emit("PostToolUse", payload, cfg, stopping, trouble):
+            result = f"{result}\n[hook] {said}"
 
         ok = not result.startswith("ERROR")
         first_line = result.splitlines()[0] if result else ""
@@ -1801,9 +1886,11 @@ class StreamingToolExecutor:
                 "ctx_root": str(ctx.root),
                 "images": images,
                 "undo": getattr(ctx, "undo", None),
+                "edit": getattr(ctx, "edit", ""),
             },
             task_id=tid,
         )
+        yield from self.about_hooks(trouble)
 
 
 class QueryEngine:
@@ -1925,6 +2012,8 @@ class QueryEngine:
         self._think: bool | None = None  # False: the rest of this turn goes without thoughts
         self._usage = dict(_NO_USAGE)
         self._usage_at_turn_start: dict = dict(self._usage)
+        self._bill: dict[str, float] = dict(_NO_BILL)
+        self._bill_at_turn_start: dict[str, float] = dict(self._bill)
         self._turn_started = time.monotonic()
         self._read_cache: dict = {}
         self._request_tokens = 0
@@ -1970,7 +2059,7 @@ class QueryEngine:
             "model": self.state.active_model_spec or self.model,
             "seconds": round(max(0.0, took), 1),
             **{k: v for k, v in usage.items() if v},
-            "cost": self.cost_report(usage),
+            "cost": self.cost_report(turn=True),
         }
 
     @property
@@ -1980,18 +2069,34 @@ class QueryEngine:
     def context_window(self, *, ask: bool = True) -> int:
         """The active model's input window, in tokens. With `ask` off, from what is known
         already: building the prompt must not wait for an Ollama that isn't running."""
-        from .providers import context_window_for
-
-        configured = context_window_for(self._spec, self.config or {})
-        known = self._own_window.get(self._spec, (0, 0.0))[0]
-        windows = [configured, self._model_maximum() if ask else known]
-        refused, configured_then = self._refused_window.get(self._spec, (0, 0))
-        if configured_then == configured:
-            windows.append(refused)
+        known = self._model_maximum() if ask else self._own_window.get(self._spec, (0, 0.0))[0]
+        told = self._window_told()
+        refused, told_then = self._refused_window.get(self._spec, (0, 0))
+        windows = [told, known, refused if told_then == told else 0]
         return min((w for w in windows if w > 0), default=0)
 
+    def _window_told(self) -> int:
+        """The window by the settings and what is known of the model's name, or by the program of
+        one's own that has loaded it."""
+        from .providers import context_window_for, window_by_hand
+
+        cfg = self.config or {}
+        known = self._own_window.get(self._spec, (0, 0.0))[0]
+        if known and self.own_server() and not window_by_hand(self._spec, cfg):
+            return known
+        return context_window_for(self._spec, cfg)
+
+    def own_server(self) -> bool:
+        """Whether the model runs in a program of one's own on this computer or in the house: LM
+        Studio, or llama.cpp's server. They load a model with a length that is set there."""
+        from .providers import is_public, own_service, parse_model
+
+        own = own_service(self.config or {}) if parse_model(self._spec)[0] == "openai" else ""
+        return bool(own) and not is_public(own)
+
     def _model_maximum(self) -> int:
-        """The longest window an Ollama model was made for, or 0 when that isn't known.
+        """The longest window an Ollama model was made for, or what a program of one's own has
+        loaded this one with. 0 when that isn't known.
 
         Ollama lowers a longer context length to this without a word. Going by the setting alone,
         an 8k model on the default 32k had its meter at 25% when it was full, and lost the
@@ -1999,40 +2104,80 @@ class QueryEngine:
         """
         from .providers import parse_model
 
-        spec = self._spec
+        spec, own = self._spec, self.own_server()
         ask = getattr(self.client, "model_limits", None)
-        if parse_model(spec)[0] != "ollama" or not callable(ask):
+        if not own and parse_model(spec)[0] != "ollama" or not callable(ask):
+            # OpenRouter has models by the same names as LM Studio, whose address stood here before.
+            self._own_window.pop(spec, None)
             return 0
         known, retry_at = self._own_window.get(spec, (0, 0.0))
-        if known or time.monotonic() < retry_at:
+        if known and not own or time.monotonic() < retry_at:
             return known
         try:
             limits = ask(self.model)
             found = limits.get("context") if isinstance(limits, dict) else 0
         except Exception:
             found = 0
-        known = found if isinstance(found, int) and found > 0 else 0
-        # An Ollama that isn't running is asked again in a while, not for every message.
-        self._own_window[spec] = (known, time.monotonic() + 60)
+        # Somebody who isn't running is asked again in a while, not for every message. A model that
+        # is loaded anew over there can have another length, and that is what people are advised.
+        again = 60
+        if isinstance(found, int) and found > 0:
+            known, again = found, 10
+        self._own_window[spec] = (known, time.monotonic() + again)
         return known
 
-    def cost_report(self, usage: dict | None = None) -> dict:
-        """Dollar figures for a usage record — computed here rather than in a
-        renderer so the terminal, the gateway and `/cost` all agree.
+    def _count(self, usage: dict) -> None:
+        """Adds what one request of a reply used, and what it cost."""
+        for key in _NO_USAGE:
+            self._usage[key] += usage.get(key, 0)
+        self.count_cost(usage)
 
-        `spent` is None (not 0.0) when the model has no known rate, so a
-        renderer can say "unknown" instead of implying the turn was free.
-        `saved` is what prompt caching took off the bill.
+    def count_cost(self, usage: dict, spec: str = "") -> None:
+        """Adds what one request cost: of a reply, or for something beside it (the chat's name, a
+        summary, learning), which was paid for and in no number anywhere.
+
+        Priced here, by the model that was asked and the length of this request. All tokens of a
+        chat used to be priced as the model's it was on at the end: a chat begun on this computer
+        and continued with Claude was billed as Claude's from the first word.
         """
         from .providers import cost_without_cache, estimate_cost
 
-        u = self._usage if usage is None else usage
-        spec = self.state.active_model_spec or self.model
-        cfg = self.config or {}
-        spent = estimate_cost(u, spec, cfg)
-        full = cost_without_cache(u, spec, cfg)
-        saved = None if (spent is None or full is None) else max(0.0, full - spent)
-        return {"spent": spent, "saved": saved, "model": spec}
+        cfg, spec = self.config or {}, spec or self._spec
+        spent = estimate_cost(usage, spec, cfg)
+        if spent is None:
+            self._bill["unpriced"] += 1
+            return
+        full = cost_without_cache(usage, spec, cfg)
+        self._bill["spent"] += spent
+        self._bill["saved"] += max(0.0, (full or 0.0) - spent)
+
+    def count_helper(self, helper: QueryEngine) -> None:
+        """Adds what a helper cost to the chat that sent it. "$0.01" stood under a reply whose
+        helpers had cost fifty times as much."""
+        bill = helper._bill
+        for key in ("spent", "saved", "unpriced"):
+            self._bill[key] += bill[key]
+        self._bill["helpers"] += bill["spent"]
+
+    def cost_report(self, *, turn: bool = False) -> dict:
+        """What the chat cost since it was opened, or with *turn* its current turn — computed here
+        rather than in a renderer so the terminal, the gateway and `/cost` all agree.
+
+        `spent` is None (not 0.0) when the model has no known rate, so a
+        renderer can say "unknown" instead of implying the turn was free.
+        `saved` is what prompt caching took off the bill, and `helpers` the part of `spent` that
+        helpers cost. `unpriced` says that some of the requests aren't in it.
+        """
+        base = self._bill_at_turn_start if turn else _NO_BILL
+        bill = {key: value - base[key] for key, value in self._bill.items()}
+        known = bill["spent"] > 0 or not bill["unpriced"]
+        return {
+            "spent": bill["spent"] if known else None,
+            "saved": bill["saved"] if known else None,
+            "helpers": bill["helpers"],
+            "unpriced": bill["unpriced"] > 0,
+            "model": self._spec,
+        }
 
     def tool_groups(self) -> set[str]:
         """The tool groups the model is given: the chosen ones, as far as its window has room."""
@@ -2109,13 +2254,11 @@ class QueryEngine:
         An Ollama model reads as much as the setting says, up to what it was made for. A server
         of one's own, such as LM Studio, loads a model with a length that is set there.
         """
-        from .providers import is_public, own_service, parse_model
+        from .providers import parse_model
 
-        provider = parse_model(self._spec)[0]
-        if provider == "ollama":
+        if parse_model(self._spec)[0] == "ollama":
             return self._model_maximum() == self.context_window()
-        own = own_service(self.config or {}) if provider == "openai" else ""
-        return not own or is_public(own)
+        return not self.own_server()
 
     def _more_room(self) -> str:
         """What to do about a window that is too small, as the end of a sentence."""
@@ -2135,9 +2278,14 @@ class QueryEngine:
         model and a 200k cloud model moves the threshold with it — mid-session,
         since `/model` changes `active_model_spec` and this is read per request.
         """
+        from .providers import is_paid, window_by_hand
+
         window = self.context_window()
         if window <= 0:
             return COMPACT_TOKENS
+        cfg = self.config or {}
+        if is_paid(self._spec, cfg) and not window_by_hand(self._spec, cfg):
+            window = min(window, PAID_WINDOW)
         chosen = int(window * tuning.read(self.config, "compact_at") / 100)
         scale = self._token_scale.get(self._spec, 1.0)
         fixed = estimate_tokens(self.messages[:1]) + self._tool_schema_tokens()
@@ -2156,8 +2304,14 @@ class QueryEngine:
 
     def _warn_if_hopeless(self) -> Iterator[Message]:
         """Say so once when the instructions alone nearly fill the window: every reply would
-        fail or make no sense, for a reason no amount of shortening the chat can fix."""
+        fail or make no sense, for a reason no amount of shortening the chat can fix. And when
+        there is room for no tool at all, where it is only a number in another program."""
         window = self.context_window()
+        if 0 < window < TINY_WINDOW and self.own_server() and self.state.tools_enabled:
+            if (self._spec, window) not in _told_no_tools:
+                _told_no_tools.add((self._spec, window))
+                yield Message("warn", {"text": NO_ROOM_FOR_TOOLS.format(window=window)})
+            return
         scale = self._token_scale.get(self._spec, 1.0)
         fixed = (estimate_tokens(self.messages[:1]) + self._tool_schema_tokens()) * scale
         if window <= 0 or fixed <= window * (1 - CHAT_SHARE) or self._warned_window == window:
@@ -2265,8 +2419,6 @@ class QueryEngine:
         """
         if self._refusals >= MAX_REFUSALS:
             return False
-        from .providers import context_window_for
-
         self._refusals += 1
         # LM Studio and OpenAI's newer API don't say by how much. A good part shorter, then, and
         # shorter again if that wasn't enough.
@@ -2274,10 +2426,7 @@ class QueryEngine:
         guess = sent, int(min(sent, self.context_window() or sent) * 0.7)
         counted, limit = _context_overflow(str(error)) or guess
         self._learn_size(counted)
-        self._refused_window[self._spec] = (
-            limit,
-            context_window_for(self._spec, self.config or {}),
-        )
+        self._refused_window[self._spec] = (limit, self._window_told())
         return True
 
     def _as_the_chat_began(self, what: str, items: dict[str, str], text: str) -> str:
@@ -2400,6 +2549,7 @@ class QueryEngine:
         self._warned_window = 0
         self.learner.restart()
         self._usage = dict(_NO_USAGE)
+        self._bill = dict(_NO_BILL)
 
     def _record_transcript(self, role: str, content: Any, **extra: Any) -> None:
         if not self.state.dry_run:
@@ -2418,6 +2568,33 @@ class QueryEngine:
         self.messages = [_tidy_calls(_separate_reasoning(m)) for m in messages]
         self._warned_window = 0
         self.learner.restart()
+
+    def settle_edit(self, before: list[dict], target: int) -> dict | None:
+        """What becomes of the messages that an edit, a regenerate or /retry took out of the chat:
+        those of *before* from *target* on.
+
+        With a new answer there, they stay with the message that took their place (see
+        versions.py), and that message is returned. Stopped or failed before a word was written,
+        the edit is undone, and None is returned: a good reply was gone, with nothing in its place.
+        """
+        messages, removed = self.messages, before[target:]
+        known = {m.get("_id") for m in before}
+        at = next(
+            (i for i, m in enumerate(messages) if m.get("_id") and m["_id"] not in known), None
+        )
+        answer = messages[at + 1 :] if at is not None else []
+        if at is not None and any(
+            str(m.get("content") or "").strip() or m.get("tool_calls") for m in answer
+        ):
+            self.background.leave(removed, self.session_id or "")
+            self.messages = versions.keep(removed, messages, at)
+            return self.messages[at]
+        why = messages[-1].get("ending") if at is not None else None
+        if why and why.get("how") == "failed" and removed[-1].get("ending"):
+            # What is put back had failed as well. One line says why there is no reply, the newest.
+            removed = [*removed[:-1], {**removed[-1], "ending": why}]
+        self.messages = messages[:at] + removed
+        return None
 
     def refresh_system_prompt(self) -> None:
         prompt = self._system_content()
@@ -2607,6 +2784,7 @@ class QueryEngine:
         # to be a delta against this snapshot. Without it the "tokens ... in"
         # line reported the running total while reading like a per-turn cost.
         self._usage_at_turn_start = dict(self._usage)
+        self._bill_at_turn_start = dict(self._bill)
         self._turn_started = time.monotonic()
         self.executor.waited = 0.0
         self._plan_shown_this_turn = False
@@ -2624,21 +2802,24 @@ class QueryEngine:
         _poke_browser(self.state, model=self.model, activity="thinking")
 
         visible_prompt = prompt if display_prompt is None else display_prompt
+        trouble: list[str] = []
         prompt_verdict, prompt_note = hooks.decision(
             "UserPromptSubmit",
             self._hook_payload(event="UserPromptSubmit", prompt=visible_prompt),
             self.config,
+            self.stopping,
+            trouble,
         )
         if prompt_verdict == "deny":
             yield Message("user", {"text": visible_prompt})
-            yield Message("error", {"text": f"blocked by hook: {prompt_note}"})
+            yield Message("error", {"text": f"Your hook stopped this message: {prompt_note}"})
             yield Message(
                 "done",
                 {
                     "text": "",
                     "usage": dict(self._usage),
                     "turn_usage": self.turn_usage(),
-                    "cost": self.cost_report(self.turn_usage()),
+                    "cost": self.cost_report(turn=True),
                     "session_id": self.session_id,
                 },
             )
@@ -2655,6 +2836,7 @@ class QueryEngine:
         self._turn_open = True
         yield Message("user", {"text": visible_prompt, "id": user_msg["_id"]})
         yield from notes
+        yield from self.executor.about_hooks(trouble)
 
         self._record_transcript("user", visible_prompt)
         # Stamp edits made from here on with this turn's number, so /rewind can
@@ -2690,7 +2872,7 @@ class QueryEngine:
         self._nudge, self._think = "", None
         nudged = corrected = False
         for step in range(max_steps):
-            for note in self.background.drain_notifications(self.session_id or ""):
+            for note in self.background.drain_notifications(self.session_id or "", self.messages):
                 self.messages.append(ended := background_message(note))
                 row = reported(ended)
                 yield Message("tool_call", row, task_id=note["id"])
@@ -2760,8 +2942,7 @@ class QueryEngine:
             self._refusals = 0
             self._learn_size(sum(int(usage.get(k) or 0) for k in _PROMPT_COUNTS))
             self._nudge = ""
-            for key in _NO_USAGE:
-                self._usage[key] += usage.get(key, 0)
+            self._count(usage)
 
             had_fakes, cleaned = _strip_fakes(msg.get("content") or "")
             thinking, cleaned = reasoning.split(cleaned, msg.pop("thinking", None) or "")
@@ -3035,6 +3216,7 @@ class QueryEngine:
                 "ms": final.get("total_duration_ns", 0) // 1_000_000,
                 "cache_read": final.get("cache_read_count", 0),
                 "cache_write": final.get("cache_write_count", 0),
+                "charged": final.get("charged"),
                 "load_ms": final.get("load_duration_ns", 0) // 1_000_000,
                 # Time spent writing, without loading the model and reading the
                 # chat. A 28 tokens/s model used to be shown as "3 tok/s" on its
@@ -3217,6 +3399,7 @@ class QueryEngine:
                     reply = self.client.chat(
                         model=self.model, messages=ask, tools=None, options=options, **extra
                     )
+                self.count_cost(reply.get("usage") or {})
                 result["text"] = reasoning.answer_of(str(reply.get("content") or ""))
             except Exception:
                 if not self.stopping():
@@ -3414,6 +3597,8 @@ class QueryEngine:
                     msg["images"] = images
                 if d.get("undo"):
                     msg["_undo"] = d["undo"]
+                if d.get("edit"):
+                    msg["_edit"] = d["edit"]
                 self.messages.append(msg)
                 self._record_transcript("tool", result, name=name)
                 # Told after it is written down: whoever is listening may be gone, and the work of

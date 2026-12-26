@@ -157,7 +157,7 @@ def page(app):
         errors: list[str] = []
         pg.on("pageerror", lambda exc: errors.append(str(exc)))
         pg.goto(f"http://127.0.0.1:{app[0].port}/")
-        pg.wait_for_selector("#input")
+        pg.wait_for_selector("#input:enabled")
         yield pg, errors
         browser.close()
 

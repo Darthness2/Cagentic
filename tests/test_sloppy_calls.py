@@ -214,6 +214,27 @@ def test_a_long_file_is_cut_between_lines_and_says_where_to_go_on(ctx):
         ),
         ("git_diff", {"path": "a.py", "staged": "true"}, {"paths": ["a.py"], "staged": True}),
         ("git_commit", {"message": 5, "paths": "a.py"}, {"message": "5", "paths": ["a.py"]}),
+        (
+            "git_commit",
+            {"commit_message": "Fix it", "files": '["a.py", "b.py"]'},
+            {"message": "Fix it", "paths": ["a.py", "b.py"]},
+        ),
+        ("git_log", {"limit": "3"}, {"count": 3}),
+        # These were left aside without a word: the open issues for the closed ones, the file of
+        # another branch, the folder's repository for the one that was named.
+        ("gh_list_issues", {"status": "closed", "count": 5}, {"state": "closed", "limit": 5}),
+        ("gh_get_file", {"file": "a.py", "branch": "dev"}, {"path": "a.py", "ref": "dev"}),
+        (
+            "gh_get_issue",
+            {"repository": "ada/tool", "issue_number": "12"},
+            {"repo": "ada/tool", "number": 12},
+        ),
+        (
+            "gh_create_issue",
+            {"title": "It crashes", "description": "On save"},
+            {"title": "It crashes", "body": "On save"},
+        ),
+        ("web_search", {"q": "rain", "max_results": "3"}, {"query": "rain", "limit": 3}),
         # Right already, or not clear: as it was.
         (
             "edit_file",

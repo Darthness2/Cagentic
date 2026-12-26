@@ -7,6 +7,7 @@ Falls back to readline tab-completion, then plain input().
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -17,6 +18,8 @@ from typing import Any, Callable
 from . import ui
 from .config import is_secret_key
 from .text_files import decode
+
+logger = logging.getLogger(__name__)
 
 # The one command catalog: (name, argument-spec, hint), grouped for /help.
 #
@@ -35,7 +38,8 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
             ("/rename", "<new title>", "rename the current conversation"),
             ("/delete", "<id|number>", "delete a saved conversation"),
             ("/clear", "", "delete what was said in this chat (/new keeps it)"),
-            ("/retry", "", "regenerate the most recent reply"),
+            ("/retry", "", "write the last reply anew (the app keeps both)"),
+            ("/background", "[stop <n>|all]", "what is still at work, and end it"),
         ],
     ),
     (
@@ -57,8 +61,8 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
             ),
             ("/notes", "", "list saved notes (my knowledge base)"),
             ("/note", "<name>", "show a single note"),
-            ("/remind", "[all|add|done|delete|clear]", "manage persistent reminders"),
-            ("/todo", "[add <text>|done <n>|clear]", "manage the session todo list"),
+            ("/remind", "[all|add|done|delete|clear]", "your reminders and to-dos"),
+            ("/todo", "[add <text>|done <n>|clear]", "the checklist of this chat"),
             ("/name", "[your name]", "show or set what to call you"),
         ],
     ),
@@ -179,6 +183,7 @@ def _toolbar_text(context: dict[str, object], columns: int) -> str:
     mode = _toolbar_clean(context.get("mode", "act")) or "act"
     approval = _toolbar_clean(context.get("approval", "ask")) or "ask"
     tools = _toolbar_clean(context.get("tools", "tools on")) or "tools on"
+    beside = [_toolbar_clean(context["beside"])] if context.get("beside") else []
     # Empty outside a git work tree, so a non-repo workspace shows nothing
     # rather than a confusing placeholder.
     branch = _toolbar_clean(context.get("branch", ""))
@@ -194,16 +199,16 @@ def _toolbar_text(context: dict[str, object], columns: int) -> str:
     # which is what people get wrong when several sessions are open.
     where = f"{workspace} ({branch})" if branch else workspace
     if columns >= 104:
-        parts = [mode, approval, tools, model, where]
+        parts = [mode, approval, tools, *beside, model, where]
         controls = "Enter send · Esc+Enter newline · / commands · @ files"
     elif columns >= 72:
-        parts = [mode, approval, model, where]
+        parts = [mode, approval, *beside, model, where]
         controls = "/ commands · @ files"
     elif columns >= 48:
-        parts = [mode, approval, where]
+        parts = [mode, approval, *beside, where]
         controls = "/ · @"
     else:
-        parts = [mode, approval]
+        parts = [mode, approval, *beside]
         controls = "/ · @"
 
     separator = "  |  "
@@ -644,6 +649,10 @@ def show_step_result() -> None:
         ui.meta("Ctrl-O again shows the one before it")
 
 
+class Closed(EOFError):
+    """The prompt has ended because Cagentic ends, not because somebody pressed Ctrl-D."""
+
+
 def leave_open_prompt() -> bool:
     """End the question that is on the screen, the way Ctrl-D does. False when there is none.
 
@@ -651,6 +660,33 @@ def leave_open_prompt() -> bool:
     tore through prompt_toolkit's event loop, and one time in three that waited for ever: the
     window was closed and the program stayed behind.
     """
+    return _where_the_prompt_waits(lambda app: app.is_done or app.exit(exception=Closed()))
+
+
+def above_the_prompt(show: Callable[[], object]) -> bool:
+    """Have *show* print above the question that is on the screen, on the thread that waits there.
+    What was typed stands below it afterwards, as it was. False when no question is open.
+
+    Printed from any other thread it stood in the middle of the line that somebody was typing.
+    """
+
+    def print_it(app: Any) -> None:
+        from prompt_toolkit.application import run_in_terminal
+
+        def shown() -> None:
+            try:
+                show()
+            except Exception:  # prompt_toolkit would print it and wait for Enter
+                logger.warning("could not print above the prompt", exc_info=True)
+
+        if not app.is_done:
+            run_in_terminal(shown)
+
+    return _where_the_prompt_waits(print_it)
+
+
+def _where_the_prompt_waits(do: Callable[[Any], object]) -> bool:
+    """Run *do(app)* in the event loop of the prompt that is open. Can be called from anywhere."""
     try:
         from prompt_toolkit.application.current import get_app_or_none
     except ImportError:
@@ -659,10 +695,8 @@ def leave_open_prompt() -> bool:
     loop = getattr(app, "loop", None)
     if app is None or loop is None or not app.is_running:
         return False
-
-    def end() -> None:
-        if not app.is_done:
-            app.exit(exception=EOFError())
-
-    loop.call_soon_threadsafe(end)
+    try:
+        loop.call_soon_threadsafe(do, app)
+    except RuntimeError:  # it was answered just now
+        return False
     return True

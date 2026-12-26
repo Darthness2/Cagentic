@@ -406,6 +406,61 @@ def test_a_sent_picture_is_shown_now_and_after_a_reload(page):
     assert until(lambda: page.query_selector(shown))
 
 
+def add_pictures(pg, **files: bytes) -> list[dict]:
+    """Add files by hand and wait for them; `name_ext` is the file name.ext."""
+    named = {name.replace("_", "."): data for name, data in files.items()}
+    pg.set_input_files(
+        "#fileInput",
+        files=[{"name": n, "mimeType": "image/any", "buffer": data} for n, data in named.items()],
+    )
+    assert until(lambda: pg.evaluate("_attachments.length&&_attachments.every(a=>!a.pending)"), 30)
+    return pg.evaluate("_attachments.map(({name,path,error})=>({name,path,error}))")
+
+
+def test_a_photo_from_a_phone_is_made_smaller_and_stays_upright(page, app):
+    """It was refused for its 8 MB. A phone keeps a photo lying on its side and says so in it."""
+    _gw, workspace = app
+    drawn = page.evaluate(
+        """()=>{ const c=document.createElement('canvas'); c.width=3000; c.height=2000;
+        const g=c.getContext('2d'), d=g.createImageData(3000,2000);
+        for(let i=0;i<d.data.length;i+=4){ const left=i/4%3000<1500, n=Math.random()*120;
+          d.data[i]=left?255:n; d.data[i+1]=n; d.data[i+2]=left?n:255; d.data[i+3]=255; }
+        g.putImageData(d,0,0); return c.toDataURL('image/jpeg',1).split(',')[1]; }"""
+    )
+    photo = base64.b64decode(drawn)
+    # "Turn me to the right": the red half, on the left as it is stored, belongs at the top.
+    turned = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0"
+    photo = photo[:2] + b"\xff\xe1" + (len(turned) + 2).to_bytes(2, "big") + turned + photo[2:]
+    assert len(photo) > 8 * 1024 * 1024
+    [sent] = add_pictures(page, beach_JPG=photo)
+    assert sent["name"] == "beach.jpg" and not sent["error"]
+    data = (workspace / sent["path"]).read_bytes()
+    assert len(data) < 4 * 1024 * 1024
+    seen = page.evaluate(
+        """async b=>{ const i=new Image(); i.src='data:image/jpeg;base64,'+b; await i.decode();
+        const c=document.createElement('canvas'), g=c.getContext('2d'); c.width=1; c.height=2;
+        g.drawImage(i,0,0,1,2); const [r,,b1,,r2,,b2]=g.getImageData(0,0,1,2).data;
+        return {w:i.naturalWidth,h:i.naturalHeight,redAbove:r>b1,blueBelow:b2>r2}; }""",
+        base64.b64encode(data).decode(),
+    )
+    assert seen == {"w": 1582, "h": 2372, "redAbove": True, "blueBelow": True}
+
+
+def test_other_pictures_stay_as_they_are_or_become_one_a_model_knows(page, app):
+    _gw, workspace = app
+    # One white pixel, the way Paint keeps it.
+    bmp = b"BM:\0\0\0\0\0\0\0" + b"6\0\0\0(\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\x18\0"
+    bmp += b"\0" * 24 + b"\xff\xff\xff\0"
+    small, paint, iphone = add_pictures(
+        page, lamp_png=PIXEL, paint_bmp=bmp, holiday_heic=b"\0\0\0\x18ftypheic" + b"\0" * 40
+    )
+    assert (workspace / small["path"]).read_bytes() == PIXEL
+    assert (workspace / paint["path"]).read_bytes()[:3] == b"\xff\xd8\xff"
+    assert paint["name"] == "paint.jpg"
+    # Chrome can't read what an iPhone writes. Where the window can (a Mac), it goes along.
+    assert "save it as a JPEG" in iphone["error"] and "holiday.heic" in attached(page)
+
+
 def test_what_was_sent_can_be_opened_again(page):
     """A sent file was a grey label, and a sent picture stayed 320 pixels wide."""
     page.set_input_files(

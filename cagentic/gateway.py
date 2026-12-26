@@ -36,12 +36,11 @@ import secrets
 import select
 import shutil
 import socket
-import textwrap
 import threading
 import time
 import unicodedata
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
@@ -54,6 +53,8 @@ from . import (
     documents,
     hang_up,
     hardware,
+    inbox,
+    integrations,
     local_models,
     loopback,
     magnitude,
@@ -94,17 +95,25 @@ from .ollama_client import (
 )
 from .project_scope import command_summaries
 from .providers import (
+    ACCESS,
     CLOUD,
     OPENAI_URL,
     MissingKeyError,
+    WrongKeyError,
+    ask_briefly,
     check_cloud,
+    cloud_address,
     cloud_key,
     cloud_status,
     connected,
     env_key,
+    is_paid,
     is_public,
     look_again,
+    looks_like_a_key,
+    new_key,
     ollama_host,
+    pasted_key,
     save_cloud,
     service_name,
     takes_tools,
@@ -140,7 +149,7 @@ from .services.compact import (
 from .state import ChatState
 from .token_count import count_messages
 from .tool_labels import FOLDED_GROUPS, GROUP_LABELS
-from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups, widget_call
+from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups, revert_edits, widget_call
 from .workspaces import WorkspaceError, WorkspacePolicy, in_words
 
 if TYPE_CHECKING:
@@ -175,6 +184,8 @@ STILL_WORKING = "Cagentic is still working on the previous message."
 REPLY_KEPT = 60.0
 # How many chats that were left still have their to-dos when they are opened again.
 LEFT_KEPT = 30
+# After how many seconds nobody is expected to sit and wait for a reply any more.
+LONG_REPLY = 30.0
 # How often a page that hears nothing for a while is sent a sign of life, in seconds.
 QUIET = 15.0
 # A routine leaves a model on this computer alone until nothing was said for so many seconds.
@@ -305,31 +316,6 @@ def ollama_address(typed: str) -> str:
     if parts.scheme == "https" and parts.port is None and not path:
         netloc += ":443"  # The client would add Ollama's 11434, where no https is served.
     return OllamaClient(f"{parts.scheme}://{netloc}{path}").host
-
-
-def cloud_address(typed: str) -> str:
-    """The address of OpenAI, or of a service that speaks its language, from what somebody typed.
-
-    Raises ValueError for one nothing can connect to. A page of the service, copied from its
-    documentation (".../v1/chat/completions"), stands for the service.
-    """
-    text = typed.strip().strip("\"'").strip()
-    if not text:
-        return OPENAI_URL
-    if "://" not in text:
-        text = f"{'https' if is_public(f'https://{text}') else 'http'}://{text}"
-    parts = urlparse(text)
-    if parts.scheme not in ("http", "https") or not parts.hostname or re.search(r"\s", text):
-        raise ValueError(text)
-    _ = parts.port  # which raises for one above 65535
-    path = re.sub(
-        r"/(?:chat/completions|completions|responses|models|embeddings)$",
-        "",
-        parts.path.rstrip("/"),
-    )
-    if parts.hostname.endswith("openai.com"):  # whose key must never travel unencrypted
-        return f"https://{parts.netloc}{path or '/v1'}"
-    return f"{parts.scheme}://{parts.netloc}{path}"
 
 
 _CHAT_GONE = "This chat isn't there any more. Was it deleted in another window?"
@@ -467,15 +453,34 @@ class _Chat:
         self.behind: _Chat | None = None
         self.held_up = 0.0
         self.free = 0.0  # since when a step of its reply is at work, 0 while its model is needed
-        self.saved_mark: tuple[list[str], str] = ([], "")  # how it was when it was last stored
+        self.saved_mark: tuple[list[str], str, str] = ([], "", "")  # as it was last stored
         # Where it began, to see that it was moved, and the folder it should have.
         self.opened_in: Path = engine.state.workspace
         self.missing_folder = ""
         self.deleted = False
+        self.naming: _Naming | None = None  # beside its reply
 
     @property
     def id(self) -> str:
         return str(self.session.get("id") or "")
+
+
+class _Naming(threading.Thread):
+    """A model on its way to a name for a new chat. *give* is handed it as soon as it is there."""
+
+    def __init__(self, ask: Callable[[], str], give: Callable[[str], None] | None = None) -> None:
+        super().__init__(name="cagentic-chat-title", daemon=True)
+        self._ask, self._give = ask, give
+        self.title = ""
+        self.call = hang_up.Call()
+        self.until = time.monotonic() + TITLE_PATIENCE
+        self.start()
+
+    def run(self) -> None:
+        with hang_up.on(self.call):
+            self.title = self._ask()
+        if self._give is not None:
+            self._give(self.title)
 
 
 class _Stream:
@@ -749,7 +754,9 @@ def _attachments(text: str, uploads: dict) -> list[dict]:
     return found
 
 
-def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> list[dict]:
+def _tool_details(
+    tool_calls: list[dict], messages: list[dict], start: int, edits: Collection[str] = ()
+) -> list[dict]:
     """Pair an assistant message's stored tool_calls with the result
     messages recorded right after it, in call order.
 
@@ -758,24 +765,25 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
     one {name, summary, ok, first_line} dict per call; ok is None when no
     result was found (e.g. the turn was aborted mid-call). A call the loop
     guard dropped is left out: it never ran, and the live page never showed it.
-    One that Stop came before did stand there, and it says so.
+    One that Stop came before did stand there, and it says so. *edits* are the
+    changes to files that can still be undone.
     """
     from . import tool_labels
     from .engine import _summarize_args
     from .tools import canonical_name, tidy_arguments
 
-    # Tool name, result text, whether it ran, and what it did to a memory or a skill.
-    results: list[tuple[str, str, bool, dict | None]] = []
+    # Tool name, result text, whether it ran, and what it did to a memory or a skill, or a file.
+    results: list[tuple[str, str, bool, dict | None, str]] = []
     for m in messages[start : start + len(tool_calls) * 2]:
         role = m.get("role")
         content = m.get("content") or ""
         ran = not m.get("_unrun") or content.endswith(steps.STOPPED)
         if role == "tool":
-            results.append((m.get("name", "?"), content, ran, m.get("_undo")))
+            results.append((m.get("name", "?"), content, ran, m.get("_undo"), m.get("_edit", "")))
         elif role == "user" and content.startswith("Tool result for "):
             header, _, rest = content.partition("\n")
             called = header[len("Tool result for ") :].rstrip(":")
-            results.append((called, rest, ran, m.get("_undo")))
+            results.append((called, rest, ran, m.get("_undo"), m.get("_edit", "")))
         elif role == "system":
             continue  # loop-steering notes interleave with results
         else:
@@ -793,15 +801,15 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
                 args = {}
         ok = None
         first_line = result = ""
-        ran, undo = True, None
-        for j, (rname, result, ran, undo) in enumerate(results):
+        ran, undo, edit = True, None, ""
+        for j, (rname, result, ran, undo, edit) in enumerate(results):
             if rname == name:
                 ok = not result.startswith("ERROR")
                 first_line = result.splitlines()[0][:300] if result else ""
                 results.pop(j)
                 break
         else:
-            undo = None
+            undo, edit = None, ""
         if ok is not None and not ran:
             continue
         # Under the names the live row had: "Ran command" for a call to `bash` too, and the file
@@ -820,6 +828,8 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
         if undo:
             # False once the memory or the skill has been changed again since.
             detail["undo"] = undo if _learn.kept_by(undo).still_holds(undo) else False
+        if edit in edits:
+            detail["edit"] = edit
         # What these two put on the page besides their row. The stream sends it as an event of
         # its own; a chat opened again has only the call to rebuild it from.
         if name == "show_widget" and ok and first_line.startswith("OK: displayed"):
@@ -850,19 +860,19 @@ def _written_call(messages: list[dict], start: int, content: str) -> tuple[list[
     return [], content
 
 
-# Taught to the gateway's engine only — lets the model create visual output by
-# emitting fenced ```hud blocks of JSON. The web UI parses these out of the
-# reply, renders them in a dedicated workspace, and
-# strips them from the chat text. Purely optional sugar — plain replies still
-# work — but it makes the interface feel alive.
-_HUD_INSTRUCTIONS = """=== Visual workspace ===
-Besides your normal reply, you MAY render visual output in the workspace by emitting one or more
+# Taught to the gateway's engine only — lets the model draw a card by writing a
+# fenced ```hud block of JSON. The page draws it in the reply, where the block
+# stands, and strips the block from the text. Purely optional sugar — plain
+# replies still work — but it makes the interface feel alive.
+_HUD_INSTRUCTIONS = """=== Cards in your reply ===
+Besides your normal reply, you MAY draw cards by writing one or more
 fenced code blocks with the language tag `hud`, each containing a single JSON
-object. Use them when a visual would help — comparisons, status, search hits,
-images, locations, key numbers, charts. Keep prose short when you show a panel.
+object. A card appears in your reply at the place where you write its block.
+Use them when a visual would help — comparisons, status, search hits,
+images, locations, key numbers, charts. Keep prose short when you show a card.
 
-Panel schemas (pick the type that fits; all fields optional except shown):
-  {"panel":"stats","title":"...","items":[{"label":"...","value":"...","accent":"ok|warn|hot"}]}
+Card schemas (pick the type that fits; all fields optional except shown):
+  {"panel":"stats","title":"...","items":[{"label":"...","value":"..."}]}
   {"panel":"metric","title":"...","value":"42","unit":"%","sub":"...","trend":"up|down|flat"}
   {"panel":"list","title":"...","items":["...","..."]}
   {"panel":"table","title":"...","columns":["A","B"],"rows":[["1","2"],["3","4"]]}
@@ -871,55 +881,35 @@ Panel schemas (pick the type that fits; all fields optional except shown):
   {"panel":"alert","level":"info|warn|critical","title":"...","text":"..."}
   {"panel":"progress","title":"...","items":[{"label":"...","pct":75}]}
   {"panel":"map","title":"...","lat":34.05,"lon":-118.24,"label":"..."}
-  {"panel":"bar","title":"...","labels":["Jan","Feb"],"values":[42,87]}
-  {"panel":"line","title":"...","labels":["Mon","Tue"],"datasets":[{"label":"CPU","values":[30,80]}]}
+  {"panel":"bar","title":"...","unit":"...","labels":["Jan","Feb"],"values":[42,87]}
+  {"panel":"line","title":"...","unit":"...","labels":["Mon","Tue"],"datasets":[{"label":"CPU","values":[30,80]}]}
   {"panel":"pie","title":"...","labels":["A","B","C"],"values":[40,35,25]}
-  {"panel":"clear"}   ← clears the output workspace when you want a fresh display
 
-Interactive panels render INLINE in the conversation so the user can act on
-them in context; their choice is sent back to you as a reply:
+Interactive cards let the user answer with a click; their choice is sent
+back to you as a reply:
   {"panel":"actions","title":"...","buttons":[{"label":"Yes, proceed","prompt":"Yes, go ahead"},{"label":"Cancel","prompt":"Cancel that"}]}
   {"panel":"choices","title":"...","prompt":"I choose ","options":["Red","Green","Blue"]}
   {"panel":"form","title":"...","fields":[{"name":"city","label":"City","placeholder":"e.g. Paris"}],"submit":"What's the weather in {city}?","button":"Check"}
   {"panel":"checklist","title":"...","items":["First step","Second step","Third step"]}
 
 Rules:
-- Emit `hud` blocks ONLY for things worth visualizing. Don't wrap every reply.
+- Write `hud` blocks ONLY for things worth visualizing. Don't wrap every reply.
 - Each block = exactly one JSON object, valid JSON, double quotes.
 - Use charts (bar/line/pie) for numeric comparisons, trends, and distributions.
-  They have their own colors; add "color":"#rrggbb" only if the user asks for one.
-- Use interactive panels when you want the user to pick, confirm, or fill in
+  They are drawn in shades of grey; add "color":"#rrggbb" only if the user asks for one.
+- Use interactive cards when you want the user to pick, confirm, or fill in
   something — clicking a button/choice or submitting a form sends that text
   back to you as their next message, so phrase prompts as the user would reply.
 - For `form`, the `submit` string is a template; {name} placeholders are filled
   with the matching field values when the user submits.
-- Emit {"panel":"clear"} before new panels when replacing the previous display.
-- After tool calls that return structured data, a matching panel is a nice touch.
-- Still write a brief natural-language reply alongside the panels.
-- Data panels appear in the output workspace; interactive panels appear inline
-  in the chat so the user can act on them in context.
+- After tool calls that return structured data, a matching card is a nice touch.
+- Still write a brief natural-language reply alongside the cards.
 """
 
 
 # Long enough for any real procedure; a runaway file is cut rather than shipped
 # whole to the Settings page on every open.
 _SKILL_STEPS_CHARS = 6000
-
-
-_KEY_WRAPPER = re.compile(
-    r"^(?:export\s+|setx?\s+|\$env:)?[A-Z][A-Z0-9_]*(?:KEY|TOKEN)(?:\s*[=:]\s*|\s+)(?=[^=\s])"
-    r"|^(?:Authorization:\s*)?Bearer\s+|^x-api-key:\s*",
-)
-
-
-def _pasted_key(text: str) -> str:
-    """The key itself, out of what people paste.
-
-    A line of a .env file, quotes from a chat or an invisible character from a web page were
-    stored along with the key, and all the person got was a provider that refused it.
-    """
-    seen = "".join(ch for ch in text if ch not in "\u200b\u200c\u200d\u2060\ufeff").strip()
-    return _KEY_WRAPPER.sub("", seen, count=1).strip(" \t\r\n;,\"'`\u201c\u201d\u2018\u2019")
 
 
 _URL_SIGN_IN = re.compile(r"://[^/\s@]+@")
@@ -947,20 +937,6 @@ def _changed_at(path: Path) -> float:
         return path.stat().st_mtime
     except OSError:
         return 0.0
-
-
-def _looks_like_a_key(key: str) -> bool:
-    return len(key) <= 512 and key.isascii() and not any(ch.isspace() for ch in key)
-
-
-def _wrong_company(key: str, provider: str, openai_url: str) -> str:
-    """Why *key* isn't one of *provider*'s, as far as it shows. Finding out by asking would hand
-    the key of one company to another."""
-    if provider == "anthropic" and key.startswith("sk-") and not key.startswith("sk-ant-"):
-        return "Anthropic's keys begin with sk-ant-, so this one is from another service."
-    if provider == "openai" and key.startswith("sk-ant-") and "openai.com" in openai_url:
-        return "This is a key from Anthropic. Paste it under Anthropic, below."
-    return ""
 
 
 def _skill_steps(path: object) -> str:
@@ -1102,10 +1078,13 @@ class Gateway:
         # while the one that is done, because a page can have asked for it just before.
         self._replies: dict[str, Reply] = {}
         self._replies_lock = threading.Lock()
+        # What a page has shown to a person: finished replies and cards that wait, by their ids.
+        self._noticed: set[str] = set()
         # Replies that were stopped before their message got here, see `abort_generation`.
         self._stopped: deque[str] = deque(maxlen=50)
         self._names: deque[str] = deque(maxlen=500)  # of the replies that were begun
         self._github_said: dict[str, str] = {}  # about the token saved last: see _use_github_token
+        self._connecting: list[hang_up.Call] = []  # calendars and mailboxes: see change_account
         self._late_dials: set[str] = set()  # changed during a reply, and used from its end on
         # Holds a chosen model together with its client, and with the start and end of a reply.
         self._model_lock = threading.RLock()
@@ -1191,6 +1170,8 @@ class Gateway:
         )
         # The chats of which a page has shown what ended there in the background last.
         self._looked_at: set[str] = set()
+        # The chats whose helper has just ended, until it is known whether anybody saw it.
+        self._just_back: list[str] = []
         # Held for a moment by whoever stores a chat, or changes which one is open or in memory.
         # A lock of a chat is taken before this one, or without waiting for it.
         self._chat_lock = threading.RLock()
@@ -1883,6 +1864,7 @@ class Gateway:
         state = self._left.pop(session["id"], None)
         if state is None:
             state = ChatState(self.agent.state, self._default_workspace)
+            state.todos = sessions.checklist_of(session)
         state.active_model_spec = spec
         engine = QueryEngine(
             client=client,
@@ -2050,13 +2032,16 @@ class Gateway:
         finally:
             chat.lock.release()
 
-    def _chat_mark(self, chat: _Chat) -> tuple[list[str], str]:
-        """What was said in a chat, and everything else that is stored with it."""
+    def _chat_mark(self, chat: _Chat) -> tuple[list[str], str, str]:
+        """What was said in a chat, all there is to those messages, and what is stored beside them."""
         messages = self._stored_messages(chat.engine)
-        kept = ("model", "title", "project_id", "project", "chat_config", "uploads")
-        setup = [chat.session.get(key) for key in kept]
-        rest = json.dumps([*setup, messages], default=str)
-        return sessions.said(messages), rest
+        whole = json.dumps(messages, default=str)
+        return sessions.said(messages), whole, self._setup_mark(chat.session)
+
+    @staticmethod
+    def _setup_mark(session: dict) -> str:
+        kept = ("model", "title", "project_id", "project", "chat_config", "uploads", "todos")
+        return json.dumps([session.get(key) for key in kept], default=str)
 
     def _save_current(
         self, chat: _Chat | None = None, *, allow_empty: bool = False, touch: bool = True
@@ -2073,10 +2058,14 @@ class Gateway:
         chat = chat or self._open
         session, engine = chat.session, chat.engine
         with self._chat_lock:
+            sessions.keep_checklist(session, engine.state.todos)
+            # Before it is stored, and before the list is taken that will be. A chat can be named by
+            # another thread while its reply is written: what that reply added in those milliseconds
+            # counted as stored, and never was.
+            mark = self._chat_mark(chat)
             messages = self._stored_messages(engine)
             if not messages and not allow_empty:
                 return  # don't persist empty chats
-            mark = self._chat_mark(chat)
             if mark == chat.saved_mark or (chat.emit is not None and sessions.newer(session)):
                 return
             session["messages"] = messages
@@ -2084,7 +2073,9 @@ class Gateway:
             sessions.save(session, touch=touch and mark[0] != chat.saved_mark[0])
             if session["messages"] is not messages:
                 _load(engine, session["messages"])  # somebody else added to it
-            chat.saved_mark = self._chat_mark(chat)
+                mark = self._chat_mark(chat)
+            # The rest as it is now: a chat without a name has just been given one.
+            chat.saved_mark = (*mark[:2], self._setup_mark(session))
 
     def _note_folder(self, chat: _Chat) -> None:
         """Keep where a chat was moved to ("use my site folder"), for when it is opened again.
@@ -2235,11 +2226,15 @@ class Gateway:
                 reply.end()
                 if unseen:
                     self._keep_unseen(reply.chat)
+                reply.notice = self._reply_notice(reply)
 
         with self._replies_lock:
             self._names.append(reply.id)
             reply.stop_asked = reply.id in self._stopped
             now = time.monotonic()
+            last = self._replies.get(reply.chat)
+            if last is not None and last.over and now - last.ended < 2:
+                reply.since = last.since
             for chat, done in list(self._replies.items()):
                 if done.over and now - done.ended > REPLY_KEPT:
                     del self._replies[chat]
@@ -2277,6 +2272,7 @@ class Gateway:
             written = [reply.chat for reply in self._replies.values() if not reply.over]
         # A command isn't one: a server would turn there all day.
         helped = [job.chat for job in background.running() if job.kind != "bash"]
+        helped += self._just_back  # or it said nothing for seconds, and the page asked no more
         marks = dict.fromkeys(helped, "helping") | dict.fromkeys(list(self._unseen), "new")
         marks |= dict.fromkeys(written, "answering")
         for chat in self._all_chats():
@@ -2323,6 +2319,46 @@ class Gateway:
                 "chat": chat.id,
             }
         return waits
+
+    def _reply_notice(self, reply: Reply) -> dict | None:
+        """What to tell somebody who did something else while a long reply was written; None about
+        a short one, and one that they stopped."""
+        if time.monotonic() - reply.since < LONG_REPLY:
+            return None
+        try:
+            known = self._known(reply.chat)
+            session = known.session if known else sessions.load(reply.chat)
+            messages = known.engine.messages if known else (session or {}).get("messages")
+            if not session or not messages:  # it was deleted
+                return None
+            ending, problem = messages[-1].get("ending") or {}, reply.problem
+            if not problem and ending.get("how") == "failed":
+                problem = ending["text"]
+            # An edit that was stopped is "undone": the chat is as it was before.
+            if not problem and (ending.get("how") == "stopped" or reply.outcome.get("undone")):
+                return None
+            last = self.render_messages(messages[-1:])
+            text = "".join(m["content"] for m in last if m["role"] == "assistant")
+            return proactive.reply_done(reply.chat, _shown_title(session), text, problem)
+        except Exception:
+            _log.warning("could not say that a reply is done", exc_info=True)
+            return None
+
+    def unnoticed(self) -> dict[str, dict]:
+        """What somebody who does something else should hear, by ids: what waits for them, and
+        each long reply that is done. Not what a page has shown them: the app's window isn't the
+        only one, there are the browser and its side panel, and a page says so (see `beside`)."""
+        news = self.waiting()
+        with self._replies_lock:
+            news |= {r.id: r.notice for r in self._replies.values() if r.notice}
+        return {key: item for key, item in news.items() if key not in self._noticed}
+
+    def _notice(self, chat_id: str) -> None:
+        """A person has this chat before them."""
+        self._noticed.update(key for key, p in self.waiting().items() if p["chat"] == chat_id)
+        reply = self.reply_in(chat_id) if chat_id else None
+        if reply is not None and reply.over:
+            self._noticed.add(reply.id)
 
     def works_alone(self) -> bool:
         """Is something going on that needs nobody, only a computer that stays awake?
@@ -2375,7 +2411,7 @@ class Gateway:
 
         def ready() -> bool:
             row, known = self._in_memory(spec)
-            return not known or (row.get("state") == "loaded" and not row.get("reload"))
+            return not known or model_memory.answers(row)
 
         if not self._runs_here(engine):
             with hang_up.on(call := hang_up.Call()):
@@ -2419,26 +2455,49 @@ class Gateway:
         was gone when Cagentic was closed before that. A reply that is being written takes up what
         ends meanwhile, except during its last step.
         """
-        while (ended := self._take_in(chat_id)) is None:
+        ended = self.engine.background.untold(chat_id)
+        # Only a helper has a mark while it works. It stays until the news is there.
+        marked = [chat_id] if any(note["kind"] != "bash" for note in ended) else []
+        self._just_back += marked
+        try:
+            news = self._put_into(chat_id)
+        finally:
+            for chat in marked:
+                self._just_back.remove(chat)
+        if news:
+            self._keep_unseen(chat_id)
+            self._ring(chat_id, news, True)
+
+    def _put_into(self, chat_id: str) -> list[dict]:
+        """What of it has become news: nobody is looking at the chat."""
+        while (told := self._take_in(chat_id)) is None:
             if self._quitting:
-                return  # the next start says it: see `background.catch_up`
+                return []  # the next start says it: see `background.catch_up`
             time.sleep(0.1)
+        # Nobody sees by looking at the chat what stands in another version of it.
+        self._ring(chat_id, [message for message, on_show in told if not on_show], False)
+        ended = [message for message, on_show in told if on_show]
         until = time.monotonic() + LOOKING
         while ended and chat_id not in self._looked_at and time.monotonic() < until:
             time.sleep(0.1)
         with self._chat_lock:
             if not ended or chat_id in self._looked_at:
-                return
+                return []
             self._unseen.add(chat_id)
-            rings = self.proactive_monitor.enabled
-            notices = [background.notice(chat_id, message) for message in ended if rings]
-        self._keep_unseen(chat_id)
+        return ended
+
+    def _ring(self, chat_id: str, ended: list[dict], on_show: bool) -> None:
+        with self._chat_lock:  # not while the page says that it is looking
+            if not self.proactive_monitor.enabled or (on_show and chat_id in self._looked_at):
+                return
+            notices = [background.notice(chat_id, message, on_show) for message in ended]
         for notice in notices:
             self.proactive_monitor._show(notice)
 
-    def _take_in(self, chat_id: str) -> list[dict] | None:
-        """Add what has ended to a chat; None while a reply is written there. A reply can't begin
-        meanwhile: between the calls of its tools and their results nothing else may stand."""
+    def _take_in(self, chat_id: str) -> list[tuple[dict, bool]] | None:
+        """Add what has ended to a chat, and say of each whether it is on show there. None while a
+        reply is written there. A reply can't begin meanwhile: between the calls of its tools and
+        their results nothing else may stand."""
         work = self.engine.background
         found = self._find_chat(chat_id) if work.untold(chat_id) else None
         if found is None:
@@ -2454,9 +2513,9 @@ class Gateway:
                 self._looked_at.discard(chat_id)
                 notes = work.drain_notifications(chat_id)
                 ended = [background.message(note, apart=True) for note in notes]
-                chat.engine.messages += ended
+                told = [(one, background.tell(chat.engine.messages, one)) for one in ended]
                 self._save_current(chat)
-            return ended
+            return told
         finally:
             chat.lock.release()
             self._let_go(chat)
@@ -2464,6 +2523,8 @@ class Gateway:
     def beside(self, chat: str, looking: bool = False) -> dict:
         """What goes on in the background of a chat, and what has ended there since the person's
         last message, for the page that shows it. *looking*: the person has it before them."""
+        if looking:
+            self._notice(chat)
         with self._chat_lock:
             now, jobs = time.time(), background.jobs_of(chat)
             running = [
@@ -2523,13 +2584,17 @@ class Gateway:
                 self._seen(chat_id)
         return out
 
-    def render_messages(self, messages: list[dict], uploads: dict | None = None) -> list[dict]:
+    def render_messages(
+        self, messages: list[dict], uploads: dict | None = None, edits: Collection[dict] = ()
+    ) -> list[dict]:
         """Turn stored messages into display items for the web UI. *uploads* is what the chat
-        keeps about the files that were attached in it."""
+        keeps about the files that were attached in it, and *edits* are its changes to files that
+        can still be undone."""
         out: list[dict] = []
         visible_users = _visible_user_indices(messages)
         summarised = summarised_turn(messages)
         uploads = uploads or {}
+        undoable = {str(entry.get("id")) for entry in list(edits)}
         for i, m in enumerate(messages):
             role = m.get("role")
             if role == "system":
@@ -2596,13 +2661,43 @@ class Gateway:
                     if tool_calls:
                         # Rich per-call info (args summary + outcome) so
                         # clients can re-render tool chips after a reload.
-                        msg["tool_details"] = _tool_details(tool_calls, messages, i + 1)
+                        msg["tool_details"] = _tool_details(tool_calls, messages, i + 1, undoable)
                     out.append(msg)
             # What the page said beside the text (see _ReplyRecord). A tool's result has no
             # item of its own, so what followed one goes with the message that called it.
             if out and m.get("_notes"):
                 out[-1].setdefault("notes", []).extend(m["_notes"])
         return out
+
+    def undo_edit(self, edit: str, chat: _Chat) -> dict:
+        """Take back what one step of a chat did to a file, as /undo does in the terminal."""
+        if not chat.lock.acquire(blocking=False):
+            return {"error": "A reply is being written. Undo this when it is finished."}
+        try:
+            self._catch_up(chat)
+            state = chat.engine.state
+            step = next((m for m in chat.engine.messages if edit and m.get("_edit") == edit), None)
+            later = list(state.edit_history)
+            while later and later[0].get("id") != edit:
+                del later[0]
+            if step is None or not later:
+                return {"error": "This change can't be undone any more."}
+            change = later.pop(0)
+            path = change["path"]
+            name = Path(path).name
+            if any(entry["path"] == path for entry in later):
+                return {"error": f"A later step changed {name} as well. Undo that one first."}
+            undone, problems = revert_edits([change])
+            if not undone:
+                return {"error": problems[0].replace(path, name) + "."}
+            state.update(edit_history=[e for e in state.edit_history if e is not change])
+            step["content"] = f"{step['content']}\n{steps.UNDONE}"
+            step.pop("_sent", None)
+            self._save_current(chat, touch=False)
+        finally:
+            chat.lock.release()
+        back = "is deleted again" if change["op"] == "create" else "is as it was before"
+        return {"ok": True, "said": f"{name} {back}"}
 
     def add_page(self, page: dict, chat: _Chat | None = None) -> tuple[dict, int]:
         """Keep the page beside the extension's side panel as a file for the next message.
@@ -2822,6 +2917,7 @@ class Gateway:
             "messages": self.render_messages(
                 messages if reply is None else _asked_so_far(messages, reply),
                 chat.session.get("uploads"),
+                chat.engine.state.edit_history,
             ),
             # A new chat isn't in the list yet, so nothing else says which project it was started in.
             "project_id": chat.session.get("project_id") or "",
@@ -2987,13 +3083,17 @@ class Gateway:
         """The same, and it is the open chat from here on: something is done in it."""
         return self._show(self.shown_chat(chat_id, empty))
 
-    def load_chat(self, chat_id: str) -> dict:
+    def load_chat(self, chat_id: str, job: str = "") -> dict:
+        """Open a chat. With a *job*, in the version of it that started this one."""
         chat = self._find_chat(chat_id)
         if chat is None:
             return {"error": "It has been deleted."}
         if chat.lock.acquire(blocking=False):  # not while a reply is adding to it
             try:
                 self._catch_up(chat)
+                if job and (its := versions.reveal(chat.engine.messages, background.started(job))):
+                    chat.engine.messages = its
+                    self._save_current(chat, touch=False)
             finally:
                 chat.lock.release()
         return self.current_chat(self._show(chat))
@@ -3010,8 +3110,8 @@ class Gateway:
             if chat is None:
                 return {"error": _NOT_STOPPED}
         try:
-            self._end_beside(lambda job: job.chat == chat_id)
-            proactive.dismiss_about("background", chat_id)
+            self._end_beside(background.started_for(chat_id))
+            proactive.dismiss_about("background", chat_id, gone=True)
             # Asked while the chat is still there to say where it kept them.
             folder = _safe_upload_name(chat_id)
             attachments = [kept / folder for kept in self._upload_folders()] if folder else []
@@ -3060,19 +3160,15 @@ class Gateway:
         return not any(m.get("role") == "user" for m in messages)
 
     @staticmethod
-    def _ask_title(client, model: str, msgs: list[dict]) -> str:
-        """Ask *model* for a 3-6 word title; "" when it can't give one."""
+    def _ask_title(client, model: str, msgs: list[dict], count=None) -> str:
+        """Ask *model* for a 3-6 word title; "" when it can't give one. *count* hears what that
+        used."""
         convo = "\n".join(f"{m['role']}: {_clean(m.get('content') or '')[:300]}" for m in msgs[:4])
         prompt = f"{_NAME_IT}\n\n{convo}"
         try:
             # A new chat is named before its first reply starts, so this call is time the user
             # waits through: a local model is asked not to reason about five words first.
-            if hasattr(client, "short_answer"):
-                reply = client.short_answer(model, prompt)
-            else:
-                ask = [{"role": "user", "content": prompt}]
-                reply = client.chat(model, ask, options={"temperature": 0.2}).get("content")
-            title = _as_title(_clean(reply or ""))
+            title = _as_title(_clean(ask_briefly(client, model, prompt, count=count)))
         except Exception:
             if not hang_up.stopped():
                 _log.warning("autotitle: model call failed, falling back", exc_info=True)
@@ -3124,37 +3220,57 @@ class Gateway:
         TITLE_PATIENCE is hung up on, and its chats are named by their first words from then on.
         Not every client's request can be hung up on, so it runs on its own thread while
         this waits for Stop: New chat still answers at once.
+
+        A cloud model can do both at once, so there the reply doesn't wait at all.
+        Most of them think about any question, and every new chat began a few seconds late.
         """
-        engine, session = chat.engine, chat.session
-        client, model, spec = engine.client, engine.model, self._spec_of(engine)
+        from . import subagent
+
+        engine, client, spec = chat.engine, chat.engine.client, self._spec_of(chat.engine)
+        model = engine.model
         if spec in self._slow_to_name:
             return
-        result: dict[str, str] = {}
         # An attachment by its name. Its whole path ended up in the sidebar.
         said = [
             {"role": role, "content": sessions.plain_words(text)}
             for role, text in sessions.spoken(engine.messages)[-4:]
         ]
-        asking = hang_up.Call()
 
-        def work() -> None:
-            with hang_up.on(asking):
-                result["title"] = self._ask_title(client, model, said)
+        def ask() -> str:
+            return self._ask_title(client, model, said, engine.count_cost)
 
-        worker = threading.Thread(target=work, name="cagentic-chat-title", daemon=True)
-        worker.start()
-        patience = time.monotonic() + TITLE_PATIENCE
-        while worker.is_alive() and not call.ended:
+        def give(title: str) -> None:
+            with self._chat_lock:
+                if not title or self._named_by_hand(chat.session, words):
+                    return
+                chat.session["title"] = title
+            self._show_title(chat.session, emit, save)
+
+        if is_paid(spec, engine.config or {}) or re.search(r"[:-]cloud$", model):
+            # From its own thread: a model can think for a minute before the reply has its next event.
+            # The reply stores its chat with every step, and the name with it.
+            client, save = subagent.own_client(engine), lambda: None
+            chat.naming = _Naming(ask, give)
+            return
+        naming = _Naming(ask)
+        while naming.is_alive() and not call.ended:
             if chat.behind is not None:  # it isn't slow, it answers another chat first
-                patience = time.monotonic() + TITLE_PATIENCE
-            elif time.monotonic() > patience:
+                naming.until = time.monotonic() + TITLE_PATIENCE
+            elif time.monotonic() > naming.until:
                 self._slow_to_name.add(spec)
                 break
-            worker.join(0.1)
-        asking.hang_up()
-        if not call.ended and result.get("title") and not self._named_by_hand(session, words):
-            session["title"] = result["title"]
-            self._show_title(session, emit, save)
+            naming.join(0.1)
+        naming.call.hang_up()
+        if not call.ended:
+            give(naming.title)
+
+    @staticmethod
+    def _wait_for_name(chat: _Chat, call) -> None:
+        """The reply is over, and a name was being thought of beside it: that has what is left of
+        its time, unless Stop is pressed."""
+        naming = chat.naming
+        while naming and naming.is_alive() and not call.ended and time.monotonic() < naming.until:
+            naming.join(0.1)
 
     @staticmethod
     def _named_by_hand(session: dict, given: str) -> bool:
@@ -3169,8 +3285,9 @@ class Gateway:
         title = (title or "").strip()
         chat = self._known(chat_id)
         if chat is not None:
-            chat.session["title"] = title or "New chat"
-            self._save_current(chat)
+            with self._chat_lock:  # a step of its reply can be on its way to the disk
+                chat.session["title"] = title or "New chat"
+                self._save_current(chat)
         else:
             data = sessions.load(chat_id)
             if data:
@@ -3355,7 +3472,7 @@ class Gateway:
             run.text = _clean(run.text)
             said = run.render()
             if routines.get_routine(self._routine_id):  # or it was deleted meanwhile
-                chat = routine_agent.keep(routine, said, spec or self._model_spec)
+                chat = routine_agent.keep(routine, said, spec or self._model_spec, run.stats)
                 routines.keep_chat(self._routine_id, chat)
             return said
         finally:
@@ -3394,6 +3511,9 @@ class Gateway:
         if any(job.status == "running" or now - job.finished_at < 3 * LOOKING for job in jobs):
             # A person who has gone on to another chat hears here how it ends (`_hear`).
             board["next"] = min(board["next"], 2.0)
+        # Also with the notifications off. The page doesn't ask for `chat_marks` all day because of
+        # a server, and the list of chats said nothing of its end until the page was loaded again.
+        board["chats"] = list(self._unseen)
         return board
 
     def answer_notice(self, data: dict) -> dict:
@@ -3602,7 +3722,82 @@ class Gateway:
                 **self._github_said,
             },
             "mcp": {"servers": self._mcp().overview(), "problem": self._mcp().file_problem},
+            "life": self._accounts() if "life" in active_groups(state.tool_groups) else {},
         }
+
+    @staticmethod
+    def _accounts() -> dict:
+        """The person's own calendars and mailboxes, and how each is doing."""
+
+        def row(one: dict, kind: str) -> dict:
+            said = [one["detail"].replace("in Settings > Tools", "here"), one.get("note") or ""]
+            if one.get("direction") == "both" and not one["last_error"]:
+                said.insert(1, "What you add here goes there too.")
+            return {
+                "kind": kind,
+                "id": one["id"],
+                "name": one["name"],
+                "said": " ".join(part.rstrip(".") + "." for part in said if part).rstrip("."),
+                "failed": one["status"] == "error",
+                "refused": one["refused"],
+            }
+
+        return {
+            "all": [
+                *(row(one, "calendar") for one in integrations.list_connections()),
+                *(row(one, "mailbox") for one in inbox.list_email_connections()),
+            ]
+        }
+
+    def change_account(self, data: dict) -> dict:
+        """Connect, read or disconnect one of the person's own calendars or mailboxes.
+
+        Here, a password is read by the service it is for and by nobody else. Typed into a chat it
+        stays in that chat, and a model in the cloud reads it."""
+        what, one = data.get("do"), str(data.get("id") or "")
+        mail = data.get("kind") == "mailbox"
+        insecure = bool(self.agent.state.insecure_ssl)
+        typed = {key: str(data.get(key) or "") for key in ("address", "username", "password")}
+        if what == "stop":
+            for call in list(self._connecting):
+                call.hang_up()
+            return self.get_settings()
+        call = hang_up.Call()
+        self._connecting.append(call)
+        try:
+            with hang_up.on(call):
+                if what == "add" and mail:
+                    inbox.connect(
+                        typed["address"],
+                        typed["password"],
+                        host=str(data.get("host") or ""),
+                        insecure=insecure,
+                    )
+                elif what == "add":
+                    integrations.connect(
+                        "",
+                        typed["address"],
+                        username=typed["username"],
+                        password=typed["password"],
+                        insecure=insecure,
+                    )
+                elif what == "password":
+                    there = inbox if mail else integrations
+                    there.new_password(one, typed["password"], insecure=insecure)
+                elif what == "read":  # what goes wrong stands beside it afterwards
+                    look = inbox.sync_email_connection if mail else integrations.sync_connection
+                    look(one, insecure=insecure)
+                elif what == "remove" and mail:
+                    inbox.delete_email_connection(one, remove_items=True)
+                elif what == "remove":
+                    integrations.delete_connection(one, remove_imported_events=True)
+                else:
+                    return {"error": "That didn't work. Reload the page and try again."}
+        except ValueError as exc:
+            return {"error": str(exc)}
+        finally:
+            self._connecting.remove(call)
+        return self.get_settings()
 
     def _mcp(self) -> MCPManager:
         state = self.agent.state
@@ -4123,18 +4318,7 @@ class Gateway:
 
     def background_warning(self) -> str:
         """The same about what works on in the background, in whichever chat."""
-        said, jobs = [], background.running()
-        for kind, one, many in (
-            ("dream", "A helper is still at work", "helpers are still at work"),
-            ("bash", "A command is still running", "commands are still running"),
-        ):
-            names = [textwrap.shorten(j.label, 60, placeholder="…") for j in jobs if j.kind == kind]
-            if names:
-                listed = ", ".join(names[:3]) + (f" and {len(names) - 3} more" * (len(names) > 3))
-                said.append(f"{one if len(names) == 1 else f'{len(names)} {many}'}: {listed}.")
-        if said:
-            said.append(f"If you quit now, {'it stops' if len(jobs) == 1 else 'they stop'}.")
-        return " ".join(said)
+        return background.ends_with_us()
 
     def cancel_pull(self, model: str) -> dict:
         (self.big_pulls if local_models.is_big(model) else self.pulls).cancel(model)
@@ -4904,8 +5088,8 @@ class Gateway:
         if "openai_base_url" in data:
             try:
                 cloud["openai.base_url"] = cloud_address(str(data.get("openai_base_url") or ""))
-            except ValueError:
-                errors.append(f"That address can't be used. It should look like {OPENAI_URL}")
+            except ValueError as exc:
+                errors.append(str(exc))
         for provider in CLOUD:
             field = f"{provider}_api_key"
             if field not in data:
@@ -4915,18 +5099,12 @@ class Gateway:
                 errors.append(f"{field} must be text")
                 continue
             # Empty removes the saved key. The key is stored and never sent back.
-            pasted = _pasted_key(raw_key or "")
-            if pasted and not _looks_like_a_key(pasted):
-                errors.append(
-                    "That doesn't look like an API key. Copy it again and paste only the key."
-                )
-                continue
-            saved_at = _config.get_value(cfg, "providers.openai.base_url") or OPENAI_URL
-            wrong = _wrong_company(pasted, provider, cloud.get("openai.base_url") or str(saved_at))
-            if wrong:
-                errors.append(wrong)
-                continue
-            cloud[f"{provider}.api_key"] = pasted or None
+            try:
+                cloud |= new_key(cfg, provider, raw_key or "", cloud.get("openai.base_url"))
+            except WrongKeyError as exc:
+                there = {"openai": "OpenAI, above", "anthropic": "Anthropic, below"}
+                where = f" Paste it under {there[exc.goes_to]}." if exc.goes_to else ""
+                errors.append(f"{exc}{where}")
         if len(errors) > before:
             cloud.clear()  # one without the other would send a key to a company it isn't for
         if cloud:
@@ -4937,8 +5115,8 @@ class Gateway:
                 self._check_key(provider)
             self._use_new_key()
         if "github_token" in data:
-            token = _pasted_key(str(data["github_token"] or "")) or None
-            if token and not _looks_like_a_key(token):
+            token = pasted_key(str(data["github_token"] or "")) or None
+            if token and not looks_like_a_key(token):
                 errors.append(
                     "That doesn't look like an access token. Copy it again and paste only the token."
                 )
@@ -5991,40 +6169,6 @@ class Gateway:
         engine.messages = before[:target]
         self._reply_in(chat, message, emit, replaces=(before, target))
 
-    def _settle_edit(self, engine, before: list[dict], target: int) -> dict | None:
-        """What becomes of the messages that an edit or a regenerate took out of the chat.
-
-        With a new answer there, they stay with the message that took their place, one click away
-        (see versions.py). Returns what the page has to draw for that. Stopped or failed before a
-        word was written, the edit is undone, and None is returned: a good reply was gone, with
-        nothing in its place.
-        """
-        messages, removed = engine.messages, before[target:]
-        known = {m.get("_id") for m in before}
-        at = next(
-            (i for i, m in enumerate(messages) if m.get("_id") and m["_id"] not in known), None
-        )
-        answer = messages[at + 1 :] if at is not None else []
-        if at is not None and any(
-            str(m.get("content") or "").strip() or m.get("tool_calls") for m in answer
-        ):
-            engine.messages = versions.keep(removed, messages, at)
-            self._end_started_in(removed)
-            new = engine.messages[at]
-            return {"id": new["_id"], "versions": versions.places(new, _display_user_content)}
-        why = messages[-1].get("ending") if at is not None else None
-        if why and why.get("how") == "failed" and removed[-1].get("ending"):
-            # What is put back had failed as well. One line says why there is no reply, the newest.
-            removed = [*removed[:-1], {**removed[-1], "ending": why}]
-        engine.messages = messages[:at] + removed
-        return None
-
-    def _end_started_in(self, removed: list[dict]) -> None:
-        """End what replies had started that are taken out of the chat. After Regenerate a second
-        helper did the same work beside the first, and each brought its answer."""
-        said = "\n".join(str(m.get("content")) for m in removed if m.get("role") == "tool")
-        self._end_beside(lambda job: job.id in said)
-
     def show_version(self, message_id: str, version: int, chat: _Chat | None = None) -> dict:
         """Go back to an earlier version of a message, or forward again, with all that followed."""
         chat = self._interrupt_turn(chat)
@@ -6055,7 +6199,8 @@ class Gateway:
             if target is None:
                 return {"error": NOT_IN_CHAT}
             # Truncate everything from this user message onward
-            self._end_started_in(chat.engine.messages[target:])
+            gone = [m for part in versions.every(chat.engine.messages[target:]) for m in part]
+            self._end_beside(background.started_in(gone))
             chat.engine.messages = chat_before(chat.engine.messages, target)
             self._save_current(chat)
             return self.current_chat(chat)
@@ -6110,7 +6255,10 @@ class Gateway:
         finally:
             try:
                 self._end_reply(chat)
-                kept = self._settle_edit(chat.engine, *replaces) if replaces else None
+                kept: dict | None = None  # what the page has to draw for the other versions
+                if replaces and (new := chat.engine.settle_edit(*replaces)):
+                    places = versions.places(new, _display_user_content)
+                    kept = {"id": new["_id"], "versions": places}
                 if replaces and not kept and isinstance(emit, Reply):
                     emit.outcome = {"undone": True}
                 self._save_after_turn(lambda: self._save_current(chat), emit)
@@ -6415,6 +6563,7 @@ class Gateway:
                             self._line_up(chat)
                         elif ev.kind not in _WHILE_ASKED:
                             self._step_out(chat)
+                    self._wait_for_name(chat, call)
             except Exception as e:
                 # The emit callback may discard this (a headless caller, a test
                 # stub), so log the traceback too. Flattening every failure into
@@ -6424,6 +6573,9 @@ class Gateway:
                 emit("error", {"text": f"{type(e).__name__}: {e}", "code": "other"})
             finally:
                 engine.get_ready = None
+                if chat.naming is not None:
+                    chat.naming.call.hang_up()
+                    chat.naming = None
                 record.close()
                 self._step_out(chat)
                 if call.ended:  # Stop is for everything the model does
@@ -6581,7 +6733,7 @@ class Gateway:
                 }
             chat = stopped
             try:
-                self._end_started_in(chat.engine.messages)
+                self._end_beside(background.started_for(chat.id))
                 chat.engine.reset()
                 self._save_current(chat, allow_empty=True)
                 return {
@@ -6861,6 +7013,11 @@ class Gateway:
                 unknown = sorted(set(value) - set(TOOL_GROUPS))
                 if unknown:
                     return {"ok": False, "text": f"unknown tool group(s): {', '.join(unknown)}"}
+            if arg1 in ACCESS:
+                said = self.update_settings({"_".join(arg1.split(".")[1:]): str(value or "")})
+                row = said["providers"][arg1.split(".")[1]]
+                problem = said.get("error") or row["problem"]
+                return {"ok": not said.get("error"), "text": problem or f"{row['name']}: saved"}
             _cfg.set_value(cfg, arg1, value)
             save_error = self._persist_command_config()
             if save_error:
@@ -7517,7 +7674,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json({"current": gw.new_chat(project), "chats": gw.list_chats()})
             return
         if path == "/api/chats/load":
-            cur = gw.load_chat(str(self._body().get("id", "")))
+            b = self._body()
+            cur = gw.load_chat(str(b.get("id", "")), str(b.get("job") or ""))
             self._json({"current": cur, "chats": gw.list_chats()})
             return
         if path == "/api/chats/shown":
@@ -7558,14 +7716,16 @@ class _Handler(BaseHTTPRequestHandler):
             result = gw.erase_all_data()
             self._json(result, status=409 if result.get("error") else 200)
             return
-        if path == "/api/servers":
+        if path in ("/api/servers", "/api/accounts"):
+            # One starts a program, and the other takes passwords.
             if not self._from_this_screen():
                 self._json(
                     {"error": "This can only be changed on the computer Cagentic runs on."},
                     status=403,
                 )
                 return
-            result = gw.change_server(self._body())
+            change = gw.change_server if path == "/api/servers" else gw.change_account
+            result = change(self._body())
             self._json(result, status=400 if result.get("error") else 200)
             return
         if path == "/api/files/show":
@@ -7576,6 +7736,11 @@ class _Handler(BaseHTTPRequestHandler):
             chat = self._shown_chat(b, away=True)
             result, status = gw.show_file(str(b.get("path") or ""), str(b.get("how") or ""), chat)
             self._json(result, status=status)
+            return
+        if path == "/api/files/undo":
+            b = self._body()
+            result = gw.undo_edit(str(b.get("edit") or ""), self._shown_chat(b, away=True))
+            self._json(result, status=400 if result.get("error") else 200)
             return
         if path == "/api/chats/rename":
             b = self._body()

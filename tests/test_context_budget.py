@@ -49,8 +49,22 @@ class TestContextWindowFor(unittest.TestCase):
     def test_cloud_models_do_not_inherit_the_ollama_setting(self) -> None:
         cfg = _cfg()
         cfg["ollama"]["num_ctx"] = 8192
-        self.assertEqual(context_window_for("anthropic:claude-sonnet-4-6", cfg), 200_000)
+        self.assertEqual(context_window_for("anthropic:claude-haiku-4-5", cfg), 200_000)
         self.assertEqual(context_window_for("openai:gpt-4o", cfg), 128_000)
+
+    def test_todays_cloud_models_read_a_million_tokens(self) -> None:
+        """All Claude models were taken for 200,000 and GPT-6 for 128,000: a long document that
+        fits had its middle left out, and the meter read 90% at 18."""
+        cfg = _cfg()
+        for spec, window in (
+            ("anthropic:claude-opus-5-6", 1_000_000),
+            ("anthropic:claude-sonnet-4-6", 1_000_000),
+            ("anthropic:claude-opus-4-5-20251101", 200_000),
+            ("openai:gpt-6.2-sol", 1_050_000),
+            ("openai:gpt-5.4", 1_050_000),
+            ("openai:gpt-5.4-mini", 400_000),
+        ):
+            self.assertEqual(context_window_for(spec, cfg), window, spec)
 
     def test_ollama_tags_use_num_ctx(self) -> None:
         cfg = _cfg()
@@ -68,18 +82,18 @@ class TestContextWindowFor(unittest.TestCase):
 
     def test_unknown_cloud_model_falls_back_per_provider(self) -> None:
         cfg = _cfg()
-        self.assertEqual(context_window_for("anthropic:some-future-model", cfg), 200_000)
+        self.assertEqual(context_window_for("anthropic:some-future-model", cfg), 1_000_000)
         self.assertEqual(context_window_for("openai:some-future-model", cfg), 128_000)
 
     def test_explicit_override_wins(self) -> None:
         cfg = _cfg()
-        set_model_capability(cfg, "anthropic:claude-sonnet-4-6", "context_window", 1_000_000)
-        self.assertEqual(context_window_for("anthropic:claude-sonnet-4-6", cfg), 1_000_000)
+        set_model_capability(cfg, "anthropic:claude-sonnet-4-6", "context_window", 300_000)
+        self.assertEqual(context_window_for("anthropic:claude-sonnet-4-6", cfg), 300_000)
 
     def test_malformed_override_is_ignored_not_fatal(self) -> None:
         cfg = _cfg()
-        set_model_capability(cfg, "anthropic:claude-sonnet-4-6", "context_window", "lots")
-        self.assertEqual(context_window_for("anthropic:claude-sonnet-4-6", cfg), 200_000)
+        set_model_capability(cfg, "anthropic:claude-haiku-4-5", "context_window", "lots")
+        self.assertEqual(context_window_for("anthropic:claude-haiku-4-5", cfg), 200_000)
 
     def test_empty_spec_returns_the_default(self) -> None:
         self.assertEqual(context_window_for("", _cfg(), default=4096), 4096)
@@ -89,7 +103,7 @@ class TestCommandUtilsBridge(unittest.TestCase):
     def test_uses_the_configured_model_when_none_is_passed(self) -> None:
         cfg = _cfg(model="anthropic:claude-opus-4-8")
         cfg["ollama"]["num_ctx"] = 8192
-        self.assertEqual(command_utils.context_window(cfg), 200_000)
+        self.assertEqual(command_utils.context_window(cfg), 1_000_000)
 
     def test_explicit_model_spec_overrides_the_configured_one(self) -> None:
         cfg = _cfg(model="anthropic:claude-opus-4-8")
@@ -128,9 +142,28 @@ class TestCompactThreshold(unittest.TestCase):
         return QueryEngine(client=_NullClient(), state=state, model=model_spec, config=cfg)
 
     def test_large_window_gets_a_large_budget(self) -> None:
-        engine = self._engine("anthropic:claude-sonnet-4-6", _cfg())
+        engine = self._engine("anthropic:claude-haiku-4-5", _cfg())
         self.assertEqual(engine.context_window(), 200_000)
         self.assertEqual(engine.compact_threshold(), int(200_000 * COMPACT_FRACTION))
+
+    def test_a_long_chat_is_condensed_before_every_message_costs_dollars(self) -> None:
+        """At 60% of a million tokens, a "thanks" to Claude Opus costs three dollars. The room is
+        there all the same, for a long document."""
+        engine = self._engine("anthropic:claude-opus-5-6", _cfg())
+        self.assertEqual(engine.compact_threshold(), 150_000)
+        self.assertGreater(engine._chat_budget()[1], 700_000)
+
+    def test_a_million_tokens_are_used_where_nobody_pays_for_them(self) -> None:
+        cfg = _cfg()
+        cfg["providers"]["openai"]["base_url"] = "http://localhost:8080/v1"
+        set_model_capability(cfg, "openai:big", "context_window", 1_000_000)
+        self.assertEqual(self._engine("openai:big", cfg).compact_threshold(), 600_000)
+
+    def test_a_window_written_down_by_hand_is_used_whole(self) -> None:
+        cfg = _cfg()
+        set_model_capability(cfg, "anthropic:claude-opus-5-6", "context_window", 1_000_000)
+        engine = self._engine("anthropic:claude-opus-5-6", cfg)
+        self.assertEqual(engine.compact_threshold(), 600_000)
 
     def test_small_local_window_compacts_below_its_own_limit(self) -> None:
         cfg = _cfg()

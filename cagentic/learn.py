@@ -357,10 +357,12 @@ def learn(
     window: int = 0,
     said_at: float = 0.0,
     keep: Callable[[Callable[[], dict]], dict] = lambda change: change(),
+    count: Callable[[dict], None] | None = None,
 ) -> dict | None:
     """One learning pass over `messages`, synchronously. Returns what changed, or None when the
     model isn't in memory. `keep` is handed the change to make, in case it is no longer wanted."""
     from .local_models import in_memory
+    from .providers import ask_briefly
 
     said = [text for m in messages if is_turn_start(m) and (text := typed(m))]
     if not said:
@@ -369,12 +371,7 @@ def learn(
         _log.info("learning pass: %s isn't loaded; skipped", model)
         return None
     prompt = build_request(messages, user_name, workspace, window=window, said_at=said_at)
-    if hasattr(client, "short_answer"):
-        reply = client.short_answer(model, prompt, limit=ANSWER_TOKENS)
-    else:
-        ask = [{"role": "user", "content": prompt}]
-        reply = (client.chat(model, ask, options={"temperature": 0.2}) or {}).get("content")
-    parsed = _parse(str(reply or ""))
+    parsed = _parse(ask_briefly(client, model, prompt, limit=ANSWER_TOKENS, count=count))
     if not parsed:
         _log.info("learning pass: no JSON in the reply; nothing learned")
         return {}
@@ -598,6 +595,7 @@ class _Passes:
                     window=engine.context_window(ask=False),
                     said_at=row["at"],
                     keep=keep,
+                    count=lambda usage: engine.count_cost(usage, spec),
                 )
             done = not call.ended
         finally:

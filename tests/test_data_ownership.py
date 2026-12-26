@@ -7,6 +7,7 @@ short of finding the folder by hand (gap 8).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
@@ -81,6 +82,51 @@ def test_backups_happen_at_most_daily_and_keep_a_week(tmp_path, monkeypatch):
     for day in range(1, 12):  # each day a little later than the day before
         assert storage.maybe_backup(start + day * (DAY + 60)) is not None
     assert len(storage.list_backups()) == 7
+
+
+def test_nobody_waits_until_the_daily_copy_is_made(tmp_path, monkeypatch):
+    """The first start of a day began with a copy of everything, and the window stayed empty until
+    that was done."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    storage.put("os_goals", "g1", {"id": "g1", "title": "run a 10k"})
+    connect = storage._connect
+
+    class Copying:
+        def __init__(self, db) -> None:
+            self.db = db
+
+        def backup(self, *args, **kwargs) -> None:
+            other = threading.Thread(target=storage.put, args=("os_goals", "g2", {"id": "g2"}))
+            other.start()
+            other.join(5)
+            assert not other.is_alive()
+            self.db.backup(*args, **kwargs)
+
+    @contextlib.contextmanager
+    def connected():
+        with connect() as db:
+            yield Copying(db) if threading.current_thread() is copying else db
+
+    copying = threading.current_thread()
+    monkeypatch.setattr(storage, "_connect", connected)
+    copy = storage.backup_now()
+    monkeypatch.setattr(storage, "_connect", connect)
+    assert copy and storage._sound(copy)
+    assert len(storage.list_values("os_goals")) == 2
+
+
+def test_a_copy_that_was_never_finished_does_not_stay(tmp_path, monkeypatch):
+    """It holds every chat, those as well that have been deleted since."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    storage.put("os_goals", "g1", {"id": "g1"})
+    storage.backup_now()
+    now = time.time()
+    left, at_work = (storage.backups_dir() / f"state-20260101-00000{n}.part" for n in (1, 2))
+    for part in (left, at_work):
+        part.write_bytes(b"half a copy")
+    os.utime(left, (now - 7200, now - 7200))
+    storage.delete_old_backups(now)
+    assert not left.exists() and at_work.exists() and len(storage.list_backups()) == 1
 
 
 def test_a_failed_backup_never_raises(tmp_path, monkeypatch):

@@ -641,6 +641,9 @@ def _talk(engine: QueryEngine, *said: str) -> dict:
 
 def _wait_until_quiet(engine: QueryEngine) -> None:
     """Nobody asks anything for a few minutes."""
+    # Before the wait is taken away: a thread that was only starting then went ahead with the chat
+    # and the model it had been started for, now and then on a busy computer.
+    engine.maybe_learn()
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(learn, "QUIET_SECONDS", 0.0)
         engine.maybe_learn()
