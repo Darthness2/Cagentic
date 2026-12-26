@@ -2006,10 +2006,87 @@ def test_an_ollama_that_stopped_is_started_again():
 
     started = []
     script = _Script(OllamaUnreachableError("nothing is listening at http://127.0.0.1:11434"))
-    manager = _manager(script, ensure_ollama=lambda: started.append(1) or True)
+    manager = _manager(script, ensure_ollama=lambda: started.append(1) or "")
     manager.start("llama3.2")
     _wait(manager, "llama3.2", "done")
     assert started == [1]
+
+
+def _no_ollama(monkeypatch, **hooks):
+    """A manager on a computer where nothing answers until `there` is set."""
+    from cagentic.ollama_client import OllamaUnreachableError
+
+    monkeypatch.setattr(model_hub.PullManager, "SOON", 0.02)
+    there = threading.Event()
+
+    def client():
+        if not there.is_set():
+            raise OllamaUnreachableError("nothing is listening at http://127.0.0.1:11434")
+        return _FakeClient([{"status": "success"}])
+
+    return model_hub.PullManager(client, retry_delays=(60.0,) * 4, **hooks), there
+
+
+def test_a_computer_without_ollama_is_told_what_is_missing(monkeypatch):
+    # "Ollama isn't running. If it doesn't start by itself, open it.", and that for ever, to somebody
+    # who has no Ollama to open.
+    monkeypatch.setattr(model_hub.PullManager, "SETS_UP", 0.3)
+    started, missing = [], ["Ollama isn't installed on this computer."]
+    manager, there = _no_ollama(
+        monkeypatch,
+        ensure_ollama=lambda: started.append(time.monotonic()) or "Ollama was started, but it …",
+        cannot_start=lambda: missing[0],
+    )
+    row = manager.start("llama3.2")
+    assert row["ollama"] == ""  # nobody has looked yet
+    _until(lambda: manager.list()[0]["ollama"] == "stopped")
+    row = manager.list()[0]
+    assert row["waiting"] and row["problem"] == missing[0]
+    said = "Ollama isn't installed on this computer. The download starts by itself once it is."
+    assert row["status"] == said  # and no counting down to a try that can't help
+
+    # Installed now. Its own setup starts it when it is done, and started into the middle of that it
+    # would come up without half of its files.
+    missing[0], installed = "", time.monotonic()
+    _until(lambda: manager.list()[0]["problem"] == "")
+    assert manager.list()[0]["status"].startswith("Ollama isn't running. If it doesn't start by")
+    _until(lambda: started)
+    assert started[0] - installed >= 0.3
+    there.set()
+    assert _wait(manager, "llama3.2", "done")["ollama"] == ""
+    assert len(started) == 1
+
+
+def test_why_ollama_did_not_start_is_in_the_row_of_the_download(monkeypatch):
+    why = "Ollama was started but stopped again. Open it yourself to see what it says."
+    manager, _ = _no_ollama(monkeypatch, ensure_ollama=lambda: why, cannot_start=lambda: "")
+    manager.start("llama3.2")
+    _until(lambda: why in manager.list()[0]["status"])
+    assert manager.list()[0]["status"] == f"{why} The download starts as soon as it can."
+    manager.cancel("llama3.2")
+    # On another computer it can't be started from here, and it is no use telling people to "try
+    # again" when the download does that by itself.
+    away = "Ollama can't be reached at http://nas:11434. Check that it is running there, then try again."
+    manager, _ = _no_ollama(monkeypatch, ensure_ollama=lambda: why, cannot_start=lambda: away)
+    manager.start("llama3.2")
+    _until(lambda: manager.list()[0]["problem"] == away)
+    assert manager.list()[0]["status"] == (
+        "Ollama can't be reached at http://nas:11434. Check that it is running there. "
+        "The download starts as soon as it can."
+    )
+    manager.cancel("llama3.2")
+
+
+def test_the_downloader_of_the_app_knows_whether_ollama_is_installed(monkeypatch):
+    from cagentic import desktop
+
+    client = SimpleNamespace(host="http://127.0.0.1:11434")
+    monkeypatch.setattr(desktop, "_is_a_service", lambda host: False)
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
+    downloads = model_hub.ollama_downloads(lambda: client)
+    assert downloads._cannot_start() == "Ollama isn't installed on this computer."
+    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: ["ollama", "serve"])
+    assert downloads._cannot_start() == ""
 
 
 def test_an_ollama_that_goes_away_mid_download_gets_the_time_to_come_back_by_itself(monkeypatch):
@@ -2027,7 +2104,7 @@ def test_an_ollama_that_goes_away_mid_download_gets_the_time_to_come_back_by_its
     manager = model_hub.PullManager(
         script,
         retry_delays=(60.0,),
-        ensure_ollama=lambda: started.append(time.monotonic()) and False,
+        ensure_ollama=lambda: started.append(time.monotonic()) or "Ollama couldn't be started.",
     )
     manager.start("llama3.2")
     _until(lambda: started)

@@ -1619,6 +1619,38 @@ def test_the_first_screen_goes_on_when_ollama_is_there(dialog: Dialog) -> None:
     assert "Qwen3 30B" in page.inner_text("#firstModel")
 
 
+def test_a_download_without_ollama_leads_to_ollama(dialog: Dialog) -> None:
+    """Somebody without Ollama pressed Download, and read "Your model is on its way" over a row that
+    told them to open an Ollama they didn't have. "Try now" beside it could do nothing."""
+    missing = "Ollama isn't installed on this computer."
+    row = pull(
+        "qwen3:30b",
+        status=f"{missing} The download starts by itself once it is.",
+        waiting=True,
+        ollama="stopped",
+        problem=missing,
+    )
+    dialog.says[LOADED] = {**AWAY, "problem": missing}
+    dialog.says[PULLS] = {"pulls": [row]}
+    _without_a_model(dialog, "#firstModel .mb-dl")
+    page = dialog.page
+    assert page.inner_text(".j-empty-title") == "Ollama isn’t installed yet"
+    assert "it is free" in page.inner_text(".j-empty-sub")
+    buttons = page.locator("#firstModel button")
+    assert buttons.all_inner_texts() == ["Get Ollama", "Cancel"]
+    page.route("https://ollama.com/**", lambda route: route.abort())
+    with page.expect_popup():
+        page.click("#firstModel [data-ollama-get]")
+    # Installed, and not started yet; then it is there, and the row goes on by itself.
+    isnt = "Ollama isn't running. If it doesn't start by itself, open it."
+    dialog.says[PULLS] = {"pulls": [{**row, "status": isnt, "problem": ""}]}
+    dialog.until(lambda: buttons.all_inner_texts() == ["Start Ollama", "Cancel"], "its start")
+    going = {"status": "Downloading…", "waiting": False, "ollama": "", "problem": ""}
+    dialog.says[PULLS] = {"pulls": [{**row, **going, "total": 19 * GB, "completed": GB}]}
+    dialog.until(lambda: buttons.all_inner_texts() == ["Cancel"], "the download")
+    assert page.inner_text(".j-empty-title") == "Your model is on its way"
+
+
 @pytest.mark.parametrize(
     ("problem", "title", "button"),
     [

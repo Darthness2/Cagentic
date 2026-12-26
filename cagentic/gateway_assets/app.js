@@ -2011,9 +2011,10 @@ function getFirst(model){ mbStartPull(model,modelTitle(model)); input.focus(); }
 function drawFirstModel(){
   const box=$('#firstModel'); if(!box) return;
   const pull=firstPull(), going=pull&&pull.state!=='error'&&!pull.warning, name=pull?modelTitle(pull.model):'';
+  const without=going&&pull.ollama==='stopped'?ollamaAway(pull.problem):null; // nothing is on its way then
   const say=(el,text)=>{ if(el.textContent!==text) el.textContent=text; };
-  say(box.parentElement.querySelector('.j-empty-title'),going?'Your model is on its way':'Choose a model to start');
-  say(box.parentElement.querySelector('.j-empty-sub'),going?'Write your first message now if you like. It is sent when '+name+' is ready.'
+  say(box.parentElement.querySelector('.j-empty-title'),without?without.title:going?'Your model is on its way':'Choose a model to start');
+  say(box.parentElement.querySelector('.j-empty-sub'),without?without.text:going?'Write your first message now if you like. It is sent when '+name+' is ready.'
     :'A model is what answers you. It can run on this computer or in the cloud.');
   drawCards(waysToAModel());
   if(pull){ mbDraw(box,mbDownloadRow(pull)); mbBindDownloads(box); return; }
@@ -4626,8 +4627,8 @@ function ollamaOff(){ return mem.ollama==='stopped'; }
 function ollamaSilent(){ return !!mem.slowSince&&Date.now()-Math.max(mem.slowSince,lastWord.at)>8000; }
 // What to say while it isn't there, and the one button that helps. "Start Ollama" stood on every
 // screen, also on a computer without Ollama, where all it could answer was that it isn't installed.
-function ollamaAway(){
-  const p=mem.problem, does='It downloads and runs the models on this computer', button=(at,text)=>cls=>'<button class="'+cls+'" type="button" '+at+'>'+text+'</button>';
+function ollamaAway(p=mem.problem){
+  const does='It downloads and runs the models on this computer', button=(at,text)=>cls=>'<button class="'+cls+'" type="button" '+at+'>'+text+'</button>';
   if(/isn.t installed/.test(p)) return {title:'Ollama isn’t installed yet',text:does+', and it is free. Once it is installed, this goes on by itself.',button:button('data-ollama-get','Get Ollama')};
   if(/^Ollama can.t be reached/.test(p)) return {title:'Ollama can’t be reached',text:p.replace(/^Ollama can.t be reached at (\S+)\. /,(all,at)=>at+' doesn’t answer. '),button:button('data-ollama-address','Change the address')};
   if(p) return {title:'Ollama isn’t running',text:p.replace(/^Ollama isn.t running\. /,''),button:()=>''};
@@ -7529,7 +7530,7 @@ function mbTakePulls(pulls,asked=''){
     mb.pulls=mb.pulls.filter(mbPullStands);
     // Re-render only when a download starts, ends or says something new after it ended; while one
     // runs its bar is moved in place, so a 700ms poll never steals focus or hover.
-    const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?[!!p.stopping,!!p.waiting,!!p.usable].join():p.status,p.error,p.warning].join('\u0000')).join('\u0001');
+    const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?[!!p.stopping,!!p.waiting,!!p.usable,p.ollama,p.problem].join():p.status,p.error,p.warning].join('\u0000')).join('\u0001');
     if(shape!==mb.shape){ mb.shape=shape; mbRenderDownloads(); mbRerender(); mbRecheckFiles(); }
     else { mbUpdateProgress(); mbPaintPulls(); }
     mbTellInterrupted(); mbLookAgain();
@@ -7649,7 +7650,9 @@ function mbDownloadRow(p){
   // Downloaded, but Ollama can't start it (a model newer than its llama.cpp): say why and offer
   // Delete, rather than a button whose first reply would fail. While that is being found out, a minute
   // with a big model, it is installed: too late to cancel, and good to use.
-  const action=running?(p.stopping?'':p.usable?mbUseButton(p.model,'Use now',true):(p.waiting?button('pull','Try now'):'')+button('cancel','Cancel',' quiet')):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
+  // One that waits for Ollama needs that, and goes on by itself then: "Try now" could do nothing.
+  const wait=p.ollama==='stopped'?ollamaAway(p.problem).button('mb-btn primary'):button('pull','Try now');
+  const action=running?(p.stopping?'':p.usable?mbUseButton(p.model,'Use now',true):(p.waiting?wait:'')+button('cancel','Cancel',' quiet')):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
     :p.state==='cancelled'?(mbInstalledRow(p.model)?button('delete','Delete'):''):p.blocked?button('pull','Download anyway'):p.can_retry===false?button('find','Pick another','','Pick another instead of'):button('pull','Try again');
   return '<div class="mb-dl mb-dl-'+esc(p.state)+(p.warning?' mb-dl-warn':'')+'" data-row="'+esc(p.model)+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
     '<span class="mb-dl-meta">'+(running?esc(mbProgress(p)):mbReason(p.state==='error'?(p.error||p.status):(p.warning||p.status),p.model))+'</span>'+
