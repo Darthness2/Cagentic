@@ -5443,7 +5443,11 @@ document.addEventListener('click',e=>{
 const notices={timer:0,seq:0,seen:null};
 async function lookAtNotices(){
   clearTimeout(notices.timer); const seq=++notices.seq; let next=30;
-  try{ const r=await api('/api/notices'); if(seq!==notices.seq) return; paintNotices(r); next=r.next+1; }
+  try{
+    const r=await api('/api/notices'); if(seq!==notices.seq) return; paintNotices(r); next=r.next+1;
+    // There is news in another chat, and the list doesn't say so yet.
+    if(state.chats.some(c=>!c.mark&&c.id!==state.currentId&&r.chats.includes(c.id))) lookAtChats();
+  }
   catch(e){ if(seq!==notices.seq) return; }  // no answer: the bell stays as it is
   notices.timer=setTimeout(lookAtNotices,1000*Math.max(1,Math.min(next,document.hidden?300:30)));
 }

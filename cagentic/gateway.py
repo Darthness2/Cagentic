@@ -1217,6 +1217,8 @@ class Gateway:
         )
         # The chats of which a page has shown what ended there in the background last.
         self._looked_at: set[str] = set()
+        # The chats whose helper has just ended, until it is known whether anybody saw it.
+        self._just_back: list[str] = []
         # Held for a moment by whoever stores a chat, or changes which one is open or in memory.
         # A lock of a chat is taken before this one, or without waiting for it.
         self._chat_lock = threading.RLock()
@@ -2297,6 +2299,7 @@ class Gateway:
             written = [reply.chat for reply in self._replies.values() if not reply.over]
         # A command isn't one: a server would turn there all day.
         helped = [job.chat for job in background.running() if job.kind != "bash"]
+        helped += self._just_back  # or it said nothing for seconds, and the page asked no more
         marks = dict.fromkeys(helped, "helping") | dict.fromkeys(list(self._unseen), "new")
         marks |= dict.fromkeys(written, "answering")
         for chat in self._all_chats():
@@ -2438,6 +2441,16 @@ class Gateway:
         was gone when Cagentic was closed before that. A reply that is being written takes up what
         ends meanwhile, except during its last step.
         """
+        ended = self.engine.background.untold(chat_id)
+        if all(note["kind"] == "bash" for note in ended):
+            return self._put_into(chat_id)
+        self._just_back.append(chat_id)
+        try:
+            self._put_into(chat_id)
+        finally:
+            self._just_back.remove(chat_id)
+
+    def _put_into(self, chat_id: str) -> None:
         while (told := self._take_in(chat_id)) is None:
             if self._quitting:
                 return  # the next start says it: see `background.catch_up`
@@ -3426,6 +3439,9 @@ class Gateway:
         if any(job.status == "running" or now - job.finished_at < 3 * LOOKING for job in jobs):
             # A person who has gone on to another chat hears here how it ends (`_hear`).
             board["next"] = min(board["next"], 2.0)
+        # Also with the notifications off. The page doesn't ask for `chat_marks` all day because of
+        # a server, and the list of chats said nothing of its end until the page was loaded again.
+        board["chats"] = list(self._unseen)
         return board
 
     def answer_notice(self, data: dict) -> dict:

@@ -58,11 +58,12 @@ def gw(ollama, tmp_path, monkeypatch) -> Iterator[Gateway]:
     gw.proactive_monitor.enabled = False  # what just ended would ring in the next test's folder
 
 
-def run_a_command(gw: Gateway, ollama: FakeOllama, folder: Path) -> str:
-    """A chat in which the model has started a server, and the file that says it still runs."""
+def run_a_command(gw: Gateway, ollama: FakeOllama, folder: Path) -> Path:
+    """A chat in which the model has started a server, and the file that says it still runs. A file
+    named "end" beside that ends it."""
     gw.engine.state.permissions["bash_async"] = "always"
     beat = folder / "root" / "beat"
-    command = "while true; do date +%N > beat; sleep 0.05; done"
+    command = "while [ ! -e end ]; do date +%N > beat; sleep 0.05; done"
     call = {"name": "bash_async", "arguments": {"command": command}}
     ollama.tool_calls = [{"function": call}]
     assert Turn(gw, "Start the server").ends_within(5)
@@ -318,6 +319,45 @@ def test_the_list_of_chats_says_where_a_helper_works_and_what_it_left(
     _until(lambda: gw.beside(chat, looking=True)["ended"])
     time.sleep(0.5)
     assert gw.chat_marks() == {}
+
+
+def test_the_list_of_chats_has_no_gap_between_a_helper_and_its_news(
+    gw, ollama, monkeypatch
+) -> None:
+    """The page asks until a chat says "helping" no more. Between that and "new" lay the seconds in
+    which it is found out whether somebody looks, and it had stopped asking."""
+    monkeypatch.setattr(gateway_module, "LOOKING", 0.6)
+    send_a_helper(gw, ollama)
+    chat = gw.session["id"]
+    gw.new_chat()
+    ollama.can_work.set()
+    _until(lambda: not background.running() and not gw.engine.background.untold(chat))
+    seen = []
+    while not seen or (seen[-1] != "new" and len(seen) < 300):
+        seen.append(gw.chat_marks().get(chat, ""))
+        time.sleep(0.01)
+    assert list(dict.fromkeys(seen)) == ["helping", "new"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in for a server is a sh loop")
+@pytest.mark.parametrize("bell", [True, False])
+def test_the_page_of_another_chat_hears_that_a_command_has_ended(
+    gw, ollama, tmp_path, monkeypatch, bell
+) -> None:
+    # It doesn't ask for the marks because of a server. What it does ask for says it, also when the
+    # notifications are off.
+    monkeypatch.setattr(gateway_module, "LOOKING", 0.2)
+    gw.proactive_monitor.enabled = bell
+    beat = run_a_command(gw, ollama, tmp_path)
+    chat = gw.session["id"]
+    gw.new_chat()
+    assert (gw.chat_marks(), gw.notices()["chats"]) == ({}, [])
+    beat.with_name("end").touch()
+    _until(lambda: gw.notices()["chats"] == [chat])
+    assert gw.chat_marks() == {chat: "new"}
+    _until(lambda: len(rung()) == bell)
+    gw.load_chat(chat)
+    assert gw.notices()["chats"] == []
 
 
 def test_a_chat_that_was_cleared_hears_nothing_of_what_it_had_started(gw, ollama) -> None:

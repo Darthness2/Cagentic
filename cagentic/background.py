@@ -308,10 +308,10 @@ class BackgroundExecutor:
             if command is not None and command.proc.poll() is None:
                 command.kill()
 
-    def untold(self, chat: str) -> bool:
-        """Whether something has ended that this chat doesn't know of yet."""
+    def untold(self, chat: str) -> List[dict]:
+        """What has ended and this chat doesn't know of yet."""
         with self._lock:
-            return any(n["chat"] == chat for n in self._notifications)
+            return [n for n in self._notifications if n["chat"] == chat]
 
     def drain_notifications(self, chat: str = "", of: Optional[List[dict]] = None) -> List[dict]:
         """What finished since the last call and hasn't been told to this chat. *of*: only what
