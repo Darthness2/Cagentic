@@ -518,6 +518,17 @@ class TestEditNamesOneMessage(_GatewayCase):
         self.assertIn("error", [kind for kind, _data in self.events])
         self.assertEqual(self._shown(), before)
 
+    def test_a_retry_that_fails_as_well_leaves_one_reason_the_newest(self) -> None:
+        # The buttons of the first one were gone, and below it stood a second line in red.
+        self._say("one", "two fail")
+        messages = self.gw.engine.messages
+        messages[-1] = {"role": "assistant", "content": "Half an", "ending": {"how": "failed"}}
+        self._edit("two fail", "two fail")
+        shown = self.gw.current_chat()["messages"]
+        self.assertEqual([m["content"] for m in shown], ["one", "re: one", "two fail", "Half an"])
+        told = [data["text"] for kind, data in self.events if kind == "error"]
+        self.assertEqual(shown[-1]["ending"]["text"], told[-1])
+
     def test_a_page_that_leaves_while_it_waits_gets_its_reply_all_the_same(self) -> None:
         # The turn was claimed and never released: every later message got "still working on the
         # previous message" until the app restarted. Then it was released, and the message was

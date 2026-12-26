@@ -570,6 +570,64 @@ def test_a_message_from_the_phone_is_answered_where_the_chat_works(gw, model, tm
     assert gw.session["id"] != moved["id"]
 
 
+def test_a_message_that_is_sent_twice_is_answered_once(gw, model) -> None:
+    # A waiting message is known to every window of a browser, and each of them can send it.
+    page, chat = send(gw, "tell me a story", reply="one"), gw.session["id"]
+    model.say("Once ")
+    until(lambda: page.text() == "Once ")
+    again = send(gw, "tell me a story", reply="one", chat=chat)
+    until(lambda: again.text() == "Once ")
+    model.say("upon a time.", None)
+    page.ends()
+    again.ends()
+    model.say("Another.", None)
+    send(gw, "another", reply="two").ends()
+    late = send(gw, "tell me a story", reply="one", chat=chat)
+    late.thread.join(5)
+    assert (late.status, late.answer["code"]) == (409, "sent")
+    assert saved(chat) == ["tell me a story", "Once upon a time.", "another", "Another."]
+
+
+def test_a_waiting_message_goes_out_in_the_chat_that_was_left(gw, model) -> None:
+    model.say("Once upon a time.", None)
+    chat, page = gw.session["id"], send(gw, "tell me a story")
+    page.ends()
+    shown = new_chat(gw)
+    gw.add_page_context("What the person has open in Chrome, for the chat on the screen.")
+    model.say("And then the end.", None)
+    page = send(gw, "and then?", chat=chat, away=True)
+    page.ends()
+    until(lambda: not gw.is_busy())
+    assert saved(chat)[-2:] == ["and then?", "And then the end."]
+    assert gw.session["id"] == shown, "the chat on the screen stays open"
+    assert gw._pending_context and "Chrome" not in model.asked[-1]
+
+
+def test_a_window_says_which_chat_it_shows(gw, model, tmp_path) -> None:
+    # With two windows, a reload came back with the other one's chat, and so did the meter, a file
+    # that was added and the model that was chosen.
+    model.say("Once upon a time.", None)
+    first, page = gw.session["id"], send(gw, "tell me a story")
+    page.ends()
+    second = new_chat(gw)
+    model.say("Hi.", None)
+    send(gw, "hello").ends()
+
+    begun = ask(gw, f"/api/bootstrap?chat={first}")[1]
+    assert begun["current"]["id"] == first and len(begun["current"]["messages"]) == 2
+    assert ask(gw, f"/api/context?chat={first}")[1]["id"] == first
+    file = {"name": "a.txt", "data": "aGk=", "chat": first}
+    assert f"/{first}/" in ask(gw, "/api/upload", file)[1]["path"]
+    assert gw.session["id"] == second, "looking opens nothing"
+    assert ask(gw, "/api/chats/shown", {"chat": first})[0] == 200
+    assert gw.session["id"] == first
+    # Deleted in another window, or a new chat that never had a message.
+    ask(gw, "/api/chats/delete", {"id": first})
+    assert ask(gw, f"/api/bootstrap?chat={first}")[1]["current"]["id"] == gw.session["id"]
+    empty = ask(gw, "/api/bootstrap?chat=0123456789ab&empty=1")[1]["current"]
+    assert (empty["id"], empty["messages"]) == ("0123456789ab", [])
+
+
 def test_what_the_chats_have_in_common_counts_in_all_of_them_at_once(gw, model) -> None:
     first, page = gw._open, send(gw, "first story")
     page.first("user")

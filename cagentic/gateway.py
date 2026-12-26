@@ -477,11 +477,12 @@ class _NoReply(OllamaError):
 
 
 class _Refused(Exception):
-    """A request that isn't carried out. The text is what the person reads."""
+    """A request that isn't carried out. The text is what the person reads, and *code* tells the
+    page about one that it can deal with itself."""
 
-    def __init__(self, status: int, text: str) -> None:
+    def __init__(self, status: int, text: str, code: str = "") -> None:
         super().__init__(text)
-        self.status = status
+        self.status, self.code = status, code
 
 
 def _in_plain_words(exc: Exception) -> str:
@@ -1007,6 +1008,7 @@ class Gateway:
         self._replies_lock = threading.Lock()
         # Replies that were stopped before their message got here, see `abort_generation`.
         self._stopped: deque[str] = deque(maxlen=50)
+        self._names: deque[str] = deque(maxlen=500)  # of the replies that were begun
         # Holds a chosen model together with its client, and with the start and end of a reply.
         self._model_lock = threading.RLock()
         self._default_workspace = agent.state.workspace.resolve()
@@ -1267,9 +1269,9 @@ class Gateway:
 
     def _resolve(self, name: str, args: dict, state) -> str:
         # Whose call this is, its state says: tools can run on threads of their own.
-        chat = next((c for c in self._all_chats() if c.engine.state is state), self._open)
-        emit = chat.emit
-        if emit is None:
+        chat = next((c for c in self._all_chats() if c.engine.state is state), None)
+        emit = chat.emit if chat is not None else None
+        if chat is None or emit is None:
             return "unanswered"
         import uuid
 
@@ -2046,6 +2048,7 @@ class Gateway:
                 reply.end()
 
         with self._replies_lock:
+            self._names.append(reply.id)
             reply.stop_asked = reply.id in self._stopped
             now = time.monotonic()
             for chat, done in list(self._replies.items()):
@@ -2056,6 +2059,10 @@ class Gateway:
             threading.Thread(target=write, name="cagentic-reply", daemon=True).start()
         except RuntimeError:  # no thread to be had: the page gets it when it is done
             write()
+
+    def is_named(self, reply_id: str) -> bool:
+        with self._replies_lock:
+            return reply_id in self._names
 
     def reply_in(self, chat_id: str, reply_id: str = "") -> Reply | None:
         """The reply being written in a chat, or the one that was just finished there."""
@@ -2552,8 +2559,8 @@ class Gateway:
         engine.project_context = "\n\n".join(text for text in context if text)
         engine.refresh_system_prompt()
 
-    def open_shown_chat(self, chat_id: str, empty: bool = False) -> _Chat:
-        """The chat a window is showing, which is the open one from here on.
+    def shown_chat(self, chat_id: str, empty: bool = False) -> _Chat:
+        """The chat a window is showing; the open one for a client that doesn't say.
 
         Every window can show another chat: the desktop app, a browser tab, the side panel in
         Chrome. What was typed in one went into whatever another had opened last, and Regenerate
@@ -2567,7 +2574,11 @@ class Gateway:
             chat = self._begin_chat(chat_id=chat_id)
         if chat is None:
             raise _Refused(409, "This chat was deleted in another window.")
-        return self._show(chat)
+        return chat
+
+    def open_shown_chat(self, chat_id: str, empty: bool = False) -> _Chat:
+        """The same, and it is the open chat from here on: something is done in it."""
+        return self._show(self.shown_chat(chat_id, empty))
 
     def load_chat(self, chat_id: str) -> dict:
         chat = self._find_chat(chat_id)
@@ -4751,14 +4762,22 @@ class Gateway:
             "ui": "/",
         }
 
-    def bootstrap(self) -> dict:
+    def bootstrap(self, chat_id: str = "", empty: bool = False) -> dict:
+        """All that a page begins with. One that is reloaded says which chat it was showing: with
+        two windows it came back with the other one's."""
+        chats = self.list_chats()  # first: it takes in what the terminal has added to a chat
+        try:
+            chat = self.shown_chat(chat_id, empty)
+        except _Refused:  # deleted meanwhile
+            chat = self._open
         settings = self.get_settings()
+        settings.update(model=chat.spec, workspace=str(chat.engine.state.workspace))
         return {
             "version": __import__("cagentic").__version__,
             "user_name": self.agent.state.user_name,
-            "model": self._model_spec,
-            "chats": self.list_chats(),
-            "current": self.current_chat(),
+            "model": chat.spec,
+            "chats": chats,
+            "current": self.current_chat(chat),
             "settings": settings,
             "projects": self.list_projects(),
             "commands": self.list_commands(),
@@ -5110,6 +5129,10 @@ class Gateway:
                 {k: v for k, v in m.items() if k != "_replaced"} for m in removed
             ]
             return True
+        why = messages[-1].get("ending") if at is not None else None
+        if why and why.get("how") == "failed" and removed[-1].get("ending"):
+            # What is put back had failed as well. One line says why there is no reply, the newest.
+            removed = [*removed[:-1], {**removed[-1], "ending": why}]
         engine.messages = messages[:at] + removed
         return False
 
@@ -6060,7 +6083,8 @@ class _Handler(BaseHTTPRequestHandler):
         except (_ClientGone, ConnectionError):
             self.close_connection = True
         except _Refused as exc:
-            self._json({"error": str(exc)}, status=exc.status)
+            code = {"code": exc.code} if exc.code else {}
+            self._json({"error": str(exc), **code}, status=exc.status)
         except Exception as exc:
             _log.exception("%s %s failed", self.command, self.path.split("?")[0])
             self._fail(_in_plain_words(exc))
@@ -6178,7 +6202,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._deny()
                 return
         if path == "/api/bootstrap":
-            self._json(self._gw().bootstrap())
+            self._json(self._gw().bootstrap(*self._chat_asked_for()))
         elif path == "/api/upload":
             asked = parse_qs(urlparse(self.path).query).get("path") or [""]
             found = self._gw().read_picture(asked[0])
@@ -6198,7 +6222,7 @@ class _Handler(BaseHTTPRequestHandler):
                 raise _Refused(404, REPLY_GONE)
             self._follow(reply, int(after) if re.fullmatch(r"[0-9]{1,9}", after) else 0)
         elif path == "/api/context":
-            self._json(self._gw().context_status())
+            self._json(self._gw().context_status(self._gw().shown_chat(*self._chat_asked_for())))
         elif path == "/api/commands":
             self._json({"commands": self._gw().list_commands()})
         elif path == "/api/devices":
@@ -6321,8 +6345,11 @@ class _Handler(BaseHTTPRequestHandler):
             # "message" is the web UI's key; "prompt" is the Collama-compat
             # alias kept for existing clients. Accept either.
             message = str(b.get("message") or b.get("prompt") or "").strip()
+            name = str(b.get("reply") or "")
             # A page says which chat it shows (`chat`), another client which one it means (`id`).
-            session_id = str(b.get("id") or "")
+            session_id, away = str(b.get("id") or ""), b.get("away") is True
+            if self._sent_already(session_id or str(b.get("chat") or ""), name):
+                return
             elsewhere = bool(session_id) and session_id != gw.session["id"]
             chat: _Chat | None = None
             if b.get("client") == "collama" and not elsewhere:
@@ -6338,7 +6365,9 @@ class _Handler(BaseHTTPRequestHandler):
                         self._json(result, status=status)
                         return
             else:
-                shown = self._shown_chat(b)
+                # `away`: a message that waited in a chat for the reply before it, and the person
+                # has left that chat since. It goes out without opening the chat again.
+                shown = self._shown_chat(b, away)
                 if not shown.spec:
                     raise _Refused(409, NO_MODEL)
                 # Refused before an SSE response begins. The browser can then roll back its
@@ -6346,16 +6375,15 @@ class _Handler(BaseHTTPRequestHandler):
                 # message as sent.
                 chat = gw._claim(shown)
                 if chat is None:
-                    raise _Refused(409, STILL_WORKING)
+                    raise _Refused(409, STILL_WORKING, "busy")
             # A client that cannot draw charts says so, and the model is never told they
             # exist. Absent means "can render them", so existing clients are unaffected.
             raw_panels = b.get("panels")
             panels = raw_panels if isinstance(raw_panels, bool) else None
-            name = str(b.get("reply") or "")
             if chat is None:
                 self._stream_session(session_id, message, panels, name)
             else:
-                self._stream_chat(message, chat, panels, name)
+                self._stream_chat(message, chat, panels, name, add_pages=not away)
             return
         if path == "/api/chat/edit":
             b = self._body()
@@ -6459,6 +6487,11 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/chats/load":
             cur = gw.load_chat(str(self._body().get("id", "")))
             self._json({"current": cur, "chats": gw.list_chats()})
+            return
+        if path == "/api/chats/shown":
+            # A window that is being used: what is chosen in it (the model) is for its chat.
+            self._shown_chat(self._body())
+            self._json({"ok": True})
             return
         if path == "/api/chats/config":
             b = self._body()
@@ -6605,7 +6638,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/upload":
             b = self._body(max_bytes=self._MAX_UPLOAD_BODY)
-            chat = self._shown_chat(b)
+            # A large one can arrive when its chat has been left. That doesn't open it again.
+            chat = self._shown_chat(b, away=True)
             result, status = gw.save_upload(
                 str(b.get("name") or ""), str(b.get("data") or ""), chat
             )
@@ -6632,9 +6666,15 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._json({"error": "This was no longer waiting for an answer."}, status=409)
 
-    def _shown_chat(self, body: dict) -> _Chat:
+    def _shown_chat(self, body: dict, away: bool = False) -> _Chat:
         """The chat the window shows, by what its page says (see `open_shown_chat`)."""
-        return self._gw().open_shown_chat(str(body.get("chat") or ""), bool(body.get("empty")))
+        find = self._gw().shown_chat if away else self._gw().open_shown_chat
+        return find(str(body.get("chat") or ""), bool(body.get("empty")))
+
+    def _chat_asked_for(self) -> tuple[str, bool]:
+        """The same from the address of a request that has no body."""
+        asked = parse_qs(urlparse(self.path).query)
+        return (asked.get("chat") or [""])[0], (asked.get("empty") or [""])[0] == "1"
 
     def _begin_sse(self) -> _Stream:
         """Set up SSE response headers and return an emit callback."""
@@ -6646,6 +6686,17 @@ class _Handler(BaseHTTPRequestHandler):
 
         self._emit = _Stream(self)
         return self._emit
+
+    def _sent_already(self, chat_id: str, name: str) -> bool:
+        """Whether the reply of that name has been begun. Two windows can send the same waiting
+        message, and one that got no answer sends it again: it is answered once."""
+        if not name or not self._gw().is_named(name):
+            return False
+        reply = self._gw().reply_in(chat_id, name)
+        if reply is None:
+            raise _Refused(409, "This message has been sent already.", "sent")
+        self._follow(reply)
+        return True
 
     def _follow(self, reply: Reply, after: int = 0) -> None:
         """Send the page *reply*, from event *after* on, until it is over or the page is gone.

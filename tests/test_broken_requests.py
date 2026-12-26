@@ -119,7 +119,7 @@ def test_an_edit_of_no_message_in_particular_does_not_block_the_chat(gw) -> None
 def test_a_failure_inside_is_a_sentence_for_the_page_and_a_line_in_the_log(
     gw, monkeypatch, caplog
 ) -> None:
-    def fail():
+    def fail(_chat):
         raise RuntimeError("secret detail")
 
     monkeypatch.setattr(gw, "context_status", fail)

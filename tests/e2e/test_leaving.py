@@ -135,6 +135,16 @@ def send(page, text):
     page.wait_for_selector(f".msg-row.user:has-text('{text}')")
 
 
+def open_chat(page, title):
+    page.click(f"#sessionList .ci-title:has-text('{title}')")
+    until(lambda: page.locator(".msg-row.user").first.inner_text().startswith(title), True)
+
+
+def new_chat(page):
+    page.click("#sidebarNewChatBtn")
+    page.wait_for_selector(".j-empty")
+
+
 def reply(page):
     """What the last reply says so far."""
     rows = page.locator(".msg-row.assistant .msg-body")
@@ -231,3 +241,128 @@ def test_a_connection_that_breaks_costs_nothing(app, model, window):
     until(lambda: reply(page), "First of a tale. And the rest.")
     until(lambda: answering(page), False)
     assert page.locator(".note-row").count() == 0
+
+
+# -- another chat ------------------------------------------------------------------------------
+
+
+def test_a_reply_goes_on_while_another_chat_is_open(app, model, window):
+    page = window()
+    send(page, "tale one")
+    until(lambda: reply(page), "First of tale one.")
+    new_chat(page)
+    assert not answering(page) and page.input_value("#input") == ""
+    assert page.evaluate("document.activeElement.id") == "input"
+    send(page, "tale two")
+    until(lambda: reply(page), "First of tale two.")
+
+    # Both are being written. Each has its own Stop, and what comes is drawn where it belongs.
+    open_chat(page, "tale one")
+    until(lambda: reply(page), "First of tale one.")
+    assert answering(page) and page.inner_text(".think-label").startswith("Thought")
+    model.go("tale one")
+    until(lambda: reply(page), "First of tale one. And the rest.")
+    until(lambda: answering(page), False)
+    open_chat(page, "tale two")
+    until(lambda: reply(page), "First of tale two.")
+    page.click("#stopBtn")
+    page.wait_for_selector(".ending:has-text('This reply was stopped.')")
+    until(app.is_busy, False)
+    assert saved("tale one") == ["tale one", "First of tale one. And the rest."]
+    assert saved("tale two") == ["tale two", "First of tale two."]
+
+
+def test_a_reply_that_ended_meanwhile_is_all_there(app, model, window):
+    page = window()
+    send(page, "tale one")
+    until(lambda: reply(page), "First of tale one.")
+    new_chat(page)
+    model.go("tale one")
+    until(app.is_busy, False)
+    open_chat(page, "tale one")
+    until(lambda: reply(page), "First of tale one. And the rest.")
+    assert not answering(page) and page.locator(".note-row").count() == 0
+
+
+def test_an_approval_waits_in_its_own_chat(model, window, tmp_path):
+    page = window()
+    send(page, "write it down")
+    page.wait_for_selector(".perm-box .yes")
+    new_chat(page)
+    assert page.locator(".perm-box").count() == 0
+    open_chat(page, "write it down")
+    page.click(".perm-box .yes")
+    model.go("write it down")
+    until(lambda: reply(page), "First of write it down. And the rest.")
+    assert (tmp_path / "a.txt").read_text() == "hello"
+
+
+def test_a_message_that_is_sent_and_left_at_once_is_answered(app, model, window):
+    page = window()
+    page.fill("#input", "tale one")
+    page.evaluate(
+        "() => { document.querySelector('#send').click();"
+        " document.querySelector('#sidebarNewChatBtn').click(); }"
+    )
+    page.wait_for_selector(".j-empty")
+    model.go("tale one")
+    until(lambda: model.asked, ["tale one"])
+    until(app.is_busy, False)
+    assert saved("tale one") == ["tale one", "First of tale one. And the rest."]
+    assert page.input_value("#input") == "" and page.locator(".j-empty").count() == 1
+
+
+def test_a_deleted_chat_takes_only_its_own_reply_and_leaves_an_empty_one(app, model, window):
+    page = window()
+    for title in ("tale one", "tale two", "tale three"):
+        send(page, title)
+        until(lambda title=title: reply(page), f"First of {title}.")
+        if title != "tale three":
+            new_chat(page)
+
+    def delete(title):
+        page.click(f"[aria-label='Open menu for {title}']")
+        page.click("[data-action='delete']")
+        page.click("#confirmOk")
+        until(lambda: page.locator(".ci-title", has_text=title).count(), 0)
+
+    delete("tale one")
+    assert answering(page) and reply(page) == "First of tale three."
+    delete("tale three")
+    page.wait_for_selector(".j-empty")
+    until(lambda: page.evaluate("document.activeElement.id"), "input")
+    assert not answering(page)
+    model.go("tale two")
+    until(app.is_busy, False)
+    assert [chat["title"] for chat in sessions.list_all()] == ["tale two"]
+    assert saved("tale two")[-1] == "First of tale two. And the rest."
+
+
+def test_after_a_reload_each_window_shows_its_own_chat(model, window):
+    here = window()
+    send(here, "tale one")
+    until(lambda: reply(here), "First of tale one.")
+    there = window()
+    new_chat(there)
+    send(there, "tale two")
+    until(lambda: reply(there), "First of tale two.")
+    here.reload()
+    until(lambda: reply(here), "First of tale one.")
+    assert answering(here)
+
+
+def test_a_message_waits_for_the_reply_another_window_asked_for(app, model, window):
+    here, there = window(), window()  # the same empty chat
+    send(here, "tale one")
+    until(lambda: reply(here), "First of tale one.")
+    there.fill("#input", "tale two")
+    there.press("#input", "Enter")
+    # It was refused, with a red line, and nothing showed what the chat was busy with.
+    there.wait_for_selector(".queue-row:has-text('tale two')")
+    until(lambda: reply(there), "First of tale one.")
+    assert there.locator(".note-row").count() == 0
+    model.go("tale one")
+    until(lambda: reply(there), "First of tale two.")
+    model.go("tale two")
+    until(app.is_busy, False)
+    assert [text for text in saved("tale one") if "First" not in text] == ["tale one", "tale two"]

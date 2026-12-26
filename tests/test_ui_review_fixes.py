@@ -334,8 +334,9 @@ def test_the_sidebar_comes_before_the_conversation_in_tab_order() -> None:
 
 def test_each_chat_keeps_its_own_draft() -> None:
     assert "switchDraft(cur);" in _function("setCurrent")
-    assert "localStorage.setItem(DRAFTS_KEY" in _function("saveDraft")
-    assert "window.addEventListener('pagehide',saveDraft)" in _JS
+    assert "_keepDrafts(all)" in _function("saveDraft")
+    assert "localStorage.setItem(DRAFTS_KEY" in _function("_keepDrafts")
+    assert "window.addEventListener('pagehide',()=>{ saveDraft();" in _JS
 
 
 def test_enter_during_a_reply_queues_the_message() -> None:

@@ -152,7 +152,7 @@ def test_a_tab_from_before_a_restart_says_to_reload(gw, pg):
 def test_a_page_that_can_not_open_says_why_and_how_to_go_on(gw, pg, monkeypatch):
     # "Could not open the workspace. Check that the local gateway is running" was all of it, and
     # after a restart of the app "Try again" went on failing for as long as it was pressed.
-    def full():
+    def full(*_shown):
         raise gateway_module._Refused(500, "Your disk is full.")
 
     with monkeypatch.context() as patch:

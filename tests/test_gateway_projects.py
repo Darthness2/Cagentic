@@ -137,7 +137,8 @@ def test_web_chat_busy_conflict_is_json_409_before_streaming(tmp_path, monkeypat
     try:
         status, payload = request(gw, "/api/chat", {"message": "do not append me"})
         assert status == 409
-        assert payload == {"error": "Cagentic is still working on the previous message."}
+        assert payload["error"] == "Cagentic is still working on the previous message."
+        assert payload["code"] == "busy"  # the page keeps the message until that one is done
     finally:
         gw._turn_lock.release()
         gw.stop()
