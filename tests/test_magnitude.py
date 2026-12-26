@@ -13,10 +13,19 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
 
 import pytest
 
-from cagentic import config, magnitude, magnitude_client, magnitude_files, providers, storage
+from cagentic import (
+    config,
+    local_models,
+    magnitude,
+    magnitude_client,
+    magnitude_files,
+    providers,
+    storage,
+)
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.engine import _context_overflow
@@ -1057,6 +1066,73 @@ def test_a_failed_install_can_be_tried_again(monkeypatch):
     for _ in range(2):
         with pytest.raises(magnitude.MagnitudeError, match="couldn't be reached"):
             magnitude.engine.install()
+
+
+def _installer(monkeypatch, tmp_path, seconds=20.0):
+    """A stand-in for the installer. A program it starts does the work, as one that unpacks does,
+    and leaves a file where temporary ones go. Returns what that program writes to as it works."""
+    works = tmp_path / "works.txt"
+    child = (
+        "import sys, tempfile, time\n"
+        "open(tempfile.mkstemp()[1], 'w').write('half of Magnitude')\n"
+        "open(sys.argv[1], 'w').write(tempfile.gettempdir())\n"
+        "for _ in range(int(float(sys.argv[2]) * 20)):\n"
+        "    open(sys.argv[1], 'a').write('.')\n"
+        "    time.sleep(0.05)\n"
+    )
+    parent = (
+        "import subprocess, sys\n"
+        f"sys.exit(subprocess.call([sys.executable, '-c', {child!r}, *sys.argv[1:]]))\n"
+    )
+    line = [sys.executable, "-c", parent, str(works), str(seconds)]
+    monkeypatch.setattr(magnitude, "install_command", lambda _script="": line)
+    script = SimpleNamespace(content=b"", raise_for_status=lambda: None)
+    monkeypatch.setattr(magnitude.requests, "get", lambda *_a, **_k: script)
+    return works
+
+
+def _until(condition, seconds=10.0):
+    end = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < end, "it never happened"
+        time.sleep(0.01)
+
+
+def _at_work(works):
+    before = works.stat().st_size
+    time.sleep(0.4)
+    return works.stat().st_size > before
+
+
+@pytest.mark.parametrize("how", ["cancel", "quit"])
+def test_the_installer_ends_with_the_download_it_is_for(monkeypatch, tmp_path, how):
+    # "Cancelled", said the row, and the installer went on unseen for minutes, also after a quit.
+    works, big = _installer(monkeypatch, tmp_path), local_models.PREFIX + MODEL
+    downloads = local_models.Downloads()
+    downloads.start(big)
+    _until(lambda: works.exists() and works.stat().st_size)
+    if how == "cancel":
+        assert downloads.cancel(big)
+    else:
+        downloads.stop()
+    _until(lambda: downloads.over(big), 5.0)
+    assert not _at_work(works)
+    # And what it had fetched so far isn't left among the temporary files.
+    assert not os.path.isdir(works.read_text().rstrip("."))
+
+
+def test_the_installer_goes_on_for_another_model_that_waits_for_it(monkeypatch, tmp_path):
+    works = _installer(monkeypatch, tmp_path)
+    first, second = (local_models.PREFIX + m for m in (MODEL, OTHER))
+    downloads = local_models.Downloads()
+    downloads.start(first)
+    _until(lambda: works.exists() and works.stat().st_size)
+    downloads.start(second)
+    time.sleep(0.3)
+    assert downloads.cancel(first) and _at_work(works)
+    assert downloads.cancel(second)
+    _until(lambda: downloads.over(first) and downloads.over(second), 5.0)
+    assert not _at_work(works)
 
 
 def test_the_port_follows_magnitudes_own_settings(monkeypatch, tmp_path):

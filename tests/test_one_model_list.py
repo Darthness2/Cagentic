@@ -80,7 +80,7 @@ class Engine:
         self.alive = True
         return True
 
-    def install(self):
+    def install(self, _wanted=None):
         self.installed += 1
 
     def follow(self, model):
@@ -643,7 +643,7 @@ def test_a_cancel_during_the_setup_downloads_nothing(gateway, engine, monkeypatc
     held, inside = threading.Event(), threading.Event()
     others = threading.enumerate()  # what a test before this one may have left
     monkeypatch.setattr(magnitude, "executable", lambda: None)
-    monkeypatch.setattr(engine, "install", lambda: (inside.set(), held.wait(5)))
+    monkeypatch.setattr(engine, "install", lambda _wanted: (inside.set(), held.wait(5)))
     gateway.start_pull(BIG, setup=True)
     assert inside.wait(5)
     gateway.cancel_pull(BIG)
