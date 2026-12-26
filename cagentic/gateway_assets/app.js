@@ -4186,12 +4186,12 @@ function noteStandIn(current){
   if(!own||state.currentId!==current.id||state.busy) return;
   const cloud=modelParts(own.model).provider, by=now&&isCloudModel(now)&&!cloud?providerName(now)||'Ollama’s cloud':'';
   const why=own.why==='no_key'?'which needs a key '+(cloud==='openai'&&providerName(own.model)!=='OpenAI'?'for ':'from ')+providerName(own.model):own.why==='gone'?'which isn’t on this computer any more':'which can’t be used here';
-  addNote('This chat was with '+modelTitle(own.model)+', '+why+'. '+
+  state.standIn=addNote('This chat was with '+modelTitle(own.model)+', '+why+'. '+
     (now?modelTitle(now)+' answers from here on'+(by?', so '+by+' will read this chat':'')+'.':'Choose another model to go on.'),
     {once:true,actions:[
       ...(own.why==='no_key'?[{label:'Add the key',keep:true,run:()=>openSettings('models',{focus:cloud==='anthropic'?'#setAnthropicKey':'#setOpenaiKey'})}]:[]),
       ...(own.why==='gone'?[{label:'Download it',keep:true,run:()=>findModel(own.model,true)}]:[]),
-      {label:'Another model',keep:true,run:()=>toggleModelMenuSoon()}]});
+      {label:'Another model',keep:true,run:()=>toggleModelMenuSoon()}]})||state.standIn;
 }
 function setBootReady(ready){
   state.bootReady=!!ready;
@@ -4311,7 +4311,7 @@ function setModelBadge(){
 function adoptModel(spec,since=mm.changes){
   if(typeof spec!=='string'||mm.switching||since!==mm.changes) return;
   const other=spec!==state.settings.model;
-  if(other) mm.changes++;
+  if(other){ mm.changes++; state.standIn?.remove(); } // "X answers from here on" stood above another one's answers
   if(spec&&!state.settings.model) setTimeout(sendWaiting,0);
   state.settings.model=spec; if(mm.catalog) mm.catalog.active=spec;
   if(other) refreshContextMeter(); // which asks whether there is a model

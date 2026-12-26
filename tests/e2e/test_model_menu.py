@@ -999,6 +999,23 @@ def test_a_chat_with_a_model_that_is_gone_says_who_answers_instead(gw, pg, ollam
     expect(note).to_have_count(0)
 
 
+def test_the_note_about_a_stand_in_goes_with_the_next_choice(gw, pg, ollama) -> None:
+    """The chat's own model was downloaded again and chosen, and above its answer it still said that
+    it "isn't on this computer any more" and that another one answers from here on."""
+    chat = {**sessions.make("gone:7b"), "title": "gone"}
+    chat["messages"] = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]
+    sessions.save(chat)
+    pg.evaluate("id => loadChat(id)", chat["id"])
+    note = pg.locator(".note-row")
+    expect(note).to_contain_text("Qwen3 0.6B answers from here on.")
+    pg.evaluate("chooseModel('nowhere:1b')")  # refused, so the other one still answers
+    expect(note).to_have_count(1)
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    expect(pg.locator("#msName")).to_have_text("Llama 3.2 3B")
+    expect(note).to_have_count(0)
+
+
 # -- when the app itself doesn't answer -------------------------------------------------------
 
 
