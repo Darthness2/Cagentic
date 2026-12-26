@@ -3199,7 +3199,8 @@ function waitHint(seconds){
 }
 function paintWait(){
   const row=live.thinking; if(!row) return;
-  const seconds=(Date.now()-wait.since)/1000, usual=wait.phase==='loading'?usualLoadTime(wait.spec):0;
+  const loads=wait.phase==='loading', seconds=(Date.now()-(loads&&loadSince(wait.spec)||wait.since))/1000, usual=loads?usualLoadTime(wait.spec):0;
+  if(loads) paintModelState();
   const label=row.querySelector('.thinking-label'), text=waitLabel();
   if(label.textContent!==text){
     // A step that is done in a blink is not announced: with many of them the line flickered.
@@ -3207,7 +3208,7 @@ function paintWait(){
     label.textContent=text;
     const busy=$('#busyLabel'); if(busy) busy.textContent=text+'…';
   }
-  row.querySelector('.thinking-timer').textContent=seconds<1?'':fmtSeconds(seconds*1000)+(usual>seconds?' of about '+fmtSeconds(usual*1000):'');
+  row.querySelector('.thinking-timer').textContent=seconds<1?'':fmtSeconds(Math.floor(seconds)*1000)+(usual>seconds?' of about '+fmtSeconds(usual*1000):'');
   // What a step is about: "Running a command", then the command.
   const about=row.querySelector('.thinking-about'), what=wait.phase==='tool'?toolNow()?.querySelector('.tsum')?.textContent||'':'';
   if(about.textContent!==what) about.textContent=what;
@@ -4444,6 +4445,11 @@ function memRow(name){ return mem.rows.get(mbKey(String(name||'').replace(/^olla
 function isBig(name){ return /^magnitude:/.test(name||''); }
 function memCan(name){ return isBig(name)?mem.big:mem.available||mem.ollama==='starting'||!!memRow(name); }
 function memSince(name){ return mem.since.get(mbKey(String(name||'').replace(/^ollama:/,'')))||0; }
+// Since when, for the header and for the message that waits for it: they stood there with 7 and 8 seconds.
+function loadSince(spec){
+  const at=[memSince(spec),wait.phase==='loading'&&wait.spec===spec?wait.since:0].filter(Boolean);
+  return at.length?Math.min(...at):0;
+}
 // -- what the model in use is doing --
 // The dot beside its name was green whenever this page could reach Cagentic: with the model not
 // loaded, during a minute of loading, after it was deleted, and with Ollama stopped. It is about the
@@ -4460,9 +4466,9 @@ function modelState(spec){
   const row=memRow(spec);
   // What was in memory when it last answered is no news any more once it has been silent for a while.
   const silent=ollamaSilent()&&!isBig(spec)&&!state.busy;
-  if(row&&/^(loading|unloading|loaded|error)$/.test(row.state)&&!(silent&&row.state==='loaded')) return {kind:row.state,row,since:memSince(spec)};
+  if(row&&/^(loading|unloading|loaded|error)$/.test(row.state)&&!(silent&&row.state==='loaded')) return {kind:row.state,row,since:loadSince(spec)};
   // A message loads its model too, and Ollama says nothing about that until it is done.
-  if(wait.phase==='loading'&&wait.spec===spec) return {kind:'loading',row:{waits_for:wait.waitsFor},since:wait.since};
+  if(wait.phase==='loading'&&wait.spec===spec) return {kind:'loading',row:{waits_for:wait.waitsFor},since:loadSince(spec)};
   if(mem.ollama==='starting'&&!isBig(spec)) return {kind:'starting'};
   if(silent) return {kind:'silent'};
   if(mem.known&&!memCan(spec)) return {kind:'off'};
@@ -4487,7 +4493,7 @@ function describeModel(spec){
 }
 function paintModelState(){
   const sw=$('#modelSwitch'), dot=$('#msDot'), text=$('#msState'); if(!sw||!dot||!text||!state.settings) return;
-  const spec=state.settings.model;
+  const spec=mm.switching?mm.wish:state.settings.model; // the one it names, not the one before it
   const now=appGone()?{dot:'bad',text:'',tip:'Cagentic isn’t responding'}:describeModel(spec);
   dot.className='ms-dot '+now.dot; dot.classList.toggle('hidden',!now.dot);
   if(text.textContent!==now.text) text.textContent=now.text;
@@ -4847,9 +4853,8 @@ function refreshModelMenu(){
 // header shows the choice at once. One made while another is on its way is sent after it, never
 // beside it, so that the last choice is the one that stands.
 async function chooseModel(spec){
-  mm.wish=spec; setModelBadge(spec);
-  if(mm.switching) return null;
-  mm.switching=true;
+  const under=mm.switching; mm.wish=spec; mm.switching=true; setModelBadge(spec);
+  if(under) return null;
   let sent, model, error;
   do{
     sent=mm.wish; error=null;

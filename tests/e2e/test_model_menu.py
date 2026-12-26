@@ -238,6 +238,40 @@ def test_the_last_of_two_quick_choices_is_the_one_in_use(gw, pg) -> None:
     assert pg.evaluate("state.settings.model") == GEMMA
 
 
+def test_the_new_name_never_stands_beside_the_old_models_state(gw, pg, ollama) -> None:
+    # Until the gateway had answered, the header showed the model just chosen with what the one before
+    # it was doing: a green dot, "ready", for a model that wasn't in memory.
+    ollama.load(QWEN)
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+    slowly(pg, "**/api/model", 0.6)
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    expect(pg.locator("#msName")).to_have_text("Llama 3.2 3B")
+    assert "ready" not in pg.get_attribute("#msDot", "class")
+    assert "Llama 3.2 3B" in pg.get_attribute("#modelSwitch", "title")
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+    assert LLAMA in ollama.inside
+
+
+def test_the_header_and_the_chat_count_the_same_seconds(gw, pg, ollama) -> None:
+    # One load, two clocks: "Loading 7s" at the top and "8s" beside the message that waited for it.
+    ollama.loading = 3.5
+    pg.fill("#input", "hi")
+    pg.press("#input", "Enter")
+    until(pg, "/ [1-9]s/.test(msState.textContent)")
+    seen = pg.evaluate(
+        """async () => { const seen = [];
+          for (let i = 0; i < 40; i++) { const line = document.querySelector('.thinking-timer');
+            const top = /(\\d+)s/.exec(msState.textContent), here = line && /^(\\d+)s/.exec(line.textContent);
+            if (top && here) seen.push([top[1], here[1]]);
+            await new Promise(r => setTimeout(r, 40)); }
+          return seen; }"""
+    )
+    assert len(seen) > 10
+    assert [pair for pair in seen if pair[0] != pair[1]] == []
+
+
 def test_a_choice_that_fails_goes_back_and_says_why(gw, pg, monkeypatch) -> None:
     pg.evaluate("switchModel('openai:gpt-5')")  # no key
 
