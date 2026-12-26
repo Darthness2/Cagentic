@@ -1207,7 +1207,7 @@ def test_an_app_that_is_gone_says_nothing_about_the_model(gw, pg, ollama) -> Non
     pg.route("**/api/models/unload", lambda route: route.abort())
     button.click()
     # Not even asked, so it is still there and can be pressed again.
-    expect(pg.locator("#appToast.show")).to_contain_text("isn\u2019t answering")
+    expect(pg.locator("#appToast.show")).to_contain_text("isn\u2019t responding")
     expect(button).to_have_text("Unload")
 
     pg.route("**/api/**", lambda route: route.abort())
