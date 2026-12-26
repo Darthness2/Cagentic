@@ -75,7 +75,7 @@ from . import learn as _learn
 from .browser import bridge_of, extension_origin
 from .fmt import fmt_bytes
 from .github import whose_token
-from .ollama_client import OllamaError, can_chat, known_facts
+from .ollama_client import OllamaError, OllamaUnreachableError, can_chat, known_facts
 from .project_scope import command_summaries
 from .providers import (
     CLOUD,
@@ -3789,7 +3789,14 @@ class Gateway:
             # Ollama deletes the files without freeing the model first, and Windows won't
             # remove a file a running model still has open.
             self.model_memory.free(model)
-            client.delete_model(model)
+            try:
+                client.delete_model(model)
+            except OllamaUnreachableError:
+                # Off, and started for this as a load or a message starts it. It was the only click
+                # on a model that answered "nothing is listening at http://localhost:11434".
+                if problem := self._ensure_ollama_running():
+                    raise OllamaError(f"Nothing was deleted. {problem}") from None
+                client.delete_model(model)
 
         try:
             changed, status = self._delete_model(model, remove, then)

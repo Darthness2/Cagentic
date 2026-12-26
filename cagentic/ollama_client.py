@@ -1318,7 +1318,9 @@ class OllamaClient:
         try:
             r = requests.delete(f"{self.host}/api/delete", json={"model": model}, timeout=30)
         except requests.RequestException as e:
-            raise OllamaError(_explain_connection_error(self.host, e)) from e
+            gone = isinstance(e, requests.ConnectionError)
+            error = OllamaUnreachableError if gone else OllamaError
+            raise error(_explain_connection_error(self.host, e)) from e
         if r.status_code == 200:
             return
         said = self._said(r)

@@ -130,6 +130,9 @@ OLLAMA_POLL = 3.0
 OLLAMA_GLANCE = 1.5
 # The same while it is being started.
 OLLAMA_LOOK = 0.25
+# How often a Mac is asked to open it, and how long after the time before.
+OLLAMA_OPENINGS = 4
+OLLAMA_REOPEN = 1.5
 # How long Ollama may take to come up. A Windows computer that was just switched on needs 20 s and
 # more for it. Nobody waits in front of this: the app is open meanwhile.
 OLLAMA_PATIENCE = 90.0
@@ -165,6 +168,11 @@ def _is_a_service(host: str) -> bool:
     """
     usual = _is_local_host(host) and urlparse(host).port == 11434
     return usual and any(Path(folder, "ollama.service").exists() for folder in _SERVICE_FOLDERS)
+
+
+# What Ollama's Mac app makes at its first start, with the password of whoever sits there. It starts
+# no server before that is answered.
+_MAC_LINK = "/usr/local/bin/ollama"
 
 
 def ollama_launch_command() -> list[str] | None:
@@ -223,6 +231,8 @@ def start_ollama(command: list[str], host: str = "") -> Any:
         "close_fds": True,
         "env": env,
     }
+    if command[0] == "open":  # a Mac's, which ends at once and says why when it couldn't
+        kwargs["stderr"] = subprocess.PIPE
     if sys.platform == "win32":
         flags = 0
         for name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
@@ -295,7 +305,7 @@ def _bring_up(client: Any) -> str:
     if state == "stopped" and ollama_is_missing(client.host):
         return "Ollama isn't installed on this computer."
     command, service = ollama_launch_command(), _is_a_service(client.host)
-    process, patience = None, OLLAMA_PATIENCE
+    process, patience, opened = None, OLLAMA_PATIENCE, 1
     if state == "stopped" and service:
         patience = OLLAMA_SERVICE_PATIENCE
     elif state == "stopped":
@@ -314,9 +324,22 @@ def _bring_up(client: Any) -> str:
         if state == "running":
             return ""
         if ended and state == "stopped":
+            said = getattr(process, "stderr", None)
+            _log.warning("starting Ollama ended with %s: %s", ended, said.read() if said else "")
+            if command and command[0] == "open" and opened < OLLAMA_OPENINGS:
+                # Nothing was started. For a moment after a crash a Mac still counts the app as
+                # running, and opens nothing.
+                time.sleep(OLLAMA_REOPEN)
+                process, opened = start_ollama(command, client.host), opened + 1
+                continue
             return "Ollama was started but stopped again. Open it yourself to see what it says."
     if service and state == "stopped":
         return _not_running(client.host)
+    if process and sys.platform == "darwin" and not os.path.lexists(_MAC_LINK):
+        return (
+            "Ollama was started, but it doesn't answer. It may be waiting for your Mac's password, "
+            "which it asks for once. Enter it there, then try again."
+        )
     did = "was started, but it" if process else "is running, but it"
     return f"Ollama {did} doesn't answer. Restart it, then try again."
 

@@ -31,7 +31,7 @@ SMALL = "smollm2:135m"  # 271 MB, answers within seconds on a processor
 MEDIUM = "qwen3:0.6b"  # 523 MB, long enough to be cancelled half way
 HUB = "hf.co/bartowski/SmolLM2-135M-Instruct-GGUF:Q4_K_M"  # 105 MB
 BIG = "magnitude:hf:LiquidAI/LFM2.5-350M-GGUF/LFM2.5-350M-Q4_K_M.gguf"  # 229 MB
-BIG_TOO = "magnitude:hf:unsloth/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf"  # 640 MB
+BIG_TOO = "magnitude:hf:LiquidAI/LFM2.5-350M-GGUF/LFM2.5-350M-F16.gguf"  # 711 MB
 WORK = Path(os.environ.get("DRIVE_WORK") or tempfile.mkdtemp(prefix="cagentic-real-"))
 SURPRISES: list[str] = []
 BEGAN = time.monotonic()
@@ -153,18 +153,24 @@ class App:
         )
         return answer
 
-    def chat(self, message: str, during=lambda kind, data: None, timeout: float = 400) -> list:
-        """Send a message; *during* hears of each event. Answers [(seconds, kind, data), …]."""
+    def chat(self, message: str, during=lambda kind, data: None, longest: float = 180) -> list:
+        """Send a message; *during* hears of each event. Answers [(seconds, kind, data), …].
+
+        Nobody sits here: a tool that asks is refused, and a reply that takes *longest* is stopped.
+        """
         import requests
 
         began, seen = time.monotonic(), []
+        stop = threading.Timer(longest, self.ask, ("/api/abort", {}))
+        stop.daemon = True
+        stop.start()
         try:
             r = requests.post(
                 f"http://127.0.0.1:{PORT}/api/chat",
                 json={"message": message},
                 headers={"X-Cagentic-Token": self.token},
                 stream=True,
-                timeout=timeout,
+                timeout=longest + 60,
             )
             if r.status_code != 200:
                 return [(time.monotonic() - began, "refused", {"text": r.text[:300]})]
@@ -176,10 +182,14 @@ class App:
                 kind, data = event["kind"], event.get("data") or {}
                 seen.append((time.monotonic() - began, kind, data))
                 during(kind, data)
+                if kind in ("permission", "question"):
+                    route = "/api/permission" if kind == "permission" else "/api/answer"
+                    self.ask(route, {"id": data.get("id"), "answer": "no"})
         except (requests.RequestException, ValueError) as exc:
             seen.append(
                 (time.monotonic() - began, "broke", {"text": f"{type(exc).__name__}: {exc}"})
             )
+        stop.cancel()
         return seen
 
     def loaded(self) -> dict[str, dict]:
@@ -290,6 +300,13 @@ def install_ollama() -> None:
     target.unlink()
 
 
+def the_password_is_entered() -> None:
+    """What Ollama's first start on a Mac wants it for: the command that others find it by."""
+    if MAC:
+        done = run("sudo", "-n", "ln", "-sf", server_program(), "/usr/local/bin/ollama")
+        look(done.returncode == 0, f"Ollama has its command: {done.returncode} {done.stderr}")
+
+
 def server_program() -> str:
     """Ollama's server without its app."""
     if WINDOWS:
@@ -383,7 +400,8 @@ def ending(seen: list) -> str:
             kinds.append(name)
     bad = next((d.get("text") for _, kind, d in seen if kind in ("error", "refused", "broke")), "")
     over = f"{seen[-1][0]:.1f} s" if seen else "nothing"
-    return f"first word after {first}, over after {over}, {' '.join(kinds)[:300]}" + (
+    last = "".join(d.get("text") or "" for _, kind, d in seen if kind == "delta")[-60:]
+    return f"first word after {first}, over after {over}, {' '.join(kinds)[:300]}, …{last!r}" + (
         f' · "{bad}"' if bad else ""
     )
 
@@ -428,8 +446,13 @@ def without_ollama(app: App) -> None:
 
 def a_fresh_ollama(app: App) -> None:
     """Straight after its installer, which starts it too. Nobody has ever opened it."""
-    came = wait(ollama_answers, 45)
-    look(came is not None, f"the installer brings a server by itself, after {came} s")
+    if MAC:  # it is only copied there, and waits for a password at its first start
+        status, answer, took = app.ask("/api/ollama/start", {}, timeout=150)
+        look("password" in str(answer.get("error")), f"the first start: {status} {answer}")
+        the_password_is_entered()
+    else:
+        came = wait(ollama_answers, 45)
+        look(came is not None, f"the installer brings a server by itself, after {came} s")
     what_ollama_says()
     end_ollama()
     look(wait(lambda: not ollama_answers(), 15) is not None, "it can be ended")
@@ -660,7 +683,7 @@ def the_second_engine(app: App) -> None:
         held.get(BIG, {}).get("state") == "loaded",
         f"in memory after {time.monotonic() - began:.0f} s: {held}",
     )
-    look(SMALL not in held, "and Ollama's model made room")
+    look(held.get(SMALL, {}).get("state") != "loaded", "and Ollama's model made room")
     seen = app.chat("Say hello in one word.")
     look(any(k == "delta" for _, k, _ in seen), f"it answers: {ending(seen)}")
     app.ask("/api/model", {"model": SMALL})
@@ -722,6 +745,7 @@ def main(part: str = "") -> None:
     def the_rest() -> None:
         time.sleep(5)
         end_ollama()  # the installer's
+        the_password_is_entered()
         have_ollama()
         steps = (first_model, in_and_out, stopping, ollama_dies, half_a_model, deleting)
         for what in (*steps, the_terminal, the_second_engine, the_end):

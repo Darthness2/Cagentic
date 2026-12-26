@@ -8,6 +8,7 @@ under test.
 from __future__ import annotations
 
 import contextlib
+import http.server
 import json
 import re
 import threading
@@ -2939,6 +2940,55 @@ def test_a_failed_delete_changes_nothing(gateway, installed, monkeypatch):
     monkeypatch.setattr(OllamaClient, "delete_model", refuse)
     assert gateway.delete_local_model("llama3.2:3b") == ({"error": "no"}, 502)
     assert gateway._model_spec == "llama3.2:3b" and not gateway._turn_lock.locked()
+
+
+def test_a_delete_starts_an_ollama_that_is_off(gateway, monkeypatch):
+    """It said "nothing is listening at http://localhost:11434 — start Ollama with `ollama serve`",
+    where a load, a message and a download start it by themselves."""
+    import socket
+
+    from cagentic import desktop
+
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        port = free.getsockname()[1]
+    gateway.config["host"] = f"http://127.0.0.1:{port}"
+    why, asked = "Ollama isn't installed on this computer.", []
+    monkeypatch.setattr(desktop, "wake_ollama", lambda _client: why)
+    said, status = gateway.delete_local_model("qwen3:8b")
+    assert (said, status) == ({"error": f"Nothing was deleted. {why}"}, 502)
+
+    class Up(http.server.BaseHTTPRequestHandler):
+        def do_DELETE(self):
+            asked.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(200)
+            self.end_headers()
+
+        def do_GET(self):
+            body = b'{"models": []}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    started = []
+
+    def comes_up(_client):
+        started.append(http.server.ThreadingHTTPServer(("127.0.0.1", port), Up))
+        threading.Thread(target=started[0].serve_forever, daemon=True).start()
+        return ""
+
+    monkeypatch.setattr(desktop, "wake_ollama", comes_up)
+    try:
+        said, status = gateway.delete_local_model("qwen3:8b")
+    finally:
+        for server in started:
+            server.shutdown()
+            server.server_close()
+    assert status == 200, said
+    assert asked == [{"model": "qwen3:8b"}] and len(started) == 1
 
 
 def test_a_delete_asks_no_cloud_provider_anything(gateway, installed, monkeypatch):
