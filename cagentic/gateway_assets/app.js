@@ -4328,8 +4328,8 @@ function _knownModels(){
 }
 function modelTitle(spec){
   if(!spec) return '';
-  const me=modelParts(spec), bare=mbKey(spec.replace(/^ollama:/,''));
-  const twins=_knownModels().filter(s=>mbKey(s.replace(/^ollama:/,''))!==bare&&modelParts(s).title===me.title&&modelParts(s).provider===me.provider);
+  const me=modelParts(spec), bare=mbKey(spec);
+  const twins=_knownModels().filter(s=>mbKey(s)!==bare&&modelParts(s).title===me.title&&modelParts(s).provider===me.provider);
   if(!twins.length) return me.title;
   const sameBuild=twins.some(s=>modelParts(s).build===me.build);
   const apart=[me.build,sameBuild?me.owner:''].filter(Boolean).join(', ');
@@ -7077,7 +7077,12 @@ function mbAgo(iso){
   return days<365?of(Math.floor(days/30.5),'month'):of(Math.floor(days/365),'year');
 }
 // One key per model. Ollama itself takes these spellings for the same one.
-function mbKey(name){ return (name||'').toLowerCase().replace(/^ollama:/,'').replace(/^huggingface\.co\//,'hf.co/').replace(/:latest$/,''); }
+// Every row asks for it once per model there is, so each name is only taken apart once.
+function mbKey(name){
+  const seen=mbKey.seen||(mbKey.seen=new Map()); let key=seen.get(name);
+  if(key===undefined) seen.set(name,key=(name||'').toLowerCase().replace(/^ollama:/,'').replace(/^huggingface\.co\//,'hf.co/').replace(/:latest$/,''));
+  return key;
+}
 // Until the list of installed models has been answered once, the menu's names stand in for it:
 // guessing "nothing" offered an installed model for download.
 // Ollama being off uninstalls nothing either, so the names it last gave still count then.

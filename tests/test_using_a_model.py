@@ -233,6 +233,23 @@ def test_the_line_under_a_reply_says_who_wrote_it_and_how_fast() -> None:
 
 # ------------------------------------------------------- waiting for the model --
 
+
+@needs_node
+def test_two_hundred_models_are_named_without_reading_forty_thousand_names() -> None:
+    """Every title is compared with that of every other model, and the names were taken apart anew each
+    time: with 200 models each letter typed into the list of installed ones stood still for 0.2 s, and
+    for a second on a slow computer."""
+    specs = [f"hf.co/someone/Model-{n}B-GGUF:Q4_K_M" for n in range(200)]
+    before = f"const state={{settings:{{models:{json.dumps(specs)}}}}}, mm={{catalog:null}};"
+    count = """(() => { let read=0; const lower=String.prototype.toLowerCase;
+      String.prototype.toLowerCase=function(){ read++; return lower.call(this); };
+      const names=state.settings.models.map(modelTitle);
+      String.prototype.toLowerCase=lower; return [names[7], read]; })()"""
+    name, read = page(count, *_NAMING, before=before)
+    assert name == "Model 7B"
+    assert read < 20 * len(specs)
+
+
 _WAIT = r"""
 const state={settings:{models:[]}}, mm={catalog:null}, live={thinking:null};
 const wait={phase:'loading',spec:'gemma3:12b',since:0,again:false};
