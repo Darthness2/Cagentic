@@ -146,6 +146,8 @@ const HL_KEYWORDS={
   sh:/\b(if|then|else|elif|fi|for|while|do|done|case|esac|function|return|export|local|echo|cd|set|source|sudo|exit)\b/g,
   sql:/\b(SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|DROP|ALTER|JOIN|LEFT|RIGHT|INNER|OUTER|ON|GROUP|BY|ORDER|HAVING|LIMIT|AS|AND|OR|NOT|NULL|DISTINCT|UNION|INDEX|PRIMARY|KEY|FOREIGN|REFERENCES)\b/gi,
 };
+// 0x8769, 1_000, 2.5e-3 and 10n are numbers too. The minus in "a -1" is not part of one.
+const _HL_NUMBER=/\b(?:0[xX][\da-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?)[a-zA-Z]{0,3}\b/g;
 // Ordered: whichever pattern matches earliest wins, so a keyword inside a
 // string is never highlighted as a keyword.
 function _hlRules(lang){
@@ -164,7 +166,7 @@ function _hlRules(lang){
   r.push([/\/\*[\s\S]*?\*\/|(?:^|\s)(?:\/\/|#).*$/gm,'hc']);
   r.push([/"(?:[^"\\\n]|\\.)*?"|'(?:[^'\\\n]|\\.)*?'|`(?:[^`\\]|\\.)*?`/g,'hs']);
   if(HL_KEYWORDS[lang]) r.push([HL_KEYWORDS[lang],'hk']);
-  r.push([/\b-?\d+(?:\.\d+)?\b/g,'hn']);
+  r.push([_HL_NUMBER,'hn']);
   r.push([/\b([A-Za-z_$][\w$]*)(?=\s*\()/g,'hf']);
   return r;
 }
@@ -204,11 +206,13 @@ function highlight(escaped, lang){
 // ---- MARKDOWN ---------------------------------------------------------------
 function _codeBlockHTML(lang, code){
   const clean=code.replace(/\n$/,'');
-  const label=esc((lang||'').toLowerCase());
+  // Without a language there is nothing to say above the code ("text" says nothing either), so
+  // Copy stands beside it instead of in an empty bar.
+  const label=/^(?:te?xt|plain(?:text)?|none)$/i.test(lang||'')?'':esc((lang||'').toLowerCase());
   // data-raw carries the *unhighlighted* source so COPY yields real code, not
   // markup, no matter what the highlighter did to it.
-  return '<div class="codeblock" data-raw="'+esc(clean)+'">'+
-    '<div class="cb-head"><span class="cb-lang">'+label+'</span>'+
+  return '<div class="codeblock'+(label?'':' bare')+'" data-raw="'+esc(clean)+'">'+
+    '<div class="cb-head">'+(label?'<span class="cb-lang">'+label+'</span>':'')+
     '<button class="cb-copy" title="Copy code">'
       +'<svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>'+
     '<pre><code>'+highlight(escText(clean),lang)+'</code></pre></div>';
@@ -342,6 +346,9 @@ function _mdBlocks(lines) {
 
     // Code: up to a closing fence of the same kind, at least as long, or the end of the text.
     const f=_FENCE.exec(line);
+    // The opening line alone is no code yet, and its language may still be coming in: drawn now,
+    // the box would first stand there empty and then change its shape.
+    if(f&&i===lines.length-1) continue;
     if(f){
       const end=_fenceEnd(lines,i), body=lines.slice(i+1,end).map(l=>l.slice(Math.min(f[1].length,/^\s*/.exec(l)[0].length)));
       i=end; flushPara(); out.push(_codeBlockHTML(f[3],body.join('\n'))); continue;
@@ -4087,9 +4094,12 @@ function renderSessions(){
     [...unaffiliated].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0)).forEach(c=>{
       const label=chatDateBucket(c.updated_at);
       if(label!==bucket){
+        // "Chats" with "Today" right under it was two headings for one list.
+        if(bucket||label!=='Today'||chatBody===list){
+          const head=document.createElement('div'); head.className='sess-date'; head.textContent=label;
+          chatBody.appendChild(head);
+        }
         bucket=label;
-        const head=document.createElement('div'); head.className='sess-date'; head.textContent=label;
-        chatBody.appendChild(head);
       }
       chatBody.appendChild(makeChatItem(c));
     });

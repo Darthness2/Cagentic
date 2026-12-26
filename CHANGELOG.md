@@ -101,6 +101,9 @@ publishes a release.
 - **Files and pictures you sent can be opened again** with a click, a picture in the full window.
 - H<sub>2</sub>O, x<sup>2</sup> and <kbd>Ctrl</kbd> are shown as meant when a model writes them in
   HTML. The tags stood in the text.
+- **In code, words like `def` and `return` stand out,** and so do numbers like `0x8769`. They looked
+  like everything else, and names of functions were gray. Output without a language has no empty bar
+  over it any more, and ticked lists have the app's own boxes.
 - In a chat of more than 320 messages, sending one made the page go far back and race down again.
   What went from the top is behind "Show earlier messages", and is found by Ctrl F as well.
 
@@ -192,7 +195,10 @@ publishes a release.
   their last message. They changed places when one was renamed, and not when it was used.
 - A new chat in a project could vanish from the list, and a new name turn back into the old one,
   when an answer came in late.
-- A name that is cut off in the sidebar is shown whole when the pointer rests on it.
+- **Names in the sidebar have the whole row.** Room was kept for buttons that only show under the
+  pointer. A name that is still cut off is shown whole when the pointer rests on it.
+- In a long list of chats the month stays at the top while you scroll, and the open chat no longer
+  looks the same as the one under the pointer.
 
 ### Settings
 

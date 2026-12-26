@@ -253,7 +253,11 @@ def test_a_model_that_mentions_the_tags_does_not_think_out_loud(page, ask):
     def check() -> None:
         row = pg.query_selector_all(".msg-row.assistant")[-1]
         said = row.query_selector(".msg-body").inner_text().strip()
-        assert said == ("Hello! <b>How</b> can I help?" if ask == "quote the rules" else "Hello!")
+        # The model writes "<b>How</b>", which is another tag and means bold.
+        assert said == ("Hello! How can I help?" if ask == "quote the rules" else "Hello!")
+        assert [b.inner_text() for b in row.query_selector_all(".msg-body b")] == (
+            ["How"] if ask == "quote the rules" else []
+        )
         thought = row.query_selector(".think-body").text_content()
         # An engine that cut at the tag swallowed the tag; everything around it is there.
         assert thought.replace("</think>", "") == QUOTED_RULE.replace("</think>", "")

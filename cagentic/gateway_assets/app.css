@@ -85,6 +85,9 @@
      only has to override these rather than every rule that uses them. */
   --surface:  rgba(255,255,255,.045);
   --surface-2:rgba(255,255,255,.07);
+  /* A row you point at, and the one that is open. */
+  --row-hover:rgba(255,255,255,.06);
+  --row-on:   rgba(255,255,255,.1);
   --header-bg:var(--elev-2);
   --shadow-lg: 0 18px 50px rgba(0,0,0,.7);
   /* Tokens split by what the text *is*: --ui for chrome, --reading for what was
@@ -152,7 +155,7 @@
   --hl-str: #3ecf8e;
   --hl-num: #f5a524;
   --hl-com: #858585;
-  --hl-fn:  #c4c4c4;
+  --hl-fn:  #ededed;
   --text-hi:  #ededed;
   --elev-1:   rgba(0,0,0,.62);
   --elev-2:   rgba(0,0,0,.78);
@@ -197,13 +200,15 @@
     --panel-bg: rgba(255,255,255,.98);
     --surface:  rgba(0,0,0,.035);
     --surface-2:rgba(0,0,0,.06);
+    --row-hover:rgba(0,0,0,.04);
+    --row-on:   rgba(0,0,0,.07);
     --header-bg:rgba(255,255,255,.86);
     --shadow-lg: 0 18px 44px rgba(0,0,0,.14);
     --hl-key: #0a0a0a;
     --hl-str: #0f8a5f;
     --hl-num: #a35f00;
     --hl-com: #6e6e6e;
-    --hl-fn:  #5c5c5c;
+    --hl-fn:  #0a0a0a;
     --text-hi:  #0a0a0a;
     --elev-1:   rgba(255,255,255,.72);
     --elev-2:   rgba(255,255,255,.86);
@@ -242,13 +247,15 @@
   --panel-bg: rgba(255,255,255,.98);
   --surface:  rgba(0,0,0,.035);
   --surface-2:rgba(0,0,0,.06);
+  --row-hover:rgba(0,0,0,.04);
+  --row-on:   rgba(0,0,0,.07);
   --header-bg:rgba(255,255,255,.86);
   --shadow-lg: 0 18px 44px rgba(0,0,0,.14);
   --hl-key: #0a0a0a;
   --hl-str: #0f8a5f;
   --hl-num: #a35f00;
   --hl-com: #6e6e6e;
-  --hl-fn:  #5c5c5c;
+  --hl-fn:  #0a0a0a;
   --text-hi:  #0a0a0a;
   --elev-1:   rgba(255,255,255,.72);
   --elev-2:   rgba(255,255,255,.86);
@@ -562,6 +569,10 @@ body {
 /* The app sets code at its `.callout`; this was two steps smaller, which made the same snippet
    look like a footnote here and like content there. */
 .codeblock code { font: inherit; color: var(--code-fg); background: none; }
+/* Copy stands beside code that has no language to name above it, level with its first line. */
+.codeblock.bare { display: flex; flex-direction: row-reverse; align-items: flex-start; }
+.codeblock.bare .cb-head { flex: none; padding: 0 12px 0 0; min-height: calc(20px + 1.55 * var(--fs-code)); background: none; border: 0; }
+.codeblock.bare pre { flex: 1; min-width: 0; }
 
 @keyframes pulse { 50% { opacity: .3; } }
 
@@ -630,7 +641,7 @@ body {
 .perm-diff .dm { color: var(--accent); }
 .perm-diff .dh { color: var(--text-2); }
 /* ---- SYNTAX HIGHLIGHTING --------------------------------------------------- */
-.codeblock .hk { color: var(--hl-key); }
+.codeblock .hk { color: var(--hl-key); font-weight: 500; }
 .codeblock .hs { color: var(--hl-str); }
 .codeblock .hn { color: var(--hl-num); }
 .codeblock .hc { color: var(--hl-com); font-style: italic; }
@@ -643,10 +654,10 @@ body {
 /* Wide tables scroll inside their own box so the conversation column never
    scrolls sideways. */
 .md-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--r-card); }
-.md-table { border-collapse: collapse; width: 100%; font-size: .875em; font-variant-numeric: tabular-nums; }
-.md-table th, .md-table td { padding: 7px 11px; text-align: left; border-bottom: 1px solid var(--border); }
+.md-table { border-collapse: collapse; width: 100%; font-size: .9375em; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.md-table th, .md-table td { padding: 7px 12px; text-align: left; border-bottom: 1px solid var(--border); }
 .md-table th {
-  background: var(--surface); color: var(--text-hi); font-weight: 600; white-space: nowrap;
+  background: var(--surface); color: var(--text-2); font-size: var(--fs-sm); font-weight: 500; white-space: nowrap;
 }
 .md-table tbody tr:last-child td { border-bottom: 0; }
 .md-table tbody tr:hover { background: var(--surface); }
@@ -659,7 +670,16 @@ body {
 .msg-body span.tex { white-space: nowrap; }
 .msg-body sup, .msg-body sub { font-size: .75em; line-height: 0; }
 .msg-body li.task { list-style: none; }
-.msg-body li.task > input { margin: 0 5px 0 -22px; vertical-align: -1px; }
+/* The app's own box, not the browser's: that one is grey, because nobody can click it here. */
+.msg-body li.task > input {
+  appearance: none; display: inline-block; position: relative; width: 14px; height: 14px; margin: 0 8px 0 -22px; vertical-align: -1.5px;
+  border: 1px solid var(--text-dim); border-radius: calc(var(--r-control) - 2px);
+}
+.msg-body li.task > input:checked { background: var(--accent); border-color: var(--accent); }
+.msg-body li.task > input:checked::after {
+  content: ''; position: absolute; left: 4px; top: 1px; width: 3px; height: 7px;
+  border: solid var(--on-accent); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg);
+}
 .msg-body hr { border: 0; border-top: 1px solid var(--border); }
 .msg-body del { color: var(--text-dim); }
 .msg-body mark { background: var(--surface-2); color: inherit; border-radius: 3px; padding: 0 2px; }
@@ -3724,8 +3744,10 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .brand-lockup .brand-mark { width: 18px; }
 .brand-lockup .brand-mark .ico,
 .sidebar-new-chat > .ico, .sidebar-utility > .ico { width: 18px; height: 18px; flex: none; }
-.sidebar-new-chat, .sidebar-utility { gap: 11px; }
-.sidebar-new-chat, .sidebar-utility { color: var(--text-2); }
+.sidebar-new-chat, .sidebar-utility { gap: 11px; border: 0; color: var(--text-2); }
+/* One line with the header beside it, and the icon above the plus and the dots of the rows below. */
+.sessions-head { min-height: 39px; }
+.sessions-head .icon-btn { margin-right: -10px; }
 .sidebar-new-chat:hover, .sidebar-utility:hover { color: var(--text); }
 /* -- Chats and projects. A row reacted to a click only on the words in it, with 11px of nothing above
    and below, and a project's chats stood level with the project, so nothing said they were in it. */
@@ -3733,8 +3755,8 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 :root[data-density="compact"] { --row-h: 30px; }
 @media (pointer: coarse) { :root, :root[data-density="compact"] { --row-h: 44px; } .sidebar-new-chat, .sidebar-utility { min-height: 44px; } }
 .first-project { width: 100%; margin-bottom: var(--s-2); }
-.session-list { padding-top: var(--s-3); }
-.session-list:has(> .first-project) { padding-top: 0; }
+.session-list { --list-top: var(--s-3); padding-top: var(--list-top); }
+.session-list:has(> .first-project) { --list-top: 0px; }
 .sess-group + .sess-group { margin-top: var(--s-2); }
 .sess-group-head, .chat-item-j, .chat-item-j.no-indent { min-height: var(--row-h); gap: 0; font-size: var(--fs-sm); }
 .sess-group-head { padding-right: var(--s-1); }
@@ -3745,8 +3767,15 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .sess-section { font-size: var(--fs-xs); font-weight: 500; }
 .sess-section:hover { color: var(--text); }
 .sess-project .sg-folder { width: 18px; height: 18px; margin-right: calc(11px - var(--s-1)); flex: none; }
-.chat-item-j { padding: 0 var(--s-1) 0 0; }
-.chat-item-j .ci-title { align-self: stretch; padding: 0 var(--s-1) 0 var(--s-2); border-radius: inherit; }
+/* A name has the whole row. The room for its buttons, which show under the pointer, cost every name
+   four letters, or eight in a project. */
+.chat-item-j, .chat-item-j.no-indent, .sess-project { position: relative; padding: 0; }
+.chat-item-j .ci-title { align-self: stretch; padding: 0 var(--s-2); border-radius: inherit; }
+.sess-project .sg-disclosure { align-self: stretch; padding: 0 var(--s-2); border-radius: inherit; }
+.ci-menu-btn, .sess-project :is(.sg-menu, .sg-new) { position: absolute; right: var(--s-1); top: calc(50% - 14px); }
+.sess-project .sg-new { right: calc(var(--s-1) + 28px); }
+.chat-item-j:is(:hover, :focus-within, :has([aria-expanded="true"])) .ci-title { padding-right: calc(var(--s-1) + 32px); }
+.sess-project:is(:hover, :focus-within, :has(.sg-menu[aria-expanded="true"])) .sg-disclosure { padding-right: calc(var(--s-1) + 60px); }
 .sess-in-project .ci-title { padding-left: var(--row-in); }
 /* The chat being started, which is no button: it is what is open. */
 .chat-item-j > span.ci-title { line-height: var(--row-h); }
@@ -3774,6 +3803,10 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 @media (pointer: coarse) {
   .ci-menu-btn, .sess-project :is(.sg-menu, .sg-new) { opacity: 1; }
   .ci-menu-btn, .sess-group-head :is(.sg-menu, .sg-new, .sg-add) { width: 44px; min-width: 44px; height: 44px; }
+  .ci-menu-btn, .sess-project :is(.sg-menu, .sg-new) { top: calc(50% - 22px); right: 0; }
+  .sess-project .sg-new { right: 44px; }
+  .chat-item-j .ci-title, .chat-item-j:is(:hover, :focus-within, :has([aria-expanded="true"])) .ci-title { padding-right: 44px; }
+  .sess-project .sg-disclosure, .sess-project:is(:hover, :focus-within, :has(.sg-menu[aria-expanded="true"])) .sg-disclosure { padding-right: 88px; }
 }
 /* In a low window half the sidebar was buttons. The version is in Settings too. */
 @media (max-height: 640px) and (pointer: fine) {
@@ -3781,8 +3814,22 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
   .gateway-version { display: none; }
   .gateway-status:not(:has(#gatewayStatusText:not(:empty))) { min-height: 0; padding: 0; }
 }
-.sess-date { padding: var(--s-3) var(--s-2) var(--s-1); font-weight: 400; }
+/* It stays at the top while its chats go by: in a long list nothing said which month you were in. */
+.sess-date { position: sticky; top: calc(1px - var(--list-top)); z-index: 1; padding: var(--s-3) var(--s-2) var(--s-1); background: var(--bg); font-weight: 400; }
 .sess-date:first-child { padding-top: var(--s-1); }
+/* Rows go under it softly, and only then: over a row that stands still it would dim its top. */
+.sess-date { container-type: scroll-state; }
+@container scroll-state(stuck: top) {
+  .sess-date::after { content: ""; position: absolute; left: 0; right: 0; top: 100%; height: 12px; pointer-events: none; background: linear-gradient(var(--bg), transparent); }
+}
+.chat-item-j { scroll-margin: 36px 0 var(--s-5); }
+/* The list ends softly, like the chat, not in the middle of a line. */
+.session-list { padding-bottom: var(--s-5); }
+.sidebar-foot { position: relative; border: 0; }
+.sidebar-foot::before {
+  content: ""; position: absolute; left: 0; right: 0; bottom: 100%; height: 20px; pointer-events: none;
+  background: linear-gradient(to top, var(--bg), transparent);
+}
 #sessionList .empty-hint { padding: var(--s-2); font-size: var(--fs-sm); }
 #sessionList .sess-in-project .empty-hint { padding-left: var(--row-in); }
 .gateway-status { padding-inline: var(--s-2); }
@@ -3884,3 +3931,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .find-frames { position: absolute; top: 0; left: 0; width: 0; height: 0; pointer-events: none; }
 .find-frames i { position: absolute; border-radius: 2px; box-shadow: 0 0 0 2px var(--accent); }
 @media (max-width: 600px) { .find-bar { right: var(--s-3); } }
+/* -- Rows. "This one is open" and "you are pointing at it" were #121212 and #0b0b0b in the dark look, the
+   same black to most eyes. */
+:is(.chat-item-j, .sess-project, .sidebar-new-chat, .sidebar-utility, .mm-item, .mb-row, .st-tab, .proj-item-j):hover { background: var(--row-hover); }
+:is(.chat-item-j, .mb-row, .st-tab, .pal-item, .slash-item).active { background: var(--row-on); }
