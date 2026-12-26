@@ -110,6 +110,8 @@ class ChatAndHelper:
     def chat(self, model, messages, **_k):
         first = next(m for m in messages if m["role"] == "user")
         if first["content"].startswith("JOB"):
+            # Never before the chat's second request, which would already have the answer in it.
+            _until(lambda: len(self.asked) > 1)
             if isinstance(self.helper, Exception):
                 raise self.helper
             return {"content": self.helper}
