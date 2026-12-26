@@ -11,6 +11,8 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
+from types import SimpleNamespace
 
 import pytest
 from cloud_services import (
@@ -735,3 +737,128 @@ def test_a_limit_spent_on_thinking_names_what_helps_with_this_model(cloud, agent
         "The model ran out of room while it was still thinking, so there is no answer. Turn "
         "thinking off in Settings > Tuning, or choose a lower effort."
     )
+
+
+# ---- a service that takes no more for the moment -----------------------------------------------
+
+LIMIT = fail(
+    429, "rate_limit_error", "This request would exceed your rate limit.", retry_after="20"
+)
+BUSY = fail(529, "overloaded_error", "Overloaded")
+BROKEN = fail(500, "api_error", "Internal server error")
+
+
+@pytest.fixture
+def pauses(monkeypatch):
+    """How long each pause was, on a clock that nobody has to wait for."""
+    now, waited, sit_out = [1000.0], [], QueryEngine._sit_out
+
+    def pause(_call, seconds: float) -> bool:
+        now[0] += seconds
+        return False
+
+    def timed(self, error, tried):
+        began = now[0]
+        yield from sit_out(self, error, tried)
+        waited.append(round(now[0] - began))
+
+    clock = SimpleNamespace(**{**vars(time), "monotonic": lambda: now[0]})
+    monkeypatch.setattr("cagentic.engine.time", clock)
+    monkeypatch.setattr("cagentic.hang_up.Call.wait", pause)
+    monkeypatch.setattr(QueryEngine, "_sit_out", timed)
+    return waited
+
+
+def test_a_limit_per_minute_does_not_end_a_long_job(cloud, agent, pauses):
+    # At step 12 of 30 the reply ended with "Wait 20 seconds, then send your message again", and
+    # sending it again began with step 1.
+    engine = agent("claude-opus-5-6")
+    cloud.replies = [[call("read_file", path="a.txt")], [LIMIT], [LIMIT], [say("It says one.")]]
+    said = []
+    for event in engine.submit_message("What is in a.txt?"):
+        if event.kind in ("warn", "error"):
+            said.append(event.data["text"])
+    assert (
+        said
+        == ["Anthropic is limiting how much you can send right now. Trying again in 20 seconds."]
+        * 2
+    )
+    assert pauses == [20, 20]
+    assert engine.messages[-1]["content"] == "It says one."
+    assert [m["role"] for m in engine.messages[1:]] == ["user", "assistant", "tool", "assistant"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("trouble, asked", [(BUSY, [2, 5, 10, 20, 40]), (BROKEN, [2, 5])])
+def test_a_service_in_trouble_is_asked_again_for_a_while(
+    cloud, agent, pauses, trouble, asked, stream
+):
+    # It was asked again at once, which an overloaded service answers with the same.
+    engine = agent("claude-opus-5-6")
+    engine.stream = stream
+    cloud.replies = [[trouble]] * 10
+    error = ask(engine, "Hello")["error"]
+    assert pauses == asked
+    assert error.endswith("Try again in a minute.")
+    assert len(cloud.asked) == len(asked) + 1
+
+
+def test_a_limit_for_the_day_is_told_at_once(cloud, agent, pauses):
+    engine = agent("gpt-6.2-sol")
+    day = "Rate limit reached for requests per day. Please try again in 7h12m."
+    cloud.replies = [[fail(429, "rate_limit_error", day, "rate_limit_exceeded")]]
+    assert ask(engine, "Hello")["error"] == (
+        "OpenAI is limiting how much you can send right now. Wait 8 hours, then send your message "
+        "again."
+    )
+    assert pauses == []
+
+
+def test_what_is_done_already_is_not_done_again(cloud, agent, pauses):
+    # "Send your message again" starts over, "continue" goes on from here.
+    engine = agent("claude-opus-5-6")
+    cloud.replies = [[call("read_file", path="a.txt")], *[[BUSY]] * 6]
+    assert ask(engine)["error"] == (
+        'Anthropic has too much to do right now. Say "continue" in a minute to go on.'
+    )
+
+
+def test_a_service_that_says_not_to_ask_again_is_not_asked(cloud, agent, pauses):
+    engine = agent("gpt-6.2-sol")
+    busy = "The engine is currently overloaded, please try again later"
+    cloud.replies = [
+        [
+            fail(
+                503,
+                "service_unavailable_error",
+                busy,
+                "server_is_overloaded",
+                x_should_retry="false",
+            )
+        ]
+    ]
+    assert "too much to do" in ask(engine, "Hello")["error"]
+    assert (pauses, len(cloud.asked)) == ([], 1)
+
+
+def test_an_empty_account_is_not_waited_for(cloud, agent, pauses):
+    engine = agent("gpt-6.2-sol")
+    cloud.replies = [
+        [fail(429, "insufficient_quota", "You have no credit.", "credit_balance_exhausted")]
+    ]
+    assert "no credit left" in ask(engine, "Hello")["error"]
+    assert pauses == []
+
+
+def test_stop_ends_a_pause(cloud, agent):
+    engine = agent("claude-opus-5-6")
+    pressed: list[str] = []
+    engine.stop_asked = lambda: bool(pressed)
+    cloud.replies = [[LIMIT]]
+    began = time.monotonic()
+    for event in engine.submit_message("Hello"):
+        if event.kind == "warn":
+            pressed.append("Stop")
+    assert time.monotonic() - began < 5
+    assert engine.messages[-1]["ending"]["how"] == "stopped"
+    assert len(cloud.asked) == 1

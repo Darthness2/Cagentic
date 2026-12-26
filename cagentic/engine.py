@@ -29,6 +29,7 @@ from .ollama_client import (
     OllamaError,
     ToolsUnsupportedError,
 )
+from .openai_client import CloudError
 from .permissions import (
     CONCURRENT_SAFE,
     FETCH_TOOLS,
@@ -2564,8 +2565,11 @@ class QueryEngine:
                 continue
             except OllamaError as e:
                 if e.code != "too_long" and _context_overflow(str(e)) is None:
-                    self._declined = getattr(e, "declined", False)
-                    yield Message("error", {"text": str(e), "code": e.code})
+                    text = str(e)
+                    if isinstance(e, CloudError):
+                        self._declined = e.declined
+                        text = e.after_some_steps() if step else text
+                    yield Message("error", {"text": text, "code": e.code})
                     return
                 # The refusal says how much too long the request was, so the next one is shorter.
                 if self._too_long(e):
@@ -2728,23 +2732,49 @@ class QueryEngine:
         return dict(CUT_OFF) if reply.end == "cut" else None
 
     def _one_reply(self) -> Generator[Message, None, _Reply]:
-        """Ask the model once. The reply's pieces are yielded as they come."""
-        self._partial.forget()
-        answer, usage = self._chat_once(yield_deltas=self.stream)
-        if not isinstance(answer, _StreamGen):
-            return self._whole_reply(answer, usage)
-        try:
-            return (yield from self._stream_reply(answer))
-        except ToolsUnsupportedError:
-            raise
-        except OllamaError as e:
-            # What is on screen stays there. It used to be wiped, for a second try that said
-            # nothing for as long as the whole reply took and then said something else.
-            if not e.retry or self._partial.answer.strip() or _context_overflow(str(e)):
+        """Ask the model, and once more where that can help. The reply's pieces are yielded as they
+        come."""
+        streamed, tried = self.stream, 0
+        while True:
+            self._partial.forget()
+            try:
+                answer, usage = self._chat_once(yield_deltas=streamed)
+                if isinstance(answer, _StreamGen):
+                    return (yield from self._stream_reply(answer))
+                return self._whole_reply(answer, usage)
+            except ToolsUnsupportedError:
                 raise
+            except OllamaError as e:
+                # What is on screen stays there. It used to be wiped, for a second try that said
+                # nothing for as long as the whole reply took and then said something else.
+                if not e.retry or self._partial.answer.strip() or _context_overflow(str(e)):
+                    raise
+                if isinstance(e, CloudError):
+                    yield from self._sit_out(e, tried)
+                    tried += 1
+                    continue
+                if not streamed:
+                    raise
+            streamed = False
+            text = "no answer came back; trying once more."
+            yield Message("warn", {"text": text, "restart": True})
+
+    def _sit_out(self, error: CloudError, tried: int) -> Iterator[Message]:
+        """Wait until a service may answer the same request, or raise *error* where that is not
+        worth it. A limit per minute used to end a job of thirty steps in the middle."""
+        seconds = error.pause(tried)
+        if seconds is None:
+            raise error
         self._partial.forget()
-        yield Message("warn", {"text": "no answer came back; trying once more.", "restart": True})
-        return self._whole_reply(*self._chat_once(yield_deltas=False))
+        text = error.in_the_meantime(seconds)
+        yield Message("warn", {"text": text, "restart": True, "wait": seconds})
+        until = time.monotonic() + seconds
+        while not self.stopping():
+            left = until - time.monotonic()
+            if left <= 0:
+                return
+            self._call.wait(min(left, 0.1))
+        raise _Stopped
 
     @staticmethod
     def _whole_reply(message: dict, usage: dict) -> _Reply:

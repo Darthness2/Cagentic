@@ -28,14 +28,42 @@ import requests
 
 from .ollama_client import OllamaError, _error_text, _reason
 
+# How long to wait before asking a service again, each time that didn't help. All of them while
+# it takes no more for the moment, the first two after any other trouble on its side.
+_PAUSES = (2, 5, 10, 20, 40)
+# A limit for a day is not waited out, one for a minute is.
+_LONGEST_WAIT = 120
+
 
 class CloudError(OllamaError):
     """A service on the internet refused a request, or gave no answer."""
 
     # Seconds it asked to be left alone for, before the same request can work.
     wait = 0.0
+    # It takes no more for the moment, from this account or from anybody.
+    busy = False
     # The service's own safety check stopped it, and would stop every request that holds it.
     declined = False
+
+    def pause(self, tried: int) -> float | None:
+        """Seconds to wait before asking again, which was done *tried* times. None to give up."""
+        pauses = _PAUSES if self.busy else _PAUSES[:2]
+        if not self.retry or tried >= len(pauses) or self.wait > _LONGEST_WAIT:
+            return None
+        return max(self.wait, pauses[tried])
+
+    @property
+    def _what(self) -> str:
+        """What happened, without the advice at the end."""
+        return re.sub(r" (?:Try again|Wait|Check|Say)\b[^.]*\.$", "", str(self))
+
+    def in_the_meantime(self, seconds: float) -> str:
+        return f"{self._what} Trying again in {_how_long(seconds)}."
+
+    def after_some_steps(self) -> str:
+        """For a turn that has done something already: sending the message again starts over."""
+        when = _how_long(self.wait) if self.wait else "a minute"
+        return f'{self._what} Say "continue" in {when} to go on.' if self.retry else str(self)
 
 
 class OpenAIError(CloudError):
@@ -70,7 +98,6 @@ _TOO_LONG = (
     "greater than the context length",
     "exceed context limit",
 )
-_CHAT_TOO_LONG = "This chat is too long for"
 _LATER = " Try again in a minute."
 _NO_CREDIT = (
     "insufficient_quota",
@@ -93,7 +120,6 @@ _DECLINED_RX = re.compile(
     r"\b(?:cyber|bio|misalignment|content)_policy|content_filter|content management policy"
     r"|(?:prompt|input) was flagged"
 )
-_CHECKED = "'s safety check stopped this reply"
 
 # In the middle of a stream there is only the name; the status was sent long before.
 _STATUS_OF = {
@@ -174,8 +200,9 @@ def asked_to_wait(headers: Any, body: str = "") -> float:
 
 def explain_refusal(
     service: str, status: int, body: str, model: str = "", wait: float = 0.0
-) -> tuple[str, bool]:
-    """What a cloud service's error means, and whether asking again could help.
+) -> tuple[str, str]:
+    """What a cloud service's error means, and which kind it is: "busy" and "again" can go better
+    later, "too_long" with a shorter chat, "declined" with other words, and the rest not at all.
 
     The chat used to show the library's own words: "OpenAI streaming error: 401 Client Error:
     Unauthorized for url: https://api.openai.com/v1/chat/completions".
@@ -193,15 +220,15 @@ def explain_refusal(
             return (
                 f"request ({m['asked']} tokens) exceeds the available context size "
                 f"({m['limit']} tokens)",
-                False,
+                "too_long",
             )
     if has(_TOO_LONG):
-        return f"{_CHAT_TOO_LONG} {model or 'this model'}. Start a new chat.", False
+        return f"This chat is too long for {model or 'this model'}. Start a new chat.", "too_long"
     if _DECLINED_RX.search(about):
-        return str(declined(CloudError, service, said.text)), False
+        return str(declined(CloudError, service, said.text)), "declined"
     reason, name = _reason(said.text), f'"{model}"' if model else "this model"
     if status == 401:
-        return f"{service} refused the API key. Check it in Settings > Models.", False
+        return f"{service} refused the API key. Check it in Settings > Models.", ""
     if has(_SPENT):
         until = ""
         if again := re.search(r"regain access on (\d{4}-\d\d-\d\d)", said.text):
@@ -211,14 +238,14 @@ def explain_refusal(
         return (
             f"Your {service} account has reached its spending limit{until}. Raise the limit on "
             "their website, or pick another model.",
-            False,
+            "",
         )
     money = "quota" in about or "credit" in about or "billing" in about
     if status == 402 or (not wait and (has(_NO_CREDIT) or (status == 429 and money))):
         return (
             f"Your {service} account has no credit left. Add some on their website, or pick "
             "another model.",
-            False,
+            "",
         )
     if has(_NOT_FROM_HERE) or (
         # Anthropic's words for it, and the page of the guard in front of OpenAI.
@@ -227,32 +254,32 @@ def explain_refusal(
         return (
             f"{service} doesn't take requests from where you are, or not through your VPN. Pick "
             "another model.",
-            False,
+            "",
         )
     if status == 403 or "data retention" in about or "must be verified" in about:
         return (
             f"{service} doesn't let this key use {name} ({reason}). Pick another model.",
-            False,
+            "",
         )
     if status == 404 or "model_not_found" in about:
-        return f"{service} doesn't offer {name} to this key. Pick another model.", False
+        return f"{service} doesn't offer {name} to this key. Pick another model.", ""
     if status == 429 or "rate_limit" in about:
         return (
             f"{service} is limiting how much you can send right now. Wait "
             f"{_how_long(wait) if wait else 'a minute'}, then send your message again.",
-            False,
+            "busy",
         )
     if has(_BUSY):
-        return f"{service} has too much to do right now.{_LATER}", True
+        return f"{service} has too much to do right now.{_LATER}", "busy"
     if status == 413:
         return (
             f"This is more than {service} takes at once. Send fewer or smaller pictures, or start "
             "a new chat.",
-            False,
+            "",
         )
     if status >= 500 or status == 408:
-        return f"{service} has a problem on its side ({reason}).{_LATER}", True
-    return f"{service} refused the request: {reason}. Try again, or pick another model.", False
+        return f"{service} has a problem on its side ({reason}).{_LATER}", "again"
+    return f"{service} refused the request: {reason}. Try again, or pick another model.", ""
 
 
 def explain_no_answer(service: str, exc: Exception, began: bool = False) -> tuple[str, bool]:
@@ -288,13 +315,12 @@ def refusal(
 ) -> CloudError:
     """The error to raise for an answer that isn't a good one."""
     wait = asked_to_wait(headers, read_error(body).text)
-    words, retry = explain_refusal(service, status, body, model, wait)
-    told = {"true": True, "false": False}.get((headers or {}).get("x-should-retry") or "")
-    error = kind(words, retry=retry if told is None else told)
-    error.wait = wait
-    if words.startswith(_CHAT_TOO_LONG):
-        error.code = "too_long"
-    error.declined = _CHECKED in words
+    words, what = explain_refusal(service, status, body, model, wait)
+    told = str((headers or {}).get("x-should-retry") or "").lower()
+    error = kind(words, retry=told != "false" if what in ("busy", "again") else told == "true")
+    error.wait, error.busy, error.declined = wait, what == "busy", what == "declined"
+    if what == "too_long":
+        error.code = what
     return error
 
 
@@ -303,8 +329,8 @@ def declined(kind: type[CloudError], service: str, why: str = "") -> CloudError:
     middle, when what is there so far may be half a sentence or a tool call that must not run."""
     said = f': "{_reason(why)}."' if why.strip() else "."
     error = kind(
-        f"{service}{_CHECKED}{said} Reword your message, or go on with something else: what was "
-        "stopped isn't sent again. Pick another model.",
+        f"{service}'s safety check stopped this reply{said} Reword your message, or go on with "
+        "something else: what was stopped isn't sent again. Pick another model.",
         retry=False,
     )
     error.declined = True
@@ -322,7 +348,7 @@ def refused_midway(
     failed = refusal(kind, service, status, json.dumps({"error": error}), model)
     if written.strip():
         # Trying again throws away what is there already.
-        failed.args = (str(failed).replace(_LATER, ' Say "continue" in a minute to go on.'),)
+        failed.args = (failed.after_some_steps(),)
     return failed
 
 
