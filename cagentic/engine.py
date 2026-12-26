@@ -1692,7 +1692,10 @@ class QueryEngine:
         permission_resolver: Resolver | None = None,
         stream: bool = True,
         compact_schemas: bool = True,
+        beside: QueryEngine | None = None,
     ) -> None:
+        """*beside* is another chat's engine in the same app. What was started in the background
+        there and what was found out about the models is this one's as well."""
         self.client = client
         self.state = state
         self.model = model
@@ -1703,20 +1706,23 @@ class QueryEngine:
         self.stream = stream
         self.permission_resolver: Resolver = permission_resolver or auto_deny_resolver
         self._dry_run_storage: Any = None
-        if state.dry_run:
+        from .teams import TeamRegistry
+
+        if beside is not None:
+            self._dry_run_storage = beside._dry_run_storage
+            self.task_graph: TaskGraph = beside.task_graph
+            self.background: BackgroundExecutor = beside.background
+            self.teams: TeamRegistry = beside.teams
+        elif state.dry_run:
             self._dry_run_storage = tempfile.TemporaryDirectory(prefix="cagentic-dry-run-")
             dry_run_root = Path(self._dry_run_storage.name)
             self.task_graph = TaskGraph(dry_run_root / "tasks")
+            self.background = BackgroundExecutor(tasks=self.task_graph)
+            self.teams = TeamRegistry(dry_run_root / "teams")
         else:
             self.task_graph = TaskGraph()
-        self.background = BackgroundExecutor(tasks=self.task_graph)
-        from .teams import TeamRegistry
-
-        self.teams = (
-            TeamRegistry(Path(self._dry_run_storage.name) / "teams")
-            if self._dry_run_storage is not None
-            else TeamRegistry()
-        )
+            self.background = BackgroundExecutor(tasks=self.task_graph)
+            self.teams = TeamRegistry()
         self.executor = StreamingToolExecutor(
             state,
             self.permission_resolver,
@@ -1743,6 +1749,10 @@ class QueryEngine:
         self._own_window: dict[str, tuple[int, float]] = {}
         self._refused_window: dict[str, tuple[int, int]] = {}
         self._token_scale: dict[str, float] = {}
+        self._sight: dict[tuple[str, str], bool] = {}  # see sees_pictures
+        if beside is not None:
+            self._own_window, self._refused_window = beside._own_window, beside._refused_window
+            self._token_scale, self._sight = beside._token_scale, beside._sight
         # Sections of the prompt as this chat first had them; see `_as_the_chat_began`.
         self._sections: dict[str, tuple[dict[str, str], str]] = {}
         self.messages: list[dict] = [{"role": "system", "content": self._system_content()}]
@@ -1790,7 +1800,6 @@ class QueryEngine:
         self._warned_window = 0
         self._told_cut: list[str] = []
         self._said_in_part = False
-        self._sight: dict[tuple[str, str], bool] = {}  # see sees_pictures
 
     def turn_usage(self) -> dict:
         """Tokens spent by the CURRENT turn alone.

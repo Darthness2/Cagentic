@@ -106,6 +106,7 @@ from .services.compact import (
     manage_context,
     summarised_turn,
 )
+from .state import ChatState
 from .token_count import count_messages
 from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups
 from .workspaces import WorkspaceError, WorkspacePolicy
@@ -134,6 +135,8 @@ _FIRST_WORDS = {"delta", "thinking", "tool_call", "assistant", "done", "error"}
 STILL_WORKING = "Cagentic is still working on the previous message."
 # How many seconds a finished reply can still be read, by a page that was told that it is written.
 REPLY_KEPT = 60.0
+# How many chats that were left still have their to-dos when they are opened again.
+LEFT_KEPT = 30
 # How often a page that hears nothing for a while is sent a sign of life, in seconds.
 QUIET = 15.0
 # A routine leaves a model on this computer alone until nothing was said for so many seconds.
@@ -289,10 +292,8 @@ def ollama_address(typed: str) -> str:
 
 
 _CHAT_GONE = "This chat isn't there any more. Was it deleted in another window?"
-_CHAT_BUSY = (
-    "It is still being answered in another window. Stop it there, or wait until it is done."
-)
-_SOME_CHAT_BUSY = _CHAT_BUSY.replace("It", "A chat", 1)  # for what is done to all of them
+# For what needs every reply in its way to be over, when one doesn't end at once.
+_NOT_STOPPED = "A reply is still being written and has not stopped yet. Try again in a moment."
 RESPONSE_STYLES = ("default", "concise", "detailed")
 _RESPONSE_STYLE_PROMPTS = {
     "concise": (
@@ -392,6 +393,34 @@ class _GatewayHTTPServer(ThreadingHTTPServer):
         # server is slow that takes seconds, with the window waiting, for a name nobody uses.
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = str(self.server_address[0]), self.server_address[1]
+
+
+class _Chat:
+    """A chat that is in memory: the open one, and every other one that is being answered.
+
+    A reply has all it works with in here, so whatever is opened meanwhile can't get in its way.
+    There used to be one engine, for whichever chat was open, and opening another one had to end
+    the reply first.
+    """
+
+    def __init__(self, session: dict, engine: Any, spec: str) -> None:
+        self.session, self.engine = session, engine
+        # Held for as long as a reply is written, and by all else that changes the messages.
+        self.lock = threading.Lock()
+        # The model that was chosen for it. A reply keeps the one it began with: see
+        # Gateway._use_chosen_model.
+        self.spec, self.client, self.model = spec, engine.client, engine.model
+        self.emit: Any = None  # what its reply is written to, while there is one
+        self.waiting = False  # for its model to be loaded, so nothing is asked yet
+        self.saved_mark: tuple[list[str], str] = ([], "")  # how it was when it was last stored
+        # Where it began, to see that it was moved, and the folder it should have.
+        self.opened_in: Path = engine.state.workspace
+        self.missing_folder = ""
+        self.deleted = False
+
+    @property
+    def id(self) -> str:
+        return str(self.session.get("id") or "")
 
 
 class _Stream:
@@ -897,7 +926,7 @@ class Gateway:
         self.error: str | None = None
         configured_model = str(config.get("model") or "").strip()
         _, configured_name = _parse_model(configured_model)
-        self._model_spec = (
+        model_spec = (
             agent.state.active_model_spec
             or (configured_model if configured_name and configured_name == agent.model else None)
             or agent.model
@@ -958,15 +987,12 @@ class Gateway:
         if effort in ("low", "medium", "high"):
             agent.state.update(effort=effort)
 
-        # Simple in-memory rate limit for the email-verification endpoint:
-        # list of monotonic timestamps of recent sends.
-        self._turn_lock = threading.Lock()
         # Turns whose model hasn't said a word yet, and what makes way for them: see `_errand`.
         self._unanswered: set[int] = set()
         self._errands: set[hang_up.Errand] = set()
         self._slow_to_name: set[str] = set()  # models that aren't asked for a chat's name
-        # The open chat's turn is waiting for its model to be loaded, so nothing is asked yet.
-        self._waiting = False
+        self._last_reply = 0.0  # when one ended, whichever chat it was in
+        self._quitting = False
         # Held while a scheduled routine runs; separate from the turn lock so a
         # routine never makes chat answer "still working" (see
         # _run_proactive_routine), but still visible to is_busy.
@@ -975,12 +1001,6 @@ class Gateway:
         self._routine_id = ""  # which one is running
         self._routine_stop = threading.Event()  # set to end it, and its call hung up
         self._routine_call = hang_up.Call()
-        self._actors_lock = threading.Lock()
-        self._actors: dict[str, dict] = {}
-        # The app-wide approval switches, kept here while a chat with its own mode runs.
-        self._lent_flags: dict[str, bool] | None = None
-        self._thread_context = threading.local()
-        self._active_emit = None
         # The last reply of each chat, by the chat's id: the one being written, and for a little
         # while the one that is done, because a page can have asked for it just before.
         self._replies: dict[str, Reply] = {}
@@ -990,8 +1010,6 @@ class Gateway:
         # Holds a chosen model together with its client, and with the start and end of a reply.
         self._model_lock = threading.RLock()
         self._default_workspace = agent.state.workspace.resolve()
-        # Where the open chat began, to see that it was moved, and the folder it should have.
-        self._opened_in, self._missing_folder = self._default_workspace, ""
         self.workspace_policy = WorkspacePolicy.from_config(config, self._default_workspace)
         self.proactive_monitor = proactive.ProactiveMonitor(
             config,
@@ -1051,21 +1069,7 @@ class Gateway:
         self._context_lock = threading.Lock()
         self._pending_context: list[str] = []
 
-        # The gateway's own engine — a separate conversation, but the SAME
-        # shared state (notes, reminders, browser bridge, MCP, workspace).
-        from .engine import QueryEngine
-
-        self.engine = QueryEngine(
-            client=agent.client,
-            state=agent.state,
-            model=agent.model,
-            temperature=agent.engine.temperature,
-            config=config,
-            permission_resolver=self._resolve,
-            stream=agent.engine.stream,
-        )
-        # Teach this engine (gateway only) to drive the holographic HUD. The
-        # user's custom system prompt (if any) is kept separate from the HUD
+        # The user's custom system prompt (if any) is kept separate from the HUD
         # instructions so the settings UI can edit one without clobbering the
         # other — both are composed into system_suffix by _rebuild_suffix().
         configured_prompt = config.get("system_prompt")
@@ -1076,23 +1080,49 @@ class Gateway:
         self._response_style = (
             configured_style if configured_style in RESPONSE_STYLES else "default"
         )
-        self._rebuild_suffix()
-        # Wire up widget action callback — emits SSE widget events
-        self._setup_widget_action()
-        # The current chat is a session record (shared store with the REPL).
-        self.session = sessions.make(self._model_spec)
-        self.engine.session_id = self.session["id"]
-        # What a chat has running in the background makes way for a message, in whichever chat.
-        self.engine.background.errand = lambda: self._errand(
-            self.engine, lambda: bool(self._unanswered)
-        )
-        # The record and the engine's messages are one chat and have to change together. The list
-        # is refreshed from other threads: one of those in the middle of a switch filed the old
-        # chat's messages under the new one, and the chat was there twice.
+        # Held for a moment by whoever stores a chat, or changes which one is open or in memory.
+        # A lock of a chat is taken before this one, or without waiting for it.
         self._chat_lock = threading.RLock()
-        self._saved_mark = self._chat_mark()
-        # The engine is part-way through a reply in the open chat, on some thread.
-        self._in_turn = False
+        agent.state.update(panels_enabled=self.panels_enabled)
+        # The chats in memory, by id. The open one is what a window shows that has just been
+        # opened, and what a client means that doesn't say which. All others are being answered.
+        self._chats: dict[str, _Chat] = {}
+        # The to-dos, the plan mode and the files read of chats that were left, for coming back.
+        self._left: dict[str, ChatState] = {}
+        self._open = self._bring_in_chat(
+            sessions.make(model_spec), (model_spec, agent.client, agent.model)
+        )
+        self._chats[self._open.id] = self._open
+
+    # The open chat, for all that works in that one.
+
+    @property
+    def engine(self) -> Any:
+        return self._open.engine
+
+    @property
+    def session(self) -> dict:
+        return self._open.session
+
+    @property
+    def _turn_lock(self) -> threading.Lock:
+        return self._open.lock
+
+    @property
+    def _model_spec(self) -> str:
+        return self._open.spec
+
+    @_model_spec.setter
+    def _model_spec(self, spec: str) -> None:
+        self._open.spec = spec
+
+    @property
+    def _active_emit(self) -> Any:
+        return self._open.emit
+
+    @_active_emit.setter
+    def _active_emit(self, emit: Any) -> None:
+        self._open.emit = emit
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -1236,7 +1266,9 @@ class Gateway:
     # -- permission bridge --------------------------------------------------
 
     def _resolve(self, name: str, args: dict, state) -> str:
-        emit = getattr(self._thread_context, "emit", None) or self._active_emit
+        # Whose call this is, its state says: tools can run on threads of their own.
+        chat = next((c for c in self._all_chats() if c.engine.state is state), self._open)
+        emit = chat.emit
         if emit is None:
             return "unanswered"
         import uuid
@@ -1287,13 +1319,13 @@ class Gateway:
             # permissions.fetch_is_novel), so say why it is being asked.
             payload["note"] = permissions.NOVEL_FETCH_NOTE
         with self._perm_cv:
-            self._perm_pending[prompt_id] = self._waiting_engine()
+            self._perm_pending[prompt_id] = chat.engine
             if rule:
                 self._perm_rules[prompt_id] = rule
         answer: str | None = None
         try:
             emit("permission", payload)
-            answer = self._await_answer(self._perm_cv, self._perm_answers, prompt_id, emit)
+            answer = self._await_answer(self._perm_cv, self._perm_answers, prompt_id, chat)
             return answer or "unanswered"
         finally:
             if isinstance(emit, Reply):
@@ -1329,12 +1361,8 @@ class Gateway:
             "network": bool(args.get("network")),
         }
 
-    def _waiting_engine(self) -> Any:
-        """The engine whose turn is running on this thread."""
-        return getattr(self._thread_context, "engine", None) or self.engine
-
     def _await_answer(
-        self, cv: threading.Condition, answers: dict[str, str], prompt_id: str, emit
+        self, cv: threading.Condition, answers: dict[str, str], prompt_id: str, chat: _Chat
     ) -> str | None:
         """Park the turn until its prompt is answered. None: nobody is going to.
 
@@ -1346,7 +1374,7 @@ class Gateway:
         deleting the chat, or quitting. Another caller keeps the five minutes, or
         a turn that nobody can answer would hold the chat for good.
         """
-        engine = self._waiting_engine()
+        emit = chat.emit
         deadline = time.monotonic() + 300
         while True:
             with cv:
@@ -1354,7 +1382,7 @@ class Gateway:
                     cv.wait(1.0)
                 if prompt_id in answers:
                     return answers.pop(prompt_id)
-            if engine.stopping():
+            if chat.engine.stopping():
                 return None  # the Stop came just before the prompt, and found nothing to wake
             if not isinstance(emit, Reply) and time.monotonic() >= deadline:
                 return None
@@ -1371,7 +1399,9 @@ class Gateway:
                         answers[prompt_id] = ""
                 cv.notify_all()
 
-    def ask_user(self, question: str, options: list[str] | None = None) -> str:
+    def ask_user(
+        self, question: str, options: list[str] | None = None, chat: _Chat | None = None
+    ) -> str:
         """Put a question to whoever is watching this turn and block until they answer.
 
         The same shape as `_resolve`: emit, park the turn thread on a condition variable, and let
@@ -1380,23 +1410,23 @@ class Gateway:
         in its reply instead. That works, but it turns a question with defined options into free
         text somebody has to parse back out of a sentence.
         """
-        emit = getattr(self._thread_context, "emit", None) or self._active_emit
+        chat = chat or self._open
+        emit = chat.emit
         if emit is None:
             return "ERROR: nobody is watching this turn to answer."
         import uuid
 
         choices = [str(o) for o in (options or []) if str(o).strip()]
         prompt_id = str(uuid.uuid4())
-        engine = self._waiting_engine()
         with self._ask_cv:
-            self._ask_pending[prompt_id] = engine
+            self._ask_pending[prompt_id] = chat.engine
         answer: str | None = None
         try:
             emit("question", {"id": prompt_id, "question": question, "options": choices})
-            answer = self._await_answer(self._ask_cv, self._ask_answers, prompt_id, emit)
+            answer = self._await_answer(self._ask_cv, self._ask_answers, prompt_id, chat)
             if answer:
                 return answer
-            if engine.stopping():
+            if chat.engine.stopping():
                 return "ERROR: not answered, because the reply was stopped."
             return "ERROR: nobody answered the question."
         finally:
@@ -1500,19 +1530,10 @@ class Gateway:
         mode = raw.get("mode") if isinstance(raw, dict) else None
         return permissions.normalize_mode(mode) if mode else None
 
-    def _approval_flags(self) -> dict[str, bool]:
-        """The app-wide approval switches, also while a chat with its own mode has them on loan."""
-        state = self.agent.state
-        return dict(
-            self._lent_flags
-            or {
-                field: getattr(state, field, False)
-                for field in permissions.CHAT_MODES["restricted"]
-            }
-        )
-
     def _shared_mode(self) -> str:
-        flags = self._approval_flags()
+        """What the app-wide approval switches amount to."""
+        state = self.agent.state
+        flags = {name: getattr(state, name, False) for name in permissions.CHAT_MODES["restricted"]}
         return next(
             (name for name, stands_for in permissions.CHAT_MODES.items() if stands_for == flags),
             permissions.DEFAULT_CHAT_MODE,
@@ -1551,28 +1572,27 @@ class Gateway:
         }
 
     @contextlib.contextmanager
-    def _chat_settings_applied(self, session: dict, engine, state, *, panels: bool | None = None):
-        """Apply a chat's profile and mode for one turn, then put everything back.
+    def _chat_settings_applied(self, chat: _Chat, *, panels: bool | None = None):
+        """Have a chat go by its own profile and mode for one turn.
 
-        Restoring is not optional. The primary engine and its `AppState` are shared with the
-        terminal REPL and the web page, so a chat that ran unrestricted must not leave approvals
-        disarmed for the next thing that talks to this gateway. Saved-session turns get their own
-        state and engine, but go through the same path so there is only one set of rules.
+        They are this chat's alone (see `ChatState.own`): one that runs unrestricted must not
+        disarm the approvals of anything else that talks to this gateway. A chat without a mode
+        of its own runs under the app-wide switches. It used to be put in "restricted" here, so
+        Auto-approve was on in Settings and every tool still asked.
         """
-        config = self.chat_config(session)
-        profile = config["profile"]
-        previous_panels = getattr(state, "panels_enabled", True)
-        previous_temperature = getattr(engine, "temperature", None)
-        previous_effort = getattr(state, "effort", None)
-        shared = state is self.agent.state
-        lends_flags = shared and self._own_mode(session) is not None
-
+        config = self.chat_config(chat.session)
+        profile, engine = config["profile"], chat.engine
+        own: dict[str, Any] = {}
         # Panels are a property of the *client*, not the chat: only the web page draws them, and
         # the phone strips them out of the reply. A client that says it cannot render them gets a
         # model that is never told about them and is not offered the tool, rather than one that
         # produces charts for nobody.
         if panels is not None:
-            state.update(panels_enabled=panels)
+            own["panels_enabled"] = panels
+        if profile["effort"]:
+            own["effort"] = profile["effort"]
+        if self._own_mode(chat.session) is not None:
+            own.update(permissions.mode_flags(config["mode"]))
         # Asks a model that is used for the first time how much it can read, before the prompt
         # is written for it.
         engine.context_window()
@@ -1583,36 +1603,18 @@ class Gateway:
         )
         if profile["temperature"] is not None:
             engine.temperature = profile["temperature"]
-        if profile["effort"]:
-            state.update(effort=profile["effort"])
-        if lends_flags:
-            self._lent_flags = self._approval_flags()
-        # A chat without a mode of its own runs under the app-wide switches, which the shared
-        # state already holds. It used to be put in "restricted" here, so Auto-approve was on in
-        # Settings and every tool still asked.
-        if lends_flags or not shared:
-            state.update(**permissions.mode_flags(config["mode"]))
-        # After the state changes, so the effort dial reaches the prompt it is injected into.
-        engine.refresh_system_prompt()
-        try:
-            yield config
-        finally:
-            # Only what this turn set goes back. Putting everything back undid a setting the
-            # person changed while the reply was running, though Settings had said "Saved".
-            if profile["temperature"] is not None and engine.temperature == profile["temperature"]:
-                engine.temperature = previous_temperature
-            if profile["effort"] and state.effort == profile["effort"]:
-                state.update(effort=previous_effort)
-            if lends_flags:
-                flags, self._lent_flags = self._approval_flags(), None
-                state.update(**flags)
-            if panels is not None:
-                state.update(panels_enabled=previous_panels)
+        with engine.state.own(**own):
+            # In here, so the effort dial reaches the prompt it is injected into.
+            engine.refresh_system_prompt()
+            try:
+                yield config
+            finally:
+                engine.temperature = self.agent.engine.temperature
 
     def set_chat_config(self, chat_id: str, mode=None, profile=None) -> dict:
         """Pin a profile and/or approval mode to one chat."""
-        target = self.session if not chat_id or chat_id == self.session.get("id") else None
-        data = target if target is not None else sessions.load(chat_id)
+        target = self._known(chat_id or self._open.id)
+        data = sessions.load(chat_id) if target is None else target.session
         if not data:
             return {"error": f"chat {chat_id} not found"}
 
@@ -1629,51 +1631,30 @@ class Gateway:
         if target is None:
             sessions.save(data, touch=False)
         else:
-            self._save_current()
+            self._save_current(target)
         return {"ok": True, "chat_config": normalised}
 
-    def _rebuild_suffix(self) -> None:
-        """Refresh the primary gateway engine's live, device-neutral context."""
+    def _rebuild_suffix(self, chat: _Chat | None = None) -> None:
+        """Refresh a chat's live, device-neutral context; the open one's when none is named."""
         # The same setting decides both halves: the instructions in the prompt and
         # whether the tool is offered at all.
         self.agent.state.update(panels_enabled=self.panels_enabled)
-        self.engine.system_suffix = self._composed_suffix()
-        self.engine.refresh_system_prompt()
-
-    def _setup_widget_action(self) -> None:
-        """Wire up the widget_action callback on the engine's tool executor."""
-        gw = self
-
-        def widget_action(widget_type: str, title: str, data: dict) -> str | None:
-            """Callback for show_widget tool. Emits SSE widget event."""
-            emit = getattr(gw._thread_context, "emit", None) or gw._active_emit
-            if emit is None:
-                return None  # No active stream — tool returns text fallback
-            emit("widget", {"type": widget_type, "title": title, "data": data})
-            return "emitted"
-
-        self.engine.executor.widget_action = widget_action
-        self.engine.executor.ask_user = self.ask_user
+        engine = (chat or self._open).engine
+        engine.system_suffix = self._composed_suffix(engine=engine)
+        engine.refresh_system_prompt()
 
     def _refresh_shared_prompts(self) -> None:
-        """Refresh both engines after changing their shared AppState."""
-        self._rebuild_suffix()  # turning charts off takes their instructions out as well
-        if self.agent.engine is not self.engine:
-            self.agent.engine.refresh_system_prompt()
+        """Refresh every engine after changing what they have in common."""
+        for chat in self._all_chats():
+            self._rebuild_suffix(chat)  # turning charts off takes their instructions out as well
+        self.agent.engine.refresh_system_prompt()
 
     def _apply_shared_runtime_setting(self, key: str, value) -> bool:
-        """Apply one global setting to the web and terminal engines."""
-        if key == "yolo" and self._lent_flags is not None:
-            # A chat with a mode of its own is running. It keeps that mode, and this is what
-            # goes back when it is done.
-            self._lent_flags["yolo"] = value
-            return True
-        applied = command_utils.apply_runtime_setting(self.agent.state, self.engine, key, value)
-        if self.agent.engine is not self.engine:
-            applied = (
-                command_utils.apply_runtime_setting(self.agent.state, self.agent.engine, key, value)
-                or applied
-            )
+        """Apply one global setting to every chat that is in memory."""
+        applied = False
+        # The app's own engine answers nobody. It keeps what the next chat starts with.
+        for engine in (self.agent.engine, *(chat.engine for chat in self._all_chats())):
+            applied |= command_utils.apply_runtime_setting(self.agent.state, engine, key, value)
         if key == "proactive.enabled":
             self.proactive_monitor.enabled = value
             if value and self.running:
@@ -1710,15 +1691,177 @@ class Gateway:
             if m.get("role") != "system" or SUMMARY_MARKER in str(m.get("content") or "")
         ]
 
-    def _chat_mark(self) -> tuple[list[str], str]:
-        """What was said in the open chat, and everything else that is stored with it."""
-        messages = self._stored_messages(self.engine)
-        setup = [self.session.get(k) for k in ("title", "project_id", "project", "chat_config")]
-        rest = json.dumps([self._model_spec, *setup, messages], default=str)
+    # Which chats are in memory. A reply holds the lock of its chat from its first moment to its
+    # last, and works on that chat alone. Opening a chat stops nothing; it only says which one a
+    # window that has just been opened shows.
+
+    def _all_chats(self) -> list[_Chat]:
+        with self._chat_lock:
+            return list(self._chats.values())
+
+    def _known(self, chat_id: str) -> _Chat | None:
+        """That chat, if it is in memory."""
+        with self._chat_lock:
+            return self._chats.get(chat_id)
+
+    def _find_chat(self, chat_id: str, needed: bool = False) -> _Chat | None:
+        """That chat, from the store if it has to be. None when it is in neither.
+
+        `needed` is for a client that names the folder too: see _activate_session_project.
+        """
+        chat = self._known(chat_id)
+        if chat is not None:
+            return chat
+        stored = sessions.load(chat_id)
+        if stored is None:
+            return None
+        chat = self._bring_in_chat(stored, needed=needed)
+        with self._chat_lock:  # another window may have asked for it as well
+            return self._chats.setdefault(chat_id, chat)
+
+    def _bring_in_chat(
+        self, session: dict, chosen: tuple[str, Any, str] | None = None, needed: bool = False
+    ) -> _Chat:
+        """A chat that can be answered: with an engine of its own, its model, its folder and what
+        was said in it. *chosen* is the model, where that isn't for the chat to say."""
+        from .engine import QueryEngine
+
+        spec, client, model = chosen or self._model_of(session)
+        if session.get("project") is not None:
+            with contextlib.suppress(WorkspaceError):  # see _activate_session_project
+                session["project"] = self.validate_project(session["project"])
+        beside = next((other.engine for other in self._all_chats()), None)
+        state = self._left.pop(session["id"], None)
+        if state is None:
+            state = ChatState(self.agent.state, self._default_workspace)
+        state.active_model_spec = spec
+        engine = QueryEngine(
+            client=client,
+            state=state,
+            model=model,
+            temperature=self.agent.engine.temperature,
+            config=self.config,
+            permission_resolver=self._resolve,
+            stream=self.agent.engine.stream,
+            beside=beside,
+        )
+        engine.session_id = session["id"]
+        chat = _Chat(session, engine, spec)
+
+        def draw(widget_type: str, title: str, data: dict) -> str | None:
+            """The show_widget tool. Without a page there is a text for the model instead."""
+            if chat.emit is None:
+                return None
+            chat.emit("widget", {"type": widget_type, "title": title, "data": data})
+            return "emitted"
+
+        engine.executor.widget_action = draw
+        engine.executor.ask_user = lambda question, options=None: self.ask_user(
+            question, options, chat
+        )
+        # What a chat has running in the background makes way for a message, in whichever chat.
+        engine.background.errand = self._background_errand
+        if beside is not None:
+            engine.learning = beside.learning
+            self._fit_to_model(engine, ask=False)
+        engine.system_suffix = self._composed_suffix(engine=engine)
+        self._activate_session_project(chat, needed)
+        if session.get("messages"):
+            _load(engine, session["messages"])
+        chat.saved_mark = self._chat_mark(chat)
+        return chat
+
+    def _background_errand(self, chat_id: str) -> Any:
+        chat = self._known(chat_id) or self._open
+        return self._errand(chat.engine, lambda: bool(self._unanswered))
+
+    def _model_of(self, session: dict) -> tuple[str, Any, str]:
+        """The model a chat goes on with, its client and its name there."""
+        now = self._open
+        spec = self._model_for_chat(session.get("model") or "")
+        if spec != now.spec or getattr(now.client, "_session", None) is not None:
+            # A connection to a cloud model isn't made for two replies at once.
+            provider, name = _parse_model(spec)
+            try:
+                return spec, _build_client(self.config, provider), name
+            except RuntimeError as exc:
+                # Its provider has no key any more. The selected model stays, as for a chat whose
+                # model was deleted: refusing here locked every chat ever made with that provider.
+                _log.warning("chat %s goes on with the selected model: %s", session["id"], exc)
+        return now.spec, now.client, now.model
+
+    def _claim(self, chat: _Chat, timeout: float = 20.0) -> _Chat | None:
+        """Take a chat's lock for a new message; None while a reply is being written in it.
+
+        A reply that was stopped is waited for: a model still reading the prompt only notices
+        at its first word, and the message sent right after Stop was refused until then. So is
+        whoever only looks for a moment whether the chat has changed.
+
+        Returns the chat to go on with. It is another one when this one had been let go and asked
+        for again: two at once for one chat would each know half of what is said in it.
+        """
+        began = time.monotonic()
+        while not self._quitting:
+            if chat.lock.acquire(timeout=0.05):
+                if chat.deleted:
+                    chat.lock.release()
+                    raise _Refused(409, _CHAT_GONE)
+                with self._chat_lock:
+                    current = self._chats.setdefault(chat.id, chat)
+                if current is chat:
+                    return chat
+                chat.lock.release()
+                chat = current
+            waited = time.monotonic() - began
+            if waited > (timeout if chat.engine._abort_turn else 0 if chat.emit else 1):
+                break
+        return None
+
+    def _show(self, chat: _Chat) -> _Chat:
+        """Make this the open chat. The one that was goes on with what it is doing."""
+        with self._model_lock:
+            with self._chat_lock:
+                before, self._open = self._open, chat
+                self._chats[chat.id] = chat
+            self.agent.client = self.agent.engine.client = chat.client
+            self.agent.model = chat.model
+        if before is not chat:
+            self._let_go(before)
+        return chat
+
+    def _let_go(self, chat: _Chat) -> None:
+        """Take a chat out of memory that is neither open nor being answered. One that can't be
+        stored stays: what is here is all there is of it."""
+        if chat is self._open or not chat.lock.acquire(blocking=False):
+            return
+        try:
+            self._save_current(chat)
+            with self._chat_lock:
+                unsaved = self._stored_messages(chat.engine) and (
+                    self._chat_mark(chat) != chat.saved_mark
+                )
+                if chat is self._open or unsaved or self._chats.get(chat.id) is not chat:
+                    return
+                del self._chats[chat.id]
+                self._left[chat.id] = chat.engine.state
+                for oldest in list(self._left)[:-LEFT_KEPT]:
+                    del self._left[oldest]
+            chat.engine.maybe_learn(ending=True)
+        except Exception:
+            _log.warning("could not put chat %s away", chat.id, exc_info=True)
+        finally:
+            chat.lock.release()
+
+    def _chat_mark(self, chat: _Chat) -> tuple[list[str], str]:
+        """What was said in a chat, and everything else that is stored with it."""
+        messages = self._stored_messages(chat.engine)
+        kept = ("title", "project_id", "project", "chat_config", "uploads")
+        setup = [chat.session.get(key) for key in kept]
+        rest = json.dumps([chat.spec, *setup, messages], default=str)
         return sessions.said(messages), rest
 
-    def _save_current(self, *, allow_empty: bool = False) -> None:
-        """Store the open chat if anything in it has changed.
+    def _save_current(self, chat: _Chat | None = None, *, allow_empty: bool = False) -> None:
+        """Store a chat if anything in it has changed; the open one when none is named.
 
         Every switch and every refresh of the list comes through here. Writing it each time gave
         an old chat today's date for being looked at, brought back one that had been deleted in
@@ -1727,50 +1870,41 @@ class Gateway:
         During a turn the engine is in the middle of that list of messages, so what somebody else
         added to the chat has to wait until the turn is over.
         """
+        chat = chat or self._open
+        session, engine = chat.session, chat.engine
         with self._chat_lock:
-            messages = self._stored_messages(self.engine)
+            messages = self._stored_messages(engine)
             if not messages and not allow_empty:
                 return  # don't persist empty chats
-            mark = self._chat_mark()
-            if mark == self._saved_mark or (self._in_turn and sessions.newer(self.session)):
+            mark = self._chat_mark(chat)
+            if mark == chat.saved_mark or (chat.emit is not None and sessions.newer(session)):
                 return
-            self.session["model"] = self._model_spec
-            self.session["messages"] = messages
-            self._note_folder()
-            sessions.save(self.session, touch=mark[0] != self._saved_mark[0])
-            if self.session["messages"] is not messages:
-                _load(self.engine, self.session["messages"])  # somebody else added to it
-            self._saved_mark = self._chat_mark()
+            session["model"] = chat.spec
+            session["messages"] = messages
+            self._note_folder(chat)
+            sessions.save(session, touch=mark[0] != chat.saved_mark[0])
+            if session["messages"] is not messages:
+                _load(engine, session["messages"])  # somebody else added to it
+            chat.saved_mark = self._chat_mark(chat)
 
-    def _note_folder(self) -> None:
-        """Keep where the open chat was moved to ("use my site folder"), for when it is opened again.
+    def _note_folder(self, chat: _Chat) -> None:
+        """Keep where a chat was moved to ("use my site folder"), for when it is opened again.
 
         It was forgotten as soon as another chat was opened: the next "make the header blue" was
         done in the usual folder, where the file isn't."""
-        at = self.agent.state.workspace
-        if at != self._opened_in:
-            self._opened_in, self._missing_folder = at, ""
-            self.session["workspace"] = "" if at == self._default_workspace else str(at)
+        at = chat.engine.state.workspace
+        if at != chat.opened_in:
+            chat.opened_in, chat.missing_folder = at, ""
+            chat.session["workspace"] = "" if at == self._default_workspace else str(at)
 
-    def _save_actor(self, actor: dict, *, mid_turn: bool = False) -> None:
-        """_save_current for a chat that is answered without being the open one."""
-        session, engine = actor["session"], actor["engine"]
-        if mid_turn and sessions.newer(session):
-            return
-        session["model"] = actor["model_spec"]
-        session["messages"] = messages = self._stored_messages(engine)
-        sessions.save(session)
-        if session["messages"] is not messages:
-            _load(engine, session["messages"])
-
-    def _save_step(self) -> None:
-        """Store the open chat in the middle of a turn.
+    def _save_step(self, chat: _Chat) -> None:
+        """Store a chat in the middle of a turn.
 
         A turn can run for many minutes, and what the app is closed or killed in the middle of was
         only stored at its end: the question and all the work so far were gone. A step begins with
         every message complete and every tool call answered."""
         try:
-            self._save_current()
+            self._save_current(chat)
         except Exception:
             _log.warning("failed to save chat during a turn", exc_info=True)
 
@@ -1783,73 +1917,63 @@ class Gateway:
             _log.warning("failed to save chat after turn", exc_info=True)
             emit("warn", {"text": NOT_SAVED})
 
-    def _catch_up(self) -> None:
-        """Take in what the terminal or another window has done to the open chat since."""
+    def _catch_up(self, chat: _Chat) -> None:
+        """Take in what the terminal has done to a chat since."""
         with self._chat_lock:
             try:
-                newer = sessions.newer(self.session)
+                newer = sessions.newer(chat.session)
                 if newer is None:
                     return
-                if self._chat_mark() != self._saved_mark:
-                    self._save_current()  # joins the two
+                if self._chat_mark(chat) != chat.saved_mark:
+                    self._save_current(chat)  # joins the two
                     return
             except Exception:
                 # A turn starts with this, holding the lock that every later message needs.
-                _log.warning("could not read the open chat again", exc_info=True)
+                _log.warning("could not read chat %s again", chat.id, exc_info=True)
                 return
-            self.session = newer
-            _load(self.engine, newer["messages"])
-            self._activate_session_project(needed=False)
-            self._saved_mark = self._chat_mark()
+            chat.session = newer
+            _load(chat.engine, newer["messages"])
+            self._activate_session_project(chat)
+            chat.saved_mark = self._chat_mark(chat)
 
     def _flush(self) -> None:
-        """Bring the store and the open chat together before something reads the store.
+        """Bring the store and the chats in memory together before something reads the store.
 
         Not during a turn: that one saves its own steps, and may be halfway through one."""
-        if self._turn_lock.locked():
-            return
-        try:
-            self._catch_up()
-            self._save_current()
-        except Exception:
-            # The list has to come up all the same; the app doesn't open without it.
-            _log.warning("could not save the open chat", exc_info=True)
+        for chat in self._all_chats():
+            if not chat.lock.acquire(blocking=False):
+                continue
+            try:
+                self._catch_up(chat)
+                self._save_current(chat)
+            except Exception:
+                # The list has to come up all the same; the app doesn't open without it.
+                _log.warning("could not save chat %s", chat.id, exc_info=True)
+            finally:
+                chat.lock.release()
+            self._let_go(chat)
 
-    def _detach_current_session(self) -> None:
-        """Drop the loaded chat without persisting it.
-
-        Every chat switch — `_new_chat_unlocked`, `_load_chat_unlocked`, even `list_chats`
-        — begins by flushing the loaded session to disk. A caller that has just removed a
-        chat's stored copy therefore has to clear the in-memory one as well, or the very
-        next switch writes it straight back and the delete silently undoes itself.
-        `_save_current` skips a chat with no messages, so emptying the engine is what makes
-        those flushes no-ops.
-        """
-        self.engine.reset()
-        self.session["messages"] = []
-
-    def _interrupt_turn(self, timeout: float = 15.0) -> bool:
-        """Abort any in-flight turn and wait for it to finish saving into the
-        current session. Chat switching must hold the turn lock — otherwise a
-        live turn keeps appending into the freshly swapped-in session and its
-        final save writes the old conversation into the new chat.
+    def _interrupt_turn(self, chat: _Chat | None = None, timeout: float = 15.0) -> bool:
+        """End the reply in a chat, the open one when none is named, and wait until what there is
+        of it is stored. For whatever changes the messages that the reply is being added to.
 
         Returns True when the lock was acquired (caller must release)."""
-        if self._turn_lock.acquire(blocking=False):
+        chat = chat or self._open
+        if chat.lock.acquire(blocking=False):
             return True  # no turn running
         deadline = time.monotonic() + timeout
         got = False
         while not got and time.monotonic() < deadline:
             # Again and again: a turn that is just beginning has no call to hang up yet, and it
             # clears the engine's flag, which took this Stop with it.
-            self._stop(self.engine)
-            got = self._turn_lock.acquire(timeout=0.25)
+            self._stop(chat.engine)
+            got = chat.lock.acquire(timeout=0.25)
         if got:
             # We own the lock now, so the turn is finished; clear the flag so
             # the next turn can run. If we DIDN'T get the lock the turn is
             # still live — leave the abort flag set so it stops ASAP and
             # don't pretend we interrupted it.
-            self.engine._abort_turn = False
+            chat.engine._abort_turn = False
         return got
 
     def end_replies(self, timeout: float = 3.0) -> None:
@@ -1859,14 +1983,13 @@ class Gateway:
         are kept, because nothing may begin any more: a reply's next step would have the model
         loaded again for nobody.
         """
+        self._quitting = True
         deadline = time.monotonic() + timeout
-        with self._actors_lock:
-            actors = list(self._actors.values())
-        for actor in actors:
-            self._stop(actor["engine"])
-        self._interrupt_turn(timeout)
-        for actor in actors:
-            actor["lock"].acquire(timeout=max(0.0, deadline - time.monotonic()))
+        chats = self._all_chats()
+        for chat in chats:
+            self._stop(chat.engine)
+        for chat in chats:
+            self._interrupt_turn(chat, max(0.0, deadline - time.monotonic()))
 
     def _stop(self, engine) -> None:
         """End *engine*'s turn now, also while the model hasn't said anything yet.
@@ -1924,20 +2047,11 @@ class Gateway:
     def reply_in(self, chat_id: str, reply_id: str = "") -> Reply | None:
         """The reply being written in a chat, or the one that was just finished there."""
         with self._replies_lock:
-            reply = self._replies.get(chat_id or str(self.session.get("id")))
+            reply = self._replies.get(chat_id or self._open.id)
         return reply if reply is not None and reply_id in ("", reply.id) else None
 
-    def _claim_turn(self, timeout: float = 20.0) -> bool:
-        """Take the turn lock for a new message, or say that a reply is running.
-
-        A reply that was stopped is waited for: a model still reading the prompt only notices
-        at its first word, and the message sent right after Stop was refused until then."""
-        if self._turn_lock.acquire(blocking=False):
-            return True
-        return self.engine._abort_turn and self._turn_lock.acquire(timeout=timeout)
-
     def is_busy(self) -> bool:
-        """Is a turn in flight, on the main engine or any saved-session actor?
+        """Is a turn in flight, in whichever chat?
 
         What anything that would restart the app (an update, say) should ask
         first. Non-blocking and best-effort: a false negative costs at most one
@@ -1952,20 +2066,14 @@ class Gateway:
 
     def _replying(self) -> bool:
         """Is somebody waiting for a reply, in whichever chat?"""
-        if self._turn_lock.locked():
-            return True
-        with self._actors_lock:
-            actors = list(self._actors.values())
-        return any(a["lock"].locked() for a in actors)
+        return any(chat.lock.locked() for chat in self._all_chats())
 
     def _at_work(self, spec: str) -> bool:
         """Is this very model needed right now, for a reply or for an errand?"""
         # The one the reply began with; another can have been chosen for the next message.
-        writing = self.agent.state.active_model_spec if self._active_emit is not None else ""
-        with self._actors_lock:
-            others = [a["model_spec"] for a in self._actors.values() if a["lock"].locked()]
-        others += [errand.model for errand in list(self._errands)]
-        return self._model_id(spec) in [self._model_id(m) for m in (writing, *others) if m]
+        needed = [self._spec_of(c.engine) for c in self._all_chats() if c.emit is not None]
+        needed += [errand.model for errand in list(self._errands)]
+        return self._model_id(spec) in [self._model_id(model) for model in needed if model]
 
     def _in_use(self, spec: str) -> bool:
         """At work, or learning from the reply it has just written? Then it isn't freed yet."""
@@ -2045,12 +2153,13 @@ class Gateway:
             )
         return out
 
-    def render_messages(self, messages: list[dict]) -> list[dict]:
-        """Turn stored messages into display items for the web UI."""
+    def render_messages(self, messages: list[dict], uploads: dict | None = None) -> list[dict]:
+        """Turn stored messages into display items for the web UI. *uploads* is what the chat
+        keeps about the files that were attached in it."""
         out: list[dict] = []
         visible_users = _visible_user_indices(messages)
         summarised = summarised_turn(messages)
-        uploads = (getattr(self, "session", None) or {}).get("uploads") or {}
+        uploads = uploads or {}
         for i, m in enumerate(messages):
             role = m.get("role")
             if role == "system":
@@ -2168,7 +2277,7 @@ class Gateway:
 
     # -- attachments ---------------------------------------------------------
 
-    def save_upload(self, name: str, data_b64: str) -> tuple[dict, int]:
+    def save_upload(self, name: str, data_b64: str, chat: _Chat | None = None) -> tuple[dict, int]:
         """Persist a browser upload inside the workspace; return (payload, status).
 
         Files land under `.cagentic/uploads/<chat-id>/` so the model can reach
@@ -2195,9 +2304,9 @@ class Gateway:
         if len(raw) > most:
             return {"error": f"This file is larger than {most // (1024 * 1024)} MB."}, 413
 
-        chat_id = str(self.session.get("id") or "chat")
-        rel = f"{UPLOAD_DIR}/{_safe_upload_name(chat_id) or 'chat'}/{safe}"
-        workspace = self.agent.state.workspace
+        chat = chat or self._open
+        rel = f"{UPLOAD_DIR}/{_safe_upload_name(chat.id) or 'chat'}/{safe}"
+        workspace = chat.engine.state.workspace
         try:
             # The one boundary that matters: an upload must not be able to
             # write outside the workspace via a crafted name.
@@ -2232,7 +2341,7 @@ class Gateway:
             mention = str(target)
         kind = _upload_kind(target)
         original = str(name).replace("\\", "/").rsplit("/", 1)[-1].strip()
-        self.session.setdefault("uploads", {})[mention] = {
+        chat.session.setdefault("uploads", {})[mention] = {
             "name": original,
             "size": len(raw),
             "kind": kind,
@@ -2245,7 +2354,7 @@ class Gateway:
             "kind": kind,
             "chars": chars,
             # Said while there is still time to pick another model.
-            "unseen": picture and self.engine.sees_pictures(self.agent.model) is False,
+            "unseen": picture and chat.engine.sees_pictures(chat.model) is False,
         }, 200
 
     def read_picture(self, path: str) -> tuple[bytes, str] | None:
@@ -2255,7 +2364,10 @@ class Gateway:
 
         kind = _PICTURE_TYPES.get(Path(path).suffix.lower())
         # The usual folder too: it was sent before the chat was moved to another one.
-        for workspace in (self.agent.state.workspace, self._default_workspace):
+        for workspace in {
+            *(chat.engine.state.workspace for chat in self._all_chats()),
+            self._default_workspace,
+        }:
             with contextlib.suppress(PathEscapeError, OSError, ValueError):
                 target = _resolve_contained(path, workspace)
                 uploads = _resolve_contained(UPLOAD_DIR, workspace)
@@ -2263,26 +2375,30 @@ class Gateway:
                     return target.read_bytes(), kind
         return None
 
-    def context_status(self) -> dict:
-        """The context meter for the open chat, whether or not a reply is running."""
+    def context_status(self, chat: _Chat | None = None) -> dict:
+        """The context meter for a chat, whether or not a reply is running."""
+        chat = chat or self._open
         with self._model_lock:
-            if self._active_emit is None:  # what Ollama said about the model since it was chosen
-                self._fit_to_model(self.engine, ask=False)
-        return {"id": self.session["id"], **self.engine.context_usage()}
+            if chat.emit is None:  # what Ollama said about the model since it was chosen
+                self._fit_to_model(chat.engine, ask=False)
+        return {"id": chat.id, **chat.engine.context_usage()}
 
-    def current_chat(self) -> dict:
-        _name_user_messages(self.engine.messages)
-        reply = self.reply_in(self.session["id"])
+    def current_chat(self, chat: _Chat | None = None) -> dict:
+        """A chat as a window shows it; the open one when none is named."""
+        chat = chat or self._open
+        _name_user_messages(chat.engine.messages)
+        reply = self.reply_in(chat.id)
         if reply is not None:
             reply.settled.wait(5)  # an edit is about to take out what it replaces
             reply = None if reply.over else reply
-        messages = list(self.engine.messages)
+        messages = list(chat.engine.messages)
         current: dict[str, Any] = {
-            "id": self.session["id"],
-            "title": self.session.get("title") or "New chat",
-            "model": self._model_spec,
+            "id": chat.id,
+            "title": chat.session.get("title") or "New chat",
+            "model": chat.spec,
             "messages": self.render_messages(
-                messages if reply is None else _asked_so_far(messages, reply)
+                messages if reply is None else _asked_so_far(messages, reply),
+                chat.session.get("uploads"),
             ),
         }
         if reply is not None:
@@ -2296,46 +2412,39 @@ class Gateway:
                 "events": reply.written,
                 "replaces": reply.replaces,
             }
-        if self._missing_folder and current["messages"]:
+        if chat.missing_folder and current["messages"]:
             current["messages"][-1].setdefault("notes", []).append(
                 {
                     "kind": "warn",
-                    "text": f"This chat belongs to the folder {self._missing_folder}, which can't "
-                    f"be opened. Cagentic works in {self.agent.state.workspace} instead. To use "
+                    "text": f"This chat belongs to the folder {chat.missing_folder}, which can't "
+                    f"be opened. Cagentic works in {chat.engine.state.workspace} instead. To use "
                     "another folder, ask for it here.",
                 }
             )
-        if self.session.get("project") is not None:
-            current["project"] = self.session["project"]
+        if chat.session.get("project") is not None:
+            current["project"] = chat.session["project"]
         # So a client can show which profile and approval mode this chat is on without
         # having to remember what it last asked for.
-        current["chat_config"] = self.chat_config(self.session)
+        current["chat_config"] = self.chat_config(chat.session)
         return current
 
     def new_chat(self, project: dict | None = None) -> dict:
-        locked = self._interrupt_turn()
-        if not locked:
-            return {"error": STILL_WORKING}
-        try:
-            return self._new_chat_unlocked(project)
-        finally:
-            self._turn_lock.release()
+        """Open a new chat. It is in no file until something is said in it."""
+        return self.current_chat(self._show(self._begin_chat(project)))
 
-    def _new_chat_unlocked(self, project: dict | None = None) -> dict:
-        self._save_current()
+    def _begin_chat(self, project: dict | None = None, chat_id: str = "") -> _Chat:
         if project is not None:
             project = self.validate_project(project)
-        with self._chat_lock:
-            self.session = sessions.make(self._model_spec, project=project)
-            self.engine.project_system_prompt = ""
-            self.engine.project_context = ""
-            self.engine.reset()
-            self.engine.session_id = self.session["id"]
-            self._activate_session_project()
-            self._saved_mark = self._chat_mark()
+        session = sessions.make(self._model_spec, project=project)
+        if re.fullmatch(r"[0-9a-f]{12}", chat_id):  # a window goes on under the id it has
+            session["id"] = chat_id
+            for folder in projects.list_all():
+                if chat_id in folder["chats"]:
+                    session["project_id"] = folder["id"]
+        chat = self._bring_in_chat(session, needed=True)
         if project is not None:
-            sessions.save(self.session)
-        return self.current_chat()
+            sessions.save(session)
+        return chat
 
     def validate_project(self, project) -> dict:
         if not isinstance(project, dict):
@@ -2350,33 +2459,35 @@ class Gateway:
             return {"kind": kind, "value": value}
         raise WorkspaceError("project kind must be repository or gatewayFolder")
 
-    def pin_collama_project(self, project) -> dict:
-        """Validate and assign once; callers must hold the turn/switch lock."""
+    def pin_collama_project(self, project, chat: _Chat | None = None) -> dict:
+        """Validate and assign once; callers must hold the chat's lock."""
+        chat = chat or self._open
         requested = self.validate_project(project)
-        existing = self.session.get("project")
+        existing = chat.session.get("project")
         if existing is not None and existing != requested:
             raise WorkspaceError("session project is immutable", 409)
         if existing is None:
-            self.session["project"] = requested
+            chat.session["project"] = requested
             try:
-                self._activate_session_project()
+                self._activate_session_project(chat, needed=True)
             except Exception:
-                self.session["project"] = None
+                chat.session["project"] = None
                 raise
-            sessions.save(self.session)
+            sessions.save(chat.session)
         else:
-            self._activate_session_project()
+            self._activate_session_project(chat, needed=True)
         return requested
 
-    def _activate_session_project(self, needed: bool = True) -> None:
-        """Work where the open chat works: in its project's folder, in the one it was moved to, or
-        in the usual one.
+    def _activate_session_project(self, chat: _Chat, needed: bool = False) -> None:
+        """Work where a chat works: in its project's folder, in the one it was moved to, or in the
+        usual one.
 
         `needed` is for a client that names the folder: it must not get another one. The page opens
         the chat all the same and says which folder is missing. It refused to, and nothing in that
         chat could be read any more.
         """
-        pinned = self.session.get("project")
+        session, state = chat.session, chat.engine.state
+        pinned = session.get("project")
         project = pinned if isinstance(pinned, dict) else {}
         workspace, repository = self._default_workspace, None
         boundary, missing = None, ""
@@ -2389,20 +2500,20 @@ class Gateway:
                 missing = str(project.get("value") or "")
         elif project.get("kind") == "repository":
             repository = project.get("value")
-        moved = str(self.session.get("workspace") or "")
+        moved = str(session.get("workspace") or "")
         if moved and boundary is None:
             if os.path.isdir(moved):
                 workspace, missing = Path(moved), ""
             else:
                 missing = missing or moved
-        self._opened_in, self._missing_folder = workspace, missing
-        self.agent.state.update(
+        chat.opened_in, chat.missing_folder = workspace, missing
+        state.update(
             workspace=workspace,
             default_repository=repository,
             workspace_boundary=boundary,
             worktree_stack=[],
         )
-        self._apply_project_text(self.engine, self.session)
+        self._apply_project_text(chat.engine, session)
 
     @staticmethod
     def _apply_project_text(engine, session: dict) -> None:
@@ -2428,80 +2539,44 @@ class Gateway:
         engine.project_context = "\n\n".join(text for text in context if text)
         engine.refresh_system_prompt()
 
-    def open_shown_chat(self, chat_id: str, empty: bool = False) -> str:
-        """Open the chat a window is showing, before that window does something in it.
+    def open_shown_chat(self, chat_id: str, empty: bool = False) -> _Chat:
+        """The chat a window is showing, which is the open one from here on.
 
-        Every window of the app works on one open chat: the desktop app, a browser tab, the side
-        panel in Chrome. What was typed in one went into whatever another had opened last, and
-        Regenerate there deleted messages from it. `empty` means the window shows a new chat,
-        which is in no file yet. Returns why it can't be opened, or "".
+        Every window can show another chat: the desktop app, a browser tab, the side panel in
+        Chrome. What was typed in one went into whatever another had opened last, and Regenerate
+        there deleted messages from it. `empty` means the window shows a new chat, which is in no
+        file yet.
         """
-        if not chat_id or chat_id == self.session.get("id"):
-            return ""
-        if not self._turn_lock.acquire(blocking=False):
-            return "Cagentic is still writing a reply in another window."
-        try:
-            if empty and sessions.load(chat_id) is None:
-                self._new_chat_unlocked()
-                if re.fullmatch(r"[0-9a-f]{12}", chat_id):  # the window goes on under its own id
-                    self.session["id"] = self.engine.session_id = chat_id
-                    for project in projects.list_all():
-                        if chat_id in project["chats"]:
-                            self.session["project_id"] = project["id"]
-                    self._apply_project_text(self.engine, self.session)
-                return ""
-            error = self._load_chat_unlocked(chat_id).get("error")
-            if error and sessions.load(chat_id) is None:
-                return "This chat was deleted in another window."
-            return error or ""
-        finally:
-            self._turn_lock.release()
+        if not chat_id:
+            return self._open
+        chat = self._find_chat(chat_id)
+        if chat is None and empty:
+            chat = self._begin_chat(chat_id=chat_id)
+        if chat is None:
+            raise _Refused(409, "This chat was deleted in another window.")
+        return self._show(chat)
 
     def load_chat(self, chat_id: str) -> dict:
-        locked = self._interrupt_turn()
-        if not locked:
-            return {"error": STILL_WORKING}
-        try:
-            return self._load_chat_unlocked(chat_id)
-        finally:
-            self._turn_lock.release()
-
-    def _load_chat_unlocked(self, chat_id: str) -> dict:
-        self._save_current()
-        with self._actors_lock:
-            actor = self._actors.get(chat_id)
-            if actor is not None and actor["lock"].locked():
-                return {"error": _CHAT_BUSY}
-        data = sessions.load(chat_id)
-        if not data:
+        chat = self._find_chat(chat_id)
+        if chat is None:
             return {"error": "It has been deleted."}
-        if data.get("project") is not None:
-            with contextlib.suppress(WorkspaceError):  # see _activate_session_project
-                data["project"] = self.validate_project(data["project"])
-        chat_model = self._model_for_chat(data.get("model") or "")
-        model_error = self._activate_model(chat_model) if chat_model else None
-        if model_error:
-            # Its provider has no key any more. The selected model stays, as for a chat whose model
-            # was deleted: refusing here locked every chat ever made with that provider.
-            _log.warning("chat %s opens with the selected model: %s", chat_id, model_error)
-        with self._chat_lock:
-            self.session = data
-            _load(self.engine, data.get("messages", []))
-            self.engine.session_id = self.session["id"]
-            self._activate_session_project(needed=False)
-            self._saved_mark = self._chat_mark()
-        return self.current_chat()
+        if chat.lock.acquire(blocking=False):  # not while a reply is adding to it
+            try:
+                self._catch_up(chat)
+            finally:
+                chat.lock.release()
+        return self.current_chat(self._show(chat))
 
-    def delete_chat(self, chat_id: str) -> dict:
-        locked = self._interrupt_turn()
-        if not locked:
-            return {"error": STILL_WORKING}
+    def delete_chat(self, chat_id: str, shown: bool = False) -> dict:
+        """Delete a chat, and with it the reply that is being written in it, if there is one.
+
+        *shown* says that the window which asks is showing it. That one gets a new chat, and so
+        does whoever opens a window next, if it was the open one.
+        """
+        chat = self._known(chat_id)
+        if chat is not None and not self._interrupt_turn(chat):
+            return {"error": _NOT_STOPPED}
         try:
-            with self._actors_lock:
-                actor = self._actors.get(chat_id)
-                if actor is not None and actor["lock"].locked():
-                    return {"error": _CHAT_BUSY}
-                self._actors.pop(chat_id, None)
             # Asked while the chat is still there to say where it kept them.
             folder = _safe_upload_name(chat_id)
             attachments = [kept / folder for kept in self._upload_folders()] if folder else []
@@ -2520,22 +2595,30 @@ class Gateway:
             for proj in projects.list_all():
                 if chat_id in proj.get("chats", []):
                     projects.remove_chat(proj["id"], chat_id)
-            if chat_id == self.session.get("id"):
-                # This is the chat on screen. Detach it before switching away, or the
-                # switch's own save resurrects the rows just deleted.
-                self._detach_current_session()
-                remaining = self.list_chats()
-                # Deleting a chat should not manufacture one. Fall back to the most recent
-                # survivor and only start something new when there is nothing left to open.
-                if not remaining or "error" in self._load_chat_unlocked(remaining[0]["id"]):
-                    self._new_chat_unlocked()
+            if chat is not None:
+                self._forget(chat)
+            if shown or chat is self._open:
+                # Never another old chat: whatever was typed next went into that one.
+                self._show(self._begin_chat())
             return {
                 "chats": self.list_chats(),
                 "current": self.current_chat(),
                 "projects": self.list_projects(),
             }
         finally:
-            self._turn_lock.release()
+            if chat is not None:
+                chat.lock.release()
+
+    def _forget(self, chat: _Chat) -> None:
+        """A chat was deleted: nothing that still holds it stores it again."""
+        with self._chat_lock:
+            chat.deleted = True
+            if self._chats.get(chat.id) is chat:
+                del self._chats[chat.id]
+            self._left.pop(chat.id, None)
+        chat.engine.reset()
+        with self._replies_lock:
+            self._replies.pop(chat.id, None)
 
     @staticmethod
     def _is_first_message(messages: list[dict]) -> bool:
@@ -2646,9 +2729,10 @@ class Gateway:
 
     def rename_chat(self, chat_id: str, title: str) -> dict:
         title = (title or "").strip()
-        if chat_id == self.session.get("id"):
-            self.session["title"] = title or "New chat"
-            self._save_current()
+        chat = self._known(chat_id)
+        if chat is not None:
+            chat.session["title"] = title or "New chat"
+            self._save_current(chat)
         else:
             data = sessions.load(chat_id)
             if data:
@@ -2667,8 +2751,12 @@ class Gateway:
 
     def delete_project(self, project_id: str) -> dict:
         projects.delete(project_id)
-        self._apply_project_text(self.engine, self.session)
+        self._apply_project_texts()
         return {"projects": self.list_projects()}
+
+    def _apply_project_texts(self) -> None:
+        for chat in self._all_chats():
+            self._apply_project_text(chat.engine, chat.session)
 
     def rename_project(self, project_id: str, name: str) -> dict:
         proj = projects.rename(project_id, name)
@@ -2690,13 +2778,13 @@ class Gateway:
         if data:
             data["project_id"] = project_id
             sessions.save(data, touch=False)
-        # If this is the current chat, apply project config
-        if self.session.get("id") == chat_id:
-            # The open chat lives in memory, and every list/switch flushes that
-            # copy back to disk (`_save_current`) — so without this the write
-            # above was overwritten at once and filing the open chat did nothing.
-            self.session["project_id"] = project_id
-            self._apply_project_text(self.engine, self.session)
+        chat = self._known(chat_id)
+        if chat is not None:
+            # What is in memory is flushed back to disk (`_save_current`), so without
+            # this the write above was overwritten at once and filing the open chat
+            # did nothing.
+            chat.session["project_id"] = project_id
+            self._apply_project_text(chat.engine, chat.session)
         return {
             "project": proj,
             "projects": self.list_projects(),
@@ -2709,13 +2797,13 @@ class Gateway:
         if data and data.get("project_id") == project_id:
             data["project_id"] = ""
             sessions.save(data, touch=False)
-        # If this is the current chat, clear project config
-        if self.session.get("id") == chat_id:
+        chat = self._known(chat_id)
+        if chat is not None:
             # Same in-memory copy as in add_chat_to_project: clear it too, or
             # the next flush files the chat straight back.
-            if self.session.get("project_id") == project_id:
-                self.session["project_id"] = ""
-            self._apply_project_text(self.engine, self.session)
+            if chat.session.get("project_id") == project_id:
+                chat.session["project_id"] = ""
+            self._apply_project_text(chat.engine, chat.session)
         return {
             "project": proj,
             "projects": self.list_projects(),
@@ -2726,21 +2814,17 @@ class Gateway:
         proj = projects.update_config(project_id, system_prompt, context)
         if proj is None:
             return {"error": "That project no longer exists."}
-        self._apply_project_text(self.engine, self.session)
+        self._apply_project_texts()
         return {"project": proj, "projects": self.list_projects()}
 
     # -- personal OS --------------------------------------------------------
 
     def _model_in_use(self, quiet: float = 0.0) -> bool:
         """Is the person waiting for a reply, or was the last one less than *quiet* seconds ago?"""
-        if self._turn_lock.locked():
+        if self._replying():
             return True
-        with self._actors_lock:
-            actors = list(self._actors.values())
-        if any(actor["lock"].locked() for actor in actors):
-            return True
-        chats = [s for s in (self.session, *(a["session"] for a in actors)) if s.get("messages")]
-        return any(time.time() - float(s.get("updated_at") or 0) < quiet for s in chats)
+        said = [float(self.session.get("updated_at") or 0)] if self.session.get("messages") else []
+        return time.time() - max(self._last_reply, *said, 0.0) < quiet
 
     def _run_proactive_routine(self, routine: dict) -> str | None:
         """Run one due routine as an unattended agent turn (routine_agent.py).
@@ -2962,12 +3046,12 @@ class Gateway:
         return {
             "model": current,
             "models": models,
-            "temperature": self.engine.temperature,
+            "temperature": self.agent.engine.temperature,
             "tuning": tuning.values(self.config),
             "tuning_defaults": tuning.defaults(),
             "user_name": self.agent.state.user_name or "",
-            "stream": self.engine.stream,
-            "yolo": self._approval_flags()["yolo"],
+            "stream": self.agent.engine.stream,
+            "yolo": self.agent.state.yolo,
             "approvals": permissions.standing_answers(self.engine.state),
             "gateway_port": gateway_port,
             # Where it listens now: another one after a change, or when that port was taken.
@@ -2999,7 +3083,7 @@ class Gateway:
             "lan": command_utils.boolean_value(gw_cfg.get("lan", False), False),
             "lan_active": self.lan,
             "lan_url": self.lan_url() if self.lan else "",
-            "workspace": str(self.agent.state.workspace),
+            "workspace": str(self.engine.state.workspace),
             "version": __import__("cagentic").__version__,
             "file_problem": _config.file_problem(),
             "data_problem": storage.problem(),
@@ -3447,7 +3531,7 @@ class Gateway:
         message will (a context length given on the command line isn't in the config)."""
         from .ollama_client import OllamaClient
 
-        client = self.engine.client
+        client = self._open.client
         return client if isinstance(client, OllamaClient) else _build_client(self.config, "ollama")
 
     def load_model(self, model: str) -> tuple[dict, int]:
@@ -3564,23 +3648,23 @@ class Gateway:
         """Delete a local model with *remove*, switching to another if it is the selected one.
 
         Only a reply being written counts as "in use". Until Dec 2026 being the selected model
-        did, and one always is, so somebody with a single model could never delete it. The turn
-        lock is held throughout, so no message can start on a model that is going away.
+        did, and one always is, so somebody with a single model could never delete it. The locks
+        of its chats are held throughout, so no message can start on a model that is going away.
         """
         key = self._model_id(spec)
         busy = {"error": "This model is writing a reply. Stop it or let it finish, then delete."}
         selected = key == self._model_id(self._model_spec)
-        if selected and not self._turn_lock.acquire(blocking=False):
-            return busy, 409
+        held: list[_Chat] = []
         try:
-            with self._actors_lock:
-                mine = {
-                    k: a for k, a in self._actors.items() if self._model_id(a["model_spec"]) == key
-                }
-                if any(a["lock"].locked() for a in mine.values()):
+            for chat in self._all_chats():
+                if key not in (
+                    self._model_id(chat.spec),
+                    self._model_id(self._spec_of(chat.engine)),
+                ):
+                    continue
+                if not chat.lock.acquire(blocking=False):
                     return busy, 409
-                for chat_id in mine:
-                    del self._actors[chat_id]
+                held.append(chat)
             self._end_errands("Its model was deleted meanwhile.", spec)
             remove()
             if not selected:
@@ -3594,8 +3678,8 @@ class Gateway:
                 self._select_no_model()
             return {"switched": True, "model": self._model_spec}, 200
         finally:
-            if selected:
-                self._turn_lock.release()
+            for chat in held:
+                chat.lock.release()
             self._refresh_model_list()
 
     def _model_after(self, deleted: str) -> str:
@@ -3619,9 +3703,9 @@ class Gateway:
         """The last model is gone. An empty choice is one the app opens with, where the deleted
         one's name would only fail."""
         with self._model_lock:
-            self._model_spec = self.agent.model = ""
-            if self._active_emit is None:
-                self._use_chosen_model()
+            self._open.spec = self._open.model = self.agent.model = ""
+            if self._open.emit is None:
+                self._use_chosen_model(self._open)
         self.config["model"] = ""
         self._persist_command_config()
 
@@ -3851,23 +3935,17 @@ class Gateway:
         right after Send can be here first: it is kept for when the message comes. And one that
         comes late doesn't end the reply after the one it was meant for.
         """
+        chat_id = chat_id or self._open.id
         with self._replies_lock:
-            reply = self._replies.get(chat_id or str(self.session.get("id")))
+            reply = self._replies.get(chat_id)
             if reply_id and (reply is None or reply.id != reply_id):
                 self._stopped.append(reply_id)
                 return
             if reply is not None:
                 reply.stop_asked = True
-        engine = self._engine_in(chat_id)
-        if engine is not None:
-            self._stop(engine)
-
-    def _engine_in(self, chat_id: str) -> Any:
-        if not chat_id or chat_id == self.session.get("id"):
-            return self.engine
-        with self._actors_lock:
-            actor = self._actors.get(chat_id)
-        return actor["engine"] if actor else None
+        chat = self._known(chat_id)
+        if chat is not None:
+            self._stop(chat.engine)
 
     def _ask_again(self, key: str) -> None:
         """Take back an "always allow", or a saved rule (update_settings saves the config)."""
@@ -4267,25 +4345,18 @@ class Gateway:
             # an address in it, and then the app doesn't start any more.
             return "That address can't be used. It should look like http://localhost:11434"
         self.config["host"] = host
-        for client in {id(c): c for c in (self.agent.client, self.engine.client)}.values():
-            if isinstance(client, OllamaClient):
-                client.host = host
+        for chat in self._all_chats():
+            for client in (chat.client, chat.engine.client):
+                if isinstance(client, OllamaClient):
+                    client.host = host
         return None
 
     def delete_all_chats(self) -> dict:
         """Delete every saved chat and start a fresh one. There is no undo."""
-        locked = self._interrupt_turn()
-        if not locked:
-            return {"error": STILL_WORKING}
-        try:
-            with self._actors_lock:
-                if any(actor["lock"].locked() for actor in self._actors.values()):
-                    return {"error": _SOME_CHAT_BUSY}
-                self._actors.clear()
+        with self._all_stopped() as chats:
+            if chats is None:
+                return {"error": _NOT_STOPPED}
             _learn.passes.drop()  # nothing deleted here comes back as something "noticed"
-            # Detach the chat on screen first, or the save that precedes opening a
-            # new one would write it straight back (the same trap delete_chat avoids).
-            self._detach_current_session()
             self._remove_attachments()
             removed = 0
             for entry in sessions.list_all():
@@ -4299,17 +4370,33 @@ class Gateway:
                 for proj in projects.list_all():
                     if chat_id in proj.get("chats", []):
                         projects.remove_chat(proj["id"], chat_id)
+            for chat in chats:
+                self._forget(chat)
+            self._left.clear()
             _transcript.forget_all()
             storage.compact()
-            self._new_chat_unlocked()
+            self._show(self._begin_chat())
             return {
                 "removed": removed,
                 "chats": self.list_chats(),
                 "current": self.current_chat(),
                 "projects": self.list_projects(),
             }
+
+    @contextlib.contextmanager
+    def _all_stopped(self) -> Iterator[list[_Chat] | None]:
+        """Every chat in memory, with its reply ended and its lock held; None when one goes on."""
+        held: list[_Chat] = []
+        try:
+            for chat in self._all_chats():
+                if not self._interrupt_turn(chat):
+                    yield None
+                    return
+                held.append(chat)
+            yield held
         finally:
-            self._turn_lock.release()
+            for chat in held:
+                chat.lock.release()
 
     def export_chats(self) -> dict:
         """Every saved chat as one JSON document, for the settings page's export.
@@ -4405,7 +4492,8 @@ class Gateway:
     def _upload_folders(self) -> list[Path]:
         """Where chats kept their attachments: in the workspace, in each project's folder, and in
         the folders they were moved to."""
-        folders = {self._default_workspace, self.agent.state.workspace}
+        folders = {self._default_workspace}
+        folders |= {chat.engine.state.workspace for chat in self._all_chats()}
         for entry in sessions.list_all():
             if entry.get("workspace"):
                 folders.add(Path(entry["workspace"]))
@@ -4452,22 +4540,18 @@ class Gateway:
         """
         from . import storage as _storage
 
-        locked = self._interrupt_turn()
-        if not locked:
-            return {"error": STILL_WORKING}
-        try:
-            with self._actors_lock:
-                if any(actor["lock"].locked() for actor in self._actors.values()):
-                    return {"error": _SOME_CHAT_BUSY}
-                self._actors.clear()
+        with self._all_stopped() as chats:
+            if chats is None:
+                return {"error": _NOT_STOPPED}
             _learn.passes.drop()  # nothing deleted here comes back as something "noticed"
-            self._detach_current_session()
             with self._context_lock:
                 self._pending_context.clear()
             root = _config.config_dir()
             failed: list[str] = []
             if not self._remove_attachments():
                 failed.append("attachments")
+            for chat in chats:
+                self._forget(chat)
             # Files first: the JSON mirrors would otherwise be migrated straight
             # back into the database the next time something lists them.
             for name in self._ERASE_DIRS:
@@ -4492,9 +4576,10 @@ class Gateway:
                         pass
                 except OSError:
                     failed.append(f"logs/{log.name}")
+            self._left.clear()
             removed = _storage.erase_all()
             paired_devices.forget_cache()
-            self._new_chat_unlocked()
+            self._show(self._begin_chat())
             if failed:
                 _log.warning("erase left behind: %s", ", ".join(failed))
             return {
@@ -4504,8 +4589,6 @@ class Gateway:
                 "current": self.current_chat(),
                 "projects": self.list_projects(),
             }
-        finally:
-            self._turn_lock.release()
 
     def set_model(self, model: str) -> dict:
         """Switch the active model instantly (used by the header dropdown).
@@ -4523,13 +4606,13 @@ class Gateway:
         save_error = self._persist_command_config()
         if save_error:
             return {"error": save_error, "model": self._model_spec}
-        if self._active_emit is not None and not self._waiting:
+        if self._open.emit is not None and not self._open.waiting:
             # The reply on screen is still the other model's, so the page can say from when on.
             return {"model": self._model_spec, "after_reply": True}
         return {"model": self._model_spec}
 
     def _activate_model(self, model_spec: str) -> str | None:
-        """Choose a model, which answers from the next message on."""
+        """Choose a model for the open chat, which answers from the next message on."""
         model_spec = str(model_spec or "").strip()
         provider, model_name = _parse_model(model_spec)
         if not model_name:
@@ -4539,11 +4622,12 @@ class Gateway:
         except RuntimeError as exc:
             return client_problem(provider, exc)
         with self._model_lock:
-            self.agent.client = self.agent.engine.client = new_client
-            self.agent.model = model_name
-            self._model_spec = model_spec if provider != "ollama" else model_name
-            if self._active_emit is None:
-                self._use_chosen_model()
+            chat = self._open
+            self.agent.client = self.agent.engine.client = chat.client = new_client
+            self.agent.model = chat.model = model_name
+            chat.spec = model_spec if provider != "ollama" else model_name
+            if chat.emit is None:
+                self._use_chosen_model(chat)
         return None
 
     def _use_new_key(self) -> None:
@@ -4552,8 +4636,6 @@ class Gateway:
         Its client kept the ones it was made with until the app was restarted: a corrected key
         went on being refused, and a removed one went on being used (Dec 2026).
         """
-        with self._actors_lock:  # these hold a client of their own
-            self._actors = {k: a for k, a in self._actors.items() if a["lock"].locked()}
         # Without its key at the start the app runs without a model, and the choice is still there.
         chosen = self._model_spec or str(self.config.get("model") or "")
         if _parse_model(chosen)[0] not in _PROVIDER_NAMES:
@@ -4568,28 +4650,29 @@ class Gateway:
         if not following or self.set_model(following).get("error"):
             self._select_no_model()
 
-    def _use_chosen_model(self) -> None:
-        """Give the chat's engine the chosen model.
+    def _use_chosen_model(self, chat: _Chat) -> None:
+        """Give a chat's engine the model that was chosen for it.
 
         Only between replies (`_begin_reply`, `_end_reply`). A choice used to go through at once:
         a reply that was using tools carried on with the new model after its next one, and what
         the first model couldn't do was saved as the second one's shortcoming (Dec 2026).
         """
-        before = str(self.agent.state.active_model_spec or "")
-        if self.engine.client is self.agent.client and before == self._model_spec:
-            self.engine.model = self.agent.model
+        engine = chat.engine
+        before = str(engine.state.active_model_spec or "")
+        if engine.client is chat.client and before == chat.spec:
+            engine.model = chat.model
             return
-        if _sent_to(self._model_spec) not in ("", _sent_to(before)):
+        if _sent_to(chat.spec) not in ("", _sent_to(before)):
             # The pass that looks for something to remember reads what was said since the last
             # one. Left to the new model, a private chat with a local one went to a company
             # when New chat was pressed (Dec 2026). The model that was told can still do it.
-            self.engine.maybe_learn(ending=True)
-            self.engine.learner.restart(self.engine.messages)
-        self.engine.client = self.agent.client
-        self.engine.model = self.agent.model
-        self.agent.state.update(active_model_spec=self._model_spec)
-        self._fit_to_model(self.engine, ask=False)
-        self._refresh_shared_prompts()
+            engine.maybe_learn(ending=True)
+            engine.learner.restart(engine.messages)
+        engine.client = chat.client
+        engine.model = chat.model
+        engine.state.update(active_model_spec=chat.spec)
+        self._fit_to_model(engine, ask=False)
+        self._rebuild_suffix(chat)
 
     @staticmethod
     def _spec_of(engine) -> str:
@@ -4606,19 +4689,18 @@ class Gateway:
             engine.state.update(tools_enabled=native)
             engine.refresh_system_prompt()
 
-    def _begin_reply(self, emit: Any) -> None:
+    def _begin_reply(self, emit: Any, chat: _Chat | None = None) -> None:
+        chat = chat or self._open
         with self._model_lock:
-            self._active_emit = emit
-            self._in_turn = True
-            self._use_chosen_model()
-        self._thread_context.emit = emit
+            chat.emit = emit
+            self._use_chosen_model(chat)
 
-    def _end_reply(self) -> None:
+    def _end_reply(self, chat: _Chat | None = None) -> None:
+        chat = chat or self._open
         with self._model_lock:
-            self._in_turn = False
-            self._active_emit = None
-            self._thread_context.emit = None
-            self._use_chosen_model()  # another one may have been chosen meanwhile
+            chat.emit = None
+            self._last_reply = time.time()
+            self._use_chosen_model(chat)  # another one may have been chosen meanwhile
 
     def presence(self) -> dict:
         """The one answer an allowed website may read: that Cagentic is here.
@@ -4653,7 +4735,7 @@ class Gateway:
             "projects": self.list_projects(),
             "commands": self.list_commands(),
             # Collama-compat keys, kept for existing API clients.
-            "workspace": str(self.agent.state.workspace),
+            "workspace": settings["workspace"],
             "effort": getattr(self.agent.state, "effort", "medium"),
             "yolo": settings["yolo"],
             "models": settings.get("models") or [],
@@ -4665,7 +4747,7 @@ class Gateway:
         rows: list[dict] = [
             {"name": name, "args": args, "hint": hint} for name, args, hint in GATEWAY_COMMANDS
         ]
-        for name, summary in command_summaries(self.agent.state.workspace).items():
+        for name, summary in command_summaries(self.engine.state.workspace).items():
             if name not in GATEWAY_COMMAND_NAMES:
                 hint = f"{summary} (this folder)"
                 rows.append({"name": name, "args": "[text]", "hint": hint, "message": True})
@@ -4676,10 +4758,10 @@ class Gateway:
     def set_workspace(self, path: object) -> dict:
         p = self.workspace_policy.validate(path)
         self._default_workspace = p
+        self.agent.state.update(workspace=p)
         self.session.pop("workspace", None)
-        self._activate_session_project(needed=False)
         try:
-            self.engine.refresh_system_prompt()
+            self._activate_session_project(self._open)
         except Exception:
             _log.warning("failed to refresh prompt after workspace switch", exc_info=True)
         return {"ok": True, "workspace": str(p.resolve())}
@@ -4687,62 +4769,49 @@ class Gateway:
     def browse_workspace(self, path: str) -> dict:
         return self.workspace_policy.browse(path)
 
-    def begin_collama_turn(self, project) -> None:
-        """Preflight a Collama turn while retaining the turn lock for streaming."""
-        if not self._turn_lock.acquire(blocking=False):
+    def begin_collama_turn(self, project) -> _Chat:
+        """Preflight a Collama turn in the open chat, and keep its lock for the reply."""
+        chat = self._claim(self._open)
+        if chat is None:
             raise WorkspaceError(STILL_WORKING, 409)
         try:
-            if project is None and self.session.get("project") is None:
+            if project is None and chat.session.get("project") is None:
                 raise WorkspaceError("a project is required for Collama requests")
             if project is not None:
-                self.pin_collama_project(project)
+                self.pin_collama_project(project, chat)
             else:
-                self._activate_session_project()
+                self._activate_session_project(chat, needed=True)
         except Exception:
-            self._turn_lock.release()
+            chat.lock.release()
             raise
+        return chat
 
     def compact_context(
         self, session_id: str, project, threshold: object = 0.90
     ) -> tuple[dict, int]:
         """Atomically compact one pinned Collama session."""
-        if not self._turn_lock.acquire(blocking=False):
-            return {"error": "session is busy; try compaction again after the turn finishes"}, 409
-        actor_lock = None
-        actor_lock_acquired = False
         try:
-            try:
-                if not isinstance(threshold, (str, int, float)):
-                    raise TypeError
-                threshold_value = float(threshold)
-            except (TypeError, ValueError):
-                return {"error": "threshold must be a number between 0 and 1"}, 400
-            if not 0 < threshold_value <= 1:
-                return {"error": "threshold must be greater than 0 and at most 1"}, 400
-            try:
-                requested_project = self.validate_project(project)
-            except WorkspaceError as exc:
-                return {"error": str(exc)}, 400 if exc.status == 404 else exc.status
-
-            is_current = session_id == self.session.get("id")
-            target: dict | None
-            actor: dict | None = None
-            if is_current:
-                target = dict(self.session)
-                working = [dict(message) for message in self.engine.messages]
-            else:
-                actor = self._session_actor(session_id)
-                if actor is None:
-                    # Reserve 404 for clients probing an unsupported endpoint.
-                    return {"error": f"session {session_id!r} does not exist"}, 400
-                actor_lock = actor["lock"]
-                if not actor_lock.acquire(blocking=False):
-                    return {"error": "session is busy"}, 409
-                actor_lock_acquired = True
-                target = actor["session"]
-                working = [dict(message) for message in actor["engine"].messages]
-
-            assert target is not None
+            if not isinstance(threshold, (str, int, float)):
+                raise TypeError
+            threshold_value = float(threshold)
+        except (TypeError, ValueError):
+            return {"error": "threshold must be a number between 0 and 1"}, 400
+        if not 0 < threshold_value <= 1:
+            return {"error": "threshold must be greater than 0 and at most 1"}, 400
+        try:
+            requested_project = self.validate_project(project)
+        except WorkspaceError as exc:
+            return {"error": str(exc)}, 400 if exc.status == 404 else exc.status
+        found = self._find_chat(session_id)
+        if found is None:
+            # Reserve 404 for clients probing an unsupported endpoint.
+            return {"error": f"session {session_id!r} does not exist"}, 400
+        chat = self._claim(found)
+        if chat is None:
+            return {"error": "session is busy; try compaction again after the turn finishes"}, 409
+        try:
+            target = dict(chat.session)
+            working = [dict(message) for message in chat.engine.messages]
 
             pinned = target.get("project")
             try:
@@ -4781,12 +4850,9 @@ class Gateway:
                 target["messages"] = persisted
                 target["project"] = requested_project
                 sessions.save(target)
-                if is_current:
-                    self.session = target
-                    self.engine.messages = working
-                else:
-                    assert actor is not None
-                    actor["engine"].messages = working
+                with self._chat_lock:
+                    chat.session, chat.engine.messages = target, working
+                    chat.saved_mark = self._chat_mark(chat)
 
             return {
                 "id": target["id"],
@@ -4797,15 +4863,14 @@ class Gateway:
                 "project": requested_project,
             }, 200
         finally:
-            if actor_lock is not None and actor_lock_acquired:
-                actor_lock.release()
-            self._turn_lock.release()
+            chat.lock.release()
+            self._let_go(chat)
 
     def _summarize_compaction(self, older: list[dict], model_spec: str) -> str | None:
         """Create a durable handoff summary using the session's provider."""
         provider, model_name = _parse_model(model_spec)
         client = (
-            self.engine.client
+            self._open.client
             if model_spec == self._model_spec
             else _build_client(self.config, provider)
         )
@@ -4868,7 +4933,7 @@ class Gateway:
         .github_token and .insecure_ssl. Falls back to config github.token."""
         import types
 
-        state = self.agent.state
+        state = self.engine.state
         raw_github = self.config.get("github")
         github = raw_github if isinstance(raw_github, dict) else {}
         token = state.github_token or github.get("token")
@@ -4922,7 +4987,7 @@ class Gateway:
 
         from .github import _request
 
-        repo = repo or self.agent.state.default_repository or ""
+        repo = repo or self.engine.state.default_repository or ""
         if not repo or not path:
             return {"error": "repo and path are required"}
         url_path = f"/repos/{repo}/contents/{quote(path)}"
@@ -4942,7 +5007,7 @@ class Gateway:
 
         from .github import _request
 
-        repo = str(data.get("repo") or self.agent.state.default_repository or "")
+        repo = str(data.get("repo") or self.engine.state.default_repository or "")
         path = str(data.get("path") or "")
         if not repo or not path:
             return {"error": "repo and path are required"}
@@ -4965,31 +5030,40 @@ class Gateway:
     # -- a chat turn --------------------------------------------------------
 
     def edit_and_resend(
-        self, index: int, message: str, emit, message_id: str = "", prelocked: bool = False
+        self,
+        index: int,
+        message: str,
+        emit,
+        message_id: str = "",
+        chat: _Chat | None = None,
     ) -> None:
         """Truncate history after the user message named by *message_id* (or, for a client
         without ids, the *index*-th one), replace its text with *message*, and re-run the turn
-        from that point."""
+        from that point. A caller that names the *chat* holds its lock."""
         # Like delete_message and the other history-mutators, interrupt any
         # in-flight turn first so it can't keep appending into the history we
         # are about to rewrite.
-        if not prelocked and not self._interrupt_turn():
-            emit("error", {"text": STILL_WORKING, "refused": True})
-            return
-        self._catch_up()
-        target = _find_user_message(self.engine.messages, index, message_id)
+        if chat is None:
+            chat = self._open
+            if not self._interrupt_turn(chat):
+                emit("error", {"text": STILL_WORKING, "refused": True})
+                return
+        engine = chat.engine
+        self._catch_up(chat)
+        target = _find_user_message(engine.messages, index, message_id)
         if target is None:
-            self._turn_lock.release()
+            chat.lock.release()
             emit("error", {"text": NOT_IN_CHAT, "refused": True})
             return
         # The web page it was sent with belongs to the question, not to one answer.
-        page = str(self.engine.messages[target].get("_page_context") or "")
+        page = str(engine.messages[target].get("_page_context") or "")
         # Truncate to before the target user message so submit_message adds it fresh
-        before = self.engine.messages
-        self.engine.messages = before[:target]
-        self._run_on_main(message, emit, page=page, replaces=(before, target))
+        before = engine.messages
+        engine.messages = before[:target]
+        self._reply_in(chat, message, emit, page=page, replaces=(before, target))
 
-    def _settle_edit(self, before: list[dict], target: int) -> bool:
+    @staticmethod
+    def _settle_edit(engine, before: list[dict], target: int) -> bool:
         """What becomes of the messages that an edit or a regenerate took out of the chat.
 
         With a new answer there, they stay with the message that took their place, one click away
@@ -4997,7 +5071,7 @@ class Gateway:
         written, the edit is undone: a good reply was gone, with nothing in its place. Returns
         whether the edit stays.
         """
-        messages, removed = self.engine.messages, before[target:]
+        messages, removed = engine.messages, before[target:]
         known = {m.get("_id") for m in before}
         at = next(
             (i for i, m in enumerate(messages) if m.get("_id") and m["_id"] not in known), None
@@ -5010,87 +5084,100 @@ class Gateway:
                 {k: v for k, v in m.items() if k != "_replaced"} for m in removed
             ]
             return True
-        self.engine.messages = messages[:at] + removed
+        engine.messages = messages[:at] + removed
         return False
 
-    def swap_version(self, message_id: str) -> dict:
+    def swap_version(self, message_id: str, chat: _Chat | None = None) -> dict:
         """Show what the last Edit or Regenerate replaced, and keep what replaced it instead."""
-        if not self._interrupt_turn():
+        chat = chat or self._open
+        if not self._interrupt_turn(chat):
             return {"error": STILL_WORKING}
         try:
-            messages = self.engine.messages
+            messages = chat.engine.messages
             target = _find_user_message(messages, -1, message_id) if message_id else None
             other = messages[target].get("_replaced") if target is not None else None
             if target is None or not other:
                 return {"error": "The other version is no longer in the saved chat."}
             shown = [dict(m) for m in messages[target:]]
             shown[0].pop("_replaced", None)
-            self.engine.messages = [
+            chat.engine.messages = [
                 *messages[:target],
                 {**other[0], "_replaced": shown},
                 *other[1:],
             ]
-            self._save_current()
-            return self.current_chat()
+            self._save_current(chat)
+            return self.current_chat(chat)
         finally:
-            self._turn_lock.release()
+            chat.lock.release()
 
-    def delete_message(self, index: int, message_id: str = "") -> dict:
+    def delete_message(self, index: int, message_id: str = "", chat: _Chat | None = None) -> dict:
         """Delete a user message (see _find_user_message) and everything after it."""
-        locked = self._interrupt_turn()
-        if not locked:
+        chat = chat or self._open
+        if not self._interrupt_turn(chat):
             return {"error": STILL_WORKING}
         try:
-            self._catch_up()
-            target = _find_user_message(self.engine.messages, index, message_id)
+            self._catch_up(chat)
+            target = _find_user_message(chat.engine.messages, index, message_id)
             if target is None:
                 return {"error": "This message is no longer in the saved chat."}
             # Truncate everything from this user message onward
-            self.engine.messages = chat_before(self.engine.messages, target)
-            self._save_current()
-            return self.current_chat()
+            chat.engine.messages = chat_before(chat.engine.messages, target)
+            self._save_current(chat)
+            return self.current_chat(chat)
         finally:
-            self._turn_lock.release()
+            chat.lock.release()
 
     def run_turn(
-        self, message: str, emit, prelocked: bool = False, panels: bool | None = None
-    ) -> None:
-        if not prelocked and not self._turn_lock.acquire(blocking=False):
-            emit("error", {"text": STILL_WORKING, "refused": True})
-            return
-        self._catch_up()
-        page = self._consume_pending_context(message).removesuffix(message).strip()
-        self._run_on_main(message, emit, panels, page)
-
-    def _run_on_main(
         self,
+        message: str,
+        emit,
+        chat: _Chat | None = None,
+        panels: bool | None = None,
+        add_pages: bool = True,
+    ) -> None:
+        """One message and its reply. A caller that names the *chat* holds its lock."""
+        if chat is None:
+            chat = self._claim(self._open)
+            if chat is None:
+                emit("error", {"text": STILL_WORKING, "refused": True})
+                return
+        self._catch_up(chat)
+        page = ""
+        if add_pages:
+            page = self._consume_pending_context(message).removesuffix(message).strip()
+        self._reply_in(chat, message, emit, panels, page)
+
+    def _reply_in(
+        self,
+        chat: _Chat,
         message: str,
         emit,
         panels: bool | None = None,
         page: str = "",
         replaces: tuple[list[dict], int] | None = None,
     ) -> None:
-        """A turn of the chat that is open, for a caller that holds the turn lock; it is released
-        here.
+        """A turn of a chat, for a caller that holds its lock; it is released here.
 
         *replaces* is the chat before an edit, and where in it the edited message was.
         """
         try:
-            self._begin_reply(emit)
+            self._begin_reply(emit, chat)
             # An edit is stored when it is done: until then the chat as it was is the one to keep.
-            save = (lambda: None) if replaces else self._save_step
-            self._answer(self.engine, self.session, message, emit, save, panels, page)
+            save = (lambda: None) if replaces else (lambda: self._save_step(chat))
+            self._answer(chat, message, emit, save, panels, page)
         finally:
             try:
-                self._end_reply()
-                if replaces and not self._settle_edit(*replaces) and isinstance(emit, Reply):
+                self._end_reply(chat)
+                kept = replaces is None or self._settle_edit(chat.engine, *replaces)
+                if not kept and isinstance(emit, Reply):
                     emit.outcome = {"undone": True}
-                self._save_after_turn(self._save_current, emit)
+                self._save_after_turn(lambda: self._save_current(chat), emit)
             except Exception:
                 # The lock is given back whatever happens: without that, every message was refused
                 # as "still working on the previous message" until the app was started again.
                 _log.warning("failed to finish a turn", exc_info=True)
-            self._turn_lock.release()
+            chat.lock.release()
+            self._let_go(chat)
             self.model_memory.reply_over()
 
     def _in_memory(self, spec: str) -> tuple[dict, bool | None]:
@@ -5130,14 +5217,17 @@ class Gateway:
                 told = now
                 emit("model", dict(now))
 
-        self._waiting = engine is self.engine
+        # A routine asks without a chat, and keeps the model it began with.
+        chat = next((c for c in self._all_chats() if c.engine is engine), None)
+        if chat is not None:
+            chat.waiting = True
         try:
             while not call.ended:
-                if engine is self.engine:
+                if chat is not None:
                     # Somebody tired of waiting picks another model, and wants the answer from
                     # that. Under the lock, or it could be the one with the client of the other.
                     with self._model_lock:
-                        self._use_chosen_model()
+                        self._use_chosen_model(chat)
                 chosen = self._spec_of(engine)
                 if chosen != spec:
                     if began:
@@ -5171,7 +5261,8 @@ class Gateway:
                 since = since or time.monotonic()
                 call.wait(1.0 if local_models.is_big(spec) else 0.25)
         finally:
-            self._waiting = False
+            if chat is not None:
+                chat.waiting = False
             if call.ended and began:
                 self._stop_loading(began)
         if call.ended:
@@ -5203,8 +5294,7 @@ class Gateway:
 
     def _answer(
         self,
-        engine,
-        session: dict,
+        chat: _Chat,
         message: str,
         emit,
         save: Callable[[], None],
@@ -5217,6 +5307,7 @@ class Gateway:
         leaves the message and what was written of the reply in the chat. *save* stores the chat
         as it stands: when the message is in it, and before each step of the reply.
         """
+        engine = chat.engine
         # Going on from this version is the choice between the two (see _settle_edit).
         for earlier in engine.messages:
             earlier.pop("_replaced", None)
@@ -5229,22 +5320,19 @@ class Gateway:
 
             def get_ready() -> int:
                 """The message is in the chat. What there is to do before its model is asked."""
-                words = self._list_chat(engine, session, emit, save)
+                words = self._list_chat(engine, chat.session, emit, save)
                 loading = self._bring_in_model(engine, emit, call)
                 if not call.ended:
                     self._fit_to_model(engine)
                 if words and not call.ended:
-                    self._name_chat(engine, session, words, emit, call, save)
+                    self._name_chat(engine, chat.session, words, emit, call, save)
                 return loading
 
             engine.get_ready = get_ready
             try:
-                if engine is self.engine:
-                    # Refresh the user's live goals/calendar context before every turn.
-                    self._rebuild_suffix()
-                # Inside the turn lock, so the chat's own profile and approval mode apply to this
-                # turn and are put back before anything else uses the shared engine.
-                with self._chat_settings_applied(session, engine, engine.state, panels=panels):
+                # Refresh the user's live goals/calendar context before every turn.
+                self._rebuild_suffix(chat)
+                with self._chat_settings_applied(chat, panels=panels):
                     for ev in engine.submit_message(
                         message, display_prompt=message, page_context=page
                     ):
@@ -5274,128 +5362,50 @@ class Gateway:
                         # The window it was pressed in knows, the others are told.
                         emit.outcome["ending"] = ending
 
-    def _session_actor(self, session_id: str) -> dict | None:
-        """Build an isolated engine/runtime for a saved-session API actor."""
-        with self._actors_lock:
-            cached = self._actors.get(session_id)
-            if cached is not None:
-                return cached
-            data = sessions.load(session_id)
-            if data is None:
-                return None
-            from .engine import QueryEngine
-            from .state import AppState
-
-            model_spec = self._model_for_chat(data.get("model") or "")
-            if not model_spec:
-                return None
-            provider, model_name = _parse_model(model_spec)
-            try:
-                client = _build_client(self.config, provider)
-            except RuntimeError:
-                return None
-            shared = self.agent.state
-            state = AppState(
-                workspace=self._default_workspace,
-                home=shared.home,
-                user_name=shared.user_name,
-                github_token=shared.github_token,
-                yolo=shared.yolo,
-                insecure_ssl=shared.insecure_ssl,
-                tools_enabled=shared.tools_enabled,
-                effort=shared.effort,
-                tool_groups=None if shared.tool_groups is None else set(shared.tool_groups),
-                mcp=shared.mcp,
-                browser=shared.browser,
-                active_model_spec=model_spec,
-            )
-            project = data.get("project")
-            if project and project.get("kind") == "gatewayFolder":
-                folder = self.workspace_policy.validate(project.get("value"))
-                state.update(workspace=folder, workspace_boundary=folder)
-            elif project and project.get("kind") == "repository":
-                state.update(default_repository=project.get("value"))
-            engine = QueryEngine(
-                client=client,
-                state=state,
-                model=model_name,
-                temperature=self.engine.temperature,
-                config=self.config,
-                permission_resolver=self._resolve,
-                stream=True,
-            )
-            engine.executor.widget_action = self.engine.executor.widget_action
-            engine.executor.ask_user = self.ask_user
-            engine.background.errand = lambda: self._errand(engine, lambda: bool(self._unanswered))
-            engine.system_suffix = self._composed_suffix(engine=engine)
-            _load(engine, data.get("messages", []))
-            engine.session_id = session_id
-            actor = {
-                "lock": threading.Lock(),
-                "engine": engine,
-                "session": data,
-                "model_spec": model_spec,
-            }
-            self._actors[session_id] = actor
-            return actor
-
     def validate_session_turn(self, session_id: str, project) -> tuple[dict, int]:
-        actor = self._session_actor(session_id)
-        if actor is None:
+        chat = self._find_chat(session_id, needed=True)
+        if chat is None:
             return {"error": f"session {session_id!r} does not exist"}, 400
         try:
             requested = self.validate_project(project)
         except WorkspaceError as exc:
             return {"error": str(exc)}, exc.status
-        if actor["session"].get("project") != requested:
+        if chat.session.get("project") != requested:
             return {"error": "project does not match the session's pinned project"}, 409
-        if actor["lock"].locked():
+        if chat.lock.locked():
             return {"error": "session is busy"}, 409
         return {"ok": True}, 200
 
     def run_session_turn(
         self, session_id: str, message: str, emit, panels: bool | None = None
     ) -> None:
+        """A turn of the chat with that id, open or not, for a client that says where."""
+        chat, why = self._chat_for(session_id)
+        if chat is None:
+            emit("error", {"text": why, "refused": True})
+            return
+        self.run_turn(message, emit, chat, panels, add_pages=False)
+
+    def _chat_for(self, session_id: str) -> tuple[_Chat | None, str]:
+        """That chat with its lock taken for a new message, or why it can't have one."""
         try:
-            actor = self._session_actor(session_id)
+            found = self._find_chat(session_id, needed=True)
         except WorkspaceError as exc:
-            emit("error", {"text": f"This chat's folder can't be used: {exc}.", "refused": True})
-            return
-        if actor is None:
-            missing = sessions.load(session_id) is None
-            emit("error", {"text": _CHAT_GONE if missing else NO_MODEL, "refused": True})
-            return
-        if not actor["lock"].acquire(blocking=False):
-            emit("error", {"text": _CHAT_BUSY, "refused": True})
-            return
-        engine = actor["engine"]
-        newer = sessions.newer(actor["session"])
-        if newer is not None:
-            # Said in the window or the terminal since this copy was made. Going on without it
-            # answered from an old conversation and then saved that one over the new messages.
-            actor["session"] = newer
-            _load(engine, newer["messages"])
-        data = actor["session"]
-        self._thread_context.emit = emit
-        self._thread_context.engine = engine
-
-        def save_step() -> None:
+            return None, f"This chat's folder can't be used: {exc}."
+        if found is None:
+            return None, _CHAT_GONE
+        if not found.spec:
+            return None, NO_MODEL
+        chat = self._claim(found)
+        if chat is None:
+            return None, STILL_WORKING
+        if chat.missing_folder:  # the page had opened it all the same
             try:
-                self._save_actor(actor, mid_turn=True)
-            except Exception:
-                _log.warning("failed to save chat during a turn", exc_info=True)
-
-        try:
-            self._apply_project_text(engine, data)  # it may have been filed or changed since
-            # A saved-session actor has its own engine and state, so its chat's profile and mode
-            # apply here without touching the primary engine at all.
-            self._answer(engine, data, message, emit, save_step, panels)
-        finally:
-            self._thread_context.emit = None
-            self._thread_context.engine = None
-            self._save_after_turn(lambda: self._save_actor(actor), emit)
-            actor["lock"].release()
-            self.model_memory.reply_over()
+                self._activate_session_project(chat, needed=True)
+            except WorkspaceError as exc:
+                chat.lock.release()
+                return None, f"This chat's folder can't be used: {exc}."
+        return chat, ""
 
     # -- slash command handler for web UI -----------------------------------
 
@@ -5432,7 +5442,7 @@ class Gateway:
 
         if cmd in ("help", "?"):
             text = _gateway_help_text(self.list_commands())
-            own = command_summaries(agent.state.workspace)
+            own = command_summaries(self.engine.state.workspace)
             if taken := [f"/{name}" for name in own if name in GATEWAY_COMMAND_NAMES]:
                 text += (
                     f"\n\nNot available: {', '.join(taken)} from this folder, because Cagentic has a "
@@ -5441,30 +5451,29 @@ class Gateway:
             return {"ok": True, "text": text}
 
         if cmd == "new":
-            cur = self.new_chat()
-            if cur.get("error"):
-                return {"ok": False, "text": cur["error"]}
+            chat = self._begin_chat()
             if full_arg:
-                self.session["title"] = full_arg
-                cur = self.current_chat()
+                chat.session["title"] = full_arg
+            cur = self.current_chat(self._show(chat))
             return {"ok": True, "text": "new chat started", "current": cur}
 
         if cmd == "clear":
-            if not self._interrupt_turn():
+            chat = self._open
+            if not self._interrupt_turn(chat):
                 return {
                     "ok": False,
                     "text": STILL_WORKING,
                 }
             try:
-                self.engine.reset()
-                self._save_current(allow_empty=True)
+                chat.engine.reset()
+                self._save_current(chat, allow_empty=True)
                 return {
                     "ok": True,
                     "text": "chat cleared",
-                    "current": self.current_chat(),
+                    "current": self.current_chat(chat),
                 }
             finally:
-                self._turn_lock.release()
+                chat.lock.release()
 
         if cmd == "model":
             if not full_arg:
@@ -5476,7 +5485,7 @@ class Gateway:
                     ),
                 }
             try:
-                available_models = agent.client.list_models()
+                available_models = self._open.client.list_models()
             except Exception:
                 available_models = []
             resolved, matches = _resolve_model_selector(full_arg, available_models)
@@ -5504,7 +5513,7 @@ class Gateway:
 
         if cmd == "models":
             try:
-                models = agent.client.list_models()
+                models = self._open.client.list_models()
             except Exception as e:
                 return {"ok": False, "text": f"could not list models: {e}"}
             if not models:
@@ -5533,11 +5542,11 @@ class Gateway:
                     lines.append(f"problem:   {trouble}")
             lines.append(f"model:     {self._model_spec or 'none'}")
             lines.append(f"name:     {agent.state.user_name or '(not set)'}")
-            lines.append(f"workspace: {agent.state.workspace}")
+            lines.append(f"workspace: {self.engine.state.workspace}")
             files = ", ".join(self.engine.instruction_labels())
             lines.append(f"instructions: {files or 'no AGENTS.md or CLAUDE.md here'}")
             lines.append(
-                f"tools:    {'native' if agent.tools_enabled else 'text-protocol fallback'}"
+                f"tools:    {'native' if self.engine.state.tools_enabled else 'text-protocol fallback'}"
             )
             lines.append(f"groups:   {', '.join(sorted(groups))}")
             lines.append(f"stream:   {'on' if self.engine.stream else 'off'}")
@@ -5572,7 +5581,7 @@ class Gateway:
             return {"ok": True, "text": "\n".join(lines)}
 
         if cmd == "tools":
-            mode = "native" if agent.tools_enabled else "text-protocol fallback"
+            mode = "native" if self.engine.state.tools_enabled else "text-protocol fallback"
             known = set(_all_tools())
             active = active_groups(agent.state.tool_groups)
             from .engine import _PANEL_TOOLS
@@ -5623,7 +5632,7 @@ class Gateway:
             }
 
         if cmd == "yolo":
-            enabled = command_utils.switch_value(arg1, self._approval_flags()["yolo"])
+            enabled = command_utils.switch_value(arg1, agent.state.yolo)
             if enabled is None:
                 return {"ok": False, "text": "usage: /yolo [on|off]"}
             self._apply_shared_runtime_setting("yolo", enabled)
@@ -5648,14 +5657,17 @@ class Gateway:
             return {"ok": True, "text": f"effort: {res['effort']}"}
 
         if cmd == "plan":
-            enabled = command_utils.switch_value(arg1, agent.state.plan_mode)
+            enabled = command_utils.switch_value(arg1, self.engine.state.plan_mode)
             if enabled is None:
                 return {"ok": False, "text": "usage: /plan [on|off]"}
+            # In every chat, and in those that come. A model that plans does it in its own chat.
+            for state in (*(c.engine.state for c in self._all_chats()), *self._left.values()):
+                state.update(plan_mode=enabled)
             agent.state.update(plan_mode=enabled)
             self._refresh_shared_prompts()
             return {
                 "ok": True,
-                "text": f"plan mode: {'ON (read-only)' if agent.state.plan_mode else 'OFF'}",
+                "text": f"plan mode: {'ON (read-only)' if enabled else 'OFF'}",
             }
 
         if cmd == "stream":
@@ -6270,80 +6282,64 @@ class _Handler(BaseHTTPRequestHandler):
             # "message" is the web UI's key; "prompt" is the Collama-compat
             # alias kept for existing clients. Accept either.
             message = str(b.get("message") or b.get("prompt") or "").strip()
-            prelocked = False
+            # A page says which chat it shows (`chat`), another client which one it means (`id`).
             session_id = str(b.get("id") or "")
-            if self._refuse_other_chat(b):
-                return
-            if b.get("client") == "collama":
-                if session_id and session_id != gw.session.get("id"):
+            elsewhere = bool(session_id) and session_id != gw.session["id"]
+            chat: _Chat | None = None
+            if b.get("client") == "collama" and not elsewhere:
+                try:
+                    chat = gw.begin_collama_turn(b.get("project"))
+                except WorkspaceError as exc:
+                    self._json({"error": str(exc)}, status=exc.status)
+                    return
+            elif elsewhere:
+                if b.get("client") == "collama":
                     result, status = gw.validate_session_turn(session_id, b.get("project"))
                     if status != 200:
                         self._json(result, status=status)
                         return
-                else:
-                    try:
-                        gw.begin_collama_turn(b.get("project"))
-                        prelocked = True
-                    except WorkspaceError as exc:
-                        self._json({"error": str(exc)}, status=exc.status)
-                        return
-            elif session_id and session_id != gw.session.get("id"):
-                # A chat other than the open one runs on its own engine under its own
-                # lock (run_session_turn). Taking the main lock here leaked it: nothing
-                # on that path releases it, so every later message on this computer was
-                # refused with "still working" until the app restarted.
-                pass
-            elif not gw._model_spec:
-                self._json({"error": NO_MODEL}, status=409)
-                return
-            elif not gw._claim_turn():
-                # Reject before beginning an SSE response. The browser can
-                # then roll back its optimistic user bubble and restore the
-                # draft instead of displaying a rejected message as sent.
-                self._json(
-                    {"error": STILL_WORKING},
-                    status=409,
-                )
-                return
             else:
-                prelocked = True
+                shown = self._shown_chat(b)
+                if not shown.spec:
+                    raise _Refused(409, NO_MODEL)
+                # Refused before an SSE response begins. The browser can then roll back its
+                # optimistic user bubble and restore the draft instead of displaying a rejected
+                # message as sent.
+                chat = gw._claim(shown)
+                if chat is None:
+                    raise _Refused(409, STILL_WORKING)
             # A client that cannot draw charts says so, and the model is never told they
             # exist. Absent means "can render them", so existing clients are unaffected.
             raw_panels = b.get("panels")
-            self._stream_chat(
-                message,
-                panels=bool(raw_panels) if isinstance(raw_panels, bool) else None,
-                prelocked=prelocked,
-                session_id=session_id or None,
-                name=str(b.get("reply") or ""),
-            )
+            panels = raw_panels if isinstance(raw_panels, bool) else None
+            name = str(b.get("reply") or "")
+            if chat is None:
+                self._stream_session(session_id, message, panels, name)
+            else:
+                self._stream_chat(message, chat, panels, name)
             return
         if path == "/api/chat/edit":
             b = self._body()
-            if self._refuse_other_chat(b):
-                return
+            chat = self._shown_chat(b)
             message_id, index = str(b.get("id") or ""), self._index(b)
             # The turn first: an edit that was stopped puts the old message back as it ends.
-            if not gw._interrupt_turn():
-                self._json({"error": STILL_WORKING}, status=409)
-                return
-            if message_id and _find_user_message(gw.engine.messages, -1, message_id) is None:
+            if not gw._interrupt_turn(chat):
+                raise _Refused(409, STILL_WORKING)
+            if message_id and _find_user_message(chat.engine.messages, -1, message_id) is None:
                 # Answered before the stream begins, so the page can leave the chat as it is.
-                gw._turn_lock.release()
-                self._json({"error": NOT_IN_CHAT}, status=409)
-                return
+                chat.lock.release()
+                raise _Refused(409, NOT_IN_CHAT)
             message = str(b.get("message", "")).strip()
-            self._stream_chat_edit(index, message, message_id, str(b.get("reply") or ""))
+            self._stream_chat_edit(index, message, chat, message_id, str(b.get("reply") or ""))
             return
         if path == "/api/chat/swap":
             b = self._body()
-            if self._refuse_other_chat(b):
-                return
-            self._json(gw.swap_version(str(b.get("id") or "")))
+            self._json(gw.swap_version(str(b.get("id") or ""), self._shown_chat(b)))
             return
         if path == "/api/chat/delete-msg":
             b = self._body()
-            self._json(gw.delete_message(self._index(b), str(b.get("id") or "")))
+            chat = self._shown_chat(b)
+            self._json(gw.delete_message(self._index(b), str(b.get("id") or ""), chat))
             return
         if path == "/api/answer":
             b = self._body()
@@ -6377,7 +6373,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(
                 {
                     "ok": True,
-                    "id": gw.session["id"],
+                    "id": current["id"],
                     "session": current,
                     "current": current,
                 }
@@ -6419,15 +6415,7 @@ class _Handler(BaseHTTPRequestHandler):
             if b.get("client") == "collama" and project is None:
                 self._json({"error": "a project is required for Collama requests"}, status=400)
                 return
-            current = gw.new_chat(project)
-            if current.get("error"):
-                # A turn can still be winding down after an abort request.  Do
-                # not disguise that conflict as a successful response with an
-                # invalid nested `current` object (or read/save chats while the
-                # turn still owns their lock).
-                self._json({"error": current["error"]}, status=409)
-                return
-            self._json({"current": current, "chats": gw.list_chats()})
+            self._json({"current": gw.new_chat(project), "chats": gw.list_chats()})
             return
         if path == "/api/chats/load":
             cur = gw.load_chat(str(self._body().get("id", "")))
@@ -6444,7 +6432,8 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         if path == "/api/chats/delete":
-            self._json(gw.delete_chat(str(self._body().get("id", ""))))
+            b = self._body()
+            self._json(gw.delete_chat(str(b.get("id", "")), b.get("shown") is True))
             return
         if path == "/api/chats/delete-all":
             # The page confirms first; the flag keeps a stray or replayed POST from
@@ -6577,13 +6566,15 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/upload":
             b = self._body(max_bytes=self._MAX_UPLOAD_BODY)
-            result, status = gw.save_upload(str(b.get("name") or ""), str(b.get("data") or ""))
+            chat = self._shown_chat(b)
+            result, status = gw.save_upload(
+                str(b.get("name") or ""), str(b.get("data") or ""), chat
+            )
             self._json(result, status=status)
             return
         if path == "/api/cmd":
             b = self._body()
-            if self._refuse_other_chat(b):
-                return
+            self._shown_chat(b)
             self._json(
                 gw.handle_cmd(
                     str(b.get("cmd", "")),
@@ -6602,13 +6593,9 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._json({"error": "This was no longer waiting for an answer."}, status=409)
 
-    def _refuse_other_chat(self, body: dict) -> bool:
-        """Open the chat the window shows (see `open_shown_chat`). When that isn't possible the
-        request is answered here, and nothing is done in another chat instead."""
-        error = self._gw().open_shown_chat(str(body.get("chat") or ""), bool(body.get("empty")))
-        if error:
-            self._json({"error": error}, status=409)
-        return bool(error)
+    def _shown_chat(self, body: dict) -> _Chat:
+        """The chat the window shows, by what its page says (see `open_shown_chat`)."""
+        return self._gw().open_shown_chat(str(body.get("chat") or ""), bool(body.get("empty")))
 
     def _begin_sse(self) -> _Stream:
         """Set up SSE response headers and return an emit callback."""
@@ -6647,41 +6634,44 @@ class _Handler(BaseHTTPRequestHandler):
     def _stream_chat(
         self,
         message: str,
-        prelocked: bool = False,
-        session_id: str | None = None,
+        chat: _Chat,
         panels: bool | None = None,
         name: str = "",
+        add_pages: bool = True,
     ) -> None:
+        """Answer a message in a chat whose lock is taken; it is given back in every case."""
         gw = self._gw()
         if not message:
-            if prelocked:
-                gw._turn_lock.release()
+            chat.lock.release()
             self._refuse_message("empty message")
             return
-        reply = Reply(session_id or gw.session["id"], message, name)
-        if session_id and session_id != gw.session.get("id"):
-            gw._write_reply(
-                reply, lambda emit: gw.run_session_turn(session_id, message, emit, panels=panels)
-            )
-        else:
-            gw._write_reply(
-                reply, lambda emit: gw.run_turn(message, emit, prelocked=prelocked, panels=panels)
-            )
+        reply = Reply(chat.id, message, name)
+        gw._write_reply(reply, lambda emit: gw.run_turn(message, emit, chat, panels, add_pages))
         self._follow(reply)
 
-    def _stream_chat_edit(
-        self, index: int, message: str, message_id: str = "", name: str = ""
+    def _stream_session(
+        self, session_id: str, message: str, panels: bool | None = None, name: str = ""
     ) -> None:
-        """Run an edit whose turn is already claimed; the turn is given back in every case."""
-        gw = self._gw()
-        why = "empty message" if not message else "" if gw._model_spec else NO_MODEL
-        if why:
-            gw._turn_lock.release()
+        """Answer a message of a client that says which chat it is for (a phone)."""
+        chat, why = self._gw()._chat_for(session_id)
+        if chat is None:
             self._refuse_message(why)
             return
-        reply = Reply(gw.session["id"], message, name, replaces=True)
+        self._stream_chat(message, chat, panels, name, add_pages=False)
+
+    def _stream_chat_edit(
+        self, index: int, message: str, chat: _Chat, message_id: str = "", name: str = ""
+    ) -> None:
+        """Run an edit in a chat whose lock is taken; it is given back in every case."""
+        gw = self._gw()
+        why = "empty message" if not message else "" if chat.spec else NO_MODEL
+        if why:
+            chat.lock.release()
+            self._refuse_message(why)
+            return
+        reply = Reply(chat.id, message, name, replaces=True)
         gw._write_reply(
-            reply, lambda emit: gw.edit_and_resend(index, message, emit, message_id, prelocked=True)
+            reply, lambda emit: gw.edit_and_resend(index, message, emit, message_id, chat)
         )
         self._follow(reply)
 

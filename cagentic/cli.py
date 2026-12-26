@@ -2946,13 +2946,13 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
     if tools_supported is False:
         ui.warn(f"note: '{model}' is known not to support tool calls — running tool-less.")
 
-    def _remember_no_tools(_a):
-        # Persist under the agent's CURRENT model, not the startup `model` this
+    def _remember_no_tools(spec):
+        # Persist under the CURRENT model, not the startup `model` this
         # closure captured — otherwise switching to a tool-less model B records
         # the flag against model A and penalizes the wrong one next launch.
         if args.dry_run:
             return
-        _remember_tools_unsupported(cfg, _a.state.active_model_spec or _a.model)
+        _remember_tools_unsupported(cfg, spec)
         try:
             _save_settings(cfg, "models")
         except (OSError, TypeError, ValueError) as exc:

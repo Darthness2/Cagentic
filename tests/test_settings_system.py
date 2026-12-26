@@ -416,7 +416,7 @@ def test_every_tool_off_means_none_not_the_defaults(gw) -> None:
     assert not gw.engine.learning_allowed()
 
     chat = _save_chat("own engine")
-    assert gw._session_actor(chat)["engine"].state.tool_groups == set()
+    assert gw._find_chat(chat).engine.state.tool_groups == set()
 
 
 def test_charts_have_one_switch_and_it_does_both_halves(gw, monkeypatch) -> None:

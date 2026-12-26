@@ -76,12 +76,14 @@ def test_user_facing_messages_hide_internal_upload_paths() -> None:
 
 
 def test_streams_require_a_terminal_event_and_keep_handler_failures_visible() -> None:
-    assert "if(!ended) throw new Error('Response stream ended before completion.')" in _JS
+    # Without its last event a reply isn't over: the page asks for the rest of it.
+    assert "if(chunk.done) throw new Error('The connection was cut.')" in _JS
+    assert "if(event.kind==='end'){" in _JS
     assert "onEvent(event);" in _JS
     assert "try{onEvent" not in _JS
     # Only a step that starts over drops what it had shown; other warnings leave the reply alone.
     assert "if(d.restart){ live.retrying=true;" in _JS
-    assert "return {hadError,errorText,refused}" in _JS
+    assert "out={ok:true,errorText:'',refused:false,undone:false}" in _JS
 
 
 def test_boot_gates_conversation_actions_and_restores_unsent_drafts() -> None:
@@ -106,7 +108,7 @@ def test_rejected_busy_send_restores_the_draft_and_optimistic_bubble() -> None:
     assert "detail=String((await res.json()).error||'')" in send
     assert "removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation)" in send
     assert "Your message was not sent and your draft was restored" in send
-    assert "if(outcome.hadError)" in send
+    assert "if(outcome.refused)" in send
     assert "await reconcileCurrent" in send
 
 

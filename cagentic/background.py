@@ -77,8 +77,9 @@ class BackgroundExecutor:
         # Bound concurrency; acquired before starting a worker, released in
         # the runners' finally block.
         self._slots = threading.BoundedSemaphore(MAX_INFLIGHT)
-        # A front end where a person waits for the same model says here how a dream asks it.
-        self.errand: Callable[[], ContextManager[Call | None]] = nullcontext
+        # A front end where a person waits for the same model says here how a dream asks it, given
+        # the chat that sent it off.
+        self.errand: Callable[[str], ContextManager[Call | None]] = lambda _chat: nullcontext()
         _EXECUTORS.add(self)
 
     # -- internal helpers -----------------------------------------------
@@ -154,7 +155,8 @@ class BackgroundExecutor:
                 self._jobs[job_id] = job
             t = threading.Thread(
                 target=self._run_dream,
-                args=(job_id, prompt, run),
+                # Asked for now: the chat may have been left by the time the thread gets going.
+                args=(job_id, prompt, run, self.errand(chat)),
                 daemon=True,
             )
             t.start()
@@ -310,9 +312,15 @@ class BackgroundExecutor:
             job.command = None
             self._slots.release()
 
-    def _run_dream(self, job_id: str, prompt: str, run: Callable[[str], str]) -> None:
+    def _run_dream(
+        self,
+        job_id: str,
+        prompt: str,
+        run: Callable[[str], str],
+        errand: ContextManager[Call | None],
+    ) -> None:
         try:
-            with self.errand() as call:
+            with errand as call:
                 text = run(prompt) or ""
             if call is not None and call.ended:
                 reason = call.why or "Its model was needed for something else."

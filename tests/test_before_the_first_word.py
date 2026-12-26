@@ -25,6 +25,7 @@ from cagentic.agent import Agent
 from cagentic.engine import STOPPED
 from cagentic.gateway import Gateway
 from cagentic.ollama_client import OllamaClient, OllamaUnreachableError
+from cagentic.replies import Reply
 
 
 class FakeOllama:
@@ -314,28 +315,44 @@ def test_stop_also_ends_the_wait_for_a_cloud_model(gw, ollama) -> None:
     assert not turn.text("error")
 
 
-def test_new_chat_right_after_send_does_not_wait_for_the_reply(gw, ollama, monkeypatch) -> None:
-    # A Stop that came before the turn had begun was lost: New chat then waited 15 seconds, and
-    # said "still working on the previous message".
+def test_stop_right_after_send_is_not_lost(gw, ollama, monkeypatch) -> None:
+    # A Stop that came before the turn had begun was lost: the reply went on, and whatever waited
+    # for its end waited 15 seconds and said "still working on the previous message".
     begin = gw._begin_reply
 
-    def slowly(emit) -> None:
-        begin(emit)
+    def slowly(emit, chat=None) -> None:
+        begin(emit, chat)
         time.sleep(0.4)
 
     monkeypatch.setattr(gw, "_begin_reply", slowly)
     ollama.can_answer.clear()
+    reply = Reply(gw.session["id"], "Hello")
+    gw._write_reply(reply, lambda emit: gw.run_turn("Hello", emit))
+    _until(gw._turn_lock.locked)
+    gw.abort_generation()
+    _until(lambda: reply.over, seconds=3)
+    assert gw.engine.messages[-1] == {"role": "assistant", "content": "", "ending": STOPPED}
+
+
+def test_new_chat_right_after_send_leaves_the_reply_alone(gw, ollama) -> None:
+    # It stopped the reply and waited for its end first.
+    ollama.can_answer.clear()
     turn = Turn(gw)
     _until(gw._turn_lock.locked)
+    asked_in = gw.session["id"]
     began = time.monotonic()
-    assert not gw.new_chat().get("error")
-    assert time.monotonic() - began < 3
-    assert turn.ends_within(1)
+    assert gw.new_chat()["messages"] == []
+    assert time.monotonic() - began < 1
+    assert not turn.ends_within(0.2)
+    ollama.can_answer.set()
+    assert turn.ends_within(5)
+    assert turn.text("delta") == "Hello there."
+    assert [m["content"] for m in gw.load_chat(asked_in)["messages"]] == ["Hello", "Hello there."]
 
 
 def test_a_turn_that_fails_to_begin_does_not_lock_the_chat(gw, ollama, monkeypatch) -> None:
     use = gw._use_chosen_model
-    monkeypatch.setattr(gw, "_use_chosen_model", lambda: 1 / 0)
+    monkeypatch.setattr(gw, "_use_chosen_model", lambda _chat: 1 / 0)
     with pytest.raises(ZeroDivisionError):
         gw.run_turn("Hello", lambda *a: None)
     monkeypatch.setattr(gw, "_use_chosen_model", use)

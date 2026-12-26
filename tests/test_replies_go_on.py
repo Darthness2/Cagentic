@@ -25,16 +25,20 @@ from cagentic.replies import Reply
 class Model:
     """A model that says what a test puts in `says`, when the test puts it there.
 
-    None ends its message. A list is the tools it asks for, which ends it too."""
+    None ends its message. A list is the tools it asks for, which ends it too. What it says in one
+    chat among several is put in `in_chat`, by how that chat begins."""
 
     def __init__(self) -> None:
         self.says: queue.Queue = queue.Queue()
+        self.in_chat: dict[str, queue.Queue] = {}
         self.asked: list[str] = []
 
     def chat_stream_assembled(self, model=None, messages=(), **_options):
         self.asked.append(str(messages[-1]["content"]))
+        begins = next((str(m["content"]) for m in messages if m["role"] == "user"), "")
+        says = next((q for words, q in self.in_chat.items() if words in begins), self.says)
         text, calls = "", []
-        while not calls and (piece := self.says.get(timeout=20)) is not None:
+        while not calls and (piece := says.get(timeout=20)) is not None:
             if isinstance(piece, list):
                 calls = [{"function": call} for call in piece]
             elif isinstance(piece, tuple):
@@ -48,9 +52,10 @@ class Model:
     def chat(self, *_args, **_options) -> dict:
         return {"role": "assistant", "content": ""}
 
-    def say(self, *pieces) -> None:
+    def say(self, *pieces, to: str = "") -> None:
+        says = self.in_chat.setdefault(to, queue.Queue()) if to else self.says
         for piece in pieces:
-            self.says.put(piece)
+            says.put(piece)
 
 
 @pytest.fixture
@@ -69,7 +74,8 @@ def gw(tmp_path: Path, monkeypatch, model):
     gateway.engine.learning = False
     assert gateway.start(), gateway.error
     yield gateway
-    model.say(None, None, None)
+    for chat in ("", *model.in_chat):
+        model.say(None, None, None, to=chat)
     gateway.end_replies()
     gateway.stop()
 
@@ -400,6 +406,194 @@ def test_a_question_that_was_answered_is_shown_with_its_answer(gw, model) -> Non
     assert late.first("question")["answer"] == "Blue"
     model.say("Blue it is.", None)
     late.ends()
+
+
+# -- several chats ----------------------------------------------------------------------------
+
+
+def new_chat(gw: Gateway) -> str:
+    status, answer = ask(gw, "/api/chats/new", {})
+    assert status == 200 and answer["current"]["messages"] == []
+    return answer["current"]["id"]
+
+
+def open_chat(gw: Gateway, chat: str) -> dict:
+    return ask(gw, "/api/chats/load", {"id": chat})[1]["current"]
+
+
+def write_file(name: str) -> list[dict]:
+    return [{"name": "write_file", "arguments": {"path": name, "content": "hello"}}]
+
+
+def test_a_reply_goes_on_when_another_chat_is_opened(gw, model) -> None:
+    old = sessions.make("test")
+    old["messages"] = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}]
+    sessions.save(old)
+    chat, page = gw.session["id"], send(gw, "tell me a story")
+    model.say("Once ")
+    until(lambda: page.text() == "Once ")
+
+    began = time.monotonic()
+    empty = new_chat(gw)
+    shown = open_chat(gw, old["id"])
+    assert time.monotonic() - began < 2, "opening a chat waits for no reply"
+    assert [m["content"] for m in shown["messages"]] == ["hello", "hi"] and "reply" not in shown
+    page.leave()
+    model.say("upon ")
+
+    back = open_chat(gw, chat)
+    assert [m["content"] for m in back["messages"]] == ["tell me a story"]
+    again = join(gw, chat, reply=back["reply"]["id"])
+    until(lambda: again.text() == "Once upon ")
+    model.say("a time.", None)
+    again.ends()
+    assert saved(chat) == ["tell me a story", "Once upon a time."]
+    assert saved(old["id"]) == ["hello", "hi"] and not sessions.load(empty)
+
+
+def test_two_chats_are_answered_at_once_each_where_it_works(gw, model, tmp_path) -> None:
+    # There was one engine, one folder and one approval for the whole app.
+    site = tmp_path / "work" / "site"
+    site.mkdir()
+    first, one = gw.session["id"], send(gw, "first, write it down")
+    model.say(write_file("first.txt"), to="first")
+    here = one.first("permission")["id"]
+
+    pinned = {"client": "collama", "project": {"kind": "gatewayFolder", "value": str(site)}}
+    second = ask(gw, "/api/chats/new", pinned)[1]["current"]["id"]
+    two = send(gw, "second, write it down", chat=second, empty=True)
+    model.say(write_file("second.txt"), to="second")
+    there = two.first("permission")["id"]
+    assert here != there and gw.session["id"] == second
+
+    # Each is answered by its own card, in whichever order.
+    for card in (there, here):
+        assert ask(gw, "/api/permission", {"id": card, "answer": "yes"})[0] == 200
+    model.say("Written there.", None, to="second")
+    model.say("Written here.", None, to="first")
+    one.ends()
+    two.ends()
+    assert (tmp_path / "work" / "first.txt").exists() and (site / "second.txt").exists()
+    assert (one.text(), two.text()) == ("Written here.", "Written there.")
+    assert saved(first)[0] == "first, write it down" and saved(first)[-1] == "Written here."
+    assert saved(second)[0] == "second, write it down" and saved(second)[-1] == "Written there."
+
+
+def test_stop_and_delete_end_only_the_reply_of_their_chat(gw, model) -> None:
+    pages, chats = [], []
+    for words in ("first", "second", "third"):
+        chats.append(gw.session["id"])
+        pages.append(send(gw, f"{words} story"))
+        model.say(f"{words} begins, ", to=words)
+        until(lambda: pages[-1].text().endswith("begins, "))
+        new_chat(gw)
+
+    ask(gw, "/api/abort", {"chat": chats[0]})
+    pages[0].ends()
+    assert pages[0].events[-1]["data"]["ending"]["how"] == "stopped"
+    status, left = ask(gw, "/api/chats/delete", {"id": chats[1]})
+    pages[1].ends()
+    assert status == 200 and {c["id"] for c in left["chats"]} == {chats[0], chats[2]}
+
+    model.say("and ends.", None, to="third")
+    pages[2].ends()
+    until(lambda: not gw.is_busy())
+    assert saved(chats[2]) == ["third story", "third begins, and ends."]
+    # Whatever is left of the deleted one doesn't bring it back.
+    gw.list_chats()
+    assert not sessions.load(chats[1])
+    assert ask(gw, "/api/chat", {"message": "hello?", "chat": chats[1]})[0] == 409
+
+
+def test_a_chat_is_put_away_when_nobody_needs_it_and_comes_back_as_it_was(gw, model) -> None:
+    chat, page = gw.session["id"], send(gw, "tell me a story")
+    page.first("user")
+    todos = [{"content": "find an ending", "status": "pending"}]
+    gw.engine.state.update(todos=todos)
+    new_chat(gw)
+    assert len(gw._chats) == 2
+    model.say("Once upon a time.", None)
+    page.ends()
+    until(lambda: not gw.is_busy())
+    ask(gw, "/api/bootstrap")
+    assert list(gw._chats) == [gw.session["id"]] != [chat]
+
+    open_chat(gw, chat)
+    assert gw.engine.state.todos == todos
+    assert [m["content"] for m in gw.engine.messages[1:]] == [
+        "tell me a story",
+        "Once upon a time.",
+    ]
+
+
+def test_a_chat_is_in_memory_once_however_many_ask_for_it(gw) -> None:
+    # Two copies would each know half of what is said in it, and the later one saved would win.
+    kept = sessions.make("test")
+    kept["messages"] = [{"role": "user", "content": "hello"}]
+    sessions.save(kept)
+    found: list = []
+    asking = [
+        threading.Thread(target=lambda: found.append(gw._find_chat(kept["id"]))) for _ in range(8)
+    ]
+    for thread in asking:
+        thread.start()
+    for thread in asking:
+        thread.join()
+    assert len(found) == 8 and all(chat is found[0] for chat in found)
+
+    # One that was put away between finding it and answering in it is not a second copy either.
+    gw._let_go(found[0])
+    current = gw._find_chat(kept["id"])
+    claimed = gw._claim(found[0])
+    assert claimed is current is not found[0]
+    claimed.lock.release()
+
+
+def test_a_message_from_the_phone_is_answered_where_the_chat_works(gw, model, tmp_path) -> None:
+    # "Use my site folder" moves a chat, and a phone's message was still answered in the folder
+    # the app began in.
+    site = tmp_path / "work" / "site"
+    site.mkdir()
+    moved = sessions.make("test")
+    moved["messages"] = [{"role": "user", "content": "use my site folder"}]
+    moved["workspace"] = str(site)
+    sessions.save(moved)
+    page = Page(gw, "POST", "/api/chat", {"id": moved["id"], "message": "write it down"})
+    model.say(write_file("a.txt"))
+    assert ask(gw, "/api/permission", {"id": page.first("permission")["id"], "answer": "yes"})
+    model.say("Done.", None)
+    page.ends()
+    assert (site / "a.txt").exists() and not (tmp_path / "work" / "a.txt").exists()
+    # And the chat that is open on the computer stays open.
+    assert gw.session["id"] != moved["id"]
+
+
+def test_what_the_chats_have_in_common_counts_in_all_of_them_at_once(gw, model) -> None:
+    first, page = gw._open, send(gw, "first story")
+    page.first("user")
+    new_chat(gw)
+    ask(gw, "/api/settings", {"yolo": True})
+    ask(gw, "/api/effort", {"effort": "high"})
+    for state in (first.engine.state, gw.engine.state):
+        assert state.yolo and state.effort == "high"
+    gw.engine.state.update(plan_mode=True, workspace=Path("/elsewhere"))
+    assert not first.engine.state.plan_mode and first.engine.state.workspace != Path("/elsewhere")
+
+
+def test_quitting_ends_every_reply_and_keeps_what_there_is_of_it(gw, model) -> None:
+    chats, pages = [], []
+    for words in ("first", "second"):
+        chats.append(gw.session["id"])
+        pages.append(send(gw, f"{words} story"))
+        model.say(f"{words} begins", to=words)
+        until(lambda: pages[-1].text().endswith("begins"))
+        new_chat(gw)
+    model.say(" and goes on", to="first")
+    model.say(" and goes on", to="second")
+    gw.end_replies()
+    for chat, words in zip(chats, ("first", "second")):
+        asked, answer = saved(chat)
+        assert asked == f"{words} story" and answer.startswith(f"{words} begins")
 
 
 # -- Stop -------------------------------------------------------------------------------------

@@ -134,7 +134,7 @@ def _streams(gw, *pieces: tuple[str, str]) -> None:
             while True:
                 yield ("delta", "")
 
-    gw.agent.client = gw.engine.client = StreamingClient()
+    gw._open.client = gw.engine.client = StreamingClient()
     gw.engine.stream = True
     gw.engine.learning = False
 
@@ -198,7 +198,7 @@ def test_a_reply_stopped_after_a_tool_ran_keeps_its_last_words(gw) -> None:
             while True:
                 yield ("delta", "")
 
-    gw.agent.client = gw.engine.client = ReadsThenTalks()
+    gw._open.client = gw.engine.client = ReadsThenTalks()
     gw.engine.stream, gw.engine.learning = True, False
     gw.run_turn("read it", lambda kind, _d: kind == "delta" and gw.abort_generation())
 
@@ -212,7 +212,8 @@ def test_a_file_keeps_its_name_when_the_chat_is_opened_again(gw) -> None:
     # The name on disk is made safe: "Ödev taslağı.txt" came back as "_dev_tasla__.txt".
     saved, _status = gw.save_upload("Ödev taslağı.txt", "aGk=")
     gw.engine.messages.append({"role": "user", "content": f'look @"{saved["path"]}"'})
-    (shown,) = gw.render_messages(gw.engine.messages)
+    gw.new_chat()
+    (shown,) = gw.load_chat(gw.list_chats()[-1]["id"])["messages"]
     assert [(a["name"], a["size"]) for a in shown["attachments"]] == [("Ödev taslağı.txt", 2)]
 
 
@@ -230,7 +231,7 @@ def test_opening_another_chat_stops_a_streaming_reply_at_once(gw) -> None:
             finally:
                 closed.append(True)
 
-    gw.agent.client = gw.engine.client = StreamingClient()
+    gw._open.client = gw.engine.client = StreamingClient()
     gw.engine.stream = True
     gw.engine.learning = False
     seen: list[str] = []

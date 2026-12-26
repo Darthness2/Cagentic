@@ -278,12 +278,13 @@ def test_a_wipe_that_has_to_wait_says_what_for(tmp_path, monkeypatch, wipe):
     chat = sessions.make("test")
     chat["messages"] = [{"role": "user", "content": "hello"}]
     sessions.save(chat)
-    answering = threading.Lock()
-    gw._actors[chat["id"]] = {"lock": answering}
-    with answering:
+    stop = gw._interrupt_turn
+    monkeypatch.setattr(gw, "_interrupt_turn", lambda chat, timeout=0.1: stop(chat, timeout))
+    with gw._find_chat(chat["id"]).lock:  # a reply that doesn't end when it is asked to
         said = getattr(gw, wipe)()["error"]
-    assert "another window" in said and "Stop it there" in said
+    assert "still being written" in said and "Try again" in said
     assert sessions.load(chat["id"]), "nothing is deleted halfway"
+    assert not gw._turn_lock.locked()
 
 
 def test_a_deleted_chat_takes_only_its_own_attachments(tmp_path, monkeypatch):
@@ -313,7 +314,6 @@ class _Slow(_NullClient):
     """Answers the learning pass only once the test says so."""
 
     def __init__(self):
-        import threading
 
         self.began, self.go = threading.Event(), threading.Event()
         self.asked = 0
@@ -351,7 +351,7 @@ def test_nothing_erased_is_learned_back(wipe, tmp_path, monkeypatch):
     monkeypatch.setattr(learn, "passes", learn._Passes())
     monkeypatch.setattr(learn, "QUIET_SECONDS", 0.0)
     gw = _gateway(tmp_path, monkeypatch)
-    client = gw.engine.client = _Slow()
+    client = gw._open.client = gw.engine.client = _Slow()
 
     # A pass already waiting for the model when the person erases...
     _talk(gw)

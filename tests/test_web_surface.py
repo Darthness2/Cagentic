@@ -404,7 +404,7 @@ class TestEditNamesOneMessage(_GatewayCase):
     def setUp(self) -> None:
         super().setUp()
         self.client = _EchoClient()
-        self.gw.agent.client = self.gw.engine.client = self.client
+        self.gw._open.client = self.gw.engine.client = self.client
         self.gw.engine.stream = False
         self.gw.engine.learning = False
         self.events: list[tuple[str, dict]] = []
@@ -532,8 +532,8 @@ class TestEditNamesOneMessage(_GatewayCase):
 
         handler._begin_sse = gone  # type: ignore[method-assign]
         for leave, said in (
-            (lambda: handler._stream_chat("hello", prelocked=True), "hello"),
-            (lambda: handler._stream_chat_edit(0, "hello again"), "hello again"),
+            (lambda: handler._stream_chat("hello", self.gw._open), "hello"),
+            (lambda: handler._stream_chat_edit(0, "hello again", self.gw._open), "hello again"),
         ):
             self.assertTrue(self.gw._turn_lock.acquire(blocking=False))
             with self.assertRaises(BrokenPipeError):
@@ -561,7 +561,7 @@ class TestEditNamesOneMessage(_GatewayCase):
             if data.get("text") == " a time":
                 self.gw.abort_generation()
 
-        self.gw.agent.client = self.gw.engine.client = Storyteller()
+        self.gw._open.client = self.gw.engine.client = Storyteller()
         self.gw.engine.stream = True
         self.gw.edit_and_resend(0, "tell me a story", stop, self._id("tell me a story"))
         self.assertEqual(self._shown(), ["tell me a story", "Once upon a time"])
