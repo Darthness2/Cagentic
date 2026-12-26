@@ -16,9 +16,11 @@ from pathlib import Path
 
 import pytest
 
+from cagentic import gateway as gateway_module
 from cagentic import sessions, storage
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
+from cagentic.ollama_client import OllamaError
 from cagentic.replies import Reply
 
 
@@ -559,6 +561,74 @@ def test_the_list_says_what_goes_on_in_a_chat_that_was_left(gw, model, monkeypat
     assert at_the_end == [{chat: "answering"}] and marks(gw) == {chat: "new"}
     open_chat(gw, chat)
     assert marks(gw) == {}
+
+
+def done(gw: Gateway) -> list[tuple[str, str]]:
+    """What is said about replies that are done, when the reply's thread has got that far."""
+    until(lambda: not gw.is_busy() and not writers())
+    return [(news["title"], news["body"]) for news in gw.unnoticed().values()]
+
+
+def test_a_long_reply_that_is_done_is_said_to_whoever_does_something_else(
+    gw, model, monkeypatch
+) -> None:
+    """A model on the person's own computer can take minutes, and nothing said that it was done."""
+    monkeypatch.setattr(gateway_module, "LONG_REPLY", 0.3)
+    chat = gw.session["id"]
+    gw.session["title"] = "Paint for the bathroom ceiling"
+    page = send(gw, "which paint?")
+    model.say("**Any** that is\n\n| Paint | Price |\n|---|---|\n", None)
+    page.ends()
+    assert done(gw) == [], "they sat there and waited for this one"
+
+    page = send(gw, "and which is the best?")
+    page.first("user")
+    assert ask(gw, f"/api/background?chat={chat}&looking=1")[0] == 200
+    time.sleep(0.3)
+    model.say("## In short\n\n**Matt** paint.\n\n```hud\n{}\n```\n| a | b |\n|---|---|", None)
+    page.ends()
+    said = [("“Paint for the bathroom…” is answered", "In short Matt paint.")]
+    assert done(gw) == said, "they looked while it was being written, and not since"
+    assert next(iter(gw.unnoticed().values()))["chat"] == chat
+    # Another page than the app's window can have it before somebody: one in Chrome's side panel.
+    ask(gw, f"/api/background?chat={chat}")
+    assert done(gw) == said, "nobody looks at that page"
+    ask(gw, f"/api/background?chat={chat}&looking=1")
+    assert done(gw) == []
+
+
+def test_only_the_end_of_all_that_was_asked_is_said(gw, model, monkeypatch) -> None:
+    monkeypatch.setattr(gateway_module, "LONG_REPLY", 0.3)
+    page = send(gw, "one")
+    page.first("user")
+    time.sleep(0.3)
+    model.say("First.", None)
+    page.ends()
+    # The page sends the message that waited as soon as the reply before it has ended.
+    page = send(gw, "two")
+    model.say("Second.", None)
+    page.ends()
+    assert done(gw) == [("“one” is answered", "Second.")], "though that one took no time"
+
+    page = send(gw, "three")
+    page.first("user")
+    time.sleep(0.3)
+    ask(gw, "/api/abort", {})
+    page.ends()
+    assert done(gw) == [], "who stopped it knows"
+
+
+def test_a_long_reply_that_failed_is_said_as_well(gw, model, monkeypatch) -> None:
+    monkeypatch.setattr(gateway_module, "LONG_REPLY", 0.3)
+
+    def fails(**_options):
+        time.sleep(0.3)
+        raise OllamaError("Ollama ran out of memory.", retry=False)
+
+    monkeypatch.setattr(model, "chat_stream_assembled", fails)
+    gw.session["title"] = "Paint"
+    send(gw, "which paint?").ends()
+    assert done(gw) == [("“Paint” wasn't answered", "Ollama ran out of memory.")]
 
 
 def test_a_reply_that_a_window_has_shown_to_the_end_is_not_new(gw, model) -> None:

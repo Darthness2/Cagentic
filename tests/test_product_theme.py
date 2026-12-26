@@ -38,7 +38,7 @@ def test_light_is_the_same_chosen_or_taken_from_the_system() -> None:
         tokens('  :root[data-theme="auto"] {\n'),
     )
     assert chosen == followed
-    charts = {f"--series-{n}" for n in range(1, 9)}
+    charts = {f"--chart-{n}" for n in range(1, 5)}
     assert charts <= dark.keys() and charts <= chosen.keys()
 
 

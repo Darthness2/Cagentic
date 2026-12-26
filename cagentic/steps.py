@@ -95,6 +95,10 @@ _NOT_RUN: tuple[tuple[str, str], ...] = (
 # What the model reads of a call that Stop came before.
 STOPPED = "not finished, because the reply was stopped."
 
+# Added to the result of a step whose change to a file was taken back. The model would go on from a
+# file that isn't there any more, and the chat has to say so when it is opened again.
+UNDONE = "[The person has undone this change. The file is as it was before it.]"
+
 _SPEAKS = ("mcp_", "calendar_connection_", "email_connection_", "gh_", "github_")
 # Stands between a helper's answer and what it did, in the result of `agent_call`. The second one
 # is how chats from before Dec 26 2026 have it.
@@ -176,6 +180,11 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
     """
     args = args if isinstance(args, dict) else {}
     result = _ALIAS.sub("", str(result or ""))
+    if result.endswith(UNDONE):
+        step = told(tool, args, result.removesuffix(UNDONE).rstrip(), about)
+        step["outcome"] = ", ".join(filter(None, (step["outcome"], "undone")))
+        (step["body"] or {}).pop("wrote", None)  # so the reply doesn't list it as made
+        return step
     first = result.split("\n", 1)[0].strip()
     failed = first.startswith("ERROR")
     error = RAISED.sub("", first[6:].strip()) if failed else ""

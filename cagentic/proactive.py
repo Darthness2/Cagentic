@@ -516,6 +516,18 @@ def on_screen(item: dict) -> tuple[str, str]:
     return title, _beginning(body, 500)
 
 
+def reply_done(chat: str, name: str, text: str, problem: str = "") -> dict:
+    """What the system says about a long reply that came while the person did something else."""
+    how = "wasn't answered" if problem else "is answered"
+    # A table says nothing in one line.
+    words = problem or re.sub(r"^\s*\|.*$", "", text, flags=re.M)
+    return {
+        "title": f"“{_beginning(name, 28)}” {how}",
+        "body": _beginning(" ".join(plain(words).split()), 160),
+        "chat": chat,
+    }
+
+
 def _desktop_notify(item: dict) -> None:
     title, body = on_screen(item)
     try:

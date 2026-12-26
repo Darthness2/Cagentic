@@ -24,7 +24,7 @@ function sayRestarted(){
 }
 let state = {
   chats: [], currentId: null, settings: {}, busy: false, bootReady: false, creatingChat: false,
-  voiceOut: false, voiceName: '', renderedPanels: new Map(), closedWindows: [],
+  voiceOut: false, voiceName: '',
   projects: [], activeProjectId: null,
   userName: '',
   _openProjects: new Set(), _openUnaffiliated: true, _openProjectsRoot: true, startedIn: '',
@@ -86,7 +86,7 @@ function setPref(key,value){
   if(!(key in PREF_DEFAULTS)) return;
   prefs[key]=value;
   keepLook('cagentic_prefs',JSON.stringify(prefs));
-  applyPrefs();
+  applyPrefs(); fitCards(true);
 }
 applyPrefs();
 
@@ -265,10 +265,12 @@ function _codeBlockHTML(lang, code){
       +'<svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>'+
     '<pre><code>'+highlight(escText(clean),lang)+'</code></pre></div>';
 }
+// "21,400 €" broke in front of its sign at the edge of a cell. What stands in `code` is copied as it is.
+const _amounts=t=>String(t).replace(/`[^`]*`|(\d) (?=[$\u20ac\u00a3\u00a5\u20ba\u20b9%\u00b0]|\d{3}(?!\d)|\p{L}{1,3}(?:\/\p{L})?(?!\p{L}))|([$\u20ac\u00a3\u00a5\u20ba\u20b9]) (?=\d)/gu,(m,a,b)=>a||b?(a||b)+'\u00a0':m);
 function _tableHTML(rows, aligns){
   const cell=(text,i,tag)=>{
     const a=aligns[i]?' style="text-align:'+aligns[i]+'"':'';
-    return '<'+tag+a+'>'+_inline(text||'')+'</'+tag+'>';
+    return '<'+tag+a+'>'+_inline(_amounts(text||''))+'</'+tag+'>';
   };
   // Every row gets the header's columns: a model that drops or adds a "|" must not shift the rest
   // or lose what it wrote.
@@ -640,8 +642,10 @@ function dropSelection(){
 }
 // What grows after it was drawn (an image, the line under a reply, the message box taking room
 // from the chat, a smaller window) used to leave the end of the reply below the edge.
-const _sizes=new ResizeObserver(()=>scrollDown());
+const _sizes=new ResizeObserver(()=>{ fitCards(); scrollDown(); });
 _sizes.observe(log);
+// A chart measures its words, and until the page's font is there those of another one.
+document.fonts.ready.then(()=>fitCards(true));
 // Long sessions otherwise grow an unbounded DOM: a few hundred tool rows and
 // code blocks visibly degrade scrolling. Trim from the top, which is the part
 // already scrolled past, and leave a button there that brings it back.
@@ -665,7 +669,7 @@ function trimThread(){
 }
 function showEarlier(){
   const thread=log.querySelector('.j-thread'), note=thread&&thread.querySelector('.thread-trimmed'); if(!note) return;
-  thread._whole=true; changeAbove(()=>note.replaceWith(...note._rows));
+  thread._whole=true; changeAbove(()=>{ note.replaceWith(...note._rows); fitCards(); });
 }
 // Rows come or go above what is in view. That stays where it is, and what the view is on its way to
 // moves along. The position was read after the rows had gone, when the browser had already moved it,
@@ -792,8 +796,6 @@ function _focusableIn(el){
 function openDialog(target, initialSelector, returnFocus){
   const modal=typeof target==='string'?$(target):target; if(!modal) return;
   hideCtx(); closeModelMenu(); closeHeaderMenu();
-  $('#restorePill').classList.remove('open');
-  $('#restorePillBtn').setAttribute('aria-expanded','false');
   _dialogReturnFocus.set(modal,returnFocus||document.activeElement);
   modal.classList.remove('hidden');
   syncSidebarUI();
@@ -836,8 +838,9 @@ document.addEventListener('click',e=>{
   if(e.detail&&e.target!==_pressedOn&&e.target.matches&&e.target.matches('.modal')) e.stopPropagation();
 },true);
 
-// ---- HUD --------------------------------------------------------------------
-// A reply that was stopped, or a model that forgot the last fence, ends inside a block.
+// ---- WHAT A REPLY CARRIES FOR THE APP ----------------------------------------
+// A card is written as a ```hud block (cagentic/gateway.py, _HUD_INSTRUCTIONS). A reply that was
+// stopped, or a model that forgot the last fence, ends inside one.
 const HUD_RX = /```hud\s*\n?([\s\S]*?)(```|$)/g;
 // What a reply carries for the app rather than for the reader: a chart's JSON, the plan, step
 // markers, a tool call written out by a model without tool support. The page draws each of them
@@ -856,18 +859,6 @@ function shownText(text,arriving){
 function planSteps(text){
   const m=/<plan>([\s\S]*?)(?:<\/plan>|$)/i.exec(text||''); if(!m) return [];
   return m[1].split('\n').map(l=>l.trim().replace(/^(?:[-*\u2022]|\d+[.)])\s*/,'')).filter(l=>l&&!/^<\/?\w*$/.test(l));
-}
-function extractHud(text){
-  const out=[]; let m;
-  HUD_RX.lastIndex=0;
-  while((m=HUD_RX.exec(text||''))!==null){
-    const raw=m[1].trim(), obj=looseJson(raw), half=!m[2];
-    // Two panels in one block, as a list or one below the other.
-    const all=Array.isArray(obj)?obj:obj&&Array.isArray(obj.panels)?obj.panels:[];
-    if(all.length&&all.every(o=>o&&(o.panel||o.type))) all.forEach((o,i)=>out.push({raw:raw+'#'+i,obj:o,half}));
-    else out.push({raw,obj:obj&&typeof obj==='object'?obj:{},half});
-  }
-  return out;
 }
 // JSON the way small models write it: a comma too many, a bracket too few, a comment, a name without
 // quotes, Python's True. One such slip and the person got the whole block to read instead of a chart.
@@ -991,31 +982,76 @@ function addPlanBlock(steps,done){
   live.planned=done===true;
 }
 
-// A panel that can't be drawn (a comma too many, a list where a name belongs) is shown the way the
-// model wrote it. It ended the reply, or was left out of it without a word.
-function drawnOr(other,build){ try{ return build()||other; }catch(e){ console.warn('A panel could not be drawn:',e); return other; } }
-function asWritten(raw){ const box=document.createElement('div'); box.innerHTML=_codeBlockHTML('json',raw); return box.firstChild; }
-// Panel types that render inline in the chat and the user can act on.
-const INTERACTIVE_TYPES=new Set(['actions','choices','form','checklist']);
-function renderPanels(text){
-  const found=extractHud(text);
-  if(!found.length) return;
-  // Handle clear directives first
-  found.forEach(({obj})=>{ if(panelKind(obj)==='clear') clearViewport(); });
-  found.forEach(({raw,obj,half})=>{
-    const type=panelKind(obj);
-    if(type==='clear') return;
-    // Interactive panels live inline in the conversation, in the reply that asked.
-    if(INTERACTIVE_TYPES.has(type)){
-      const asked=drawnOr(null,()=>buildInteractive(obj,raw));
-      if(asked||!half) addPart(asked||asWritten(raw)).closest('.msg-row').classList.remove('tool-only');
-      scrollDown(); return;
-    }
-    // What is looked at for longer belongs beside the conversation. Half of one that can't be drawn
-    // is nothing to read either.
-    if(!showPanel(obj,raw)&&!half) addPart(asWritten(raw));
+// ---- CARDS IN A REPLY --------------------------------------------------------
+/* What a model draws (a chart, a table, the weather) and what it asks with (buttons, a form, a list to
+   tick off) stand in the reply, at the place where the model put them and as wide as its text. A chart
+   used to open a panel beside the chat: every line of the text broke anew for it, and a button had to
+   say which answer it came from. */
+
+// The blocks of a reply: its text, and each card where it was written. A mark stands in for a card
+// while the text is read, so that a list, and the sources at the end, go on past it.
+function replyBlocks(raw,arriving){
+  const found=[], text=String(raw||'').replace(HUD_RX,(whole,body,end)=>arriving&&!end?whole:'\n\n\uE000'+(found.push([body.trim(),!end])-1)+'\uE001\n\n');
+  return mdBlocks(completeStreamingMarkdown(shownText(text,arriving),!arriving),arriving).map(b=>{
+    const m=/^<p>\uE000(\d+)\uE001<\/p>$/.exec(b), card=m&&found[m[1]];
+    return card?'<div class="card-slot" data-raw="'+esc(card[0])+'"'+(card[1]?' data-half="1"':'')+'></div>':b;
   });
 }
+// Each is made once. When the text above one is drawn again, it goes back to its place with what was
+// typed into it.
+function fillCards(body){
+  const made=body._cards=body._cards||new Map();
+  const empty=body.querySelectorAll('.card-slot:empty');
+  empty.forEach(slot=>{
+    const raw=slot.dataset.raw; if(!made.has(raw)) made.set(raw,cardsOf(raw,!!slot.dataset.half));
+    slot.append(...made.get(raw).filter(card=>!card.isConnected&&!drawnBefore(card)));
+  });
+  if(empty.length) fitCards();
+}
+// A model asks for one thing twice, with the tool and once more in its text.
+const drawnBefore=card=>[...ensureLiveAssistant().querySelectorAll('.pn-card')].some(c=>c!==card&&c._says===card._says);
+// Of a block that ends in the middle only what is whole counts: the last number may be half of one.
+function cardsOf(raw,half){
+  let obj=null; if(half){ try{ obj=JSON.parse(raw); }catch(e){ return []; } } else obj=looseJson(raw);
+  // Two in one block, as a list or one below the other.
+  const all=Array.isArray(obj)?obj:_isMap(obj)?_list(obj.panels):[], several=all.length>0&&all.every(o=>_isMap(o)&&(o.panel||o.type));
+  return (several?all:[obj]).flatMap((p,i)=>{
+    if(_isMap(p)&&panelKind(p)==='clear') return [];   // up to 0.7.0 this emptied the panel
+    return drawnOr(null,()=>_isMap(p)&&(buildInteractive(p,several?raw+'#'+i:raw)||buildCard(p)))
+      ||(half?[]:cardAsSent(_isMap(p)&&p.title,several?JSON.stringify(p,null,2):raw));
+  });
+}
+// What can't be drawn says so, with what was sent. It was a block of code without a word, or nothing.
+function drawnOr(other,build){ try{ return build()||other; }catch(e){ console.warn('A card could not be drawn:',e); return other; } }
+function cardAsSent(title,raw){
+  const card=cardFrame('sent',asText(title),'','<p class="pn-note">This card couldn\u2019t be drawn. Here is what the model sent.</p>'+_codeBlockHTML('json',raw));
+  card._says='sent\n'+raw; return card;
+}
+// The same by the other way to ask, the tool show_widget.
+function renderWidget(d){
+  const data=_isMap(d.data)?d.data:{}, p={...data,panel:safeWord(d.type),title:d.title||data.title,heading:data.title};
+  const card=drawnOr(null,()=>buildCard(p))||cardAsSent(p.title,JSON.stringify(data,null,2)); if(drawnBefore(card)) return;
+  // Like the text around it, so that it is as wide as that and copied with it.
+  const body=document.createElement('div'); body.className='msg-body'; body.innerHTML='<div class="card-slot"></div>'; body.firstChild.append(card);
+  addPart(body).closest('.msg-row').classList.remove('tool-only'); fitCards();
+}
+// What the cards of a reply say, to paste: a line for each row and a tab between its cells, so that a
+// table is one again in a spreadsheet.
+function cardText(card){
+  return [...card.querySelectorAll('.pn-body :is(tr,li,[data-r])')].map(r=>{
+    const whole=[...r.childNodes].some(n=>n.nodeType===3&&n.nodeValue.trim())||!r.children.length;
+    const said=[...(r.cells||(whole?[r]:r.children))].map(c=>(c.innerText||c.textContent).trim().replace(/\s*\n\s*|\u00a0/g,' '));
+    return (r.cells?said:said.filter(Boolean)).join('\t');
+  }).join('\n').trim();
+}
+// The same for a document. A chart is drawn, and other cards have no table on the page.
+function cardTable(card){
+  const own=card.querySelector('.pn-body > ul, .pn-scroll > table, .pn-plot:first-child + table');
+  const table=own?own.cloneNode(true):document.createElement('table'); table.className='';
+  if(!own) table.innerHTML=cardText(card).split('\n').map(r=>'<tr>'+r.split('\t').map(c=>'<td>'+esc(c)+'</td>').join('')+'</tr>').join('');
+  return table;
+}
+const slotText=slot=>slot?[...slot.children].map(c=>c.matches('.pn-card')?[c.querySelector('.pn-head')?.textContent,cardText(c)].filter(Boolean).join('\n'):c.innerText.trim()).join('\n\n'):'';
 // ---- INTERACTIVE WIDGETS ----------------------------------------------------
 function _sendFromWidget(text){
   text=(text||'').trim();
@@ -1131,19 +1167,45 @@ const _KINDS={column:'bar',columns:'bar',bars:'bar',barchart:'bar',columnchart:'
   buttons:'actions',options:'choices',choice:'choices',input:'form',todo:'checklist',todos:'checklist'};
 function panelKind(p){
   let k=safeWord(p.panel||p.type); if(k==='chart'||k==='graph') k=safeWord(p.chart_type||p.chartType||p.kind||(p.panel&&p.type));
-  k=k.replace(/_/g,''); return Object.hasOwn(_KINDS,k)?_KINDS[k]:k;
+  k=k.replace(/_/g,''); if(Object.hasOwn(_KINDS,k)) return _KINDS[k];
+  // Without a kind, what was sent says it.
+  return k||(_pick(p,'labels','datasets')?'bar':_pick(p,'rows','columns')?'table':_pick(p,'buttons')?'actions':_pick(p,'options')?'choices':_pick(p,'fields')?'form':_list(p.items).length?'list':'');
 }
 // A number the way a person reads it. A year or a count under 10,000 stays as it is.
-function shownNumber(n,places){
-  if(places===undefined) places=Math.abs(n)>=1?2:Math.min(12,1-Math.floor(Math.log10(Math.abs(n)||1))+1);
+const _places=n=>Math.abs(n)>=1?2:Math.min(12,2-Math.floor(Math.log10(Math.abs(n)||1)));
+function shownNumber(n,places=_places(n)){
   return n.toLocaleString('en-US',{maximumFractionDigits:places,useGrouping:Math.abs(n)>=1e4||!Number.isInteger(n)});
 }
 const shownValue=v=>typeof v==='number'?shownNumber(v):v===true?'\u2713':v===false?'\u2717':asText(v).trim();
 const _short=n=>new Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:2}).format(n);
 const _known=v=>isFinite(asNumber(v,NaN));
 
-// The names and the numbers of a chart: {names:[…], sets:[{name,color,n:[…],text:[…]}]}. A value that
-// is no number ("n/a") keeps its place and its text, and nothing is drawn for it.
+// The data may stand in a field of its own, the way the tool show_widget has it.
+const _unpacked=p=>_isMap(p.data)?{...p.data,...p}:p;
+// What is counted. A currency and a per cent sign stand at every number, any other unit ("kg",
+// "steps") once, beside the title.
+const _SIGNS={eur:'\u20ac',euro:'\u20ac',euros:'\u20ac',usd:'$',dollar:'$',dollars:'$',gbp:'\u00a3',try:'\u20ba',tl:'\u20ba',lira:'\u20ba',jpy:'\u00a5',inr:'\u20b9',percent:'%',pct:'%'}, _SIGN=/^[$\u20ac\u00a3\u00a5\u20ba\u20b9\u20a9%]$/;
+const _UNIT=/^(?:[$\u20ac\u00a3\u00a5\u20ba\u20b9\u20a9%]|eur|euros?|usd|dollars?|gbp|try|tl|lira|jpy|inr|percent|pct|\u00b0\s?[cf]?|celsius|fahrenheit|[km\u00b5]?g|t|lbs?|oz|[kcm]?m|mi(?:les)?|ft|k?m\/h|mph|m\/s|k?m\u00b2|[mc]?l|h|hrs?|hours?|mins?|minutes?|s|secs?|seconds?|ms|days?|[kmgt]?i?b(?:ytes?|its?)?(?:\/s)?|m?ah|[km]?wh?|[kmg]?hz|k?cal|kj|bpm|db|hpa|mbar|ppm|px|fps|steps|points|pts|tokens?(?:\/s)?|people|users|visitors)$/i;
+function _counted(p,sets){
+  let title=asText(p.title), unit=asText(_pick(p,'unit','units','currency','y_unit')).trim(), strip=false;
+  const sign=u=>_SIGNS[u.toLowerCase()]||u, own=sets.flatMap(s=>s.values).filter(_known), texts=own.map(v=>asText(v).trim());
+  // Small models put it in brackets behind the title, or give it as the name of the only line.
+  const last=/^(.*\S)\s*[([]([^()[\]]{1,14})[)\]]$/.exec(title); if(last&&(unit?sign(last[2])===sign(unit):_UNIT.test(last[2]))){ title=last[1]; unit=last[2]; }
+  if(!unit&&sets.length===1&&_UNIT.test(sets[0].name)){ unit=sets[0].name; sets[0].name=''; }
+  // "80.2 kg", "79.9 kg": the same word behind every number is said once as well.
+  const tails=new Set(texts.map(t=>(/\d\s*([^\d\s.,][^\d]*)$/.exec(t)||[])[1]||'')), heads=new Set(texts.map(t=>(/^-?([$\u20ac\u00a3\u00a5\u20ba\u20b9])/.exec(t)||[])[1]||''));
+  if(!unit&&tails.size===1&&_UNIT.test([...tails][0])){ unit=[...tails][0]; strip=!_SIGN.test(sign(unit)); }
+  const before=!unit&&heads.size===1&&[...heads][0]; unit=before||sign(unit);
+  const every=_SIGN.test(unit)?unit:'', bare=t=>/^-?\d+(?:\.\d+)?$/.test(t), cents=every&&every!=='%'&&texts.some(t=>bare(t)&&+t%1)?2:0;
+  const dress=t=>!every?t:every==='%'?t+'%':every==='\u20ac'&&!before?t+' \u20ac':t.replace(/^-?/,m=>m+every);
+  // The model's own words for a number, and separators for one that came bare.
+  const said=v=>{ const t=shownValue(v), n=typeof v==='number'?v:bare(t)?+t:NaN;
+    return isFinite(n)?dress(n.toLocaleString('en-US',{minimumFractionDigits:cents,maximumFractionDigits:cents||_places(n)})):strip?t.replace(/\s*[^\d\s.,][^\d]*$/,''):t; };
+  const word=every||unit.length>14?'':unit.replace(/^\u00b0?\s?(c|f)(?:elsius|ahrenheit)?$/i,(m,c)=>'\u00b0'+c.toUpperCase());
+  return {title,said,dress,unit:title.toLowerCase().split(/[^\p{L}\p{N}\u00b0%/]+/u).includes(word.toLowerCase())?'':word};
+}
+// The names and the numbers of a chart. A value that is no number ("n/a") keeps its place and its
+// text, and nothing is drawn for it.
 const _NAMES=['label','name','category','x','title','key','day','date','month','year'];
 const _VALUES=['value','values','data','y'];
 function chartData(p){
@@ -1154,7 +1216,7 @@ function chartData(p){
     if(_isMap(v)&&Object.values(v).some(_known)){ names=Object.keys(v); sets=[{values:Object.values(v)}]; }
     else if(!_list(v).length) continue;
     else if(v.every(o=>Array.isArray(_pick(o,..._VALUES,'points')))){
-      sets=v.map(o=>({name:_pick(o,'label','name','title'),values:_pick(o,..._VALUES,'points'),color:[o.borderColor,o.color,o.backgroundColor].find(c=>typeof c==='string')}));
+      sets=v.map(o=>({name:_pick(o,'label','name','title'),values:_pick(o,..._VALUES,'points'),color:o.color}));
       if(!names.length) names=_list(v[0].labels);   // [{"labels":[],"values":[]}]
     }
     else if(v.every(_isMap)){
@@ -1177,127 +1239,211 @@ function chartData(p){
   (sets||[]).forEach(s=>{ if(!s.values.length||!s.values.every(_isMap)) return; if(!names.length) names=s.values.map(o=>_pick(o,..._NAMES)); s.values=s.values.map(o=>_pick(o,'y',..._VALUES)); });
   sets=(sets||[]).filter(s=>s.values.some(_known));
   if(!sets.length) throw new Error('no numbers in this chart');
-  // "unit":"\u20ac" beside bare numbers
-  const unit=asText(_pick(p,'unit','units')).trim(), said=v=>{ const t=shownValue(v); return !unit||unit.length>12||!/^-?[\d.,]+$/.test(t)?t:/^[$\u00a3\u00a5\u20ba\u20b9]$/.test(unit)?unit+t:t+(unit==='%'?'':' ')+unit; };
-  const n=Math.max(names.length,...sets.map(s=>s.values.length)), all=Array.from({length:n},(_,i)=>i);
-  return {names:all.map(i=>names.length?asText(names[i]):String(i+1)), sets:sets.map((s,i)=>({
-    name:s.name===undefined||s.name===null?'':asText(s.name), color:safeColor(s.color||(sets.length===1?p.color:''),'var(--series-'+(i%8+1)+')'),
-    n:all.map(k=>asNumber(s.values[k],NaN)), text:all.map(k=>said(s.values[k]))}))};
+  sets.forEach(s=>{ s.name=asText(s.name); const own=safeColor(s.color||(sets.length===1?p.color:''),''); s.css=own&&'--shade:'+own+';'; });
+  const {title,unit,said,dress}=_counted(p,sets), all=Array.from({length:Math.max(names.length,...sets.map(s=>s.values.length))},(_,i)=>i);
+  const long=all.map(i=>names.length?asText(names[i]):String(i+1));
+  return {title,unit,dress,long,names:_shortDates(long),sets:sets.map(({name,css,values})=>({name,css,n:all.map(k=>asNumber(values[k],NaN)),text:all.map(k=>said(values[k]))}))};
+}
+// 2026-12-01 under a chart is twice as wide as "Dec 1" and slower to read.
+function _shortDates(names){
+  const days=names.map(_dayOf); if(!days.length||days.some(d=>!d)) return names;
+  const years=days.some(d=>d.getFullYear()!==days[0].getFullYear());
+  return days.map(d=>d.toLocaleDateString(UI_LANG,{month:'short',day:'numeric',...(years?{year:'2-digit'}:{})}));
+}
+// Months, days, years and ranges have an order, and time runs from left to right: they stand side by
+// side. Everything else is a list of names, and reads better as rows.
+let _calendar=null;
+function inOrder(names){
+  if(!_calendar){
+    _calendar=new Set(['q','week','day','month','year','hour','kw','woche','tag','am','pm','h','uhr','sept','tues','thur','thurs']);
+    const says=(lang,date,how)=>{ try{ _calendar.add(date.toLocaleDateString(lang,how).toLowerCase().replace(/\.$/,'')); }catch(e){} };
+    for(const lang of new Set([...(navigator.languages||[]),'en','de','fr','es','it','nl','tr','pt','pl'])) for(const size of ['short','long']) for(let i=0;i<12;i++){
+      says(lang,new Date(2024,i,1),{month:size}); if(i<7) says(lang,new Date(2024,0,i+1),{weekday:size});
+    }
+  }
+  return names.length>1&&names.every(name=>{
+    const t=name.toLowerCase().trim(), words=t.replace(/[\d.,'\u2019:/+-]+/g,' ').trim();
+    return /^[<>\u2264\u2265~]?\s*\d[\d.,:/\s\u2013-]*(?:\+|h|am|pm|%)?$/.test(t)||!!words&&words.split(/\s+/).every(w=>_calendar.has(w));
+  });
 }
 
-// --- Drawing ---
-let _pen=null;
-function _wide(text){ _pen=_pen||document.createElement('canvas').getContext('2d'); _pen.font='12px '+getComputedStyle(document.body).fontFamily; return _pen.measureText(text).width; }
-// Round numbers for the axis: 0, 250, 500 and not 0, 217.5, 435.
-function _ticks(lo,hi){
+// ---- THE LOOK OF A CARD ------------------------------------------------------
+/* One frame for all of them, in the black and white of the app. Four greys tell the parts of a chart
+   apart (--chart-1 to --chart-4). Green and red are kept for a price that went up or down. */
+const _CARD_NAMES={bar:'Chart',line:'Chart',pie:'Chart',web:'Links',image:'Picture',metric:'Number',stats:'Numbers',alert:'Notice',stocks:'Share price',crypto:'Price'};
+function cardFrame(kind,title,aside,inner){
+  const card=document.createElement('figure'); card.className='pn-card'; card.dataset.kind=kind;
+  card.setAttribute('aria-label',title||_CARD_NAMES[kind]||kind.charAt(0).toUpperCase()+kind.slice(1));
+  card.innerHTML=(title||aside?'<figcaption class="pn-head">'+esc(title)+(aside?'<span>'+esc(aside)+'</span>':'')+'</figcaption>':'')+'<div class="pn-body">'+inner+'</div>';
+  return card;
+}
+let _plots=[];
+function buildCard(p){
+  p=_unpacked(p); const kind=panelKind(p); _plots=[];
+  let made=cardOf(p,kind); if(!made) return null; if(typeof made==='string') made={html:made};
+  const title=made.title??asText(p.title), card=cardFrame(kind,title,made.unit?(title?', ':'')+made.unit:made.aside,made.html), drawn=_plots;
+  card.querySelectorAll('.pn-plot').forEach((plot,i)=>{ plot._draw=drawn[i]; });
+  const said=cardText(card); card._says=kind+'\n'+title+'\n'+said;
+  if(said){
+    card.insertAdjacentHTML('beforeend','<button class="pn-copy" type="button" title="Copy" aria-label="Copy'+(title?': '+esc(title):'')+'"><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span class="sr-only">Copy</span></button>');
+    _wireCopy(card.lastChild,()=>cardText(card),()=>cleanHTML(cardTable(card)));
+  }
+  return card;
+}
+function cardOf(p,kind){
+  switch(kind){
+    case 'bar': case 'line': case 'pie': return chartCard(p,kind);
+    case 'table': { const {head,rows}=tableData(p); return tableOf(head,rows); }
+    case 'stats': return statsCard(p);
+    case 'metric': return metricCard(p);
+    case 'progress': return progressCard(p);
+    case 'alert': return alertCard(p);
+    case 'web': return webCard(p);
+    case 'map': return mapCard(p);
+    case 'weather': return weatherCard(p);
+    case 'stocks': case 'crypto': return marketCard(p,kind==='crypto');
+    case 'sports': return sportsCard(p);
+    case 'calendar': return calendarCard(p);
+    case 'list': { const items=_list(_pick(p,'items','list','rows','data','values')); return items.length?'<ul class="pn-list">'+items.map(it=>'<li>'+_words(_itemText(it))+'</li>').join('')+'</ul>':''; }
+    case 'image': { const src=asText(_pick(p,'url','src','image','link')), about=asText(p.caption); return src?gatedImgHTML(src,esc(p.alt||about||p.title||'Picture'),'pn-img')+(about?'<p class="pn-sub">'+esc(about)+'</p>':''):''; }
+  }
+}
+
+// --- Charts ---
+/* A chart is drawn for the room it has, so that its text is as large as the text around it at every
+   width. All the widths first: asked for between two drawings, each lays out the whole chat anew. */
+function fitCards(anew){
+  if(_drawing) return;
+  const plots=[...log.querySelectorAll('.pn-plot')], wide=plots.map(p=>p.clientWidth);
+  plots.forEach((plot,i)=>{ if(!wide[i]||!plot._draw||(plot._wide===wide[i]&&!anew)) return; plot._wide=wide[i]; drawPlot(plot); });
+}
+let _pen=null, _px=12, _face='sans-serif';
+function drawPlot(plot){
+  const look=getComputedStyle(plot); _px=parseFloat(look.fontSize); _face=look.fontFamily;
+  const {html,read}=plot._draw(plot._wide); plot.innerHTML=html; plot._read=read;
+  if(!read) return;
+  const area=plot.querySelector('.pn-area'); area.onpointermove=area.onpointerdown=e=>_pointAt(area,plot,e);
+  area.onpointerleave=()=>{ area.querySelectorAll('.pn-tip,.pn-cross,.pn-dot').forEach(n=>n.remove()); };
+}
+// The numbers under the pointer. Nothing depends on that: Copy and a screen reader have them all.
+function _pointAt(area,plot,e){
+  const {d,xs,high,band,y}=plot._read, x=e.clientX-area.getBoundingClientRect().left;
+  let i=0; xs.forEach((v,k)=>{ if(Math.abs(v-x)<Math.abs(xs[i]-x)) i=k; });
+  area.onpointerleave();
+  const known=d.sets.map(s=>s.n[i]).filter(isFinite), top=known.length?Math.min(...known.map(y)):high, wide=band||1;
+  area.insertAdjacentHTML('afterbegin','<i class="pn-cross'+(band?' band':'')+'" style="left:'+_fix(xs[i]-wide/2)+'px;width:'+_fix(wide)+'px;height:'+_fix(high)+'px"></i>');
+  area.insertAdjacentHTML('beforeend',(band?'':d.sets.map(s=>isFinite(s.n[i])?'<i class="pn-dot '+s.cls+'" style="'+s.css+'left:'+_fix(xs[i])+'px;top:'+_fix(y(s.n[i]))+'px"></i>':'').join(''))+
+    '<div class="pn-tip">'+(d.names[i]?'<span>'+esc(d.names[i])+'</span>':'')+d.sets.map(s=>'<div>'+(d.sets.length>1?_mark(s)+'<span>'+esc(s.name)+'</span>':'')+'<b>'+esc(s.text[i]||'\u2013')+(d.unit&&s.text[i]?' '+esc(d.unit):'')+'</b></div>').join('')+'</div>');
+  // Above the point, and beside it where there is no room above.
+  const tip=area.lastChild, w=tip.offsetWidth, over=top-tip.offsetHeight-12, room=plot._wide;
+  const left=over>=-8?xs[i]-w/2:xs[i]+wide/2+w+14<=room?xs[i]+wide/2+14:xs[i]-wide/2-w-14;
+  tip.style.left=Math.max(0,Math.min(room-w,left))+'px'; tip.style.top=Math.max(-8,over)+'px';
+}
+// Digits are all as wide as a 0 there.
+function _wide(text,weight=400){ _pen=_pen||document.createElement('canvas').getContext('2d'); _pen.font=weight+' '+_px+'px '+_face; return _pen.measureText(String(text).replace(/\d/g,'0')).width; }
+const _widest=(texts,weight)=>Math.max(0,...texts.map(t=>_wide(t,weight)));
+// Round numbers for the axis: 0, 500, 1,000 and not 0, 362.5, 725.
+function _ticks(lo,hi,whole){
   if(hi===lo) hi=lo+(Math.abs(lo)||1);
-  const raw=(hi-lo)/4, ten=10**Math.floor(Math.log10(raw)), step=[1,2,2.5,5,10].find(m=>m*ten>=raw*(1-1e-9))*ten, out=[];
+  const raw=(hi-lo)/4, ten=10**Math.floor(Math.log10(raw)), out=[]; let step=[1,2,5,10].find(m=>m*ten>=raw*(1-1e-9))*ten; if(whole) step=Math.max(1,step);
   for(let v=Math.floor(lo/step+1e-9)*step;out.length<9;v+=step){ out.push(+v.toPrecision(12)); if(v>=hi-step*1e-9) break; }
   return out;
 }
 function _tickText(ticks){
-  if(Math.max(...ticks.map(Math.abs))>=1e4) return ticks.map(_short);
+  if(Math.max(...ticks.map(Math.abs))>=1e5) return ticks.map(_short);
   let d=0; while(d<10&&ticks.some(t=>Math.abs(+t.toFixed(d)-t)>1e-9*Math.max(1,Math.abs(t)))) d++;
   return ticks.map(t=>t.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}));
 }
-const CHART_W=330, _fix=v=>+v.toFixed(2);
-const _svg=(h,inner)=>'<svg class="pn-svg" viewBox="0 0 '+CHART_W+' '+_fix(h)+'" aria-hidden="true">'+inner+'</svg>';
+const _fix=v=>+v.toFixed(1);
+const _svg=(w,h,inner)=>'<div class="pn-area"><svg class="pn-svg" width="'+w+'" height="'+Math.ceil(h)+'" aria-hidden="true">'+inner+'</svg></div>';
 const _text=(x,y,t,at,cls)=>'<text x="'+_fix(x)+'" y="'+_fix(y)+'" text-anchor="'+(at||'middle')+'"'+(cls?' class="'+cls+'"':'')+'>'+esc(t)+'</text>';
-const _told=(d,i)=>[d.names[i],...d.sets.map(s=>(s.name?s.name+': ':'')+(s.text[i]||'\u2013'))].filter(Boolean).join('\n');
+const _mark=s=>'<i class="'+s.cls+'" style="'+s.css+'"></i>';
 // The same numbers once more as a table that is not seen: for a screen reader, and for Copy.
-const _asTable=d=>'<table class="sr-only">'+(d.sets.some(s=>s.name)?'<tr><th></th>'+d.sets.map(s=>'<th>'+esc(s.name)+'</th>').join('')+'</tr>':'')+d.names.map((name,i)=>'<tr><th>'+esc(name)+'</th>'+d.sets.map(s=>'<td>'+esc(s.text[i])+'</td>').join('')+'</tr>').join('')+'</table>';
-// Which colour is what. One line or one kind of bar needs none, unless it says what is counted.
-function _legend(d,title){
-  const plain=t=>asText(t).trim().toLowerCase();
-  if(d.sets.length<2&&(!d.sets[0].name||plain(d.sets[0].name)===plain(title))) return '';
-  return '<div class="pn-legend" aria-hidden="true">'+d.sets.map(s=>'<span><i style="background:'+esc(s.color)+'"></i>'+esc(s.name||'Unnamed')+'</span>').join('')+'</div>';
-}
-// The grid, its numbers, and the names below as far as they fit. `at` is where the middle of each is.
-function _frame(ticks,y,left){
-  const said=_tickText(ticks);
-  return ticks.map((t,i)=>'<line x1="'+_fix(left)+'" x2="'+CHART_W+'" y1="'+_fix(y(t))+'" y2="'+_fix(y(t))+'"'+(t===0?' class="zero"':'')+'/>'+_text(left-6,y(t)+3.5,said[i],'end')).join('');
-}
+const _asTable=d=>'<table class="sr-only">'+(d.sets.some(s=>s.name)?'<tr><th></th>'+d.sets.map(s=>'<th>'+esc(s.name)+'</th>').join('')+'</tr>':'')+d.long.map((name,i)=>'<tr><th>'+esc(name)+'</th>'+d.sets.map(s=>'<td>'+esc(s.text[i])+'</td>').join('')+'</tr>').join('')+'</table>';
+const _legend=d=>d.sets.some(s=>s.name)?'<div class="pn-legend" aria-hidden="true">'+d.sets.map(s=>'<span>'+_mark(s)+esc(s.name||'Unnamed')+'</span>').join('')+'</div>':'';
+const _grid=(ticks,said,y,left,right)=>ticks.map((t,i)=>'<line x1="'+_fix(left)+'" x2="'+_fix(right)+'" y1="'+_fix(y(t))+'" y2="'+_fix(y(t))+'"'+(t===0?' class="zero"':'')+'/>'+_text(left-10,y(t)+_px*.35,said[i],'end')).join('');
 const _cut=(t,most)=>{ if(_wide(t)<=most) return t; while(t&&_wide(t+'\u2026')>most) t=t.slice(0,-1); return t.trim()+'\u2026'; };
-function _under(names,at,room,y){
-  names=names.map(t=>_cut(t,120));
-  const each=Math.max(1,Math.ceil((Math.max(...names.map(t=>_wide(t)))+8)/room));
-  return names.map((t,i)=>{ if(i%each) return ''; const half=Math.min(_wide(t)/2,CHART_W/2); return _text(Math.max(half,Math.min(CHART_W-half,at(i))),y,t); }).join('');
+// As many of the names below a chart as fit without touching, the last one too where that works out.
+function _under(names,xs,w,y){
+  names=names.map(t=>_cut(t,Math.min(150,w/2-10))); const n=names.length, half=names.map(t=>_wide(t)/2), at=i=>Math.max(half[i],Math.min(w-half[i],xs[i]));
+  const fits=k=>{ let end=-20; for(let i=0;i<n;i+=k){ if(at(i)-half[i]<end+10) return false; end=at(i)+half[i]; } return true; };
+  let each=1; while(each<n&&!fits(each)) each++;
+  for(let k=each;k<=each*2&&k<n;k++) if((n-1)%k===0){ each=k; break; }
+  return names.map((t,i)=>i%each?'':_text(at(i),y,t)).join('');
 }
-function barChart(p){
-  const d=chartData(p), {names,sets}=d, all=sets.flatMap(s=>s.n).filter(isFinite), many=names.length;
-  const lo=Math.min(0,...all), hi=Math.max(0,...all), widest=Math.max(...names.map(t=>_wide(t)));
-  // Long names stand beside lying bars, all of them. Days and months in a row can miss some.
-  const inTime=names.filter(t=>/^(?:\d[\d:.\/\s-]*(?:[ap]m|h|uhr)?$|\d{1,2}\.?\s+\p{L}{3,}|q[1-4]\b|(?:week|day|month|year|hour|kw|woche|tag)\s*\d|(?:mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b)/iu.test(t)).length>=many*.8;
-  if(widest>CHART_W/many-6&&!(inTime&&many>6)) return _legend(d,p.title)+_lyingBars(d,lo,hi)+_asTable(d);
-  const fits=(band,s)=>s.text.every(t=>_wide(t)<=band-2), slot=band=>Math.min(28,band*.74/sets.length);
-  let left=0, band=CHART_W/many, ticks=[lo,hi>lo?hi:1];
-  const said=sets.length===1?fits(band,sets[0]):sets.every(s=>fits(slot(band),s));
-  if(!said){ ticks=_ticks(lo,hi); left=Math.max(..._tickText(ticks).map(t=>_wide(t)))+8; band=(CHART_W-left)/many; }
-  const from=ticks[0], to=ticks[ticks.length-1], top=16, high=130, y=v=>top+(to-v)/(to-from)*high, end=top+high+(from<0&&said?14:0), w=slot(band);
-  const mid=i=>left+band*(i+.5);
-  let out=said?'<line class="zero" x1="0" x2="'+CHART_W+'" y1="'+_fix(y(0))+'" y2="'+_fix(y(0))+'"/>':_frame(ticks,y,left);
-  names.forEach((_,i)=>{
-    sets.forEach((s,k)=>{
-      const v=s.n[i], x=mid(i)+(k-sets.length/2)*w+1, wide=Math.max(1,w-2), a=y(0), b=isFinite(v)?y(v):a, up=b<=a?1:-1, r=Math.min(4,wide/2,Math.abs(a-b));
-      if(a!==b) out+='<path fill="'+esc(s.color)+'" d="M'+_fix(x)+' '+_fix(a)+'V'+_fix(b+up*r)+'Q'+_fix(x)+' '+_fix(b)+' '+_fix(x+r)+' '+_fix(b)+'H'+_fix(x+wide-r)+'Q'+_fix(x+wide)+' '+_fix(b)+' '+_fix(x+wide)+' '+_fix(b+up*r)+'V'+_fix(a)+'Z"/>';
-      if(said) out+=_text(x+wide/2,v<0?b+12:b-5,s.text[i]||'\u2013','middle','v');
-    });
-    out+='<rect class="spot" x="'+_fix(mid(i)-band/2)+'" y="0" width="'+_fix(band)+'" height="'+_fix(end)+'"><title>'+esc(_told(d,i))+'</title></rect>';
-  });
-  return _legend(d,p.title)+_svg(end+20,out+_under(names,mid,band,end+15))+_asTable(d);
+// Side by side, for what has an order. The number stands on its column while there is room for all of
+// them, and an axis says it when there isn't.
+function drawColumns(d,w){
+  const {names,sets}=d, many=names.length, all=sets.flatMap(s=>s.n).filter(isFinite), lo=Math.min(0,...all), hi=Math.max(0,...all);
+  const said=sets.length===1&&_widest(sets[0].text,500)+8<=w/many, ticks=said?[lo,hi>lo?hi:1]:_ticks(lo,hi,all.every(Number.isInteger)), told=said?[]:_tickText(ticks).map(d.dress);
+  const left=said?0:_widest(told)+10, from=ticks[0], to=ticks[ticks.length-1], high=all.some(Boolean)?160:24, top=said?_px+8:8, y=v=>top+(to-v)/(to-from)*high, end=top+high+(said&&from<0?_px+6:0);
+  const band=(w-left)/many, thick=Math.max(1,Math.min(sets.length>1?28*sets.length:44,band*(sets.length>1?.76:.62))), one=Math.max(1,(thick-(sets.length-1)*2)/sets.length), xs=names.map((_,i)=>left+band*(i+.5));
+  let out=said?'<line class="zero" x1="0" x2="'+w+'" y1="'+_fix(y(0))+'" y2="'+_fix(y(0))+'"/>':_grid(ticks,told,y,left,w);
+  sets.forEach((s,k)=>s.n.forEach((v,i)=>{
+    const x=xs[i]-thick/2+k*(one+2), a=y(0), b=isFinite(v)?y(v):a, up=b<=a?1:-1, r=Math.min(3,one/2,Math.abs(a-b));
+    if(a!==b) out+='<path class="'+s.cls+'" style="'+s.css+'" d="M'+_fix(x)+' '+_fix(a)+'V'+_fix(b+up*r)+'Q'+_fix(x)+' '+_fix(b)+' '+_fix(x+r)+' '+_fix(b)+'H'+_fix(x+one-r)+'Q'+_fix(x+one)+' '+_fix(b)+' '+_fix(x+one)+' '+_fix(b+up*r)+'V'+_fix(a)+'Z"/>';
+    if(said) out+=_text(xs[i],v<0?b+_px+3:b-6,s.text[i]||'\u2013','middle','v');
+  }));
+  return {html:(sets.length>1?_legend(d):'')+_svg(w,end+_px+11,out+_under(names,xs,w,end+_px+7)),read:said?null:{d,xs,high:top+high,band,y}};
 }
-function _lyingBars(d,lo,hi){
-  const at=v=>(v-lo)/((hi-lo)||1)*100;
-  return '<div class="pn-bars" aria-hidden="true">'+d.names.map((name,i)=>d.sets.map((s,k)=>{
-    const v=s.n[i], bar=isFinite(v)?'<i style="left:'+_fix(Math.min(at(0),at(v)))+'%;width:'+_fix(Math.abs(at(v)-at(0)))+'%;background:'+esc(s.color)+'"></i>':'';
-    return '<span class="name'+(k?'':' first')+'" title="'+esc(name)+'">'+(k?'':esc(name))+'</span><span class="track'+(k?'':' first')+'">'+bar+'</span><span class="v'+(k?'':' first')+'">'+esc(s.text[i]||'\u2013')+'</span>';
-  }).join('')).join('')+'</div>';
+// A name, its bar, and the number at the end of the bar.
+function drawRows(d,w,share){
+  const {names,sets}=d, all=sets.flatMap(s=>s.n).filter(isFinite), lo=Math.min(0,...all), hi=Math.max(0,...all), many=sets.length, thick=many>1?12:16;
+  const named=Math.ceil(_widest(names))+1, above=named>w*.36, room=under=>8+_widest(sets.flatMap(s=>s.text.filter((_,i)=>s.n[i]<0===under)).map(t=>t||'\u2013'),500)+(share?_wide('  100%'):0);
+  const left=lo<0?room(true):0, wide=Math.max(24,w-(above?0:named+16)-left-room(false)), at=v=>left+(v-lo)/((hi-lo)||1)*wide, zero=at(0);
+  return {html:(many>1?_legend(d):'')+'<div class="pn-rows'+(many>1?' many':'')+'" aria-hidden="true">'+names.map((name,i)=>
+    '<div'+(above?'':' style="grid-template-columns:'+named+'px 1fr"')+'><span>'+esc(name)+'</span><div class="lane" style="height:'+(many*(thick+2)-2)+'px">'+(lo<0?'<i class="zero" style="left:'+_fix(zero)+'px"></i>':'')+sets.map((s,k)=>{
+      const v=s.n[i], size=v?Math.max(2,Math.abs(at(v)-zero)):0, row='top:'+k*(thick+2)+'px;height:'+thick+'px;line-height:'+thick+'px;';
+      return (size>0?'<i class="'+s.cls+(v<0?' back':'')+'" style="'+s.css+row+'left:'+_fix(v<0?zero-size:zero)+'px;width:'+_fix(size)+'px"></i>':'')
+        +'<b style="'+row+(v<0?'right:calc(100% - '+_fix(zero-size-8)+'px)':'left:'+_fix(zero+(size>0?size+8:lo<0?8:0))+'px')+'">'+esc(s.text[i]||'\u2013')+(share&&share[i]?' <small>'+share[i]+'</small>':'')+'</b>';
+    }).join('')+'</div></div>').join('')+'</div>'};
 }
-function lineChart(p,{d=chartData(p),high=130,quiet=false}={}){
-  const {names,sets}=d, all=sets.flatMap(s=>s.n).filter(isFinite), many=names.length;
-  let lo=Math.min(...all), hi=Math.max(...all);
-  // From zero, unless that makes one flat line of all of it: a weight between 79.5 and 80.2.
-  if(lo>0&&(hi===lo||hi-lo>hi*.25)) lo=0; if(hi<0&&(hi===lo||hi-lo>-lo*.25)) hi=0;
-  const ticks=_ticks(lo,hi), left=Math.max(..._tickText(ticks).map(t=>_wide(t)))+8, from=ticks[0], to=ticks[ticks.length-1];
-  const top=18, right=CHART_W-8, wide=right-left-6, y=v=>top+(to-v)/(to-from)*high, x=i=>left+6+(many>1?i/(many-1)*wide:wide/2), room=wide/Math.max(1,many-1);
-  const one=sets.length===1, said=one&&many<=8&&sets[0].text.every(t=>_wide(t)<=room-4);
-  let out=_frame(ticks,y,left);
+// A line ends at its number, or at its name when there are several, so that nobody has to match greys.
+// Its axis fits the numbers: from zero, 84.2 kg to 80.8 kg was a flat line.
+function drawLines(d,w,high=160,quiet=false){
+  const {names,sets}=d, many=names.length, all=sets.flatMap(s=>s.n).filter(isFinite); let lo=Math.min(...all), hi=Math.max(...all);
+  if(lo>=0&&lo<=(hi-lo)*.5) lo=0; else if(hi<=0&&-hi<=(hi-lo)*.5) hi=0;
+  if(lo===hi){ const more=Math.abs(lo)*.05||1; lo=lo?lo-more:lo; hi+=more; }
+  const ticks=_ticks(lo,hi,all.every(Number.isInteger)), told=_tickText(ticks).map(d.dress), from=ticks[0], to=ticks[ticks.length-1], top=8, y=v=>top+(to-v)/(to-from)*high, left=_widest(told)+10;
+  const ends=sets.map(s=>{ const i=s.n.map(isFinite).lastIndexOf(true); return {want:y(s.n[i]),at:y(s.n[i]),text:sets.length>1?s.name:s.text[i]}; }).sort((a,b)=>a.at-b.at);
+  ends.forEach((e,i)=>{ if(i) e.at=Math.max(e.at,ends[i-1].at+_px+3); });
+  let right=quiet?4:_widest(ends.map(e=>e.text),500)+10;
+  // Names that would take the room from the lines, or stand away from their own, go above instead.
+  const apart=sets.length>1&&(quiet||right>w*.3||ends.some(e=>e.at-e.want>_px*.7)); if(apart) right=4;
+  const xs=names.map((_,i)=>many>1?left+i/(many-1)*(w-left-right):(left+w-right)/2); let out=_grid(ticks,told,y,left,w-right);
   sets.forEach(s=>{
-    // A day without a number is a gap. It was a fall to zero.
-    const runs=[[]]; s.n.forEach((v,i)=>isFinite(v)?runs[runs.length-1].push(i):runs[runs.length-1].length&&runs.push([]));
-    runs.forEach(run=>{
-      if(run.length>1){
-        const line=run.map(i=>_fix(x(i))+' '+_fix(y(s.n[i]))).join('L');
-        if(one&&from===0) out+='<path d="M'+_fix(x(run[0]))+' '+_fix(y(0))+'L'+line+'L'+_fix(x(run[run.length-1]))+' '+_fix(y(0))+'Z" fill="'+esc(s.color)+'" opacity=".1"/>';
-        out+='<path d="M'+line+'" fill="none" stroke="'+esc(s.color)+'" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
-      }
-      if(many<=24||run.length===1) run.forEach(i=>{ out+='<circle cx="'+_fix(x(i))+'" cy="'+_fix(y(s.n[i]))+'" r="4" fill="'+esc(s.color)+'"/>'; });
+    let path=''; s.n.forEach((v,i)=>{
+      if(!isFinite(v)) return;   // a day without a number is a gap, and was a fall to zero
+      const on=i>0&&isFinite(s.n[i-1]); path+=(on?'L':'M')+_fix(xs[i])+' '+_fix(y(v));
+      if(!on&&!isFinite(s.n[i+1])) out+='<circle class="'+s.cls+'" style="'+s.css+'" cx="'+_fix(xs[i])+'" cy="'+_fix(y(v))+'" r="2.5"/>';
     });
-    const last=s.n.map(isFinite).lastIndexOf(true);
-    if(!quiet) s.n.forEach((v,i)=>{
-      if(!isFinite(v)||!(said||(one&&i===last))) return;
-      // On the side of the point where the line isn't, as long as that is above the names.
-      const beside=[s.n[i-1],s.n[i+1]].filter(isFinite), half=_wide(s.text[i])/2, under=beside.length&&v<beside.reduce((a,b)=>a+b)/beside.length&&y(v)+18<top+high;
-      out+=_text(Math.max(left+half,Math.min(CHART_W-half,x(i))),under||y(v)<18?y(v)+17:y(v)-8,s.text[i],'middle','v on');
-    });
+    out+='<path class="line '+s.cls+'" style="'+s.css+'" d="'+path+'"/>';
   });
-  names.forEach((_,i)=>{ out+='<rect class="spot" x="'+_fix(x(i)-room/2)+'" y="0" width="'+_fix(many>1?room:wide)+'" height="'+(top+high)+'"><title>'+esc(_told(d,i))+'</title></rect>'; });
-  const named=names.some(Boolean);
-  return _legend(d,p.title)+_svg(top+high+(named?20:4),out+(named?_under(names,x,room,top+high+17):''))+(named?_asTable(d):'');
+  if(!apart&&!quiet) ends.forEach(e=>{ out+=_text(w-right+8,e.at+_px*.35,e.text,'start','v'); });
+  const named=names.some(Boolean), base=top+high;
+  return {html:(apart?_legend(d):'')+_svg(w,base+(named?_px+11:4),out+(named?_under(names,xs,w,base+_px+7):'')),read:{d,xs,high:base,y}};
 }
-function pieChart(p){
-  const d=chartData(p), s=d.sets[0], total=s.n.reduce((sum,v)=>sum+(v>0?v:0),0);
-  if(!total||s.n.some(v=>v<0)) return barChart(p); // none of it is a part of a whole
-  const inPercent=s.text.every(t=>!t||/%$/.test(t)), whole=Math.abs(total-100)<=1&&s.text.every(t=>/^[\d.]*$/.test(t));
-  const color=i=>i<8?'var(--series-'+(i+1)+')':'var(--text-dim)', gap=s.n.filter(v=>v>0).length>1?.8:0;
-  let at=0, rings='', rows='';
-  s.n.forEach((v,i)=>{
-    const part=v>0?v/total*100:0, share=part<1&&part>0?'<1%':Math.round(part)+'%', text=s.text[i]||'\u2013', named=!isFinite(v)||inPercent?text:whole?text+'%':text+' \u00b7 '+share;
-    if(part) rings+='<circle cx="60" cy="60" r="46" pathLength="100" stroke="'+color(i)+'" stroke-dasharray="'+_fix(Math.max(.4,part-gap))+' 100" stroke-dashoffset="'+_fix(-at)+'"><title>'+esc(d.names[i]+': '+named)+'</title></circle>';
-    at+=part;
-    rows+='<i style="background:'+color(i)+'"></i><span class="name">'+esc(d.names[i])+'</span><span class="v">'+esc(named)+'</span>';
-  });
-  return '<div class="pn-pie" aria-hidden="true"><svg viewBox="0 0 120 120"><g transform="rotate(-90 60 60)">'+rings+'</g></svg><div class="pn-parts">'+rows+'</div></div>'+_asTable(d);
+const _shades=(n,line)=>line?[1,n===2?3:2,3,4,5,6,7,8].map(i=>'l'+i):n===2?['s1','s3']:['s1','s2','s3','s4'];
+function chartCard(p,kind){
+  const d=chartData(p), s=d.sets[0], line=kind==='line', shades=_shades(d.sets.length,line), about={title:d.title,unit:d.unit};
+  d.sets.forEach((s,i)=>{ s.cls=shades[i]; });
+  // More of them than there are greys to tell apart: the numbers themselves.
+  if(d.sets.length>shades.length) return {...about,html:tableOf(['',...d.sets.map(s=>s.name)],d.long.map((name,i)=>[name,...d.sets.map(s=>s.text[i])]))};
+  const known=s.n.filter(isFinite), total=known.reduce((sum,v)=>sum+v,0), whole=kind==='pie'&&d.sets.length===1&&total>0&&known.every(v=>v>=0);
+  // 40, 35 and 25 are per cent already, and say their share themselves.
+  const inPercent=whole&&s.text.every(t=>!t||/%$/.test(t)||(Math.abs(total-100)<=1&&/^[\d.]*$/.test(t))), share=whole&&!inPercent&&s.n.map(v=>v>0&&v/total<.01?'<1%':isFinite(v)?Math.round(v/total*100)+'%':'');
+  if(inPercent) s.text=s.text.map(t=>/\d$/.test(t)?t+'%':t);
+  if(whole&&s.n.length<=4) return {...about,html:ringOf(d,total,share)};
+  const upright=!whole&&!line&&inOrder(d.long);
+  _plots.push(w=>line?drawLines(d,w):upright?drawColumns(d,w):drawRows(d,w,share));
+  return {...about,html:'<div class="pn-plot'+(line||upright?'':' rows')+'"></div>'+_asTable(d)};
+}
+// Parts of a whole, with their names beside the ring.
+function ringOf(d,total,share){
+  const s=d.sets[0], shades=_shades(d.long.length), gap=s.n.filter(v=>v>0).length>1?.7:0; let at=0, ring='';
+  s.n.forEach((v,i)=>{ const part=v>0?v/total*100:0; if(part) ring+='<circle class="'+shades[i]+'" cx="60" cy="60" r="50" pathLength="100" stroke-dasharray="'+Math.max(.4,part-gap).toFixed(2)+' 100" stroke-dashoffset="'+(-at-gap/2).toFixed(2)+'"/>'; at+=part; });
+  return '<div class="pn-ring"><svg viewBox="0 0 120 120" aria-hidden="true"><g transform="rotate(-90 60 60)">'+ring+'</g></svg><div class="pn-parts">'+d.long.map((name,i)=>
+    '<div data-r><i class="'+shades[i]+'"></i><span>'+esc(name)+'</span><b>'+esc(s.text[i]||'\u2013')+'</b><small>'+(share?share[i]:'')+'</small></div>').join('')+'</div></div>';
 }
 
 // --- Everything that is no chart ---
@@ -1326,11 +1472,12 @@ function tableData(p){
   const wide=Math.max(head.length,...rows.map(r=>r.length));
   return {head,rows:rows.map(r=>Array.from({length:wide},(_,i)=>shownValue(r[i])))};
 }
-function tableCard(p){
-  const {head,rows}=tableData(p), wide=rows[0]?rows[0].length:head.length;
-  const right=Array.from({length:wide},(_,i)=>rows.length>0&&rows.every(r=>!r[i]||(_known(r[i])&&/^\D{0,3}\d/.test(r[i])))&&rows.some(r=>r[i])), cls=i=>right[i]?' class="n"':'';
-  return '<div class="pn-scroll"><table class="pn-table">'+(head.length?'<thead><tr>'+Array.from({length:wide},(_,i)=>'<th'+cls(i)+'>'+_words(head[i])+'</th>').join('')+'</tr></thead>':'')+
-    '<tbody>'+rows.map(r=>'<tr>'+r.map((c,i)=>'<td'+cls(i)+'>'+_words(c)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+function tableOf(head,rows){
+  const wide=Array.from({length:rows[0]?rows[0].length:head.length},(_,i)=>i), right=wide.map(i=>rows.length>0&&rows.every(r=>!r[i]||(_known(r[i])&&/^\D{0,3}\d/.test(r[i])))&&rows.some(r=>r[i]));
+  // A column of sentences keeps room for a few words in a line, and the table is scrolled sideways.
+  const cls=i=>right[i]?' class="n"':rows.some(r=>String(r[i]).length>18)?' class="long"':'';
+  return '<div class="pn-scroll"><table class="pn-table">'+(head.length?'<thead><tr>'+wide.map(i=>'<th'+cls(i)+'>'+_words(head[i])+'</th>').join('')+'</tr></thead>':'')+
+    '<tbody>'+rows.map(r=>'<tr>'+r.map((c,i)=>'<td'+cls(i)+'>'+_words(_amounts(c))+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
 }
 // How far something is: "75%", 0.75, 3 of 4, or done.
 function _progress(it){
@@ -1347,38 +1494,44 @@ function progressCard(p){
   const items=_entries(p,'items','bars','goals','steps','data');
   if(!items.length&&_pick(p,'pct','percent','percentage','progress','value','current')===undefined) return '';
   return (items.length?items:[p]).map(it=>{ const s=_progress(it), label=it===p?'':asText(_pick(it,'label','name','title','task'));
-    return '<div class="pn-progress"><div data-r><span>'+esc(label)+'</span><span>'+esc(s.text)+'</span></div><div class="track"><i style="width:'+_fix(Math.max(0,Math.min(100,s.n)))+'%"></i></div></div>'; }).join('');
+    return '<div class="pn-progress"><div data-r><span>'+esc(label)+'</span><b>'+esc(s.text)+'</b></div><div class="track"><i style="width:'+_fix(Math.max(0,Math.min(100,s.n)))+'%"></i></div></div>'; }).join('');
+}
+// A few short numbers stand side by side, more of them or longer ones below each other.
+function statsCard(p){
+  const given=_entries(p,'items','stats','rows','data','entries','values'), all=(given.length?given:_entries({own:Object.fromEntries(Object.entries(p).filter(([k,v])=>!/^(?:panel|type|title)$/.test(k)&&v!==null&&typeof v!=='object'))},'own'))
+    .map(it=>[asText(_pick(it,'label','name','title','key')),shownValue(_pick(it,'value','number','count','amount'))+(it.unit?' '+asText(it.unit):'')]);
+  if(!all.length) return '';
+  return '<div class="'+(all.length<=8&&all.every(([name,v])=>v&&v.length<=12&&name.length<=32)?'pn-tiles':'pn-stats')+'">'+all.map(([name,v])=>'<div data-r><span>'+_words(name)+'</span><b>'+_words(_amounts(v))+'</b></div>').join('')+'</div>';
 }
 function metricCard(p){
-  const value=_pick(p,'value','number','current','score','amount'), trend=safeWord(_pick(p,'trend','direction')), most=_pick(p,'max','goal','target');
+  const value=_pick(p,'value','number','current','score','amount'), trend=safeWord(_pick(p,'trend','direction')), most=_pick(p,'max','goal','target'), unit=asText(p.unit);
   if(value===undefined) return '';
-  const way=/^(?:up|ris|incr|grow|higher|positive)/.test(trend)?'up':/^(?:down|fall|decr|drop|lower|negative)/.test(trend)?'down':/^(?:flat|stable|steady|same|unchanged|neutral)/.test(trend)?'flat':'';
-  const about=[most!==undefined?'of '+shownValue(most):'',_pick(p,'sub','subtitle','label','description','note')].filter(Boolean).join(' \u00b7 ');
-  return '<div class="pn-metric" data-r><div class="big">'+esc(shownValue(value))+(p.unit?'<span class="unit">'+esc(p.unit)+'</span>':'')+'</div>'+
-    (way?'<div class="trend '+way+'">'+{up:'\u25b2 Rising',down:'\u25bc Falling',flat:'\u25a0 Steady'}[way]+'</div>':'')+(about?'<div class="sub">'+_words(about)+'</div>':'')+'</div>';
+  const way=/^(?:up|ris|incr|grow|higher|positive)/.test(trend)?'Rising':/^(?:down|fall|decr|drop|lower|negative)/.test(trend)?'Falling':/^(?:flat|stable|steady|same|unchanged|neutral)/.test(trend)?'Steady':'';
+  const about=[most!==undefined?'of '+shownValue(most):'',way,_pick(p,'sub','subtitle','label','description','note')].filter(Boolean).join(' \u00b7 ');
+  return '<div data-r><div class="pn-big">'+esc(shownValue(value))+(unit?'<small>'+(/^[%\u00b0]/.test(unit)?'':' ')+esc(unit)+'</small>':'')+'</div>'+(about?'<div class="pn-sub">'+_words(about)+'</div>':'')+'</div>';
 }
+const _webLink=(url,title,about)=>{ const to=safeUrl(asText(url)); title=asText(title);
+  return '<div class="pn-link" data-r>'+(to==='#'?'<b>'+esc(title)+'</b>':'<a href="'+esc(to)+'" target="_blank" rel="noopener noreferrer">'+esc(title||to)+'</a>'+(title?'<div class="url">'+esc(to.replace(/^https?:\/\/(?:www\.)?/,'').replace(/\/$/,''))+'</div>':''))+(about?'<div class="pn-sub">'+_words(about)+'</div>':'')+'</div>'; };
 function webCard(p){
-  return _list(_pick(p,'results','items','links','pages')).map(r=>{
-    const url=safeUrl(asText(_isMap(r)?_pick(r,'url','link','href'):r)), title=asText(_isMap(r)?_pick(r,'title','name','label'):'')||url, about=_pick(r,'snippet','description','summary','text');
-    return '<div class="pn-web" data-r>'+(url==='#'?'<b>'+esc(title)+'</b>':'<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">'+esc(title)+'</a>'+(title===url?'':'<div class="url">'+esc(url)+'</div>'))+(about?'<div class="snip">'+_words(about)+'</div>':'')+'</div>';
-  }).join('');
+  return _list(_pick(p,'results','items','links','pages')).map(r=>_isMap(r)?_webLink(_pick(r,'url','link','href'),_pick(r,'title','name','label'),_pick(r,'snippet','description','summary','text')):_webLink(r)).join('');
 }
+// Colour only where something needs care.
 function alertCard(p){
-  const said=safeWord(_pick(p,'level','severity','status','variant')), level=/^(?:err|crit|dang|fail|sev|high)/.test(said)?'critical':/^warn/.test(said)?'warn':/^(?:ok|succ|good|done)/.test(said)?'ok':'info';
-  const text=_pick(p,'text','message','body','description','content');
-  const head=p.heading&&p.heading!==p.title?'<b>'+_words(p.heading)+'</b><br>':'';
-  return text===undefined&&!p.title?'':'<div class="pn-alert '+level+'" data-r>'+head+_words(text??p.title)+'</div>';
+  const care=/^(?:err|crit|dang|fail|sev|high|warn)/.test(safeWord(_pick(p,'level','severity','status','variant'))), text=_pick(p,'text','message','body','description','content');
+  if(text===undefined&&!p.title) return '';
+  const head=asText(p.title)||asText(p.heading);
+  return {title:'',html:'<div class="pn-alert'+(care?' care':'')+'" data-r><svg class="ico" aria-hidden="true"><use href="#i-'+(care?'warning':'info')+'"/></svg><div>'+(head?'<b>'+_words(head)+'</b>':'')+(text===undefined||asText(text)===head?'':'<p>'+_words(text)+'</p>')+'</div></div>'};
 }
 // It was a drawing of a grid with a cross in the middle, wherever the place was.
 function mapCard(p){
-  const places=_list(_pick(p,'markers','places','points','locations','items'));
-  return (places.length?places:[p]).map(m=>{
+  const places=_list(_pick(p,'markers','places','points','locations','items')), all=(places.length?places:[p]).map(m=>{
     const lat=asNumber(_pick(m,'lat','latitude'),NaN), lon=asNumber(_pick(m,'lon','lng','long','longitude'),NaN), here=Math.abs(lat)<=90&&Math.abs(lon)<=180;
     const name=asText(_isMap(m)?_pick(m,'label','name','address','place','location','title'):m), at=here?lat+', '+lon:'';
-    if(!name&&!at) return '';
+    if(!name&&!at) return {name,html:''};
     const url='https://www.openstreetmap.org/'+(here?'?mlat='+lat+'&mlon='+lon+'#map=14/'+lat+'/'+lon:'search?query='+encodeURIComponent(name));
-    return '<div class="pn-place" data-r><div><b>'+esc(name||at)+'</b>'+(name&&at?'<span>'+esc(at)+'</span>':'')+'</div><a class="btn-ghost" href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">Open the map<svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg></a></div>';
-  }).join('');
+    return {name,html:'<div class="pn-place" data-r><div><b>'+esc(name||at)+'</b>'+(name&&at?'<span>'+esc(at)+'</span>':'')+'</div><a class="btn-ghost" href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">Open the map<svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg></a></div>'};
+  }), html=all.map(m=>m.html).join('');
+  return html&&{title:all.length===1&&all[0].name===asText(p.title)?'':asText(p.title),html};
 }
 const _WEEK=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
 // "2026-12-26" -> its day in this computer's calendar. As a time it would be the evening before in America.
@@ -1403,6 +1556,7 @@ const _SKY=(()=>{
   ];
 })();
 function _sky(s){ s=asText(s).toLowerCase(); const drawn=_SKY.find(([word])=>word.test(s)); return drawn?'<svg viewBox="0 0 24 24" aria-hidden="true">'+drawn[1]+'</svg>':''; }
+const _facts=list=>list.length?'<dl class="pn-facts">'+list.map(([k,v])=>'<div data-r><dt>'+k+'</dt><dd>'+esc(v)+'</dd></div>').join('')+'</dl>':'';
 function weatherCard(p){
   const now={...p,...(_isMap(p.current)?p.current:_isMap(p.now)?p.now:{})}, measured=['temp','temperature','temp_c','temp_f'].find(k=>_pick(now,k)!==undefined), temp=now[measured], sky=asText(_pick(now,'condition','conditions','description','summary','icon'));
   const days=_list(_pick(p,'forecast','daily','days')).filter(_isMap).map(d=>({day:_shortDay(_pick(d,'day','date','name')),sky:asText(_pick(d,'condition','conditions','description','icon')),
@@ -1413,14 +1567,14 @@ function weatherCard(p){
   const plain=(v,u)=>asText(v)+(typeof v==='number'&&u?' '+asText(u):'');
   const about=[['Feels like',_degrees(_pick(now,'feels','feels_like','feelslike'))],['Humidity',_pick(now,'humidity')===undefined?'':percent(now.humidity)],['Wind',_pick(now,'wind','wind_speed')===undefined?'':plain(_pick(now,'wind','wind_speed'),now.wind_unit)],
     ['Rain',_pick(now,'precip','precipitation','rain')===undefined?'':percent(_pick(now,'precip','precipitation','rain'))],['UV index',asText(_pick(now,'uv','uv_index'))],['Pressure',plain(_pick(now,'pressure'),now.pressure_unit)],['Visibility',plain(_pick(now,'visibility'),now.visibility_unit)],['Sunrise',asText(_pick(p,'sunrise'))],['Sunset',asText(_pick(p,'sunset'))]].filter(([,v])=>v);
-  const his=days.map(d=>d.hi).filter(isFinite), los=days.map(d=>d.lo).filter(isFinite), all=[...his,...los], least=Math.min(...all), most=Math.max(...all), at=v=>(v-least)/((most-least)||1)*100;
-  const hours=_list(_pick(p,'hourly','hours')).filter(h=>_known(_pick(h,'t','temp','temperature')));
-  const hourly=hours.length>1?lineChart({},{high:80,d:{names:hours.map(h=>_clock(_pick(h,'h','hour','time')).text),sets:[{name:'',color:'var(--series-1)',n:hours.map(h=>asNumber(_pick(h,'t','temp','temperature'))),text:hours.map(h=>_degrees(_pick(h,'t','temp','temperature')))}]}}):'';
-  return '<div class="pn-weather"><div class="now"><div data-r><b>'+esc(asText(_pick(p,'location','city','place')||p.title))+'</b>'+(p.updated?'<span>Updated '+esc(p.updated)+'</span>':'')+
-      (temp===undefined?'':'<div class="temp">'+esc(_degrees(temp)||asText(temp))+(unit&&_degrees(temp)?esc(unit.toUpperCase()):'')+'</div>')+(sky?'<span>'+esc(sky)+'</span>':'')+'</div><div class="sky" aria-hidden="true">'+_sky(sky)+'</div></div>'+
-    (about.length?'<dl class="pn-facts">'+about.map(([k,v])=>'<div data-r><dt>'+k+'</dt><dd>'+esc(v)+'</dd></div>').join('')+'</dl>':'')+hourly+
-    (days.length?'<div class="days">'+days.map(d=>'<div class="row" data-r><span class="day">'+esc(d.day)+'</span><span class="sky" title="'+esc(d.sky)+'">'+_sky(d.sky)+'<span class="sr-only">'+esc(d.sky)+'</span></span><span class="rain">'+(d.rain===undefined?'':esc(percent(d.rain)))+'</span><span class="lo">'+(isFinite(d.lo)?Math.round(d.lo)+'\u00b0':'')+'</span><span class="track">'+
-      (isFinite(d.lo)&&isFinite(d.hi)?'<i style="left:'+_fix(at(d.lo))+'%;width:'+_fix(Math.max(3,at(d.hi)-at(d.lo)))+'%"></i>':'')+'</span><span class="hi">'+(isFinite(d.hi)?Math.round(d.hi)+'\u00b0':'')+'</span></div>').join('')+'</div>':'')+'</div>';
+  const all=days.flatMap(d=>[d.hi,d.lo]).filter(isFinite), least=Math.min(...all), most=Math.max(...all), at=v=>(v-least)/((most-least)||1)*100;
+  const hours=_list(_pick(p,'hourly','hours')).filter(h=>_known(_pick(h,'t','temp','temperature'))), warm=hours.map(h=>_pick(h,'t','temp','temperature')), names=hours.map(h=>_clock(_pick(h,'h','hour','time')).text);
+  if(hours.length>1) _plots.push(w=>drawLines({names,long:names,unit:'',dress:t=>t+'\u00b0',sets:[{name:'',cls:'l1',css:'',n:warm.map(v=>asNumber(v)),text:warm.map(_degrees)}]},w,72,true));
+  return {title:asText(_pick(p,'location','city','place'))||asText(p.title),aside:p.updated?' \u00b7 '+asText(p.updated):'',html:
+    (temp===undefined&&!sky?'':'<div class="pn-now"><div data-r>'+(temp===undefined?'':'<div class="pn-big">'+esc(_degrees(temp)||asText(temp))+(unit&&_degrees(temp)?esc(unit.toUpperCase()):'')+'</div>')+(sky?'<div class="pn-sub">'+esc(sky)+'</div>':'')+'</div>'+_sky(sky)+'</div>')+
+    _facts(about)+(hours.length>1?'<div class="pn-plot"></div>':'')+
+    (days.length?'<div class="pn-days'+(days.some(d=>d.rain!==undefined)?' wet':'')+'">'+days.map(d=>'<div data-r><span>'+esc(d.day)+'</span><span class="sky">'+_sky(d.sky)+'<span>'+esc(d.sky)+'</span></span>'+(d.rain===undefined?'':'<span class="rain">'+esc(percent(d.rain))+'</span>')+'<span class="lo">'+(isFinite(d.lo)?Math.round(d.lo)+'\u00b0':'')+'</span><span class="track">'+
+      (isFinite(d.lo)&&isFinite(d.hi)?'<i style="left:'+_fix(at(d.lo))+'%;width:'+_fix(Math.max(4,at(d.hi)-at(d.lo)))+'%"></i>':'')+'</span><span class="hi">'+(isFinite(d.hi)?Math.round(d.hi)+'\u00b0':'')+'</span></div>').join('')+'</div>':'')};
 }
 // A price and what it did, in the words it was given in. A coin can cost 0.0000231.
 const _price=v=>typeof v==='number'?(Math.abs(v)>=1?v.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}):v.toLocaleString('en-US',{maximumSignificantDigits:4})):asText(v);
@@ -1432,33 +1586,31 @@ function _change(it){
   return text?'<span class="chg '+(way>0?'ok':way<0?'hot':'')+'">'+(way>0?'\u25b2 ':way<0?'\u25bc ':'')+esc(text)+'</span>':'';
 }
 function marketCard(p,crypto){
-  const list=_list(_pick(p,'items','stocks','coins','watchlist','data')).filter(_isMap), own=_pick(p,'symbol','price','name')!==undefined, it=own?p:list[0]; if(!it) return '';
-  const rest=(own?list:list.slice(1)).filter(x=>!x.symbol||x.symbol!==it.symbol), sym=asText(_pick(it,'symbol','ticker')).toUpperCase(), chart=_isMap(p.chart)?p.chart:{values:p.chart||p.ohlc||p.history||p.prices};
-  const values=_list(_pick(chart,'values','prices','data','points')), state=_isMap(p.market_state)?p.market_state.label:p.market_state, big=v=>typeof v==='number'?_short(v):asText(v), money=it.currency||p.currency;
+  const list=_list(_pick(p,'items','stocks','coins','watchlist','data')).filter(_isMap), own=_pick(p,'symbol','price','name')!==undefined;
+  const chart=_isMap(p.chart)?p.chart:{values:p.chart||p.ohlc||p.history||p.prices}, values=_list(_pick(chart,'values','prices','data','points')).map(v=>asNumber(_isMap(v)?_pick(v,'close','c','y','value','price'):v,NaN)), names=_list(chart.labels).map(asText);
+  const it=own?p:list.length===1?list[0]:null, rest=own?list.filter(x=>!x.symbol||x.symbol!==p.symbol):it?[]:list; if(!it&&!rest.length) return '';
+  const sym=x=>asText(_pick(x,'symbol','ticker')).toUpperCase(), big=v=>typeof v==='number'?_short(v):asText(v), money=x=>{ const c=asText(x.currency||p.currency), s=_SIGNS[c.toLowerCase()]||c, t=_price(x.price??''); return typeof x.price!=='number'||!c?t:/^[$\u00a3\u00a5\u20ba\u20b9]$/.test(s)?s+t:t+' '+s; };
   const facts=[['Open',_price(p.open??'')],['High',_price(p.high??'')],['Low',_price(p.low??'')],[crypto?'Volume, 24 h':'Volume',big(p.volume??'')],['Market cap',big(p.market_cap??'')],['P/E',asText(p.pe)],['Dominance',p.dominance===undefined?'':asText(p.dominance).replace(/\s*%?$/,'%')],
     ['52 weeks',p.low_52w!==undefined&&p.high_52w!==undefined?_price(p.low_52w)+' \u2013 '+_price(p.high_52w):'']].filter(([,v])=>v);
-  let drawn='';
-  if(values.filter(_known).length>1){
-    const n=values.map(v=>asNumber(_isMap(v)?_pick(v,'close','c','y','value','price'):v,NaN)), known=n.filter(isFinite), names=_list(chart.labels).map(asText);
-    drawn='<div class="chart">'+(chart.timeframe?'<span>'+esc(chart.timeframe)+'</span>':'')+lineChart({},{high:110,quiet:true,d:{names:n.map((_,i)=>names[i]||''),sets:[{name:'',color:known[known.length-1]<known[0]?'var(--hot)':'var(--ok)',n,text:n.map(v=>isFinite(v)?_price(v):'')}]}})+'</div>';
-  }
-  return '<div class="pn-market"><div class="head" data-r><div><b>'+esc(sym||it.name||'')+'</b>'+(sym&&it.name?'<span>'+esc(it.name)+'</span>':'')+'<span>'+esc([p.exchange,state].filter(Boolean).map(asText).join(' \u00b7 '))+'</span></div><div class="price"><b>'+esc(_price(it.price??''))+(money&&typeof it.price==='number'?' <small>'+esc(money)+'</small>':'')+'</b>'+_change(it)+'</div></div>'+drawn+
-    (facts.length?'<dl class="pn-facts">'+facts.map(([k,v])=>'<div data-r><dt>'+k+'</dt><dd>'+esc(v)+'</dd></div>').join('')+'</dl>':'')+
-    (rest.length?'<div class="others">'+rest.map(x=>'<div class="row" data-r><div><b>'+esc(asText(_pick(x,'symbol','ticker','name')).toUpperCase())+'</b><span>'+esc(x.symbol?x.name||'':'')+'</span></div><span class="v">'+esc(_price(x.price??''))+'</span>'+(_change(x)||'<span></span>')+'</div>').join('')+'</div>':'')+
-    _list(p.news).filter(_isMap).map(n=>'<div class="pn-web" data-r>'+(safeUrl(asText(n.url))==='#'?'<b>'+esc(n.title||'')+'</b>':'<a href="'+esc(safeUrl(asText(n.url)))+'" target="_blank" rel="noopener noreferrer">'+esc(n.title||n.url)+'</a>')+'<div class="snip">'+esc([n.source,n.time].filter(Boolean).map(asText).join(' \u00b7 '))+'</div></div>').join('')+'</div>';
+  const drawn=values.filter(isFinite).length>1; if(drawn) _plots.push(w=>drawLines({names:values.map((_,i)=>_shortDates(names)[i]||''),unit:'',dress:t=>t,sets:[{name:'',cls:'l1',css:'',n:values,text:values.map(v=>isFinite(v)?_price(v):'')}]},w,110,true));
+  const state=_isMap(p.market_state)?p.market_state.label:p.market_state, where=[it&&asText(it.name)?sym(it):'',p.exchange,state].filter(Boolean).map(asText);
+  return {title:it?asText(it.name)||sym(it)||asText(p.title):asText(p.title),aside:where.length?' \u00b7 '+where.join(' \u00b7 '):'',html:
+    (it?'<div data-r><div class="pn-big">'+esc(money(it))+'</div>'+_change(it)+'</div>':'')+(drawn?'<div class="pn-plot"></div>'+(chart.timeframe&&!names.length?'<div class="pn-sub">'+esc(chart.timeframe)+'</div>':''):'')+_facts(facts)+
+    (rest.length?'<div class="pn-quotes">'+rest.map(x=>'<div data-r><div><b>'+esc(asText(x.name)||sym(x))+'</b>'+(x.name&&sym(x)?'<span>'+esc(sym(x))+'</span>':'')+'</div><span>'+esc(money(x))+'</span>'+(_change(x)||'<span></span>')+'</div>').join('')+'</div>':'')+
+    _list(p.news).filter(_isMap).map(n=>_webLink(n.url,n.title,[n.source,n.time].filter(Boolean).map(asText).join(' \u00b7 '))).join('')};
 }
 function sportsCard(p){
   const games=_list(_pick(p,'games','matches','items','results','fixtures')).filter(_isMap); if(!games.length) return '';
   const league=asText(p.league), who=v=>asText(_isMap(v)?_pick(v,'name','team','title','short'):v);
-  return (league&&league!==p.title?'<div class="pn-kicker" data-r>'+esc(league)+'</div>':'')+games.map(g=>{
+  return {aside:league&&p.title&&league!==p.title?' \u00b7 '+league:'',title:asText(p.title)||league,html:games.map(g=>{
     const [a,b]=_list(g.teams).length===2?g.teams:[_pick(g,'home','home_team','team1'),_pick(g,'away','away_team','team2')], both=/^\s*(\d+)\s*[-\u2013:]\s*(\d+)/.exec(asText(_pick(g,'score','result')))||[];
     const points=[_pick(g,'home_score','score_home','score1')??(_isMap(a)?a.score:undefined)??both[1],_pick(g,'away_score','score_away','score2')??(_isMap(b)?b.score:undefined)??both[2]].map(asText);
     const said=asText(g.status).trim(), live=/^(?:live|in.?progress|\d+'|half.?time)/i.test(said), over=/^(?:final|finished|ft|full.?time|ended|complete)/i.test(said), planned=/^(?:scheduled|pre|upcoming|not.?started)?$/i.test(said);
     // When it begins is what a planned game is looked up for, and it said "scheduled".
     const at=_pick(g,'time','start','kickoff'), when=[_longDay(_dayOf(at)?at:g.date),_clock(at).text].filter(Boolean).join(', '), state=live?(/^(?:live|in.?progress)$/i.test(said)?'Live':said):over?'Final':planned?(when?'':'Planned'):said;
     const won=points.map(Number), side=(team,i,rec)=>'<div data-r class="team'+(points[0]!==''&&points[1]!==''&&won[i]<won[1-i]?' lost':'')+'"><span>'+esc(who(team))+(rec?'<small>'+esc(rec)+'</small>':'')+'</span><b>'+esc(points[i])+'</b></div>';
-    return '<div class="pn-game"><div class="state" data-r>'+(state?'<span class="'+(live?'live':'')+'">'+esc(state)+'</span>':'')+'<span>'+esc(when)+'</span></div>'+side(a,0,g.home_record)+side(b,1,g.away_record)+(g.note?'<div class="snip">'+_words(g.note)+'</div>':'')+'</div>';
-  }).join('');
+    return '<div class="pn-game"><div class="teams">'+side(a,0,g.home_record)+side(b,1,g.away_record)+(g.note?'<div class="pn-sub">'+_words(g.note)+'</div>':'')+'</div><div class="state" data-r>'+(state?'<b'+(live?' class="live"':'')+'>'+esc(state)+'</b>':'')+(when?'<span>'+esc(when)+'</span>':'')+'</div></div>';
+  }).join('')};
 }
 // "9:00", "9 am" or "2026-12-25T09:00:00Z" -> minutes for the order, and what to show.
 function _clock(v){
@@ -1472,240 +1624,12 @@ function calendarCard(p){
     if(!_isMap(e)) return {day:asText(p.date),at:-1,when:'',title:asText(e)};
     const span=asText(_pick(e,'time','when')).split(/\s*[-\u2013\u2014]\s*(?=\d)/), a=_clock(_pick(e,'start','start_time','from')??span[0]), b=_clock(_pick(e,'end','end_time','to','until')??span[1]), day=asText(_pick(e,'date','day'))||(_dayOf(_pick(e,'start','start_time','from'))?asText(_pick(e,'start','start_time','from')).slice(0,10):'')||asText(p.date);
     const whole=e.all_day||e.allDay;
-    return {day,at:whole?-1:a.at,when:whole?'All day':[a.text,b.text].filter(Boolean).join(' \u2013 '),title:asText(_pick(e,'title','name','summary','event','text')),about:[_pick(e,'location','where','place'),_pick(e,'note','notes','description')].filter(Boolean).map(asText).join(' \u00b7 '),color:safeColor(e.color,'var(--series-1)')};
+    return {day,at:whole?-1:a.at,when:whole?'All day':[a.text,b.text].filter(Boolean).join(' \u2013 '),title:asText(_pick(e,'title','name','summary','event','text')),about:[_pick(e,'location','where','place'),_pick(e,'note','notes','description')].filter(Boolean).map(asText).join(' \u00b7 ')};
   });
-  if(!all.length) return '';
   const days=[...new Set(all.map(e=>e.day))].sort((a,b)=>(_dayOf(a)||0)-(_dayOf(b)||0));
-  return days.map(day=>(day||p.day_name?'<div class="pn-kicker" data-r>'+esc(day?_longDay(day):p.day_name)+'</div>':'')+'<div class="pn-events">'+all.filter(e=>e.day===day).map((e,i)=>({e,i})).sort((x,y)=>x.e.at-y.e.at||x.i-y.i).map(({e})=>
-    '<div class="row" data-r><span class="when">'+esc(e.when)+'</span><i style="background:'+esc(e.color||'var(--series-1)')+'"></i><div><b>'+esc(e.title)+'</b>'+(e.about?'<span>'+esc(e.about)+'</span>':'')+'</div></div>').join('')+'</div>').join('');
+  return days.map(day=>(day||p.day_name?'<div class="pn-day" data-r>'+esc(day?_longDay(day):p.day_name)+'</div>':'')+'<div class="pn-events'+(all.some(e=>e.when)?'':' untimed')+'">'+all.filter(e=>e.day===day).map((e,i)=>({e,i})).sort((x,y)=>x.e.at-y.e.at||x.i-y.i).map(({e})=>
+    '<div data-r><span>'+esc(e.when)+'</span><div><b>'+esc(e.title)+'</b>'+(e.about?'<span>'+esc(e.about)+'</span>':'')+'</div></div>').join('')+'</div>').join('');
 }
-// The data may stand in a field of its own, the way the tool show_widget has it.
-const _unpacked=p=>_isMap(p.data)?{...p.data,...p}:p;
-function buildPanelInner(p){
-  if(!_isMap(p)) return null;
-  p=_unpacked(p);
-  switch(panelKind(p)){
-    case 'bar': return barChart(p);
-    case 'line': return lineChart(p);
-    case 'pie': return pieChart(p);
-    case 'table': return tableCard(p);
-    case 'metric': return metricCard(p);
-    case 'progress': return progressCard(p);
-    case 'alert': return alertCard(p);
-    case 'web': return webCard(p);
-    case 'map': return mapCard(p);
-    case 'weather': return weatherCard(p);
-    case 'stocks': return marketCard(p,false);
-    case 'crypto': return marketCard(p,true);
-    case 'sports': return sportsCard(p);
-    case 'calendar': return calendarCard(p);
-    case 'stats':{
-      const given=_entries(p,'items','stats','rows','data','entries','values');
-      return (given.length?given:_entries({own:Object.fromEntries(Object.entries(p).filter(([k,v])=>!/^(?:panel|type|title)$/.test(k)&&v!==null&&typeof v!=='object'))},'own')).map(it=>'<div class="pn-stat" data-r><span>'+_words(_pick(it,'label','name','title','key'))+'</span><b class="'+safeWord(_pick(it,'accent','status'))+'">'+_words(shownValue(_pick(it,'value','number','count','amount'))+(it.unit?' '+asText(it.unit):''))+'</b></div>').join('');
-    }
-    case 'list':{ const items=_list(_pick(p,'items','list','rows','data','values')); return items.length?'<ul class="pn-list">'+items.map(it=>'<li>'+_words(_itemText(it))+'</li>').join('')+'</ul>':''; }
-    case 'image':{ const src=asText(_pick(p,'url','src','image','link')), about=asText(p.caption); return src?'<div class="pn-image">'+gatedImgHTML(src,esc(p.alt||about||p.title||'Picture'),'pn-img')+(about?'<div class="cap">'+esc(about)+'</div>':'')+'</div>':''; }
-    default: return null;
-  }
-}
-
-/* The card of a panel, beside the conversation, and in the reply a button that brings it into view:
-   nothing told which answer a chart came from, and an answer that was only a chart was an empty line.
-   The same panel asked for again comes back; "here it is" was all that happened when it had been
-   closed, or stood further up. */
-const _CARD_TITLES={bar:'Chart',line:'Chart',pie:'Chart',web:'Links',image:'Picture',metric:'Figure',stats:'Figures',alert:'Notice'};
-function showPanel(p,key,instead){
-  let win=state.renderedPanels.get(key);
-  if(!win){
-    const kind=panelKind(p), inner=drawnOr('',()=>buildPanelInner(p))||instead; if(!inner) return false;
-    const title=asText(p.title)||_CARD_TITLES[kind]||kind.charAt(0).toUpperCase()+kind.slice(1);
-    win=document.createElement('section'); win.className='hud-window'; win.setAttribute('aria-label',title);
-    win.style.setProperty('--i',Math.min(_winCascade++,8));
-    win.innerHTML='<div class="hud-win-head"><span class="hud-win-title">'+esc(title)+'</span>'+
-      '<button class="hud-win-copy" type="button" title="Copy" aria-label="Copy: '+esc(title)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span class="sr-only">Copy</span></button>'+
-      '<button class="hud-win-close" type="button" title="Close" aria-label="Close output: '+esc(title)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button></div>'+
-      '<div class="hud-win-body">'+inner+'</div>';
-    const copy=win.querySelector('.hud-win-copy');
-    if(win.querySelector(_CARD_ROWS)) _wireCopy(copy,()=>cardText(win)); else copy.remove();
-    win.querySelector('.hud-win-close').addEventListener('click',e=>{e.stopPropagation();_closeWindow(win);});
-    state.renderedPanels.set(key,win); win._key=key; win._chips=[];
-  }
-  const chip=document.createElement('button'); chip.type='button'; chip.className='pn-chip'; chip._card=win;
-  chip.innerHTML='<svg class="ico sm" aria-hidden="true"><use href="#i-chart"/></svg><span>'+esc(win.getAttribute('aria-label'))+'</span>';
-  chip.onclick=()=>openPanel(win);
-  win._chips.push(chip); addPart(chip).closest('.msg-row').classList.remove('tool-only'); openPanel(win,_drawing&&panelKept(key)===1);
-  return true;
-}
-function openPanel(win,closed){
-  const layer=$('#windowLayer'); if(!win.isConnected) layer.appendChild(win);
-  if(closed){ _closeWindow(win); return; }
-  if(state.closedWindows.includes(win)) _restoreWindow(win); else _syncWorkspacePane();
-  layer.scrollTop=win.offsetTop-layer.offsetTop-12;
-}
-// What a card says, to paste: a line for each row and a tab between its cells, so that a table is one
-// again in a spreadsheet.
-const _CARD_ROWS='.hud-win-body :is(tr,li,[data-r])';
-function cardText(win){
-  return [...win.querySelectorAll(_CARD_ROWS)].map(r=>{
-    const whole=[...r.childNodes].some(n=>n.nodeType===3&&n.nodeValue.trim())||!r.children.length;
-    const said=[...(r.cells||(whole?[r]:r.children))].map(c=>(c.innerText||c.textContent).trim().replace(/\s*\n\s*/g,' '));
-    return (r.cells?said:said.filter(Boolean)).join('\t');
-  }).join('\n').trim();
-}
-// The same card by the other way: the tool show_widget.
-function renderWidget(d){
-  const data=_isMap(d.data)?d.data:{};
-  showPanel({...data,panel:safeWord(d.type),title:d.title||data.title,heading:data.title},JSON.stringify([d.type,d.title,d.data]),_codeBlockHTML('json',JSON.stringify(data,null,2)));
-}
-
-// ---- OUTPUT WORKSPACE --------------------------------------------------------
-let _winCascade = 0;
-const WORKSPACE_OVERLAY_MEDIA=window.matchMedia('(max-width: 767px)');
-let _workspaceReturnFocus=null;
-function _visibleWorkspaceWindows(){
-  return [...$('#windowLayer').querySelectorAll('.hud-window')]
-    .filter(win=>win.style.display!=='none'&&!win.hidden);
-}
-function _syncWorkspacePane(){
-  const pane=$('#workspacePane'); if(!pane) return;
-  // A card goes with the reply it came from: the chart of an answer that was written again stood on
-  // beside the new one.
-  $('#windowLayer').querySelectorAll('.hud-window').forEach(win=>{ win.hidden=!win._chips.some(c=>c.isConnected); });
-  _updateRestorePill();
-  const wasOpen=!pane.classList.contains('hidden');
-  const visible=_visibleWorkspaceWindows();
-  const mobileSheet=WORKSPACE_OVERLAY_MEDIA.matches;
-  // Keep Stop and permission controls reachable while a turn is live. Outputs
-  // collected during generation open as a focused sheet only after it ends.
-  const open=visible.length>0&&!(mobileSheet&&state.busy);
-  pane.classList.toggle('hidden',!open);
-  pane.setAttribute('aria-hidden',open?'false':'true');
-  pane.setAttribute('role',mobileSheet?'dialog':'region');
-  if(mobileSheet) pane.setAttribute('aria-modal','true'); else pane.removeAttribute('aria-modal');
-  document.body.classList.toggle('workspace-open',open);
-  const count=$('#workspaceCount');
-  if(count) count.textContent=open?(visible.length+' output'+(visible.length===1?'':'s')):'';
-  const title=$('#workspaceTitle');
-  if(title) title.textContent='Outputs';
-  if(typeof syncSidebarUI==='function') syncSidebarUI();
-  if(open&&!wasOpen&&mobileSheet){
-    _workspaceReturnFocus=(state.bootReady&&input&&!input.disabled)?input:$('#logsBtn');
-    requestAnimationFrame(()=>$('#workspaceCloseBtn')?.focus());
-  } else if(!open&&wasOpen&&_workspaceReturnFocus&&_workspaceReturnFocus.isConnected){
-    const returnFocus=state.busy?$('#stopBtn'):_workspaceReturnFocus; _workspaceReturnFocus=null;
-    requestAnimationFrame(()=>returnFocus.focus());
-  }
-}
-function _putAway(win){
-  win.style.display='none'; panelKept(win._key,1);
-  if(!state.closedWindows.includes(win)) state.closedWindows.push(win);
-}
-function _closeWindow(win){
-  const ownedFocus=win.contains(document.activeElement);
-  _putAway(win);
-  _syncWorkspacePane();
-  if(ownedFocus){
-    const remaining=_visibleWorkspaceWindows();
-    if(remaining.length) requestAnimationFrame(()=>remaining[0].querySelector('.hud-win-close')?.focus());
-    else if(!WORKSPACE_OVERLAY_MEDIA.matches) requestAnimationFrame(()=>$('#restorePillBtn')?.focus());
-  }
-}
-function _restoreWindow(win){
-  win.style.display=''; panelKept(win._key,0);
-  state.closedWindows=state.closedWindows.filter(w=>w!==win);
-  _syncWorkspacePane();
-}
-function clampHudWindows(){
-  // The docked workspace is CSS-sized; retained for older resize call sites.
-}
-function _updateRestorePill(){
-  const pill=$('#restorePill');
-  const dd=$('#restoreDropdown');
-  if(!pill) return;
-  const closed=state.closedWindows.filter(w=>!w.hidden);
-  if(!closed.length){
-    pill.style.display='none';
-    pill.classList.remove('open');
-    $('#restorePillBtn').setAttribute('aria-expanded','false');
-    return;
-  }
-  pill.style.display='';
-  pill.querySelector('.restore-pill-count').textContent=closed.length;
-  dd.innerHTML=closed.map((w,i)=>{
-    const t=w.querySelector('.hud-win-title');
-    const label=t?t.textContent:('Panel '+(i+1));
-    return '<button class="restore-item" type="button" role="menuitem" data-ri="'+i+'">'+
-      '<svg class="ico sm" aria-hidden="true"><use href="#i-retry"/></svg>'+esc(label)+'</button>';
-  }).join('');
-  dd.querySelectorAll('.restore-item').forEach(el=>{
-    el.onclick=()=>{
-      const idx=+el.dataset.ri, win=closed[idx]; _restoreWindow(win);
-      requestAnimationFrame(()=>{
-        const remaining=[...dd.querySelectorAll('.restore-item')];
-        if(remaining.length) remaining[Math.min(idx,remaining.length-1)].focus();
-        else win.querySelector('.hud-win-close')?.focus();
-      });
-    };
-  });
-}
-$('#restorePillBtn').addEventListener('click',e=>{
-  const pill=$('#restorePill'); pill.classList.toggle('open');
-  e.currentTarget.setAttribute('aria-expanded',pill.classList.contains('open')?'true':'false');
-});
-$('#restorePillBtn').addEventListener('keydown',e=>{
-  if(e.key==='ArrowUp'||e.key==='ArrowDown'){
-    e.preventDefault();
-    const pill=$('#restorePill'); pill.classList.add('open');
-    e.currentTarget.setAttribute('aria-expanded','true');
-    const items=[...$('#restoreDropdown').querySelectorAll('.restore-item')];
-    (e.key==='ArrowUp'?items[items.length-1]:items[0])?.focus();
-  }
-});
-$('#restoreDropdown').addEventListener('keydown',e=>{
-  const items=[...e.currentTarget.querySelectorAll('.restore-item')]; if(!items.length) return;
-  const at=Math.max(0,items.indexOf(document.activeElement));
-  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
-    e.preventDefault(); items[(at+(e.key==='ArrowDown'?1:-1)+items.length)%items.length].focus();
-  } else if(e.key==='Home'){ e.preventDefault(); items[0].focus(); }
-  else if(e.key==='End'){ e.preventDefault(); items[items.length-1].focus(); }
-  else if(e.key==='Escape'){
-    e.preventDefault(); $('#restorePill').classList.remove('open');
-    $('#restorePillBtn').setAttribute('aria-expanded','false'); $('#restorePillBtn').focus();
-  }
-});
-// Close dropdown when clicking outside
-document.addEventListener('pointerdown',e=>{
-  const pill=$('#restorePill');
-  if(pill && !pill.contains(e.target)){
-    pill.classList.remove('open'); $('#restorePillBtn').setAttribute('aria-expanded','false');
-  }
-});
-function clearViewport(){
-  hush();
-  state.renderedPanels.clear();
-  state.closedWindows=[];
-  _winCascade=0;
-  const layer=$('#windowLayer');
-  if(layer) layer.innerHTML='';
-  _syncWorkspacePane();
-}
-
-$('#workspaceCloseBtn').addEventListener('click',()=>{
-  _visibleWorkspaceWindows().forEach(_putAway);
-  _syncWorkspacePane();
-  if(!WORKSPACE_OVERLAY_MEDIA.matches) requestAnimationFrame(()=>$('#restorePillBtn')?.focus());
-});
-$('#workspacePane').addEventListener('keydown',e=>{
-  if(!WORKSPACE_OVERLAY_MEDIA.matches||e.currentTarget.classList.contains('hidden')) return;
-  if(e.key==='Escape'){
-    e.preventDefault(); e.stopPropagation(); $('#workspaceCloseBtn').click(); return;
-  }
-  if(e.key!=='Tab') return;
-  const focusable=_focusableIn(e.currentTarget); if(!focusable.length) return;
-  const first=focusable[0], last=focusable[focusable.length-1];
-  if(e.shiftKey&&document.activeElement===first){ e.preventDefault(); last.focus(); }
-  else if(!e.shiftKey&&document.activeElement===last){ e.preventDefault(); first.focus(); }
-});
 
 // ---- EMPTY STATE ------------------------------------------------------------
 /* Suggestions use the same icon family as the rest of the UI and stay short
@@ -2015,7 +1939,7 @@ function truncateAfter(row, includeSelf){
   }
   toRemove.forEach(ch=>ch.remove()); hush();
   // After what is done with them: an edit that came to nothing puts them back.
-  requestAnimationFrame(()=>{ syncAnswered(); _syncWorkspacePane(); });
+  requestAnimationFrame(syncAnswered);
   // Backend edit/delete endpoints address visible user messages by their
   // current zero-based position. Keep the next locally assigned index aligned
   // after truncating an earlier branch of the conversation.
@@ -2031,7 +1955,7 @@ async function reconcileCurrent(message){
     const b=await api(forChat('/api/bootstrap',shown)), current=requireCurrent(b);
     if(shown.chat!==state.currentId) return false;   // left meanwhile
     state.chats=b.chats||[]; state.projects=b.projects||[];
-    clearViewport(); setCurrent(current); renderSessions(); setConnectionState('online');
+    hush(); setCurrent(current); renderSessions(); setConnectionState('online');
     const last=(current.messages||[]).at(-1);
     if(message&&!(last&&last.ending&&last.ending.text===message)) addNote(message,true);
     return true;
@@ -2229,8 +2153,11 @@ function wireReplyActions(row){
   acts.querySelector('[data-act="regen"]').onclick=()=>regenerate(row);
 }
 function replyText(row){
-  // Of an answer that is only a chart or only a question, what stands there.
-  return (row._rawParts||[]).map(t=>shownText(t)).filter(Boolean).join('\n\n')||[...row.querySelectorAll('.pn-chip,.ix-panel')].map(el=>el._card?cardText(el._card):el.innerText).join('\n\n');
+  // A card stands in the text, so its rows are copied from there, in its place.
+  return [...row.querySelectorAll('.msg-body')].map(body=>{
+    const slots=body.querySelectorAll('.card-slot'); let n=0;
+    return shownText((body._raw??'```hud```').replace(HUD_RX,()=>'\uE000'+(n++)+'\uE001')).replace(/\s*\uE000(\d+)\uE001\s*/g,(m,i)=>'\n\n'+slotText(slots[i])+'\n\n').trim();
+  }).filter(Boolean).join('\n\n');
 }
 /* The line over steps that followed one another, where they happened, and it says what they were:
    "Read 2 files, ran a command". It said "Used 3 tools", so the only way to learn what had happened
@@ -2369,12 +2296,18 @@ function finishToolRow(row,t){
   row.classList.remove('pending','ok','bad','unrun');
   closeCard(row,t);
   if(chip){ showMemoryLine(row,chip,t.undo); return; }
+  // The card itself stands below and says what was done.
+  if(t.ok===true&&row.dataset.name==='show_widget'&&/^OK: displayed /.test(t.first_line||'')){
+    const box=row.closest('.tool-activity'); row.remove();
+    if(box.querySelector('.tool-row')) syncToolActivity(box); else box.remove();
+    return;
+  }
   // No outcome at all: the reply ended while it ran (Stop, or the app was closed).
   const known=t.ok===true||t.ok===false, went=t.went||(!known?'unrun':t.ok?'ok':'bad');
   row.classList.add(went==='ok'?'ok':'bad'); row.classList.toggle('unrun',went==='unrun');
   line.querySelector('.tname').textContent=(known?t.step||tool.label:tool.ask)||tool.label||tool.name||'';
   line.querySelector('.tres').textContent=known?t.outcome||'':'Stopped';
-  row._view=t.body?()=>stepView(t.body):null;
+  row._view=t.body?()=>stepView(t.body,t.edit&&(b=>undoStep(row,t.edit,b))):null;
   row._made=went==='ok'&&t.body&&t.body.wrote?t.body:null;
   if(row._view) line.replaceWith(stepButton(row,line));
   syncToolActivity(row.closest('.tool-activity'));
@@ -2393,7 +2326,7 @@ function openStep(row,open){
 }
 /* What opens under a step: the command and what it printed, the change, or what was read. It is the
    box code in a reply has, with Copy in the same place. */
-function stepView(d){
+function stepView(d,undo){
   const box=document.createElement('div'), file=d.path?String(d.path).split(/[\\/]/).pop():'';
   box.className='codeblock tool-view'+(d.prose?' prose':'');
   const name=file||(d.command?'Terminal':d.url?String(d.url).replace(/^https?:\/\/(?:www\.)?([^/?#]*).*$/,'$1'):d.error?'Error message':'Result');
@@ -2403,6 +2336,7 @@ function stepView(d){
   };
   if(d.opens) act('Open',()=>showFile(d.path,'open'));
   if(d.path) act('Show in folder',()=>showFile(d.path,'folder'));
+  if(undo) act('Undo',e=>undo(e.currentTarget));
   if(/^https?:/.test(d.url||'')) acts.insertAdjacentHTML('beforeend','<a class="cb-act" target="_blank" rel="noopener noreferrer" href="'+esc(safeUrl(d.url))+'">Open page</a>');
   if(d.text){
     box.dataset.raw=d.text;
@@ -2421,6 +2355,18 @@ function stepView(d){
   if(d.more) say('\u2026 and '+d.more.toLocaleString('en')+' more characters','step-note');
   if(d.note) say(d.note,'step-note');
   box.append(pre); return box;
+}
+// Only the terminal had an /undo for what the model does to files.
+async function undoStep(row,edit,button){
+  button.disabled=true;
+  try{ toast((await api('/api/files/undo',{edit,...shownChat()})).said); }
+  catch(e){ button.disabled=false; toast(e.message||'Couldn\u2019t undo that. Try again.',true); return; }
+  button.remove(); row._made=null;
+  row.closest('.tool-activity').querySelector('summary').focus({preventScroll:true});
+  const done=row.querySelector('.tres'), reply=row.closest('.msg-row'), made=reply.querySelector('.made-files');
+  done.textContent=[done.textContent,'undone'].filter(Boolean).join(', ');   // steps.told says it like this too
+  syncToolActivity(row.closest('.tool-activity'));
+  if(made){ made.remove(); closeReply(reply); }
 }
 // Text with its web addresses as links, and nothing else made of it.
 function linked(el,text){
@@ -3112,11 +3058,16 @@ function paintLiveBody(final){
   _liveRenderFrame=0; _liveLastPaint=Date.now();
   if(!live.body||!live.body.isConnected) return;
   if(!final&&!live.planned) addPlanBlock(planSteps(live.raw));
-  const text=shownText(live.raw,final!==true);
+  final=final===true;
+  const blocks=replyBlocks(live.raw,!final), card=final?-1:live.raw.lastIndexOf('```hud');
+  paintBlocks(live.body,blocks); fillCards(live.body);
   // Copy and Regenerate belong to text; a reply that has only called tools has none yet.
-  if(text.trim()){ live.row.classList.remove('tool-only'); clearThinking(); }
-  paintBlocks(live.body,mdBlocks(completeStreamingMarkdown(text,final===true),final!==true));
-  live.body.classList.add('cursor'); scrollDown();
+  if(blocks.length) live.row.classList.remove('tool-only');
+  // The numbers of a card take a while to arrive, and for that long nothing moved on the screen.
+  const drawing=card>=0&&!live.raw.includes('```',card+6);
+  if(drawing){ wait.what=/"(?:panel|type)"\s*:\s*"(?:bar|column|line|area|pie|donut|chart)/.test(live.raw.slice(card))?'Drawing a chart':'Making a card'; if(wait.phase!=='card') showStatus('card'); }
+  else if(blocks.length) clearThinking();
+  live.body.classList.toggle('cursor',!drawing); scrollDown();
 }
 // Re-parsing and re-inserting the whole answer at 60fps is both wasteful and
 // uneven on a long reply — a frame that overruns its budget lands the next one
@@ -3139,7 +3090,7 @@ function settleLiveBody(){
   flushLiveBody();
   body.classList.remove('cursor');
   // Kept as markdown for Copy. What held only a plan or a tool call has nothing to show.
-  if(shownText(live.raw)) (live.row._rawParts=live.row._rawParts||[]).push(live.raw); else body.remove();
+  if(shownText(live.raw)||body.querySelector('.card-slot > *')) body._raw=live.raw; else body.remove();
   live.body=null; live.raw='';
 }
 function dropLiveBody(){
@@ -3159,11 +3110,10 @@ function dropStep(){
   }
   if(row&&[...row.querySelector('.assistant-content').children].every(el=>el.matches('.msg-actions,.thinking-row'))){ row.remove(); live.row=null; keepThinkingLast(); }
 }
-// The finished text of one step, live or saved, and the panels it asked for below it.
+// The finished text of one step with its cards, live or saved.
 function showAnswer(text){
-  if(!live.body&&shownText(text)) ensureLiveBody();
+  if(!live.body&&(shownText(text)||text.includes('```hud'))) ensureLiveBody();
   if(live.body){ live.raw=text; settleLiveBody(); }
-  renderPanels(text);
 }
 // ---- WAITING FOR THE MODEL ----------------------------------------------------
 // The wait before a local model's first word is mostly not thinking: a 21 GB model takes a minute
@@ -3172,7 +3122,7 @@ function showAnswer(text){
 // model only once it is in memory, so "not listed yet" is loading and "listed, but silent" is
 // reading. Each label is something that is really going on (see `showThinking`'s old verbs:
 // "hello" was answered with "Reviewing…").
-const wait={phase:'',spec:'',since:0,timer:0,again:false,told:false,waitsFor:'',size:0,chat:null,why:'',until:0};
+const wait={phase:'',spec:'',since:0,timer:0,again:false,told:false,waitsFor:'',size:0,chat:null,why:'',until:0,what:''};
 const LOAD_TIMES_KEY='cagentic_load_times';
 function loadTimes(){ try{ return JSON.parse(localStorage.getItem(LOAD_TIMES_KEY))||{}; }catch(e){ return {}; } }
 function noteLoadTime(spec,seconds){
@@ -3199,6 +3149,7 @@ function waitLabel(){
   // The other chat's name as the list has it: it can get one meanwhile.
   if(wait.phase==='line') return 'Waiting for the reply in \u201c'+plainTitle((state.chats.find(c=>c.id===wait.chat.id)||wait.chat).title)+'\u201d';
   if(wait.phase==='pause') return 'Trying again';
+  if(wait.phase==='card') return wait.what;
   return 'Thinking';
 }
 function toolNow(){ return [...live.toolRows.values()].find(row=>row.classList.contains('pending')&&!row._asking); }
@@ -3241,7 +3192,7 @@ function setWaitPhase(phase,since){
 }
 // What the last look at the engines says about the model being waited for.
 function syncWait(){
-  if(!wait.phase||wait.phase==='thinking'||wait.phase==='tool'||wait.told) return;
+  if(!wait.phase||/^(?:thinking|tool|card)$/.test(wait.phase)||wait.told) return;
   const row=memRow(wait.spec);
   if(row&&row.state==='loaded') setWaitPhase('reading');
   else if(memCan(wait.spec)&&mem.known) setWaitPhase('loading',memSince(wait.spec));
@@ -3377,8 +3328,8 @@ function handle(ev){
   } else if(k==='tool_progress'){
     // "Asking a helper" stood there for minutes, and nothing said whether it got anywhere.
     const row=live.toolRows.get(d.id); if(row){ row._at=d.text; if(live.thinking) paintWait(); }
-  } else if(k==='permission'){ if('answer' in d) addPart(planCard(d.plan,d.answer==='yes')); else showPermission(d);
-  } else if(k==='question'){ showQuestion(d,'answer' in d);
+  } else if(k==='permission'){ if('answer' in d) addPart(planCard(d.plan,d.answer==='yes')); else{ showPermission(d); lookBeside(); }
+  } else if(k==='question'){ showQuestion(d,'answer' in d); lookBeside();
   } else if(k==='context'){
     // Used to arrive as an `info` message reading "sending ~N tokens to <model>", which this
     // had to recognise by its wording to keep out of the transcript. It is a number now.
@@ -3403,8 +3354,6 @@ function handle(ev){
     live.retrying=false; settleLiveBody();
     addEnding({how:'failed',text:d.text||'Something went wrong. Try again.',code:d.code});
   } else if(k==='widget'){
-    // show_widget SSE event — render a dedicated specialty card in the output
-    // workspace, using the same renderer as fenced visual-output directives.
     renderWidget(d);
   } else if(k==='chat_titled'){
     if(_drawing) return;   // the list this page got has the name it has by now
@@ -3459,6 +3408,7 @@ function copyBySelection(text,html){
 // The page's HTML without what only this page knows: its classes, colours, buttons and boxes.
 function cleanHTML(...from){
   const box=document.createElement('div'); box.append(...from);
+  box.querySelectorAll('.pn-card:not([data-kind="sent"]) > .pn-body').forEach(b=>b.replaceChildren(cardTable(b.parentElement)));
   box.querySelectorAll('input[type="checkbox"]').forEach(c=>c.replaceWith(c.checked?'\u2611 ':'\u2610 '));
   box.querySelectorAll('button,svg,input,.cb-head,.sr-only,img:not([src^="http"])').forEach(el=>el.remove());
   box.querySelectorAll('.user-message-text').forEach(el=>{ const p=document.createElement('p'); p.innerHTML=el.innerHTML.replace(/\n/g,'<br>'); el.replaceWith(p); });
@@ -4349,7 +4299,7 @@ function drawSaved(messages){
   } }); } finally { _drawing=false; }
   endReply(); syncAnswered();
   getThread().querySelectorAll('.msg-row.user').forEach(row=>{ if(row._versions) drawVersions(row); });
-  if(_stick) scrollDown(true);
+  fitCards(); if(_stick) scrollDown(true);
 }
 function setCurrent(cur){
   leaveReply(); const other=switchDraft(cur);
@@ -4659,7 +4609,7 @@ async function newChat(){
     // What is typed from here on is for the new chat.
     switchDraft({});
     const r=await api('/api/chats/new',{}), current=requireCurrent(r); state.chats=r.chats; setCurrent(current); renderSessions();
-    clearViewport(); closeSessions(false,false); input.focus(); setConnectionState('online');
+    hush(); closeSessions(false,false); input.focus(); setConnectionState('online');
     return true;
   }catch(e){
     state.sendInNewChat=false;
@@ -4683,7 +4633,7 @@ async function loadChat(id,job){
     if(id!==state.currentId||!state.busy){
       const r=await api('/api/chats/load',{id,job}), current=requireCurrent(r);
       if(turn!==_opening) return;   // another one was clicked since
-      state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions();
+      state.chats=r.chats; hush(); setCurrent(current); renderSessions();
     }
     closeSessions(false,false); setConnectionState('online'); requestAnimationFrame(focusChat);
   }catch(e){ await switchFailed('Couldn’t open the chat.',e); }
@@ -4695,7 +4645,7 @@ async function deleteChat(id){
   try{
     const r=await api('/api/chats/delete',{id,shown}), current=requireCurrent(r); state.chats=r.chats; state.projects=r.projects||state.projects;
     // Only the window that showed it gets another chat, an empty one with the cursor in its box.
-    if(shown&&id===state.currentId){ clearViewport(); setCurrent(current); requestAnimationFrame(focusChat); }
+    if(shown&&id===state.currentId){ hush(); setCurrent(current); requestAnimationFrame(focusChat); }
     forgetDraft(id); renderSessions(); closeSessions(false,false); setConnectionState('online');
   }catch(e){ await switchFailed('Couldn’t delete the chat.',e); }
 }
@@ -5540,6 +5490,8 @@ document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&state.bo
    nowhere to be seen, so nobody knew why the computer was busy, or could end it. And what a helper had
    found was only there after the next message. */
 const beside={timer:0,seq:0,chat:'',busy:false,jobs:'',told:new Set()};
+// It is also how the gateway knows that somebody looks at this chat, and the system needn't say that a
+// reply is done or waits for them. In a frame it is Chrome's side panel, in view beside a web page.
 async function lookBeside(answer){
   clearTimeout(beside.timer); const seq=++beside.seq, chat=state.currentId;
   if(chat!==beside.chat){
@@ -5547,7 +5499,7 @@ async function lookBeside(answer){
     if(beside.busy) lookAtNotices();
     beside.chat=chat; beside.busy=false; paintBeside([]);
   }
-  const looking=!document.hidden&&document.hasFocus(); let r;
+  const looking=!document.hidden&&(document.hasFocus()||window.top!==window); let r;
   try{ r=await (answer||api('/api/background?chat='+encodeURIComponent(chat)+(looking?'&looking=1':''))); }
   catch(e){ if(answer) toast(e.message||'That didn\u2019t work. Try again.',true); r=null; }
   if(seq!==beside.seq||chat!==state.currentId) return;
@@ -5603,14 +5555,10 @@ function syncSidebarUI(){
   $('#logsBtn').setAttribute('aria-expanded',open?'true':'false');
   const dialogOpen=!!_visibleDialog();
   const drawerOpen=!desktop&&open;
-  const workspaceOverlay=WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open');
   panel.inert=dialogOpen||!open;
-  app.inert=dialogOpen||drawerOpen||workspaceOverlay;
-  $('#workspacePane').inert=dialogOpen||drawerOpen;
-  $('#restorePill').inert=dialogOpen||drawerOpen||workspaceOverlay;
+  app.inert=dialogOpen||drawerOpen;
   $('#ctxMenu').inert=dialogOpen&&_ctxMode!=='model'; // the Models window has one of its own
   if(!desktop) backdrop.classList.toggle('hidden',!open);
-  requestAnimationFrame(clampHudWindows);
 }
 function openSessions(){
   if(SIDEBAR_MEDIA.matches){ _sidebarCollapsed=false; _saveSidebarState(); }
@@ -5645,10 +5593,6 @@ function toggleSessions(){
 }
 if(SIDEBAR_MEDIA.addEventListener) SIDEBAR_MEDIA.addEventListener('change',syncSidebarUI);
 else SIDEBAR_MEDIA.addListener(syncSidebarUI);
-function syncWorkspaceMode(){ _syncWorkspacePane(); syncSidebarUI(); }
-if(WORKSPACE_OVERLAY_MEDIA.addEventListener) WORKSPACE_OVERLAY_MEDIA.addEventListener('change',syncWorkspaceMode);
-else WORKSPACE_OVERLAY_MEDIA.addListener(syncWorkspaceMode);
-window.addEventListener('resize',()=>requestAnimationFrame(clampHudWindows));
 // ---- VOICE OUT TOGGLE -------------------------------------------------------
 function toggleVoiceOut(){
   state.voiceOut=!state.voiceOut;
@@ -5684,7 +5628,7 @@ function setBusy(on){
   // second time under the composer was noise. The label stays for screen readers.
   const bl=$('#busyLabel');
   if(bl){ bl.textContent=on&&live.thinking?waitLabel()+'…':''; }
-  syncHint(); syncComposerState(); renderQueue(); _syncWorkspacePane();
+  syncHint(); syncComposerState(); renderQueue();
 }
 // A turn that ends early (Stop, an error, a dropped connection) can leave a tool row that says
 // "Running…" for ever, and a card with live buttons that nobody is waiting for any more.
@@ -5694,7 +5638,7 @@ function settleStaleTurnUI(){
 // At the end of a reply the cursor is for the next message, unless something is selected (it was
 // gone before Ctrl+C) or being used.
 function takeBackCursor(){
-  if((WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open'))||_visibleDialog()||menuOpen()) return;
+  if(_visibleDialog()||menuOpen()) return;
   if(inUse(document.activeElement)||!getSelection().isCollapsed) return;
   input.focus({preventScroll:true});
 }
@@ -5702,7 +5646,7 @@ function finishTurn(announce=true, refresh=true){
   settleStaleTurnUI(); _warmed='';
   // What is said from here on is not part of this reply.
   setBusy(false); resetLive(); refreshContextMeter();
-  if(beside.busy) lookBeside();
+  lookBeside();
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
   else if(status) status.textContent='';
@@ -5858,6 +5802,26 @@ async function send(text,presentation={}){
 // image-to-vision plumbing come for free instead of being reimplemented here.
 const MAX_ATTACH_BYTES=16*1024*1024;
 let _attachments=[];
+// A photo straight from a phone was refused for its size, and no model sees more than four
+// megapixels of it. No model knows HEIC or BMP either. Where this window can read a picture like
+// that, it goes along as a JPEG that is large enough to see everything a model can.
+const OTHER_PICTURE=/\.(heic|heif|avif|tiff?|bmp|jfif)$/i, BIG_PICTURE=4*1024*1024, SEEN_PIXELS=3.75e6;
+const isPicture=file=>/\.(jpe?g|png|webp|gif)$/i.test(file.name)||OTHER_PICTURE.test(file.name);
+async function fitPicture(file){
+  if(!isPicture(file)||(file.size<=BIG_PICTURE&&!OTHER_PICTURE.test(file.name))) return file;
+  const img=new Image(), url=URL.createObjectURL(file);
+  try{
+    img.src=url; await img.decode();
+    const {naturalWidth:w,naturalHeight:h}=img, scale=Math.min(1,Math.sqrt(SEEN_PIXELS/(w*h)));
+    const c=document.createElement('canvas'), g=c.getContext('2d');
+    c.width=Math.ceil(w*scale); c.height=Math.ceil(h*scale);
+    g.fillStyle='#fff'; g.fillRect(0,0,c.width,c.height); g.imageSmoothingQuality='high';
+    g.drawImage(img,0,0,c.width,c.height);   // the way up that the photo says, which a JPEG from here can't
+    const blob=await new Promise(done=>c.toBlob(done,'image/jpeg',.9));
+    return blob?new File([blob],file.name.replace(/\.\w+$/,'.jpg'),{type:'image/jpeg'}):file;
+  }catch(e){ return file; }   // the gateway says what is wrong with it, and what to do
+  finally{ URL.revokeObjectURL(url); }
+}
 function fmtBytes(n){
   if(n<1024) return '';   // "340 B" helps nobody
   if(n<1024*1024) return (n/1024).toFixed(0)+' KB';
@@ -5907,9 +5871,10 @@ function _readAsBase64(file){
 }
 async function addFiles(files){
   // Every file at once: they appeared one by one, each after the one before it had been read.
+  const tooLarge='This file is larger than '+MAX_ATTACH_BYTES/1048576+' MB.';
   const home=_draftKey, shown=shownChat(), added=Array.from(files||[]).map(file=>{
     const entry={file,name:file.name,size:file.size,kind:'text',pending:true,path:null,thumb:null};
-    if(file.size>MAX_ATTACH_BYTES){ entry.pending=false; entry.error='This file is larger than '+MAX_ATTACH_BYTES/1048576+' MB.'; }
+    if(file.size>MAX_ATTACH_BYTES&&!isPicture(file)){ entry.pending=false; entry.error=tooLarge; }
     else if(/^image\//.test(file.type)){
       entry.kind='image';
       try{ entry.thumb=URL.createObjectURL(file); }catch(e){}
@@ -5918,7 +5883,12 @@ async function addFiles(files){
   });
   _attachments.push(...added); renderAttachments();
   for(const entry of added){
-    if(!entry.error&&!entry.removed) await _added(entry,home,async()=>api('/api/upload',{name:entry.name,data:await _readAsBase64(entry.file),...shown}));
+    if(!entry.error&&!entry.removed) await _added(entry,home,async()=>{
+      const file=await fitPicture(entry.file);
+      if(file!==entry.file){ if(entry.thumb) URL.revokeObjectURL(entry.thumb); entry.thumb=URL.createObjectURL(file); }
+      if(file.size>MAX_ATTACH_BYTES) throw Object.assign(new Error(tooLarge),{status:413});
+      return api('/api/upload',{name:file.name,data:await _readAsBase64(file),...shown});
+    });
   }
 }
 async function _added(entry,home,send){
@@ -6321,7 +6291,6 @@ document.addEventListener('keydown',e=>{
   if(e.isComposing) return;   // Esc drops the word an input method is offering, not the reply
   // Dialogs own the keyboard while open; global chat shortcuts must not
   // create a conversation or open another surface behind the modal.
-  if(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open')) return;
   if(_visibleDialog()&&e.key!=='Escape') return;
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); openPalette(); return; }
   if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='o'){ e.preventDefault(); newChat(); return; }
@@ -6498,7 +6467,6 @@ function stFill(){
   stFillApprovals(s.approvals||[]);
   check('setProactive',s.proactive_enabled!==false);
   check('setDesktopNotifications',s.desktop_notifications!==false);
-  $('#setDesktopNotifications').disabled=s.proactive_enabled===false;  // nothing looks, so nothing is sent
   $('#stNotifyNote').hidden=s.proactive_enabled===false||(s.tool_groups||[]).some(g=>g.enabled&&(g.name==='reminders'||g.name==='life'));
   check('setMemory',s.memory_enabled!==false); check('setMemoryLearn',s.memory_learn!==false);
   set('setGwPort',s.gateway_port||8700);
@@ -6939,6 +6907,15 @@ $('.st-tabs').addEventListener('keydown',e=>{
   if(next<0) return;
   e.preventDefault(); stSelectPane(tabs[next].dataset.pane,{focus:true});
 });
+// On a narrow window the sections are a strip to scroll, and a mouse wheel did nothing over it.
+$('.st-tabs').addEventListener('scroll',e=>{
+  const strip=e.target, left=strip.scrollLeft;
+  strip.classList.toggle('scrolled',left>4); strip.classList.toggle('at-end',left+strip.clientWidth>strip.scrollWidth-4);
+},{passive:true});
+$('.st-tabs').addEventListener('wheel',e=>{
+  const strip=e.currentTarget; if(e.deltaX||strip.scrollWidth<=strip.clientWidth) return;
+  e.preventDefault(); strip.scrollLeft+=e.deltaY;
+},{passive:false});
 // Segmented controls and the theme tiles are radio groups: click or arrow keys.
 function stPickRadio(group,value){
   stSetRadio(group,value);
@@ -7136,7 +7113,7 @@ $('#stEraseAll').onclick=()=>{
       const r=await api('/api/data/erase',{confirm:true}), current=requireCurrent(r);
       state.chats=r.chats||[]; state.projects=r.projects||[];
       stLoadMemory(); stLoadDevices();  // or this dialog goes on listing what was just erased
-      clearDrafts(); clearViewport(); setCurrent(current); renderSessions();
+      clearDrafts(); hush(); setCurrent(current); renderSessions();
       stStatus((r.left_behind||[]).length?'Erased, but some files were in use: '+r.left_behind.join(', '):'All data erased');
     }catch(e){ stStatus(e.message||'Couldn’t erase the data. Try again.',true); }
   },{title:'Erase all Cagentic data?',ok:'Erase everything'});
@@ -7147,7 +7124,7 @@ $('#stDeleteAll').onclick=()=>{
     try{
       const r=await api('/api/chats/delete-all',{confirm:true}), current=requireCurrent(r);
       state.chats=r.chats||[]; state.projects=r.projects||state.projects;
-      clearDrafts(); clearViewport(); setCurrent(current); renderSessions();
+      clearDrafts(); hush(); setCurrent(current); renderSessions();
       stStatus('Deleted '+(r.removed||0)+' chat'+(r.removed===1?'':'s'));
     }catch(e){ stStatus(e.message||'Couldn’t delete the chats. Try again.',true); }
   },{title:'Delete all '+n+' chat'+(n===1?'':'s')+'?',ok:'Delete all chats'});
@@ -7827,7 +7804,7 @@ $('#sidebarSearchBtn').onclick=()=>openPalette();
 // over the text and leaves the page as it is: nothing is wrapped in a tag, so a reply that is still
 // being written, the colours of code and what a copy picks up are not touched. WebView2 has it, and
 // WKWebView from Safari 17.2 on; an older web view gets a frame around the match one is at.
-const FIND_SKIP='.msg-actions,.cb-head,summary,button,svg,input,textarea,.hidden,[hidden],[aria-hidden="true"]';
+const FIND_SKIP='.msg-actions,.cb-head,summary,button,svg,input,textarea,.hidden,.sr-only,[hidden],[aria-hidden="true"]:not(.pn-rows)';
 const FIND_BLOCKS='p,li,pre,td,th,h1,h2,h3,h4,h5,h6,blockquote,div,details';
 const find={list:[],at:-1,text:null,opened:[],back:null,chat:null,timer:null,took:0,from:null};
 const _findMarks=typeof Highlight==='function'&&window.CSS&&CSS.highlights;

@@ -209,9 +209,11 @@ def test_what_a_switch_says_is_what_happens(gw, pg):
     gw.update_settings({"tool_groups": {"reminders": True}})
     pg.evaluate("openSettings('notifications')")
     until(lambda: "Ask for one in a chat" in pg.inner_text("#stReminders"))
-    # Nothing looks at the schedule, so there is nothing to notify about.
+    # Without the schedule there is still a long reply that is done, or waits for an answer.
     pg.eval_on_selector("#setProactive", "e=>e.click()")
-    until(lambda: pg.is_disabled("#setDesktopNotifications"))
+    until(lambda: gw.get_settings()["proactive_enabled"] is False)
+    until(lambda: pg.evaluate("state.settings.proactive_enabled===false"))
+    assert pg.is_enabled("#setDesktopNotifications")
     # No voices on the device: the sample said nothing and gave no reason.
     pg.click("#stTab-voice")
     # The browser tells of its voices when it has got round to them, in the middle of this on a slow
@@ -274,6 +276,23 @@ def test_a_notice_stays_for_the_pointer_and_goes_with_a_click(pg):
     pg.keyboard.press("Enter")
     sync_api.expect(pg.locator("#appToast.show")).to_have_text("It is back.")
     assert pg.evaluate("document.activeElement.id") == "input"
+
+
+def test_the_mouse_wheel_reaches_every_section_on_a_narrow_window(pg):
+    """In the side panel of Chrome the sections are a strip, and only clicking from one to the next
+    led to the last ones."""
+    pg.set_viewport_size({"width": 420, "height": 700})
+    pg.evaluate("openSettings('general')")
+    pg.hover(".st-tab.active")
+    strip = pg.locator(".st-tabs")
+    assert "at-end" not in strip.get_attribute("class")
+    pg.mouse.wheel(0, 2000)
+    sync_api.expect(strip).to_have_class("st-tabs scrolled at-end")
+    pg.locator(".st-tab", has_text="About").click(timeout=2000)
+    sync_api.expect(pg.locator("#stPaneTitle")).to_have_text("About")
+    pg.hover(".st-tab.active")
+    pg.mouse.wheel(0, -2000)
+    sync_api.expect(strip).to_have_class("st-tabs")
 
 
 def test_the_title_and_the_model_share_the_header_at_every_width(pg):

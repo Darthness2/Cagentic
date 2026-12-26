@@ -235,6 +235,102 @@ def test_a_step_that_stop_came_before_says_so_when_the_chat_is_opened_again() ->
     assert _tool_details(asked[:1], dropped, 0) == []
 
 
+# ------------------------------------------------ taking back a change to a file --
+
+
+class _Writer:
+    """Writes plan.md and corrects it, both in its first answer."""
+
+    host = "http://127.0.0.1:1"
+
+    def __init__(self) -> None:
+        self.asked: list[list[dict]] = []
+
+    def chat(self, **_k) -> dict:
+        return {"role": "assistant", "content": "A plan"}
+
+    def chat_stream_assembled(self, model=None, messages=(), **_k):
+        self.asked.append([dict(m) for m in messages])
+        steps = [
+            ("write_file", {"path": "plan.md", "content": "one\n"}),
+            ("edit_file", {"path": "plan.md", "old_string": "one", "new_string": "two"}),
+        ]
+        said: dict = {"role": "assistant", "content": "Done."}
+        if "write a plan" in messages[-1]["content"]:
+            said["tool_calls"] = [{"function": {"name": n, "arguments": a}} for n, a in steps]
+        yield "done", {"message": said}
+
+
+def _written(gateway, work: Path) -> tuple[_Writer, list[str]]:
+    """Have a reply change plan.md twice, and say by which ids that can be undone."""
+    model = _Writer()
+    gateway._open.engine.client = gateway._open.client = model
+    gateway.agent.state.update(yolo=True)
+    told_live: list[str] = []
+    gateway.run_turn(
+        "write a plan",
+        lambda kind, data: told_live.append(data["edit"]) if kind == "tool_result" else None,
+    )
+    assert (work / "plan.md").read_text() == "two\n"
+    assert [step["edit"] for step in _steps(gateway)] == told_live and all(told_live)
+    return model, told_live
+
+
+def _steps(gateway) -> list[dict]:
+    messages = gateway.current_chat()["messages"]
+    return [step for m in messages for step in m.get("tool_details", ())]
+
+
+def test_what_a_step_did_to_a_file_can_be_undone(gateway, tmp_path) -> None:
+    """Only the terminal had an /undo."""
+    plan = tmp_path / "work" / "plan.md"
+    model, (wrote, corrected) = _written(gateway, plan.parent)
+    left = gateway._open
+    gateway.new_chat()
+    gateway.load_chat(left.id)  # a look at another chat takes nothing away
+    chat = gateway._open
+    assert chat is not left and [step.get("edit") for step in _steps(gateway)] == [wrote, corrected]
+    assert "later step changed plan.md" in gateway.undo_edit(wrote, chat)["error"]
+    assert plan.read_text() == "two\n"
+    assert gateway.undo_edit(corrected, chat) == {"ok": True, "said": "plan.md is as it was before"}
+    assert plan.read_text() == "one\n"
+    assert gateway.undo_edit(wrote, chat)["said"] == "plan.md is deleted again"
+    assert not plan.exists()
+    assert "can't be undone any more" in gateway.undo_edit(wrote, chat)["error"]
+    # The chat says so, and lists no file that isn't there. So does the model hear it.
+    gateway.new_chat()
+    gateway.load_chat(chat.id)
+    shown = _steps(gateway)
+    assert [step["outcome"] for step in shown] == ["1 line added, undone", "+1 \u22121, undone"]
+    assert not any("edit" in step or "wrote" in step["body"] for step in shown)
+    gateway.run_turn("and now?", lambda *_: None)
+    heard = [m["content"] for m in model.asked[-1] if m["role"] == "tool"]
+    assert len(heard) == 2 and all("undone this change" in content for content in heard)
+
+
+def test_undo_leaves_a_file_alone_that_has_changed_since(gateway, tmp_path) -> None:
+    plan = tmp_path / "work" / "plan.md"
+    _model, (_wrote, corrected) = _written(gateway, plan.parent)
+    with gateway._open.lock:
+        assert "reply is being written" in gateway.undo_edit(corrected, gateway._open)["error"]
+    plan.write_text("my own words\n")
+    assert gateway.undo_edit(corrected, gateway._open) == {
+        "error": "plan.md changed after Cagentic's edit, so it was left as it is."
+    }
+    assert plan.read_text() == "my own words\n"
+
+
+def test_after_a_restart_no_undo_is_offered(gateway, tmp_path) -> None:
+    """What the files held before is only in memory. What was undone is said all the same."""
+    _model, (_wrote, corrected) = _written(gateway, tmp_path / "work")
+    assert gateway.undo_edit(corrected, gateway._open)["ok"]
+    again = Gateway(Agent(_NoModel(), "test-model", tmp_path / "work", stream=True), {})
+    shown = again.load_chat(gateway._open.id)["messages"]
+    steps = [step for m in shown for step in m.get("tool_details", ())]
+    assert [step["outcome"] for step in steps] == ["1 line added", "+1 \u22121, undone"]
+    assert not any("edit" in step for step in steps)
+
+
 # ------------------------------------------------ opening a file, and its folder --
 
 

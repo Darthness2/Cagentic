@@ -343,25 +343,31 @@ def delete(session_id: str) -> bool:
     return storage.delete("sessions", session_id) or existed
 
 
+def _entry(session_id: str, stored: str) -> dict | None:
+    """What the list says about a chat. None when it can't be read."""
+    data = _read(session_id, stored)
+    if data is None:
+        return None
+    return {
+        "id": data["id"],
+        "title": data["title"],
+        "model": data.get("model", "?"),
+        "project_id": data.get("project_id", ""),
+        "project": data.get("project"),
+        "workspace": str(data.get("workspace") or ""),
+        "updated_at": data["updated_at"],
+        "turns": sum(1 for m in data["messages"] if m.get("role") == "user"),
+    }
+
+
+# Something else in it is another shape: see `storage.summaries`.
+_ENTRY_SHAPE = ",".join(_entry("", "{}") or ())
+
+
 def list_all() -> list[dict]:
+    """Every chat with its name and its dates, newest first. What is said in them isn't read."""
     storage.migrate_json_files("sessions", sessions_dir().glob("*.json"))
-    out = []
-    for key, stored in storage.texts("sessions"):
-        data = _read(key, stored)
-        if data is None:
-            continue
-        out.append(
-            {
-                "id": data["id"],
-                "title": data["title"],
-                "model": data.get("model", "?"),
-                "project_id": data.get("project_id", ""),
-                "project": data.get("project"),
-                "workspace": str(data.get("workspace") or ""),
-                "updated_at": data["updated_at"],
-                "turns": sum(1 for m in data["messages"] if m.get("role") == "user"),
-            }
-        )
+    out = [entry for _, entry in storage.summaries("sessions", _ENTRY_SHAPE, _entry) if entry]
     out.sort(key=lambda s: s["updated_at"], reverse=True)
     return out
 

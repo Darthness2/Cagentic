@@ -7,8 +7,10 @@ was gone as soon as the app refreshed its list, and a deleted chat came back.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -764,6 +766,55 @@ def test_a_record_in_another_shape_does_not_take_the_others_with_it(home):
 
 
 # -- another program has the file ----------------------------------------------------
+
+
+def test_the_list_reads_only_the_chats_that_changed(home, monkeypatch):
+    """It read every chat at each start and after each reply. Fifty with pictures in them are
+    250 MB, and the window stayed empty for seconds."""
+    for name in ("one", "two", "three"):
+        chat = sessions.make("m", title=name)
+        chat |= {"id": name, "messages": [{"role": "user", "content": f"about {name}"}]}
+        sessions.save(chat)
+    known = sessions.list_all()
+    assert [(c["title"], c["turns"]) for c in known] == [("three", 1), ("two", 1), ("one", 1)]
+
+    read, really = [], sessions._read
+    monkeypatch.setattr(
+        sessions, "_read", lambda key, stored: (read.append(key), really(key, stored))[1]
+    )
+    from_files: list[Path] = []
+    monkeypatch.setattr(storage, "_from_file", from_files.append)
+    storage._MIGRATED.clear()  # as at the next start
+    assert sessions.list_all() == known
+    assert read == [] and from_files == []
+
+    chat = sessions.load("one")
+    chat["messages"].append({"role": "user", "content": "more"})
+    sessions.save(chat)
+    read.clear()
+    assert [(c["title"], c["turns"]) for c in sessions.list_all()][0] == ("one", 2)
+    assert read == ["one"]
+    sessions.delete("two")
+    assert b"two" not in storage.database_path().read_bytes(), "nor what is kept for the list"
+    assert [c["title"] for c in sessions.list_all()] == ["one", "three"]
+
+
+def test_the_list_is_right_after_an_older_version_was_used(home):
+    """0.7.0 knows nothing of what is kept for the list. It writes the chats, and that is all."""
+    chats = [sessions.make("m", title=name) for name in ("one", "two")]
+    for chat in chats:
+        sessions.save(chat)
+    assert {c["title"] for c in sessions.list_all()} == {"one", "two"}
+    renamed = {**chats[0], "title": "renamed in 0.7.0"}
+    with contextlib.closing(sqlite3.connect(storage.database_path())) as db, db:
+        db.execute(
+            """INSERT INTO objects(namespace,key,payload,updated_at) VALUES('sessions',?,?,?)
+               ON CONFLICT(namespace,key) DO UPDATE SET
+                 payload=excluded.payload, updated_at=excluded.updated_at""",
+            (renamed["id"], json.dumps(renamed), renamed["updated_at"]),
+        )
+        db.execute("DELETE FROM objects WHERE key=?", (chats[1]["id"],))
+    assert [c["title"] for c in sessions.list_all()] == ["renamed in 0.7.0"]
 
 
 def test_a_reply_is_saved_even_when_its_file_is_locked(home, monkeypatch):

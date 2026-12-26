@@ -19,6 +19,7 @@ import sys
 import textwrap
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -196,6 +197,8 @@ class ToolContext:
     pending_images: list = field(default_factory=list)
     # What the call did to a memory or a skill (memory.change), for the Undo beside it in the chat.
     undo: dict | None = None
+    # Which entry of the edit history the call made, for the Undo beside a changed file.
+    edit: str = ""
     # Says what a long call is at, to whoever waits for it.
     progress: Callable[[str], None] | None = None
 
@@ -551,8 +554,10 @@ def _record_edit(
         import time as _t
 
         hist: list = getattr(state, "edit_history", None) or []
+        ctx.edit = uuid.uuid4().hex
         hist.append(
             {
+                "id": ctx.edit,
                 "ts": _t.time(),
                 "path": str(path.resolve()),
                 "before": before,
@@ -589,6 +594,66 @@ def _record_edit(
     # leaving the pre-edit fingerprint to trip the staleness guard on our
     # own next write.
     _note_file_version(ctx, path)
+
+
+def revert_edits(entries: list[dict]) -> tuple[int, list[str]]:
+    """Restore the given edit-history entries. Returns (reverted, problems).
+
+    Shared by /undo, /rewind and Undo in the app so that all enforce the same guard: never
+    revert a file the user has touched since Cagentic wrote it. Entries must already be
+    ordered newest-first, because two edits to one file only unwind correctly
+    in reverse.
+
+    All or nothing: with a problem anywhere, no file is touched. /rewind says
+    that it reverted nothing, and with some files already put back the next try
+    found those "changed after Cagentic's edit", so it could never succeed.
+    """
+    problems: list[str] = []
+    now: dict[Path, str | None] = {}
+    for entry in entries:
+        path = Path(entry["path"])
+        created = entry.get("op", "edit") == "create"
+        try:
+            if path not in now:
+                now[path] = _read_text_robust(path) if path.exists() else None
+        except (OSError, ValueError) as exc:
+            problems.append(f"{path} couldn't be read: {getattr(exc, 'strerror', None) or exc}")
+            now[path] = None
+            continue
+        if now[path] is None and not created:
+            problems.append(f"{path} no longer exists")
+        elif now[path] not in (None, entry.get("after", "")):
+            problems.append(f"{path} changed after Cagentic's edit, so it was left as it is")
+        now[path] = None if created else entry.get("before", "")
+    if problems:
+        return 0, list(dict.fromkeys(problems))
+
+    reverted = 0
+    held: dict[Path, bytes | None] = {}
+    for entry in entries:
+        path = Path(entry["path"])
+        try:
+            if path not in held:
+                held[path] = path.read_bytes() if path.exists() else None
+            if entry.get("op", "edit") == "create":
+                path.unlink(missing_ok=True)
+            else:
+                # Same raw write the edit tools use: Path.write_text would
+                # translate "\n" to os.linesep and turn an LF file into CRLF
+                # on Windows, so a revert would leave a whole-file diff behind.
+                _write_text_raw(path, entry.get("before", ""), entry.get("encoding"))
+            reverted += 1
+        except OSError as exc:
+            # A file that another program holds open on Windows: the ones before it go back too.
+            problems.append(f"{path} couldn't be written: {exc.strerror or exc}")
+            for done, data in held.items():
+                try:
+                    if data is not None:
+                        text_files._put(done, data, done.exists())
+                except OSError as again:
+                    problems.append(f"{done}: {again}")
+            return 0, list(dict.fromkeys(problems))
+    return reverted, problems
 
 
 def _syntax_note(p: Path, before: str, after: str) -> str:
@@ -4107,7 +4172,7 @@ def t_skill_save(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-# Every panel kind cagentic/gateway_assets/app.js:buildPanelInner can draw.
+# Every kind of card cagentic/gateway_assets/app.js:cardOf can draw.
 # Keep the two in step: a type missing here is a renderer the model can never
 # reach, and a type here with no case there renders nothing at all.
 _WIDGET_TYPES = {
@@ -4136,8 +4201,8 @@ _WIDGET_TYPES = {
 # The shape `data` must take, per type. Sent to the model in the schema so it
 # doesn't have to guess key names.
 _WIDGET_SHAPES = (
-    "bar/pie: {labels:[str], values:[num]} · "
-    "line: {labels:[str], datasets:[{label,values:[num]}]} · "
+    "bar/pie: {labels:[str], values:[num], unit} · "
+    "line: {labels:[str], datasets:[{label,values:[num]}], unit} · "
     "table: {columns:[str], rows:[[cell]]} · "
     "list: {items:[str]} · "
     "stats: {items:[{label,value}]} · "

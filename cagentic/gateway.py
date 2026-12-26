@@ -40,7 +40,7 @@ import threading
 import time
 import unicodedata
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
@@ -146,7 +146,7 @@ from .services.compact import (
 from .state import ChatState
 from .token_count import count_messages
 from .tool_labels import FOLDED_GROUPS, GROUP_LABELS
-from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups, widget_call
+from .tools import DEFAULT_GROUPS, TOOL_GROUPS, active_groups, revert_edits, widget_call
 from .workspaces import WorkspaceError, WorkspacePolicy, in_words
 
 if TYPE_CHECKING:
@@ -181,6 +181,8 @@ STILL_WORKING = "Cagentic is still working on the previous message."
 REPLY_KEPT = 60.0
 # How many chats that were left still have their to-dos when they are opened again.
 LEFT_KEPT = 30
+# After how many seconds nobody is expected to sit and wait for a reply any more.
+LONG_REPLY = 30.0
 # How often a page that hears nothing for a while is sent a sign of life, in seconds.
 QUIET = 15.0
 # A routine leaves a model on this computer alone until nothing was said for so many seconds.
@@ -780,7 +782,9 @@ def _attachments(text: str, uploads: dict) -> list[dict]:
     return found
 
 
-def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> list[dict]:
+def _tool_details(
+    tool_calls: list[dict], messages: list[dict], start: int, edits: Collection[str] = ()
+) -> list[dict]:
     """Pair an assistant message's stored tool_calls with the result
     messages recorded right after it, in call order.
 
@@ -789,24 +793,25 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
     one {name, summary, ok, first_line} dict per call; ok is None when no
     result was found (e.g. the turn was aborted mid-call). A call the loop
     guard dropped is left out: it never ran, and the live page never showed it.
-    One that Stop came before did stand there, and it says so.
+    One that Stop came before did stand there, and it says so. *edits* are the
+    changes to files that can still be undone.
     """
     from . import tool_labels
     from .engine import _summarize_args
     from .tools import canonical_name, tidy_arguments
 
-    # Tool name, result text, whether it ran, and what it did to a memory or a skill.
-    results: list[tuple[str, str, bool, dict | None]] = []
+    # Tool name, result text, whether it ran, and what it did to a memory or a skill, or a file.
+    results: list[tuple[str, str, bool, dict | None, str]] = []
     for m in messages[start : start + len(tool_calls) * 2]:
         role = m.get("role")
         content = m.get("content") or ""
         ran = not m.get("_unrun") or content.endswith(steps.STOPPED)
         if role == "tool":
-            results.append((m.get("name", "?"), content, ran, m.get("_undo")))
+            results.append((m.get("name", "?"), content, ran, m.get("_undo"), m.get("_edit", "")))
         elif role == "user" and content.startswith("Tool result for "):
             header, _, rest = content.partition("\n")
             called = header[len("Tool result for ") :].rstrip(":")
-            results.append((called, rest, ran, m.get("_undo")))
+            results.append((called, rest, ran, m.get("_undo"), m.get("_edit", "")))
         elif role == "system":
             continue  # loop-steering notes interleave with results
         else:
@@ -824,15 +829,15 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
                 args = {}
         ok = None
         first_line = result = ""
-        ran, undo = True, None
-        for j, (rname, result, ran, undo) in enumerate(results):
+        ran, undo, edit = True, None, ""
+        for j, (rname, result, ran, undo, edit) in enumerate(results):
             if rname == name:
                 ok = not result.startswith("ERROR")
                 first_line = result.splitlines()[0][:300] if result else ""
                 results.pop(j)
                 break
         else:
-            undo = None
+            undo, edit = None, ""
         if ok is not None and not ran:
             continue
         # Under the names the live row had: "Ran command" for a call to `bash` too, and the file
@@ -851,6 +856,8 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
         if undo:
             # False once the memory or the skill has been changed again since.
             detail["undo"] = undo if _learn.kept_by(undo).still_holds(undo) else False
+        if edit in edits:
+            detail["edit"] = edit
         # What these two put on the page besides their row. The stream sends it as an event of
         # its own; a chat opened again has only the call to rebuild it from.
         if name == "show_widget" and ok and first_line.startswith("OK: displayed"):
@@ -881,19 +888,19 @@ def _written_call(messages: list[dict], start: int, content: str) -> tuple[list[
     return [], content
 
 
-# Taught to the gateway's engine only — lets the model create visual output by
-# emitting fenced ```hud blocks of JSON. The web UI parses these out of the
-# reply, renders them in a dedicated workspace, and
-# strips them from the chat text. Purely optional sugar — plain replies still
-# work — but it makes the interface feel alive.
-_HUD_INSTRUCTIONS = """=== Visual workspace ===
-Besides your normal reply, you MAY render visual output in the workspace by emitting one or more
+# Taught to the gateway's engine only — lets the model draw a card by writing a
+# fenced ```hud block of JSON. The page draws it in the reply, where the block
+# stands, and strips the block from the text. Purely optional sugar — plain
+# replies still work — but it makes the interface feel alive.
+_HUD_INSTRUCTIONS = """=== Cards in your reply ===
+Besides your normal reply, you MAY draw cards by writing one or more
 fenced code blocks with the language tag `hud`, each containing a single JSON
-object. Use them when a visual would help — comparisons, status, search hits,
-images, locations, key numbers, charts. Keep prose short when you show a panel.
+object. A card appears in your reply at the place where you write its block.
+Use them when a visual would help — comparisons, status, search hits,
+images, locations, key numbers, charts. Keep prose short when you show a card.
 
-Panel schemas (pick the type that fits; all fields optional except shown):
-  {"panel":"stats","title":"...","items":[{"label":"...","value":"...","accent":"ok|warn|hot"}]}
+Card schemas (pick the type that fits; all fields optional except shown):
+  {"panel":"stats","title":"...","items":[{"label":"...","value":"..."}]}
   {"panel":"metric","title":"...","value":"42","unit":"%","sub":"...","trend":"up|down|flat"}
   {"panel":"list","title":"...","items":["...","..."]}
   {"panel":"table","title":"...","columns":["A","B"],"rows":[["1","2"],["3","4"]]}
@@ -902,33 +909,29 @@ Panel schemas (pick the type that fits; all fields optional except shown):
   {"panel":"alert","level":"info|warn|critical","title":"...","text":"..."}
   {"panel":"progress","title":"...","items":[{"label":"...","pct":75}]}
   {"panel":"map","title":"...","lat":34.05,"lon":-118.24,"label":"..."}
-  {"panel":"bar","title":"...","labels":["Jan","Feb"],"values":[42,87]}
-  {"panel":"line","title":"...","labels":["Mon","Tue"],"datasets":[{"label":"CPU","values":[30,80]}]}
+  {"panel":"bar","title":"...","unit":"...","labels":["Jan","Feb"],"values":[42,87]}
+  {"panel":"line","title":"...","unit":"...","labels":["Mon","Tue"],"datasets":[{"label":"CPU","values":[30,80]}]}
   {"panel":"pie","title":"...","labels":["A","B","C"],"values":[40,35,25]}
-  {"panel":"clear"}   ← clears the output workspace when you want a fresh display
 
-Interactive panels render INLINE in the conversation so the user can act on
-them in context; their choice is sent back to you as a reply:
+Interactive cards let the user answer with a click; their choice is sent
+back to you as a reply:
   {"panel":"actions","title":"...","buttons":[{"label":"Yes, proceed","prompt":"Yes, go ahead"},{"label":"Cancel","prompt":"Cancel that"}]}
   {"panel":"choices","title":"...","prompt":"I choose ","options":["Red","Green","Blue"]}
   {"panel":"form","title":"...","fields":[{"name":"city","label":"City","placeholder":"e.g. Paris"}],"submit":"What's the weather in {city}?","button":"Check"}
   {"panel":"checklist","title":"...","items":["First step","Second step","Third step"]}
 
 Rules:
-- Emit `hud` blocks ONLY for things worth visualizing. Don't wrap every reply.
+- Write `hud` blocks ONLY for things worth visualizing. Don't wrap every reply.
 - Each block = exactly one JSON object, valid JSON, double quotes.
 - Use charts (bar/line/pie) for numeric comparisons, trends, and distributions.
-  They have their own colors; add "color":"#rrggbb" only if the user asks for one.
-- Use interactive panels when you want the user to pick, confirm, or fill in
+  They are drawn in shades of grey; add "color":"#rrggbb" only if the user asks for one.
+- Use interactive cards when you want the user to pick, confirm, or fill in
   something — clicking a button/choice or submitting a form sends that text
   back to you as their next message, so phrase prompts as the user would reply.
 - For `form`, the `submit` string is a template; {name} placeholders are filled
   with the matching field values when the user submits.
-- Emit {"panel":"clear"} before new panels when replacing the previous display.
-- After tool calls that return structured data, a matching panel is a nice touch.
-- Still write a brief natural-language reply alongside the panels.
-- Data panels appear in the output workspace; interactive panels appear inline
-  in the chat so the user can act on them in context.
+- After tool calls that return structured data, a matching card is a nice touch.
+- Still write a brief natural-language reply alongside the cards.
 """
 
 
@@ -1103,6 +1106,8 @@ class Gateway:
         # while the one that is done, because a page can have asked for it just before.
         self._replies: dict[str, Reply] = {}
         self._replies_lock = threading.Lock()
+        # What a page has shown to a person: finished replies and cards that wait, by their ids.
+        self._noticed: set[str] = set()
         # Replies that were stopped before their message got here, see `abort_generation`.
         self._stopped: deque[str] = deque(maxlen=50)
         self._names: deque[str] = deque(maxlen=500)  # of the replies that were begun
@@ -2240,11 +2245,15 @@ class Gateway:
                 reply.end()
                 if unseen:
                     self._keep_unseen(reply.chat)
+                reply.notice = self._reply_notice(reply)
 
         with self._replies_lock:
             self._names.append(reply.id)
             reply.stop_asked = reply.id in self._stopped
             now = time.monotonic()
+            last = self._replies.get(reply.chat)
+            if last is not None and last.over and now - last.ended < 2:
+                reply.since = last.since
             for chat, done in list(self._replies.items()):
                 if done.over and now - done.ended > REPLY_KEPT:
                     del self._replies[chat]
@@ -2329,6 +2338,46 @@ class Gateway:
                 "chat": chat.id,
             }
         return waits
+
+    def _reply_notice(self, reply: Reply) -> dict | None:
+        """What to tell somebody who did something else while a long reply was written; None about
+        a short one, and one that they stopped."""
+        if time.monotonic() - reply.since < LONG_REPLY:
+            return None
+        try:
+            known = self._known(reply.chat)
+            session = known.session if known else sessions.load(reply.chat)
+            messages = known.engine.messages if known else (session or {}).get("messages")
+            if not session or not messages:  # it was deleted
+                return None
+            ending, problem = messages[-1].get("ending") or {}, reply.problem
+            if not problem and ending.get("how") == "failed":
+                problem = ending["text"]
+            # An edit that was stopped is "undone": the chat is as it was before.
+            if not problem and (ending.get("how") == "stopped" or reply.outcome.get("undone")):
+                return None
+            last = self.render_messages(messages[-1:])
+            text = "".join(m["content"] for m in last if m["role"] == "assistant")
+            return proactive.reply_done(reply.chat, _shown_title(session), text, problem)
+        except Exception:
+            _log.warning("could not say that a reply is done", exc_info=True)
+            return None
+
+    def unnoticed(self) -> dict[str, dict]:
+        """What somebody who does something else should hear, by ids: what waits for them, and
+        each long reply that is done. Not what a page has shown them: the app's window isn't the
+        only one, there are the browser and its side panel, and a page says so (see `beside`)."""
+        news = self.waiting()
+        with self._replies_lock:
+            news |= {r.id: r.notice for r in self._replies.values() if r.notice}
+        return {key: item for key, item in news.items() if key not in self._noticed}
+
+    def _notice(self, chat_id: str) -> None:
+        """A person has this chat before them."""
+        self._noticed.update(key for key, p in self.waiting().items() if p["chat"] == chat_id)
+        reply = self.reply_in(chat_id) if chat_id else None
+        if reply is not None and reply.over:
+            self._noticed.add(reply.id)
 
     def works_alone(self) -> bool:
         """Is something going on that needs nobody, only a computer that stays awake?
@@ -2488,6 +2537,8 @@ class Gateway:
     def beside(self, chat: str, looking: bool = False) -> dict:
         """What goes on in the background of a chat, and what has ended there since the person's
         last message, for the page that shows it. *looking*: the person has it before them."""
+        if looking:
+            self._notice(chat)
         with self._chat_lock:
             now, jobs = time.time(), background.jobs_of(chat)
             running = [
@@ -2547,13 +2598,17 @@ class Gateway:
                 self._seen(chat_id)
         return out
 
-    def render_messages(self, messages: list[dict], uploads: dict | None = None) -> list[dict]:
+    def render_messages(
+        self, messages: list[dict], uploads: dict | None = None, edits: Collection[dict] = ()
+    ) -> list[dict]:
         """Turn stored messages into display items for the web UI. *uploads* is what the chat
-        keeps about the files that were attached in it."""
+        keeps about the files that were attached in it, and *edits* are its changes to files that
+        can still be undone."""
         out: list[dict] = []
         visible_users = _visible_user_indices(messages)
         summarised = summarised_turn(messages)
         uploads = uploads or {}
+        undoable = {str(entry.get("id")) for entry in list(edits)}
         for i, m in enumerate(messages):
             role = m.get("role")
             if role == "system":
@@ -2620,13 +2675,43 @@ class Gateway:
                     if tool_calls:
                         # Rich per-call info (args summary + outcome) so
                         # clients can re-render tool chips after a reload.
-                        msg["tool_details"] = _tool_details(tool_calls, messages, i + 1)
+                        msg["tool_details"] = _tool_details(tool_calls, messages, i + 1, undoable)
                     out.append(msg)
             # What the page said beside the text (see _ReplyRecord). A tool's result has no
             # item of its own, so what followed one goes with the message that called it.
             if out and m.get("_notes"):
                 out[-1].setdefault("notes", []).extend(m["_notes"])
         return out
+
+    def undo_edit(self, edit: str, chat: _Chat) -> dict:
+        """Take back what one step of a chat did to a file, as /undo does in the terminal."""
+        if not chat.lock.acquire(blocking=False):
+            return {"error": "A reply is being written. Undo this when it is finished."}
+        try:
+            self._catch_up(chat)
+            state = chat.engine.state
+            step = next((m for m in chat.engine.messages if edit and m.get("_edit") == edit), None)
+            later = list(state.edit_history)
+            while later and later[0].get("id") != edit:
+                del later[0]
+            if step is None or not later:
+                return {"error": "This change can't be undone any more."}
+            change = later.pop(0)
+            path = change["path"]
+            name = Path(path).name
+            if any(entry["path"] == path for entry in later):
+                return {"error": f"A later step changed {name} as well. Undo that one first."}
+            undone, problems = revert_edits([change])
+            if not undone:
+                return {"error": problems[0].replace(path, name) + "."}
+            state.update(edit_history=[e for e in state.edit_history if e is not change])
+            step["content"] = f"{step['content']}\n{steps.UNDONE}"
+            step.pop("_sent", None)
+            self._save_current(chat, touch=False)
+        finally:
+            chat.lock.release()
+        back = "is deleted again" if change["op"] == "create" else "is as it was before"
+        return {"ok": True, "said": f"{name} {back}"}
 
     def add_page(self, page: dict, chat: _Chat | None = None) -> tuple[dict, int]:
         """Keep the page beside the extension's side panel as a file for the next message.
@@ -2846,6 +2931,7 @@ class Gateway:
             "messages": self.render_messages(
                 messages if reply is None else _asked_so_far(messages, reply),
                 chat.session.get("uploads"),
+                chat.engine.state.edit_history,
             ),
             # A new chat isn't in the list yet, so nothing else says which project it was started in.
             "project_id": chat.session.get("project_id") or "",
@@ -7585,6 +7671,11 @@ class _Handler(BaseHTTPRequestHandler):
             chat = self._shown_chat(b, away=True)
             result, status = gw.show_file(str(b.get("path") or ""), str(b.get("how") or ""), chat)
             self._json(result, status=status)
+            return
+        if path == "/api/files/undo":
+            b = self._body()
+            result = gw.undo_edit(str(b.get("edit") or ""), self._shown_chat(b, away=True))
+            self._json(result, status=400 if result.get("error") else 200)
             return
         if path == "/api/chats/rename":
             b = self._body()

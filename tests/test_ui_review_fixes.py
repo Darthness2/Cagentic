@@ -319,9 +319,9 @@ def test_copying_code_keeps_the_buttons_icon() -> None:
 
 
 def test_copying_a_reply_copies_its_markdown() -> None:
-    assert "row._rawParts" in _function("replyText")
+    assert "body._raw" in _function("replyText")
     assert "replyText(row)" in _function("wireReplyActions")
-    assert "_rawParts" in _function("settleLiveBody")
+    assert "body._raw=live.raw" in _function("settleLiveBody")
 
 
 def test_the_sidebar_comes_before_the_conversation_in_tab_order() -> None:

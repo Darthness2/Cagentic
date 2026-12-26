@@ -242,7 +242,8 @@ class TestUploads(_GatewayCase):
 
     def test_a_file_a_model_can_not_read_is_refused_and_not_kept(self) -> None:
         for name, data, why in (
-            ("photo.heic", b"\0\0\0 ftypheic", "PNG or JPEG"),
+            ("photo.heic", b"\0\0\0 ftypheic", "save it as a JPEG"),
+            ("scan.tiff", b"II*\0", "PNG or JPEG"),
             ("old.xls", b"\xd0\xcf\x11\xe0" + b"\0" * 40, "save it as .xlsx"),
             ("locked.xlsx", b"\xd0\xcf\x11\xe0" + b"\0" * 40, "password"),
             ("cut.docx", _docx("hello")[:50], "damaged"),
@@ -583,6 +584,10 @@ class TestEditNamesOneMessage(_GatewayCase):
                 leave()
             self.assertTrue(self.gw._turn_lock.acquire(timeout=10))
             self.gw._turn_lock.release()
+            # The lock comes back a moment before the reply is over. A page that looks in between
+            # is shown the question and reads the rest from the events, so this one does too.
+            for event in self.gw.reply_in(self.gw._open.id).read(patience=10):
+                self.assertIsNotNone(event, "the reply never ended")
             self.assertEqual(self._shown(), [said, f"re: {said}"])
 
     def test_a_message_that_is_stopped_at_once_stays_in_the_chat(self) -> None:

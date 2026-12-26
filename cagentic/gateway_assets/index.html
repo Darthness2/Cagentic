@@ -43,7 +43,6 @@
   <symbol id="i-warning" viewBox="0 0 24 24"><path d="M12 4 2.5 20h19zM12 10v4M12 17.5v.01"/></symbol>
   <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19h14"/></symbol>
   <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></symbol>
-  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M5 20v-8M12 20V4M19 20v-5"/></symbol>
   <symbol id="i-cube" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12 4 7.5"/></symbol>
   <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5H5V6h5"/></symbol>
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
@@ -269,29 +268,6 @@
       <div class="drop-sub">Pictures, PDFs, Office files, text and code</div>
     </div>
   </div>
-</div>
-
-<!-- Rich outputs use a stable workspace that keeps the conversation readable.
-     On narrow screens this becomes a focused, keyboard-accessible sheet. -->
-<aside id="workspacePane" class="workspace-pane hidden" role="region" aria-labelledby="workspaceTitle" aria-hidden="true">
-  <div class="workspace-head">
-    <div class="workspace-heading">
-      <span class="workspace-kicker">Workspace</span>
-      <strong id="workspaceTitle">Outputs</strong>
-    </div>
-    <span id="workspaceCount" class="workspace-count" role="status" aria-live="polite"></span>
-    <button id="workspaceCloseBtn" class="icon-btn" type="button" title="Close outputs" aria-label="Close output workspace">
-      <svg class="ico" aria-hidden="true"><use href="#i-close"/></svg>
-    </button>
-  </div>
-  <div id="windowLayer" class="workspace-content"></div>
-</aside>
-
-<div id="restorePill" class="restore-pill" style="display:none">
-  <button id="restorePillBtn" class="restore-pill-trigger" type="button" aria-haspopup="menu" aria-controls="restoreDropdown" aria-expanded="false">
-    <svg class="ico sm restore-pill-icon" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="restore-pill-count">0</span> outputs
-  </button>
-  <div class="restore-dropdown" id="restoreDropdown" role="menu" aria-label="Closed outputs"></div>
 </div>
 
 <div id="backdrop" class="backdrop hidden"></div>
@@ -724,7 +700,7 @@
               <label class="toggle"><input id="setProactive" type="checkbox" data-setting="proactive_enabled" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setDesktopNotifications">Desktop notifications</label><small>Show them on the desktop while you are in another window, also when Cagentic’s window is closed. With this off, you only see them at the bell in this window.</small></div>
+              <div class="st-label"><label for="setDesktopNotifications">Desktop notifications</label><small>Show reminders on the desktop, and long replies that are done or need you, while you are in another window or this one is closed. With this off, you only see them in this window.</small></div>
               <label class="toggle"><input id="setDesktopNotifications" type="checkbox" data-setting="desktop_notifications" /><span></span></label>
             </div>
           </div>

@@ -110,8 +110,8 @@ class AppState:
     # doesn't speak of a chat, and doesn't send the user to Settings for what only it lacks.
     unattended: bool = False
 
-    # Edit history for /undo, /diff and /rewind: list of
-    #   {"ts", "path", "before", "after", "op", "turn"}
+    # Edit history for /undo, /diff and /rewind, and for Undo in the app: list of
+    #   {"id", "ts", "path", "before", "after", "op", "turn"}
     # `turn` groups edits by the user turn that caused them, which is what
     # makes /rewind able to undo "everything since turn N" as one unit.
     edit_history: list[dict] = field(default_factory=list)
