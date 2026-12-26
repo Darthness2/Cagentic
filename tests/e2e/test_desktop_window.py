@@ -119,6 +119,27 @@ def test_an_update_can_be_cancelled_and_the_right_thing_tried_again(pg):
     assert called(pg) == [["check_for_updates"]]
 
 
+def test_an_update_that_waits_says_for_what_and_need_not_wait(pg):
+    """Behind a dev server it said "as soon as Cagentic has finished its reply", for ever."""
+    card = pg.locator("#cagentic-update")
+    pg.evaluate("openSettings('about')")
+    for reason, words in (
+        ("download", "your model has finished downloading"),
+        ("reply", "Cagentic has finished its reply"),
+        ("background", "what runs in the background has ended"),
+        ("terminal", "you close Cagentic in your terminal"),
+    ):
+        update_is(pg, "waiting", reason=reason)
+        sync_api.expect(card).to_contain_text(f"It installs as soon as {words}, then reopens here.")
+        if reason != "terminal":  # only its owner can close that one
+            sync_api.expect(pg.locator("#cu-settings")).to_contain_text(f"when {words}")
+        assert pg.locator("#cagentic-update .cu-primary").count() == (reason != "terminal")
+    update_is(pg, "waiting", reason="background")
+    pg.evaluate("closeSettings()")
+    pg.click("#cagentic-update .cu-primary:has-text('Restart now')")
+    assert called(pg) == [["restart_now"]]
+
+
 def test_settings_say_where_the_update_stands_after_remind_me_later(pg):
     update_is(pg, "available", later=True)
     pg.evaluate("openSettings('about')")

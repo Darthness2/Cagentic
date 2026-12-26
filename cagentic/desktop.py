@@ -1218,10 +1218,14 @@ class DesktopApp:
             return ""
         if self._warning("quit_warning"):
             return "download"
+        # A dev server has no end. "As soon as Cagentic has finished its reply", said the card about
+        # one, with no reply in sight, and the update never came.
+        if self._warning("background_warning") and not self._warning("replies_warning"):
+            return "background"
         return "reply" if self.gateway.is_busy() else ""
 
     def restart_now(self) -> None:
-        """The update card's "Restart now", while a download holds the update off."""
+        """The update card's "Restart now", while something that a restart ends holds it off."""
         if self._agrees("Restart Cagentic?", "Restart anyway"):
             self.updates.do_not_wait()
 

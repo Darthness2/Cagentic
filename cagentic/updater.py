@@ -649,7 +649,8 @@ class UpdateManager:
         self._on_restart = on_restart
         self._checker = checker
         self._cli_running = cli_running
-        self._at_work = at_work  # what a restart would cut off: "download", "reply" or nothing
+        # What a restart would cut off: "download", "reply", "background" or nothing.
+        self._at_work = at_work
         self._later: dict = later if isinstance(later, dict) else {}
         self._on_later = on_later
         self._lock = threading.Lock()
@@ -780,7 +781,7 @@ class UpdateManager:
         self._offer(update, later=self._put_off(update))
 
     def do_not_wait(self) -> None:
-        """Restart although that throws a download away. A terminal session it still waits for."""
+        """Restart although that cuts something off. A terminal session it still waits for."""
         self._hurry = True
         self._look_again.set()
 
@@ -797,7 +798,7 @@ class UpdateManager:
         self._offer(update)
 
     def _waits_for(self) -> str:
-        """What holds the installer off right now: "terminal", "download", "reply" or nothing."""
+        """What holds the installer off right now: "terminal", what `at_work` says, or nothing."""
         if self._cli_running():
             return "terminal"
         return "" if self._hurry else self._at_work()

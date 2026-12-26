@@ -232,7 +232,8 @@
       downloading: 'Downloading version ' + (s && s.version) + '…',
       waiting: next + ' installs ' + ({
         download: 'when your model has finished downloading',
-        reply: 'when Cagentic has finished its reply'
+        reply: 'when Cagentic has finished its reply',
+        background: 'when what runs in the background has ended'
       }[s && s.reason] || 'when your terminal sessions close'),
       restarting: 'Restarting to finish the update…',
       error: s && s.doing === 'install' ? 'The update didn’t work' : 'Couldn’t check for updates'
@@ -310,14 +311,16 @@
     }
     // The installer also replaces the terminal CLI, so it holds off while `cagentic` is open in
     // a terminal rather than ending that conversation (updater.py, enter_cli_session). And it
-    // restarts the app, which would throw away a download or cut a reply short.
+    // restarts the app, which would throw away a download, cut a reply short or end a server.
+    // "Restart now" says what that is and asks. A terminal only its owner can close.
     if (step === 'waiting') {
       el.appendChild(text('p', 'cu-title', 'Cagentic ' + s.version + ' is ready'));
       el.appendChild(text('p', 'cu-note', 'It installs as soon as ' + ({
         download: 'your model has finished downloading',
-        reply: 'Cagentic has finished its reply'
+        reply: 'Cagentic has finished its reply',
+        background: 'what runs in the background has ended'
       }[s.reason] || 'you close Cagentic in your terminal') + ', then reopens here.'));
-      if (s.reason === 'download') {
+      if (s.reason !== 'terminal') {
         var now = text('button', 'cu-primary', 'Restart now');
         now.type = 'button';
         now.onclick = function () { call('restart_now'); };

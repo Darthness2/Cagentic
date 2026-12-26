@@ -777,6 +777,34 @@ def test_restart_now_asks_and_then_does_not_wait_for_the_download(monkeypatch, t
     assert launched and len(app.window.questions) == 2, "the restart itself doesn't ask again"
 
 
+def test_an_update_behind_a_dev_server_says_so_and_can_go_ahead(monkeypatch, tmp_path):
+    """It waited "as soon as Cagentic has finished its reply" for a server, which has no end."""
+    from test_desktop_app import downloading_app
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    app = downloading_app(tmp_path, monkeypatch, answers=[True])
+    server = "A command is still running: npm run dev. If you quit now, it stops."
+    app.gateway.quit_warning = lambda: ""
+    app.gateway.background_warning = lambda: server
+    app.gateway.is_busy = lambda: True
+    app.gateway.replies_warning = lambda: "The reply isn't finished."
+    assert app._restart_cuts_off() == "reply", "that ends by itself"
+    app.gateway.replies_warning = lambda: ""
+    monkeypatch.setattr(updater, "WAIT_FOR_CLI_SECONDS", 60)  # so only the click can end the wait
+    monkeypatch.setattr(updater, "download", lambda u, progress, cancelled=None: tmp_path / "s.exe")
+    launched: list[Path] = []
+    monkeypatch.setattr(updater, "launch_installer", launched.append)
+    app.updates._checker = lambda: updater.parse_manifest(signed(), KEY)
+    app.updates._cli_running = lambda: False
+    app.updates.check_now()
+    app.updates.install()
+    until(lambda: app.updates.state.get("reason") == "background")
+    app.restart_now()
+    assert app.window.questions[0]["message"] == server
+    until(lambda: app.window.destroyed)
+    assert launched
+
+
 def test_a_terminal_started_mid_install_waits_for_it(monkeypatch, capsys):
     held = iter([True, True, False])
     created: list[str] = []
