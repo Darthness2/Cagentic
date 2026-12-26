@@ -1534,6 +1534,27 @@ def test_a_download_shows_how_far_it_is_outside_the_window_too(dialog: Dialog) -
     dialog.page.wait_for_selector("#mbDownloads .mb-dl")
 
 
+def test_a_model_that_is_only_tried_out_is_no_download_any_more(dialog: Dialog) -> None:
+    """Magnitude tries a new model out for up to five minutes: "Downloading … 100%" all that time,
+    and the next download stood at "80%" with its first byte."""
+    page, trying = dialog.page, "Downloaded. Making sure it runs…"
+    here = pull("gemma3:4b", total=8 * GB, completed=8 * GB, status=trying, usable=True)
+    comes = pull("qwen3:8b", total=2 * GB, completed=GB // 2, status="Downloading…")
+    dialog.says[PULLS] = {"pulls": [comes, here]}
+    page.reload()
+    page.wait_for_selector("#sidebarPullBadge:has-text('25%')")
+    page.click("#modelSwitch")
+    assert page.inner_text("#mmPulls") == "Downloading Qwen3 8B · 25%"
+    dialog.says[PULLS] = {"pulls": [here]}
+    page.wait_for_selector(f"#mmPulls:has-text('Gemma 3 4B: {trying}')")
+    assert page.inner_text("#sidebarPullBadge") == "100%"
+    # From its first moment on, a small model is so many of its MB, not "0 GB of 523 MB".
+    small = pull("qwen3:0.6b", total=523_000_000, status="Downloading…")
+    dialog.says[PULLS] = {"pulls": [small]}
+    page.click("#mmPulls")
+    page.wait_for_selector("#mbDownloads .mb-dl-meta:has-text('0 of 523 MB')")
+
+
 def test_a_download_that_cagentic_was_closed_on_is_told_when_it_opens(dialog: Dialog) -> None:
     """Somebody lets it run over night, and Windows restarts for an update. The only word about it
     was in the Models window, which nobody opens to look for one."""

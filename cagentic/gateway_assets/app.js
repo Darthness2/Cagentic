@@ -4813,7 +4813,7 @@ function describeModel(spec){
   const st=modelState(spec), name=modelTitle(spec), secs=st.since?Math.floor((Date.now()-st.since)/1000):0;
   if(st.kind==='none'){
     const p=comingModel(); if(!p) return {dot:'',text:'',tip:'Choose a model to chat with'};
-    return {dot:'busy',text:p.waiting?'Waiting':'Downloading'+(p.total?' '+mbPercent(p)+'%':'…'),tip:'It answers your messages as soon as it is here.'};
+    return {dot:'busy',text:p.waiting?'Waiting':p.usable?'Almost ready':'Downloading'+(p.total?' '+mbPercent(p)+'%':'…'),tip:'It answers your messages as soon as it is here.'};
   }
   if(st.kind==='cloud'){
     const who=providerName(spec)||'Ollama';
@@ -8874,7 +8874,7 @@ function mbLeft(seconds){
 // try, for Ollama), what for.
 function mbProgress(p){
   if(p.stopping) return 'Stopping…';
-  const all=fmtSize(p.total), unit=all.slice(all.indexOf(' ')), done=fmtSize(p.completed)||'0 GB';
+  const all=fmtSize(p.total), unit=all.slice(all.indexOf(' ')), done=fmtSize(p.completed)||'0'+unit;
   const far=p.total?(done.endsWith(unit)?done.slice(0,-unit.length):done)+' of '+all:'';
   if(p.waiting) return (far&&p.completed<p.total?far+'. ':'')+p.status;
   if(!far||p.completed>=p.total||!/^Downloading/.test(p.status)) return p.status;
@@ -8899,13 +8899,16 @@ function mbUpdateProgress(){
 // Outside the window, downloads show on the sidebar's Models button and in the model menu. The badge
 // was a bare "1", which said that something was going on and not how far it was.
 function mbPaintPulls(){
-  const running=mb.pulls.filter(p=>p.state==='running'), ready=mb.pulls.find(p=>p.state==='done'&&!p.warning), failed=mb.pulls.find(p=>p.state==='error'||p.warning);
+  // One that is here and only tried out, minutes with a big one, was "Downloading … 100%", and it
+  // lifted the next download to 80% with its first byte.
+  const goes=mb.pulls.filter(p=>p.state==='running'), trying=goes.find(p=>p.usable), running=goes.filter(p=>!p.usable);
+  const ready=mb.pulls.find(p=>p.state==='done'&&!p.warning), failed=mb.pulls.find(p=>p.state==='error'||p.warning);
   const total=running.reduce((a,p)=>a+p.total,0), pct=total?Math.floor(running.reduce((a,p)=>a+p.completed,0)/total*100)+'%':'';
   const is=p=>modelTitle(p.model);
   const one=running.length===1?(running[0].waiting?is(running[0])+' waits to go on':'Downloading '+is(running[0])):running.length?'Downloading '+running.length+' models'
-    :failed?is(failed)+(failed.warning?' can’t run here':' wasn’t downloaded'):ready?is(ready)+' is ready to use':'';
+    :failed?is(failed)+(failed.warning?' can’t run here':' wasn’t downloaded'):trying?is(trying)+': '+trying.status:ready?is(ready)+' is ready to use':'';
   const text=one&&running.length&&pct?one+' \u00b7 '+pct:one, badge=$('#sidebarPullBadge'), strip=$('#mmPulls');
-  const short=running.length?pct||'\u2026':failed?(failed.warning?'Can’t run':'Failed'):ready?'Ready':'';
+  const short=running.length?pct||'\u2026':failed?(failed.warning?'Can’t run':'Failed'):trying?'100%':ready?'Ready':'';
   badge.classList.toggle('hidden',!short); if(badge.textContent!==short) badge.textContent=short;
   if(state.settings&&!state.settings.model) paintModelState();
   $('#sidebarModelsBtn').title=text;
