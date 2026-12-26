@@ -5264,7 +5264,7 @@ class Gateway:
         row = next((r for r in rows if self._model_id(r["name"]) == key), {})
         if big or status["ollama"] != "slow":
             return row, True
-        return row, None if self.model_memory.still_asking() else False
+        return row, False if self.model_memory.never_says() else None
 
     def _bring_in_model(self, engine, emit, call: hang_up.Call) -> int:
         """Have this turn's local model in memory before anything is asked of it. Returns the

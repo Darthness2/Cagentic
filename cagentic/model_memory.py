@@ -166,11 +166,14 @@ class ModelMemory:
         self._cancelled: set[str] = set()  # models whose last load somebody ended
         self._freeing: list[str] = []  # what Ollama was asked to free and hasn't answered yet
         self._ollama = Latest(self._ask)
-        self.still_asking = self._ollama.still_asking
         self.is_silent = self._ollama.is_silent
 
     def _host(self) -> str:
         return getattr(self._client(), "host", "")
+
+    def never_says(self) -> bool:
+        """Is something there that answers, but not what is loaded? Only slow is something else."""
+        return not self._ollama.still_asking() and self._ollama.last().error is not None
 
     def _ask(self) -> tuple[str, list[dict] | None]:
         """What is loaded, and where that was asked; None when Ollama isn't running."""

@@ -615,7 +615,7 @@ def test_windows_takes_two_seconds_to_say_that_ollama_is_off(monkeypatch) -> Non
     status = memory.status()
     assert (status["ollama"], status["available"]) == ("slow", False), "nothing is known yet"
     fake.awake.set()
-    _until(lambda: not memory.still_asking())
+    _until(lambda: not memory._ollama.still_asking())
     fake.awake.clear()
     assert memory.status()["ollama"] == "stopped"
     fake.host = "http://192.168.1.5:11434"

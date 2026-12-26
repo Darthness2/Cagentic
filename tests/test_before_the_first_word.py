@@ -522,6 +522,24 @@ def test_a_slow_ollama_is_given_time_to_say_what_is_loaded(gw, ollama, monkeypat
     assert turn.text("delta") == "Hello there."
 
 
+def test_an_answer_just_after_the_look_gave_up_is_not_taken_for_none(
+    gw, ollama, monkeypatch
+) -> None:
+    # A busy Ollama said what is loaded in the moment after we had stopped waiting for it. That
+    # counted as a server that never says, so the model was asked at once: it loaded all the same,
+    # but nobody could see it or cancel it.
+    status, late = gw.model_memory.status, [True]
+
+    def just_missed(wait: bool = True) -> dict:
+        said = status(wait)
+        return {**said, "models": [], "ollama": "slow"} if late and late.pop() else said
+
+    monkeypatch.setattr(gw.model_memory, "status", just_missed)
+    turn = Turn(gw)
+    assert turn.ends_within(10)
+    assert [d["state"] for k, d in turn.events if k == "model"][-1:] == ["ready"]
+
+
 @pytest.mark.parametrize("load_began", [False, True], ids=["before the load", "in the load"])
 def test_an_ollama_that_has_stopped_answering_is_what_the_message_waits_for(
     gw, ollama, monkeypatch, load_began
