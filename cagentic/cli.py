@@ -1213,14 +1213,18 @@ def repl(
     def _choose_model() -> model_choice.Model | None:
         """`/model` alone: the list and the question of a first start, where Enter keeps the model
         in use. It said the name of that one and sent people to `/models`, then back again."""
+        nonlocal shown_models
+        numbers: list[str] = []  # for a "/load 3" below the list, whatever came of the question
         try:
-            return model_choice.choose(cfg, current=_active_spec())
+            return model_choice.choose(cfg, current=_active_spec(), numbers=numbers)
         except model_choice.Unusable as exc:
             ui.warn(str(exc))
             if exc.in_chat:
                 ui.meta(exc.in_chat)
         except (EOFError, KeyboardInterrupt):
             print()
+        finally:
+            shown_models = numbers or shown_models
         return None
 
     def _download_for(name: str) -> model_choice.Model | None:

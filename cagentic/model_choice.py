@@ -701,14 +701,16 @@ def choose(
     trouble: Unusable | None = None,
     first: bool = False,
     near: str = "",
+    numbers: list[str] | None = None,
 ) -> Model:
     """Ask which model to use until the answer is one that can be talked to.
 
     *current* is the one marked in the list and taken on Enter, *near* the one that a slip most
     likely meant, which Enter takes first. *among* are the few to list when the name already given
     fits those, and *trouble* is why Ollama has none to add. On a *first* start
-    with just one model there is nothing to ask. Raises `Unusable` when there is nothing to choose
-    from; Ctrl+C and Ctrl+D go through to the caller.
+    with just one model there is nothing to ask. *numbers* takes in what each number on the screen
+    stands for. Raises `Unusable` when there is nothing to choose from; Ctrl+C and Ctrl+D go through
+    to the caller.
     """
     from . import desktop
 
@@ -749,6 +751,8 @@ def choose(
         ui.meta("or any other name from ollama.com/library or huggingface.co")
     label = "Number or name" if usable else "Number or name to download"
     while True:
+        if numbers is not None:
+            numbers[:] = shown
         answer = _which(label, default) or default
         if not answer:
             ui.meta("type one of the numbers, or Ctrl+C to leave")

@@ -515,6 +515,23 @@ def test_model_alone_lists_them_and_asks(chat, ollama, answers, monkeypatch) -> 
     assert agent.state.active_model_spec == config.load()["model"] == "llama3.2:3b"
 
 
+@pytest.mark.parametrize("answer", ["", KeyboardInterrupt])
+def test_a_number_means_the_row_of_the_question_too(chat, ollama, monkeypatch, answer) -> None:
+    """`/model` shows the list as well. "/unload 3" below it counted the models in memory instead:
+    "There is no number 3 in the list: it has 1", or it unloaded another one than the third."""
+    ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b"), tag("gemma3:4b")]
+    monkeypatch.setattr(ui, "keyboard_attached", lambda: True)
+
+    def types(_label: str, _default: str = "") -> str:
+        if answer:
+            raise answer
+        return ""
+
+    monkeypatch.setattr(ui, "input_prompt", types)
+    said, _ = chat("/load gemma3:4b", "/model", "/unload 3")
+    assert "Gemma 3 4B is unloaded" in said and "no number 3" not in said
+
+
 def test_model_alone_takes_no_answer_from_a_script(chat, ollama, answers) -> None:
     """The next line of a file is its next command."""
     ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b", 2.0)]
