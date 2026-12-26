@@ -3463,8 +3463,8 @@ def command_result(
 
 TIMED_OUT_NOTE = (
     "NOTE: it was ended, with everything it started. Pass a longer timeout if it needs one. "
-    "A server or a watcher never finishes: use bash_async for that. If it was waiting for "
-    "input, it can't get any here."
+    "A server, a watcher or a program with a window never finishes: use bash_async for that. "
+    "If it was waiting for input, it can't get any here."
 )
 
 
@@ -5692,7 +5692,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "bash_async",
-            "description": "Run a shell command in the background: a server, a watcher, anything slow. Returns a job id for task_status (what it printed so far) and task_wait. No network unless you pass network=true. It ends when Cagentic closes. Like run_bash, it writes only inside the workspace.",
+            "description": "Run a shell command in the background: a server, a watcher, a program with a window, anything slow. Returns a job id for task_status (what it printed so far) and task_wait. No network unless you pass network=true. It ends when Cagentic closes. Like run_bash, it writes only inside the workspace.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -6261,9 +6261,9 @@ def _shell_on_windows(schema: dict) -> dict:
             "type into it: pass -y and the like. Every call starts in that folder again."
         ),
         "bash_async": (
-            "Run a shell command in the background: a server, a watcher, anything slow. Returns a "
-            "job id for task_status (what it printed so far) and task_wait. It ends when Cagentic "
-            "closes."
+            "Run a shell command in the background: a server, a watcher, a program with a window, "
+            "anything slow. Returns a job id for task_status (what it printed so far) and "
+            "task_wait. It ends when Cagentic closes."
         ),
         "powershell": "Run a PowerShell command. The user approves each call."
         # What nearly every PC has, and what models write for the newer one.
