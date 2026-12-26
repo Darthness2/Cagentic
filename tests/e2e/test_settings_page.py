@@ -746,6 +746,15 @@ def test_tuning_says_once_which_rows_count_for_the_model_in_use(gw, pg):
     assert "loads the model again with your next message" in pg.inner_text("#tnMore .st-note")
 
 
+def test_the_menus_way_to_the_dials_is_called_what_the_page_is(gw, pg):
+    # "Model settings" opened a page called "Tuning", with another one called "Models" beside it.
+    link = pg.locator("#mmTuning")
+    name = link.text_content()
+    pg.evaluate("document.querySelector('#mmTuning').click()")
+    until(lambda: pg.locator("#stPane-tuning").is_visible())
+    assert pg.inner_text("#stPaneTitle") == name
+
+
 def test_a_context_length_that_is_too_much_says_so_before_it_is_loaded(gw, pg):
     # 256K on a model that hardly fits said only "Saved", and minutes later the load failed.
     local = Local(pg)
