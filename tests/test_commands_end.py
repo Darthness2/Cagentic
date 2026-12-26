@@ -328,6 +328,51 @@ def test_a_folder_on_a_network_drive_goes_by_its_letter(monkeypatch) -> None:
         assert processes.by_its_letter(as_it_is) == as_it_is
 
 
+def test_which_commands_keep_their_slashes_in_git_bash() -> None:
+    for windows in (
+        "taskkill /F /PID 12",
+        "ipconfig /all | grep IPv4",
+        "cd build && tree /f",
+        'findstr /s /i "TODO" *.py',
+        "explorer.exe /select,C:\\\\Users\\\\Ada\\\\a.txt",
+        "shutdown /s /t 3600",
+    ):
+        assert tools._SLASH_OPTIONS.search(windows), windows
+    for unix in ("ls /c/Users", "python /c/app/run.py", "grep -r net /tmp", "cat tree /c/x", "net"):
+        assert not tools._SLASH_OPTIONS.search(unix), unix
+
+
+@pytest.mark.skipif(os.name != "nt" or not windows_posix_shell(), reason="Git Bash's own way")
+def test_a_windows_program_gets_its_options_through_git_bash(tmp_path: Path) -> None:
+    """`taskkill /F /PID 12` arrived as "taskkill F:/ C:/Program Files/Git/PID 12"."""
+    context = ToolContext(root=tmp_path, state=AppState(workspace=tmp_path, home=tmp_path))
+    for command in ("cmd /d /c echo /F /PID", "cmd //d //c echo //F //PID"):
+        said = tools.t_run_bash({"command": command}, context)
+        assert said.startswith("PASS") and "/F /PID" in said, said
+
+
+def test_explorer_has_not_failed(monkeypatch) -> None:
+    """ "Open my Downloads" opened them, and the model was told FAIL (exit code 1)."""
+    ends = tools._explorers_end
+    if os.name != "nt":
+        assert ends("explorer .", 1, "") == (1, [])
+        monkeypatch.setattr(tools.os, "name", "nt")
+    for opened in (
+        "explorer .",
+        'explorer.exe "C:\\\\Users\\\\Ada"',
+        "mkdir a && explorer a",
+        "explorer",
+    ):
+        code, said = ends(opened, 1, "")
+        assert code == 0 and "window" in said[0], opened
+    for failed in (
+        ("explorer . && dir nothing", 1, ""),
+        ("explorer .", 9009, ""),
+        ("dir x", 1, ""),
+    ):
+        assert ends(*failed) == (failed[1], []), failed
+
+
 @pytest.mark.skipif(os.name != "nt", reason="cmd.exe's own way")
 def test_cmd_does_not_run_in_the_windows_folder_instead(tmp_path: Path, monkeypatch) -> None:
     """It can't work in a folder called \\\\nas\\papers, and takes C:\\Windows instead."""

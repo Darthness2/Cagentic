@@ -3290,9 +3290,34 @@ def _shell_run_invocation(cmd: str) -> "tuple[str | list[str], bool, dict[str, s
     if os.name == "nt":
         posix_shell = windows_posix_shell()
         if posix_shell:
-            return [posix_shell, "-c", _RUN_IT], False, {_BASH_COMMAND: cmd}
+            variables = {_BASH_COMMAND: cmd}
+            if _SLASH_OPTIONS.search(cmd) and not re.search(r"\s//[A-Za-z?]", cmd):
+                variables |= {"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"}
+            return [posix_shell, "-c", _RUN_IT], False, variables
         return _cmd_line(cmd), False, {}
     return cmd, True, {}
+
+
+# Programs of Windows whose options begin with a slash. Git Bash takes those for paths:
+# `taskkill /F /PID 12` arrived as "taskkill F:/ C:/Program Files/Git/PID 12", and failed. What says
+# "//F" has thought of that.
+_SLASH_OPTIONS = re.compile(
+    r"(?:^|[;&|(\n])\s*(?:attrib|chkdsk|cmd|dism|driverquery|explorer|findstr|getmac|gpresult|gpupdate"
+    r"|icacls|ipconfig|msiexec|net|netsh|powercfg|reg|regedit|robocopy|sc|schtasks|sfc|shutdown"
+    r"|systeminfo|takeown|taskkill|tasklist|tree|where|wmic|xcopy)(?:\.exe|\.com)?"
+    r"\s(?:[^;&|\n]*\s)?/[A-Za-z?]",
+    re.IGNORECASE,
+)
+# "Open my Downloads": Explorer opens the window and ends with 1, whatever happens. The model read
+# "FAIL", said it couldn't, or opened it again.
+_EXPLORER = re.compile(r"(?:^|[;&|\n])\s*explorer(?:\.exe)?(?:\s[^;&|\n]*)?$", re.IGNORECASE)
+
+
+def _explorers_end(cmd: str, code: int, printed: str) -> tuple[int, list[str]]:
+    """The exit code to believe, and what to say about it."""
+    if os.name == "nt" and code == 1 and not printed.strip() and _EXPLORER.search(cmd.strip()):
+        return 0, ["NOTE: explorer ended with 1, as it always does. The window should be open."]
+    return code, []
 
 
 def _cmd_line(cmd: str) -> str:
@@ -3558,11 +3583,12 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         return not_started(
             exc, cmd, Path(ctx.root), _sandbox.backend(config) if enabled else "none"
         )
+    code, said = _explorers_end(cmd, proc.returncode, proc.stdout + proc.stderr)
     return command_result(
-        proc.returncode,
+        code,
         [("stdout", proc.stdout), ("stderr", proc.stderr)],
         network=network,
-        notes=_confinement_note(ctx),
+        notes=[*said, *_confinement_note(ctx)],
     )
 
 
