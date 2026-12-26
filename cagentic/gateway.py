@@ -5327,11 +5327,11 @@ class Gateway:
                 if waiting and state == "error":
                     raise _NoReply(row["error"], row["code"])
                 if waiting and known and not row:
-                    if local_models.is_big(spec) or self.model_memory.was_cancelled(engine.model):
+                    if self._memory_of(spec).was_cancelled(_parse_model(spec)[1]):
                         name = model_display_name(spec)[0]
                         raise _NoReply(f"Loading {name} was cancelled, so there is no answer.")
                     if pushed_out:
-                        break  # Ollama keeps a model for as long as it answers, so just ask
+                        break  # its engine keeps a model for as long as it answers, so just ask
                     # Another program's model needed the room, and took it between two looks.
                     pushed_out, waiting = True, ""
                 if state == "loading":

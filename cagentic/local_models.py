@@ -517,6 +517,7 @@ class Memory:
         self._answering = answering
         self._lock = threading.Lock()
         self._ops: dict[str, dict] = {}
+        self._cancelled: set[str] = set()  # models whose last load somebody ended
 
     def _begin(self, model: str, state: str, work: Callable[[str, dict], None]) -> None:
         """Put *work* on a thread, to begin once whatever was going on with this model is over: two
@@ -547,6 +548,7 @@ class Memory:
                 if coming or time.monotonic() - op["since"] < self.SETTLE:
                     return
             if op.get("state") != "loading":
+                self._cancelled.discard(model)
                 self._begin(model, "loading", self._load)
                 # Nothing listed: it isn't running. A message says at once what it waits for, and
                 # said "Loading" for a second before "Starting Magnitude".
@@ -595,6 +597,11 @@ class Memory:
             op = self._ops.get(model) or {}
         return {"loading": op.get("since"), "watched": op.get("began")}.get(op.get("state", ""))
 
+    def was_cancelled(self, model: str) -> bool:
+        """Whether *model* isn't there because somebody ended its last load."""
+        with self._lock:
+            return bare(model) in self._cancelled
+
     def leaving(self) -> bool:
         """Is a load that was called off still on its way out? It has no row any more."""
         with self._lock:
@@ -620,6 +627,7 @@ class Memory:
             coming = state == "loading" or listed.get(model) == "loading"
             if coming or state == "watched" and listed.get(model) != "loaded":
                 before["state"] = "cancelled"  # seen by a load that hasn't asked Magnitude yet
+                self._cancelled.add(model)
                 self._begin(model, "cancelled", self._free)
             else:
                 self._begin(model, "unloading", self._free)

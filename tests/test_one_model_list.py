@@ -13,6 +13,7 @@ import pytest
 
 from cagentic import gateway as gateway_module
 from cagentic import (
+    hang_up,
     hardware,
     local_models,
     magnitude,
@@ -1123,6 +1124,39 @@ def test_a_load_waits_until_one_that_was_called_off_has_left(gateway, engine, mo
     assert not brought
     engine.shown = [row()]
     until(lambda: brought == ["qwen3:8b"])
+
+
+@pytest.mark.parametrize("somebody", ["the person", "another program"])
+def test_a_big_model_that_was_pushed_out_was_not_cancelled(gateway, engine, monkeypatch, somebody):
+    # Magnitude has one model in memory. Another program's took the place of the one a message was
+    # waiting for, and the message ended with "Loading Qwen4 35B A3B was cancelled" (Dec 2026).
+    monkeypatch.setattr(local_models.Memory, "SETTLE", 0.0)
+    engine.shown = [row()]
+    assert "error" not in gateway.set_model(BIG)
+    ended = []
+
+    def message():
+        try:
+            gateway._bring_in_model(gateway.engine, lambda *_told: None, hang_up.Call())
+            ended.append("in memory")
+        except Exception as exc:
+            ended.append(str(exc))
+
+    threading.Thread(target=message, daemon=True).start()
+    until(lambda: engine.asked == [("load", BIG_ID)])
+    engine.shown = [row(state="loading")]
+    time.sleep(1.2)  # until the message has seen it
+    if somebody == "the person":
+        gateway.unload_model(BIG)
+        engine.shown = [row()]
+        until(lambda: ended)
+        assert ended[0].endswith("was cancelled, so there is no answer.")
+        return
+    engine.shown = [row()]
+    until(lambda: ended or engine.asked == [("load", BIG_ID)] * 2)
+    engine.shown = [row(state="loaded")]
+    until(lambda: ended)
+    assert ended == ["in memory"]
 
 
 def test_a_load_says_it_makes_room_only_when_there_is_something_to_free(
