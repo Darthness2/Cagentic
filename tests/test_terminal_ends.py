@@ -8,6 +8,7 @@ time in three, and a terminal that stays behind keeps an update of the app waiti
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import io
 import json
@@ -282,3 +283,58 @@ def test_json_holds_whole_messages_without_signs(one_shot, capsys, monkeypatch):
     assert data["errors"] == [long.strip()]
     assert data["events"][0] == "Let me look."
     assert data["events"][1].startswith("Listed") and len(data["events"]) == 2
+
+
+@pytest.fixture
+def pipe(monkeypatch):
+    """Standard input as a pipe that a test writes to; closed at the end."""
+    reads, writes = os.pipe()
+    monkeypatch.setattr(sys, "stdin", os.fdopen(reads, "r", encoding="cp1254"))
+    yield writes
+    with contextlib.suppress(OSError):
+        os.close(writes)
+
+
+@pytest.fixture
+def asked(one_shot, monkeypatch):
+    """What the model is asked by `… | cagentic -p "how many?"`, and what the person is told."""
+    client = _Client()
+    monkeypatch.setattr(cli, "_build_client", lambda *_a, **_k: client)
+    return lambda *args: (one_shot(*args), "".join(client.asked))
+
+
+def test_what_comes_through_the_pipe_goes_with_the_question(asked, pipe, tmp_path, capsys):
+    """`git diff | cagentic -p "Write a commit message"` answered without the diff, and said
+    nothing about it."""
+    (tmp_path / "key.txt").write_text("the private key")
+    os.write(pipe, "+ naber, İğne?\n+ see @key.txt\n".encode())
+    os.close(pipe)
+    code, question = asked()
+    assert code == 0
+    assert question.startswith("how many?\n\n") and "\n+ naber, İğne?\n" in question
+    # Only what the person typed names files to send along: a pipe can come from anywhere.
+    assert "the private key" not in question
+    assert "2 lines came through the pipe" in capsys.readouterr().err
+
+
+def test_a_pipe_that_nobody_writes_to_does_not_hold_up_a_script(asked, pipe, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_PIPE_PATIENCE", 0.2)
+    assert asked() == (0, "how many?")
+    assert "Nothing came through the pipe" in capsys.readouterr().err
+
+
+def test_somebody_at_a_terminal_gets_a_slow_pipe_waited_for(asked, pipe, monkeypatch, capsys):
+    """Tests and builds say nothing for a while, and the whole output is what is asked about."""
+    monkeypatch.setattr(cli, "_PIPE_PATIENCE", 0.05)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True, raising=False)
+    late = threading.Timer(0.6, lambda: (os.write(pipe, b"3 failed\n"), os.close(pipe)))
+    late.start()
+    assert "3 failed" in asked()[1]
+    late.join()
+
+
+def test_a_picture_through_the_pipe_is_refused_in_words(asked, pipe, capsys):
+    os.write(pipe, b"\x89PNG\r\n\x1a\n\x00\x00\x00")
+    os.close(pipe)
+    assert asked() == (1, "")
+    assert "isn't text" in capsys.readouterr().err

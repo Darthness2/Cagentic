@@ -32,6 +32,7 @@ from . import (
     config,
     mcp_config,
     model_choice,
+    processes,
     providers,
     sessions,
     storage,
@@ -138,6 +139,8 @@ class RuntimeOptions:
     stream_sink: Any = None
     # The answer to `prompt` is only in `result`, not among what is shown while working on it.
     answer_apart: bool = False
+    # What another program hands over with `prompt`, for `git diff | cagentic -p "…"`.
+    piped: _Piped | None = None
     # Desktop mode only: the window that hosts the app. It is handed the
     # running gateway instead of the terminal parking on it, and owns the stop
     # event that ends the run when the app quits. `before_gateway` gets it before
@@ -3521,6 +3524,19 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         if resumed_session is not None and not args.dry_run:
             _autosave(resumed_session, a)
 
+    piped = ""
+    if args.prompt is not None and args.piped is not None:
+        try:
+            piped = args.piped.text()
+        except ValueError as exc:
+            ui.error(str(exc))
+            if args.stream_json:
+                print(json.dumps({"kind": "error", "text": str(exc)}), file=args.stream_sink)
+            return 1
+        if piped:
+            lines = piped.count("\n") + 1
+            ui.meta(f"{lines} line{'' if lines == 1 else 's'} came through the pipe")
+
     if args.prompt is not None and args.stream_json:
         # One JSON object per engine event, newline-delimited — what lets
         # another program consume the run as it happens. `event_payload` is
@@ -3530,7 +3546,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         sink = args.stream_sink or sys.stdout
         failed = False
         try:
-            for event in agent.engine.submit_message(args.prompt):
+            for event in agent.engine.submit_message(args.prompt, piped=piped):
                 payload = event_payload(event)
                 if event.kind in ("warn", "error"):  # the app's pages aren't here
                     payload["text"] = ui._said_here(payload["text"])
@@ -3549,7 +3565,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         agent.on_turn_complete = _keep
         agent.answer_apart = args.answer_apart
         agent.prompt_follows = False
-        response = agent.turn(args.prompt)
+        response = agent.turn(args.prompt, piped=piped)
         if args.result is not None:
             args.result.update(
                 {
@@ -3730,12 +3746,75 @@ def _run_text(options: RuntimeOptions) -> int:
     return code
 
 
+# How long a pipe that nobody writes to is waited for. A script that starts Cagentic often leaves
+# one open, and closes it only when Cagentic has ended.
+_PIPE_PATIENCE = 3.0
+
+
+class _Piped:
+    """The text that comes through the pipe with a question: `git diff | cagentic -p "…"`.
+
+    It was left alone, without a word, so the model answered about a diff it had never seen. Read
+    from the start on, while the model is being looked for, so that waiting costs little.
+    """
+
+    def __init__(self) -> None:
+        self._began = time.monotonic()
+        self._caught = processes.Capture()
+        self._begun, self._over = threading.Event(), threading.Event()
+        self._text = True  # until a piece comes that is none
+        try:
+            source = None if ui.keyboard_attached() or sys.stdin is None else sys.stdin.fileno()
+        except (OSError, ValueError):
+            source = None  # closed, or not one to read from
+        if source is None:
+            self._begun.set()
+            self._over.set()
+        else:
+            threading.Thread(target=self._read, args=(source,), daemon=True).start()
+
+    def _read(self, source: int) -> None:
+        # Not through sys.stdin: a thread that still waits in there at the end crashes Python.
+        try:
+            while block := os.read(source, 65536):
+                self._text = self._text and b"\0" not in block
+                self._caught.add(block)
+                self._begun.set()
+        except OSError:
+            pass  # the other program is gone; what it wrote counts
+        self._begun.set()
+        self._over.set()
+
+    def text(self) -> str:
+        """All of it, "" if there is none. Raises ValueError when it isn't text."""
+        if not self._begun.wait(max(0.0, self._began + _PIPE_PATIENCE - time.monotonic())):
+            # Somebody at a terminal typed that pipe, and tests or a build take their time. In a
+            # script it may just as well be one that is only open.
+            if not (sys.stderr and sys.stderr.isatty()):
+                ui.warn(
+                    f"Nothing came through the pipe within {_PIPE_PATIENCE:.0f} s, so the question "
+                    f"goes without it. If there is nothing to pass on, add: < {os.devnull}"
+                )
+                return ""
+            ui.meta("waiting for what comes through the pipe · Ctrl-C stops")
+        while not self._over.wait(0.5):
+            pass  # in short waits: on Windows Ctrl-C can't end a long one
+        if not self._text:
+            raise ValueError(
+                "What came through the pipe isn't text. Name the file in the question instead, "
+                "like @photo.png"
+            )
+        return self._caught.text().strip("\n")
+
+
 def _run_terminal(options: RuntimeOptions) -> int:
     """Settle which model this run talks to and get its engine going, then run it.
 
     A chat used to open on any name at all, installed or not, and then every message failed. When
     nothing was running the program waited ten seconds, said "Is `ollama serve` running?" and quit.
     """
+    if options.prompt is not None:
+        options.piped = _Piped()
     try:
         return _choose_and_run(options)
     finally:
@@ -3935,7 +4014,12 @@ _DEBUG_ACTIVE = False
     prog_name="cagentic",
     message="%(prog)s %(version)s",
 )
-@click.option("-p", "--prompt", callback=_nonempty, help="Send one prompt and exit.")
+@click.option(
+    "-p",
+    "--prompt",
+    callback=_nonempty,
+    help="Send one prompt, with the text that is piped in, and exit.",
+)
 @_runtime_options
 @click.option("--doctor", is_flag=True, help="Run diagnostics and exit.")
 @click.option("--sessions", is_flag=True, help="List saved conversations and exit.")
@@ -4149,7 +4233,7 @@ def run_command(
     dry_run: bool,
     output_format: str,
 ) -> int:
-    """Send PROMPT once and exit; use -- before prompts beginning with '-'."""
+    """Send PROMPT once, with the text that is piped in; use -- before prompts beginning with '-'."""
     options = RuntimeOptions(
         mode="run",
         model=model,

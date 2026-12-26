@@ -144,8 +144,8 @@ class Agent:
 
     _refresh_system_prompt = refresh_system_prompt
 
-    def turn(self, user_input: str, typeahead=None) -> str:
-        """Run one turn. Returns the final text.
+    def turn(self, user_input: str, typeahead=None, *, piped: str = "") -> str:
+        """Run one turn. Returns the final text. `piped` is what came through a pipe with it.
 
         `typeahead` (optional) lets the user compose while the model streams:
         plain Enter queues a message for the next turn, Ctrl-C interrupts this
@@ -171,7 +171,7 @@ class Agent:
         if active_ta:
             active_ta.start_after_bar(bar)
         rs = _RenderState(answer_apart=self.answer_apart, prompt_follows=self.prompt_follows)
-        gen = self.engine.submit_message(user_input)
+        gen = self.engine.submit_message(user_input, piped=piped)
         interrupt_check = active_ta.make_interrupt_check() if active_ta else None
         # Asked between events below, and by the engine while the model is silent: Ctrl-C did
         # nothing until the first word, minutes away for a large model that is still loading.
