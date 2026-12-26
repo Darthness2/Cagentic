@@ -9,6 +9,7 @@ showed what the app shows. These hold them to the one list in `model_choice`.
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import sys
@@ -1115,6 +1116,19 @@ def test_the_first_message_says_that_the_model_is_loaded(chat, ollama, waits) ->
     assert talker.asked == [["qwen3:8b"], ["qwen3:8b"]]
     assert "loading Qwen3 8B into memory" in waits
     assert len(ollama.loading) == 1
+
+
+@pytest.mark.parametrize("form", ["json", "stream-json"])
+def test_a_program_that_asks_reads_why_there_is_no_answer(ollama, capsys, form) -> None:
+    """The events sent a script to "Settings > Tuning", and `--format json` had an "error" for a
+    model that isn't here, but none for one that doesn't load."""
+    ollama.models = [tag("qwen3:8b")]
+    why = "This model ran out of memory. Lower the context length%s, or use a smaller model."
+    ollama.load_fails = OllamaError(why % " in Settings > Tuning")
+    assert cli.main(["-m", "qwen3:8b", "-p", "hi", "--format", form]) == 1
+    out = capsys.readouterr().out
+    said = json.loads(out if form == "json" else out.splitlines()[-1])
+    assert said["error" if form == "json" else "text"] == why % " (/set ollama.num_ctx 16384)"
 
 
 def test_a_message_whose_model_does_not_load_says_why_once(chat, ollama, waits) -> None:

@@ -3432,11 +3432,15 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         failed = False
         try:
             for event in agent.engine.submit_message(args.prompt):
-                print(json.dumps(event_payload(event), default=str), file=sink, flush=True)
+                payload = event_payload(event)
+                if event.kind in ("warn", "error"):  # the app's pages aren't here
+                    payload["text"] = ui._said_here(payload["text"])
+                print(json.dumps(payload, default=str), file=sink, flush=True)
                 if event.kind == "error":
                     failed = True
         except (OllamaError, OSError) as exc:
-            print(json.dumps({"kind": "error", "text": str(exc)}), file=sink, flush=True)
+            text = ui._said_here(str(exc))
+            print(json.dumps({"kind": "error", "text": text}), file=sink, flush=True)
             return 1
         finally:
             _keep(agent)
@@ -3704,6 +3708,8 @@ def _run_json(options: RuntimeOptions) -> int:
         result["events"] = events
     if errors:
         result["errors"] = errors
+        if code:
+            result.setdefault("error", errors[-1])
     _json(result)
     return code
 
