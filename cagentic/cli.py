@@ -655,6 +655,55 @@ def _activate_model(agent: Agent, cfg: dict, model_spec: str) -> None:
     agent.state.update(active_model_spec=model_spec if provider != "ollama" else model_name)
 
 
+class _SharedSettings:
+    """What the app, or another terminal, changes in the settings while this one is open.
+
+    Where the models are, the keys, and how a model is loaded count for all of them. A key put in
+    there "wasn't there yet" here before the next start, and with another context length on each
+    side, a large model was loaded again with every change between the two.
+    """
+
+    GROUPS = ("host", "providers", "ollama")
+
+    def __init__(self) -> None:
+        self._stamp = self._when()
+        self._then = config.load()
+
+    @staticmethod
+    def _when() -> tuple[int, int] | None:
+        try:
+            file = config.config_path().stat()
+        except OSError:
+            return None
+        return file.st_mtime_ns, file.st_size
+
+    def take(self, agent: Agent, cfg: dict) -> None:
+        """Put what has changed in the file since the last look into *cfg* and the client.
+
+        Only that: *cfg* also holds what is meant for this run alone.
+        """
+        stamp = self._when()
+        if stamp in (None, self._stamp):
+            return
+        then, self._then, self._stamp = self._then, config.load(), stamp
+        old = {key: then[key] for key in self.GROUPS}
+        new = {key: self._then[key] for key in self.GROUPS}
+        if new == old:
+            return
+        spec, before = agent.state.active_model_spec or agent.model, _ollama_host(cfg)
+        cfg.update(config._with_changes({k: cfg.get(k) for k in self.GROUPS}, old, new))
+        if _ollama_host(cfg) != before:
+            ui.meta(f"Ollama's address is {_ollama_host(cfg)} now, changed in another window")
+        try:
+            _activate_model(agent, cfg, spec)
+        except (RuntimeError, ValueError):
+            provider = _client_provider(agent.client)
+            if provider in model_choice.CLOUD and _set_live_provider_key(agent, provider, None):
+                label = model_choice.CLOUD[provider]
+                ui.warn(f"the {label} key was removed in another window")
+                ui.meta(f"/login {provider} adds one, /model picks another model")
+
+
 def _agreed(question: str) -> bool:
     """Ask before something that can't be undone. Anything but a yes is a no."""
     try:
@@ -1242,6 +1291,7 @@ def repl(
     from .typeahead import TypeAhead
 
     typeahead = TypeAhead()
+    shared_settings = _SharedSettings()
     queued: str | None = None
     # A line the user was mid-typing when a turn ended. Held across any
     # type-ahead-queued turns that run first, and cleared once a prompt has
@@ -1300,6 +1350,7 @@ def repl(
 
         if line.lower() in LEAVE_WORDS:
             return 0
+        shared_settings.take(agent, cfg)
 
         # A project command (.cagentic/commands/*.md) runs as an ordinary turn, and the engine
         # fills it in. Looked up every time, so that a file counts as soon as it is there; the

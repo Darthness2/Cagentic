@@ -580,9 +580,11 @@ def _which(question: str, default: str = "") -> str:
 
     "quit" was looked up as a model, and then Hugging Face's models of that name were offered.
     """
+    from .prompt import LEAVE_WORDS
+
     while True:
         answer = terminal_models.ask(question, default)
-        if answer.casefold().removeprefix("/") in ("q", "quit", "exit", "bye"):
+        if answer.casefold().removeprefix("/") in {*LEAVE_WORDS, "q", "bye"}:
             raise KeyboardInterrupt
         if not answer.startswith("/"):
             return answer

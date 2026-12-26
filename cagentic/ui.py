@@ -982,6 +982,8 @@ _HERE: list[tuple[str, str]] = [
     ("Download it under Models, or in a terminal with: ollama pull", "Download it with: /pull"),
     ("Download it under Models, or pick another one", "/pull downloads it, /model picks another"),
     ("Open its page under Models and pick a size from the list", "Try another size of it"),
+    ("Another Cagentic, such as one in a terminal,", "The app, or another terminal,"),
+    ("Delete it under Installed", "The app deletes it, under Models"),
 ]
 
 
