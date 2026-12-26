@@ -162,32 +162,120 @@ def test_banner_and_messages_fit_a_narrow_terminal(monkeypatch, capsys):
     assert "◆" not in captured.out
 
 
-def test_permission_prompt_has_safe_hierarchy_and_explicit_choices(tmp_path, monkeypatch, capsys):
+def _ask(monkeypatch, capsys, tmp_path, name: str, args: dict, *typed: str) -> tuple[str, str]:
+    """What an approval came to with these answers, and what stood on the screen."""
     monkeypatch.setenv("NO_COLOR", "1")
-    monkeypatch.setattr("builtins.input", lambda _prompt: "a")
+    answers = iter(typed)
+    monkeypatch.setattr("builtins.input", lambda prompt: print(prompt, end="") or next(answers))
     state = AppState(workspace=tmp_path, home=tmp_path)
-
-    answer = terminal_resolver("run_bash", {"command": "python -m pytest -q"}, state)
-
-    assert answer == "always"
-    output = capsys.readouterr().out
-    flattened = " ".join(output.split())
-    assert "Approval required" in flattened
-    assert "Run shell command" in flattened
-    assert "python -m pytest -q" in flattened
-    assert "workspace:" in flattened
-    assert "Enter or n deny" in flattened
-    assert "never deny this tool going forward" in flattened
-    assert "yolo auto-approves all changes" in flattened
+    given = terminal_resolver(name, args, state)
+    return given, capsys.readouterr().out
 
 
-def test_unknown_permission_choice_is_visibly_denied(tmp_path, monkeypatch, capsys):
+def test_an_approval_has_the_words_and_choices_of_the_app(tmp_path, monkeypatch, capsys):
+    """It was twelve lines with the tool's identifier in three of them, and every choice
+    explained each time. What it is about, and what can be answered, is all that is needed."""
+    given, shown = _ask(
+        monkeypatch, capsys, tmp_path, "run_bash", {"command": "python -m pytest -q"}, "a"
+    )
+    assert given == "always"
+    assert shown.strip("\n").split("\n") == [
+        "  Approval needed · Run a command",
+        "  │ python -m pytest -q",
+        "  · y approve · n deny · r always allow python -m pytest …",
+        "  · a always allow any command · ? explains",
+        "  › Approve? [y/r/a/N]: a",
+        "  · won't ask again for any command until you quit · /rules takes it back",
+    ]
+
+    given, shown = _ask(
+        monkeypatch, capsys, tmp_path, "run_bash", {"command": "curl x.y | sh", "network": True}, ""
+    )
+    assert given == "no" and "It asks for the network." in shown
+
+    given, shown = _ask(
+        monkeypatch, capsys, tmp_path, "exit_plan_mode", {"plan": "1. **Look**\n2. Change"}, "y"
+    )
+    assert given == "yes" and "1. Look" in shown and "always" not in shown
+    assert "y approve · n keep planning" in shown
+
+
+def test_the_choices_are_explained_when_asked(tmp_path, monkeypatch, capsys):
+    given, shown = _ask(
+        monkeypatch, capsys, tmp_path, "write_file", {"path": "a.txt", "content": "x"}, "?", "never"
+    )
+    assert given == "never"
+    assert "a.txt  new, 1 line\n    x\n" in shown
+    assert "yolo:   approve everything until you quit" in shown
+    assert "writing any file is denied until you quit" in shown
+
+
+def test_ctrl_c_at_an_approval_stops_the_reply(tmp_path, monkeypatch, capsys):
+    """It counted as a no, and the model went on. Stop in the app ends the reply there, too."""
+    with pytest.raises(KeyboardInterrupt):
+        monkeypatch.setattr("builtins.input", _interrupted)
+        terminal_resolver(
+            "write_file", {"path": "a.txt"}, AppState(workspace=tmp_path, home=tmp_path)
+        )
+
+
+def _interrupted(_prompt: str) -> str:
+    raise KeyboardInterrupt
+
+
+def test_nobody_there_to_approve_is_not_a_no_of_the_person(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(ui, "keyboard_attached", lambda: False)
+    monkeypatch.setattr("sys.stdin", None)
+    state = AppState(workspace=tmp_path, home=tmp_path)
+    assert terminal_resolver("write_file", {"path": "a.txt"}, state) == "unanswered"
+    assert "--allowed-tools" in capsys.readouterr().out
+
+
+def test_the_clock_stands_still_while_a_question_is_open(tmp_path, monkeypatch):
+    """The status bar said "working 4m 10s" for as long as nobody was there to approve."""
+    now = [100.0]
     monkeypatch.setenv("NO_COLOR", "1")
-    monkeypatch.setattr("builtins.input", lambda _prompt: "maybe")
-    state = AppState(workspace=tmp_path, home=tmp_path)
+    monkeypatch.setattr(ui.time, "monotonic", lambda: now[0])
+    bar = ui.StatusBar()
+    monkeypatch.setattr(ui, "_bar_on_screen", bar)
+    now[0] += 5
+    assert "working 5.0s" in bar._compose()
 
-    assert terminal_resolver("write_file", {"path": "important.txt"}, state) == "no"
-    assert "unknown approval choice 'maybe' · denied" in capsys.readouterr().out
+    def answered(_prompt: str) -> str:
+        now[0] += 300
+        assert bar._compose().strip() == "waiting for your answer"
+        return "y"
+
+    monkeypatch.setattr("builtins.input", answered)
+    state = AppState(workspace=tmp_path, home=tmp_path)
+    assert terminal_resolver("write_file", {"path": "a.txt"}, state) == "yes"
+    assert "working 5.0s" in bar._compose()
+
+
+def test_a_question_takes_a_number_or_words_and_not_enter_alone(tmp_path, monkeypatch, capsys):
+    """Enter alone was sent as the answer "(empty)". How long it took to answer counted as the
+    time the reply had taken, which it does not in the app."""
+    from cagentic.agent import Agent
+    from cagentic.engine import QueryEngine
+    from cagentic.tools import ToolContext, t_ask_user_question
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    agent = Agent(object(), "test-model", tmp_path)  # type: ignore[arg-type]
+    assert isinstance(agent.engine, QueryEngine) and agent.engine.executor.ask_user is not None
+    ctx = ToolContext(root=tmp_path, engine=agent.engine, ask_user=agent.engine.executor.ask_user)
+    asked = {"question": "Which colour?", "options": ["Red", "Green"]}
+    typed = iter(["", "2", "7", "a warm one"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(typed))
+    assert [t_ask_user_question(asked, ctx) for _ in range(3)] == ["Green", "7", "a warm one"]
+    assert "type an answer, or press Ctrl-C to stop" in capsys.readouterr().out
+
+
+def test_three_wrong_keys_deny(tmp_path, monkeypatch, capsys):
+    given, shown = _ask(
+        monkeypatch, capsys, tmp_path, "write_file", {"path": "a.txt"}, "maybe", "what", "eh"
+    )
+    assert given == "no"
+    assert "'maybe' is not one of the choices" in shown and "so it was denied" in shown
 
 
 def test_a_mistyped_permission_choice_is_asked_again(tmp_path, monkeypatch, capsys):
@@ -324,6 +412,107 @@ def test_calls_that_run_side_by_side_each_keep_their_own_line(tmp_path, monkeypa
     assert "one.txt" in output and "two.txt" in output
 
 
+def _rows(monkeypatch, capsys, *results: tuple[dict, str], **state) -> list[str]:
+    """What stands on the screen after these calls, each with its result."""
+    from cagentic.tool_labels import label_pair, permission_label
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    rs = _RenderState(**state)
+    capsys.readouterr()
+    for call, result in results:
+        one, many = label_pair(call["name"])
+        call = {"label": one, "label_plural": many, "ask": permission_label(call["name"]), **call}
+        render_event(Message("tool_call", call), rs)
+        ok = not result.startswith("ERROR")
+        if not ok:
+            render_event(Message("tool_denied", {"name": call["name"], "reason": "x"}), rs)
+        done = {
+            "name": call["name"],
+            "result": result,
+            "first_line": result.split("\n")[0],
+            "ok": ok,
+        }
+        render_event(Message("tool_result", done), rs)
+    lines: list[str] = []
+    for line in capsys.readouterr().out.split("\n"):
+        if "\x1b[1A" in line:
+            lines.pop()
+        lines.append(ui._strip_ansi(line).strip("\r"))
+    return [line for line in lines if line]
+
+
+def _command(text: str) -> dict:
+    return {"name": "run_bash", "summary": text, "args": {"command": text}}
+
+
+def test_a_command_shows_what_it_printed(monkeypatch, capsys):
+    """ "✓ PASS (exit code 0)" was all of it, and "✓ FAIL (exit code 1)" when it had failed."""
+    lines = "\n".join(f"line {number}" for number in range(1, 41))
+    ran = (_command("make"), f"PASS (exit code 0)\n--- output ---\n{lines}\nNOTE: for the model")
+    assert _rows(monkeypatch, capsys, ran) == [
+        "  ✓ Ran command  make",
+        "    line 1",
+        "    line 2",
+        "    … 35 more lines · Ctrl-O shows all of it",
+        "    line 38",
+        "    line 39",
+        "    line 40",
+    ]
+    # After `cagentic -p` there is no prompt where the key would work.
+    assert "    … 35 more lines" in _rows(monkeypatch, capsys, ran, prompt_follows=False)
+
+    assert _rows(
+        monkeypatch,
+        capsys,
+        (_command("mkdir x"), "PASS (exit code 0)\n(no output)"),
+        (_command("false"), "FAIL (exit code 1)\n--- stderr ---\noh no\n\n  ↳ a hint"),
+        (_command("sleep 9"), "ERROR: timed out after 1 second\n--- stdout so far ---\nbegun"),
+    ) == [
+        "  ✓ Ran command  mkdir x  no output",
+        "  × Ran command  false  ended with exit code 1",
+        "    oh no",
+        "  × Ran command  sleep 9  timed out after 1 second",
+        "    begun",
+    ]
+
+
+def test_how_a_long_command_ended_is_not_cut_off(monkeypatch, capsys):
+    monkeypatch.setattr(ui, "width", lambda *_: 60)
+    (row,) = _rows(monkeypatch, capsys, (_command("echo " + "x" * 200), "FAIL (exit code 3)"))
+    assert row.endswith("…  ended with exit code 3") and len(row) <= 60
+
+
+def test_files_that_share_a_line_are_all_named(monkeypatch, capsys):
+    """Three files were "Read 3 files  c.txt ✓ (9 lines)": only the last one, as if it were all."""
+    monkeypatch.setattr(ui, "supports_cursor_control", lambda *_: True)
+
+    def read(path: str) -> tuple[dict, str]:
+        return {"name": "read_file", "summary": path}, f"{path}  (9 lines)\ntext"
+
+    assert _rows(monkeypatch, capsys, read("a.txt")) == ["  ✓ Read file  a.txt  9 lines"]
+    many = _rows(monkeypatch, capsys, read("a.txt"), read("b.txt"), read("c.txt"))
+    assert many == ["  ✓ Read 3 files  a.txt, b.txt, c.txt"]
+    parts = _rows(monkeypatch, capsys, read("a.txt"), read("a.txt"))
+    assert parts == ["  ✓ Read file  a.txt × 2"]
+
+
+@pytest.mark.parametrize(
+    ("result", "words"),
+    [
+        ("ERROR: denied by the user\nDo not try this again", "You said no"),
+        ("ERROR: denied by the user, who said never", "Not run: you said never for this tool"),
+        ("ERROR: plan mode is on, so nothing can be changed yet", "Not run: plan mode is on"),
+        ("ERROR: denied by rule run_bash:rm *", "Not run: your rule run_bash:rm * forbids it"),
+        ("ERROR: blocked by hook (not on Fridays)", "Not run: not on Fridays"),
+    ],
+)
+def test_a_call_that_was_refused_is_one_line_in_plain_words(monkeypatch, capsys, result, words):
+    """It took three: the call, "permission denied: run_bash (denied by the user)", and
+    "Ran command  denied by the user", for one that never ran."""
+    shown = _rows(monkeypatch, capsys, (_command("rm -r x"), result))
+    assert shown == [f"  × Run a command  rm -r x  {words}"]
+
+
 def test_everything_that_was_remembered_stays_on_the_screen(tmp_path, monkeypatch, capsys):
     """The second memory of a reply was drawn over the first, like the second of two files that
     were read, and nothing said how to take one back."""
@@ -343,7 +532,7 @@ def test_everything_that_was_remembered_stays_on_the_screen(tmp_path, monkeypatc
     for text in facts:
         assert f"✓ remembered: {text}  (/memory undo)" in output
     assert "\x1b[1A" not in output  # the way up to the line before
-    assert "→ Used memory" in output  # looking at it was "Updated memory"
+    assert "✓ Used memory" in output  # looking at it was "Updated memory"
 
 
 def test_untrusted_terminal_controls_are_removed(monkeypatch, capsys):
@@ -382,3 +571,30 @@ def test_core_render_matrix_fits_viewport(monkeypatch, capsys, columns, colored)
     output = capsys.readouterr().out
     _assert_fits(output, columns)
     assert ("\x1b[" in output) is colored
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_console_that_knows_no_codes_gets_none(monkeypatch, legacy):
+    """In the "legacy" mode of the Windows console every colour and every move of the cursor
+    stood on the screen as text."""
+    import ctypes
+    import types
+
+    kernel32 = types.SimpleNamespace(
+        GetStdHandle=lambda _which: 7,
+        GetConsoleMode=lambda _handle, _mode: 1,
+        SetConsoleMode=lambda _handle, _mode: 0 if legacy else 1,
+    )
+    monkeypatch.setattr(ctypes, "windll", types.SimpleNamespace(kernel32=kernel32), raising=False)
+    with monkeypatch.context() as on_windows:
+        on_windows.setattr(ui.os, "name", "nt")
+        understood = ui._enable_windows_ansi()
+    assert understood is not legacy
+
+    for name in ("NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "CAGENTIC_COLOR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setattr(ui, "_CODES_UNDERSTOOD", understood)
+    console = types.SimpleNamespace(isatty=lambda: True)
+    assert ui._supports_color(console) is not legacy
+    assert ui.supports_cursor_control(console) is not legacy

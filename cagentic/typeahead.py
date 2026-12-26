@@ -11,12 +11,19 @@ Semantics (the "Both / key choice" the user picked):
   * Plain ``Enter``  → queue the typed message for the NEXT turn. The in-progress
                       reply is preserved and completes normally; the queued
                       message runs immediately after, without re-prompting.
+                      Several of them are sent one after the other, as in the app.
   * ``Ctrl-C``       → interrupt the CURRENT turn (the in-progress reply is
                       discarded) and send the typed text as a fresh turn.
+  * ``↑``            → on an empty line: take the last queued message back, to
+                      change it or to drop it.
 
 Live echo (full): the typed text is shown on its own row (the row just above the
 status bar) with Backspace and a ``✉`` marker once a message is queued, so the
 user can see and edit what they're composing mid-generation.
+
+What is pasted is text, its line breaks included. A terminal marks a paste if it is
+asked to (POSIX); on Windows a line break that comes together with more text is taken
+for a part of one, which is also how prompt_toolkit tells them apart there.
 
 Threading / terminal model
 ---------------------------
@@ -25,8 +32,8 @@ The reader is a daemon thread that polls a key backend with a short timeout so
 Spinner/StatusBar use, and required on Windows where an unbounded wait would
 block SIGINT (see ``cli.py`` park-loop comment).
 
-  * Windows: ``msvcrt.kbhit()`` (non-blocking) + ``msvcrt.getwch()`` (one key,
-    no echo, **no console-mode change**). Ctrl-C does NOT arrive here — Windows
+  * Windows: ``msvcrt.kbhit()`` (non-blocking) + ``msvcrt.getwch()`` (all that is
+    there, no echo, **no console-mode change**). Ctrl-C does NOT arrive here — Windows
     delivers it as a ``KeyboardInterrupt`` on the main thread, which ``Agent.turn``
     already catches. So on Windows the interrupt+send message is captured from
     THIS object's buffer inside that existing handler (see ``capture_interrupt``),
@@ -48,11 +55,14 @@ StatusBar repaint can't slip between the write and its cursor restore.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import os
+import re
 import shutil
 import sys
 import threading
+import time
 from typing import Iterator
 
 from . import ui
@@ -61,6 +71,22 @@ from . import ui
 # hardware cursor can't be parked on the echo row (see `_paint`), so without a
 # drawn stand-in there is no visible insertion point while you type mid-turn.
 _CURSOR = "\033[7m \033[0m"
+
+# One key, or one mark of a paste. The arrow keys used to leave "[A" in the message.
+_KEY = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1bO.|\x1b[^\[O\x1b]|\x1b|[^\x1b]", re.DOTALL)
+_KEY_BEGUN = re.compile(r"\x1b(?:\[[0-?]*[ -/]*|O)?$")
+_PASTE, _PASTE_END = "\x1b[200~", "\x1b[201~"
+_UP = ("\x1b[A", "\x1bOA")
+# How long the rest of a key, or of a paste that comes in parts, may take.
+_TOGETHER = 0.1
+
+# What follows 0xE0 for a key without a letter: the arrows, Home, End, Page, Ins, Del, F11, F12
+# and the same with Ctrl or Alt. Alone 0xE0 is "à", which has a key of its own on many keyboards.
+_WINDOWS_KEYS = frozenset("HPKMGOIQRSwuv\x84\x8d\x91\x92\x93stx\x85\x86\x87\x88\x89\x8a\x8b\x8c")
+
+
+def _lines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _visible_tail(text: str, width: int) -> str:
@@ -172,7 +198,12 @@ class TypeAhead:
 
         # Per-turn state (reset in start_after_bar).
         self._buf = ""  # text typed this turn, not yet Enter'd
-        self._pending: str | None = None  # message queued by Enter for next turn
+        self._cut = ""  # the beginning of a key of which the rest is still to come
+        self._cut_at = 0.0
+        self._pasting = False
+        self._last_paste = 0.0
+        # Messages queued by Enter. What isn't sent after this turn waits for the next one.
+        self._queue: list[str] = []
         self._interrupted = False  # Ctrl-C requested (POSIX reader path)
         self._interrupt_msg: str | None = None  # message to send fresh on Ctrl-C
         self._consumed = False  # consume_interrupt once-guard
@@ -247,8 +278,8 @@ class TypeAhead:
         if bar is None or not getattr(bar, "_active", False):
             return
         with self._lock:
-            self._buf = ""
-            self._pending = None
+            self._buf = self._cut = ""
+            self._pasting = False
             self._interrupted = False
             self._interrupt_msg = None
             self._consumed = False
@@ -309,14 +340,16 @@ class TypeAhead:
     # ------------------------------------------------------------------
 
     def take_pending(self) -> str | None:
-        """Return the message queued by Enter for the next turn, then clear it.
+        """Return the first message queued by Enter and take it off the queue.
         Called by the REPL after a turn that completed normally."""
         if not self.can_run:
             return None
         with self._lock:
-            p = self._pending
-            self._pending = None
-            return p
+            return self._queue.pop(0) if self._queue else None
+
+    def waiting(self) -> int:
+        """How many messages are queued."""
+        return len(self._queue)
 
     def consume_interrupt(self) -> str | None:
         """Return the Ctrl-C interrupt message once, then None. Called by the
@@ -341,9 +374,10 @@ class TypeAhead:
             return False
         with self._lock:
             if self._interrupt_msg is None:
-                self._interrupt_msg = self._buf or self._pending or ""
+                # What was queued before it still comes after it.
+                queued = self._queue.pop(0) if self._queue and not self._buf.strip() else ""
+                self._interrupt_msg = queued or _lines(self._buf)
                 self._buf = ""
-                self._pending = None
             self._interrupted = True
             return bool(self._interrupt_msg)
 
@@ -354,7 +388,7 @@ class TypeAhead:
         if not self.can_run:
             return ""
         with self._lock:
-            return self._buf
+            return _lines(self._buf)
 
     def reset_partial(self) -> None:
         """Clear the partial buffer once the idle prompt has consumed it."""
@@ -379,17 +413,22 @@ class TypeAhead:
     def _run_msvcrt(self) -> None:
         import msvcrt
 
+        there, key = getattr(msvcrt, "kbhit"), getattr(msvcrt, "getwch")
         while not self._stop.is_set():
-            if msvcrt.kbhit():  # type: ignore[attr-defined]
-                try:
-                    ch = msvcrt.getwch()  # type: ignore[attr-defined]
-                except Exception:
-                    ch = ""
-                if ch:
-                    self._handle_char(ch)
-            else:
+            if not there():
                 if self._stop.wait(0.02):
                     return
+                continue
+            text = ""
+            while there() and len(text) < 4096 and not self._stop.is_set():
+                char = key()
+                if char in "\x00\xe0" and there():
+                    code = key()
+                    if char == "\x00" or code in _WINDOWS_KEYS:
+                        char, code = _UP[0] if code == "H" else "", ""
+                    char += code
+                text += char if char != "\x00" else ""
+            self._keys(text)
 
     def _run_posix(self) -> None:
         import select
@@ -413,6 +452,8 @@ class TypeAhead:
             # Leave c_oflag (index 1) intact — OPOST must stay on so the
             # streaming output's "\n" still maps to CRLF.
             termios.tcsetattr(fd, termios.TCSANOW, new)
+            ui.sync_write("\x1b[?2004h")  # mark what is pasted
+            letters = codecs.getincrementaldecoder("utf-8")("replace")
             while not self._stop.is_set():
                 r, _, _ = select.select([fd], [], [], 0.05)
                 if not r:
@@ -423,15 +464,9 @@ class TypeAhead:
                     return
                 if not data:
                     return
-                try:
-                    text = data.decode("utf-8", "replace")
-                except Exception:
-                    text = data.decode("latin-1", "replace")
-                for ch in text:
-                    if self._stop.is_set():
-                        return
-                    self._handle_char(ch)
+                self._keys(letters.decode(data))
         finally:
+            ui.sync_write("\x1b[?2004l")
             try:
                 termios.tcsetattr(fd, termios.TCSADRAIN, old)
             except Exception:
@@ -441,56 +476,84 @@ class TypeAhead:
     # Key handling (shared by both backends)
     # ------------------------------------------------------------------
 
-    def _handle_char(self, ch: str) -> None:
-        o = ord(ch)
-        if o in (0x00, 0xE0):
-            # Windows extended-key prefix (arrows, F-keys, etc.) — consume and
-            # discard the scan code that follows; never append either byte.
-            if self._backend == "msvcrt":
-                try:
-                    import msvcrt
+    def _keys(self, text: str) -> None:
+        """What was typed, or pasted, since the last time."""
+        now = time.monotonic()
+        if self._cut:
+            # The rest of a key comes at once. After a while it was the Esc key by itself.
+            text = self._cut + text if now - self._cut_at < _TOGETHER else text
+            self._cut = ""
+        if begun := _KEY_BEGUN.search(text):
+            text, self._cut, self._cut_at = text[: begun.start()], begun.group(), now
+        keys = _KEY.findall(text)
+        # Without marks: a line break with more behind it was not typed by hand.
+        breaks = [i for i, key in enumerate(keys) if key in "\r\n"]
+        unmarked = _PASTE not in keys and not self._pasting
+        together = unmarked and (
+            (bool(breaks) and breaks[0] < len(keys) - 1 and "\x03" not in keys)
+            or now - self._last_paste < _TOGETHER
+        )
+        if together:
+            self._last_paste = now
+        for key in keys:
+            if key in (_PASTE, _PASTE_END):
+                self._pasting = key == _PASTE
+            elif self._pasting or together:
+                self._insert(key)
+            else:
+                self._handle_char(key)
+        self._paint()
 
-                    msvcrt.getwch()  # type: ignore[attr-defined]
-                except Exception:
-                    pass
-            return
-        if ch in ("\r", "\n"):
+    def _insert(self, key: str) -> None:
+        """A character of a pasted text."""
+        with self._lock:
+            if key == "\n" and self._buf.endswith("\r"):
+                return
+            if key in "\r\n\t" or (len(key) == 1 and ord(key) >= 0x20 and key != "\x7f"):
+                self._buf += key
+
+    def _handle_char(self, ch: str) -> None:
+        if ch in _UP:
+            self._take_back()
+        elif len(ch) > 1:
+            return  # another key without a letter
+        elif ch in ("\r", "\n"):
             self._submit()
         elif ch in ("\x08", "\x7f"):
-            self._backspace()
+            with self._lock:
+                self._buf = self._buf[:-1]
         elif ch == "\x03":
             # Ctrl-C. On POSIX (raw, no ISIG) it arrives here; on Windows it
             # normally raises KeyboardInterrupt instead — but handle either way.
             self.capture_interrupt()
-            self._paint()
         elif ch == "\x15":
             # Ctrl-U: clear the line buffer (common readline convention).
             with self._lock:
                 self._buf = ""
-            self._paint()
-        elif o >= 0x20:
-            self._append(ch)
+        elif ch == "\x17":
+            with self._lock:  # Ctrl-W: the last word
+                self._buf = re.sub(r"\S+\s*$", "", self._buf)
+        elif ord(ch) >= 0x20:
+            with self._lock:
+                self._buf += ch
+                if len(self._buf) > 1 and "\ud800" <= self._buf[-2] <= "\udbff":
+                    # Windows hands an emoji over in two halves, which nothing can write out.
+                    pair = self._buf[-2:].encode("utf-16", "surrogatepass")
+                    self._buf = self._buf[:-2] + pair.decode("utf-16", "replace")
         # other control chars (Tab, etc.): ignore
 
-    def _append(self, ch: str) -> None:
-        with self._lock:
-            self._buf += ch
-        self._paint()
-
-    def _backspace(self) -> None:
-        with self._lock:
-            if self._buf:
-                self._buf = self._buf[:-1]
-        self._paint()
-
     def _submit(self) -> None:
-        """Enter: queue the typed line for the next turn (replacing any earlier
-        queued message). Empty input is ignored (no empty-message queue)."""
+        """Enter: queue the typed text for the turns that follow. A second one took the place
+        of the first, without a word. Empty input is ignored."""
         with self._lock:
-            if self._buf.strip():
-                self._pending = self._buf
+            if message := _lines(self._buf).strip():
+                self._queue.append(message)
                 self._buf = ""
-        self._paint()
+
+    def _take_back(self) -> None:
+        with self._lock:
+            if self._queue and not self._buf:
+                self._buf = self._queue.pop()
 
     # ------------------------------------------------------------------
     # Echo row painting
@@ -507,21 +570,25 @@ class TypeAhead:
         if avail < 1:
             return
         with self._lock:
-            buf = self._buf
-            pending = self._pending
+            buf = " ⏎ ".join(_lines(self._buf).expandtabs(1).split("\n"))
+            queue = list(self._queue)
         # The block cursor costs a column, so reserve it before laying out text.
         avail -= 1
         if avail < 1:
             return
         if buf:
-            tag = ui.color(" ✉", ui.GOLD) if pending else ""
+            tag = ui.color(f" ✉ {len(queue)}", ui.GOLD) if queue else ""
             content = prefix + _visible_tail(buf, avail - ui._vlen(tag)) + _CURSOR + tag
-        elif pending:
-            mark = ui.color("✉ ", ui.GOLD)
-            body = _visible_tail(pending, max(1, avail - ui._vlen(mark)))
-            content = prefix + mark + body + _CURSOR
+        elif queue:
+            what = ui.single_line(queue[-1]) if len(queue) == 1 else f"{len(queue)} messages"
+            note = "  sent when this reply is done · ↑ to change"
+            room = avail - 2 - ui._vlen(note)
+            if room < 12:
+                note, room = "", avail - 2
+            body = ui.color("✉ ", ui.GOLD) + ui.truncate(what, room) + ui.color(note, ui.SOFT)
+            content = prefix + _CURSOR + body
         else:
-            hint = ui.color("type to queue · Ctrl-C to interrupt", ui.SOFT)
+            hint = ui.color("type your next message · Ctrl-C to stop", ui.SOFT)
             content = prefix + _CURSOR + ui.truncate(hint, avail)
         row = self._echo_row()
         # Move to the echo row, clear it, write the content, restore the cursor

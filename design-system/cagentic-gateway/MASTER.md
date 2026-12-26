@@ -65,16 +65,16 @@ looking like a security console, a game HUD, or a generic purple SaaS dashboard.
 | Stage / deepest surface | `#000000` | `#ffffff` | terminal background |
 | Raised surface (menus, code, dialogs) | `#0a0a0a` | `#fafafa` | default background |
 | Elevated tint | `rgba(255,255,255,.045)` | `rgba(0,0,0,.035)` | default background |
-| Primary text | `#ededed` | `#0a0a0a` | `255` |
-| Secondary text | `#a1a1a1` | `#5c5c5c` | `248` |
-| Tertiary text | `#858585` | `#6e6e6e` | `245` |
+| Primary text | `#ededed` | `#0a0a0a` | default foreground |
+| Secondary text | `#a1a1a1` | `#5c5c5c` | `245` |
+| Tertiary text | `#858585` | `#6e6e6e` | `244` |
 | Border | `#262626` | `#e5e5e5` | `240` when structural color is needed |
 | Strong border (hover, focus) | `#3d3d3d` | `#cfcfcf` | `240` |
 | Accent / focus | `#ededed` | `#0a0a0a` | bold default foreground |
 | On accent | `#000000` | `#ffffff` | terminal background |
-| Success | `#3ecf8e` | `#0f8a5f` | `114` |
-| Warning | `#f5a524` | `#a35f00` | `179` |
-| Error | `#ff5a5f` | `#d12f35` | `174` |
+| Success | `#3ecf8e` | `#0f8a5f` | `35` |
+| Warning | `#f5a524` | `#a35f00` | `136` |
+| Error | `#ff5a5f` | `#d12f35` | `167` |
 
 Rules:
 
@@ -87,6 +87,8 @@ Rules:
 - Links inside a reply are underlined, because color no longer sets them apart.
 - Do not use gradients for brand marks, buttons, panels, or backgrounds.
 - Status colors always accompany a label, icon, or symbol.
+- The terminal mapping is one set for dark and light backgrounds, because a terminal does
+  not say which it has. Each value has to be readable on both.
 
 ## Typography
 

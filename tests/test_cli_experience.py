@@ -844,11 +844,13 @@ def test_clear_persists_the_empty_conversation(tmp_path, monkeypatch):
     )
     saved: list[dict] = []
     monkeypatch.setattr(cli.sessions, "save", lambda data, **_: saved.append(dict(data)))
-    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/clear", "/quit"))
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/clear", "/clear", "/quit"))
+    answers = iter(["", "y"])
+    monkeypatch.setattr(cli.ui, "input_prompt", lambda *_a, **_k: next(answers))
 
     assert cli.repl(agent, {}) == 0
-    assert saved
-    assert saved[-1]["messages"] == []
+    # Only after a yes: the saved chat is emptied as well, and nothing brings it back.
+    assert [len(chat["messages"]) for chat in saved] == [0]
 
 
 def test_tools_command_uses_grouped_renderer(tmp_path, monkeypatch):
@@ -1243,6 +1245,42 @@ def test_tool_support_keys_allow_provider_and_dotted_model_names():
     assert cfg["models"]["anthropic:claude.5"]["tools_supported"] is False
 
 
+def test_source_runner_on_windows_waits_and_keeps_every_argument_whole(monkeypatch, tmp_path):
+    """The shell had its prompt back while Cagentic ran, and both read what was typed."""
+    folder = tmp_path / "Ada Lovelace"
+    folder.mkdir()
+    script, seen = folder / "run.py", folder / "seen.txt"
+    script.write_text(
+        "import sys, pathlib\n"
+        "pathlib.Path(sys.argv[1]).write_text('|'.join(sys.argv[1:]))\n"
+        "sys.exit(7)\n"
+    )
+    monkeypatch.setattr(source_runner, "_venv_python", lambda: sys.executable)
+    monkeypatch.setattr(source_runner.os, "execv", lambda *_a: pytest.fail("ends this process"))
+    monkeypatch.setattr(sys, "argv", [str(script), str(seen), "-p", "two words"])
+    with monkeypatch.context() as on_windows:
+        on_windows.setattr(source_runner.os, "name", "nt")
+        assert source_runner._reexec_in_venv() == 7
+    assert seen.read_text() == f"{seen}|-p|two words"
+
+
+def test_source_runner_leaves_ctrl_c_to_cagentic(monkeypatch):
+    class Running:
+        presses = 2
+
+        def wait(self) -> int:
+            if self.presses:
+                self.presses -= 1
+                raise KeyboardInterrupt
+            return 0
+
+    monkeypatch.setattr(source_runner.subprocess, "Popen", lambda _command: Running())
+    monkeypatch.setattr(source_runner, "_venv_python", lambda: sys.executable)
+    with monkeypatch.context() as on_windows:
+        on_windows.setattr(source_runner.os, "name", "nt")
+        assert source_runner._reexec_in_venv() == 0
+
+
 def test_source_runner_install_only_does_not_launch(monkeypatch):
     monkeypatch.setattr(source_runner, "_in_project_venv", lambda: True)
     monkeypatch.setattr(source_runner, "_install_deps", lambda: True)
@@ -1395,6 +1433,36 @@ def test_rules_are_saved_and_removed_from_the_terminal(tmp_path, monkeypatch, ca
     assert cli.repl(agent, cfg) == 0
     assert saved == [[rule], []]
     assert "usage:" not in capsys.readouterr().out
+
+
+def test_rules_are_listed_in_words_and_removed_by_their_number(tmp_path, monkeypatch, capsys):
+    """After a "never" the list was empty, a rule for no tool was saved and did nothing, and one
+    could only be removed by typing it once more."""
+    (tmp_path / ".cagentic").mkdir()
+    (tmp_path / ".cagentic" / "settings.json").write_text(
+        '{"permissions": {"deny": ["run_bash(rm *)"]}}', encoding="utf-8"
+    )
+    agent = _agent(tmp_path, monkeypatch)
+    agent.state.update(permissions={"write_file": "never", "run_bash(echo *)": "always"})
+    cfg: dict = {}
+    monkeypatch.setattr(cli.config, "save", lambda _c: None)
+
+    def said(*lines: str) -> str:
+        monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt(*lines, "/quit"))
+        capsys.readouterr()
+        assert cli.repl(agent, cfg) == 0
+        return " ".join(capsys.readouterr().out.split())
+
+    shown = said("/rules")
+    assert "Runs without asking 1 echo … run_bash(echo *) · until you quit" in shown
+    assert "Never runs 2 write a file write_file · until you quit 3 rm … run_bash(rm *)" in shown
+
+    assert "no tool called 'git status'" in said("/rules allow git status")
+    assert not cfg.get("permissions")
+    said("/rules remove 2")
+    assert agent.state.permissions == {"run_bash(echo *)": "always"}
+    assert "in its .cagentic folder" in said("/rules remove 2")
+    assert "no such rule: 7" in said("/rules remove 7")
 
 
 _AGENTS_MD = "# Demo\n\nRun the tests:\n\n```\npytest -q\n```\n\nKeep functions short."
@@ -1616,12 +1684,13 @@ def test_terminal_command_aliases_have_safe_smoke_paths(tmp_path, monkeypatch, c
     assert "learning from chats is on" in out and "unknown command" not in out
 
 
-def test_exit_command_is_removed_and_quit_is_the_only_leave_command(tmp_path, monkeypatch, capsys):
+def test_exit_leaves_too_and_the_catalog_lists_quit_once(tmp_path, monkeypatch, capsys):
+    """It was unknown, and the hint for it was "Did you mean /set?"."""
     agent = _agent(tmp_path, monkeypatch)
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
-    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/exit", "/quit"))
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/exit"))
     assert cli.repl(agent, {}) == 0
-    assert "unknown command: /exit" in capsys.readouterr().out
+    assert "unknown command" not in capsys.readouterr().out
     catalog = {name for _section, entries in COMMAND_GROUPS for name, _args, _hint in entries}
     assert "/exit" not in catalog
     assert "/quit" in catalog

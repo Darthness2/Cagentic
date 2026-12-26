@@ -3054,10 +3054,20 @@ TIMED_OUT_NOTE = (
 )
 
 
-def _confinement_note(note: str) -> list[str]:
+def _confinement_note(ctx: ToolContext) -> list[str]:
     # Never let a missing sandbox be silent: the user's safety expectation
-    # depends on knowing whether one is actually in place.
-    return [f"NOTE: {note}"] if note.startswith("NOT sandboxed") else []
+    # depends on knowing whether one is actually in place. Once in a chat, though: under
+    # every single result people stopped seeing it, and the model kept repeating it.
+    from . import sandbox
+
+    engine = getattr(ctx, "engine", None)
+    note = sandbox.unconfined(getattr(engine, "config", None) or {})
+    chat = getattr(engine, "session_id", "")
+    if not note or getattr(engine, "unconfined_told", None) == chat:
+        return []
+    if engine is not None:
+        engine.unconfined_told = chat
+    return [f"NOTE: {note}"]
 
 
 def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> str | None:
@@ -3085,7 +3095,7 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
     # A chat has a shell of its own, or one chat's `cd` moved the next one's commands.
     chat = getattr(engine, "session_id", "")
     key = f"{Path(ctx.root).resolve()}|{enabled}|{network}|{chat}"
-    argv, use_shell, note = _sandbox.wrap(
+    argv, use_shell, _note = _sandbox.wrap(
         ["/bin/sh"], False, workspace=Path(ctx.root), network=network, enabled=enabled
     )
     if use_shell or not isinstance(argv, list):
@@ -3095,8 +3105,7 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
         return None
 
     with session.lock:
-        with ui.Spinner(f"running: {cmd[:40] + ('…' if len(cmd) > 40 else '')}"):
-            code, output, error = session.run(cmd, timeout, stop_requested(ctx))
+        code, output, error = session.run(cmd, timeout, stop_requested(ctx))
     if error == NOT_RUNNING:
         return None
     ended = ""
@@ -3116,7 +3125,7 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
         [("output", output)],
         ended=ended,
         network=network,
-        notes=[*notes, *_confinement_note(note)],
+        notes=[*notes, *_confinement_note(ctx)],
     )
 
 
@@ -3140,19 +3149,18 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
     run_cmd, use_shell = _shell_run_invocation(cmd)
     enabled, network = shell_sandbox_settings(ctx, args)
     try:
-        with ui.Spinner(f"running: {cmd[:40] + ('…' if len(cmd) > 40 else '')}"):
-            # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
-            # bubblewrap) or a launch inside the Windows AppContainer.
-            proc, note = _sandbox.run(
-                run_cmd,
-                use_shell,
-                cwd=Path(ctx.root),
-                timeout=timeout,
-                network=network,
-                enabled=enabled,
-                config=getattr(getattr(ctx, "engine", None), "config", None),
-                stop=stop_requested(ctx),
-            )
+        # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
+        # bubblewrap) or a launch inside the Windows AppContainer.
+        proc, _note = _sandbox.run(
+            run_cmd,
+            use_shell,
+            cwd=Path(ctx.root),
+            timeout=timeout,
+            network=network,
+            enabled=enabled,
+            config=getattr(getattr(ctx, "engine", None), "config", None),
+            stop=stop_requested(ctx),
+        )
     except (subprocess.TimeoutExpired, processes.Stopped) as exc:
         return ended_result(exc)
     except FileNotFoundError as exc:
@@ -3172,7 +3180,7 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         proc.returncode,
         [("stdout", proc.stdout), ("stderr", proc.stderr)],
         network=network,
-        notes=_confinement_note(note),
+        notes=_confinement_note(ctx),
     )
 
 
@@ -3206,7 +3214,8 @@ def t_bash_async(args: dict, ctx: ToolContext) -> str:
         config=getattr(getattr(ctx, "engine", None), "config", None),
         chat=getattr(getattr(ctx, "engine", None), "session_id", None) or "",
     )
-    return f"OK: started {job_id}  (task_status shows its output, task_stop ends it)"
+    started = f"OK: started {job_id}  (task_status shows its output, task_stop ends it)"
+    return "\n".join([started, *_confinement_note(ctx)])
 
 
 # ============================================================================
@@ -3293,59 +3302,47 @@ def t_task_output(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def t_ask_user_question(args: dict, ctx: ToolContext) -> str:
-    question = args.get("question") or args.get("prompt") or args.get("q")
-    if not question:
-        return "ERROR: missing argument 'question'"
-    options = args.get("options") or []
-
-    # This prompt reads the terminal's stdin, which only belongs to the REPL.
-    # The web gateway runs its own engine in this same process, on an HTTP
-    # worker thread: calling input() there either steals the line the REPL user
-    # is typing or blocks the request forever. The terminal resolver is what
-    # marks an engine as the one that owns the tty, so anything else gets told
-    # to ask in its reply instead.
-    engine = getattr(ctx, "engine", None)
-    if engine is not None:
-        from .permissions import terminal_resolver
-
-        if getattr(engine, "permission_resolver", None) is not terminal_resolver:
-            # Not the engine that owns the tty. A front end that can prompt some other way says
-            # so by supplying `ask_user`; it blocks this turn until somebody answers, exactly as
-            # an approval prompt does.
-            asker = getattr(ctx, "ask_user", None)
-            if asker is not None:
-                answer = str(asker(str(question), [str(o) for o in options])).strip()
-                return answer or "(empty)"
-            opts = ("  Options: " + " / ".join(str(o) for o in options)) if options else ""
-            return (
-                "ERROR: no terminal to prompt on. Ask the user directly in your "
-                f"reply and wait for their answer.\n  Question: {question}{opts}"
-            )
-
-    # Yolo mode skips APPROVAL prompts — but asking the user a question
-    # is a separate channel (the model needs information, not permission),
-    # so it's allowed regardless. EOFError still handles non-interactive runs.
-    ui.stop_all_spinners()
-    import sys as _sys
-
-    if _sys.stdout.isatty():
-        _sys.stdout.write("\033[?25h")
-        _sys.stdout.flush()
+def ask_at_the_terminal(question: str, options: list[str]) -> str:
+    """The question in the terminal, and what was typed or chosen there."""
+    ui.prepare_for_input()
     print()
     ui.heading("Question")
     ui.info(question)
     for i, opt in enumerate(options, 1):
         ui.list_item(opt, marker=str(i))
-    try:
-        ans = ui.input_prompt("Answer").strip()
-    except EOFError:
-        return "ERROR: no tty"
-    if options and ans.isdigit():
-        idx = int(ans) - 1
-        if 0 <= idx < len(options):
-            return options[idx]
-    return ans or "(empty)"
+    hint = f"1-{len(options)}, or your own words" if len(options) > 1 else ""
+    while True:
+        try:
+            ans = ui.input_prompt("Answer", hint).strip()
+        except EOFError:
+            return "ERROR: nobody answered. Ask in your reply instead, and end it there."
+        if ans:
+            break
+        # Enter alone was sent as the answer "(empty)", and the model guessed what that meant.
+        ui.meta("type an answer, or press Ctrl-C to stop")
+    return options[int(ans) - 1] if ans.isdigit() and 0 < int(ans) <= len(options) else ans
+
+
+def t_ask_user_question(args: dict, ctx: ToolContext) -> str:
+    question = args.get("question") or args.get("prompt") or args.get("q")
+    if not question:
+        return "ERROR: missing argument 'question'"
+    options = [str(o) for o in args.get("options") or []]
+    # The front end's way to ask, which blocks this turn until somebody answers, exactly as an
+    # approval prompt does. The terminal's own reads its input, which only belongs to the REPL: the
+    # web gateway runs its engine in the same process on an HTTP worker thread, where input() would
+    # steal the line the REPL user is typing or block the request for ever.
+    asker = getattr(ctx, "ask_user", None)
+    engine = getattr(ctx, "engine", None)
+    if asker is None and engine is not None:
+        opts = ("  Options: " + " / ".join(options)) if options else ""
+        return (
+            "ERROR: no terminal to prompt on. Ask the user directly in your "
+            f"reply and wait for their answer.\n  Question: {question}{opts}"
+        )
+    # Yolo mode skips APPROVAL prompts, but asking a question is a separate channel (the model
+    # needs information, not permission), so it's allowed regardless.
+    return str((asker or ask_at_the_terminal)(str(question), options)).strip() or "(empty)"
 
 
 def t_enter_plan_mode(args: dict, ctx: ToolContext) -> str:

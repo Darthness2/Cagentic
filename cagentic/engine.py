@@ -60,7 +60,7 @@ from .services.transcript import record as record_transcript
 from .state import AppState
 from .steps import told
 from .tasks import TaskGraph, TaskKind, new_id
-from .tool_labels import words
+from .tool_labels import running_label, words
 from .tools import (
     TOOL_GROUPS,
     ToolContext,
@@ -1613,7 +1613,7 @@ class StreamingToolExecutor:
         def run() -> Iterator[str]:
             yield dispatch(name, args, ctx)
 
-        spin_label = f"{name}  {summary[:60]}" if summary else name
+        spin_label = running_label(tool) + (f"  {summary[:60]}" if summary else "")
         with ui.Spinner(spin_label):
             try:
                 if name in _CAN_BE_LEFT and isinstance(self.engine, QueryEngine):

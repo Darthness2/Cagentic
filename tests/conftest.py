@@ -40,3 +40,19 @@ def _no_real_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     for thread in threading.enumerate():
         if thread.name == "cagentic-model-discovery":
             thread.join(2)
+
+
+@pytest.fixture
+def model_is_there(monkeypatch):
+    """For a test whose model is a stand-in: it is installed and in memory. The terminal looks for
+    that before it asks anything, and there is no Ollama here."""
+    from cagentic import model_choice, terminal_models
+
+    def prepare(cfg, *, named="", project="", ask=False):
+        return named or project or cfg.get("model") or "test-model", False
+
+    monkeypatch.setattr(model_choice, "prepare", prepare)
+    monkeypatch.setattr(
+        model_choice, "resolve", lambda typed, _cfg, **_kw: model_choice.Model(typed, typed)
+    )
+    monkeypatch.setattr(terminal_models.Engines, "get_ready", lambda *_: 0)
