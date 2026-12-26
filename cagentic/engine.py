@@ -2588,7 +2588,7 @@ class QueryEngine:
 
     def settle_cut_off(self) -> None:
         """Leave a chat in order whose reply ended with the program that wrote it."""
-        self._settle(CLOSED_AT_ONCE if is_turn_start(self.messages[-1]) else CLOSED)
+        self.settle(CLOSED_AT_ONCE if is_turn_start(self.messages[-1]) else CLOSED)
 
     def _edited_at(self, before: list[dict]) -> int | None:
         """Where the message is that took the place of one of *before*."""
@@ -2683,7 +2683,7 @@ class QueryEngine:
         finally:
             turn.close()
             if ending is not None and self._turn_open:
-                self._settle(ending)
+                self.settle(ending)
             _poke_browser(self.state, activity="idle")
             if self.sent_from is None:
                 # The end of a helper isn't the end of the reply, which this is for: a sound, say.
@@ -2692,7 +2692,7 @@ class QueryEngine:
             self._note_for_learning(self.messages[start:])
             self.maybe_learn()
 
-    def _settle(self, ending: dict) -> None:
+    def settle(self, ending: dict) -> None:
         """Leave the chat in order after a turn that did not reach its end.
 
         Every tool call gets its one result, what was on screen is kept, and the last message
@@ -3570,7 +3570,7 @@ class QueryEngine:
         """Run the calls of one step and write down what came of each.
 
         Asked to stop, it doesn't start the next one: the rest of a step (a file to write, say)
-        used to run after the person had pressed Stop. `_settle` answers what was left.
+        used to run after the person had pressed Stop. `settle` answers what was left.
         """
         # New assistant turn → reset the per-turn dedup sets so a repeated
         # signature is counted once for THIS turn (genuine same-turn fan-out of
