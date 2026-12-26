@@ -60,6 +60,7 @@ class FakeOllama:
         self.hung_up: list[str] = []
         self.reply = ["Hello", " there."]
         self.tool_calls: list[dict] = []  # what the next reply asks for, instead of words
+        self.later_calls: list[list[dict]] = []  # and what it does after that, step by step
         self.work_calls: list[list[dict]] = []  # the same for a routine or a helper, step by step
         self.one_at_a_time = False  # as the real one, which has several requests wait in line
         self.line: list[threading.Event] = []
@@ -208,7 +209,8 @@ class FakeOllama:
                     if calls:
                         fake.can_work.clear()  # the step after this one waits
                 else:
-                    calls, fake.tool_calls = fake.tool_calls, []
+                    calls = fake.tool_calls
+                    fake.tool_calls = fake.later_calls.pop(0) if fake.later_calls else []
                 if calls:
                     self.line(
                         {"message": {"role": "assistant", "content": "", "tool_calls": calls}}
@@ -889,6 +891,56 @@ def test_a_message_goes_before_a_helper(gw, ollama) -> None:
     assert "All done." in str(ollama.chats()[-1]["messages"])
 
 
+def _call(name: str, **arguments) -> list[dict]:
+    return [{"function": {"name": name, "arguments": arguments}}]
+
+
+def _reply_with_a_helper(gw, ollama, *steps: list[dict]) -> Turn:
+    """A reply that sends a helper off and then takes these *steps*."""
+    ollama.one_at_a_time = True
+    gw.engine.state.permissions["agent_call_async"] = "always"
+    ollama.can_work.clear()
+    ollama.tool_calls = _call("agent_call_async", prompt="ERRAND: read it all")
+    ollama.later_calls = list(steps)
+    return Turn(gw)
+
+
+def test_a_helper_does_not_get_between_two_steps_of_a_reply(gw, ollama) -> None:
+    # Ollama answers one request after the other. The reply stood still for as long as the whole
+    # answer of the helper took, and that at every step.
+    turn = _reply_with_a_helper(gw, ollama, _call("list_dir", path="."), _call("glob", pattern="*"))
+    assert turn.ends_within(3), "it waits for the helper"
+    assert turn.text("delta") == "Hello there."
+    _until(lambda: ollama.worked())  # now it is the helper's turn
+
+
+def test_a_helper_works_while_a_step_of_the_reply_takes_its_time(gw, ollama, monkeypatch) -> None:
+    monkeypatch.setattr(gateway_module, "LONG_STEP", 0.1)
+    turn = _reply_with_a_helper(gw, ollama, _call("sleep", seconds=2))
+    _until(lambda: ollama.worked())
+    assert not turn.ends_within(0)
+    ollama.can_work.set()
+    assert turn.ends_within(5)
+
+
+def test_a_helper_is_not_held_back_for_ever(gw, ollama, monkeypatch) -> None:
+    # A reply that asks again and again whether its helper is done would never hear that it is.
+    monkeypatch.setattr(gateway_module, "HELD_BACK", 0.3)
+    ollama.can_answer.clear()
+    ollama.loaded["big"] = 32768
+    turn = Turn(gw, "Is a heat pump loud?")
+    _until(lambda: gw._needed_by_a_reply())
+    with gw._background_errand(gw.session["id"]) as errand:
+        assert errand._busy()
+        began = time.monotonic()
+        _until(lambda: not errand._busy())
+        assert time.monotonic() - began >= 0.3
+        assert errand._busy(), "the next one waits again"
+    ollama.can_answer.set()
+    assert turn.ends_within(5)
+    assert not gw._needed_by_a_reply()
+
+
 def test_a_helper_does_not_load_its_model_again(gw, ollama) -> None:
     _start_helper(gw, ollama)
     gw.unload_model("big")
@@ -1030,9 +1082,8 @@ def test_two_chats_do_not_push_out_each_others_model(gw, ollama) -> None:
     second = _elsewhere(gw, "What is a comet made of?", model="small")
     _until(second.told)
     assert second.told() == [("queued", asked_in)]
-    # Whatever the first one has going on must not wait for somebody who waits for it.
+    # Or the first one's model would have to wait for somebody who waits for it.
     assert gw._at_work("big") and not gw._at_work("small")
-    assert not gw._unanswered - {id(gw._known(asked_in).engine)}
     time.sleep(0.6)
     assert ollama.loads == ["big"]
 

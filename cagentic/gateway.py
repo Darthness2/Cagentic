@@ -147,10 +147,13 @@ LAN_PAUSED = (
     "the same network could read the key. It comes back, encrypted, with the phone app."
 )
 
-# The events that show that a reply has begun: from then on others get their turn, too.
-_FIRST_WORDS = {"delta", "thinking", "tool_call", "assistant", "done", "error"}
 # What comes while the model is still answering. Everything else says that it is done with that.
 _WHILE_ASKED = {"delta", "thinking", "plan", "warn", "model"}
+# What works in the background gets the model that replies use when a step of a reply takes longer
+# than this many seconds, a command for instance. And after so many in any case: a reply can go on
+# asking whether that has come to an end.
+LONG_STEP = 2.0
+HELD_BACK = 30.0
 STILL_WORKING = "Cagentic is still working on the previous message."
 # How many seconds a finished reply can still be read, by a page that was told that it is written.
 REPLY_KEPT = 60.0
@@ -468,6 +471,7 @@ class _Chat:
         self.rests = False
         self.behind: _Chat | None = None
         self.held_up = 0.0
+        self.free = 0.0  # since when a step of its reply is at work, 0 while its model is needed
         self.saved_mark: tuple[list[str], str] = ([], "")  # how it was when it was last stored
         # Where it began, to see that it was moved, and the folder it should have.
         self.opened_in: Path = engine.state.workspace
@@ -1081,9 +1085,7 @@ class Gateway:
         if effort in ("low", "medium", "high"):
             agent.state.update(effort=effort)
 
-        # Turns whose model hasn't said a word yet, and what makes way for them: see `_errand`.
-        self._unanswered: set[int] = set()
-        self._errands: set[hang_up.Errand] = set()
+        self._errands: set[hang_up.Errand] = set()  # what makes way for replies, see `_errand`
         self._places = itertools.count(1)  # see _Chat.place
         # The chats that have asked a model on this computer and wait for all of its answer.
         self._line: list[_Chat] = []
@@ -1910,8 +1912,34 @@ class Gateway:
         return chat
 
     def _background_errand(self, chat_id: str) -> Any:
+        """How a helper in the background asks its model: when no reply needs that.
+
+        It only waited for a reply's first word. So its request came in between two steps, and the
+        reply stood still for as long as the helper's whole answer took, at every step (Dec 2026).
+        """
         chat = self._known(chat_id) or self._open
-        return self._errand(chat.engine, lambda: bool(self._unanswered))
+        since = 0.0
+
+        def busy() -> bool:
+            nonlocal since
+            now = time.monotonic()
+            if not self._needed_by_a_reply() or (since and now - since > HELD_BACK):
+                since = 0.0
+                return False
+            since = since or now
+            return True
+
+        return self._errand(chat.engine, busy)
+
+    def _needed_by_a_reply(self) -> bool:
+        """Is there a reply that asks a model on this computer something, now or in a moment?"""
+        now = time.monotonic()
+        return any(
+            chat.emit is not None
+            and not (chat.rests or chat.behind or (chat.free and now - chat.free > LONG_STEP))
+            and self._runs_here(chat.engine)
+            for chat in self._all_chats()
+        )
 
     def _model_of(self, session: dict) -> tuple[str, Any, str]:
         """The model a chat goes on with, its client and its name there."""
@@ -5287,7 +5315,7 @@ class Gateway:
     def _begin_reply(self, emit: Any, chat: _Chat | None = None) -> None:
         chat = chat or self._open
         with self._model_lock:
-            chat.emit, chat.place = emit, next(self._places)
+            chat.emit, chat.place, chat.free = emit, next(self._places), 0.0
             self._use_chosen_model(chat)
             if chat.spec:
                 chat.session["model"] = chat.spec  # the chat goes on with this one
@@ -5961,7 +5989,7 @@ class Gateway:
 
     def _wait_in_line(self, chat: _Chat, call: hang_up.Call) -> bool:
         """Wait until no reply comes before the one in *chat*. Returns whether there was any."""
-        waited, mine = False, id(chat.engine)
+        waited = False
         try:
             while not call.ended:
                 with self._model_lock:  # as in `_bring_in_model`: one that needs no waiting, maybe
@@ -5972,15 +6000,12 @@ class Gateway:
                 if not waited:
                     waited = chat.waiting = True
                     chat.held_up = time.monotonic()
-                    # What that reply has going on in the background must not wait for this one.
-                    self._unanswered.discard(mine)
                 if ahead is not chat.behind:
                     self._tell_whose_turn(chat, ahead)
                 call.wait(0.5)
         finally:
             if waited:
                 chat.waiting = False
-                self._unanswered.add(mine)
                 self._tell_whose_turn(chat, None)
         return waited
 
@@ -5989,7 +6014,7 @@ class Gateway:
         the other, so a second chat hears nothing for as long as the first one's answer takes."""
         if self._runs_here(chat.engine):
             with self._line_lock:
-                chat.held_up = time.monotonic()
+                chat.held_up, chat.free = time.monotonic(), 0.0
                 self._line = [c for c in self._line if c is not chat] + [chat]
                 self._tell_the_line()
 
@@ -5998,7 +6023,7 @@ class Gateway:
         with self._line_lock:
             if chat in self._line:
                 self._line.remove(chat)
-                chat.behind = None
+                chat.behind, chat.free = None, time.monotonic()
                 self._tell_the_line()
 
     def _tell_the_line(self) -> None:
@@ -6067,7 +6092,6 @@ class Gateway:
             emit.begin(_last_asked(engine.messages))
         record = _ReplyRecord(engine)
         is_first = self._is_first_message(engine.messages)
-        self._unanswered.add(id(engine))
         with self._stoppable(engine, emit) as call:
 
             def get_ready() -> int:
@@ -6091,8 +6115,6 @@ class Gateway:
                     for ev in engine.submit_message(
                         message, display_prompt=message, page_context=page
                     ):
-                        if ev.kind in _FIRST_WORDS:
-                            self._unanswered.discard(id(engine))
                         record.note(ev.kind, ev.data)
                         # With "user" the message has joined the chat, unless a hook refused it.
                         asked = ev.kind == "user" and "id" in ev.data
@@ -6122,7 +6144,6 @@ class Gateway:
                 engine.get_ready = None
                 record.close()
                 self._step_out(chat)
-                self._unanswered.discard(id(engine))
                 if call.ended:  # Stop is for everything the model does
                     self._stop_learning()
                     ending = engine.messages[-1].get("ending") if engine.messages else None
