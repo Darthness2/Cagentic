@@ -4779,6 +4779,22 @@ window.addEventListener('drop',e=>{
   if(folders.length) toast('Folders can\u2019t be added. Open \u201c'+folders[0]+'\u201d and add the files you need.',true);
   addFiles([...e.dataTransfer.files].filter(f=>!folders.includes(f.name)));
 });
+// A link or a piece of text from another program is part of the message too, wherever on the page it
+// is let go. Beside the box, a link opened in a new tab and text was gone.
+let _ownDrag=false;
+window.addEventListener('dragstart',()=>{ _ownDrag=true; }); window.addEventListener('dragend',()=>{ _ownDrag=false; });
+function _dropsText(e){
+  const kinds=e.dataTransfer?[...e.dataTransfer.types]:[];
+  return !_ownDrag&&!kinds.includes('Files')&&(kinds.includes('text/uri-list')||kinds.includes('text/plain'))&&!_visibleDialog()&&!(e.target.closest&&e.target.closest('input,textarea'));
+}
+window.addEventListener('dragover',e=>{ if(_dropsText(e)){ e.preventDefault(); e.dataTransfer.dropEffect='copy'; } });
+window.addEventListener('drop',e=>{
+  if(!_dropsText(e)) return; e.preventDefault();
+  const link=e.dataTransfer.getData('text/uri-list').split(/\r?\n/).find(l=>l&&!l.startsWith('#')), text=(link||e.dataTransfer.getData('text/plain')).trim();
+  input.focus(); const before=input.value.slice(0,input.selectionStart);
+  // Typed in, so that Ctrl+Z takes it back.
+  if(text) document.execCommand('insertText',false,(before&&!/\s$/.test(before)?' ':'')+text);
+});
 
 // ---- THEME ------------------------------------------------------------------
 // Three states so "follow the OS" stays reachable after an explicit choice.

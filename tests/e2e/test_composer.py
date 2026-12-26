@@ -612,3 +612,24 @@ def test_after_a_restart_the_page_says_to_reload(page, app):
     # Kept with the chat it was written in.
     page.evaluate(f"loadChat('{gw.session['id']}')")
     assert until(lambda: "still there?" in page.evaluate("localStorage.getItem('cagentic_drafts')"))
+
+
+def test_a_link_from_another_program_lands_in_the_message(page) -> None:
+    """Dropped beside the box, it opened in a new tab; a piece of text was gone."""
+    from_outside = page.context.new_cdp_session(page)
+
+    def drop(where: str, *kinds: str, text: str) -> None:
+        box = page.locator(where).bounding_box()
+        point = {"x": box["x"] + box["width"] / 2, "y": box["y"] + box["height"] / 3}
+        data = {"items": [{"mimeType": k, "data": text} for k in kinds], "dragOperationsMask": 1}
+        for step in ("dragEnter", "dragOver", "drop"):
+            from_outside.send("Input.dispatchDragEvent", {"type": step, **point, "data": data})
+
+    page.fill("#input", "What is on")
+    drop("#log", "text/uri-list", "text/plain", text="https://news.test/lion")
+    assert page.input_value("#input") == "What is on https://news.test/lion"
+    page.keyboard.press("Control+z")
+    assert page.input_value("#input") == "What is on"
+    drop("#log", "text/plain", text="this page?")
+    assert page.input_value("#input") == "What is on this page?"
+    assert len(page.context.pages) == 1
