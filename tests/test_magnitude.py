@@ -213,6 +213,8 @@ RAW = [
         f"Model '{MODEL}' is not installed. Currently loaded: …",
         *("not_installed", "isn't installed"),
     ),
+    ("model_not_installed", f"{MODEL} has not finished downloading", "not_installed", "installed"),
+    ("model_transition_failed", "model not found: package_bff", "other", "couldn't load"),
     ("memory_shortage", "needs 21 GiB", "no_memory", "ran out of memory"),
     ("weight_read_failed", "pread: Input/output error (os error 5)", "other", "Check the drive"),
 ]
@@ -264,6 +266,22 @@ def test_a_load_that_failed_says_the_same(cli):
     crashed, full = magnitude.engine.rows()
     assert crashed["error"].startswith("The model crashed") and crashed["code"] == "crashed"
     assert "it needs 30 GB and 12 GB is free" in full["error"] and full["code"] == "no_memory"
+
+
+def test_a_model_whose_files_were_deleted_by_hand_says_that_it_is_gone(cli, caplog):
+    # "Magnitude gave a reason that Cagentic doesn't know. It is in Cagentic's log.", with "Try
+    # again" beside it (seen with 0.3.51).
+    gone = magnitude._error(f"{MODEL} has not finished downloading", "model_not_installed")
+    assert str(gone) == "This model isn't installed. Download it under Models, or pick another one."
+    assert gone.code == "not_installed"  # the page offers the download
+    # What somebody keeps in Ollama's folder and Magnitude can't serve is on its list too. Each
+    # look at that wrote a line into the log, one a second while a model loads.
+    small = {"code": "model_context_too_small", "message": "The selected target has no context"}
+    cli.models = [record({"_tag": "Unavailable", "failure": small})]
+    caplog.clear()
+    (listed,) = magnitude.engine.rows()
+    assert (listed["state"], caplog.text) == ("broken", "")
+    assert listed["error"].startswith("Magnitude can't run this kind of model")
 
 
 def test_a_picture_goes_along(server):
