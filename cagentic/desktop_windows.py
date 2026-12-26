@@ -219,6 +219,22 @@ def _in_window(form: Any, do: Callable[[], None]) -> None:
     form.Invoke(Func[Type](do))
 
 
+def take_the_front(form: Any) -> None:
+    """Above every other window and at once down again, which leaves it in front of them.
+
+    On the window's own thread. pywebview does it on the thread that asks, and pythonnet doesn't
+    let go of Python's lock while a property is set: Windows then waits for the window's thread,
+    and that one, just told that its window is the active one now, waits for the lock. The whole
+    app stands still for good, with everything the gateway was doing.
+    """
+
+    def up_and_down() -> None:
+        form.TopMost = True
+        form.TopMost = False
+
+    _in_window(form, up_and_down)
+
+
 def watch_browser(form: Any, on_failed: Callable[[str], None]) -> None:
     """WebView2 comes up by itself once the window is made; *on_failed* hears why it didn't.
     pywebview only writes that down, and the window stays empty."""

@@ -1448,8 +1448,11 @@ class DesktopApp:
             elif shape in ("minimized", ""):
                 window.restore()
             # Toggling on-top is the portable way to take focus from the window that has it.
-            window.on_top = True
-            window.on_top = False
+            if sys.platform == "win32":
+                desktop_windows.take_the_front(window.native)
+            else:
+                window.on_top = True
+                window.on_top = False
         except Exception:
             _log.debug("could not bring the window forward", exc_info=True)
 

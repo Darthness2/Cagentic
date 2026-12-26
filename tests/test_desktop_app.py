@@ -1109,6 +1109,33 @@ def test_opening_from_the_tray_leaves_the_size_alone(tmp_path, monkeypatch):
     assert back == [7] and "restore" not in window.asked
 
 
+def test_the_window_comes_to_the_front_on_its_own_thread(tmp_path, monkeypatch):
+    """pywebview puts it on top on the thread that asks, with Python's lock in its hand. Windows
+    then waits for the window's thread, which may be waiting for that lock: the app stood still."""
+    generic = {"Func": {"Type": lambda do: do}, "Type": "Type"}
+    monkeypatch.setitem(sys.modules, "System", SimpleNamespace(**generic))
+    done: list[tuple[bool, str]] = []
+
+    class Form:
+        def Invoke(self, do) -> None:
+            thread = threading.Thread(target=do, name="the window's own")
+            thread.start()
+            thread.join()
+
+        def __setattr__(self, name: str, value: bool) -> None:
+            assert name == "TopMost"
+            done.append((value, threading.current_thread().name))
+
+    app = desktop.DesktopApp(tmp_path / "log")
+    app.window = window = NativeWindow()
+    window.native = Form()
+    on_windows(monkeypatch, window)
+    monkeypatch.setattr(desktop.desktop_windows, "bring_into_view", lambda hwnd: None)
+    app.bring_forward()
+    assert window.asked == ["show"]
+    assert done == [(True, "the window's own"), (False, "the window's own")]
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="asks Windows itself")
 def test_windows_says_how_a_window_is_and_gives_it_back():
     import ctypes
