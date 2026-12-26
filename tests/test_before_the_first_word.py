@@ -29,8 +29,10 @@ from cagentic import (
     hardware,
     learn,
     ollama_client,
+    providers,
     sessions,
     storage,
+    ui,
 )
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
@@ -1084,6 +1086,30 @@ def test_the_newest_chat_is_the_one_that_is_read(gw, ollama) -> None:
 
 
 # -- what nobody sits waiting for --------------------------------------------------------------
+
+
+def test_a_long_wait_in_a_terminal_says_what_goes_on(gw, monkeypatch) -> None:
+    # It said "thinking · prompt-eval" and "check VRAM in /diag", also of a model in the cloud.
+    lines: list[ui.Spinner] = []
+
+    class Line(ui.Spinner):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            lines.append(self)
+
+    monkeypatch.setattr(ui, "Spinner", Line)
+    assert Turn(gw).ends_within(5)
+    reads = "reading the whole chat"
+    said = [lines[0]._current_label(seconds) for seconds in (3, 20, 90)]
+    assert said == ["thinking", reads, f"{reads} · Ctrl+C stops it"]
+
+    lines.clear()
+    monkeypatch.setattr(providers, "sent_to", lambda _spec: "openai")
+    assert Turn(gw).ends_within(5)
+    assert [lines[0]._current_label(seconds) for seconds in (3, 20)] == [
+        "thinking",
+        "still thinking",
+    ]
 
 
 class Routine:
