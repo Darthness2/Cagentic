@@ -441,7 +441,8 @@ def cli(monkeypatch):
             if action == "cancel" and held.get(model) == "Installing":
                 for part in _blobs(model).glob("*.incomplete"):
                     part.unlink()
-            if held.get(model) == ("Installing" if action == "cancel" else "InstallFailed"):
+            ends = {"cancel": ("Installing",), "rm": ("InstallFailed", "NotInstalled")}
+            if held.get(model) in ends[action]:
                 self.models = [m for m in self.models if m["modelId"] != model]
 
     fake = Cli()
@@ -623,6 +624,8 @@ def test_no_graphics_card_is_claimed_where_there_is_none(cli, memory, gpu, ram):
 
 DOWNLOADING = {"_tag": "Installing", "progress": {"completedBytes": 5, "totalBytes": 9}}
 OFFLINE = {"_tag": "InstallFailed", "failure": {"_tag": "NetworkUnavailable"}}
+# How one that was cut off stands there for about a second after a start. Then it goes on.
+CUT_OFF = {"_tag": "NotInstalled"}
 
 
 @pytest.mark.parametrize(
@@ -818,10 +821,14 @@ def test_quitting_ends_our_download_in_somebody_elses_magnitude_too(cli):
     assert list(magnitude.engine.unfinished()) == [MODEL]
 
 
-@pytest.mark.parametrize(("held", "expected"), [(DOWNLOADING, ["cancel"]), (INSTALLED, [])])
+@pytest.mark.parametrize(
+    ("held", "expected"), [(DOWNLOADING, ["cancel"]), (CUT_OFF, ["rm"]), (INSTALLED, [])]
+)
 def test_a_download_cut_off_by_a_power_loss_is_deleted_at_the_next_start(
     cli, monkeypatch, held, expected
 ):
+    # Looked at a second after its start, Magnitude hadn't begun again yet. That was taken for
+    # over, and then it fetched the whole model, 5.2 GB, with nothing in the app that said so.
     magnitude.engine.note(MODEL)
     cli.models = [record(held)]
     files = _half_a_model()
