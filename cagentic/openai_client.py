@@ -768,7 +768,7 @@ def _in_lm_studio(said: dict, model: str) -> dict:
     for row in said.get("models") or ():
         loaded = {one["id"]: one["config"] for one in row.get("loaded_instances") or ()}
         if model == row.get("key") or model in loaded:
-            config = loaded.get(model) or next(iter(loaded.values()), {})  # not loaded yet: {}
+            config: dict = loaded.get(model) or next(iter(loaded.values()), {})  # {}: not loaded
             vision = (row.get("capabilities") or {}).get("vision")
             return {"context": config.get("context_length"), "vision": vision}
     return {}

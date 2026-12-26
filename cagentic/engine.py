@@ -2030,11 +2030,13 @@ class QueryEngine:
             found = limits.get("context") if isinstance(limits, dict) else 0
         except Exception:
             found = 0
-        told = isinstance(found, int) and found > 0
         # Somebody who isn't running is asked again in a while, not for every message. A model that
         # is loaded anew over there can have another length, and that is what people are advised.
-        self._own_window[spec] = (found if told else known, time.monotonic() + (10 if told else 60))
-        return self._own_window[spec][0]
+        again = 60
+        if isinstance(found, int) and found > 0:
+            known, again = found, 10
+        self._own_window[spec] = (known, time.monotonic() + again)
+        return known
 
     def _count(self, usage: dict) -> None:
         """Adds what one request of a reply used, and what it cost."""

@@ -2298,15 +2298,15 @@ def repl(
                             providers.save_cloud(
                                 cfg, {"openai.base_url": providers.cloud_address(str(v or ""))}
                             )
-                            changed = [arg1, "providers.openai.key_for"]
+                            written = [arg1, "providers.openai.key_for"]
                         else:
-                            changed = _put_credential(
+                            written = _put_credential(
                                 cfg, arg1.split(".")[1], str(v or ""), "/login"
                             )
                     except ValueError as exc:
                         ui.warn(str(exc))
                         continue
-                    if _persist_config(*changed):
+                    if _persist_config(*written):
                         _use_new_access(arg1.split(".")[1])
                     continue
                 if arg1 == "tool_groups" and v is not None:
@@ -2360,11 +2360,11 @@ def repl(
                     ui.warn("login cancelled: key was empty")
                     continue
                 try:
-                    changed = _put_credential(cfg, svc, secret, "/login")
+                    written = _put_credential(cfg, svc, secret, "/login")
                 except ValueError as exc:
                     ui.warn(str(exc))
                     continue
-                if not _persist_config(*changed):
+                if not _persist_config(*written):
                     continue
                 if svc == "github":
                     _apply_to_agent(agent, cfg)
