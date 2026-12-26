@@ -7,17 +7,21 @@ just inlined here.
 
 from __future__ import annotations
 
+import logging
 import re
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from . import ui
 from .engine import STOPPED, Message, QueryEngine
-from .ollama_client import OllamaClient
+from .ollama_client import OllamaClient, OllamaError
 from .state import AppState
 from .tools import ToolContext, ask_at_the_terminal, last_truncated, was_cut
+
+logger = logging.getLogger(__name__)
 
 
 class Agent:
@@ -66,6 +70,8 @@ class Agent:
             compact_schemas=compact_schemas,
         )
         self.engine.executor.ask_user = ask_at_the_terminal
+        self.engine.get_ready = self._bring_in_model
+        self._memory: dict[bool, Any] = {}  # by whether it is Magnitude's
         self.client = client
         self.on_turn_complete = on_turn_complete
         self.on_tools_disabled = on_tools_disabled
@@ -227,6 +233,67 @@ class Agent:
             self.answering = False
         return rs.final_text
 
+    def _bring_in_model(self) -> int:
+        """Have a local model in memory before it is asked anything. The milliseconds that took.
+
+        Asked while it isn't, its engine loads it first and says nothing until that is done, for
+        minutes with a big one. The terminal said "thinking" through all of it and then "check
+        VRAM", so a model on its way in looked stuck. And an Ollama that wasn't running ended
+        every message, while the app starts it. Both are done here as they are in the app.
+        """
+        from . import local_models
+        from .desktop import wake_ollama
+        from .magnitude_client import MagnitudeClient
+        from .model_memory import ModelMemory, model_key
+
+        client, model, engine = self.engine.client, self.engine.model, self.engine
+        big = isinstance(client, MagnitudeClient)
+        if not big and (not isinstance(client, OllamaClient) or re.search(r"[:-]cloud$", model)):
+            return 0
+        if big not in self._memory:
+            self._memory[big] = (
+                local_models.Memory()
+                if big
+                else ModelMemory(
+                    lambda: engine.client, start_ollama=lambda: wake_ollama(engine.client)
+                )
+            )
+        memory = self._memory[big]
+        began = 0.0
+        spinner = ui.Spinner("")
+        try:
+            while not engine.stopping():
+                status = {} if big else memory.status()
+                rows = memory.rows() if big else status["models"]
+                row = next((r for r in rows if model_key(r["name"]) == model_key(model)), {})
+                state = row.get("state", "")
+                if state == "loaded" and (began or not row.get("reload")):
+                    break
+                if not row and status.get("ollama") == "slow" and not memory.still_asking():
+                    break  # a server that doesn't say what is loaded: just ask the model
+                if began and state == "error":
+                    problem = OllamaError(row["error"], retry=False)
+                    problem.code = row["code"]
+                    raise problem
+                if not began:
+                    began = time.monotonic()
+                    memory.load(model)
+                    spinner.set_label(_loading(model, row, big))
+                    spinner.start()
+                    continue
+                spinner.set_label(_loading(model, row, big))
+                time.sleep(0.2)  # also what Ctrl-C ends on Windows
+        except BaseException:
+            _stop_loading(memory, model, began)
+            raise
+        finally:
+            spinner.stop()
+        if engine.stopping():
+            _stop_loading(memory, model, began)
+        elif began and isinstance(client, OllamaClient):
+            client.use_briefly(model)
+        return int((time.monotonic() - began) * 1000) if began else 0
+
     def _say_unconfined(self, tool: str, rs: _RenderState) -> None:
         """Before the first command of a session, say so if nothing confines it to the folder."""
         from . import sandbox
@@ -241,6 +308,27 @@ class Agent:
 
     def stream(self, user_input: str) -> Iterator[Message]:
         return self.engine.submit_message(user_input)
+
+
+def _loading(model: str, row: dict, big: bool) -> str:
+    """What a model on its way into memory waits for, in the app's words."""
+    from .model_choice import display_name, size_text
+
+    waits = row.get("waits_for")
+    if waits == "engine" or (big and not row.get("size") and not row.get("context")):
+        return "Starting Magnitude" if big else "Starting Ollama"
+    size = size_text(int(row.get("file_size") or 0))
+    return f"Loading {display_name(model)} into memory" + (f" ({size})" if size else "")
+
+
+def _stop_loading(memory: Any, model: str, began: float) -> None:
+    """Nobody waits for the model any more, so it isn't left coming in for minutes."""
+    if not began:
+        return
+    try:
+        memory.unload(model)
+    except Exception:
+        logger.warning("could not stop loading %s", model, exc_info=True)
 
 
 @dataclass
