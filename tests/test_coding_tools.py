@@ -7,6 +7,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -38,6 +39,7 @@ from cagentic.tools import (
     t_task_get,
     t_task_list,
     t_tool_search,
+    tidy_arguments,
 )
 
 
@@ -349,6 +351,91 @@ def test_teams_tools_via_dispatch(ctx, tmp_path):
         "send_message", {"team": "beta", "to": "dev", "content": "build it"}, ctx
     ).startswith("OK")
     assert "build it" in dispatch("inbox", {"team": "beta", "name": "dev"}, ctx)
+
+
+@pytest.fixture()
+def team(ctx, tmp_path, monkeypatch):
+    """A team of one, whose helper answers from a list. `call.asked` is what it was told."""
+    asked, answers = [], []
+
+    def helper(_engine, prompt, **_kwargs):
+        asked.append(prompt)
+        return answers.pop(0)
+
+    monkeypatch.setattr("cagentic.coordinator.fork_subagent", helper)
+    ctx.teams = TeamRegistry(root=tmp_path / "teams")
+    ctx.engine = SimpleNamespace(teams=ctx.teams, task_graph=ctx.tasks, stopping=lambda: False)
+
+    def call(name, /, **args):
+        return dispatch(name, tidy_arguments(name, args), ctx)
+
+    call("team_create", name="docs")
+    call("teammate_create", name="Ada", role="You read documents.")
+    call.asked, call.answers = asked, answers
+    return call
+
+
+@pytest.mark.parametrize("tool", ["coordinator_run", "coordinator_tick"])
+def test_the_whole_answer_of_a_teammate_comes_back(team, tool):
+    # One brought its first line, the other "round 1: processed 1 teammate(s)".
+    team.answers += ["Two things are wrong:\n1. the date\n2. the name"]
+    assert team("send_message", to="ada", content="Check notes.txt").startswith("OK")
+    said = team(tool)
+    assert said.startswith("OK: Ada answered\n") and said.endswith("1. the date\n2. the name")
+    assert "Check notes.txt" in team.asked[0]
+    assert team(tool).startswith("(no mail for anybody")
+
+
+def test_a_teammate_knows_what_was_said_to_it_before(team):
+    team.answers += ["Three lines.", "Four lines."]
+    team("send_message", teammate="Ada", message="Count the lines of a.txt")
+    team("coordinator_run")
+    team("send_message", to="Ada", content="And the other one?")
+    team("coordinator_run")
+    before, _, now = team.asked[1].partition("Incoming:")
+    assert "Count the lines of a.txt" in before and "You: Three lines." in before
+    assert "And the other one?" in now and "And the other one?" not in before
+
+
+def test_mail_that_was_not_answered_is_still_there(team):
+    team.answers += ["ERROR: the helper ended without an answer: Ollama isn't running."]
+    team("send_message", to="ada", content="Check notes.txt")
+    failed = team("coordinator_run")  # and it isn't tried five times in a row
+    assert failed.startswith("ERROR: the helper ended without an answer: Ollama isn't running.")
+    assert "Check notes.txt" in team("inbox", name="ada")
+    team.answers += ["It is fine."]
+    assert "It is fine." in team("coordinator_run")
+
+
+def test_a_teammate_that_was_at_work_when_the_app_was_closed_works_again(team, ctx):
+    team("send_message", to="ada", content="Check notes.txt")
+    left = ctx.teams.get_teammate("docs", "ada")
+    left.busy = True
+    ctx.teams.update_teammate(left)
+    team.answers += ["It is fine."]
+    assert "It is fine." in team("coordinator_run")
+
+
+def test_a_team_takes_the_open_tasks_only_when_asked_to(team, ctx):
+    # `coordinator_run` took any that was there, and "Renew my passport" was ticked off.
+    ctx.tasks.create("Renew my passport")
+    assert team("coordinator_run").startswith("(no mail for anybody")
+    team("teammate_create", name="ada", skills="docs, tests")  # nobody of that name twice
+    assert team("teammate_list").count("Ada") == 1
+    assert team("coordinator_run", auto_claim=True).startswith("(no mail for anybody")
+    task = ctx.tasks.create("Write the docs")
+    team.answers += ["Written."]
+    assert "Written." in team("coordinator_run", auto_claim=True)
+    assert [t.title for t in ctx.tasks.list(status="done")] == [task.title]
+
+
+def test_somebody_who_is_not_on_the_team(team):
+    assert team("send_message", to="Bob", content="Hi").endswith("There is: Ada")
+    assert team("teammate_delete", id="ada").startswith("OK: Ada is not on the team docs")
+    team("team_create", name="shop")
+    unclear = team("send_message", to="Ada", content="Hi")
+    assert "missing argument 'team'. There is: docs, shop" in unclear
+    assert team("team_delete", team="docs") == "OK: deleted"
 
 
 # ------------------------------------------------------------------- effort --

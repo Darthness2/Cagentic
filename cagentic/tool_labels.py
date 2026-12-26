@@ -33,7 +33,7 @@ GROUP_LABELS: dict[str, tuple[str, str]] = {
     "git": ("Git", "See what changed in a project, and commit it."),
     "workspace": ("Project copies", "Try changes in a copy of a project first."),
     "subagent": ("Helpers", "Hand parts of a job to a helper."),
-    "teams": ("Teams", "Set up helpers that stay and write to each other."),
+    "teams": ("Teams", "Set up helpers that stay, each with a role of its own."),
     "system": ("Skills and settings", "Use skills, and look up or change its own settings."),
 }
 # Under "More" on that page: how Cagentic works, not what it is for.
@@ -105,6 +105,16 @@ _LABELS: dict[str, tuple[str, str]] = {
     "task_stop": ("Stopped a background job", "Stopped {n} background jobs"),
     "task_wait": ("Waited for a background job", "Waited for background jobs {n} times"),
     "todo_write": ("Updated its checklist", "Updated its checklist {n} times"),
+    "team_create": ("Created a team", "Created {n} teams"),
+    "team_delete": ("Deleted a team", "Deleted {n} teams"),
+    "team_list": ("Looked at the teams", "Looked at the teams {n} times"),
+    "teammate_create": ("Added a teammate", "Added {n} teammates"),
+    "teammate_delete": ("Removed a teammate", "Removed {n} teammates"),
+    "teammate_list": ("Looked at the team", "Looked at the team {n} times"),
+    "send_message": ("Wrote to a teammate", "Wrote to teammates {n} times"),
+    "inbox": ("Read a teammate\u2019s mail", "Read teammates\u2019 mail {n} times"),
+    "coordinator_tick": ("Let the team work", "Let the team work {n} times"),
+    "coordinator_run": ("Let the team work", "Let the team work {n} times"),
     # -- goals, calendar, email, inbox -------------------------------------
     "goal_create": ("Added a goal", "Added {n} goals"),
     "goal_list": ("Listed goals", "Listed goals {n} times"),

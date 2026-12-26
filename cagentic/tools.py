@@ -1718,11 +1718,9 @@ def _as_tag_list(raw) -> list[str]:
     """
     if not raw:
         return []
-    if isinstance(raw, str):
-        return [t.strip() for t in raw.split(",") if t.strip()]
-    if isinstance(raw, (list, tuple, set)):
-        return [str(t).strip() for t in raw if str(t).strip()]
-    return [str(raw)]
+    # A lone string is in a list by now (`tidy_arguments`), and "work, home" was one tag again.
+    given = raw if isinstance(raw, (list, tuple, set)) else [raw]
+    return [t.strip() for each in given for t in str(each).split(",") if t.strip()]
 
 
 def _unclear(problem: Exception | str) -> str:
@@ -6105,7 +6103,7 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
         "folder",
     ),
     "paths": ("files", "file_paths", "path", "file"),
-    "content": ("text", "contents", "file_content", "file_text"),
+    "content": ("text", "contents", "file_content", "file_text", "message", "body"),
     "new_content": ("content", "text", "new_text", "new_string"),
     "text": (
         *("fact", "memory", "reminder", "title", "message", "task", "content", "note", "value"),
@@ -6134,7 +6132,9 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "task_id": ("id", "job_id", "job", "name"),
     "snoozed_until": ("snooze_until", "snooze", "until", "when", "remind_at"),
     "items": ("todos", "todo", "tasks", "list", "todo_list", "checklist", "steps"),
-    "name": ("title", "routine"),
+    "name": ("title", "routine", "teammate", "teammate_name", "member", "team", "team_name", "id"),
+    "to": ("recipient", "teammate", "teammate_name", "name"),
+    "role": ("description", "persona", "instructions", "prompt"),
     "prompt": ("task", "instructions", "instruction", "description", "text", "content", "what"),
     "web": ("internet", "web_access", "use_web", "needs_web"),
 }

@@ -30,7 +30,7 @@ _SHOWN_ELSEWHERE = frozenset(
 # These answer with something to read. The rest is code or a list, and keeps its columns.
 _PROSE = re.compile(
     r"web_|agent_|chat_|note_|browser_read|skill$|mcp_|memory$|"
-    r"personal_|task_|inbox_|reminder_|goal_|calendar_|routine_"
+    r"personal_|task_|inbox_|reminder_|goal_|calendar_|routine_|team|coordinator_"
 )
 
 _EXIT = re.compile(r"(?:PASS|FAIL) \(exit code (-?\d+)\)")
@@ -40,7 +40,10 @@ _CHANGE = re.compile(r"\S+ .* \+(\d+) -(\d+)(?: |$)")  # wrote notes.md +3 -0
 _ITEMS = re.compile(r"(\d+) ([\w-]+)\(s\)")  # 2 todo(s):
 # The number a tool gave a thing. The model names it by that later; to anybody else it is noise.
 _ID = re.compile(r"\b(?:created )?(?=\w*\d)[a-z]{0,10}_?[0-9a-f]{6,}(?:  | \u2014 )")
-_HAS_IDS = re.compile(r"(?:goal|calendar|reminder|routine|inbox|notification|email|task)_")
+_HAS_IDS = re.compile(
+    r"(?:goal|calendar|reminder|routine|inbox|notification|email|task|team|coordinator)_"
+    r"|teammate_|send_message$"
+)
 RAISED = re.compile(r"^[A-Z]\w*(?:Error|Exception): ")
 _NOT_THERE = re.compile(r"\(no [\w ]+ (?:named|with id)\b")
 # What only the model needs to hear, behind the answer: a line in brackets, or an instruction.

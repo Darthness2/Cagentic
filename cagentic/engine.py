@@ -591,6 +591,8 @@ def _summarize_args(name: str, args: dict) -> str:
         return str(args.get("name", ""))
     if name == "note_search":
         return str(args.get("query", ""))
+    if name == "send_message":
+        return str(args.get("to", ""))
     if name == "reminder_add":
         # Without its time: the approval shows that in full, and the result as it was understood.
         return str(args.get("text", ""))[:60]
@@ -835,6 +837,14 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
         "- **Persistent tasks** (task_create, task_update, task_get, task_list,\n"
         "  task_delete, brief): your own steps in a project that takes more than one chat.\n"
         "  Mark each one done as you go.",
+    ),
+    # Teams
+    (
+        "teams",
+        "- **Teams** (team_create, teammate_create, send_message, coordinator_run): helpers that\n"
+        "  stay, each with a role, and know what you wrote to them before. send_message hands\n"
+        "  one its job, coordinator_run has them work and brings their answers. Like any helper,\n"
+        "  a teammate can't ask {user_name}.",
     ),
 )
 
