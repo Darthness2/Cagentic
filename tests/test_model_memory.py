@@ -581,6 +581,19 @@ def test_windows_takes_two_seconds_to_say_that_ollama_is_off(monkeypatch) -> Non
     fake.awake.set()
 
 
+def test_what_one_ollama_has_loaded_is_not_shown_for_another(monkeypatch) -> None:
+    # Until the one at the new address answers, only the old one's list is known.
+    monkeypatch.setattr(model_memory, "PATIENCE", 0.05)
+    fake = FakeOllama()
+    fake.inside["big"] = {"name": "big", "size": 36}
+    memory = ModelMemory(lambda: fake)
+    assert _states(memory) == {"big": "loaded"}
+    fake.awake.clear()
+    fake.host = "http://192.168.1.5:11434"
+    assert _states(memory) == {}
+    fake.awake.set()
+
+
 def test_a_loaded_model_is_never_missing_for_a_moment() -> None:
     # The list asked for just before a load ended doesn't have it yet. A page that got that one
     # saw "loading", nothing, "loaded", and never said that the model was ready.

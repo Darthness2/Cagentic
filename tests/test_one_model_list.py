@@ -999,6 +999,21 @@ def test_a_load_that_fails_says_why_on_its_row(gateway, engine, monkeypatch):
     assert _big_row(gateway) is None
 
 
+def test_a_load_that_magnitude_did_not_survive_ends_and_says_so(gateway, engine, monkeypatch):
+    # A program that is gone lists nothing, so nothing ever ended the row: "Loading" for good, and
+    # a message that waited for the model with it.
+    monkeypatch.setattr(local_models.Memory, "SETTLE", 0.05)
+    engine.shown = [row(state="loading")]
+    gateway.load_model(BIG)
+    until(lambda: gateway.big_memory._ops[BIG_ID]["state"] == "watched")
+    assert _big_row(gateway)["state"] == "loading"
+    engine.shown, engine.alive = [], False
+    failed = until(lambda: _big_row(gateway)["state"] == "error" and _big_row(gateway))
+    assert failed["error"].startswith("Magnitude closed while it was loading this model")
+    engine.shown, engine.alive = [row()], True  # and it stays when Magnitude is back
+    assert _big_row(gateway)["error"] == failed["error"]
+
+
 @pytest.fixture()
 def ollamas(monkeypatch):
     """What Ollama has in memory, and gives up when it is asked to."""

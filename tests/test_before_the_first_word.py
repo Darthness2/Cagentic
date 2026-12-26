@@ -614,6 +614,18 @@ def test_a_model_is_not_deleted_from_under_its_reply(gw, ollama) -> None:
     assert "big" not in ollama.models and gw._model_spec == "eyes"
 
 
+def test_a_model_is_not_deleted_from_under_a_reply_in_another_chat(gw, ollama) -> None:
+    assert Turn(gw).ends_within(5)  # the open chat is on "big"
+    writing = threading.Lock()
+    gw._actors["other chat"] = {"lock": writing, "model_spec": "eyes"}
+    with writing:
+        said, status = gw.delete_local_model("eyes")
+        assert status == 409 and "message is being answered" in said["error"]
+        assert "eyes" in ollama.models and "other chat" in gw._actors
+    assert gw.delete_local_model("eyes")[1] == 200
+    assert "eyes" not in ollama.models and "other chat" not in gw._actors
+
+
 def test_a_server_that_does_not_say_what_is_loaded_is_simply_asked(gw, ollama, monkeypatch) -> None:
     # /host can point at something that only speaks Ollama's chat, such as a proxy.
     monkeypatch.setattr(ollama, "tells_loaded", False)
@@ -1069,6 +1081,30 @@ def test_the_request_after_stop_is_answered(gw, path, body, token) -> None:
     finally:
         page.close()
         gw.stop()
+
+
+@pytest.mark.parametrize("path, body", [("/api/models/pulls", None), ("/api/models/load", "{}")])
+def test_a_question_that_goes_wrong_is_answered_all_the_same(
+    gw, monkeypatch, path, body, caplog
+) -> None:
+    # It was answered by hanging up, which the page takes for an app that is gone: "Cagentic isn't
+    # answering. If the app was closed, open it again." And the reason was in no log.
+    def full(*_a, **_k):
+        raise RuntimeError("database or disk is full")
+
+    monkeypatch.setattr(gw, "list_pulls", full)
+    monkeypatch.setattr(gw, "load_model", full)
+    assert gw.start()
+    page = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=10)
+    try:
+        page.request("POST" if body else "GET", path, body, headers={"X-Cagentic-Token": gw.token})
+        reply = page.getresponse()
+        assert reply.status == 500
+        assert json.loads(reply.read())["error"].startswith("Something went wrong in Cagentic")
+    finally:
+        page.close()
+        gw.stop()
+    assert "disk is full" in caplog.text and gw.token not in caplog.text
 
 
 def test_an_answer_is_not_kept_back_until_the_page_confirms_its_beginning(gw) -> None:

@@ -2515,6 +2515,8 @@ MOVING = "moving"  # its bytes come in
 WAITING = "waiting"  # for the next try
 BUSY = "busy"  # with something that needs no line: its status is what was written there
 
+OUT_OF_REACH = "Cancelled. Ollama keeps what had arrived, in a folder that Cagentic can't change."
+
 
 class _Run:
     """One download from the click to its end: what its worker knows and the page doesn't need.
@@ -2530,6 +2532,7 @@ class _Run:
         self.cancel = threading.Event()
         self.nudge = threading.Event()  # ends the wait before the next try
         self.call = hang_up.Call()  # the connection it is on: a cancel hangs up
+        self.client: Any = None  # the Ollama it goes through, wherever the settings point by now
         self.at = BUSY
         self.meter = pull_progress.Meter()
         # Ollama reports progress per layer (digest). Summing every layer it has
@@ -2588,6 +2591,10 @@ class _Run:
         arrived = sum(self.layers[name][0] - first for name, first in began.items())
         self.meter.count(arrived)
         return arrived > 0
+
+
+def _host_of(client: Any) -> str:
+    return str(getattr(client, "host", ""))
 
 
 class PullManager:
@@ -2711,7 +2718,7 @@ class PullManager:
             if earlier is not None and not earlier.over:
                 # Cancelled a moment ago and still winding down. If Ollama has installed the
                 # model meanwhile, that was this download's doing, not the person's.
-                run.had = earlier.had
+                run.had, run.client = earlier.had, earlier.client
             self._runs[run.key] = run
             row = self._row(run.key)
         run.thread = threading.Thread(
@@ -3160,12 +3167,14 @@ class PullManager:
                 again = ", so a retry starts over" if problem.can_retry else ""
                 error = f"{error} What had arrived was removed{again}."
             self._say(run, error=error)
-        elif run.had is False and self._was_installed(self._client_factory(), run.model):
+        elif run.had is False and self._was_installed(run.client, run.model):
             # The last byte and the Cancel crossed, and Ollama went on to install it.
             self._take_back(run)
         elif self._records.elsewhere(run.key):
             other = "Another Cagentic, such as one in a terminal, is still downloading it."
             self._say(run, f"Cancelled here. {other}")
+        elif run.here and getattr(tracked, "out_of_reach", False):
+            self._say(run, OUT_OF_REACH)
         else:
             self._say(run, "Cancelled. Nothing was kept." if gone else "Cancelled")
 
@@ -3195,7 +3204,9 @@ class PullManager:
                     self._say(run, said, state="done", can_retry=False)
                     break
                 try:
-                    self._client_factory().delete_model(run.model)
+                    # Where it was installed. The settings can name another computer by now, and
+                    # the model of that name there has nothing to do with this download.
+                    run.client.delete_model(run.model)
                 except Exception:
                     _log.warning("deleting the cancelled %s failed", run.model, exc_info=True)
                     if delay is None:
@@ -3461,7 +3472,11 @@ class PullManager:
         silence.daemon = True
         try:
             with hang_up.on(call):
-                return self._pull(run, self._client_factory(), silence)
+                client = self._client_factory()
+                if run.client is not None and _host_of(run.client) != _host_of(client):
+                    run.had = None  # what another Ollama had says nothing about this one
+                run.client = client
+                return self._pull(run, client, silence)
         except Exception as exc:
             if call.ended and not run.cancel.is_set():
                 raise _Silence("the download server didn't say what the model is made of") from exc
