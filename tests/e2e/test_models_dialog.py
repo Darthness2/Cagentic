@@ -1274,7 +1274,7 @@ def test_a_model_on_the_processor_alone_is_not_called_partly_on_it(
     dialog.says[LOADED] = {"available": True, "ollama": "running", "big": False, "models": [row]}
     dialog.open("Installed")
     line = dialog.page.locator("#mbList [data-mem-detail]")
-    sync_api.expect(line).to_have_text(f"Loaded · 2 GB · {says}")
+    sync_api.expect(line).to_have_text(f"Loaded, using 2 GB · {says}")
     assert line.get_attribute("title").startswith(why)
     assert ("graphics card" in line.get_attribute("title")) == (share == 40)
 

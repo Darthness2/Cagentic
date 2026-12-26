@@ -718,7 +718,7 @@ def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) ->
     button.click()
     sync_api.expect(button).to_have_text("Cancel")
     sync_api.expect(button).to_have_text("Unload")
-    sync_api.expect(pg.locator("#mmList .mem-detail").first).to_contain_text("Loaded · 6 GB")
+    sync_api.expect(pg.locator("#mmList .mem-detail").first).to_contain_text("Loaded, using 6 GB")
     # Pressing Load is not choosing the model: the menu stays open.
     sync_api.expect(pg.locator("#modelMenu")).to_be_visible()
     # One model in memory has its own Unload; "Unload all" is for two or more.
@@ -786,7 +786,7 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     listed.locator("[data-dots]").click()
     pg.click("#ctxMenu >> text=Load into memory")
     sync_api.expect(listed.locator("[data-mem]")).to_have_text("Unload")
-    sync_api.expect(listed).to_contain_text("Loaded · 6 GB")
+    sync_api.expect(listed).to_contain_text("Loaded, using 6 GB")
     listed.locator("[data-mem]").click()
     sync_api.expect(listed.locator("[data-mem]")).to_be_hidden()
     listed.locator("[data-dots]").click()
