@@ -57,6 +57,7 @@ def sent(monkeypatch) -> list[dict]:
         return _Reply({"message": {"role": "assistant", "content": "ok"}})
 
     monkeypatch.setattr("cagentic.ollama_client.requests.post", post)
+    monkeypatch.setattr("cagentic.ollama_client.hang_up.post", post)  # a reply's, which Stop ends
     return bodies
 
 

@@ -9,22 +9,27 @@ hangs up on whom, and when, is most of the point.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import select
 import socket
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from cagentic import desktop, sessions
+from cagentic import desktop, hang_up, sessions
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.engine import STOPPED
 from cagentic.gateway import Gateway
-from cagentic.ollama_client import OllamaClient, OllamaUnreachableError
+from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
+from cagentic.tuning import in_seconds
+
+NEVER = datetime(2300, 1, 1, tzinfo=timezone.utc)
 
 
 class FakeOllama:
@@ -38,6 +43,7 @@ class FakeOllama:
             "index": {"capabilities": ["embedding"], "context": 2048},
         }
         self.loaded: dict[str, int] = {}
+        self.frees_at: dict[str, datetime] = {}  # not in here: never
         self.can_load = threading.Event()  # cleared: a load goes on until it is set
         self.can_load.set()
         self.can_answer = threading.Event()  # cleared: the prompt is being read, no word yet
@@ -90,6 +96,12 @@ class FakeOllama:
                 fake.loads.append(model)
                 return True
 
+            def answered(self, body: dict) -> None:
+                """From the end of a request on, Ollama counts how long its model stays."""
+                stay = in_seconds(body.get("keep_alive", "5m")) or 0
+                frees = datetime.now(timezone.utc) + timedelta(seconds=min(stay, 1e9))
+                fake.frees_at[body["model"]] = frees
+
             def do_GET(self) -> None:  # noqa: N802
                 if self.path == "/api/ps" and not fake.tells_loaded:
                     return self.answer({"error": "404 page not found"}, 404)
@@ -100,7 +112,7 @@ class FakeOllama:
                             "size": 10,
                             "size_vram": 10,
                             "context_length": c,
-                            "expires_at": "2100-01-01T00:00:00Z",
+                            "expires_at": fake.frees_at.get(n, NEVER).isoformat(),
                         }
                         for n, c in fake.loaded.items()
                     ]
@@ -145,6 +157,7 @@ class FakeOllama:
                         fake.loaded.pop(model, None)
                         return self.answer({"done": True, "done_reason": "unload"})
                     if self.load(model, body):
+                        self.answered(body)
                         self.answer({"done": True, "done_reason": "load"})
                     return None
                 if "completion" not in known["capabilities"]:
@@ -164,6 +177,7 @@ class FakeOllama:
                     gate = fake.can_work
                 if not self.load(model, body) or not self.wait(gate):
                     return None
+                self.answered(body)
                 if body.get("keep_alive") == 0:
                     fake.loaded.pop(model, None)
                 if not body.get("stream"):
@@ -913,6 +927,25 @@ def test_stop_also_ends_helpers_that_work_side_by_side(gw, ollama) -> None:
     gw.abort_generation()
     assert turn.ends_within(3)
     assert len(ollama.worked()) == 2
+
+
+def test_whoever_ends_a_call_also_ends_a_reply_that_comes_in_one_piece(ollama) -> None:
+    # The summary of a long chat is asked for that way. After Stop, New chat or Quit, Ollama went on
+    # writing it for nobody, and the next message waited behind that.
+    ollama.can_answer.clear()
+    call, client = hang_up.Call(), OllamaClient(ollama.url)
+
+    def ask() -> None:
+        with hang_up.on(call), contextlib.suppress(OllamaError):
+            client.chat("big", [{"role": "user", "content": "Sum it up"}])
+
+    asking = threading.Thread(target=ask, daemon=True)
+    asking.start()
+    _until(lambda: len(ollama.chats()) == 1)
+    call.hang_up()
+    asking.join(3)
+    assert not asking.is_alive()
+    _until(lambda: ollama.hung_up == ["/api/chat"])
 
 
 def test_a_summary_is_not_worth_loading_a_model(gw, ollama) -> None:

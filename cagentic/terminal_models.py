@@ -350,10 +350,8 @@ class Engines:
         """
         row, tells = self._inside(spec)
         there = row.get("state") == "loaded" and not row["reload"]
-        _ours.setdefault(_key(spec), not there)
         if there or not (row or tells):
             return 0.0  # it is there, or nobody can tell: then the message itself loads it
-        _ours[_key(spec)] = True
         memory, name = self._memory_of(spec), parse_model(spec)[1]
         began, loaded = time.monotonic(), False
         memory.load(name)
@@ -676,16 +674,6 @@ class Engines:
 
 
 _engines: Engines | None = None
-
-
-# By model: whether this run had it loaded. False for one that was in memory before its first use.
-_ours: dict[str, bool] = {}
-
-
-def may_free(model: str) -> bool:
-    """Whether the end of this run frees *model*. Closing a terminal took the model away from the
-    app beside it, which had loaded it, after a single message to the same one."""
-    return _ours.get(_key(model), True)
 
 
 def engines(cfg: dict) -> Engines:
