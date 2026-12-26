@@ -37,6 +37,7 @@ import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -208,6 +209,15 @@ def _health(url: str) -> requests.Response | None:
             return r if len(r.content) < 100_000 else None
     except requests.RequestException:
         return None
+
+
+def _taken(url: str) -> bool:
+    """Whether any program has the port of *url*, also one that never heard of HTTP."""
+    try:
+        with socket.create_connection(("127.0.0.1", int(url.rpartition(":")[2])), timeout=2.0):
+            return True
+    except OSError:
+        return False
 
 
 def _finish(
@@ -609,11 +619,11 @@ class Engine:
                 return True
             self.trouble = NOT_RUNNING if code is None else _CLOSES
             self.broken = code is not None
-            if _health(url) is not None and not alive(url):
+            if _taken(url) and not alive(url):
                 self.broken = False
                 self.trouble = (
-                    f"Another program is using the port of Magnitude, which runs this model "
-                    f"({url.rpartition(':')[2]}). Close that program, or pick another model."
+                    f"Another program is using port {url.rpartition(':')[2]}, which Magnitude needs "
+                    "to run this model. Close that program, or pick another model."
                 )
             return False
 

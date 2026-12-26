@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -1012,6 +1013,22 @@ def test_somebody_elses_magnitude_that_is_just_starting_again_is_waited_for(monk
     monkeypatch.setattr(magnitude, "alive", lambda _url: time.monotonic() > back)
     monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: _Process(code=1))
     assert magnitude.engine.ensure() and not magnitude.engine.broken
+
+
+def test_a_port_that_another_program_has_is_named(monkeypatch):
+    # Only a program that speaks HTTP was found there. With any other one the advice was to install
+    # Magnitude again, and the next download would have done so.
+    with socket.create_server(("127.0.0.1", 0)) as theirs:
+        port = theirs.getsockname()[1]
+        monkeypatch.setenv("MAGNITUDE_PORT", str(port))
+        monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")
+        monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+        monkeypatch.setattr(magnitude, "_health", lambda _url: None)
+        monkeypatch.setattr(magnitude.Engine, "SIGN_OF_LIFE", 0.05)
+        monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: _Process(code=1))
+        assert magnitude.engine.ensure() is False
+    assert magnitude.engine.trouble.startswith(f"Another program is using port {port},")
+    assert not magnitude.engine.broken
 
 
 def test_an_engine_that_was_already_running_is_left_alone(monkeypatch):

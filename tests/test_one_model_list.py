@@ -1554,7 +1554,7 @@ def test_a_delete_says_why_magnitude_did_not_start(gateway, engine, monkeypatch)
     # "It didn't start. Try again." stood there while another program sat at its port.
     monkeypatch.setattr(engine, "ensure", lambda: False)
     engine.shown = [row()]
-    engine.trouble = "Another program is using the port of Magnitude, which runs this model."
+    engine.trouble = "Another program is using port 10100, which Magnitude needs to run this model."
     result, status = gateway.delete_local_model(BIG)
     assert status == 502
     assert result["error"] == "Nothing was deleted. " + engine.trouble
