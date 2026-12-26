@@ -737,10 +737,12 @@ function renderContextPanel(){
     +'<li><span class="ctx-dot" aria-hidden="true"></span><span>Free</span><span class="ctx-num">'+ctxTokens(Math.max(0,d.limit-d.used),d.limit)+'</span></li>';
   const fixed=(+parts.instructions||0)+(+parts.tools||0);
   // Shortening only touches the chat, so when the fixed part is the problem say that instead.
+  // LM Studio and its like load a model with a length that is set there, 4,096 if nobody did.
+  const there=atHome(state.settings.model)&&' in the program that runs it';
   $('#ctxNote').textContent=d.fewer_tools
-    ?'This model reads only '+ctxTokens(d.limit,d.limit)+' tokens at once, so Cagentic gives it fewer tools. '+(d.adjustable?'A longer context length or another model':'Another model')+' brings them back.'
+    ?'This model reads only '+ctxTokens(d.limit,d.limit)+' tokens at once, so Cagentic gives it '+(parts.tools?'fewer':'no')+' tools. '+(there?'To bring them back, load it with a longer context length'+there+', or choose another model.':(d.adjustable?'A longer context length or another model':'Another model')+' brings them back.')
     :fixed>=d.limit*0.5
-    ?'Instructions and tools fill most of this model\u2019s context before you type. '+(d.adjustable?'A longer context or fewer tools':'Turning off tools you don\u2019t need')+' leaves more room for the chat.'
+    ?'Instructions and tools fill most of this model\u2019s context before you type. '+(there?'A longer context length'+there+', or fewer tools,':d.adjustable?'A longer context or fewer tools':'Turning off tools you don\u2019t need')+' leaves more room for the chat.'
     :(d.shorten_at?'At about '+ctxPercent(d.shorten_at,d.limit):'When the chat gets long')+', the model gets a summary of the oldest messages. You still see all of them.';
   $('#ctxLength').hidden=!d.adjustable;
 }

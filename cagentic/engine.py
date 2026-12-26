@@ -134,6 +134,14 @@ SENT_IN_PART = (
     "the end. To have all of it read, send it in parts, raise the context length, or pick a model "
     "that can read more."
 )
+# LM Studio's usual length is 4,096, and everybody who had left it at that had an assistant that
+# can't open a file, without a word about why.
+NO_ROOM_FOR_TOOLS = (
+    "This model was loaded with only {window:,} tokens of context, too few for Cagentic's tools. It "
+    "can chat, but not open files, search the web or run anything. In the program that runs it, "
+    "load it again with a context length of 16,000 or more."
+)
+_told_no_tools: set[tuple[str, int]] = set()  # which model and length, once while Cagentic runs
 TOO_LONG = (
     "This chat is too long for this model, even with the older messages summed up. Give the model "
     "a longer context length, or start a new chat."
@@ -1972,18 +1980,34 @@ class QueryEngine:
     def context_window(self, *, ask: bool = True) -> int:
         """The active model's input window, in tokens. With `ask` off, from what is known
         already: building the prompt must not wait for an Ollama that isn't running."""
-        from .providers import context_window_for
-
-        configured = context_window_for(self._spec, self.config or {})
-        known = self._own_window.get(self._spec, (0, 0.0))[0]
-        windows = [configured, self._model_maximum() if ask else known]
-        refused, configured_then = self._refused_window.get(self._spec, (0, 0))
-        if configured_then == configured:
-            windows.append(refused)
+        known = self._model_maximum() if ask else self._own_window.get(self._spec, (0, 0.0))[0]
+        told = self._window_told()
+        refused, told_then = self._refused_window.get(self._spec, (0, 0))
+        windows = [told, known, refused if told_then == told else 0]
         return min((w for w in windows if w > 0), default=0)
 
+    def _window_told(self) -> int:
+        """The window by the settings and what is known of the model's name, or by the program of
+        one's own that has loaded it."""
+        from .providers import context_window_for, window_by_hand
+
+        cfg = self.config or {}
+        known = self._own_window.get(self._spec, (0, 0.0))[0]
+        if known and self._own_server() and not window_by_hand(self._spec, cfg):
+            return known
+        return context_window_for(self._spec, cfg)
+
+    def _own_server(self) -> bool:
+        """Whether the model runs in a program of one's own on this computer or in the house: LM
+        Studio, or llama.cpp's server. They load a model with a length that is set there."""
+        from .providers import is_public, own_service, parse_model
+
+        own = own_service(self.config or {}) if parse_model(self._spec)[0] == "openai" else ""
+        return bool(own) and not is_public(own)
+
     def _model_maximum(self) -> int:
-        """The longest window an Ollama model was made for, or 0 when that isn't known.
+        """The longest window an Ollama model was made for, or what a program of one's own has
+        loaded this one with. 0 when that isn't known.
 
         Ollama lowers a longer context length to this without a word. Going by the setting alone,
         an 8k model on the default 32k had its meter at 25% when it was full, and lost the
@@ -1991,22 +2015,25 @@ class QueryEngine:
         """
         from .providers import parse_model
 
-        spec = self._spec
+        spec, own = self._spec, self._own_server()
         ask = getattr(self.client, "model_limits", None)
-        if parse_model(spec)[0] != "ollama" or not callable(ask):
+        if not own and parse_model(spec)[0] != "ollama" or not callable(ask):
+            # OpenRouter has models by the same names as LM Studio, whose address stood here before.
+            self._own_window.pop(spec, None)
             return 0
         known, retry_at = self._own_window.get(spec, (0, 0.0))
-        if known or time.monotonic() < retry_at:
+        if known and not own or time.monotonic() < retry_at:
             return known
         try:
             limits = ask(self.model)
             found = limits.get("context") if isinstance(limits, dict) else 0
         except Exception:
             found = 0
-        known = found if isinstance(found, int) and found > 0 else 0
-        # An Ollama that isn't running is asked again in a while, not for every message.
-        self._own_window[spec] = (known, time.monotonic() + 60)
-        return known
+        told = isinstance(found, int) and found > 0
+        # Somebody who isn't running is asked again in a while, not for every message. A model that
+        # is loaded anew over there can have another length, and that is what people are advised.
+        self._own_window[spec] = (found if told else known, time.monotonic() + (10 if told else 60))
+        return self._own_window[spec][0]
 
     def _count(self, usage: dict) -> None:
         """Adds what one request used, and what it cost.
@@ -2122,13 +2149,11 @@ class QueryEngine:
         An Ollama model reads as much as the setting says, up to what it was made for. A server
         of one's own, such as LM Studio, loads a model with a length that is set there.
         """
-        from .providers import is_public, own_service, parse_model
+        from .providers import parse_model
 
-        provider = parse_model(self._spec)[0]
-        if provider == "ollama":
+        if parse_model(self._spec)[0] == "ollama":
             return self._model_maximum() == self.context_window()
-        own = own_service(self.config or {}) if provider == "openai" else ""
-        return not own or is_public(own)
+        return not self._own_server()
 
     def _more_room(self) -> str:
         """What to do about a window that is too small, as the end of a sentence."""
@@ -2174,8 +2199,14 @@ class QueryEngine:
 
     def _warn_if_hopeless(self) -> Iterator[Message]:
         """Say so once when the instructions alone nearly fill the window: every reply would
-        fail or make no sense, for a reason no amount of shortening the chat can fix."""
+        fail or make no sense, for a reason no amount of shortening the chat can fix. And when
+        there is room for no tool at all, where it is only a number in another program."""
         window = self.context_window()
+        if 0 < window < TINY_WINDOW and self._own_server() and self.state.tools_enabled:
+            if (self._spec, window) not in _told_no_tools:
+                _told_no_tools.add((self._spec, window))
+                yield Message("warn", {"text": NO_ROOM_FOR_TOOLS.format(window=window)})
+            return
         scale = self._token_scale.get(self._spec, 1.0)
         fixed = (estimate_tokens(self.messages[:1]) + self._tool_schema_tokens()) * scale
         if window <= 0 or fixed <= window * (1 - CHAT_SHARE) or self._warned_window == window:
@@ -2283,8 +2314,6 @@ class QueryEngine:
         """
         if self._refusals >= MAX_REFUSALS:
             return False
-        from .providers import context_window_for
-
         self._refusals += 1
         # LM Studio and OpenAI's newer API don't say by how much. A good part shorter, then, and
         # shorter again if that wasn't enough.
@@ -2292,10 +2321,7 @@ class QueryEngine:
         guess = sent, int(min(sent, self.context_window() or sent) * 0.7)
         counted, limit = _context_overflow(str(error)) or guess
         self._learn_size(counted)
-        self._refused_window[self._spec] = (
-            limit,
-            context_window_for(self._spec, self.config or {}),
-        )
+        self._refused_window[self._spec] = (limit, self._window_told())
         return True
 
     def _as_the_chat_began(self, what: str, items: dict[str, str], text: str) -> str:

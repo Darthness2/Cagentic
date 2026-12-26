@@ -751,6 +751,7 @@ class CloudServices:
         self.asked: list[dict] = []  # the bodies, in order
         self.paths: list[str] = []
         self.refusals: list[str] = []  # what was wrong with a request, in the service's words
+        self.pages: dict[str, dict] = {}  # what a program of one's own says at other addresses
         self.verified = True  # an OpenAI organisation that may have summaries of the reasoning
         self.declines = ""  # what the safety check lets nobody say, wherever in a request it is
         self.usage = {"input": 1200, "output": 34, "read": 0, "written": 0}
@@ -816,6 +817,9 @@ class CloudServices:
         return f"{start}_{self._counter:04d}"
 
     def _list(self, handler: BaseHTTPRequestHandler) -> None:
+        if handler.path in self.pages:
+            self._json(handler, 200, self.pages[handler.path])
+            return
         claude = "anthropic-version" in handler.headers
         shown = handler.headers.get("x-api-key" if claude else "Authorization") or ""
         if shown.removeprefix("Bearer ") != KEY:

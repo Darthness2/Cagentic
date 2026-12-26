@@ -764,6 +764,25 @@ class Eyes:
         return {"vision": False} if model in self._blind else {}
 
 
+def _in_lm_studio(said: dict, model: str) -> dict:
+    for row in said.get("models") or ():
+        loaded = {one["id"]: one["config"] for one in row.get("loaded_instances") or ()}
+        if model == row.get("key") or model in loaded:
+            config = loaded.get(model) or next(iter(loaded.values()), {})  # not loaded yet: {}
+            vision = (row.get("capabilities") or {}).get("vision")
+            return {"context": config.get("context_length"), "vision": vision}
+    return {}
+
+
+def _in_llama_cpp(said: dict, _model: str) -> dict:
+    settings, takes = said.get("default_generation_settings"), said.get("modalities")
+    return {"context": (settings or {}).get("n_ctx"), "vision": (takes or {}).get("vision")}
+
+
+# Where LM Studio (since 0.4) and llama.cpp's server say how they have loaded a model.
+_LOADED_WITH = (("/api/v1/models", _in_lm_studio), ("/props", _in_llama_cpp))
+
+
 def as_bytes(body: dict) -> bytes:
     """A request as it goes out. Half a character (a cut emoji, a broken file name) would make all
     of it unreadable to the service."""
@@ -1057,8 +1076,27 @@ class OpenAIClient:
     # ------------------------------------------------------------------
 
     def model_limits(self, model: str) -> dict:
-        """What a model turned out not to be able to do."""
-        return self._eyes.limits(model)
+        """What a model turned out not to be able to do, and how much it reads at once where that
+        is set in a program of one's own.
+
+        Their lists of models leave it out. An LM Studio that had loaded a model with its usual
+        4,096 tokens was sent 8,700, as if it read 128,000, and refused the first message.
+        """
+        from .providers import is_public
+
+        found: dict = {}
+        if not is_public(self.base_url):
+            for path, read in _LOADED_WITH:
+                try:
+                    r = self._session.get(self.base_url.removesuffix("/v1") + path, timeout=(1, 3))
+                    found = read(r.json(), model) if r.ok else {}
+                except requests.ConnectionError:
+                    break  # nobody there
+                except (requests.RequestException, ValueError, TypeError, AttributeError):
+                    continue
+                if found := {k: v for k, v in found.items() if v is not None}:
+                    break
+        return found | self._eyes.limits(model)
 
     def wants_old_thoughts(self, model: str) -> bool:
         """Whether the reasoning of every reply has to be sent, not only of the newest ones."""
