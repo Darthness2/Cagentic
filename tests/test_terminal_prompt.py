@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import pytest
-from prompt_toolkit.application.current import set_app
+from prompt_toolkit.application.current import create_app_session, set_app
 from prompt_toolkit.document import Document
+from prompt_toolkit.input import DummyInput
+from prompt_toolkit.output import DummyOutput
 
 from cagentic.prompt import _build_pt_session
 
@@ -27,7 +29,8 @@ def test_the_menu_opens_while_a_command_or_a_path_is_typed(typed, opens):
     prompt_toolkit opens no menu while typing as long as the up key searches the history by how
     a line begins, so that search is only on where there is nothing to complete.
     """
-    session, why = _build_pt_session(persist_history=False)
+    with create_app_session(input=DummyInput(), output=DummyOutput()):  # there is no terminal here
+        session, why = _build_pt_session(persist_history=False)
     assert session is not None, why
     line = session.default_buffer
     with set_app(session.app):

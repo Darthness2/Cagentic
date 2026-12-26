@@ -319,13 +319,23 @@ function _refsIn(lines){
   for(let i=0;i<lines.length;i++){
     if(_FENCE.test(lines[i])){ i=_fenceEnd(lines,i); continue; }
     const m=/^[\s>]*(?:[-*+•]\s+)?(?:\*\*)?(?:\[\^?([^\[\]\s]{1,20})\](?:\*\*)?:?|(\d{1,3})[.)])\s+(\S.*)$/.exec(lines[i]); if(!m) continue;
-    const at=/\]\(\s*<?(https?:\/\/(?:[^()\s<>]|\([^()\s]*\))+)|<?(https?:\/\/[^\s<>]+)/i.exec(m[3]); if(!at) continue;
+    const at=/\]\(\s*<?(https?:\/\/(?:[^()\s<>]|\([^()\s]*\))+)|<?(https?:\/\/[^\s<>]+)/i.exec(m[3]);
+    // A footnote that is only words leads nowhere, and is a footnote all the same.
+    if(!at){ if(/^\s*\[\^[^\]]+\]:/.test(lines[i])&&!said.has(m[1].toLowerCase())) said.set(m[1].toLowerCase(),''); continue; }
     const url=at[1]||_urlEnd(at[2])[0];
     // A step of a recipe that holds a link is no source: that is a link, or a title and one.
     if(m[1]){ if(!said.has(m[1].toLowerCase())) said.set(m[1].toLowerCase(),url); }
     else if(/^(?:\*\*|["\u201c])?(?:\[|<?https?:)/i.test(m[3])||/^[)>\s.*]*$/.test(m[3].slice(at.index+at[0].length))) listed.set(m[2],url);
   }
   return new Map([...listed,...said]);
+}
+// Its own line below the answer. Markdown's way to write it down, `[1]: https://… "Lake News"`,
+// stood there as it was; it reads as "[1] Lake News", with the link on the words.
+function _sourceLine(line){
+  const m=/^\[\^?([^\[\]\s]{1,20})\]:\s+(\S.*)$/.exec(line); if(!m||!_refs.has(m[1].toLowerCase())) return line;
+  const at=/^<?(https?:\/\/(?:[^()\s<>]|\([^()\s]*\))+)>?(?:\s+(?:"(.+)"|'(.+)'|\((.+)\)))?$/i.exec(m[2]);
+  const said=at&&((at[2]||at[3]||at[4]||'').replace(/[\[\]]/g,'').trim()||at[1].replace(/^https?:\/\/(?:www\.)?/i,'').replace(/\/$/,''));
+  return '['+m[1]+'] '+(at?'['+(said.length>80?said.slice(0,79)+'\u2026':said)+']('+at[1]+')':m[2]);
 }
 // Inline formatting only. Takes escaped text. What must not be read as markup again (code, maths,
 // addresses) is set aside first: `a*b*c` used to lose its stars and go italic inside the code.
@@ -363,7 +373,7 @@ function _inline(s){
     // [Lake News][1]. But [1][2] are two numbers, and [1][1] is one said twice.
     s=s.replace(/\[([^\[\]]+)\]\[\^?([^\[\]\s\x01]+)\]/g,(m,t,n)=>!to(n)||(t!==n&&to(t))?m:t===n?link(to(n),'['+n+']'):link(to(n),t));
     s=s.replace(/\[(\d+(?:\s*[,;\u2013-]\s*\d+)+)\]/g,(m,all)=>all.match(/\d+/g).every(to)?hold('[')+all.replace(/\d+/g,num)+hold(']'):m);
-    s=s.replace(/(?:\[\^?([^\[\]\s\x01]+)\]|\u3010(\d+)(?:\u2020[^\u3010\u3011]*)?\u3011)(?!:)/g,(m,a,b)=>to(a||b)?link(to(a||b),'['+(a||b)+']'):m);
+    s=s.replace(/(?:\[\^?([^\[\]\s\x01]+)\]|\u3010(\d+)(?:\u2020[^\u3010\u3011]*)?\u3011)(?!:)/g,(m,a,b)=>to(a||b)?link(to(a||b),'['+(a||b)+']'):_refs.has((a||b).toLowerCase())?'['+(a||b)+']':m);
   }
   s=s.replace(/(^|[^\w\/"=])(https?:\/\/[^\s<\x01]+)/g,(m,p,u)=>{ const [at,end]=_urlEnd(u); return p+link(at,hold(at))+end; });
   // A marker opens before a letter and closes after one, so 5 * 3 * 2 keeps its stars, and any
@@ -460,7 +470,7 @@ function _mdBlocks(lines) {
     if(li&&(li[3]||i+1===lines.length||!para.length)&&!(para.length&&/\d/.test(li[2])&&parseInt(li[2])!==1)){
       flushPara(); const next=_listAt(lines,i); out.push(next.html); i=next.end-1; continue;
     }
-    para.push(bare);
+    para.push(_refs.size?_sourceLine(bare):bare);
   }
   flushPara();
   return out;
@@ -3962,7 +3972,7 @@ function drawSaved(messages){
       addPlanBlock(m.plan,true);
       if(m.content) showAnswer(m.content);
       // Chats from before the results were kept have only the names of their tools.
-      const tools=(m.tool_details&&m.tool_details.length)?m.tool_details:(m.tools||[]).map(t=>typeof t==='string'?{name:t,ok:true}:t);
+      const tools=m.tool_details||(m.tools||[]).map(t=>typeof t==='string'?{name:t,ok:true}:t);
       tools.forEach(t=>{
         const row=addToolRow(t);
         if(t.question) showQuestion(t.question,true);

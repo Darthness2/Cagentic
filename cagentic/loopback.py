@@ -16,14 +16,20 @@ had to get past both:
 Neither is a setting of `requests`: a proxy can be refused call by call, where one that is forgotten
 is the same bug again, and the order of the addresses not at all. So `install()` puts itself in
 front of the two functions that decide, and changes the answer for this computer only.
+
+`Server` is the other end: what Cagentic itself listens with, the app's page and what Chrome
+connects to.
 """
 
 from __future__ import annotations
 
 import errno
 import ipaddress
+import os
 import socket
+import socketserver
 import sys
+from http.server import ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlparse
 
@@ -42,6 +48,22 @@ _answers_at: dict[int, str] = {}
 # What listens on this computer is there at once, however busy it is: Windows itself picks up. This
 # is for a Windows from before 2017, where `_ask_once` does nothing.
 _PATIENCE = 0.5
+
+
+class Server(ThreadingHTTPServer):
+    # Makes a quick stop/start reliable when the old listener is in TIME_WAIT. Windows doesn't need
+    # that, and the option means something else there: two programs may listen on the same port, and
+    # which of them answers the window, or Chrome, is left to chance.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if (exclusive := getattr(socket, "SO_EXCLUSIVEADDRUSE", None)) is not None:  # Windows
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        # Not HTTPServer's, which looks this computer up by name first. Where the network's name
+        # server is slow or gone that takes up to half a minute, with the window or the terminal
+        # waiting, for a name nobody uses.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = str(self.server_address[0]), self.server_address[1]
 
 
 def is_this_computer(name: str) -> bool:

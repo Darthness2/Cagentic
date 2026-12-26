@@ -21,7 +21,7 @@ from cagentic.agent import Agent
 from cagentic.engine import _summarize_args
 from cagentic.gateway import Gateway, _tool_details
 from cagentic.state import AppState
-from cagentic.steps import LIMIT, told
+from cagentic.steps import LIMIT, STOPPED, told
 from cagentic.tools import ToolContext, command_result, dispatch
 
 
@@ -180,6 +180,29 @@ def test_a_chat_opened_again_tells_a_step_like_the_live_reply(run) -> None:
     # A step that was cut off by Stop has no result, and nothing is made up for it.
     [detail] = _tool_details(calls, [], 0)
     assert detail["ok"] is None and "outcome" not in detail
+
+
+def test_a_step_that_stop_came_before_says_so_when_the_chat_is_opened_again() -> None:
+    """A reminder that was never approved stood there as "reminder_add" with a tick beside it."""
+    asked = [
+        {"function": {"name": "reminder_add", "arguments": {"text": "Call the dentist"}}},
+        {"function": {"name": "read_file", "arguments": {"path": "notes.md"}}},
+    ]
+
+    def unrun(name: str, why: str) -> dict:
+        return {"role": "tool", "name": name, "content": f"ERROR: {why}", "_unrun": True}
+
+    stopped = [unrun("reminder_add", STOPPED), unrun("read_file", STOPPED)]
+    first, second = _tool_details(asked, stopped, 0)
+    assert (first["step"], first["outcome"], first["went"]) == (
+        "Create a reminder",
+        "Stopped",
+        "unrun",
+    )
+    assert (second["step"], second["outcome"]) == ("Read a file", "Stopped")
+    # The same step once more is dropped before it is told to anybody.
+    dropped = [unrun("reminder_add", "skipped, because it was the same step again. Try a …")]
+    assert _tool_details(asked[:1], dropped, 0) == []
 
 
 # ------------------------------------------------ opening a file, and its folder --

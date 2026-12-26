@@ -1241,6 +1241,7 @@ def test_the_size_of_the_page_is_kept(tmp_path, monkeypatch, webview2):
     from cagentic import desktop_windows
 
     app, window = make_app(tmp_path)
+    monkeypatch.setattr(sys, "platform", "linux")
     assert app.zoom(1) is None, "only where the window can do it"
     window.native = webview2
     monkeypatch.setattr(sys, "platform", "win32")
@@ -1624,7 +1625,8 @@ def test_closing_the_window_hides_it_to_the_tray(tmp_path):
     assert app.window.hidden.wait(2)
     assert not app._stop.is_set(), "the gateway keeps running"
     assert len(app.tray.notes) == 1
-    assert "next to the clock" in app.tray.notes[0], "where to find it, in words anybody uses"
+    where = "in the menu bar" if sys.platform == "darwin" else "next to the clock"
+    assert where in app.tray.notes[0], "where to find it, in words anybody uses"
     app.on_closing()
     assert len(app.tray.notes) == 1, "the hint is shown once, not at every close"
 

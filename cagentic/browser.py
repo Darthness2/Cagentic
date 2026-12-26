@@ -57,10 +57,10 @@ import socket
 import threading
 import time
 from collections.abc import Callable
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
-from . import config, hang_up
+from . import config, hang_up, loopback
 from .config import _write as _replace_file
 from .config import config_dir
 
@@ -247,12 +247,7 @@ def _another_cagentic(port: int | None) -> dict:
     return said if isinstance(said, dict) and said.get("service") == _SERVICE else {}
 
 
-class _Server(ThreadingHTTPServer):
-    daemon_threads = True
-    # On Windows this option lets a second program take a port that is in use, without an error:
-    # the app and a terminal both had it then, and the extension spoke to one of them.
-    allow_reuse_address = os.name != "nt"
-
+class _Server(loopback.Server):
     def __init__(self, bridge: BrowserBridge, port: int) -> None:
         self.bridge = bridge
         super().__init__(("127.0.0.1", port), _Handler)

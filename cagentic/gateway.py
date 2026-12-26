@@ -35,12 +35,11 @@ import secrets
 import select
 import shutil
 import socket
-import socketserver
 import threading
 import time
 import unicodedata
 from collections.abc import Callable, Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -52,6 +51,7 @@ from . import (
     hang_up,
     hardware,
     local_models,
+    loopback,
     magnitude,
     model_hub,
     model_memory,
@@ -393,22 +393,10 @@ def _find_user_message(messages: list[dict], index: int, message_id: str = "") -
     return visible[index] if 0 <= index < len(visible) else None
 
 
-class _GatewayHTTPServer(ThreadingHTTPServer):
-    # Makes a quick stop/start reliable when the old listener is in TIME_WAIT. Windows doesn't need
-    # that, and the option means something else there: two programs may listen on the same port,
-    # and which of them answers the window is left to chance.
-    allow_reuse_address = os.name != "nt"
+class _GatewayHTTPServer(loopback.Server):
     # Connections that may wait to be answered. It was five: with two windows opening at once some
     # waited a whole second, and Windows turns away what doesn't fit.
     request_queue_size = 128
-
-    def server_bind(self) -> None:
-        if (exclusive := getattr(socket, "SO_EXCLUSIVEADDRUSE", None)) is not None:  # Windows
-            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
-        # Not HTTPServer's, which looks this computer up by name first. Where the network's name
-        # server is slow that takes seconds, with the window waiting, for a name nobody uses.
-        socketserver.TCPServer.server_bind(self)
-        self.server_name, self.server_port = str(self.server_address[0]), self.server_address[1]
 
 
 class _Stream:
@@ -687,6 +675,7 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
     one {name, summary, ok, first_line} dict per call; ok is None when no
     result was found (e.g. the turn was aborted mid-call). A call the loop
     guard dropped is left out: it never ran, and the live page never showed it.
+    One that Stop came before did stand there, and it says so.
     """
     from . import steps, tool_labels
     from .engine import _summarize_args
@@ -697,7 +686,7 @@ def _tool_details(tool_calls: list[dict], messages: list[dict], start: int) -> l
     for m in messages[start : start + len(tool_calls) * 2]:
         role = m.get("role")
         content = m.get("content") or ""
-        ran = not m.get("_unrun")
+        ran = not m.get("_unrun") or content.endswith(steps.STOPPED)
         if role == "tool":
             results.append((m.get("name", "?"), content, ran, m.get("_undo")))
         elif role == "user" and content.startswith("Tool result for "):
@@ -935,7 +924,7 @@ class Gateway:
         self.start_notice: str | None = None
         # What is wrong with the settings this run started with, as a sentence. The window shows it.
         self.start_problem = ""
-        self._server: ThreadingHTTPServer | None = None
+        self._server: _GatewayHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.error: str | None = None
         configured_model = str(config.get("model") or "").strip()

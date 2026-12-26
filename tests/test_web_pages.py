@@ -517,6 +517,19 @@ def test_a_page_that_never_ends_has_a_limit(site, ctx, drip, monkeypatch):
     assert "had not come" in out or "did not finish" in out
 
 
+def test_a_page_we_stopped_reading_does_not_pass_for_a_whole_one() -> None:
+    """A Mac gives no error for a connection we ended ourselves, only the end of the data."""
+    call = hang_up.Call()
+    call.hang_up()
+    page = SimpleNamespace(
+        headers={"Content-Type": "text/html"},
+        status_code=200,
+        raw=SimpleNamespace(),
+        iter_content=lambda _size: iter([b"aaaa"]),
+    )
+    assert "had not come" in web._received(page, "http://slow.test/", call).note
+
+
 def test_stop_ends_a_download(site, ctx, drip):
     call = hang_up.Call()
     threading.Timer(0.5, call.hang_up).start()

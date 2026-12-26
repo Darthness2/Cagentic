@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from cagentic import hang_up
+from cagentic import gateway, hang_up
 from cagentic.browser import (
     ELSEWHERE,
     NOT_CONNECTED,
@@ -115,6 +115,15 @@ def test_a_long_page_and_a_screenshot_arrive(bridge):
     chrome.close()
 
 
+def test_nothing_that_listens_here_asks_the_network_for_a_name_first(bridge, monkeypatch):
+    """Python's HTTP server looks up what 127.0.0.1 is called before it listens. On a Mac whose name
+    server didn't answer, the terminal stood empty for more than twenty seconds."""
+    bridge.stop()
+    monkeypatch.setattr(socket, "getfqdn", lambda *_: pytest.fail("looked a name up"))
+    assert bridge.start(), bridge.error
+    gateway._GatewayHTTPServer(("127.0.0.1", 0), gateway._Handler).server_close()
+
+
 def test_without_a_browser_the_answer_comes_at_once(bridge):
     begun = time.monotonic()
     assert bridge.send("tabs") == {"ok": False, "error": NOT_CONNECTED}
@@ -152,7 +161,7 @@ def test_a_command_is_not_lost_on_a_poll_that_hung_up(bridge):
 
 
 def test_closing_the_browser_ends_the_wait_for_it(bridge):
-    chrome = _Chrome(bridge, answer=lambda command: time.sleep(60))
+    chrome = _Chrome(bridge, answer=lambda command: threading.Event().wait())
     threading.Timer(0.3, chrome.close).start()
     begun = time.monotonic()
     answer = bridge.send("read", timeout=60)
@@ -161,7 +170,7 @@ def test_closing_the_browser_ends_the_wait_for_it(bridge):
 
 
 def test_stop_ends_the_wait_for_the_browser(bridge):
-    chrome = _Chrome(bridge, answer=lambda command: time.sleep(60))
+    chrome = _Chrome(bridge, answer=lambda command: threading.Event().wait())
     call = hang_up.Call()
     threading.Timer(0.3, call.hang_up).start()
     begun = time.monotonic()
