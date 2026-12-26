@@ -2667,6 +2667,7 @@ class _Run:
         self.cut_off = False  # nobody stopped it: Cagentic is closing
         self.resumed = False  # and this one sees it through after the next start
         self.shared = False  # another Cagentic was seen downloading it too
+        self.left_to = False  # and it went on with it when this one was cancelled
         # So much was missing when it was cancelled that Ollama can't have had all of it.
         self.far_off = False
         self.up_to_date = False  # it is installed, and nothing has to be fetched
@@ -2919,7 +2920,7 @@ class PullManager:
             open_ends = any(
                 r["state"] == "done" and now - r["finished"] >= self.LOOK_EVERY or r["interrupted"]
                 for r in rows
-            )
+            ) or any(run.left_to for run in self._runs.values())
             look = open_ends and now - self._looked >= self.LOOK_EVERY
             if look:
                 self._looked = now
@@ -2933,16 +2934,31 @@ class PullManager:
 
         A model can be deleted after its download, here or in a terminal: not "ready" then. And
         one that Cagentic was closed on may have had every byte, so that Ollama installed it.
+        And one that was cancelled here comes to an end elsewhere, which its row went on denying.
         """
+        with self._lock:
+            left = [key for key, run in self._runs.items() if run.left_to]
+        # Before the list is asked for: the other one can be through with it in between.
+        given_up = {key for key in left if not self._records.elsewhere(key)}
         asked = time.time()
         try:
             here = {pull_key(str(m["name"])) for m in self._client_factory().list_models_detailed()}
         except Exception:
             return  # nobody to ask, so nothing is known
-        came = []
+        came, left_to = [], False
         with self._lock:
             for key, entry in list(self._pulls.items()):
                 if entry["finished"] >= asked:
+                    continue
+                run = self._runs[key]
+                if run.left_to and (key in here or key in given_up):
+                    run.left_to = False
+                    if key in here:
+                        left_to = True
+                        said = "Ready to use. Another Cagentic went on downloading it."
+                        entry.update(state="done", status=said, can_retry=False)
+                    else:
+                        entry.update(status="Cancelled")
                     continue
                 if entry["state"] == "done" and key not in here:
                     self._drop(key)
@@ -2957,6 +2973,8 @@ class PullManager:
                     )
         for key in came:
             self._records.end(key)
+        if left_to:
+            self._changed()
 
     def _row(self, key: str) -> dict:
         """The row as it is now: how fast, how long still, and what it is waiting for.
@@ -3298,6 +3316,7 @@ class PullManager:
             self._take_back(run)
         elif self._records.elsewhere(run.key):
             other = "Another Cagentic, such as one in a terminal, is still downloading it."
+            run.left_to = True
             self._say(run, f"Cancelled here. {other}")
         elif run.here and getattr(tracked, "out_of_reach", False):
             self._say(run, OUT_OF_REACH)
