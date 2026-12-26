@@ -547,6 +547,39 @@ def test_what_ends_here_leaves_the_files_to_a_download_that_goes_on_elsewhere(bl
     assert app.clear_interrupted() == 1 and _names(blobs) == ["b"]
 
 
+@pytest.mark.parametrize("finished", [True, False])
+def test_a_download_cancelled_here_says_what_became_of_the_other_one(blobs, process, finished):
+    # "… is still downloading it" stood there for five minutes, beside "Delete", when the terminal
+    # had long been through with it, or had given it up as well.
+    first = _Ollama(blobs)
+    terminal = _app(first, "its terminal")
+    terminal.start(MODEL)
+    assert first.started.wait(5)
+    close = process()
+    ollama = _Ollama(blobs)
+    here: list[dict] = []
+    ollama.list_models_detailed = lambda: here
+    told = []
+    app = _app(ollama, on_change=lambda: told.append("changed"))
+    app.LOOK_EVERY = 0.0
+    app.start(MODEL)
+    assert ollama.started.wait(5)
+    app.cancel(MODEL)
+    _until(lambda: "is still downloading it" in app.list()[0]["status"])
+    time.sleep(0.1)
+    assert "is still downloading it" in app.list()[0]["status"]  # it is
+    here.extend([{"name": MODEL}] if finished else [])
+    close()
+    if finished:
+        _until(lambda: app.list()[0]["state"] == "done")
+        row = app.list()[0]
+        assert row["status"] == "Ready to use. Another Cagentic went on downloading it."
+        assert row["usable"] and told == ["changed"]
+    else:
+        _until(lambda: app.list()[0]["status"] == "Cancelled")
+        assert app.list()[0]["state"] == "cancelled"
+
+
 def test_of_two_that_would_write_one_file_only_the_later_waits(blobs, process):
     # A model in several files. After a dropped line each saw the other one at it, and both waited.
     first, later = pull_records.Records("its terminal"), pull_records.Records("Cagentic")

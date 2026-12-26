@@ -425,8 +425,10 @@ def test_the_first_load_of_a_big_model_says_that_it_takes_minutes() -> None:
         row = json.dumps({"name": model, "state": "loading", "waits_for": ""})
         return page(f"[waitHint(5), waitHint(70), memDetail({row})]", *names, before=setup)
 
-    first = "The first time takes a few minutes."
-    assert said({}) == [first, first, f"Loading. {first}"]
+    # Why, too: under a model of 229 MB the minutes alone looked like a mistake.
+    first = "The first time can take a few minutes"
+    why = f"{first}: Magnitude tries out what runs fastest here."
+    assert said({}) == [why, why, f"Loading. {first}."]
     later = "The next messages won’t wait for this."
     assert said({model.lower(): 40}) == [later, later, "Loading into memory…"]
 
@@ -440,6 +442,7 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     const clock=()=>Date.now();
     const LOAD_TIMES_KEY='k', localStorage={getItem:()=>kept.k||'{}',setItem:(k,v)=>{ kept.k=v; }};
     const live={thinking:{}}, mbKey=n=>n, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{};
+    const loadHeld=new Map();
     """
     names = ("loadTimes", "noteLoadTime", "setWaitPhase", "waitForModel")
 
@@ -453,6 +456,9 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     assert learned(ready)[0] == {"gemma3:12b": 5}
     assert learned(other) == [{}, 0]
     assert learned(other, other.replace("loading", "ready"))[0] == {}
+    # What a load waited for before it began, such as the reply in another chat, is no part of it.
+    begins = "(wait.waitsFor='reply', waitForModel({model:'gemma3:12b',state:'loading'}))"
+    assert learned(begins, ready)[0] == {}
 
 
 _STATE = r"""

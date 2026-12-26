@@ -136,8 +136,9 @@ def engine(monkeypatch, tmp_path):
 
 
 def failing(tag, **facts):
-    problem = magnitude._failure({"_tag": tag, **facts})
-    return row(state="failed", error=problem.text, problem=problem)
+    failure = {"_tag": tag, **facts}
+    problem, short_of = magnitude._failure(failure), magnitude._short_of(failure)
+    return row(state="failed", error=problem.text, problem=problem, short_of=short_of)
 
 
 def coming(done, total=9, **over):
@@ -746,6 +747,18 @@ def test_what_waiting_cannot_mend_ends_the_download_with_the_reason(
     until(lambda: engine.thrown_away == [BIG_ID])
 
 
+def test_a_drive_that_fills_up_half_way_says_what_the_next_try_needs(gateway, engine):
+    """Magnitude names the rest at that moment, and what had arrived is removed: "needs 99 MB" was
+    followed by a try that needs all 229 of them, and that has more room by what is gone."""
+    engine.shown = [coming(130_000_000, 229_000_000)]
+    gateway.start_pull(BIG)
+    until(lambda: pull(gateway, "running")["completed"] == 130_000_000)
+    engine.shown = [failing("InsufficientDiskSpace", requiredBytes=99e6, availableBytes=45e6)]
+    said = pull(gateway, "error")["error"]
+    assert said.startswith("This download needs 229 MB of disk space, and the drive Magnitude")
+    assert "has 175 MB free." in said
+
+
 def test_a_download_goes_on_when_magnitude_was_gone_in_the_middle(gateway, engine):
     engine.shown = [coming(3)]
     gateway.start_pull(BIG)
@@ -1140,6 +1153,7 @@ def test_a_model_that_is_here_again_is_no_longer_said_to_be_missing(gateway, eng
     engine.shown = []
     here.clear()
     gateway.load_model("qwen3:8b")
+    until(lambda: missing() == {"qwen3:8b"})  # or the next load calls this one off
     gateway.load_model(BIG)
     until(lambda: missing() == {"qwen3:8b", BIG})
     time.sleep(0.4)

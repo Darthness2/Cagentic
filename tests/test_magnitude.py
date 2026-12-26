@@ -965,6 +965,7 @@ def test_a_magnitude_that_cannot_start_does_not_ask_for_patience(
     # "Try again in a minute" stood there each time, for as long as anybody tried.
     monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude" if installed else None)
     monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    monkeypatch.setattr(magnitude.Engine, "SIGN_OF_LIFE", 0.05)
     monkeypatch.setattr(magnitude.subprocess, "Popen", start)
     assert magnitude.engine.ensure() is False
     said = magnitude.engine.trouble
@@ -980,6 +981,16 @@ def test_a_magnitude_that_cannot_start_does_not_ask_for_patience(
         with pytest.raises(magnitude.MagnitudeError, match=says):
             magnitude.engine.install()
         assert tried == [1]
+
+
+def test_somebody_elses_magnitude_that_is_just_starting_again_is_waited_for(monkeypatch):
+    # Its engine had crashed, or was being updated: nothing answers for two seconds. Ours ended at
+    # once, because that one is there, and the person was told to install Magnitude again.
+    back = time.monotonic() + 0.4
+    monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")
+    monkeypatch.setattr(magnitude, "alive", lambda _url: time.monotonic() > back)
+    monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: _Process(code=1))
+    assert magnitude.engine.ensure() and not magnitude.engine.broken
 
 
 def test_an_engine_that_was_already_running_is_left_alone(monkeypatch):

@@ -129,6 +129,52 @@ def _why(memory: ModelMemory, model: str) -> str:
     return rows[model]["waits_for"] if model in rows else "no row"
 
 
+@pytest.mark.parametrize("vram, says", [(16, "program"), (48, "")])
+def test_a_load_behind_the_second_answer_of_another_program_says_so_too(
+    monkeypatch, vram, says
+) -> None:
+    """Then `/api/ps` goes on telling the time from its first answer. An idle model would have gone
+    at once, though, if there can't be room for both. Where there may be, nothing is claimed."""
+    fake, _, memory = _beside_a_reply(monkeypatch, vram)
+    fake.files = [{"name": "second", "size": 14 * GB}]
+    fake.inside["first"]["expires_at"] = _in(240)
+    memory._answering = lambda model: False  # it is another program that asks it
+    fake.gate.clear()
+    memory.load("second")
+    _until(lambda: fake.asked == ["second"])
+    assert _why(memory, "second") == ""  # it may be on its way out
+    time.sleep(1.7)
+    _until(lambda: _why(memory, "second") == says)
+    # An older Ollama lists a model while it comes in, and then it does.
+    fake.inside["second"] = {"name": "second", "size": 14 * GB, "size_vram": 14 * GB}
+    _until(lambda: _why(memory, "second") == "")
+    fake.gate.set()
+    _until(lambda: not _loading_threads())
+
+
+def test_a_load_behind_another_programs_answer_does_not_claim_to_be_loading(monkeypatch) -> None:
+    """`ollama run` writes a long answer in a terminal, and there is room for one model: the app said
+    "Loading 1m 3s" with nothing loading. Ollama never says that a load waits. The model that has to
+    go for it has no time left from then on, though, and is there all the same."""
+    fake = FakeOllama()
+    fake.gate.clear()
+    fake.inside["theirs"] = {"name": "theirs", "size": 100, "size_vram": 100}
+    fake.inside["theirs"]["expires_at"] = _in(240)
+    memory = ModelMemory(lambda: fake)
+    memory.load("mine")
+    _until(lambda: fake.asked == ["mine"])
+    assert _why(memory, "mine") == ""  # for all we know there is room for both
+    fake.inside["theirs"]["expires_at"] = _in(0)
+    _until(lambda: _why(memory, "mine") == "program")
+    ours = {(fake.host, "theirs"): ollama_client._Use(running=1)}
+    monkeypatch.setattr(ollama_client, "_USES", ours)
+    assert _why(memory, "mine") == "reply"
+    del fake.inside["theirs"]
+    _until(lambda: _why(memory, "mine") == "")
+    fake.gate.set()
+    _until(lambda: _states(memory) == {"mine": "loaded"})
+
+
 def test_a_model_that_is_to_go_after_the_reply_is_loaded_until_then() -> None:
     # "Unload right away" with two chats at once: the end of the first reply is where the model was
     # to go, and "Unloading…" stood over it for as long as it wrote the second one.

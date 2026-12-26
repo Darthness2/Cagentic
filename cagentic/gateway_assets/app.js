@@ -3139,15 +3139,19 @@ function showAnswer(text){
 const wait={phase:'',spec:'',since:0,timer:0,again:false,told:false,waitsFor:'',size:0,chat:null,why:'',until:0,what:''};
 const LOAD_TIMES_KEY='cagentic_load_times';
 function loadTimes(){ try{ return JSON.parse(localStorage.getItem(LOAD_TIMES_KEY))||{}; }catch(e){ return {}; } }
-function noteLoadTime(spec,seconds){
+// When a load was last held up by something else. A model that takes four seconds was said to take
+// "about 2m 6s" from the day on which it had to wait for the end of a long answer.
+const loadHeld=new Map();
+function noteLoadTime(spec,since,now){
+  const key=mbKey(spec), seconds=(now-Math.max(since,loadHeld.get(key)||0))/1000;
   if(!spec||seconds<2) return;
-  const all=loadTimes(), key=mbKey(spec.replace(/^ollama:/,'')); all[key]=Math.round(seconds);
+  const all=loadTimes(); all[key]=Math.round(seconds);
   const keys=Object.keys(all); if(keys.length>30) delete all[keys[0]];
   try{ localStorage.setItem(LOAD_TIMES_KEY,JSON.stringify(all)); }catch(e){}
 }
 // Magnitude tries out what makes a model quickest here before it is used for the first time.
 function firstLoad(spec){ return isBig(spec)&&!usualLoadTime(spec); }
-function usualLoadTime(spec){ return loadTimes()[mbKey(String(spec||'').replace(/^ollama:/,''))]||0; }
+function usualLoadTime(spec){ return loadTimes()[mbKey(spec)]||0; }
 // What a load is held up by, in the same words here, in the header and in the lists; "" while the
 // model is on its way in.
 function loadWaits(spec,why){
@@ -3158,6 +3162,7 @@ function loadWaits(spec,why){
     :why==='room'?'Making room in memory'
     :why==='load'?'Waiting for '+(first?modelTitle(first.name):'another model')+' to load'
     :why==='reply'?chats.length===1&&!state.busy?'Waiting for the reply in \u201c'+plainTitle(chats[0].title)+'\u201d':'Waiting for an answer to finish'
+    :why==='program'?'Waiting for another program’s answer to finish'
     :why==='silent'?'Waiting for Ollama to answer':'';
 }
 function waitLabel(){
@@ -3177,7 +3182,8 @@ function waitHint(seconds){
   if(wait.phase==='line'&&seconds>=4) return 'Models on this computer answer one chat after the other.';
   if(wait.phase==='pause') return wait.why;
   if(wait.phase==='loading'&&wait.waitsFor==='load') return seconds>=4?'Models are loaded one after the other.':'';
-  if(wait.phase==='loading'&&seconds>=4) return firstLoad(wait.spec)?'The first time takes a few minutes.'
+  if(wait.phase==='loading'&&wait.waitsFor==='program') return 'This model is loaded as soon as that is done.';
+  if(wait.phase==='loading'&&seconds>=4) return firstLoad(wait.spec)?'The first time can take a few minutes: Magnitude tries out what runs fastest here.'
     :seconds>=60&&!usualLoadTime(wait.spec)&&!(wait.size&&wait.size<4e9)?'Large models can take a few minutes.':'The next messages won’t wait for this.';
   if(wait.phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
     ?'It reads the whole chat before it answers.':'The first message takes longest: the model reads Cagentic’s instructions too.';
@@ -3187,7 +3193,7 @@ function paintWait(){
   const row=live.thinking; if(!row) return;
   const left=wait.phase==='pause'?Math.ceil((wait.until-Date.now())/1000):0;
   if(wait.phase==='pause'&&left<1) return setWaitPhase('thinking');
-  const loads=wait.phase==='loading', seconds=(Date.now()-(loads&&loadSince(wait.spec)||wait.since))/1000, usual=loads?usualLoadTime(wait.spec):0;
+  const loads=wait.phase==='loading', seconds=(Date.now()-(loads&&loadSince(wait.spec)||wait.since))/1000, usual=loads&&!wait.waitsFor?usualLoadTime(wait.spec):0;
   if(loads) paintModelState();
   const label=row.querySelector('.thinking-label'), text=waitLabel();
   if(label.textContent!==text){
@@ -3207,7 +3213,7 @@ function paintWait(){
 }
 function setWaitPhase(phase,since){
   if(wait.phase===phase) return;
-  if(wait.phase==='loading'&&phase) noteLoadTime(wait.spec,(clock()-wait.since)/1000); // '': stopped, or it failed
+  if(wait.phase==='loading'&&phase) noteLoadTime(wait.spec,wait.since,clock()); // '': stopped, or it failed
   wait.phase=phase; wait.since=since||clock();
   paintWait(); paintModelState();
 }
@@ -3223,6 +3229,7 @@ function syncWait(){
 function waitForModel(d){
   if(!live.thinking) return;
   if(wait.spec!==d.model) wait.since=clock(); // another one was chosen, and its load begins now
+  else if(wait.waitsFor) loadHeld.set(mbKey(d.model),clock());
   wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||0; wait.chat={id:d.chat,title:d.title};
   // At the end of the line it says that it is this chat's turn, and nothing about its model.
   if(d.state==='ready'&&wait.phase!=='line') memHeard();
@@ -4888,7 +4895,8 @@ function memApply(r){
   mem.also=new Map(r.models.flatMap(m=>(m.also||[]).map(n=>[mbKey(n),mbKey(m.name)])));
   for(const [key,m] of mem.rows){
     if(m.state==='loading'&&!mem.since.has(key)) mem.since.set(key,Date.now()-(+m.since||0)*1000);
-    if(m.state==='loaded'&&mem.since.has(key)) noteLoadTime(m.name,(Date.now()-mem.since.get(key))/1000);
+    if(m.state==='loading'&&m.waits_for) loadHeld.set(key,Date.now());
+    if(m.state==='loaded'&&mem.since.has(key)) noteLoadTime(m.name,mem.since.get(key),Date.now());
   }
   // Anything on screen that already shows it needs no message on top of it: they used to land on
   // the menu's own search box, repeating the row below.
@@ -4915,7 +4923,7 @@ function memApply(r){
 }
 function memDetail(row){
   if(!row) return '';
-  if(row.state==='loading') return row.waits_for?loadWaits(row.name,row.waits_for)+'…':firstLoad(row.name)?'Loading. The first time takes a few minutes.':'Loading into memory…';
+  if(row.state==='loading') return row.waits_for?loadWaits(row.name,row.waits_for)+'…':firstLoad(row.name)?'Loading. The first time can take a few minutes.':'Loading into memory…';
   if(row.state==='unloading') return row.waits_for==='reply'?'Unloads after the reply':'Unloading…';
   if(row.state==='error'||row.error) return row.error||'It couldn’t be loaded.';
   if(row.state!=='loaded') return '';
