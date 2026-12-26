@@ -551,6 +551,9 @@ def test_a_model_typed_as_a_command_is_looked_up_in_the_menu(gw, pg, ollama) -> 
     expect(pg.locator(".mm-item")).to_have_count(2)
     pg.locator("#mmSearch").press("Enter")
     expect(pg.locator("#msName")).to_contain_text("Llama 3.2")
+    until(
+        pg, "!mm.switching"
+    )  # the name is there from the first moment, the gateway's word follows
     assert gw._model_spec in (LLAMA, "llama3.2:1b")
     expect(pg.locator(".j-thread")).not_to_contain_text("model →")
 
