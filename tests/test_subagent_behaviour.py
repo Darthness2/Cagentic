@@ -180,6 +180,26 @@ def test_what_a_helper_was_not_allowed_to_do_was_not_done(workspace, capsys):
     assert capsys.readouterr().out.endswith(row)  # not "· 3 more lines", which are its steps
 
 
+def test_sending_a_helper_is_not_a_question(workspace):
+    """ "Start a helper for this?" allowed nothing that its chat may not do anyway, and with two
+    helpers it came twice. Whoever wants to be asked about everything said yes to a refusal."""
+
+    def send(resolver=auto_deny_resolver, **chat) -> dict:
+        state = AppState(workspace=workspace, home=workspace, **chat)
+        parent = QueryEngine(client=Scripted("Fine."), state=state, model="test", config={})
+        ex = StreamingToolExecutor(state=state, resolver=resolver, engine=parent)
+        [step] = results(list(ex.execute([("agent_call", {"prompt": "look"}, "tool")])))
+        return step.data
+
+    asked = []
+    ask = lambda name, _args, _state: asked.append(name) or "yes"  # noqa: E731
+    assert send()["result"] == "OK: the helper's answer:\nFine."
+    assert "a helper can't ask" in send(ask, ask_all=True)["result"]
+    assert asked == []
+    assert send(permission_rules={"deny": ["agent_call"]})["ok"] is False
+    assert send(plan_mode=True)["ok"] is False
+
+
 def test_who_waits_for_a_helper_hears_what_it_is_at(workspace):
     """The line said "Asking a helper" for minutes, and never whether it got anywhere."""
     looks = [("list_dir", {}), ("read_file", {"path": "f0.txt"}), ("grep", {"pattern": "zebra"})]
