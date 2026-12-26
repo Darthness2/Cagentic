@@ -1076,6 +1076,30 @@ def test_the_request_after_stop_is_answered(gw, path, body, token) -> None:
         gw.stop()
 
 
+@pytest.mark.parametrize("path, body", [("/api/models/pulls", None), ("/api/models/load", "{}")])
+def test_a_question_that_goes_wrong_is_answered_all_the_same(
+    gw, monkeypatch, path, body, caplog
+) -> None:
+    # It was answered by hanging up, which the page takes for an app that is gone: "Cagentic isn't
+    # answering. If the app was closed, open it again." And the reason was in no log.
+    def full(*_a, **_k):
+        raise RuntimeError("database or disk is full")
+
+    monkeypatch.setattr(gw, "list_pulls", full)
+    monkeypatch.setattr(gw, "load_model", full)
+    assert gw.start()
+    page = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=10)
+    try:
+        page.request("POST" if body else "GET", path, body, headers={"X-Cagentic-Token": gw.token})
+        reply = page.getresponse()
+        assert reply.status == 500
+        assert json.loads(reply.read())["error"].startswith("Something went wrong in Cagentic")
+    finally:
+        page.close()
+        gw.stop()
+    assert "disk is full" in caplog.text and gw.token not in caplog.text
+
+
 def test_an_answer_is_not_kept_back_until_the_page_confirms_its_beginning(gw) -> None:
     # Head and body of an answer are two packets, and the system held the second one until the
     # first was confirmed. So everything the page asked took 40 ms, and a click asks several times.

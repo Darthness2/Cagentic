@@ -143,6 +143,9 @@ _FIRST_WORDS = {"delta", "thinking", "tool_call", "assistant", "done", "error"}
 STILL_WORKING = "Cagentic is still working on the previous message."
 # What a message gets after the last model on this computer was deleted.
 NO_MODEL = "No model is selected. Choose or download one first."
+WENT_WRONG = (
+    "Something went wrong in Cagentic. Try again, and restart Cagentic if it keeps happening."
+)
 # How many seconds a new chat's first reply waits for the chat's name.
 TITLE_PATIENCE = 5.0
 # And a routine for a model somebody is using to leave the memory.
@@ -5971,6 +5974,7 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     _unread = 0  # bytes of the request's body that no route has read yet
+    _begun = False  # whether its answer has begun
 
     def handle_one_request(self) -> None:
         try:
@@ -5984,8 +5988,19 @@ class _Handler(BaseHTTPRequestHandler):
             # Windows often aborts connections when the browser navigates away
             # or cancels a request.  Silently ignore rather than printing a traceback.
             self.close_connection = True
+        except Exception:
+            # It was left without an answer, so the page said that Cagentic isn't there any more.
+            _log.exception("%s went wrong", str(getattr(self, "path", "")).split("?")[0])
+            if not self._begun:
+                self._json({"error": WENT_WRONG}, status=500)
+            self.close_connection = True
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self._begun = True
+        super().send_response(code, message)
 
     def parse_request(self) -> bool:
+        self._begun = False
         parsed = super().parse_request()
         length = (self.headers.get("Content-Length") or "").strip() if parsed else ""
         self._unread = int(length) if length.isdecimal() else 0
