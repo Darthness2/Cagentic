@@ -3337,15 +3337,50 @@ _SLASH_OPTIONS = re.compile(
     r"\s(?:[^;&|\n]*\s)?/[A-Za-z?]",
     re.IGNORECASE,
 )
-# "Open my Downloads": Explorer opens the window and ends with 1, whatever happens. The model read
-# "FAIL", said it couldn't, or opened it again.
+# Two that don't end with 0 when all went well. The model read "FAIL", said it couldn't, or did it
+# again: Explorer opens the window and ends with 1, whatever happens, and Robocopy counts what it did.
 _EXPLORER = re.compile(r"(?:^|[;&|\n])\s*explorer(?:\.exe)?(?:\s[^;&|\n]*)?$", re.IGNORECASE)
+_ROBOCOPY = re.compile(r"(?:^|[;&|\n])\s*robocopy(?:\.exe)?\s(?:[^;&|\n]|>&)*$", re.IGNORECASE)
+
+# What models write for Windows, and what there is instead. wmic is gone since Windows 11 24H2.
+_START = "On Windows it is `start`, for example `start report.html`."
+_WINGET = (
+    "Windows has winget for programs, for example `winget install -e --id VideoLAN.VLC "
+    "--accept-package-agreements --accept-source-agreements`."
+)
+_INSTEAD = {
+    "wmic": "Windows 11 has no wmic any more. PowerShell answers the same questions, for example "
+    "`Get-CimInstance Win32_Battery`.",
+    "zip": "Windows has no `zip`. PowerShell does it: "
+    "`Compress-Archive -Path folder -DestinationPath folder.zip`.",
+    "sudo": "Windows has no `sudo`. What needs an administrator, the user has to run in a terminal "
+    'that they opened with "Run as administrator".',
+    **dict.fromkeys(("open", "xdg-open"), _START),
+    **dict.fromkeys(("apt", "apt-get", "brew"), _WINGET),
+}
 
 
-def _explorers_end(cmd: str, code: int, printed: str) -> tuple[int, list[str]]:
-    """The exit code to believe, and what to say about it."""
-    if os.name == "nt" and code == 1 and not printed.strip() and _EXPLORER.search(cmd.strip()):
+def end_on_windows(cmd: str, code: int, printed: str) -> tuple[int, list[str]]:
+    """The exit code to believe, and what a person who knows Windows would say about it."""
+    cmd = cmd.strip()
+    if os.name != "nt" or code == 0:
+        return code, []
+    if code == 1 and not printed.strip() and _EXPLORER.search(cmd):
         return 0, ["NOTE: explorer ended with 1, as it always does. The window should be open."]
+    if 0 < code < 8 and _ROBOCOPY.search(cmd):
+        return 0, [f"NOTE: robocopy ended with {code}. Up to 7 it worked; from 8 on it didn't."]
+    if "about_Execution_Policies" in printed or "PSSecurityException" in printed:
+        return code, [
+            "NOTE: this PC is set to run no script files. This one can be allowed by itself: "
+            "`powershell -ExecutionPolicy Bypass -File script.ps1`."
+        ]
+    for name, instead in _INSTEAD.items():
+        # The system's own sentence about it is in the language of the PC.
+        missing = f"{name}: command not found" in printed or re.search(
+            rf"['\"]{name}['\"]", printed
+        )
+        if missing and re.search(rf"(?:^|[;&|\n(])\s*{name}(?:\s|$)", cmd):
+            return code, [f"NOTE: {instead}"]
     return code, []
 
 
@@ -3433,7 +3468,8 @@ def seconds_argument(args: dict, default: float, most: float = 3600.0) -> float:
 # What a command prints when it asked something and got no answer.
 _WANTED_INPUT = re.compile(
     r"EOFError|EOF when reading|not a (?:tty|terminal)|no tty present|terminal is required|"
-    r"stdin is not|could not read (?:Username|Password)|\[y/n\]|\(y(?:es)?/n(?:o)?\)",
+    r"stdin is not|could not read (?:Username|Password)|\[y/n\]|\(y(?:es)?/n(?:o)?\)|"
+    r"NonInteractive mode|PSInvalidOperationException",  # PowerShell
     re.IGNORECASE,
 )
 
@@ -3476,7 +3512,7 @@ def command_result(
         if _WANTED_INPUT.search(printed):
             parts.append(
                 "NOTE: nobody can type into a command here. Put the answer in the command "
-                "itself, for example with -y or `echo y | …`."
+                "itself, for example with -y, -Force or `echo y | …`."
             )
         if "Python was not found" in printed:
             parts.append(
@@ -3613,7 +3649,7 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         return not_started(
             exc, cmd, Path(ctx.root), _sandbox.backend(config) if enabled else "none"
         )
-    code, said = _explorers_end(cmd, proc.returncode, proc.stdout + proc.stderr)
+    code, said = end_on_windows(cmd, proc.returncode, proc.stdout + proc.stderr)
     return command_result(
         code,
         [("stdout", proc.stdout), ("stderr", proc.stderr)],

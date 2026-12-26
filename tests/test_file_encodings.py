@@ -8,7 +8,10 @@ UTF-16 file, which is what `>` writes in Windows PowerShell, read as noise.
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -93,6 +96,16 @@ def test_windows_own_programs_read_the_letters_of_a_new_file(ctx):
     assert (ctx.root / "tidy.bat").read_bytes() == "echo café\r\n".encode()
     said = t_write_file({"path": "tidy2.bat", "content": "chcp 65001 >nul\necho café\n"}, ctx)
     assert "NOTE" not in said
+
+
+@pytest.mark.skipif(os.name != "nt" or not shutil.which("powershell"), reason="PowerShell 5.1")
+def test_the_powershell_of_every_pc_runs_a_script_we_wrote(ctx):
+    """A "–" ends in a quotation mark in the old code page: "unexpected token 'all'"."""
+    script = 'Write-Host "Done – all moved to Şubat ✓"\nexit 7\n'
+    t_write_file({"path": "tidy.ps1", "content": script}, ctx)
+    run = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tidy.ps1"]
+    done = subprocess.run(run, cwd=ctx.root, capture_output=True, timeout=60)
+    assert (done.returncode, done.stderr) == (7, b"") and b"all moved to" in done.stdout
 
 
 def test_a_file_for_other_programs_gets_no_mark(ctx):

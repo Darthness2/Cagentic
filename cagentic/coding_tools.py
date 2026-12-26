@@ -612,6 +612,50 @@ def t_pop_workspace(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
+# What is set before a command. UTF-8, or Turkish letters arrive in the console's old code page. No
+# progress bars, because with nobody to draw them for they come out as pages of XML. And room: a
+# table is made to fit the window that nobody sees, 120 letters, so a list of files came with half
+# of each path and "…", or without its last columns. The PowerShell that every PC has divides the
+# room evenly among the columns, so it has to be a lot of it.
+_BEFORE = (
+    "try{[Console]::OutputEncoding=[Text.Encoding]::UTF8}catch{};"
+    "$ProgressPreference='SilentlyContinue';"
+    "&{try{$s=$Host.UI.RawUI.BufferSize;$s.Width=1000;$s.Height=300;"
+    "$Host.UI.RawUI.BufferSize=$s}catch{}}"
+)
+# And after it. PowerShell ends with 1 whatever a program ended with.
+_AFTER = "if(!$? -and $LASTEXITCODE){exit $LASTEXITCODE}"
+# Where a script has these, they have to come first, with nothing but comments before them.
+_COMMENTS = r"(?:\s|#[^\n]*(?:\n|$)|<#.*?#>)*"
+_USING = re.compile(
+    rf"(?:{_COMMENTS}using\s+(?:namespace|module|assembly)\s[^\n;]+(?:[;\n]|$))+", re.I | re.S
+)
+_PARAM = re.compile(rf"{_COMMENTS}(?:\[CmdletBinding\b|param\s*\()", re.I | re.S)
+
+
+def _whole_script(cmd: str, version_5: bool = True) -> str:
+    """The command with what goes before it.
+
+    On a line of its own, because an error shows the line it is in. PowerShell 7 shows none for a
+    script of one line. `using` and `param` are only allowed at the start, so with ours in front of
+    them a correct script failed, with an error about words the model had never written.
+    """
+    using = _USING.match(cmd)
+    begins = using.end() if using else 0
+    rest = cmd[begins:]
+    if _PARAM.match(rest):
+        rest = f"& {{\n{rest}\n}}"
+    between = "\n" if version_5 or "\n" in rest.strip() else ";"
+    return f"{cmd[:begins]}\n{_BEFORE}{between}{rest}{between}{_AFTER}".lstrip("\n")
+
+
+def _without_the_room(text: str) -> str:
+    """A table without the empty space that a window of that width leaves in it."""
+    return re.sub(
+        r" +$", "", re.sub(r"(?<=\S) {30,}|^ {60,}", "    ", text, flags=re.M), flags=re.M
+    )
+
+
 def t_powershell(args: dict, ctx: ToolContext) -> str:
     from . import processes
 
@@ -626,6 +670,7 @@ def t_powershell(args: dict, ctx: ToolContext) -> str:
     from . import sandbox as _sandbox
     from .tools import (
         command_result,
+        end_on_windows,
         ended_result,
         left_open,
         not_started,
@@ -638,12 +683,7 @@ def t_powershell(args: dict, ctx: ToolContext) -> str:
     cfg = getattr(getattr(ctx, "engine", None), "config", None)
     enabled, network = shell_sandbox_settings(ctx, args)
     enabled = enabled and _sandbox.backend(cfg) == "appcontainer"
-    # UTF-8, or Turkish letters arrive in the console's old code page. No progress
-    # bars, because with nobody to draw them for they come out as pages of XML.
-    script = (
-        "try{[Console]::OutputEncoding=[Text.Encoding]::UTF8}catch{};"
-        f"$ProgressPreference='SilentlyContinue';{cmd}"
-    )
+    script = _whole_script(cmd, version_5=Path(pwsh).stem.lower() != "pwsh")
     try:
         # Confined like run_bash when the Windows sandbox is on; otherwise a
         # PowerShell call would be the way around it. Elsewhere PowerShell has
@@ -664,10 +704,11 @@ def t_powershell(args: dict, ctx: ToolContext) -> str:
         return ended_result(exc)
     except OSError as exc:
         return not_started(exc, cmd, Path(ctx.root), "appcontainer" if enabled else "none")
+    code, said = end_on_windows(cmd, proc.returncode, proc.stdout + proc.stderr)
     return command_result(
-        proc.returncode,
-        [("stdout", proc.stdout), ("stderr", proc.stderr)],
-        notes=left_open(proc),
+        code,
+        [("stdout", _without_the_room(proc.stdout)), ("stderr", proc.stderr)],
+        notes=[*said, *left_open(proc)],
     )
 
 

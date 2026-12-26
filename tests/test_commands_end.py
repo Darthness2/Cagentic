@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from cagentic import processes, tools
+from cagentic import coding_tools, processes, tools
 from cagentic.background import BackgroundExecutor
 from cagentic.state import AppState
 from cagentic.tools import (
@@ -353,7 +353,7 @@ def test_a_windows_program_gets_its_options_through_git_bash(tmp_path: Path) -> 
 
 def test_explorer_has_not_failed(monkeypatch) -> None:
     """ "Open my Downloads" opened them, and the model was told FAIL (exit code 1)."""
-    ends = tools._explorers_end
+    ends = tools.end_on_windows
     if os.name != "nt":
         assert ends("explorer .", 1, "") == (1, [])
         monkeypatch.setattr(tools.os, "name", "nt")
@@ -371,6 +371,105 @@ def test_explorer_has_not_failed(monkeypatch) -> None:
         ("dir x", 1, ""),
     ):
         assert ends(*failed) == (failed[1], []), failed
+
+
+def test_a_copy_with_robocopy_has_not_failed(monkeypatch) -> None:
+    """It ends with 1 when it copied everything, and that was a FAIL: "The backup didn't work"."""
+    monkeypatch.setattr(tools.os, "name", "nt")
+    ends = tools.end_on_windows
+    for copied in (
+        'robocopy "C:\\Users\\Ada\\Documents" D:\\Backup /E',
+        "mkdir b; Robocopy.exe a b /MIR /R:1 > log.txt 2>&1",
+    ):
+        for code in (1, 3, 7):
+            told, said = ends(copied, code, "Total Copied Skipped")
+            assert told == 0 and f"ended with {code}." in said[0], copied
+        assert ends(copied, 8, "ERROR 5") == (8, [])
+    assert ends("robocopy a b /E && del a", 1, "") == (1, []), "that is the end of del"
+
+
+@pytest.mark.parametrize(
+    ("command", "printed", "says"),
+    [
+        ("zip -r a.zip a", "/usr/bin/bash: line 1: zip: command not found", "Compress-Archive"),
+        ("cd a && zip -r a.zip .", "'zip' is not recognized as an internal or external", "Compr"),
+        ("wmic cpu get name", 'Der Befehl "wmic" ist entweder falsch geschrieben', "Get-Cim"),
+        ("sudo reboot", "bash: sudo: command not found", "administrator"),
+        ("xdg-open a.html", "bash: xdg-open: command not found", "`start report.html`"),
+        ("brew install vlc", "bash: brew: command not found", "winget"),
+        (".\\tidy.ps1", "tidy.ps1 cannot be loaded, see about_Execution_Policies at", "Bypass"),
+        ("python zip.py", "NameError: name 'zip' is not defined", ""),
+        ("cat open", "cat: 'open': No such file or directory", ""),
+        ("make", "make: command not found", ""),
+    ],
+)
+def test_what_windows_has_not_is_said_with_what_it_has(monkeypatch, command, printed, says) -> None:
+    assert os.name == "nt" or tools.end_on_windows(command, 127, printed) == (127, [])
+    monkeypatch.setattr(tools.os, "name", "nt")
+    code, said = tools.end_on_windows(command, 127, printed)
+    assert code == 127
+    assert says in said[0] if says else not said
+
+
+@pytest.mark.parametrize(
+    ("script", "begins"),
+    [
+        ("Get-Date", ""),
+        ("# a comment\nGet-Date", ""),
+        ("using namespace System.IO\nGet-Date", "using namespace System.IO\n"),
+        ("# a\nUsing Module x; using assembly y\n1", "# a\nUsing Module x; using assembly y\n"),
+        ("$using = 1", ""),
+    ],
+)
+def test_a_powershell_script_keeps_its_first_lines_first(script: str, begins: str) -> None:
+    whole = coding_tools._whole_script(script)
+    assert whole.startswith(begins + ("\n" if begins else "") + coding_tools._BEFORE)
+    assert "& {" not in whole
+    for start in ("", "<# what it\ndoes #>\n[CmdletBinding()]\n"):
+        body = f"{start}param([string]$Name)\n$Name"
+        assert f"& {{\n{body}\n}}" in coding_tools._whole_script(begins + body)
+
+
+def test_a_wide_table_comes_without_its_empty_space() -> None:
+    rows = (("FullName", "Length"), ("C:\\a b\\c.txt", "5".rjust(332)), ("", "", "end"))
+    table = "\n".join("".join(cell.ljust(333) for cell in row) for row in rows)
+    code = "\n                                deep()"  # 32 spaces: eight steps into a program
+    assert coding_tools._without_the_room(table + code) == (
+        "FullName    Length\nC:\\a b\\c.txt    5\n    end" + code
+    )
+
+
+POWERSHELLS = [name for name in ("pwsh", "powershell") if shutil.which(name)]
+
+
+@pytest.mark.skipif(not POWERSHELLS, reason="PowerShell")
+@pytest.mark.parametrize("name", POWERSHELLS)
+def test_powershell_for_real(name: str, tmp_path: Path, monkeypatch) -> None:
+    """A list of files came with half of each path, or without its sizes: it was made to fit a
+    window of 120 letters that nobody sees. `using` and `param` failed behind our own words."""
+    program = shutil.which(name)
+    monkeypatch.setattr(processes, "program", lambda asked: program)
+    ctx = ToolContext(root=tmp_path, state=AppState(workspace=tmp_path, home=tmp_path))
+
+    def run(command: str) -> str:
+        return coding_tools.t_powershell({"command": command, "timeout": 60}, ctx)
+
+    assert run("using namespace System.IO\n[Path]::GetFileName('/a/b.txt')").endswith("b.txt\n")
+    said = run('param([string]$Name = "Işık")\nWrite-Output "Hi $Name"')
+    assert said.startswith("PASS") and "Hi Işık" in said and "stderr" not in said, said
+    assert run("exit 3").startswith("FAIL (exit code 3)")
+    failing = f"& '{sys.executable}' -c 'raise SystemExit(5)'"
+    assert run(failing).startswith("FAIL (exit code 5)"), "1, whatever it was"
+    assert run(f"{failing}; 'then'").startswith("PASS")
+    assert run("Get-Item nothing.txt").startswith("FAIL (exit code 1)")
+    assert "nobody can type" in run('Read-Host "Your name"')
+    if os.name == "nt":  # the window of a Mac or Linux PowerShell can't be made wider
+        folder = tmp_path / ("a folder with a long name " * 4).strip()
+        folder.mkdir()
+        (folder / "an invoice with a rather long name.pdf").write_bytes(b"12345")
+        said = run("Get-ChildItem -Recurse -File | Select-Object FullName, Length, LastWriteTime")
+        assert f"{folder}\\an invoice with a rather long name.pdf    " in said, said
+        assert "Length" in said and " 5 " in said and "LastWriteTime" in said, said
 
 
 @pytest.mark.skipif(os.name != "nt", reason="cmd.exe's own way")
