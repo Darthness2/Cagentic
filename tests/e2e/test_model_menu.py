@@ -791,6 +791,31 @@ def test_a_model_that_couldnt_be_loaded_comes_with_the_step_that_helps(
         expect(pg.locator("#tn-num_ctx")).to_be_focused()
 
 
+def test_a_second_try_to_load_takes_back_what_was_said_of_the_first(
+    gw, pg, ollama, monkeypatch
+) -> None:
+    # "Couldn't load" in the header and in a notice, over a message that said "Loading Qwen3".
+    tries = []
+
+    def load(model, *_a, **_k):
+        tries.append(model)
+        if len(tries) == 1:
+            raise ModelMemoryError("This model ran out of memory.")
+        time.sleep(2.5)
+        ollama.inside[model] = {"name": model, "size": 1, "size_vram": 1}
+
+    monkeypatch.setattr(ollama, "load", load)
+    pg.evaluate("m => loadModel(m)", QWEN)
+    expect(pg.locator("#appToast.show")).to_contain_text("couldn\u2019t be loaded")
+    expect(pg.locator("#msState")).to_have_text("Couldn\u2019t load")
+    pg.fill("#input", "hi")
+    pg.press("#input", "Enter")
+    expect(pg.locator(".thinking-label")).to_contain_text("Loading Qwen3")
+    expect(pg.locator("#msState")).to_contain_text("Loading", timeout=300)
+    expect(pg.locator("#appToast.show")).to_have_count(0, timeout=1800)
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+
+
 def test_a_model_that_doesnt_fit_beside_the_others_can_have_the_room(
     gw, pg, ollama, monkeypatch
 ) -> None:
