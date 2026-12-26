@@ -273,6 +273,29 @@ def test_the_api_answers_without_its_addresses(hub, tmp_path):
     assert page == said
 
 
+def test_a_search_stays_in_the_repository_that_was_named(tmp_path):
+    """It was left aside, and "where does octo/tool save files" was answered from all of GitHub, or
+    from the project's own repository."""
+    asked = []
+
+    def answer(path, ctx, params):
+        asked.append(params["q"])
+        return {"items": [{"repository": {"full_name": "octo/tool"}, "path": "save.py"}]}
+
+    with patch.object(github, "_json", answer):
+        for mine in (None, "ada/site"):
+            ctx = tools.ToolContext(tmp_path, github_token="good", default_repository=mine)
+            for args in (
+                {"query": "save", "repository": "https://github.com/octo/tool"},
+                {"query": "save"},
+                {"query": "save repo:a/b"},
+            ):
+                fixed = tools.tidy_arguments("gh_search_code", args)
+                assert tools.dispatch("gh_search_code", fixed, ctx) == "octo/tool  save.py"
+    assert asked[:3] == ["save repo:octo/tool", "save", "save repo:a/b"]
+    assert asked[3:] == ["save repo:octo/tool", "save repo:ada/site", "save repo:a/b"]
+
+
 def test_what_github_finds_wrong_is_passed_on_in_words(hub, tmp_path):
     errors = [
         {"resource": "PullRequest", "code": "custom", "message": "No commits between main and x"},

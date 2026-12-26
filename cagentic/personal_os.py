@@ -120,6 +120,17 @@ def _until(
     return first.at, end, False
 
 
+def asked_span(start_at: Any, end_at: Any = None) -> tuple[float, float]:
+    """The whole days that somebody asks about.
+
+    "Next week" is its Monday when something is set to it. Asked about, it is all seven days:
+    "nothing next week" was said with a meeting on the Tuesday.
+    """
+    # Not only what is ahead: last January can be asked for.
+    start, end, _ = event_span(start_at, end_at, all_day=True, ahead=False)
+    return start, _midnight(end, when.lasts(str(end_at or start_at)) - 1)
+
+
 def moved_span(event: dict, changes: dict) -> tuple[float, float, bool]:
     """The new times of an event. What isn't named stays as it was, its length too."""
     begin, close = float(event["start_at"]), float(event.get("end_at") or 0)

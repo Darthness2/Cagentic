@@ -649,8 +649,8 @@ def t_gh_search_code(args: dict, ctx: ToolContext) -> str:
     q = str(args.get("query") or "").strip()
     if not q:
         return "ERROR: missing argument 'query': what to look for"
-    if ctx.default_repository and "repo:" not in q:
-        q = f"{q} repo:{named(ctx.default_repository) or ctx.default_repository}"
+    if "repo:" not in q and (args.get("repo") or ctx.default_repository):
+        q = f"{q} repo:{repository(args, ctx)}"
     body = _json("/search/code", ctx, params={"q": q, "per_page": _limit(args, 20)})
     rows = [f"{it['repository']['full_name']}  {it['path']}" for it in body.get("items") or []]
     return _truncate("\n".join(rows) if rows else "(no matches)")
@@ -965,11 +965,12 @@ GITHUB_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "gh_search_code",
-            "description": "Search code across GitHub. Use the GitHub search query syntax.",
+            "description": "Search code across GitHub, or in one repo. Use the GitHub search query syntax.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
+                    "repo": {"type": "string"},
                     "limit": {"type": "integer"},
                 },
                 "required": ["query"],

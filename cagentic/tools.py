@@ -1907,14 +1907,18 @@ def t_calendar_event_add(args: dict, ctx: ToolContext) -> str:
 def t_calendar_event_list(args: dict, ctx: ToolContext) -> str:
     try:
         # Whole days: "today" to "today" was no time at all, and never had anything in it.
-        start, end, _ = _personal_os.event_span(
+        start, end = _personal_os.asked_span(
             args.get("start") or "today",
             args.get("end") or (None if args.get("start") else "in 30 days"),
-            all_day=True,
-            ahead=False,  # last January can be asked for
         )
+        other = ""
     except ValueError:  # "this week": showing more than was asked beats an error
-        start, end, _ = _personal_os.event_span("today", "in 30 days", all_day=True)
+        start, end = _personal_os.asked_span("today", "in 30 days")
+        # "Last week" was answered with the month to come, as if that was it.
+        other = (
+            "\n[Those days weren't understood, so this is from today on, for 30 days. For others "
+            "give start and end as YYYY-MM-DD.]"
+        )
     events = _personal_os.list_events(start_at=start + 1, end_at=end - 1)
     behind = "".join(f"\n[{line}]" for line in _integrations.behind())
     if not events:
@@ -1925,11 +1929,11 @@ def t_calendar_event_list(args: dict, ctx: ToolContext) -> str:
                 "\n[None of the user's own calendars is connected: this knows only what was added "
                 f"here. {_join_there('calendar')}]"
             )
-        return f"(no calendar events {said}){behind}"
+        return f"(no calendar events {said}){other}{behind}"
     calendars = _integrations.names()
     more = f"\n… {len(events) - 100} more" if len(events) > 100 else ""
     lines = [f"{e['id']}  {_event_line(e, calendars)}" for e in events[:100]]
-    return "\n".join(lines) + more + behind
+    return "\n".join(lines) + more + other + behind
 
 
 def _event_to_change(args: dict) -> tuple[str, str]:

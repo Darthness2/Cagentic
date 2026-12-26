@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -347,6 +347,27 @@ def test_today_is_a_whole_day_in_the_calendar():
     assert "Late call" in _call("calendar_event_list", start="today", end="today")
     assert "Late call" in _call("calendar_event_list", start="this week")
     assert "tomorrow" in _call("calendar_event_list", start="tomorrow", end="tomorrow")
+
+
+def _days(**args) -> int:
+    return _call("calendar_event_list", **args).count("Event ")
+
+
+def test_a_week_that_is_asked_about_has_all_its_days():
+    """ "What do I have next week?" was answered from its Monday, "this weekend" from the Saturday
+    and "next month" from the first."""
+    noon = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)
+    for n in range(70):
+        personal_os.create_event(f"Event {n}", start_at=(noon + timedelta(days=n)).timestamp())
+    for said, days in (("next week", 7), ("nächste Woche", 7), ("weekend", 2), ("tomorrow", 1)):
+        assert _days(start=said) == _days(start=said, end=said) == days, said
+    assert _days(start="today", end="next week") == 14 - noon.weekday()
+    assert _days(start="next month") == when.lasts("next month") in (28, 29, 30, 31)
+    assert when.lasts("next month", datetime(2027, 1, 31, 12).timestamp()) == 28
+    # To set something to next week is still to set it to one day.
+    assert "Monday" in _call("calendar_event_add", title="Dentist", start="next week")
+    assert "Those days weren't understood" in _call("calendar_event_list", start="last week")
+    assert "Those days" not in _call("calendar_event_list", start="next week")
 
 
 def test_a_goal_says_what_is_wrong_with_it():

@@ -217,6 +217,15 @@ def parse(text: str, now: float | None = None) -> Moment | None:
         return None  # the 31st of February, or a year no clock knows
 
 
+def lasts(text: str, now: float | None = None) -> int:
+    """How many days what *text* names has: more than one for next week, a weekend, next month."""
+    word = " ".join(w for w in _normal(_plain(text or "")).split() if w not in _FILLER)
+    if word == "nextmonth" and (first := parse(word, now)):
+        day = datetime.fromtimestamp(first.at)
+        return calendar.monthrange(day.year, day.month)[1]
+    return {"nextweek": 7, "weekend": 2}.get(word, 1)
+
+
 def coming(moment: Moment, now: float | None = None) -> Moment:
     """The 5th of January, said in December, is the next one: a model adds the year it was told.
 
