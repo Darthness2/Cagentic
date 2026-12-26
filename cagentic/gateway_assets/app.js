@@ -4431,7 +4431,7 @@ async function api(path,body,patience=0,stop=patience?new AbortController():null
     try{ data=await r.json(); }catch(e){ if(!(e instanceof SyntaxError)) throw e; unreadable=true; }
   }catch(e){
     // The browser's own words are "Failed to fetch".
-    const error=new Error('Cagentic isn\u2019t answering. If the app was closed, open it again.');
+    const error=new Error('Cagentic isn\u2019t responding. If the app was closed, open it again.');
     error.isNetworkError=true;
     throw error;
   }finally{ clearTimeout(timer); }
