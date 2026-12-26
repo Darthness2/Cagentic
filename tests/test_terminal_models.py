@@ -189,6 +189,24 @@ def test_the_terminal_lists_both_local_engines_and_the_cloud(ollama, monkeypatch
     assert "Claude Opus 5.6" in listed[listed.index("Anthropic") :]
 
 
+def test_a_model_of_both_engines_is_not_called_by_the_name_of_the_other(ollama, monkeypatch):
+    """Nobody asks Ollama when a model of Magnitude's is chosen, so the first line of the chat and
+    the one below it had the name of Ollama's copy, until `/models` was used."""
+    ollama.models = [tag("qwen4:35b-a3b", 36, "35B")]
+    big = {"name": BIG, "params": "35B", "quant": "Q4_K_M", "size": 35 * GB, "unsupported": ""}
+    monkeypatch.setattr(local_models, "installed", lambda *_a: [big])
+    monkeypatch.setattr(magnitude, "executable", lambda: "magnitude")
+    monkeypatch.setattr(magnitude.engine, "ensure", lambda: True)
+    monkeypatch.setattr(terminal_models.Engines, "_rows", lambda _self: [])
+    chosen = model_choice.resolve(BIG, {}, exact=True)
+    assert chosen.name == terminal_models.display_name(BIG)
+    assert chosen.name != terminal_models.display_name("qwen4:35b-a3b") == "Qwen4 35B A3B"
+    # And one that is off, or slow, is no reason to wait or to fail.
+    monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
+    ollama.down = OllamaUnreachableError("connection refused")
+    assert model_choice.resolve(BIG, {}, exact=True).spec == BIG
+
+
 def test_a_model_reads_as_it_does_in_the_app(ollama) -> None:
     ollama.models = [tag(QWEN, 0.397, "0.6B"), tag("qwen3:8b")]
     models, trouble = model_choice.local({})

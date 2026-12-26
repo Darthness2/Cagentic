@@ -49,6 +49,7 @@ from .model_memory import model_key
 from .ollama_client import can_chat
 from .providers import (
     CLOUD,
+    PATIENCE,
     _cloud_models,
     build_client,
     cloud_key,
@@ -435,9 +436,12 @@ def resolve(
                 f"{display_name(typed)} runs with Magnitude, which isn't installed here.",
                 in_chat="the Cagentic app sets it up when you download a model that needs it",
             )
-        # Ollama isn't asked: on Windows a refused connection to it takes seconds.
         with terminal_models.busy("looking for the model"):
+            # Ollama is asked for a second at most, and only because it can have the same model,
+            # which would go by the same name.
+            on_this_computer(cfg, hurry=True, patience=PATIENCE)
             models, trouble = _magnitudes(set(), _Here(cfg)), None
+            models = [replace(m, name=display_name(m.spec)) for m in models]
     else:
         models, trouble = local(cfg, wake=wake)
     if number is not None:
