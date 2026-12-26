@@ -3151,6 +3151,8 @@ function handle(ev){
     // In another window, if the card is still open here.
     const box=[...getThread().querySelectorAll('.perm-box:not(.decided)')].find(b=>b._prompt===d.id);
     if(box) box._answered(d.answer);
+    // The time it took to answer is not the step's, also for a page that comes later.
+    else if(wait.phase==='tool'){ wait.since=clock(); paintWait(); }
     return;
   }
   if(!_drawing&&/^(?:delta|assistant|narration|thinking|tool_call)$/.test(k)) memHeard();

@@ -27,7 +27,8 @@ PORT = 18983
 class Storyteller:
     """Writes the first half of an answer, and the second once the test lets it (`go`).
 
-    A message with "write" in it asks for a file first, one with "ask" for a colour."""
+    A message with "write" in it asks for a file first, one with "ask" for a colour, and one with
+    "run" for a command that takes a while."""
 
     host = "http://127.0.0.1:1"
 
@@ -67,6 +68,8 @@ class Storyteller:
             calls = [{"name": "write_file", "arguments": {"path": "a.txt", "content": "hello"}}]
         elif messages[-1]["role"] != "tool" and "ask" in said:
             calls = [{"name": "ask_user_question", "arguments": {"question": "Which colour?"}}]
+        elif messages[-1]["role"] != "tool" and "run" in said:
+            calls = [{"name": "run_bash", "arguments": {"command": "sleep 3"}}]
         else:
             yield "thinking", "Let me see."
             text = f"First of {said}. "
@@ -219,6 +222,19 @@ def test_a_question_waits_for_the_next_window(model, window):
     page.wait_for_selector(".perm-box.decided:has-text('Blue')")
     model.go("ask me")
     until(lambda: reply(page), "First of ask me. And the rest.")
+
+
+def test_the_time_a_step_takes_begins_with_the_answer(app, window):
+    """After a reload the time that the card had waited was the command's own."""
+    page = window()
+    send(page, "run it")
+    page.wait_for_selector(".perm-box .yes")
+    app.reply_in("").began -= 60  # the card has been there for a minute
+    page.click(".perm-box .yes")
+    page.wait_for_selector(".thinking-label:has-text('Running')")
+    page.reload()
+    page.wait_for_selector(".thinking-label:has-text('Running')")
+    assert "m" not in page.inner_text(".thinking-timer")
 
 
 def test_stop_in_one_window_is_stop_in_all_of_them(model, window):
