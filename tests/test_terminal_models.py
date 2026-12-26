@@ -115,7 +115,8 @@ def ollama(monkeypatch, tmp_path) -> Ollama:
     monkeypatch.setattr(magnitude, "executable", lambda: None)
     monkeypatch.setattr(desktop, "ollama_launch_command", lambda: None)
     monkeypatch.setattr(desktop, "_starts", {})
-    monkeypatch.setattr("cagentic.ollama_client._FACTS", {})
+    for noted in ("_FACTS", "_LAST_ASKED", "_USES"):  # by the tests before this one
+        monkeypatch.setattr(f"cagentic.ollama_client.{noted}", {})
     machine = hardware.Hardware(ram=32 * 2**30, vram=16 * 2**30)
     monkeypatch.setattr(hardware, "detect", lambda *_a: machine)
     monkeypatch.setattr(model_choice, "_cloud_models", fake.cloud_models)
@@ -1042,6 +1043,9 @@ def test_unload_right_away_does(chat, ollama, waits) -> None:
     talker = Talker(ollama)
     talker.keep_alive = 0
     chat("hello", client=talker)
+    end = time.monotonic() + 5
+    while ollama.inside and time.monotonic() < end:  # nothing in the chat waits for that
+        time.sleep(0.01)
     assert ollama.inside == []
 
 

@@ -16,6 +16,7 @@ answer shows the result; `status()` just puts them on top of that answer.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import re
 import threading
@@ -51,6 +52,10 @@ _NOT_FREED = "Ollama didn't free this model. Try again, or restart Ollama."
 _USED_ELSEWHERE = "Another program is using this model, so it stays in memory."
 # keep_alive -1 comes back as an expiry centuries away: that is "stays loaded".
 _FOREVER = 365 * 24 * 3600
+# Every load takes the next number when it is asked for, whichever engine it is for: of two that
+# somebody waits for, the first goes first. Going by the time they waited for each other for ever
+# when it was the same one, and Windows' clock stands still for 16 ms (Dec 2026).
+turns = itertools.count(1)
 
 
 def seconds_left(raw: Any) -> float | None:
@@ -153,7 +158,7 @@ class ModelMemory:
     def __init__(
         self,
         client: Callable[[], Any],
-        make_room: Callable[[Callable[[str], bool], float], None] | None = None,
+        make_room: Callable[[Callable[[str], bool], int], None] | None = None,
         answering: Callable[[str], bool] = lambda model: False,
         start_ollama: Callable[[], str] | None = None,
     ):
@@ -191,18 +196,19 @@ class ModelMemory:
             op = self._ops.get(key)
             if op and op["state"] == "loading":
                 return
-            op = {"model": model, "state": "loading", "call": Call(), "since": time.monotonic()}
+            op = {"model": model, "state": "loading", "call": Call(), "turn": next(turns)}
+            op["since"] = time.monotonic()
             self._ops[key] = op
             self._cancelled.discard(key)
         threading.Thread(
             target=self._load, args=(key, op), name="cagentic-model-load", daemon=True
         ).start()
 
-    def loading_since(self, model: str) -> float | None:
-        """When the load of *model* that is under way was asked for (`time.monotonic`)."""
+    def turn_of(self, model: str) -> int | None:
+        """The number of the load of *model* that is under way (see `turns`), None without one."""
         with self._lock:
             op = self._ops.get(model_key(model)) or {}
-            return op["since"] if op.get("state") == "loading" else None
+            return op["turn"] if op.get("state") == "loading" else None
 
     def was_cancelled(self, model: str) -> bool:
         """Whether *model* isn't there because somebody ended its last load."""
@@ -223,7 +229,7 @@ class ModelMemory:
             while key in self._freeing and not op["call"].wait(0.1):
                 pass
             if self._make_room is not None:
-                self._make_room(hold, op["since"])
+                self._make_room(hold, op["turn"])
             self._bring_in(op)
             if not op["call"].ended:
                 file_is_bad = False

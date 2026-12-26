@@ -1125,6 +1125,42 @@ def test_of_two_loads_that_are_waited_for_the_first_does_not_wait(gateway, engin
     until(lambda: engine.asked == [("load", BIG_ID)])
 
 
+@pytest.fixture()
+def coarse_clock(monkeypatch):
+    """A clock that stands still between its steps, as Windows' does for 16 ms (Python 3.12)."""
+    exact = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: exact() // 10 * 10.0)
+
+
+def test_two_loads_asked_for_at_the_same_moment_do_not_wait_for_each_other(
+    gateway, engine, monkeypatch, coarse_clock
+):
+    # With the time as their only order, each of them took the other for the first (Dec 2026).
+    calls, done = [], threading.Event()
+    monkeypatch.setattr(OllamaClient, "loaded_models", lambda _self, **_k: [])
+    monkeypatch.setattr(OllamaClient, "load", lambda _self, name, _c: calls.append(name))
+    monkeypatch.setattr(gateway, "_at_work", lambda _spec: True)
+    engine.shown = [row("hf:a/b/last-Q4_K_M.gguf", state="unloading")]
+    gateway.load_model("qwen3:8b")  # both wait for the one that is leaving
+    gateway.load_model(BIG)
+    engine.shown = []
+    done.wait(1.0)
+    assert (calls, engine.asked) == (["qwen3:8b"], [("load", BIG_ID)])
+
+
+def test_two_big_loads_asked_for_at_the_same_moment_come_one_after_the_other(
+    gateway, engine, monkeypatch, coarse_clock
+):
+    # Magnitude drops the first for the second, and both went ahead with the time as their order.
+    other = "hf:a/b/other-Q4_K_M.gguf"
+    monkeypatch.setattr(gateway, "_at_work", lambda _spec: True)
+    engine.shown = [row(state="loading"), row(other, state="installed")]
+    gateway.load_model(BIG)
+    gateway.load_model("magnitude:" + other)
+    threading.Event().wait(1.0)
+    assert engine.asked == [("load", BIG_ID)]
+
+
 def test_a_second_big_model_does_not_push_out_the_one_a_message_waits_for(
     gateway, engine, monkeypatch
 ):
