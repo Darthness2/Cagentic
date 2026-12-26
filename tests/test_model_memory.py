@@ -138,6 +138,8 @@ def test_a_model_that_is_to_go_after_the_reply_is_loaded_until_then() -> None:
     memory.unload("big", asked_for=False)
     time.sleep(0.05)
     assert _states(memory) == {"big": "loaded"}
+    # Or the page, which looks again when the time is up, showed it as loaded for 20 s more.
+    assert memory.status()["models"][0]["expires_in"] == 1
     memory.unload("big")  # and now somebody asks for it: then that is what it says
     assert _states(memory) == {"big": "unloading"} and fake.unloads == []
     busy.clear()

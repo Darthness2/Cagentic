@@ -561,6 +561,7 @@ class ModelMemory:
                 # "Unload right away" is for after the reply, and another chat's can still go on.
                 stays = inside and not op.get("wanted", True) and "agreed" not in op
                 if stays and key not in self._freeing and self._answering(op["model"]):
+                    rows[key]["expires_in"] = 1  # as good as gone, so the page looks again soon
                     continue
                 row = rows.setdefault(key, _named(blank_row(op["model"]), host))
                 row.update(
