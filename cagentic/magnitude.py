@@ -328,8 +328,11 @@ def _error(message: str, code: str = "") -> MagnitudeError:
     if "upstream model service failed" in message:
         _log.warning("Magnitude said: %s", message[:1000])
         return said(_NO_ANSWER, WAIT)
-    if code == "no_service_running":
-        return said("Magnitude closed or restarted.")
+    if code in ("no_service_running", "service_unavailable"):
+        # The second in the eight seconds or so in which its engine, having crashed, starts again.
+        gone = said("Magnitude closed or restarted.")
+        gone.code = "not_running"
+        return gone
     known, kind = explain({"code": code, "message": message})
     if known:
         _log.warning("Magnitude said %s: %s", code, message[:1000])

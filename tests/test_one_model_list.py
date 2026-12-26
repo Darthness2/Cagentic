@@ -1018,6 +1018,25 @@ def test_a_load_that_magnitude_did_not_survive_ends_and_says_so(gateway, engine,
     assert _big_row(gateway)["error"] == failed["error"]
 
 
+@pytest.mark.parametrize("code", ["no_service_running", "service_unavailable"])
+def test_a_magnitude_that_goes_as_it_is_told_to_load_says_the_same(
+    gateway, engine, monkeypatch, code
+):
+    # Killed while it loads, 0.3.51 answers the order itself with one of these: the first when all
+    # of it is gone, the second while its engine starts again. The row said "Magnitude closed or
+    # restarted." with no way on, or "a reason that Cagentic doesn't know".
+    engine.shown = [row()]
+
+    def dies(_action, _model, _wanted=None):
+        raise magnitude._error("Magnitude service is unavailable", code)
+
+    monkeypatch.setattr(engine, "act", dies)
+    gateway.load_model(BIG)
+    failed = until(lambda: _big_row(gateway)["state"] == "error" and _big_row(gateway))
+    assert failed["error"].startswith("Magnitude closed while it was loading this model. Try again")
+    assert failed["code"] == "crashed"
+
+
 @pytest.fixture()
 def ollamas(monkeypatch):
     """What Ollama has in memory, and gives up when it is asked to."""

@@ -581,6 +581,11 @@ class Memory:
                     engine.act("load", model, lambda: op["state"] == "loading")
         except OllamaError as exc:
             error, code = str(exc), exc.code
+            if op.get("asked") and code == "not_running":
+                error, code = (
+                    _CLOSED,
+                    "crashed",
+                )  # as `rows` says it of one that goes a moment later
         except Exception:
             _log.exception("loading a model failed")
             error = "Something went wrong. Try again."
