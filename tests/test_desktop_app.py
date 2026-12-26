@@ -1044,8 +1044,10 @@ def webview2(monkeypatch):
         ContextMenuRequested=Event(),
         Settings=SimpleNamespace(AreDefaultContextMenusEnabled=False),
         reloads=[],
+        devtools=[],
     )
     core.Reload = lambda: core.reloads.append(True)
+    core.CallDevToolsProtocolMethodAsync = lambda *call: core.devtools.append(call)
     view = SimpleNamespace(CoreWebView2=core, ZoomFactor=1.0)
     return SimpleNamespace(browser=SimpleNamespace(webview=view), Invoke=lambda do: do())
 
@@ -1097,6 +1099,22 @@ def test_a_page_whose_process_ended_is_opened_again(webview2):
     ):
         core.ProcessFailed(core, SimpleNamespace(ProcessFailedKind=kind))
         assert (len(core.reloads), len(lost)) == (reloads, gone), kind
+
+
+def test_the_start_screen_is_forgotten_once_the_page_is_there(tmp_path, monkeypatch, webview2):
+    """A swipe on the touchpad led back to it, and there it said "Starting…" for ever."""
+    app, window = make_app(tmp_path)
+    window.native = webview2
+    core = webview2.browser.webview.CoreWebView2
+    monkeypatch.setattr(sys, "platform", "win32")
+    app.on_loaded()
+    assert core.devtools == [], "the start screen itself"
+    app.gateway = SimpleNamespace(start_problem="")
+    app._inject_cards()
+    assert core.devtools == [("Page.resetNavigationHistory", "{}")]
+    core.CallDevToolsProtocolMethodAsync = None
+    app._inject_cards()  # says so in the log, and the page gets its cards all the same
+    assert sum("cagenticUpdate" in script for script in window.scripts) >= 2
 
 
 def test_the_size_of_the_page_is_kept(tmp_path, monkeypatch, webview2):

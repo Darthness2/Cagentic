@@ -1072,6 +1072,9 @@ class DesktopApp:
     # -- updates -----------------------------------------------------------
 
     def _inject_cards(self) -> None:
+        native = getattr(self.window, "native", None)
+        if sys.platform == "win32" and native is not None:
+            desktop_windows.forget_the_start(native)
         try:
             script = _asset_path("update.js").read_text(encoding="utf-8")
         except OSError:

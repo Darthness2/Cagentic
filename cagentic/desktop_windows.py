@@ -216,6 +216,20 @@ def set_up_page(form: Any, zoom: float, on_lost: Callable[[], None]) -> None:
         _log.warning("could not set up the window's browser", exc_info=True)
 
 
+def forget_the_start(form: Any) -> None:
+    """Leave no way back from the app's page to the start screen, which would then say
+    "Starting…" for ever: not by a swipe on the touchpad, a key or the mouse."""
+
+    def forget() -> None:
+        core = form.browser.webview.CoreWebView2
+        core.CallDevToolsProtocolMethodAsync("Page.resetNavigationHistory", "{}")
+
+    try:
+        _in_window(form, forget)
+    except Exception:
+        _log.warning("the start screen stays in the page's history", exc_info=True)
+
+
 def next_zoom(zoom: float, step: int) -> float:
     """One of a browser's steps further in (1) or out (-1), or back to normal (0)."""
     if step == 0:

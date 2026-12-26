@@ -120,6 +120,7 @@ def look_at_the_page(page: Page, seen: dict) -> None:
         until(lambda: where in menus, 5)
     desktop_windows.menu_leaves_out = leaves_out
 
+    seen["pages in the history"] = page.js("history.length")
     page.click("#input", "back", 8)
     time.sleep(1.5)
     seen["address after the mouse's back button"] = page.js("location.href")
@@ -277,6 +278,7 @@ def test_a_right_click_offers_what_webview2_really_calls_by_these_names(seen):
 
 
 def test_there_is_no_way_back_to_the_start_screen(seen):
+    assert seen["pages in the history"] == 1
     assert seen["address after the mouse's back button"].startswith("http://127.0.0.1:")
 
 
