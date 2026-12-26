@@ -1135,6 +1135,7 @@ def test_a_model_that_is_here_again_is_no_longer_said_to_be_missing(gateway, eng
     engine.shown = []
     here.clear()
     gateway.load_model("qwen3:8b")
+    until(lambda: missing() == {"qwen3:8b"})  # or the next load calls this one off
     gateway.load_model(BIG)
     until(lambda: missing() == {"qwen3:8b", BIG})
     time.sleep(0.4)
