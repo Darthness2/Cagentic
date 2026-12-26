@@ -453,6 +453,7 @@ def _box(expr: str):
         f"(()=>{{ {expr} }})()",
         "fromComposer",
         "queueMessage",
+        "newReplyId",
         "enqueue",
         "commandIn",
         "unqueue",

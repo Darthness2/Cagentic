@@ -336,7 +336,8 @@ def test_each_chat_keeps_its_own_draft() -> None:
     assert "switchDraft(cur);" in _function("setCurrent")
     assert "_keepDrafts(all)" in _function("saveDraft")
     assert "localStorage.setItem(DRAFTS_KEY" in _function("_keepDrafts")
-    assert "window.addEventListener('pagehide',()=>{ saveDraft();" in _JS
+    leaving = _JS[_JS.index("window.addEventListener('pagehide'") :]
+    assert "saveDraft();" in leaving[: leaving.index("});")]
 
 
 def test_enter_during_a_reply_queues_the_message() -> None:
@@ -344,7 +345,7 @@ def test_enter_during_a_reply_queues_the_message() -> None:
     assert "if(state.busy){" in submit and "queueMessage()" in submit
     finish = _function("finishTurn")
     # Sent only after a reply that completed; handed back after a stop or a failure.
-    assert "unqueue(!announce)" in finish
+    assert "if(!announce) unqueue(true);" in finish and "setTimeout(sendWaiting,0)" in finish
     assert 'id="queueBox"' in _HTML and 'id="queueList"' in _HTML
 
 
