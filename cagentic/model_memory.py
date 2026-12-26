@@ -301,11 +301,11 @@ class ModelMemory:
         then pushed out the model between two steps of its reply: with tools, two loads of a big
         one for nothing (Dec 2026).
         """
+        with self._lock:  # before the look: one that is in by then is in the list
+            coming = {k: o for k, o in self._ops.items() if o["state"] == "loading" and k != key}
         inside = self._listed(self._ollama.look(PATIENCE))
         if key in inside:
             return ""  # there is nothing to make room for
-        with self._lock:
-            coming = {k: o for k, o in self._ops.items() if o["state"] == "loading" and k != key}
         loads = [o for o in coming.values() if self._answering(o["model"])]
         if any(o["turn"] < op["turn"] for o in loads) or loads and not self._answering(op["model"]):
             return "" if self._fits_beside(op, inside) else "load"

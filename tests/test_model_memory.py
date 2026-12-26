@@ -172,6 +172,32 @@ def test_a_load_goes_after_one_that_a_message_waits_for(monkeypatch) -> None:
     _until(lambda: _states(memory).get("second") == "loaded")
 
 
+def test_a_load_that_looked_as_the_first_one_ended_still_waits(monkeypatch) -> None:
+    # Neither in the list that Ollama had just given nor among the loads any more: the second load
+    # went ahead, and the first model was pushed out before it had answered. With the real one in
+    # the first try (Dec 2026).
+    fake, _busy, memory = _beside_a_reply(monkeypatch, vram=8)
+    fake.inside.clear()
+    fake.gate.clear()
+    memory.load("first")
+    _until(lambda: fake.asked == ["first"])
+    look, waited = memory._ollama.look, []
+
+    def late(*a, **kw):
+        answer = look(*a, **kw)
+        if threading.current_thread().name == "cagentic-model-load" and not kw and not waited:
+            waited.append(True)
+            fake.gate.set()
+            _until(lambda: memory.turn_of("first") is None)
+        return answer
+
+    monkeypatch.setattr(memory._ollama, "look", late)
+    memory.load("second")
+    _until(lambda: _why(memory, "second") == "reply")
+    assert waited and fake.asked == ["first"]
+    memory.unload("second")
+
+
 def test_two_loads_that_messages_wait_for_do_not_wait_for_each_other(monkeypatch) -> None:
     fake, busy, memory = _beside_a_reply(monkeypatch, vram=8)
     fake.inside.clear()
