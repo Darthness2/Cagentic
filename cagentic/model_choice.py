@@ -269,7 +269,7 @@ def cloud(cfg: dict) -> tuple[list[Model], list[Unusable]]:
             except RuntimeError:  # no key
                 continue
             label = service_name(cfg, provider)
-            models += [Model(spec, parse_model(spec)[1], group=label) for spec in listed]
+            models += [Model(spec, display_name(spec, listed), group=label) for spec in listed]
             known = cloud_status(cfg, provider)
             if known.problem and known.status != "refused":
                 # Without internet, or with an address where something else answers.
@@ -304,7 +304,7 @@ def show(models: list[Model], current: str = "", cfg: dict | None = None) -> lis
     label = service_name(cfg or {}, provider) if provider in CLOUD else ""
     if label and not any(same(m.spec, current) for m in models):
         # A provider's newest models aren't always in its list, and this one is being used.
-        ours = Model(current, parse_model(current)[1], group=label)
+        ours = Model(current, display_name(current), group=label)
         others = [m.group for m in models]
         models = list(models)
         models.insert(others.index(label) if label in others else len(models), ours)
@@ -515,7 +515,7 @@ def _cloud_model(provider: str, name: str, cfg: dict, *, look: bool = True) -> M
         client = build_client(cfg, provider)
     except RuntimeError:
         raise Unusable(
-            f"{name} runs at {label}, and there is no {label} key yet.",
+            f"{display_name(f'{provider}:{name}')} runs at {label}, and there is no {label} key yet.",
             in_chat=f"add one with /login {provider}",
             outside=f"add one with: cagentic --login {provider}",
         ) from None
@@ -525,7 +525,7 @@ def _cloud_model(provider: str, name: str, cfg: dict, *, look: bool = True) -> M
             listed = {known.casefold(): known for known in client.list_models()}
         # A provider's newest models aren't always in its list, so an unknown name stays as typed.
         spec = listed.get(spec.casefold(), spec)
-    return Model(spec, parse_model(spec)[1], group=label)
+    return Model(spec, display_name(spec), group=label)
 
 
 # ------------------------------------------------------------------------ choosing ----

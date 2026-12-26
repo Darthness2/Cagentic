@@ -185,7 +185,7 @@ def test_the_terminal_lists_both_local_engines_and_the_cloud(ollama, monkeypatch
     said, _ = chat("/models", cfg={"providers": {"anthropic": {"api_key": "sk-ant"}}})
     listed = said[said.index("On this computer") :]
     assert listed.index("Qwen4 35B A3B") < listed.index("Qwen3 8B") < listed.index("Qwen3 0.6B")
-    assert "claude" in listed[listed.index("Anthropic") :]
+    assert "Claude Opus 5.6" in listed[listed.index("Anthropic") :]
 
 
 def test_a_model_reads_as_it_does_in_the_app(ollama) -> None:
@@ -368,7 +368,7 @@ def test_a_cloud_model_in_use_is_listed_even_when_its_provider_does_not(chat, ol
     ollama.models = [tag("qwen3:8b")]
     cfg = {"providers": {"openai": {"api_key": "sk"}}}
     said, _ = chat("/models", model="openai:gpt-6-preview", cfg=cfg)
-    assert "OpenAI ● 2 gpt-6-preview current 3 gpt-5.6" in said
+    assert "OpenAI ● 2 GPT-6 preview current 3 GPT-5.6" in said  # as its header and the app
     assert "installed" not in said
 
 
@@ -389,16 +389,16 @@ def test_what_stands_in_openais_place_has_its_own_name(chat, ollama, monkeypatch
     config.set_value(cfg, "providers.openai.base_url", "http://localhost:1234/v1")
     lines = ("/login openai", "/models", "/model openai:gemma-4", "/models", "/logout openai")
     said, _ = chat(*lines, cfg=cfg)
-    assert "localhost:1234 2 gemma-4" in said and "● 2 gemma-4" in said
+    assert "localhost:1234 2 Gemma 4" in said and "● 2 Gemma 4" in said
     assert "localhost:1234 key saved" in said and "localhost:1234 key removed" in said
     assert "OpenAI" not in said
 
     # Its newest model isn't in its list, and a key it refuses.
     said, _ = chat("/models", model="openai:gemma-5", cfg=cfg, client=OpenAIClient("any"))
-    assert "localhost:1234 ● 2 gemma-5 current" in said
+    assert "localhost:1234 ● 2 Gemma 5 current" in said
     config.set_value(cfg, "providers.openai.base_url", "https://router.example/v1")
     said, _ = chat("/model openai:gemma-4", cfg=cfg)
-    assert "gemma-4 runs at router.example, and there is no router.example key yet" in said
+    assert "Gemma 4 runs at router.example, and there is no router.example key yet" in said
     config.set_value(cfg, "providers.openai.api_key", "sk-old")
     ollama.cloud["openai"] = []
     said, _ = chat("/models", cfg=cfg)
@@ -1422,7 +1422,7 @@ def test_what_the_app_changes_counts_in_an_open_terminal(ollama, chat, monkeypat
         "/help",
         cfg=config.load(),
     )
-    assert "there is no OpenAI key yet" not in said and "switched to gpt-5.6" in said
+    assert "there is no OpenAI key yet" not in said and "switched to GPT-5.6" in said
     assert "Ollama's address is http://10.0.0.7:11434 now" in said
     assert (agent.client.host, agent.client.num_ctx) == ("http://10.0.0.7:11434", 8192)
     assert agent.client.num_predict == 500  # and what was changed here stays
