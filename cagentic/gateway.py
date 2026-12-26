@@ -3333,9 +3333,10 @@ class Gateway:
                 self._save_current(chat)
         else:
             data = sessions.load(chat_id)
-            if data:
-                data["title"] = title or "New chat"
-                sessions.save(data, touch=False)
+            if data is None:
+                return {"error": _CHAT_GONE}
+            data["title"] = title or "New chat"
+            sessions.save(data, touch=False)
         return {"chats": self.list_chats()}
 
     # -- projects ------------------------------------------------------------
@@ -3373,6 +3374,8 @@ class Gateway:
         return {"project": proj, "projects": self.list_projects()}
 
     def add_chat_to_project(self, project_id: str, chat_id: str) -> dict:
+        if self._known(chat_id) is None and sessions.load(chat_id) is None:
+            return {"error": _CHAT_GONE}  # "Moved to Garden", it said, and nothing was there
         proj = projects.add_chat(project_id, chat_id)
         if proj is None:
             # Filing into a project that is gone used to stamp the chat with its id anyway,

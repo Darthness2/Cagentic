@@ -663,3 +663,18 @@ def test_no_two_projects_have_the_same_name(tmp_path, monkeypatch):
     assert gw.rename_project(move, "House Move")["project"]["name"] == "House Move"
     assert gw.update_project_config(thesis, "Short.", "", "Thesis")["name_taken"] == ""
     assert sorted(p["name"] for p in gw.list_projects()) == ["House Move", "Thesis"]
+
+
+def test_a_chat_that_is_gone_is_neither_renamed_nor_moved(tmp_path, monkeypatch):
+    """Deleted in another window, and this one said "Moved to Thesis"."""
+    gw = make_gateway(tmp_path, monkeypatch, 19010)
+    thesis = gw.create_project("Thesis")["project"]["id"]
+    chat = {"id": "abc123def456", "title": "Hi", "messages": [{"role": "user", "content": "Hi"}]}
+    sessions.save(chat)
+    assert "error" not in gw.rename_chat(chat["id"], "A name")
+    assert "error" not in gw.add_chat_to_project(thesis, chat["id"])
+    gw.delete_chat(chat["id"])
+    gone = {"error": gateway_module._CHAT_GONE}
+    assert gw.rename_chat(chat["id"], "Another") == gone
+    assert gw.add_chat_to_project(thesis, chat["id"]) == gone
+    assert [p["chats"] for p in gw.list_projects()] == [[]]

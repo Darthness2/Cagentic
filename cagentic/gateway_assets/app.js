@@ -2048,13 +2048,15 @@ async function streamEdit(idx,text,edit){
     if(target&&!target._id) adoptIds(requireCurrent(await api(forChat('/api/bootstrap',shown))));
     const chosen=await choiceTaken(), response=chosen&&await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:(target&&target._id)||'',index:idx,message:text,reply:mine.id,...shown}),signal:ctrl.signal});
     mine.sending=false;
-    const taken=chosen&&response.ok&&response.body, why=taken||!chosen?'':String((await response.json().catch(()=>({}))).error||'')||'This message can\u2019t be sent again.';
+    const taken=chosen&&response.ok&&response.body, no=taken||!chosen?{}:await response.json().catch(()=>({}));
+    const why=taken||!chosen?'':String(no.error||'')||'This message can\u2019t be sent again.';
     if(live!==mine){   // stopped, or the chat was left, while it was on its way
       if(taken) ctrl.abort(); else if(edit) await notSent(shown,text,{},why);
       return;
     }
     if(!taken){   // refused, so the chat is as it was, or as another window has left it (409)
       clearThinking(); finishTurn(false,false);
+      if(no.code==='gone'&&await startOver(edit?text:'')) return;
       if(chosen&&response.status===409) await reconcileCurrent(why); else if(chosen&&response.status!==403) addNote(why,true);
       return false;
     }
@@ -4788,9 +4790,24 @@ async function catchUp(){
   const last=list=>[...list].pop(), row=last(getThread().querySelectorAll('.msg-row.user')), asked=last(b.current.messages.filter(m=>m.role==='user'));
   const changed=b.current.id===state.currentId&&(b.current.reply||!row!==!asked||row&&row._id&&row._id!==asked.id);
   if(same&&!changed&&day===_listDay) return;   // drawing it again could swallow the click that brought them back
+  const listed=chats=>chats.some(c=>c.id===state.currentId);
+  if(b.current.id!==state.currentId&&listed(state.chats)&&!listed(b.chats)) return startOver();
   state.chats=b.chats; state.projects=b.projects||[];
   if(changed) setCurrent(b.current);
   setConversationTitle(currentTitle()); renderSessions();
+}
+// The chat in this window was deleted in another one, or by the terminal. Its messages stood here all
+// the same, and every Enter said once more that it is gone. *text* was on its way into it.
+async function startOver(text='',presentation={}){
+  if(state.busy) finishTurn(false,false);
+  const typed={displayText:input.value,attachments:_attachments};
+  input.value=''; _attachments=[];
+  const began=await newChat();
+  restoreComposerDraft('',typed);
+  if(!began) return false;
+  if(text) restoreComposerDraft(text,presentation);
+  addNote('The chat that was open here was deleted in another window. This is a new one'+(somethingToSend()?', with what you wrote in the box.':'.'));
+  return true;
 }
 window.addEventListener('focus',()=>setTimeout(catchUp,300));
 // With two windows, what is chosen in this one (a model, a folder) is for the chat it shows.
@@ -5907,6 +5924,7 @@ async function send(text,presentation={}){
     // for it like one that is sent while a reply is being written.
     if(no.code==='busy'&&await reconcileCurrent()&&state.busy){ _queue.unshift({id:mine.id,message:text,presentation}); saveDraft(); renderQueue(); syncHint(); return; }
     if(no.code==='sent'&&await reconcileCurrent()) return;   // by another window, where it waited too
+    if(no.code==='gone'&&await startOver(text,presentation)) return;
     restoreComposerDraft(text,presentation);
     if(chosen&&(!res||res.status!==403)) addNote('Couldn’t send your message. '+why+' It is back in the box.',true);
     if(state.busy) finishTurn(false);
