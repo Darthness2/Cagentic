@@ -237,8 +237,17 @@ def test_a_notice_stays_for_the_pointer_and_goes_with_a_click(pg):
     sync_api.expect(notice).to_have_class("mb-toast app-toast err")
     # The button in it does its work, and what that has to say isn't put away with it.
     pg.evaluate("toast('Chat deleted.',false,{label:'Undo',run:()=>toast('It is back.')})")
+    pg.fill("#input", "Hello")
     notice.locator("button").click()
     sync_api.expect(pg.locator("#appToast.show")).to_have_text("It is back.")
+    # The keyboard stays in the message box: Enter pressed the button again and sent nothing.
+    assert pg.evaluate("document.activeElement.id") == "input"
+    # Pressed from the keyboard, the button that is gone doesn't keep it either.
+    pg.evaluate("toast('Chat deleted.',false,{label:'Undo',run:()=>toast('It is back.')})")
+    notice.locator("button").focus()
+    pg.keyboard.press("Enter")
+    sync_api.expect(pg.locator("#appToast.show")).to_have_text("It is back.")
+    assert pg.evaluate("document.activeElement.id") == "input"
 
 
 def test_the_title_and_the_model_share_the_header_at_every_width(pg):

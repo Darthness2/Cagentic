@@ -2600,19 +2600,21 @@ function toast(text,isErr,action){
   t.setAttribute('role',isErr?'alert':'status');
   t.textContent=text||''; t.classList.toggle('err',!!isErr);
   t.classList.toggle('has-action',!!action);
-  const away=()=>{ clearTimeout(t._h); t.classList.remove('show'); };
+  const away=()=>{ clearTimeout(t._h); t.classList.remove('show'); t.inert=true; };
   if(action){
     const b=document.createElement('button'); b.type='button'; b.className='toast-act'; b.textContent=action.label;
     // Not on to the notice behind it: what the button does may have put up the next one.
-    b.onclick=e=>{ e.stopPropagation(); away(); action.run(); };
+    b.onclick=e=>{ e.stopPropagation(); away(); if(document.activeElement===b){ b.blur(); takeBackCursor(); } action.run(); };
     t.appendChild(b);
   }
+  // The cursor stays in the message box. On a button that is gone, Enter pressed that and sent nothing.
+  t.onmousedown=e=>e.preventDefault();
   t.onclick=away; t.onmouseenter=()=>clearTimeout(t._h); t.onmouseleave=()=>{ clearTimeout(t._h); t._h=setTimeout(away,1500); };
   // Over what it is about: the open dialog, or else the chat. The window's middle is neither.
   const over=(document.querySelector('.modal:not(.hidden) .modal-card')||$('#mainContent')).getBoundingClientRect();
   t.style.left=over.left+over.width/2+'px';
   const time=toastTime(t,isErr?8000:action?6400:3200);
-  t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
+  t.classList.remove('show'); void t.offsetWidth; t.classList.add('show'); t.inert=false;
   clearTimeout(t._h); t._h=setTimeout(away,time);
 }
 // Three seconds are enough for "Deleted Gemma 3 4B." and not for why a model couldn't be loaded.
@@ -7727,12 +7729,12 @@ $('#mbSearch').addEventListener('input',e=>{
   if(pasted) mbSearchNow('paste');
   else mb.searchTimer=setTimeout(mbSearchNow, mb.tab==='hf'?350:80);
 });
-$('#mbSearch').addEventListener('keydown',e=>{
-  if(e.key==='Escape') e.preventDefault(); // the browser would empty the box on the way out
 // As in the menu: wherever one clicked last, what is typed looks for a model.
 $('#modelsModal').addEventListener('keydown',e=>{
   if(mb.tab!=='recommended'&&!inUse(e.target,FIELDS)&&typesText(e)) $('#mbSearch').focus();
 });
+$('#mbSearch').addEventListener('keydown',e=>{
+  if(e.key==='Escape') e.preventDefault(); // the browser would empty the box on the way out
   if(e.key==='Enter'&&!e.isComposing&&(mb.tab==='hf'||mb.tab==='library')){ e.preventDefault(); mbSearchNow('enter'); return; }
   if(e.key==='ArrowDown'){ const first=$('#mbList .mb-row, #mbList button'); if(first){ e.preventDefault(); first.focus(); } }
 });
