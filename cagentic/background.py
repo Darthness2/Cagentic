@@ -371,6 +371,9 @@ class BackgroundExecutor:
 
         def started(running: processes.Command) -> None:
             job.command = running
+            # When Cagentic is killed, a server runs on and keeps its port. The next start ends it.
+            pid = running.proc.pid
+            _write_down(job, process=[pid, processes.born(pid)])
 
         try:
             run_cmd, use_shell = _shell_run_invocation(command)
@@ -484,6 +487,7 @@ def catch_up() -> None:
         for record in storage.list_values(_NS):
             if not isinstance(record, dict) or _lives(str(record.get("sign") or "")):
                 continue  # it belongs to a terminal or an app that is open
+            processes.end_left_behind(*record.get("process") or (0, ""))
             _forget(record["id"])
             chat = sessions.load(str(record["chat"]))
             if chat is None:

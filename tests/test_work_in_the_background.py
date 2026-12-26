@@ -7,6 +7,7 @@ the page showed of it was "background d39f00d3b done - injected".
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import threading
 import time
@@ -16,7 +17,15 @@ from typing import Callable, Iterator
 import pytest
 from test_before_the_first_word import FakeOllama, Turn, _until
 
-from cagentic import background, cli, proactive, sessions, terminal_background, terminal_models
+from cagentic import (
+    background,
+    cli,
+    proactive,
+    processes,
+    sessions,
+    terminal_background,
+    terminal_models,
+)
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent, _RenderState, render_event, show_ended
 from cagentic.background import BackgroundExecutor, message
@@ -558,6 +567,48 @@ def test_a_command_is_no_reason_to_stay_awake(gw) -> None:
         "A command is still running: sleep 9. If you quit now, it stops."
     )
     assert gw.is_busy() and not gw.works_alone()
+
+
+def test_the_next_start_ends_a_server_that_was_left_behind(tmp_path, monkeypatch) -> None:
+    """After a crash it ran on and kept its port, while its chat said that it had ended."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    chat = sessions.make("a model") | {"messages": [{"role": "user", "content": "Start it"}]}
+    sessions.save(chat)
+    server = (
+        "import time\nwhile True: open('beat', 'w').write(str(time.time_ns())); time.sleep(.05)"
+    )
+    (tmp_path / "server.py").write_text(server)
+    app = f"""
+import os, sys, time
+from pathlib import Path
+from cagentic.background import BackgroundExecutor
+work, here = BackgroundExecutor(), Path({str(tmp_path)!r})
+work.submit_bash(f'"{{sys.executable}}" server.py', here, sandbox=False, chat={chat["id"]!r})
+while not (here / "beat").exists(): time.sleep(0.05)
+time.sleep(0.5)
+os._exit(9)  # as when it is killed: nothing of it gets to tidy up
+"""
+    subprocess.run([sys.executable, "-c", app], timeout=60, check=False)
+    beat = tmp_path / "beat"
+    assert beats(beat), "or there is nothing to end"
+    background.catch_up()
+    assert not beats(beat)
+    ended = sessions.load(chat["id"])["messages"][-1]["content"]
+    assert ended.endswith("was still at work when Cagentic was closed, and ended with it.")
+
+
+def test_a_program_that_only_has_the_number_of_an_old_one_is_left_alone(tmp_path) -> None:
+    other = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], **processes.own_group()
+    )
+    try:
+        assert processes.born(other.pid) == processes.born(other.pid) != ""
+        processes.end_left_behind(other.pid, "Mon Jan 1 00:00:00 2024")
+        processes.end_left_behind(other.pid, "")
+        assert other.poll() is None
+    finally:
+        processes.kill_tree(other)
+    assert processes.born(other.pid) == ""
 
 
 @pytest.mark.parametrize("quit_first", [True, False], ids=["quit", "power cut"])
