@@ -900,11 +900,13 @@ def _ending(
     others: tuple[str, ...] = (),
     longer: bool = True,
     at_home: bool = False,
+    before: str = "",
 ):
     """What the page shows for a reply that ended like this: the sentence, then its buttons.
 
     *fixed*: it has looked since, and what was missing is there. *others* are in memory too.
-    *longer*: this model can read more at once than it does now. *at_home*: LM Studio runs it."""
+    *longer*: this model can read more at once than it does now. *at_home*: LM Studio runs it.
+    *before*: the model it was that ended so, when another has been chosen since."""
     if isinstance(error, Exception):
         error = {"how": "failed", "text": str(error), "code": getattr(error, "code", "other")}
     setup = (
@@ -913,7 +915,8 @@ def _ending(
         f"mem={{available:true,rows:new Map(),also:new Map()}}, _ctxUsage={{adjustable:{json.dumps(longer)}}};"
         f"{json.dumps(others)}.forEach(name=>mem.rows.set(name,{{name,state:'loaded'}}));"
         "function modelState(){ return {kind:'idle'}; } function getOllama(){}"
-        f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)}}};"
+        f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)},"
+        f"spec:{json.dumps(before or model)}}};"
     )
     return page(
         f"(e=>{{ const ways=waysOut(e,note); return [endingText(e.text,ways),...ways.map(w=>w[0])]; }})({json.dumps(error)})",
@@ -1038,6 +1041,14 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
         "Try another model",
     ]
     assert _ending(engine.STOPPED) == ["This reply was stopped.", "Try again"]
+    # Another model was chosen since, also by way of the Models window. The old reason and its
+    # buttons were all there was, and the question had to be typed again.
+    for failure in (at_most, full, gone, away):
+        assert _ending(failure, model="qwen3:0.6b", before="gemma3:12b")[1:] == [
+            "Try again with Qwen3 0.6B",
+            "Try another model",
+        ]
+    assert _ending(lost, model="qwen3:0.6b", before="gemma3:12b")[1:] == ["Continue", "Try again"]
 
 
 @needs_node

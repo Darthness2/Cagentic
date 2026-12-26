@@ -2620,6 +2620,7 @@ function addEnding(e){
   if(live.row&&!live.body) closeLastLine(live.row);
   const failed=e.how==='failed', n=document.createElement('div');
   n.className='note-row ending'+(failed?' err':''); n.setAttribute('role',failed?'alert':'status'); n.ending=e;
+  if(!_drawing) n.spec=wait.spec; // whose failure it is. A saved chat doesn't say.
   n.innerHTML=(failed?'<svg class="ico" aria-hidden="true"><use href="#i-warning"/></svg>':'')+'<div class="note-text"></div><div class="note-acts"></div>';
   getThread().appendChild(n);
   // One sentence with nothing to press ends the words above it. It stood under their Copy and Regenerate.
@@ -2665,6 +2666,9 @@ function waysOut({how,code,text},note){
   if(how==='stopped') return note.parentElement?.matches('.assistant-content')||note.previousElementSibling?.matches('.msg-row.assistant:not(.tool-only)')?[]:[again];
   if(says('raise the limit in')) return [go,tune('Raise the limit','max_steps')];
   if(says('Say "continue"')) return how==='failed'?[go,again]:[go];
+  // Another one was chosen since, in whatever way, and what stopped the model before says nothing
+  // about it. The question stood there without an answer and without a button that asks it.
+  if(note.spec&&spec&&memKey(note.spec)!==memKey(spec)) return [['Try again with '+modelTitle(spec),()=>regenerate(note)],other];
   if(code==='not_running'&&/^Ollama isn/.test(text)) return note.looked&&mem.available?[again,other]
     :/isn.t installed/.test(text)?[['Get Ollama',getOllama],again,other]
     :note.looked&&mem.problem?[again,other] // a service, say: nothing to start from here
