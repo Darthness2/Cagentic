@@ -36,7 +36,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from . import hardware, magnitude, model_hub, ollama_support, pull_progress, pull_records
-from .magnitude_client import PREFIX, MagnitudeClient
+from .magnitude_client import PREFIX, MagnitudeClient, explain
 from .model_memory import ERROR_TTL, blank_row, seconds_left, turns
 from .ollama_client import OllamaClient, OllamaError, OllamaUnreachableError, model_key
 
@@ -507,6 +507,9 @@ class Memory:
 
     # A list asked for just before the load began still says "installed", or why the last one failed.
     SETTLE = 3.0
+    # What isn't listed by then, or only as a model to download, has lost its files. Not sooner,
+    # because the first lists after Magnitude's start are short.
+    LOST = 10.0
     GONE_WITHIN = 20.0  # seconds a model may take to leave the memory
 
     def __init__(
@@ -582,10 +585,8 @@ class Memory:
         except OllamaError as exc:
             error, code = str(exc), exc.code
             if op.get("asked") and code == "not_running":
-                error, code = (
-                    _CLOSED,
-                    "crashed",
-                )  # as `rows` says it of one that goes a moment later
+                # As `rows` says it of one that goes a moment later.
+                error, code = _CLOSED, "crashed"
         except Exception:
             _log.exception("loading a model failed")
             error = "Something went wrong. Try again."
@@ -699,7 +700,7 @@ class Memory:
         """Every model in memory or on its way in or out. Never raises, and waits no longer than
         *patience* seconds: what Magnitude said last stands in for an answer that takes longer."""
         answer = magnitude.engine.look(patience)
-        listed = answer.value or []
+        listed, states = answer.value or [], _states(answer)
         # Outside the lock, because it looks through the chats.
         writing = any(
             m["state"] in ("loaded", "unloading") and self._answering(PREFIX + m["id"])
@@ -721,6 +722,7 @@ class Memory:
                     op.get("state") == "watched"
                     and now - op["since"] > self.SETTLE
                     and not answer.late  # or this is what it said before the load
+                    and m["state"] != "available"
                 ):
                     if m["error"]:
                         op.update(state="error", error=m["error"], code=m["code"], since=now)
@@ -728,8 +730,15 @@ class Memory:
                     else:
                         del self._ops[model]
             for model, op in list(self._ops.items()):
-                if gone and op["state"] == "watched" and now - op["since"] > self.SETTLE:
+                watched_for = now - op["since"] if op["state"] == "watched" else 0
+                if gone and watched_for > self.SETTLE:
                     op.update(state="error", error=_CLOSED, code="crashed", since=now)
+                elif watched_for > self.LOST and listed and not answer.late:
+                    # It takes the order to load a model whose files were deleted by hand, too, and
+                    # that was "Loading" for ever.
+                    if states.get(model, "available") == "available":
+                        lost, code = explain({"code": "model_not_installed"})
+                        op.update(state="error", error=lost, code=code, since=now)
                 state, inside = op["state"], model in rows
                 if state in ("error", "kept") and now - op["since"] > ERROR_TTL:
                     del self._ops[model]

@@ -1034,6 +1034,22 @@ def test_a_load_keeps_its_row_until_magnitude_has_been_asked_again(gateway, engi
     assert _big_row(gateway) is None
 
 
+@pytest.mark.parametrize("listed", ["as one to download", "not at all"])
+def test_a_load_of_a_model_whose_files_are_gone_ends(gateway, engine, monkeypatch, listed):
+    # Deleted by hand. 0.3.51 takes the order to load all the same, and then lists the model as one
+    # that could be downloaded, or no more: "Loading" stood there for ever, over a waiting message.
+    monkeypatch.setattr(local_models.Memory, "SETTLE", 0.05)
+    monkeypatch.setattr(local_models.Memory, "LOST", 0.3)
+    engine.shown = [row()]
+    gateway.load_model(BIG)
+    until(lambda: gateway.big_memory._ops[BIG_ID]["state"] == "watched")
+    other = row("hf:unsloth/Other-GGUF/Other-Q4_K_M.gguf")
+    engine.shown = [other, row(state="available")] if listed == "as one to download" else [other]
+    failed = until(lambda: _big_row(gateway)["state"] == "error" and _big_row(gateway))
+    assert failed["error"].startswith("This model isn't installed. Download it")
+    assert failed["code"] == "not_installed"
+
+
 @pytest.mark.parametrize("code", ["no_service_running", "service_unavailable"])
 def test_a_magnitude_that_goes_as_it_is_told_to_load_says_the_same(
     gateway, engine, monkeypatch, code
