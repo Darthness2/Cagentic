@@ -627,6 +627,7 @@ def t_powershell(args: dict, ctx: ToolContext) -> str:
     from .tools import (
         command_result,
         ended_result,
+        left_open,
         not_started,
         seconds_argument,
         shell_sandbox_settings,
@@ -657,12 +658,17 @@ def t_powershell(args: dict, ctx: ToolContext) -> str:
             enabled=enabled,
             config=cfg,
             stop=stop_requested(ctx),
+            leave_windows=True,
         )
     except (subprocess.TimeoutExpired, processes.Stopped) as exc:
         return ended_result(exc)
     except OSError as exc:
         return not_started(exc, cmd, Path(ctx.root), "appcontainer" if enabled else "none")
-    return command_result(proc.returncode, [("stdout", proc.stdout), ("stderr", proc.stderr)])
+    return command_result(
+        proc.returncode,
+        [("stdout", proc.stdout), ("stderr", proc.stderr)],
+        notes=left_open(proc),
+    )
 
 
 # ============================================================================

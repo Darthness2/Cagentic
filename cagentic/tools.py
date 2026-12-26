@@ -3576,6 +3576,7 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
             config=config,
             stop=stop_requested(ctx),
             variables=variables,
+            leave_windows=True,
         )
     except (subprocess.TimeoutExpired, processes.Stopped) as exc:
         return ended_result(exc)
@@ -3588,8 +3589,19 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         code,
         [("stdout", proc.stdout), ("stderr", proc.stderr)],
         network=network,
-        notes=[*said, *_confinement_note(ctx)],
+        notes=[*said, *left_open(proc), *_confinement_note(ctx)],
     )
+
+
+def left_open(done: subprocess.CompletedProcess) -> list[str]:
+    """What to say when a command wasn't waited for, because it opened a window."""
+    window = getattr(done, "window", "")
+    if not window:
+        return []
+    return [
+        f"NOTE: {window} has a window open. It stays open until the user closes it, so it wasn't "
+        "waited for. Whatever follows it in the command runs after that."
+    ]
 
 
 def not_started(exc: OSError, cmd: str, folder: Path, sandbox: str = "none") -> str:

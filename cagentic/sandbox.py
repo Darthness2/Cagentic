@@ -267,6 +267,7 @@ def run(
     stop: "Callable[[], bool] | None" = None,
     started: "Callable[[processes.Command], None] | None" = None,
     variables: "dict[str, str] | None" = None,
+    leave_windows: bool = False,
 ) -> "tuple[subprocess.CompletedProcess, str]":
     """Run a command confined per config: (completed process, confinement note).
 
@@ -275,7 +276,8 @@ def run(
     Windows with the AppContainer on, a failure to start the container raises
     OSError rather than running the command unconfined. `started` is handed the
     running command, for a caller that wants to watch or end it. `variables` go
-    into its environment with the usual ones.
+    into its environment with the usual ones. `leave_windows` is explained at
+    processes.Command.wait.
     """
     args, shell, note = wrap(
         run_cmd, use_shell, workspace=cwd, network=network, enabled=enabled, config=config
@@ -291,4 +293,4 @@ def run(
     command = processes.Command(args, cwd=cwd, shell=shell, env=env)
     if started is not None:
         started(command)
-    return command.wait(timeout, stop), note
+    return command.wait(timeout, stop, leave_windows=leave_windows), note

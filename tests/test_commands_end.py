@@ -453,6 +453,76 @@ def test_stop_ends_what_git_bash_has_started(tmp_path: Path) -> None:
     assert running._family.running() == []
 
 
+_CONSOLE = set("cmd.exe bash.exe py.exe python.exe node.exe powershell.exe".split())
+
+
+@pytest.mark.parametrize(
+    ("running", "left"),  # "+" shows a window
+    [
+        ("cmd.exe cmd.exe Notepad.exe+", "notepad.exe"),
+        ("bash.exe python.exe python.exe+", "python.exe"),  # a game, in a virtual environment
+        ("cmd.exe py.exe python.exe+", "python.exe"),
+        ("powershell.exe python.exe+", "python.exe"),
+        ("powershell.exe notepad.exe+", ""),  # it never waits for these: it is still busy itself
+        ("cmd.exe setup.exe", ""),  # one that installs silently
+        ("cmd.exe node.exe chrome.exe+ chrome.exe", ""),  # tests in a browser
+        ("cmd.exe", ""),
+    ],
+)
+def test_which_command_only_waits_for_its_window(monkeypatch, running: str, left: str) -> None:
+    programs = dict(enumerate(running.split()))
+    family = processes._Family.__new__(processes._Family)
+    family._pids = lambda: list(programs)
+    family._program = lambda pid: (
+        "C:\\apps\\" + programs[pid].strip("+"),
+        programs[pid].strip("+") in _CONSOLE,
+    )
+    shown = {pid for pid, name in programs.items() if name.endswith("+")}
+    monkeypatch.setattr(processes, "_with_a_window", lambda: shown)
+    assert family.window() == left
+
+
+_GAME = """\
+import ctypes, os
+print("ready", flush=True)
+with open("pid", "w") as file:
+    file.write(str(os.getpid()))
+ctypes.windll.user32.MessageBoxW(0, "Play", "A game", 0)
+"""
+
+
+@WINDOWS
+@pytest.mark.parametrize("shell", ["cmd", "Git Bash"])
+def test_what_has_a_window_is_left_to_the_person(tmp_path: Path, monkeypatch, shell: str) -> None:
+    """The reply waited two minutes for Notepad to be closed, and then ended it with everything that
+    had been typed into it."""
+    if shell == "cmd":
+        monkeypatch.setattr(tools, "windows_posix_shell", lambda: None)
+    elif not windows_posix_shell():
+        pytest.skip("no Git Bash here")
+    monkeypatch.setattr(processes, "LOOK_FOR_A_WINDOW", 0.5)
+    (tmp_path / "game.py").write_text(_GAME)
+    said, took = _run(_context(tmp_path), _python_in("PYTHON game.py && echo finished"), timeout=60)
+    pid = int((tmp_path / "pid").read_text())
+    try:
+        assert took < 45 and "python.exe has a window open" in said, said
+        assert "ready" in said and "finished" not in said
+        assert processes.born(pid), "it was ended"
+    finally:
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+
+
+@WINDOWS
+def test_a_question_that_a_hook_asks_in_a_window_is_waited_for(tmp_path: Path, monkeypatch) -> None:
+    """Taken for done, it would have been a yes to whatever the hook was there to stop."""
+    monkeypatch.setattr(processes, "LOOK_FOR_A_WINDOW", 0.3)
+    (tmp_path / "game.py").write_text(_GAME)
+    asking = processes.Command([sys.executable, "game.py"], cwd=tmp_path)
+    with pytest.raises(subprocess.TimeoutExpired):
+        asking.wait(4)
+    assert _gone(int((tmp_path / "pid").read_text()))
+
+
 # ---------------------------------------------------------- in the background --
 
 

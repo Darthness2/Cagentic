@@ -40,6 +40,8 @@ KEEP_BYTES = 1_000_000
 
 # How long to wait for output that is still arriving once the command itself is done.
 _GRACE = 2.0
+# Seconds between two looks at whether a command only waits for a window to be closed.
+LOOK_FOR_A_WINDOW = 5.0
 
 NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -288,6 +290,32 @@ def _born_on_windows(pid: int) -> str:
     return f"{times[0].dwHighDateTime}.{times[0].dwLowDateTime}"
 
 
+# Programs that do little but wait for the one they started.
+_ONLY_WAIT = frozenset("cmd.exe bash.exe sh.exe conhost.exe openconsole.exe py.exe".split())
+_POWERSHELL = frozenset({"powershell.exe", "pwsh.exe"})
+
+
+def _with_a_window() -> set[int]:
+    """The programs that show a window on this Windows computer."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32, found = ctypes.WinDLL("user32"), set()  # type: ignore[attr-defined]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+
+    def look(window: int, _: int) -> bool:
+        if user32.IsWindowVisible(window):
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
+            found.add(pid.value)
+        return True
+
+    kind = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)  # type: ignore[attr-defined]
+    user32.EnumWindows(kind(look), 0)
+    return found
+
+
 class _Family:
     """Every program that came out of a command on Windows, also those without a parent.
 
@@ -324,6 +352,33 @@ class _Family:
     def running(self) -> list[int]:
         """The command-line programs among them that haven't ended. The others have a window, like
         the person's browser, which a server opened for its sign-in."""
+        return [pid for pid in self._pids() if self._program(pid)[1]]
+
+    def window(self) -> str:
+        """The program with a window that the command goes on for, if there is nothing else it does.
+
+        cmd.exe and Git Bash wait until the window is closed. "Open it in Notepad" held the chat for
+        two minutes, and then the time-out ended Notepad, with whatever had been typed into it. So
+        did a game written in Python that somebody was playing. An installer that works silently has
+        no window, and a server that opened the browser is a program of its own: both are waited for.
+        """
+        open_now: set[int] | None = None
+        by_kind: dict[bool, set[str]] = {True: set(), False: set()}
+        others = set()
+        for pid in self._pids():
+            path, in_the_console = self._program(pid)
+            open_now = _with_a_window() if open_now is None else open_now
+            name = PureWindowsPath(path).name.lower()
+            if name and pid in open_now:
+                by_kind[in_the_console].add(name)
+            elif in_the_console and name not in _ONLY_WAIT:
+                others.add(name)
+        # PowerShell waits only for the kind that belongs to the console.
+        found = by_kind[True] if others & _POWERSHELL else by_kind[True] | by_kind[False]
+        # In a virtual environment, python.exe only starts the python.exe that has the window.
+        return min(found) if found and others - _POWERSHELL <= found else ""
+
+    def _pids(self) -> list[int]:
         import ctypes
         from ctypes import wintypes
 
@@ -342,15 +397,16 @@ class _Family:
             self._kernel32.QueryInformationJobObject(
                 self._job, 3, ctypes.byref(found), ctypes.sizeof(found), None
             )
-            return [pid for pid in found.ids[: found.listed] if self._has_no_window(pid)]
+            return list(found.ids[: found.listed])
 
-    def _has_no_window(self, pid: int) -> bool:
+    def _program(self, pid: int) -> tuple[str, bool]:
+        """Its file, and whether that is a command-line program."""
         import ctypes
         from ctypes import wintypes
 
         process = self._kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
         if not process:
-            return False
+            return "", False
         path, length = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
         try:
             self._kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(length))
@@ -360,9 +416,9 @@ class _Family:
             with open(path.value, "rb") as program:
                 program.seek(0x3C)  # where an .exe says which kind it is
                 program.seek(int.from_bytes(program.read(4), "little") + 0x5C)
-                return program.read(2) == b"\x03\x00"
+                return path.value, program.read(2) == b"\x03\x00"
         except (OSError, ValueError):
-            return False
+            return path.value, False
 
     def close(self) -> None:
         with self._lock:
@@ -418,6 +474,11 @@ def _end_tree(pid: int, look: Callable[[], Any]) -> None:
             os.killpg(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass  # all gone
+
+
+class Ended(subprocess.CompletedProcess):
+    # The program with a window that the command goes on for, and that nobody waits for any more.
+    window = ""
 
 
 class Command:
@@ -492,19 +553,33 @@ class Command:
             _end_tree(pid, lambda: None)
 
     def wait(
-        self, timeout: float, stop: "Callable[[], bool] | None" = None
-    ) -> subprocess.CompletedProcess:
+        self,
+        timeout: float,
+        stop: "Callable[[], bool] | None" = None,
+        *,
+        leave_windows: bool = False,
+    ) -> "Ended":
         """Until it ends. Raises TimeoutExpired or Stopped, with what it printed, once it
-        and everything it started have been ended."""
+        and everything it started have been ended.
+
+        With `leave_windows`, one that only waits for a window to be closed (on Windows) counts as
+        done, and goes on.
+        """
         deadline = time.monotonic() + timeout
-        ended = ""
+        ended = window = ""
+        look = deadline
+        if leave_windows and sys.platform == "win32":
+            look = time.monotonic() + LOOK_FOR_A_WINDOW
         try:
-            while self.proc.poll() is None and not ended:
+            while self.proc.poll() is None and not (ended or window):
                 left = deadline - time.monotonic()
                 if stop is not None and stop():
                     ended = "stopped"
                 elif left <= 0:
                     ended = "timed out"
+                elif look <= time.monotonic() < deadline:
+                    window = self._family.window()
+                    look = time.monotonic() + LOOK_FOR_A_WINDOW
                 else:
                     try:
                         self.proc.wait(min(left, 0.1))
@@ -526,7 +601,9 @@ class Command:
             raise Stopped(out, err)
         if ended:
             raise subprocess.TimeoutExpired(self.args, timeout, output=out, stderr=err)
-        return subprocess.CompletedProcess(self.args, self.proc.returncode, out, err)
+        done = Ended(self.args, 0 if window else self.proc.returncode, out, err)
+        done.window = window
+        return done
 
 
 def hide_consoles() -> None:
