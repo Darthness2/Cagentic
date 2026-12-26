@@ -21,9 +21,17 @@ import pytest
 from cagentic import processes, tools
 from cagentic.background import BackgroundExecutor
 from cagentic.state import AppState
-from cagentic.tools import ToolContext, _cmd_line, command_result, dispatch, seconds_argument
+from cagentic.tools import (
+    ToolContext,
+    _cmd_line,
+    command_result,
+    dispatch,
+    seconds_argument,
+    windows_posix_shell,
+)
 
-POSIX = pytest.mark.skipif(os.name == "nt", reason="sh syntax")
+POSIX = pytest.mark.skipif(os.name == "nt", reason="one shell for all commands of a chat")
+SH = pytest.mark.skipif(os.name == "nt" and not windows_posix_shell(), reason="needs Git Bash")
 WINDOWS = pytest.mark.skipif(os.name != "nt", reason="cmd.exe")
 
 
@@ -51,7 +59,19 @@ def _run(ctx: ToolContext, command: str, **args) -> tuple[str, float]:
     return result, time.monotonic() - started
 
 
+def _note_down(which: str) -> str:
+    """The sh that writes the number of a program into the file "pid". In Git Bash $$ and $! are
+    numbers of its own, which Windows doesn't know."""
+    return f"cat /proc/{which}/winpid > pid" if os.name == "nt" else f"echo {which} > pid"
+
+
+# Git Bash alone can take a second to start.
+_A_MOMENT = 4 if os.name == "nt" else 1
+
+
 def _gone(pid: int) -> bool:
+    if os.name == "nt":  # where os.kill(pid, 0) presses Ctrl-C
+        return any(not processes.born(pid) or time.sleep(0.05) for _ in range(100))
     for _ in range(100):
         try:
             os.kill(pid, 0)
@@ -70,7 +90,7 @@ def _gone(pid: int) -> bool:
 both_ways = pytest.mark.parametrize("session", ["auto", "off"])
 
 
-@POSIX
+@SH
 @both_ways
 def test_output_without_a_line_end_is_not_waited_for(tmp_path: Path, session: str) -> None:
     """The marker that says "done" was glued to it and never seen."""
@@ -79,17 +99,17 @@ def test_output_without_a_line_end_is_not_waited_for(tmp_path: Path, session: st
     assert took < 5
 
 
-@POSIX
+@SH
 @both_ways
 @pytest.mark.parametrize("ending", ["sleep 30", "exit 3", 'echo "open quote'])
 def test_a_command_runs_once(tmp_path: Path, session: str, ending: str) -> None:
     """One that was slow, or ended the shell, was run again from the top."""
-    result, _took = _run(_context(tmp_path, session), f"echo x >> ran\n{ending}", timeout=1)
+    result, _took = _run(_context(tmp_path, session), f"echo x >> ran\n{ending}", timeout=_A_MOMENT)
     assert (tmp_path / "ran").read_text().count("x") == 1
     assert not result.startswith("PASS")
 
 
-@POSIX
+@SH
 @both_ways
 def test_a_program_installed_after_the_app_was_opened_is_found(
     tmp_path: Path, session: str, monkeypatch
@@ -118,34 +138,32 @@ def test_homebrew_goes_before_apples_own_programs_as_in_a_terminal(monkeypatch) 
     assert looked_in(own) == [*own, "/opt/homebrew/bin"]
 
 
-@POSIX
+@SH
 @both_ways
 def test_what_was_printed_before_the_time_out_is_kept(tmp_path: Path, session: str) -> None:
-    result, _took = _run(
-        _context(tmp_path, session), "echo listening on 3000; sleep 30 & echo $! > pid; wait",
-        timeout=1,
-    )  # fmt: skip
-    assert result.splitlines()[0] == "ERROR: timed out after 1 second"
+    command = f"echo listening on 3000; sleep 30 & {_note_down('$!')}; wait"
+    result, _took = _run(_context(tmp_path, session), command, timeout=_A_MOMENT)
+    assert result.splitlines()[0] == f"ERROR: {processes.timed_out(_A_MOMENT)}"
     assert "listening on 3000" in result and "bash_async" in result
     assert _gone(int((tmp_path / "pid").read_text())), "the child it started is still running"
 
 
-@POSIX
+@SH
 @both_ways
 def test_nobody_can_answer_so_a_question_fails_at_once(tmp_path: Path, session: str) -> None:
-    ask = f"{sys.executable} -c \"input('Proceed? [y/N] ')\""
+    ask = f"'{Path(sys.executable).as_posix()}' -c \"input('Proceed? [y/N] ')\""
     result, took = _run(_context(tmp_path, session), ask, timeout=20)
     assert took < 10
     assert "Proceed?" in result and "nobody can type into a command here" in result
 
 
-@POSIX
+@SH
 @both_ways
 def test_stop_ends_the_command_and_not_only_the_reply(tmp_path: Path, session: str) -> None:
     ctx = _context(tmp_path, session)
-    threading.Timer(0.5, ctx.engine.stop.set).start()
-    result, took = _run(ctx, "echo $$ > pid; echo started; exec sleep 30", timeout=30)
-    assert took < 5
+    threading.Timer(_A_MOMENT / 2, ctx.engine.stop.set).start()
+    result, took = _run(ctx, f"{_note_down('$$')}; echo started; exec sleep 30", timeout=30)
+    assert took < 8
     assert result.startswith("ERROR: stopped by the user") and "started" in result
     assert _gone(int((tmp_path / "pid").read_text()))
 
@@ -169,7 +187,7 @@ def test_one_chats_cd_does_not_move_another_chats_commands(tmp_path: Path) -> No
     assert "/sub" not in _run(ctx, "pwd")[0]
 
 
-@POSIX
+@SH
 def test_a_server_left_in_the_background_does_not_hold_the_call(tmp_path: Path) -> None:
     result, took = _run(_context(tmp_path, "off"), "sleep 8 & echo started", timeout=20)
     assert "started" in result and took < 6
@@ -384,10 +402,10 @@ def _until(ctx: ToolContext, job: str, text: str) -> str:
     raise AssertionError(status)
 
 
-@POSIX
+@SH
 def test_a_running_job_shows_its_output_and_can_really_be_ended(tmp_path: Path) -> None:
     ctx = _context(tmp_path)
-    job = _job(ctx, "echo $$ > pid; echo ready on $((3000 + 1)); sleep 60")
+    job = _job(ctx, f"{_note_down('$$')}; echo ready on $((3000 + 1)); sleep 60")
     assert "status=running" in _until(ctx, job, "ready on 3001")
     ended = dispatch("task_stop", {"id": job}, ctx)
     assert ended.startswith("OK") and "cancelled" in ended
@@ -395,16 +413,16 @@ def test_a_running_job_shows_its_output_and_can_really_be_ended(tmp_path: Path) 
     assert ctx.background.drain_notifications("chat") == []
 
 
-@POSIX
+@SH
 def test_nothing_started_in_the_background_outlives_the_app(tmp_path: Path) -> None:
     ctx = _context(tmp_path)
-    _until(ctx, _job(ctx, "echo $$ > pid; echo ready on $((3000 + 1)); sleep 60"), "on 3001")
+    _until(ctx, _job(ctx, f"{_note_down('$$')}; echo ready on $((3000 + 1)); sleep 60"), "on 3001")
     ctx.background.close()
     assert _gone(int((tmp_path / "pid").read_text()))
     assert [job.status for job in ctx.background.list()] == ["closed"], "still in the list"
 
 
-@POSIX
+@SH
 def test_a_finished_job_is_reported_to_the_chat_that_started_it(tmp_path: Path) -> None:
     ctx = _context(tmp_path)
     ctx.background.wait(_job(ctx, "echo done"), timeout=20)

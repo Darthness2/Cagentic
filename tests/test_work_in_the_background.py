@@ -36,7 +36,7 @@ from cagentic.ollama_client import OllamaClient, OllamaError
 from cagentic.prompt import above_the_prompt
 from cagentic.state import AppState
 from cagentic.steps import reported
-from cagentic.tools import ToolContext, dispatch
+from cagentic.tools import ToolContext, dispatch, windows_posix_shell
 
 
 @pytest.fixture(autouse=True)
@@ -66,6 +66,12 @@ def gw(ollama, tmp_path, monkeypatch) -> Iterator[Gateway]:
     yield gw
     background.end_quietly(lambda _job: True)
     gw.proactive_monitor.enabled = False  # what just ended would ring in the next test's folder
+
+
+# The stand-in for a server is a loop in sh.
+SH = pytest.mark.skipif(
+    sys.platform == "win32" and not windows_posix_shell(), reason="needs Git Bash"
+)
 
 
 def run_a_command(gw: Gateway, ollama: FakeOllama, folder: Path) -> Path:
@@ -352,7 +358,7 @@ def test_the_list_of_chats_has_no_gap_between_a_helper_and_its_news(
     assert list(dict.fromkeys(seen)) == ["helping", "new"]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in for a server is a sh loop")
+@SH
 @pytest.mark.parametrize("bell", [True, False])
 def test_the_page_of_another_chat_hears_that_a_command_has_ended(
     gw, ollama, tmp_path, monkeypatch, bell
@@ -396,7 +402,7 @@ def test_a_chat_that_was_deleted_stays_deleted(gw, ollama) -> None:
 # ------------------------------------------------------- when its chat is there no more --
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in for a server is a sh loop")
+@SH
 @pytest.mark.parametrize("how", ["delete_chat", "delete_all_chats", "erase_all_data"])
 def test_what_runs_ends_with_its_chat(gw, ollama, tmp_path, how) -> None:
     # A server kept its port and a helper the model, with nothing on the page to stop either.
