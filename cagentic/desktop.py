@@ -130,9 +130,6 @@ OLLAMA_POLL = 3.0
 OLLAMA_GLANCE = 1.5
 # The same while it is being started.
 OLLAMA_LOOK = 0.25
-# How often a Mac is asked to open it, and how long after the time before.
-OLLAMA_OPENINGS = 4
-OLLAMA_REOPEN = 1.5
 # How long Ollama may take to come up. A Windows computer that was just switched on needs 20 s and
 # more for it. Nobody waits in front of this: the app is open meanwhile.
 OLLAMA_PATIENCE = 90.0
@@ -173,6 +170,9 @@ def _is_a_service(host: str) -> bool:
 # What Ollama's Mac app makes at its first start, with the password of whoever sits there. It starts
 # no server before that is answered.
 _MAC_LINK = "/usr/local/bin/ollama"
+_MAC_APP = Path("/Applications/Ollama.app")
+# Where Homebrew puts it. An app that was opened from the Dock has neither on its PATH.
+_MAC_FOLDERS = "/opt/homebrew/bin:/usr/local/bin"
 
 
 def ollama_launch_command() -> list[str] | None:
@@ -190,9 +190,13 @@ def ollama_launch_command() -> list[str] | None:
         if local and app.is_file():
             return [str(app), "hidden", "--fast-startup"]
     elif sys.platform == "darwin":
-        if Path("/Applications/Ollama.app").is_dir():
-            return ["open", "-g", "-j", "-a", "Ollama", "--args", "--fast-startup"]
+        if _MAC_APP.is_dir():
+            # By its path: "Unable to find application named 'Ollama'" was the answer to its name
+            # on a Mac that had only just got it.
+            return ["open", "-g", "-j", "-a", str(_MAC_APP), "--args", "--fast-startup"]
     binary = shutil.which("ollama")
+    if binary is None and sys.platform == "darwin":
+        binary = shutil.which("ollama", path=_MAC_FOLDERS)
     return [binary, "serve"] if binary else None
 
 
@@ -305,7 +309,7 @@ def _bring_up(client: Any) -> str:
     if state == "stopped" and ollama_is_missing(client.host):
         return "Ollama isn't installed on this computer."
     command, service = ollama_launch_command(), _is_a_service(client.host)
-    process, patience, opened = None, OLLAMA_PATIENCE, 1
+    process, patience = None, OLLAMA_PATIENCE
     if state == "stopped" and service:
         patience = OLLAMA_SERVICE_PATIENCE
     elif state == "stopped":
@@ -326,12 +330,6 @@ def _bring_up(client: Any) -> str:
         if ended and state == "stopped":
             said = getattr(process, "stderr", None)
             _log.warning("starting Ollama ended with %s: %s", ended, said.read() if said else "")
-            if command and command[0] == "open" and opened < OLLAMA_OPENINGS:
-                # Nothing was started. For a moment after a crash a Mac still counts the app as
-                # running, and opens nothing.
-                time.sleep(OLLAMA_REOPEN)
-                process, opened = start_ollama(command, client.host), opened + 1
-                continue
             return "Ollama was started but stopped again. Open it yourself to see what it says."
     if service and state == "stopped":
         return _not_running(client.host)

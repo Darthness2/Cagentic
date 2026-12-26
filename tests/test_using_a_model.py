@@ -161,6 +161,9 @@ class _Chunks(OllamaClient):
             "eval_duration": 2_900_000_000,
         }
 
+    def model_limits(self, _model):
+        return {}
+
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):

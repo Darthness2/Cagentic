@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 import requests
 
-from cagentic import cli, command_utils, config, desktop, gateway, sessions, tuning
+from cagentic import cli, command_utils, config, desktop, gateway, providers, sessions, tuning
 
 GETS = (
     "/api/bootstrap",
@@ -216,7 +216,8 @@ def test_what_runs_at_a_start_does_not_hold_the_page_back(tmp_path, monkeypatch)
         done.set()
 
 
-def test_a_cloud_model_without_its_key_opens_and_comes_back_with_it(tmp_path):
+def test_a_cloud_model_without_its_key_opens_and_comes_back_with_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(gateway, "check_cloud", lambda *_a: providers.Cloud())  # asks OpenAI
     write_config(model="openai:gpt-5.2")
     with the_app(tmp_path, "openai:gpt-5.2") as app:
         assert app.ask("/api/bootstrap")[1]["model"] == "", "it can't answer"

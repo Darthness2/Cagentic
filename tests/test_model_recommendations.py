@@ -14,7 +14,7 @@ import itertools
 import re
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -841,14 +841,18 @@ def test_the_base_model_is_read_from_the_hub_tags() -> None:
 
 
 @pytest.fixture
-def gw(tmp_path, monkeypatch) -> Gateway:
+def gw(tmp_path, monkeypatch) -> Iterator[Gateway]:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(tmp_path / "root"))
     monkeypatch.setattr(gateway_module, "_all_models", lambda cfg, **kwargs: {"ollama": []})
     monkeypatch.setattr(hardware, "detect", lambda refresh=False: GAMING_PC)
     (tmp_path / "root").mkdir(exist_ok=True)
     agent = Agent(OllamaClient("http://127.0.0.1:1"), "test", tmp_path / "root")
-    return Gateway(agent, {"gateway": {"port": 19516}}, port=19516)
+    yield Gateway(agent, {"gateway": {"port": 19516}}, port=19516)
+    # What a search started in the background would go on with the real Hugging Face.
+    for thread in threading.enumerate():
+        if thread.name in ("cagentic-sizes", "cagentic-kinds"):
+            thread.join(5)
 
 
 def test_the_gateway_reports_the_machine_and_its_picks(gw) -> None:

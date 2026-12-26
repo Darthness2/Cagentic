@@ -496,7 +496,7 @@ def test_ollama_set_up_as_a_linux_service_is_not_started_as_another_user(monkeyp
 
 def test_a_start_that_fails_at_once_is_not_waited_for(monkeypatch, caplog):
     class Ended:
-        stderr = io.BytesIO(b"procNotFound: no eligible process")
+        stderr = io.BytesIO(b"Unable to find application named 'Ollama'")
 
         def poll(self):
             return 1
@@ -504,30 +504,7 @@ def test_a_start_that_fails_at_once_is_not_waited_for(monkeypatch, caplog):
     ollama = Ollama(monkeypatch)
     monkeypatch.setattr(desktop, "start_ollama", lambda command, host="": Ended())
     assert "stopped again" in desktop.wake_ollama(ollama)
-    assert "procNotFound" in caplog.text, "the reason is in the log"
-
-
-def test_a_mac_is_asked_again_when_it_opens_nothing(monkeypatch, caplog):
-    """Straight after a crash `open` failed within a second, and that was the answer."""
-    monkeypatch.setattr(desktop, "OLLAMA_REOPEN", 0)
-    ollama = Ollama(monkeypatch)
-    monkeypatch.setattr(desktop, "ollama_launch_command", lambda: ["open", "-a", "Ollama"])
-    codes = [1, 1, 0]
-
-    def opened(command, host=""):
-        code = codes.pop(0)
-        if not code:
-            ollama.up.set()
-        return SimpleNamespace(poll=lambda: code, stderr=io.BytesIO(b"error -600"))
-
-    monkeypatch.setattr(desktop, "start_ollama", opened)
-    assert desktop.wake_ollama(ollama) == "" and not codes
-    assert "-600" in caplog.text
-
-    ollama.up.clear()
-    codes.extend([1] * 9)
-    assert "stopped again" in desktop.wake_ollama(ollama)
-    assert len(codes) == 9 - desktop.OLLAMA_OPENINGS
+    assert "Unable to find" in caplog.text, "the reason is in the log"
 
 
 def test_a_mac_that_asks_for_the_password_is_said(monkeypatch, tmp_path):
@@ -541,6 +518,27 @@ def test_a_mac_that_asks_for_the_password_is_said(monkeypatch, tmp_path):
 
     (tmp_path / "ollama").symlink_to(tmp_path / "app")
     assert desktop.wake_ollama(first).endswith("Restart it, then try again.")
+
+
+def test_the_ollama_of_a_mac_is_found_and_opened_by_its_path(monkeypatch, tmp_path):
+    """By its name a Mac didn't know it yet right after it was installed ("Unable to find
+    application named 'Ollama'"), and one from Homebrew "wasn't installed" for an app that was
+    opened from the Dock."""
+    monkeypatch.setattr(desktop.sys, "platform", "darwin")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    monkeypatch.setattr(desktop, "_MAC_APP", tmp_path / "Ollama.app")
+    monkeypatch.setattr(desktop, "_MAC_FOLDERS", str(tmp_path / "brew"))
+    assert desktop.ollama_launch_command() is None
+
+    brewed = tmp_path / "brew" / "ollama"
+    brewed.parent.mkdir()
+    brewed.write_text("#!/bin/sh\n")
+    brewed.chmod(0o755)
+    assert desktop.ollama_launch_command() == [str(brewed), "serve"]
+
+    (tmp_path / "Ollama.app").mkdir()
+    command = desktop.ollama_launch_command()
+    assert command[0] == "open" and str(tmp_path / "Ollama.app") in command
 
 
 def test_starting_ollama_does_not_open_its_window(monkeypatch, tmp_path):
