@@ -37,7 +37,7 @@ from typing import Any
 
 from . import hardware, magnitude, model_hub, ollama_support, pull_progress, pull_records
 from .magnitude_client import PREFIX, MagnitudeClient
-from .model_memory import ERROR_TTL, blank_row, seconds_left
+from .model_memory import ERROR_TTL, blank_row, seconds_left, turns
 from .ollama_client import OllamaClient, OllamaError, OllamaUnreachableError, model_key
 
 _log = logging.getLogger(__name__)
@@ -511,7 +511,7 @@ class Memory:
 
     def __init__(
         self,
-        make_room: Callable[[Callable[[str], bool], float], None] | None = None,
+        make_room: Callable[[Callable[[str], bool], int], None] | None = None,
         answering: Callable[[str], bool] = lambda spec: False,
     ) -> None:
         self._make_room = make_room
@@ -526,6 +526,7 @@ class Memory:
         before = self._ops.get(model)
         over = threading.Event()
         op = {"state": state, "since": time.monotonic(), "over": over, "before": before or {}}
+        op["turn"] = next(turns)
         self._ops[model] = op
 
         def run() -> None:
@@ -565,7 +566,7 @@ class Memory:
 
         try:
             if hold("") and self._make_room is not None:
-                self._make_room(hold, op["since"])
+                self._make_room(hold, op["turn"])
             if hold(""):
                 running = engine.ensure()
                 if not running:
@@ -573,7 +574,7 @@ class Memory:
                 # Magnitude has one model in memory. Once it has heard of the next one it throws
                 # the last one out after its answer, also when nobody wants the next any more, and
                 # one that is still on its way at once.
-                while (first := self._goes_first(model, op["since"])) and hold(first):
+                while (first := self._goes_first(model, op["turn"])) and hold(first):
                     time.sleep(0.25)
                 if hold(""):
                     op["asked"] = True
@@ -593,11 +594,11 @@ class Memory:
                 # From here Magnitude's own list says how far it is, and why if it fails.
                 op["state"] = "watched"
 
-    def loading_since(self, model: str) -> float | None:
-        """When the load of *model* that is under way was asked for; see `ModelMemory`."""
+    def turn_of(self, model: str) -> int | None:
+        """The number of the load of *model* that is under way; see `ModelMemory`."""
         with self._lock:
             op = self._ops.get(model) or {}
-        return {"loading": op.get("since"), "watched": op.get("began")}.get(op.get("state", ""))
+        return op["turn"] if op.get("state") in ("loading", "watched") else None
 
     def was_cancelled(self, model: str) -> bool:
         """Whether *model* isn't there because somebody ended its last load."""
@@ -609,8 +610,8 @@ class Memory:
         with self._lock:
             return any(op["state"] == "cancelled" for op in self._ops.values())
 
-    def _goes_first(self, model: str, began: float) -> str:
-        """What a load that *began* then has to wait for among Magnitude's own models: "reply"
+    def _goes_first(self, model: str, turn: int) -> str:
+        """What the load with that *turn* has to wait for among Magnitude's own models: "reply"
         while another one writes an answer of ours, "load" while one that such an answer waits for
         comes in and was asked for earlier, or ""."""
         states = _states()
@@ -618,11 +619,11 @@ class Memory:
             others = {*states, *self._ops} - {model}
         first = ""
         for other in others:
-            since, state = self.loading_since(other), states.get(other)
+            its_turn, state = self.turn_of(other), states.get(other)
             if state == "loaded" and self._answering(PREFIX + other):
                 return "reply"
-            coming = since is not None or state == "loading"
-            if coming and (since or 0) < began and self._answering(PREFIX + other):
+            coming = its_turn is not None or state == "loading"
+            if coming and (its_turn or 0) < turn and self._answering(PREFIX + other):
                 first = "load"
         return first
 

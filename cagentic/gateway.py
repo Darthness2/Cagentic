@@ -1060,7 +1060,7 @@ class Gateway:
         self.pulls.recall()
         self.model_memory = model_memory.ModelMemory(
             self._ollama_client,
-            make_room=lambda hold, since: self._make_room("ollama", hold, since),
+            make_room=lambda hold, turn: self._make_room("ollama", hold, turn),
             answering=self._in_use,
             start_ollama=self.start_ollama,
         )
@@ -1084,7 +1084,7 @@ class Gateway:
         )
         self.big_pulls.recall()
         self.big_memory = local_models.Memory(
-            make_room=lambda hold, since: self._make_room("magnitude", hold, since),
+            make_room=lambda hold, turn: self._make_room("magnitude", hold, turn),
             answering=self._in_use,
         )
         self._what_runs = model_memory.Latest(self._ask_what_runs)
@@ -3757,16 +3757,16 @@ class Gateway:
             return {"error": str(exc)}, 502
         return self.memory_status(wait=False), 200
 
-    def _make_room(self, engine: str, hold: Callable[[str], bool], began: float) -> None:
+    def _make_room(self, engine: str, hold: Callable[[str], bool], turn: int) -> None:
         """Before a load by *engine*: have the other one free what it holds, as Ollama does among
         its own models, and wait until it has.
 
         Each engine sizes a model against the memory that is free, and neither can ask the other
         to move over: 12 GB still in Ollama would push most of a big model to the SSD for as long
         as it stays loaded. A model that is answering somebody finishes first, as in Ollama. Of two
-        loads that are both waited for, the one that *began* first goes first and gives its answer;
-        until Dec 2026 both went ahead, 36 and 35 GB on a computer of 63. *hold* is told what the
-        load waits for, and says whether it is still wanted.
+        loads that are both waited for, the one asked for first (the lower *turn*) goes first and
+        gives its answer; until Dec 2026 both went ahead, 36 and 35 GB on a computer of 63. *hold*
+        is told what the load waits for, and says whether it is still wanted.
         """
         other: Any = self.model_memory if engine == "magnitude" else self.big_memory
         asked: set[str] = set()
@@ -3780,7 +3780,7 @@ class Gateway:
                 if row["state"] not in ("loaded", "loading", "unloading"):
                     continue
                 if needed and row["state"] == "loading":
-                    if (other.loading_since(_parse_model(row["name"])[1]) or 0) > began:
+                    if (other.turn_of(_parse_model(row["name"])[1]) or 0) > turn:
                         continue  # that one waits for us
                     coming = True
                 inside, answering = True, answering or needed

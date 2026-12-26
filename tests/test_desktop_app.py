@@ -2328,7 +2328,7 @@ def registry(monkeypatch):
             return False
 
     def missing_is_an_error(func):
-        def call(key, name):
+        def call(key, name, *_rest):
             try:
                 return func(key, name)
             except KeyError:
@@ -2336,14 +2336,16 @@ def registry(monkeypatch):
 
         return call
 
+    def short(path):
+        return "StartupApproved" if "StartupApproved" in path else "Run"
+
     keys = {"Run": Key(), "StartupApproved": Key()}
     fake = SimpleNamespace(
         HKEY_CURRENT_USER=object(),
         KEY_SET_VALUE=2,
         REG_SZ=1,
-        OpenKey=lambda _root, path, *_rest: keys[
-            "StartupApproved" if "StartupApproved" in path else "Run"
-        ],
+        OpenKey=missing_is_an_error(lambda _root, path: keys[short(path)]),
+        CreateKeyEx=lambda _root, path, *_rest: keys.setdefault(short(path), Key()),
         QueryValueEx=missing_is_an_error(lambda key, name: (key[name], 1)),
         SetValueEx=lambda key, name, _r, _t, value: key.__setitem__(name, value),
         DeleteValue=missing_is_an_error(lambda key, name: key.pop(name)),
@@ -2375,6 +2377,16 @@ def test_start_at_sign_in_is_off_when_task_manager_says_so(registry):
     assert bg.set_autostart(True) and bg.autostart_enabled()
     assert bg.set_autostart(False) and not bg.autostart_enabled()
     assert not run and not approved
+
+
+def test_start_at_sign_in_works_where_nothing_has_ever_started_with_windows(registry):
+    """A new account has no Run key, and the switch went back to "off" by itself."""
+    from cagentic import desktop_background as bg
+
+    registry.clear()
+    assert not bg.autostart_enabled()
+    assert bg.set_autostart(False)
+    assert bg.set_autostart(True) and bg.autostart_enabled()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows' own registry")

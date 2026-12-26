@@ -174,7 +174,7 @@ def test_cancel_and_then_load_again_as_the_load_ends_keeps_the_model(monkeypatch
 def test_cancel_before_ollama_was_even_asked() -> None:
     # Making room in the other engine comes first and can take a while.
     fake, room = FakeOllama(), threading.Event()
-    memory = ModelMemory(lambda: fake, make_room=lambda hold, _since: room.wait(5) and None)
+    memory = ModelMemory(lambda: fake, make_room=lambda hold, _turn: room.wait(5) and None)
     memory.load("big")
     memory.unload("big")
     room.set()
@@ -692,7 +692,7 @@ def test_a_load_says_how_big_the_model_is_and_what_it_waits_for() -> None:
     fake.gate.clear()
     fake.files = [{"name": "big:latest", "size": 24}, {"name": "next", "size": 5}]
     memory = ModelMemory(
-        lambda: fake, make_room=lambda hold, _since: hold("room") and room.wait(5) and None
+        lambda: fake, make_room=lambda hold, _turn: hold("room") and room.wait(5) and None
     )
     memory.load("big")
     _until(lambda: memory.status()["models"][0]["waits_for"] == "room")
