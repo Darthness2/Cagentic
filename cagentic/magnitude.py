@@ -370,18 +370,33 @@ def _error(message: str, code: str = "") -> MagnitudeError:
     return said(_plain(message) or _UNKNOWN)
 
 
+def no_room(need: int, free: int, whole: int = 0) -> PullProblem:
+    """A full drive. Half way through a download Magnitude names the rest at that moment. What has
+    arrived goes with the download, though, so the next try needs the *whole* of it, and finds so
+    much more room."""
+    if 0 < need < whole:
+        need, free = whole, free + whole - need
+    return PullProblem(
+        f"This download needs {fmt_bytes(need)} of disk space, and the drive Magnitude saves "
+        f"models on has {fmt_bytes(free)} free. Free some space or delete a model you no "
+        "longer use, then try again."
+    )
+
+
+def _short_of(raw: Any) -> tuple[int, int] | None:
+    """(bytes needed, bytes free) when that is what a download failed for."""
+    if not isinstance(raw, dict) or raw.get("_tag") != "InsufficientDiskSpace":
+        return None
+    return int(raw.get("requiredBytes") or 0), int(raw.get("availableBytes") or 0)
+
+
 def _failure(raw: Any) -> PullProblem:
     """Why a download or load failed. Downloads only carry a tag, so those are worded here."""
     said = PullProblem
     raw = raw if isinstance(raw, dict) else {}
     tag = str(raw.get("_tag") or "")
-    if tag == "InsufficientDiskSpace":
-        need, free = int(raw.get("requiredBytes") or 0), int(raw.get("availableBytes") or 0)
-        return said(
-            f"This download needs {fmt_bytes(need)} of disk space, and the drive Magnitude saves "
-            f"models on has {fmt_bytes(free)} free. Free some space or delete a model you no "
-            "longer use, then try again."
-        )
+    if room := _short_of(raw):
+        return no_room(*room)
     known = {
         # Its word for no internet, and for a server that is busy or broken as well.
         "NetworkUnavailable": said(_NO_ANSWER, WAIT),
@@ -479,6 +494,7 @@ def simplify(model: dict) -> dict:
         "code": explain(memory.get("failure"))[1] if problem else "",
         "said": str((memory.get("failure") or {}).get("message") or "")[:1000],  # for the log
         "problem": problem,
+        "short_of": _short_of(held.get("failure")),
         # Of a download: queued, resolving, checking_space, downloading, verifying, publishing.
         "stage": str(progress.get("stage") or ""),
         "completed": int(progress.get("completedBytes") or 0),
