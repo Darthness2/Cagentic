@@ -7232,7 +7232,7 @@ $('#stExport').onclick=async()=>{
   const btn=$('#stExport'); btn.disabled=true;
   try{
     const data=await api('/api/chats/export'), n=(data.chats||[]).length;
-    stSaveFile('chats',data,'Exported '+n+' chat'+(n===1?'':'s'));
+    if(!n) stStatus('There are no chats to export.'); else stSaveFile('chats',data,'Exported '+n+' chat'+(n===1?'':'s'));
   }catch(e){ stStatus(e.message||'Couldn’t make the export. Try again.',true); }
   btn.disabled=false;
 };
@@ -7244,24 +7244,29 @@ $('#stExportAll').onclick=async()=>{
 };
 $('#stEraseAll').onclick=()=>{
   showConfirm('Chats, projects, memories, skills, notes, tasks, goals, calendar, reminders, routines, inbox, paired devices and backups are deleted from this computer. Your settings and keys stay. This can\u2019t be undone.',async()=>{
+    const btn=$('#stEraseAll'); btn.disabled=true; stStatus('Erasing\u2026');
     try{
       const r=await api('/api/data/erase',{confirm:true}), current=requireCurrent(r);
       state.chats=r.chats||[]; state.projects=r.projects||[];
-      stLoadMemory(); stLoadDevices();  // or this dialog goes on listing what was just erased
+      stLoadMemory(); stLoadDevices(); stLoadPlanned(); lookAtNotices();  // or they go on listing what was just erased
       clearDrafts(); hush(); setCurrent(current); renderSessions();
       stStatus((r.left_behind||[]).length?'Erased, but some files were in use: '+r.left_behind.join(', '):'All data erased');
     }catch(e){ stStatus(e.message||'Couldn’t erase the data. Try again.',true); }
+    btn.disabled=false;
   },{title:'Erase all Cagentic data?',ok:'Erase everything'});
 };
 $('#stDeleteAll').onclick=()=>{
   const n=state.chats.length;
+  if(!n){ stStatus('There are no chats to delete.'); return; }
   showConfirm('Every chat and the files you attached are deleted. Projects stay, and the daily backups keep a copy for up to 7 days.',async()=>{
+    const btn=$('#stDeleteAll'); btn.disabled=true; stStatus('Deleting\u2026');
     try{
       const r=await api('/api/chats/delete-all',{confirm:true}), current=requireCurrent(r);
       state.chats=r.chats||[]; state.projects=r.projects||state.projects;
       clearDrafts(); hush(); setCurrent(current); renderSessions();
       stStatus('Deleted '+(r.removed||0)+' chat'+(r.removed===1?'':'s'));
     }catch(e){ stStatus(e.message||'Couldn’t delete the chats. Try again.',true); }
+    btn.disabled=false;
   },{title:'Delete all '+n+' chat'+(n===1?'':'s')+'?',ok:'Delete all chats'});
 };
 

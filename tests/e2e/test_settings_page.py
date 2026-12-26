@@ -20,7 +20,7 @@ import pytest
 sync_api = pytest.importorskip("playwright.sync_api")
 
 from cagentic import gateway as gateway_module  # noqa: E402
-from cagentic import memory, skills  # noqa: E402
+from cagentic import memory, reminders, skills  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 
@@ -176,14 +176,24 @@ def test_a_page_that_can_not_open_says_why_and_how_to_go_on(gw, pg, monkeypatch)
 
 def test_after_erasing_everything_settings_lists_nothing(gw, pg):
     memory.remember("Sam has a cat named Miso")
+    reminders.add("Pay the rent", due_at=time.time() - 60)
     send(pg, "hi there")
     pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')", timeout=15000)
     pg.evaluate("openSettings('personalization')")
     pg.wait_for_selector("#stMemList:has-text('Miso')", timeout=5000)
+    pg.click("#stTab-notifications")
+    pg.wait_for_selector("#stReminders:has-text('Pay the rent')", timeout=5000)
+    pg.evaluate("lookAtNotices()")
+    sync_api.expect(pg.locator("#noticeWrap")).to_be_visible()
     pg.click("#stTab-data")
     pg.click("#stEraseAll")
     pg.click("#confirmOk")
     pg.wait_for_selector("#settingsStatus:has-text('All data erased')", timeout=5000)
+    # The bell and the list went on for up to half a minute with what was gone.
+    until(lambda: "Pay the rent" not in pg.inner_text("#stReminders"))
+    sync_api.expect(pg.locator("#noticeWrap")).to_be_hidden()
+    pg.click("#stDeleteAll")  # it asked "Delete all 0 chats?"
+    sync_api.expect(pg.locator("#settingsStatus")).to_have_text("There are no chats to delete.")
     pg.click("#stTab-personalization")
     pg.wait_for_selector("#stMemList:has-text('Nothing yet')", timeout=5000)
     assert "Miso" not in pg.inner_text("#stMemList")
