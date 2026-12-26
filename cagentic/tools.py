@@ -3371,6 +3371,34 @@ _INSTEAD = {
 }
 
 
+def python_here() -> str:
+    """The command that starts Python on this PC, "" when there is none.
+
+    Its installer leaves `python` off the PATH unless asked, and Windows has links of that name to
+    its own Store. So the `python script.py` that every model writes failed on a PC with Python.
+    """
+    from . import processes
+
+    if os.name != "nt":
+        return "python3"
+    found = processes.program("python")
+    folder = Path(found).parent if found else None
+    # The Store's own Python has its links there too, and beside them a folder with its name.
+    if folder and (folder.name != "WindowsApps" or any(folder.glob("PythonSoftwareFoundation*"))):
+        return "python"
+    return "py" if processes.program("py") else ""
+
+
+def _where_python_is() -> str:
+    here = python_here()
+    if here:
+        return f"Python is `{here}` here: `{here} script.py`, `{here} -m pip install name`."
+    return (
+        "Python isn't installed on this PC. Do it with PowerShell, or ask the user to install "
+        "Python from python.org."
+    )
+
+
 def end_on_windows(cmd: str, code: int, printed: str) -> tuple[int, list[str]]:
     """The exit code to believe, and what a person who knows Windows would say about it."""
     cmd = cmd.strip()
@@ -3385,13 +3413,14 @@ def end_on_windows(cmd: str, code: int, printed: str) -> tuple[int, list[str]]:
             "NOTE: this PC is set to run no script files. This one can be allowed by itself: "
             "`powershell -ExecutionPolicy Bypass -File script.ps1`."
         ]
-    for name, instead in _INSTEAD.items():
+    python = dict.fromkeys(("python", "python3", "pip", "pip3"), "")
+    for name, instead in {**_INSTEAD, **python}.items():
         # The system's own sentence about it is in the language of the PC.
         missing = f"{name}: command not found" in printed or re.search(
             rf"['\"]{name}['\"]", printed
         )
         if missing and re.search(rf"(?:^|[;&|\n(])\s*{name}(?:\s|$)", cmd):
-            return code, [f"NOTE: {instead}"]
+            return code, [f"NOTE: {instead or _where_python_is()}"]
     return code, []
 
 
@@ -3435,6 +3464,8 @@ def shell_description(config: object = None, commands: bool = True) -> str:
         )
     if windows:
         text += " Every command starts in the working dir, so write `cd folder && ...`."
+        python = python_here()
+        text += f" Python is `{python}`." if python else " There is no Python on this PC."
     if sandbox.backend(config or {}) == "none":
         text += " Commands are not sandboxed here, and always have the network."
     elif windows:
@@ -3547,10 +3578,11 @@ def command_result(
             for sign, where in (("(-1743)", "Automation"), ("(-25211)", "Accessibility")):
                 if sign in printed:
                     parts.append(f"NOTE: macOS doesn't let it. {_ALLOWED_IN.format(where)}")
-        if "Python was not found" in printed:
+        if re.search(r"\bPython\b.{0,200}Microsoft Store", printed, re.DOTALL):
+            # In the language of the PC, too: "Python was not found; run without arguments to …".
             parts.append(
-                "NOTE: Python isn't installed on this PC. This `python` is only Windows' link "
-                "to the Microsoft Store. Try `py`, or ask the user to install it from python.org."
+                "NOTE: this name is only Windows' link to its Microsoft Store. "
+                + _where_python_is()
             )
         hint = _analyze_failure(printed, "")
         if hint:

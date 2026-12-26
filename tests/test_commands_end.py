@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -224,9 +225,40 @@ def test_a_time_out_however_the_model_wrote_it(written, seconds) -> None:
     assert seconds_argument({"timeout": written}, 120) == seconds
 
 
-def test_the_store_link_is_not_python() -> None:
+@pytest.mark.parametrize(
+    ("there", "name"),
+    [
+        ((), ""),
+        (("WindowsApps/python.exe",), ""),
+        (("WindowsApps/python.exe", "Windows/py.exe"), "py"),  # as python.org's installer does it
+        (("Python312/python.exe", "Windows/py.exe"), "python"),
+        (
+            ("WindowsApps/python.exe", "WindowsApps/PythonSoftwareFoundation.Python.3.12_x"),
+            "python",
+        ),
+    ],
+)
+def test_the_store_link_is_not_python(tmp_path, monkeypatch, there, name) -> None:
+    """`python x.py` fails on a PC with Python: its installer leaves that name to Windows' link."""
+    for file in there:
+        (tmp_path / file).parent.mkdir(exist_ok=True)
+        (tmp_path / file).touch()
+    programs = {Path(file).stem: str(tmp_path / file) for file in reversed(there)}
+    monkeypatch.setattr(processes, "program", lambda asked: programs.get(asked))
+    windows = SimpleNamespace(name="nt", environ=os.environ, path=os.path, pathsep=os.pathsep)
+    monkeypatch.setattr(tools, "os", windows)
+    monkeypatch.setattr(tools, "windows_posix_shell", lambda: None)
+    assert tools.python_here() == name
     said = "Python was not found; run without arguments to install from the Microsoft Store"
-    assert "python.org" in command_result(9009, [("stderr", said)])
+    turkish = "Python bulunamadı; Microsoft Store'dan yüklemek için bağımsız değişkenler olmadan"
+    for told in (
+        command_result(9009, [("stderr", said)]),
+        command_result(49, [("stderr", turkish)]),
+        "\n".join(tools.end_on_windows("pip install x", 1, "'pip' is not recognized as an")[1]),
+    ):
+        assert (f"`{name} -m pip install" if name else "from python.org") in told
+    system = tools.shell_description()
+    assert (f"Python is `{name}`." if name else "There is no Python on this PC.") in system
 
 
 def test_cmd_gets_the_command_as_it_was_written() -> None:
