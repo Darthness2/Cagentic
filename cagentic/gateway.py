@@ -5862,7 +5862,7 @@ class Gateway:
         window. That may lie anywhere, unlike a path that comes in over HTTP (`set_workspace`).
         """
         if not self._turn_lock.acquire(blocking=False):
-            return {"error": "Cagentic is still working on a reply. Change the folder after it."}
+            return {"error": "Cagentic is still working on a reply. Change the folder when it is done."}
         try:
             try:
                 folder = self.workspace_policy.allow(path)
