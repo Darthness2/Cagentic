@@ -3187,8 +3187,8 @@ class QueryEngine:
                 if not streamed:
                     raise
             streamed = False
-            text = "no answer came back; trying once more."
-            yield Message("warn", {"text": text, "restart": True})
+            text = "No answer came back. Trying again."
+            yield Message("warn", {"text": text, "restart": True, "wait": 0})
 
     def _sit_out(self, error: CloudError, tried: int, patient: bool) -> Iterator[Message]:
         """Wait until a service may answer the same request, or raise *error* where that is not

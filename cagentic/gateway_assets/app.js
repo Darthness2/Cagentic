@@ -3205,7 +3205,7 @@ function waitLabel(){
   if(wait.phase==='tool') return toolNow()?._tool.doing||'Working';
   // The other chat's name as the list has it: it can get one meanwhile.
   if(wait.phase==='line') return 'Waiting for the reply in \u201c'+plainTitle((state.chats.find(c=>c.id===wait.chat.id)||wait.chat).title)+'\u201d';
-  if(wait.phase==='pause') return 'Trying again';
+  if(/^(?:pause|again)$/.test(wait.phase)) return 'Trying again';
   if(wait.phase==='card') return wait.what;
   return 'Thinking';
 }
@@ -3213,7 +3213,7 @@ function toolNow(){ return [...live.toolRows.values()].find(row=>row.classList.c
 function waitHint(seconds){
   if(wait.phase==='loading'&&wait.waitsFor==='silent') return 'It is open but doesn’t react. If it stays like this, quit Ollama and start it again.';
   if(wait.phase==='line'&&seconds>=4) return 'Models on this computer answer one chat after the other.';
-  if(wait.phase==='pause') return wait.why;
+  if(/^(?:pause|again)$/.test(wait.phase)) return wait.why;
   if(wait.phase==='loading'&&seconds>=4) return firstLoad(wait.spec)?'The first time takes a few minutes.'
     :seconds>=60&&!usualLoadTime(wait.spec)?'Large models can take a few minutes.':'The next messages won’t wait for this.';
   if(wait.phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
@@ -3250,7 +3250,7 @@ function setWaitPhase(phase,since){
 }
 // What the last look at the engines says about the model being waited for.
 function syncWait(){
-  if(!wait.phase||/^(?:thinking|tool|card)$/.test(wait.phase)||wait.told) return;
+  if(!wait.phase||/^(?:thinking|tool|card|again)$/.test(wait.phase)||wait.told) return;
   const row=memRow(wait.spec);
   if(row&&row.state==='loaded') setWaitPhase('reading');
   else if(memCan(wait.spec)&&mem.known) setWaitPhase('loading',memSince(wait.spec));
@@ -3268,8 +3268,8 @@ function waitForModel(d){
 // A service that takes no more for the moment is asked again by itself, and this line counts down
 // to it. As notes in the chat, a long job would collect one for every pause.
 function waitForService(d){
-  wait.why=(d.text||'').replace(/ Trying again in [^.]*\.$/,''); wait.until=clock()+d.wait*1000;
-  setWaitPhase('pause'); paintWait();
+  wait.why=(d.text||'').replace(/ Trying again(?: in [^.]*)?\.$/,''); wait.until=clock()+d.wait*1000;
+  setWaitPhase(d.wait?'pause':'again'); paintWait();
 }
 function stopWaiting(){
   if(wait.timer){ clearInterval(wait.timer); wait.timer=0; }
@@ -3402,7 +3402,7 @@ function handle(ev){
     // arrives; when that fails too, half an answer is better than none.
     if(d.restart){ live.retrying=true; finishThinking(); if(!live.thinking) showThinking(!!live.row); }
     else { live.retrying=false; settleLiveBody(); }
-    if(d.wait){ waitForService(d); return scrollDown(); }
+    if('wait' in d){ waitForService(d); return scrollDown(); }
     const note=addTurnNote(d);
     if(note&&d.restart&&live.body) live.body.before(note);
     keepThinkingLast();

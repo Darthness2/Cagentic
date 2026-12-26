@@ -477,6 +477,30 @@ def test_a_pause_of_a_cloud_service_counts_down_and_leaves_nothing(app, page) ->
     assert reloaded(page) == live
 
 
+def test_a_second_try_is_said_only_while_it_lasts(app, page) -> None:
+    """ "No answer came back; trying once more" stood above a good answer for as long as the chat."""
+    model, answer = app[1], threading.Event()
+
+    def nothing(**_k):
+        raise OllamaError("bad gateway")
+        yield
+
+    def second(messages=(), **_k):
+        if "short title" not in str(messages[-1]["content"]):
+            answer.wait(20)
+        return {"role": "assistant", "content": "Here it is."}
+
+    model.chat_stream_assembled, model.chat = nothing, second
+    say(page, "steps")
+    until(lambda: "Trying again" in page.inner_text(".thinking-label"))
+    assert page.inner_text(".thinking-hint") == "No answer came back."
+    answer.set()
+    finish(page)
+    live = page.evaluate(DUMP)
+    assert "came back" not in live and "Here it is." in live
+    assert reloaded(page) == live
+
+
 @pytest.mark.parametrize("case", ["approve", "alias"])
 def test_stop_closes_an_open_approval(app, page, case) -> None:
     say(page, case)
