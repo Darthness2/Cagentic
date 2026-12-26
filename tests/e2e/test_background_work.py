@@ -152,6 +152,7 @@ def test_the_list_of_chats_says_where_a_command_has_ended(pg):
     pg.fill("#input", "Build it")
     pg.press("#input", "Enter")
     pg.wait_for_selector("#besideList li", timeout=10000)
+    assert pg.is_visible("#besideList .queue-text.code")  # in the letters it has in its step
     until(lambda: not pg.evaluate("state.busy"))
     pg.evaluate("newChat()")
     pg.wait_for_selector("#sessionList .chat-mark.new", timeout=12000)

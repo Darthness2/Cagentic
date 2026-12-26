@@ -2552,6 +2552,7 @@ class Gateway:
                 {
                     "id": job.id,
                     "title": job.label,
+                    "command": job.kind == "bash",
                     "now": job.now,
                     "seconds": int(now - job.started_at),
                 }
