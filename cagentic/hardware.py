@@ -448,7 +448,8 @@ def no_room_beside(hw: Hardware, size: int, loaded: Iterable[tuple[int, int]]) -
     than they leave of the whole card, or of all the memory where there is none."""
     card = hw.ram if hw.unified else hw.vram if hw.vram >= _MIN_DEDICATED else 0
     taken = sum(on_card if card else total for total, on_card in loaded)
-    return not hw.unread and size > max(0, (card or hw.ram) - taken)
+    room = card or hw.ram  # 0 where neither could be read
+    return room > 0 and not hw.unread and size > max(0, room - taken)
 
 
 def verdict(

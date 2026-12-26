@@ -408,6 +408,9 @@ def test_an_unreadable_machine_is_not_guessed_at() -> None:
     # What fits the card is known to run well, whatever else there is.
     assert hardware.fit(Hardware(vram=16 * GB, gpu="Card"), 5 * GB) == "good"
     assert hardware.fit(Hardware(vram=16 * GB, gpu="Card"), 40 * GB) == "unknown"
+    # A load was said to wait for the program that has the other model, "beyond doubt".
+    assert not hardware.no_room_beside(UNKNOWN, 5 * GB, [(4 * GB, 0)])
+    assert hardware.no_room_beside(OFFICE_LAPTOP, 5 * GB, [(4 * GB, 0)])
 
 
 def test_the_summary_says_what_was_found() -> None:
