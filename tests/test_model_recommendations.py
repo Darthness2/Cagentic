@@ -394,6 +394,13 @@ def test_the_sentence_on_the_first_tab_is_true_by_the_same_rule() -> None:
     assert _gb(8) < hardware.describe(OWNER)["comfortable"] < _gb(11)
     assert _gb(45) < hardware.describe(OWNER)["comfortable_mixture"] < _gb(60)
     assert "about 9" in hardware.describe(OWNER)["summary"]
+    # "some kinds up to 55 GB" stood above five cards that were all of that kind, and left it to the
+    # reader to find out which one it is.
+    assert hardware.describe(OWNER)["summary"].endswith(", mixture-of-experts models up to 55 GB")
+    # Without a graphics card it is another kind that may be larger, and that one has no name.
+    small = hardware.describe(Hardware(ram=8 * GB))
+    assert small["comfortable_lean"] > small["comfortable_mixture"]
+    assert small["summary"].endswith(" run well here, some up to 2.9 GB")
     assert hardware.describe(UNKNOWN)["summary"] == "This computer's memory couldn't be read"
 
 
