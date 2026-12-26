@@ -755,6 +755,18 @@ def test_the_menus_way_to_the_dials_is_called_what_the_page_is(gw, pg):
     assert pg.inner_text("#stPaneTitle") == name
 
 
+def test_a_shorter_context_is_no_advice_where_there_is_little_room_already(gw, pg):
+    # "A shorter context leaves more room on the card." and right below it, in the same orange, "this
+    # leaves little room for the chat": whoever followed the one got the other.
+    local = Local(pg)
+    pg.evaluate("openSettings('tuning')")
+    for context, said, helps in ((32768, "32K", True), (8192, "8K", False)):
+        local.loaded(context=context, cpu_percent=40)
+        until(lambda s=said: f"Loaded with {s} context" in local.says())
+        assert "40% of it runs on the processor" in local.says()
+        assert ("A shorter context leaves more room on the card." in local.says()) is helps
+
+
 def test_a_context_length_that_is_too_much_says_so_before_it_is_loaded(gw, pg):
     # 256K on a model that hardly fits said only "Saved", and minutes later the load failed.
     local = Local(pg)
@@ -825,7 +837,7 @@ def test_tuning_says_how_the_model_is_loaded_now(gw, pg):
     )
     assert "too small" not in local.says() and "shorter context" not in local.says()
     pg.evaluate("state.settings.tuning.num_gpu=null")
-    local.loaded(cpu_percent=60)
+    local.loaded(cpu_percent=60, context=32768)
     assert "too small for all of it" in local.says() and "shorter context" in local.says()
     local.loaded(state="loading", waits_for="")
     assert local.says() == "Loading into memory\u2026"
