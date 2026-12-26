@@ -2253,14 +2253,21 @@ class Gateway:
         return self._answering() or self.pulls.active() or self.big_pulls.active()
 
     def waiting(self) -> dict[str, dict]:
-        """What stands still until the person answers, by the id of its card in the chat."""
+        """What stands still until the person answers, and in which chat, by the id of its card."""
         with self._perm_cv:
-            approvals = list(self._perm_pending)
+            asking = [(prompt, engine, True) for prompt, engine in self._perm_pending.items()]
         with self._ask_cv:
-            questions = list(self._ask_pending)
-        asks = {"title": "Waiting for your OK", "body": "Cagentic asks before it goes on."}
-        wants = {"title": "Waiting for your answer", "body": "Cagentic has a question for you."}
-        return dict.fromkeys(approvals, asks) | dict.fromkeys(questions, wants)
+            asking += [(prompt, engine, False) for prompt, engine in self._ask_pending.items()]
+        waits = {}
+        for prompt, engine, approval in asking:
+            chat = next((c for c in self._all_chats() if c.engine is engine), self._open)
+            where = f"in “{_shown_title(chat.session)}”."
+            waits[prompt] = {
+                "title": "Waiting for your OK" if approval else "Waiting for your answer",
+                "body": f"Cagentic {'asks before it goes on' if approval else 'has a question'} {where}",
+                "chat": chat.id,
+            }
+        return waits
 
     def works_alone(self) -> bool:
         """Is something going on that needs nobody, only a computer that stays awake?

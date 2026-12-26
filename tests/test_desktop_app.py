@@ -2056,11 +2056,17 @@ def test_a_question_in_a_window_behind_others_is_said(tmp_path, monkeypatch):
         turn.join(5)
         assert not turn.is_alive() and not gateway.waiting()
 
+    left = gateway._open
+    left.session["title"] = "Paint"
     try:
-        ask("Red", gateway.ask_user, "Which colour?", ["Red", "Blue"])
+        with left.lock:  # its reply is being written, while the window shows another chat
+            gateway.new_chat()
+            ask("Red", gateway.ask_user, "Which colour?", ["Red", "Blue"], left)
         assert app.tray.titles == ["Waiting for your answer"]
+        assert app.tray.notes == ["Cagentic has a question in \u201cPaint\u201d."]
         app.tray.clicked()
-        assert opened == ["window"] and "openNotices" not in app.window.scripts[-1]
+        assert opened == ["window"] and app.window.scripts[-1] == f'loadChat("{left.id}")'
+        gateway._active_emit = left.emit
         ask("", gateway._resolve, "run_bash", {"command": "ls"}, gateway.engine.state)
         assert app.tray.titles[1:] == ["Waiting for your OK"], "once, however long it waits"
         app.window.focused = True

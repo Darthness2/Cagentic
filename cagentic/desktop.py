@@ -32,6 +32,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import errno
+import functools
 import io
 import json
 import logging
@@ -1669,6 +1670,10 @@ class DesktopApp:
         self.bring_forward()
         self._run_js("lookAtNotices().then(openNotices)")
 
+    def open_chat(self, chat_id: str) -> None:
+        self.bring_forward()
+        self._run_js(f"loadChat({json.dumps(chat_id)})")
+
     def _watch_prompts(self, gateway: Any) -> None:
         """Say it when an approval or a question waits in a window that nobody is looking at.
 
@@ -1681,7 +1686,8 @@ class DesktopApp:
             new = [waiting[prompt] for prompt in waiting if prompt not in known]
             known = set(waiting)
             if new and gateway.proactive_monitor.desktop_notifications and not self.in_front():
-                self.announce(new[:1], clicked=self.bring_forward)
+                # The window can show another chat than the one that waits.
+                self.announce(new[:1], clicked=functools.partial(self.open_chat, new[0]["chat"]))
 
     def _keep_awake(self, gateway: Any) -> None:
         """Keep Windows from sending the computer to sleep while Cagentic works.
