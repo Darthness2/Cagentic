@@ -530,6 +530,40 @@ def test_a_chart_is_read_in_every_shape_it_is_written_in(page) -> None:
     assert page.evaluate(kinds, named) == ["pie", "line", "bar"]
 
 
+def test_odd_units_names_and_kinds_are_read_too(page) -> None:
+    one = {"panel": "bar", "labels": ["Rent"], "values": [900]}
+    drawn = show(page, *({**one, "unit": unit} for unit in ("\u20ac", "$", "%")))
+    assert [text.split(" Rent")[0] for text in drawn] == ["900 \u20ac", "$900", "900%"]
+    # Product names with a number in them were taken for dates: every second one was missing.
+    phones = ["Pixel 9 Pro", "Pixel 9", "iPhone 16", "iPhone 16 Pro", "Galaxy S25", "Xiaomi 15"]
+    show(page, {"panel": "bar", "labels": phones, "values": [1099, 899, 949, 1199, 899, 999]})
+    assert page.locator(".pn-bars .name").all_inner_texts() == phones
+    # Two names in another alphabet were the same name, and the one line had no legend.
+    [text] = show(
+        page,
+        {"panel": "line", "title": "\u0426\u0435\u043d\u0430"}
+        | {"datasets": [{"label": "\u041c\u043e\u0441\u043a\u0432\u0430", "data": [1, 2]}]},
+    )
+    assert text.startswith("\u041c\u043e\u0441\u043a\u0432\u0430")
+    # A word that is no colour was black on black. How high a chart is, isn't the model's to say.
+    show(page, {**one, "color": "primary"}, {"panel": "line", "values": [1, 2], "high": 5000})
+    assert page.get_attribute(".pn-svg path", "fill") == "var(--series-1)"
+    assert page.locator(".pn-svg").last.bounding_box()["height"] < 300
+    # The shape of the tool, written into the answer, with a record where a word belongs.
+    weather = {
+        "location": {"name": "Berlin"},
+        "current": {"temp_c": 3, "condition": {"text": "Snow"}},
+    }
+    assert show(page, {"type": "weather", "data": weather}) == ["Berlin 3\u00b0C Snow"]
+    table = {"panel": "table", "columns": ["Offline"], "rows": [[True], [False]]}
+    assert show(page, {"panels": [table, {"type": "list", "items": ["a"]}]}) == [
+        "Offline \u2713 \u2717",
+        "a",
+    ]
+    # Nothing to draw, and a kind that every object has: as they were written, without an error.
+    assert show(page, {"panel": "progress", "title": "Run"}, {"panel": "constructor"}) == []
+
+
 def test_a_bar_below_zero_is_there(page) -> None:
     [text] = show(page, {"panel": "bar", "labels": ["Jan", "Feb"], "values": [-200, 300]})
     assert "-200" in text

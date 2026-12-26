@@ -135,7 +135,7 @@ function asNumber(v,other){
 }
 // A colour or a kind that a model names goes into a style or a class. Anything else in its place can
 // load an address, which carries off what the model has read, or draw over the app.
-function safeColor(c,other){ c=String(c||'').trim(); return /^(?:#[\da-f]{3,8}|[a-z]+|var\(--[\w-]+\)|(?:rgb|hsl)a?\((?:[\d\s.,%/-]|deg)+\))$/i.test(c)?c:other; }
+function safeColor(c,other){ c=String(c||'').trim(); return /^(?:#[\da-f]{3,8}|[a-z]+|var\(--[\w-]+\)|(?:rgb|hsl)a?\((?:[\d\s.,%/-]|deg)+\))$/i.test(c)&&CSS.supports('color',c)?c:other; }
 function safeWord(w){ return String(w||'').toLowerCase().replace(/[^\w-]/g,''); }
 function safeImgUrl(u){ u=(u||'').trim(); return (/^https?:\/\//i.test(u)||/^data:image\//i.test(u))?u:''; }
 // A remote image in a reply loads only when the person asks for it. Loading it
@@ -738,7 +738,8 @@ function extractHud(text){
   while((m=HUD_RX.exec(text||''))!==null){
     const raw=m[1].trim(), obj=looseJson(raw), half=!m[2];
     // Two panels in one block, as a list or one below the other.
-    if(Array.isArray(obj)&&obj.length&&obj.every(o=>o&&o.panel)) obj.forEach((o,i)=>out.push({raw:raw+'#'+i,obj:o,half}));
+    const all=Array.isArray(obj)?obj:obj&&Array.isArray(obj.panels)?obj.panels:[];
+    if(all.length&&all.every(o=>o&&(o.panel||o.type))) all.forEach((o,i)=>out.push({raw:raw+'#'+i,obj:o,half}));
     else out.push({raw,obj:obj&&typeof obj==='object'?obj:{},half});
   }
   return out;
@@ -912,7 +913,7 @@ function syncAnswered(){
 let _interactiveFieldSeq=0;
 const _FIELD_TYPES=/^(?:date|time|datetime-local|month|week|number|email|tel|url)$/;
 function buildInteractive(p,raw){
-  const type=panelKind(p), wrap=document.createElement('div'); wrap.className='ix-panel ix-'+type;
+  p=_unpacked(p); const type=panelKind(p), wrap=document.createElement('div'); wrap.className='ix-panel ix-'+type;
   const named=o=>asText(_isMap(o)?_pick(o,'label','text','title','name','value','prompt'):o);
   const put=(title,inner)=>{ wrap.innerHTML=(title?'<div class="ix-title">'+esc(title)+'</div>':'')+inner; };
   const say=(text,el)=>{ wrap._waiting=true; _markUsed(wrap,el); _sendFromWidget(text); };
@@ -983,14 +984,14 @@ const _KINDS={column:'bar',columns:'bar',bars:'bar',barchart:'bar',columnchart:'
   buttons:'actions',options:'choices',choice:'choices',input:'form',todo:'checklist',todos:'checklist'};
 function panelKind(p){
   let k=safeWord(p.panel||p.type); if(k==='chart'||k==='graph') k=safeWord(p.chart_type||p.chartType||p.kind||(p.panel&&p.type));
-  return _KINDS[k.replace(/_/g,'')]||k;
+  k=k.replace(/_/g,''); return Object.hasOwn(_KINDS,k)?_KINDS[k]:k;
 }
 // A number the way a person reads it. A year or a count under 10,000 stays as it is.
 function shownNumber(n,places){
   if(places===undefined) places=Math.abs(n)>=1?2:Math.min(12,1-Math.floor(Math.log10(Math.abs(n)||1))+1);
   return n.toLocaleString('en-US',{maximumFractionDigits:places,useGrouping:Math.abs(n)>=1e4||!Number.isInteger(n)});
 }
-const shownValue=v=>typeof v==='number'?shownNumber(v):asText(v).trim();
+const shownValue=v=>typeof v==='number'?shownNumber(v):v===true?'\u2713':v===false?'\u2717':asText(v).trim();
 const _short=n=>new Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:2}).format(n);
 const _known=v=>isFinite(asNumber(v,NaN));
 
@@ -1026,10 +1027,12 @@ function chartData(p){
   (sets||[]).forEach(s=>{ if(!s.values.length||!s.values.every(_isMap)) return; if(!names.length) names=s.values.map(o=>_pick(o,..._NAMES)); s.values=s.values.map(o=>_pick(o,'y',..._VALUES)); });
   sets=(sets||[]).filter(s=>s.values.some(_known));
   if(!sets.length) throw new Error('no numbers in this chart');
+  // "unit":"\u20ac" beside bare numbers
+  const unit=asText(_pick(p,'unit','units')).trim(), said=v=>{ const t=shownValue(v); return !unit||unit.length>12||!/^-?[\d.,]+$/.test(t)?t:/^[$\u00a3\u00a5\u20ba\u20b9]$/.test(unit)?unit+t:t+(unit==='%'?'':' ')+unit; };
   const n=Math.max(names.length,...sets.map(s=>s.values.length)), all=Array.from({length:n},(_,i)=>i);
   return {names:all.map(i=>names.length?asText(names[i]):String(i+1)), sets:sets.map((s,i)=>({
     name:s.name===undefined||s.name===null?'':asText(s.name), color:safeColor(s.color||(sets.length===1?p.color:''),'var(--series-'+(i%8+1)+')'),
-    n:all.map(k=>asNumber(s.values[k],NaN)), text:all.map(k=>shownValue(s.values[k]))}))};
+    n:all.map(k=>asNumber(s.values[k],NaN)), text:all.map(k=>said(s.values[k]))}))};
 }
 
 // --- Drawing ---
@@ -1055,15 +1058,18 @@ const _told=(d,i)=>[d.names[i],...d.sets.map(s=>(s.name?s.name+': ':'')+(s.text[
 const _asTable=d=>'<table class="sr-only">'+(d.sets.some(s=>s.name)?'<tr><th></th>'+d.sets.map(s=>'<th>'+esc(s.name)+'</th>').join('')+'</tr>':'')+d.names.map((name,i)=>'<tr><th>'+esc(name)+'</th>'+d.sets.map(s=>'<td>'+esc(s.text[i])+'</td>').join('')+'</tr>').join('')+'</table>';
 // Which colour is what. One line or one kind of bar needs none, unless it says what is counted.
 function _legend(d,title){
-  if(d.sets.length<2&&(!d.sets[0].name||safeWord(d.sets[0].name)===safeWord(title))) return '';
+  const plain=t=>asText(t).trim().toLowerCase();
+  if(d.sets.length<2&&(!d.sets[0].name||plain(d.sets[0].name)===plain(title))) return '';
   return '<div class="pn-legend" aria-hidden="true">'+d.sets.map(s=>'<span><i style="background:'+esc(s.color)+'"></i>'+esc(s.name||'Unnamed')+'</span>').join('')+'</div>';
 }
 // The grid, its numbers, and the names below as far as they fit. `at` is where the middle of each is.
-function _frame(ticks,y,left,bottom){
+function _frame(ticks,y,left){
   const said=_tickText(ticks);
   return ticks.map((t,i)=>'<line x1="'+_fix(left)+'" x2="'+CHART_W+'" y1="'+_fix(y(t))+'" y2="'+_fix(y(t))+'"'+(t===0?' class="zero"':'')+'/>'+_text(left-6,y(t)+3.5,said[i],'end')).join('');
 }
+const _cut=(t,most)=>{ if(_wide(t)<=most) return t; while(t&&_wide(t+'\u2026')>most) t=t.slice(0,-1); return t.trim()+'\u2026'; };
 function _under(names,at,room,y){
+  names=names.map(t=>_cut(t,120));
   const each=Math.max(1,Math.ceil((Math.max(...names.map(t=>_wide(t)))+8)/room));
   return names.map((t,i)=>{ if(i%each) return ''; const half=Math.min(_wide(t)/2,CHART_W/2); return _text(Math.max(half,Math.min(CHART_W-half,at(i))),y,t); }).join('');
 }
@@ -1071,7 +1077,7 @@ function barChart(p){
   const d=chartData(p), {names,sets}=d, all=sets.flatMap(s=>s.n).filter(isFinite), many=names.length;
   const lo=Math.min(0,...all), hi=Math.max(0,...all), widest=Math.max(...names.map(t=>_wide(t)));
   // Long names stand beside lying bars, all of them. Days and months in a row can miss some.
-  const inTime=names.filter(t=>/\d|^(?:mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i.test(t)).length>=many*.8;
+  const inTime=names.filter(t=>/^(?:\d[\d:.\/\s-]*(?:[ap]m|h|uhr)?$|\d{1,2}\.?\s+\p{L}{3,}|q[1-4]\b|(?:week|day|month|year|hour|kw|woche|tag)\s*\d|(?:mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b)/iu.test(t)).length>=many*.8;
   if(widest>CHART_W/many-6&&!(inTime&&many>6)) return _legend(d,p.title)+_lyingBars(d,lo,hi)+_asTable(d);
   const fits=(band,s)=>s.text.every(t=>_wide(t)<=band-2), slot=band=>Math.min(28,band*.74/sets.length);
   let left=0, band=CHART_W/many, ticks=[lo,hi>lo?hi:1];
@@ -1097,13 +1103,13 @@ function _lyingBars(d,lo,hi){
     return '<span class="name'+(k?'':' first')+'" title="'+esc(name)+'">'+(k?'':esc(name))+'</span><span class="track'+(k?'':' first')+'">'+bar+'</span><span class="v'+(k?'':' first')+'">'+esc(s.text[i]||'\u2013')+'</span>';
   }).join('')).join('')+'</div>';
 }
-function lineChart(p){
-  const d=p.sets?p:chartData(p), {names,sets}=d, all=sets.flatMap(s=>s.n).filter(isFinite), many=names.length;
+function lineChart(p,{d=chartData(p),high=130,quiet=false}={}){
+  const {names,sets}=d, all=sets.flatMap(s=>s.n).filter(isFinite), many=names.length;
   let lo=Math.min(...all), hi=Math.max(...all);
   // From zero, unless that makes one flat line of all of it: a weight between 79.5 and 80.2.
   if(lo>0&&(hi===lo||hi-lo>hi*.25)) lo=0; if(hi<0&&(hi===lo||hi-lo>-lo*.25)) hi=0;
   const ticks=_ticks(lo,hi), left=Math.max(..._tickText(ticks).map(t=>_wide(t)))+8, from=ticks[0], to=ticks[ticks.length-1];
-  const top=18, high=p.high||130, right=CHART_W-8, wide=right-left-6, y=v=>top+(to-v)/(to-from)*high, x=i=>left+6+(many>1?i/(many-1)*wide:wide/2), room=wide/Math.max(1,many-1);
+  const top=18, right=CHART_W-8, wide=right-left-6, y=v=>top+(to-v)/(to-from)*high, x=i=>left+6+(many>1?i/(many-1)*wide:wide/2), room=wide/Math.max(1,many-1);
   const one=sets.length===1, said=one&&many<=8&&sets[0].text.every(t=>_wide(t)<=room-4);
   let out=_frame(ticks,y,left);
   sets.forEach(s=>{
@@ -1118,7 +1124,7 @@ function lineChart(p){
       if(many<=24||run.length===1) run.forEach(i=>{ out+='<circle cx="'+_fix(x(i))+'" cy="'+_fix(y(s.n[i]))+'" r="4" fill="'+esc(s.color)+'"/>'; });
     });
     const last=s.n.map(isFinite).lastIndexOf(true);
-    if(!p.quiet) s.n.forEach((v,i)=>{
+    if(!quiet) s.n.forEach((v,i)=>{
       if(!isFinite(v)||!(said||(one&&i===last))) return;
       // On the side of the point where the line isn't, as long as that is above the names.
       const beside=[s.n[i-1],s.n[i+1]].filter(isFinite), half=_wide(s.text[i])/2, under=beside.length&&v<beside.reduce((a,b)=>a+b)/beside.length&&y(v)+18<top+high;
@@ -1189,6 +1195,7 @@ function _progress(it){
 }
 function progressCard(p){
   const items=_entries(p,'items','bars','goals','steps','data');
+  if(!items.length&&_pick(p,'pct','percent','percentage','progress','value','current')===undefined) return '';
   return (items.length?items:[p]).map(it=>{ const s=_progress(it), label=it===p?'':asText(_pick(it,'label','name','title','task'));
     return '<div class="pn-progress"><div data-r><span>'+esc(label)+'</span><span>'+esc(s.text)+'</span></div><div class="track"><i style="width:'+_fix(Math.max(0,Math.min(100,s.n)))+'%"></i></div></div>'; }).join('');
 }
@@ -1247,10 +1254,10 @@ const _SKY=(()=>{
 })();
 function _sky(s){ s=asText(s).toLowerCase(); const drawn=_SKY.find(([word])=>word.test(s)); return drawn?'<svg viewBox="0 0 24 24" aria-hidden="true">'+drawn[1]+'</svg>':''; }
 function weatherCard(p){
-  const now={...p,...(_isMap(p.current)?p.current:_isMap(p.now)?p.now:{})}, measured=['temp','temperature','temp_c','temp_f'].find(k=>_pick(now,k)!==undefined), temp=now[measured], sky=_pick(now,'condition','conditions','description','summary','icon');
-  const days=_list(_pick(p,'forecast','daily','days')).filter(_isMap).map(d=>({day:_shortDay(_pick(d,'day','date','name')),sky:_pick(d,'condition','conditions','description','icon'),
+  const now={...p,...(_isMap(p.current)?p.current:_isMap(p.now)?p.now:{})}, measured=['temp','temperature','temp_c','temp_f'].find(k=>_pick(now,k)!==undefined), temp=now[measured], sky=asText(_pick(now,'condition','conditions','description','summary','icon'));
+  const days=_list(_pick(p,'forecast','daily','days')).filter(_isMap).map(d=>({day:_shortDay(_pick(d,'day','date','name')),sky:asText(_pick(d,'condition','conditions','description','icon')),
     hi:asNumber(_pick(d,'high','hi','max','temp_max','high_temp','temp','temperature'),NaN),lo:asNumber(_pick(d,'low','lo','min','temp_min','low_temp'),NaN),rain:_pick(d,'precip','precipitation','rain','pop','chance_of_rain')}));
-  if(temp===undefined&&sky===undefined&&!days.length) return '';
+  if(temp===undefined&&!sky&&!days.length) return '';
   const units=asText(_pick(now,'unit','units','temp_unit')), unit=(/\u00b0?\s*([CF])\b/.exec(asText(temp))||/^\W?([cf])(?![a-df-z])/i.exec(units)||/_([cf])$/.exec(measured)||[])[1]||{metric:'C',imperial:'F'}[units.toLowerCase()], percent=v=>typeof v==='number'?(v>0&&v<1?Math.round(v*100):shownNumber(v))+'%':asText(v);
   // A number without a unit stays one: 12 km/h was shown as 12 mph.
   const plain=(v,u)=>asText(v)+(typeof v==='number'&&u?' '+asText(u):'');
@@ -1258,11 +1265,11 @@ function weatherCard(p){
     ['Rain',_pick(now,'precip','precipitation','rain')===undefined?'':percent(_pick(now,'precip','precipitation','rain'))],['UV index',asText(_pick(now,'uv','uv_index'))],['Pressure',plain(_pick(now,'pressure'),now.pressure_unit)],['Visibility',plain(_pick(now,'visibility'),now.visibility_unit)],['Sunrise',asText(_pick(p,'sunrise'))],['Sunset',asText(_pick(p,'sunset'))]].filter(([,v])=>v);
   const his=days.map(d=>d.hi).filter(isFinite), los=days.map(d=>d.lo).filter(isFinite), all=[...his,...los], least=Math.min(...all), most=Math.max(...all), at=v=>(v-least)/((most-least)||1)*100;
   const hours=_list(_pick(p,'hourly','hours')).filter(h=>_known(_pick(h,'t','temp','temperature')));
-  const hourly=hours.length>1?lineChart({high:80,names:hours.map(h=>_clock(_pick(h,'h','hour','time')).text),sets:[{name:'',color:'var(--series-1)',n:hours.map(h=>asNumber(_pick(h,'t','temp','temperature'))),text:hours.map(h=>_degrees(_pick(h,'t','temp','temperature')))}]}):'';
-  return '<div class="pn-weather"><div class="now"><div data-r><b>'+esc(_pick(p,'location','city','place')||p.title||'')+'</b>'+(p.updated?'<span>Updated '+esc(p.updated)+'</span>':'')+
-      (temp===undefined?'':'<div class="temp">'+esc(_degrees(temp)||asText(temp))+(unit&&_degrees(temp)?esc(unit.toUpperCase()):'')+'</div>')+(sky===undefined?'':'<span>'+esc(sky)+'</span>')+'</div><div class="sky" aria-hidden="true">'+_sky(sky)+'</div></div>'+
+  const hourly=hours.length>1?lineChart({},{high:80,d:{names:hours.map(h=>_clock(_pick(h,'h','hour','time')).text),sets:[{name:'',color:'var(--series-1)',n:hours.map(h=>asNumber(_pick(h,'t','temp','temperature'))),text:hours.map(h=>_degrees(_pick(h,'t','temp','temperature')))}]}}):'';
+  return '<div class="pn-weather"><div class="now"><div data-r><b>'+esc(asText(_pick(p,'location','city','place')||p.title))+'</b>'+(p.updated?'<span>Updated '+esc(p.updated)+'</span>':'')+
+      (temp===undefined?'':'<div class="temp">'+esc(_degrees(temp)||asText(temp))+(unit&&_degrees(temp)?esc(unit.toUpperCase()):'')+'</div>')+(sky?'<span>'+esc(sky)+'</span>':'')+'</div><div class="sky" aria-hidden="true">'+_sky(sky)+'</div></div>'+
     (about.length?'<dl class="pn-facts">'+about.map(([k,v])=>'<div data-r><dt>'+k+'</dt><dd>'+esc(v)+'</dd></div>').join('')+'</dl>':'')+hourly+
-    (days.length?'<div class="days">'+days.map(d=>'<div class="row" data-r><span class="day">'+esc(d.day)+'</span><span class="sky" title="'+esc(d.sky||'')+'">'+_sky(d.sky)+'<span class="sr-only">'+esc(d.sky||'')+'</span></span><span class="rain">'+(d.rain===undefined?'':esc(percent(d.rain)))+'</span><span class="lo">'+(isFinite(d.lo)?Math.round(d.lo)+'\u00b0':'')+'</span><span class="track">'+
+    (days.length?'<div class="days">'+days.map(d=>'<div class="row" data-r><span class="day">'+esc(d.day)+'</span><span class="sky" title="'+esc(d.sky)+'">'+_sky(d.sky)+'<span class="sr-only">'+esc(d.sky)+'</span></span><span class="rain">'+(d.rain===undefined?'':esc(percent(d.rain)))+'</span><span class="lo">'+(isFinite(d.lo)?Math.round(d.lo)+'\u00b0':'')+'</span><span class="track">'+
       (isFinite(d.lo)&&isFinite(d.hi)?'<i style="left:'+_fix(at(d.lo))+'%;width:'+_fix(Math.max(3,at(d.hi)-at(d.lo)))+'%"></i>':'')+'</span><span class="hi">'+(isFinite(d.hi)?Math.round(d.hi)+'\u00b0':'')+'</span></div>').join('')+'</div>':'')+'</div>';
 }
 // A price and what it did, in the words it was given in. A coin can cost 0.0000231.
@@ -1283,7 +1290,7 @@ function marketCard(p,crypto){
   let drawn='';
   if(values.filter(_known).length>1){
     const n=values.map(v=>asNumber(_isMap(v)?_pick(v,'close','c','y','value','price'):v,NaN)), known=n.filter(isFinite), names=_list(chart.labels).map(asText);
-    drawn='<div class="chart">'+(chart.timeframe?'<span>'+esc(chart.timeframe)+'</span>':'')+lineChart({high:110,quiet:true,names:n.map((_,i)=>names[i]||''),sets:[{name:'',color:known[known.length-1]<known[0]?'var(--hot)':'var(--ok)',n,text:n.map(v=>isFinite(v)?_price(v):'')}]})+'</div>';
+    drawn='<div class="chart">'+(chart.timeframe?'<span>'+esc(chart.timeframe)+'</span>':'')+lineChart({},{high:110,quiet:true,d:{names:n.map((_,i)=>names[i]||''),sets:[{name:'',color:known[known.length-1]<known[0]?'var(--hot)':'var(--ok)',n,text:n.map(v=>isFinite(v)?_price(v):'')}]}})+'</div>';
   }
   return '<div class="pn-market"><div class="head" data-r><div><b>'+esc(sym||it.name||'')+'</b>'+(sym&&it.name?'<span>'+esc(it.name)+'</span>':'')+'<span>'+esc([p.exchange,state].filter(Boolean).map(asText).join(' \u00b7 '))+'</span></div><div class="price"><b>'+esc(_price(it.price??''))+(money&&typeof it.price==='number'?' <small>'+esc(money)+'</small>':'')+'</b>'+_change(it)+'</div></div>'+drawn+
     (facts.length?'<dl class="pn-facts">'+facts.map(([k,v])=>'<div data-r><dt>'+k+'</dt><dd>'+esc(v)+'</dd></div>').join('')+'</dl>':'')+
@@ -1298,7 +1305,7 @@ function sportsCard(p){
     const points=[_pick(g,'home_score','score_home','score1')??(_isMap(a)?a.score:undefined)??both[1],_pick(g,'away_score','score_away','score2')??(_isMap(b)?b.score:undefined)??both[2]].map(asText);
     const said=asText(g.status).trim(), live=/^(?:live|in.?progress|\d+'|half.?time)/i.test(said), over=/^(?:final|finished|ft|full.?time|ended|complete)/i.test(said), planned=/^(?:scheduled|pre|upcoming|not.?started)?$/i.test(said);
     // When it begins is what a planned game is looked up for, and it said "scheduled".
-    const when=[_longDay(g.date),asText(_pick(g,'time','start','kickoff'))].filter(Boolean).join(', '), state=live?(/^(?:live|in.?progress)$/i.test(said)?'Live':said):over?'Final':planned?(when?'':'Planned'):said;
+    const at=_pick(g,'time','start','kickoff'), when=[_longDay(_dayOf(at)?at:g.date),_clock(at).text].filter(Boolean).join(', '), state=live?(/^(?:live|in.?progress)$/i.test(said)?'Live':said):over?'Final':planned?(when?'':'Planned'):said;
     const won=points.map(Number), side=(team,i,rec)=>'<div data-r class="team'+(points[0]!==''&&points[1]!==''&&won[i]<won[1-i]?' lost':'')+'"><span>'+esc(who(team))+(rec?'<small>'+esc(rec)+'</small>':'')+'</span><b>'+esc(points[i])+'</b></div>';
     return '<div class="pn-game"><div class="state" data-r>'+(state?'<span class="'+(live?'live':'')+'">'+esc(state)+'</span>':'')+'<span>'+esc(when)+'</span></div>'+side(a,0,g.home_record)+side(b,1,g.away_record)+(g.note?'<div class="snip">'+_words(g.note)+'</div>':'')+'</div>';
   }).join('');
@@ -1314,15 +1321,19 @@ function calendarCard(p){
   const all=_list(_pick(p,'events','items','appointments','entries')).map(e=>{
     if(!_isMap(e)) return {day:asText(p.date),at:-1,when:'',title:asText(e)};
     const span=asText(_pick(e,'time','when')).split(/\s*[-\u2013\u2014]\s*(?=\d)/), a=_clock(_pick(e,'start','start_time','from')??span[0]), b=_clock(_pick(e,'end','end_time','to','until')??span[1]), day=asText(_pick(e,'date','day'))||(_dayOf(_pick(e,'start','start_time','from'))?asText(_pick(e,'start','start_time','from')).slice(0,10):'')||asText(p.date);
-    return {day,at:e.all_day?-1:a.at,when:e.all_day?'All day':[a.text,b.text].filter(Boolean).join(' \u2013 '),title:asText(_pick(e,'title','name','summary','event','text')),about:[_pick(e,'location','where','place'),_pick(e,'note','notes','description')].filter(Boolean).map(asText).join(' \u00b7 '),color:safeColor(e.color,'var(--series-1)')};
+    const whole=e.all_day||e.allDay;
+    return {day,at:whole?-1:a.at,when:whole?'All day':[a.text,b.text].filter(Boolean).join(' \u2013 '),title:asText(_pick(e,'title','name','summary','event','text')),about:[_pick(e,'location','where','place'),_pick(e,'note','notes','description')].filter(Boolean).map(asText).join(' \u00b7 '),color:safeColor(e.color,'var(--series-1)')};
   });
   if(!all.length) return '';
   const days=[...new Set(all.map(e=>e.day))].sort((a,b)=>(_dayOf(a)||0)-(_dayOf(b)||0));
   return days.map(day=>(day||p.day_name?'<div class="pn-kicker" data-r>'+esc(day?_longDay(day):p.day_name)+'</div>':'')+'<div class="pn-events">'+all.filter(e=>e.day===day).map((e,i)=>({e,i})).sort((x,y)=>x.e.at-y.e.at||x.i-y.i).map(({e})=>
     '<div class="row" data-r><span class="when">'+esc(e.when)+'</span><i style="background:'+esc(e.color||'var(--series-1)')+'"></i><div><b>'+esc(e.title)+'</b>'+(e.about?'<span>'+esc(e.about)+'</span>':'')+'</div></div>').join('')+'</div>').join('');
 }
+// The data may stand in a field of its own, the way the tool show_widget has it.
+const _unpacked=p=>_isMap(p.data)?{...p.data,...p}:p;
 function buildPanelInner(p){
   if(!_isMap(p)) return null;
+  p=_unpacked(p);
   switch(panelKind(p)){
     case 'bar': return barChart(p);
     case 'line': return lineChart(p);
