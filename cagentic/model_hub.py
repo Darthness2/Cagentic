@@ -355,6 +355,8 @@ _CANNOT_CHAT = {
     "pictures": "This model makes pictures or videos, so you can't chat with it.",
     "search": "This model sorts text or searches it, so you can't chat with it.",
     "part": "These files are only a part that goes with another model, so you can't chat with them.",
+    "layers": "This is a model cut up layer by layer, for programs that spread it over several "
+    "computers. Look for the same one in whole files.",
     "small": "The file here is far too small to be the model that it is named after.",
     "none": "This repository has no GGUF files.",
     "unknown": "Nothing here says that this is a model you can talk to.",
@@ -420,6 +422,8 @@ def _not_for_chat(item: dict, files: list[str] | None) -> str:
         whole = [f for f in files if not _is_projector(f) and not _is_helper_file(f)]
         if not whole:
             return "part" if files else "none"
+        if not _uncut(whole):
+            return "layers"
         # All of its files are one thing, so that is what it read: "gemma-4-12B-it-assistant" in
         # five sizes only guesses ahead for gemma-4-12B-it.
         if _is_helper_kind(kind) and len({" ".join(_name_words(f)) for f in files}) == 1:
@@ -1224,6 +1228,7 @@ _HELPER_PREFIXES = ("mtp-", "dflash-", "draft-", "dspark-", "eagle-", "eagle3-",
 _HELPER_WORDS = frozenset(
     {"draft", "drafter", "dflash", "dflash2", "dspark", "lora", "loras", "adapter"}
 )
+_LAYER_RX = re.compile(r"(?:^|/)(?:layers?|blk|blocks?)[-_.]?\d+(?![a-z0-9])[^/]*$", re.I)
 # Tables of n-grams, as large as a model. After the quantization the same words say that a
 # model has its table inside: "…-PLE-Q4" is the table, "…-IQ2_XS-PLE" the model.
 _TABLE_WORDS = frozenset({"ngram", "engram", "ple"})
@@ -1288,6 +1293,18 @@ def _is_helper_file(path: str) -> bool:
         or re.search(r"(^|[._])imatrix$", _stem(name))
         or _is_table_file(path)
     )
+
+
+def _uncut(paths: list[str]) -> list[str]:
+    """*paths* without the layers of a model that is cut into them, and what goes with those.
+
+    Programs that spread a model over several computers have one file for each layer, and a few for
+    the rest. No name says that these aren't models: "layer-00010" of Kimi K3 ran well here.
+    """
+    layers = {path for path in paths if _LAYER_RX.search(path)}
+    if len(layers) < 8:
+        return paths
+    return [p for p in paths if p not in layers and (quant_of(p) or _SHARD_RX.search(p))]
 
 
 def _parameters(model: dict, unlabelled: float = 16) -> float:
@@ -1792,7 +1809,8 @@ def hf_files(repo: str) -> dict:
                 tables.append(file)
             elif not _is_helper_file(path):
                 files.append(file)
-        models = _without_parts(_models(files))
+        uncut = set(_uncut([file["path"] for file in files]))
+        models = _without_parts(_models([file for file in files if file["path"] in uncut]))
         models = [m for m in models if _is_that_model(repo, m)]
         # llama.cpp dropped these in 2024, because it makes them from Q4_0 while it loads one.
         current = [m for m in models if not _DROPPED_RX.fullmatch(m["quant"])]

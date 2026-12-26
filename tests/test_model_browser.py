@@ -637,6 +637,15 @@ def test_only_the_first_page_of_a_search_is_read(monkeypatch):
     assert len(asked) == 1
 
 
+def test_the_layers_of_a_model_are_not_offered_one_by_one(monkeypatch):
+    layers = [(f"layers/layer-{n:03}.gguf", 1_400_000_000) for n in range(48)]
+    rows, recommended = _rows(monkeypatch, "a/GLM-layers", ("shared/metadata.gguf", 9), *layers)
+    assert (rows, recommended) == ({}, "")
+    # Somebody's whole model beside them is one.
+    rows, _ = _rows(monkeypatch, "a/GLM-b", ("GLM-Q4_K_M.gguf", 60_000_000_000), *layers)
+    assert list(rows) == ["Q4_K_M"]
+
+
 def test_only_a_set_with_a_missing_part_cannot_be_downloaded(monkeypatch):
     rows, recommended = _rows(
         monkeypatch,
@@ -796,6 +805,7 @@ CHATS = [
     _found("a/L3-8B-Stheno-GGUF", "L3-8B-Stheno-Q4_K_M.gguf"),
     _found("a/Voice-Actor-12B-GGUF", "v-Q4_K_M.gguf", tags=["conversational"], context=9),
     _found("a/genesis", "g-00001-of-00002.gguf", purpose="text-generation", architecture="qwen35"),
+    _found("a/Layer-8B-GGUF", "layer-8b-Q4_K_M.gguf", "layer-8b-Q8_0.gguf", context=9),
 ]
 CANNOT_CHAT = [
     (_found("a/neutts-mini-1", "n-Q4_0.gguf", purpose="text-to-speech"), "speech"),
@@ -826,6 +836,23 @@ CANNOT_CHAT = [
         "part",
     ),
     (_found("a/X-loom", purpose="text-generation"), "no GGUF"),
+    # Kimi K3 in 93 pieces, for programs that spread it over several computers. "Runs well" stood
+    # at its layer 10 of 16 GB, with a button to download it (Dec 2026).
+    (
+        _found(
+            "meshllm/Kimi-K3-UD-Q4_K_XL-layers",
+            *("shared/common.gguf", "shared/metadata.gguf", "projectors/projector-00000.gguf"),
+            *(f"layers/layer-{n:05}.gguf" for n in range(93)),
+            purpose="text-generation",
+            context=9,
+        ),
+        "layer by layer",
+    ),
+    (_found("a/G.LAYR", "o.gguf", *(f"blk-{n:05}.gguf" for n in range(48))), "layer by layer"),
+    (
+        _found("a/G-VQ", "body.gguf", *(f"layer-{n:02}-experts.gguf" for n in range(3, 78))),
+        "layer by layer",
+    ),
     # What guesses the next words for a larger model has that one's name, and its template.
     (
         _found(
