@@ -288,6 +288,9 @@ class Clock:
 _CIRCLE_CHARS = 3000
 _CIRCLE_ROUNDS = 3
 _PASSAGE_END = 60
+_CIRCLE_SPAN = 60_000  # as far back as is looked: a passage longer than a third of it is a draft
+# "41. United States - no 'x'", "42. United States - no 'x'": the list goes on, the thought doesn't.
+_LIST_NUMBER_RX = re.compile(r"^([ \t]*)\d+(?=[.)])", re.MULTILINE)
 
 
 def in_circles(thoughts: str) -> bool:
@@ -295,20 +298,22 @@ def in_circles(thoughts: str) -> bool:
 
     Small ones do, and none finds its way out by itself: Qwen3.5 0.8B wrote the same 364
     characters thirty times in six minutes, until somebody pressed Stop, and would have gone on
-    until its context was full. Asked again, it went round in 1324.
+    until its context was full. Asked again, it went round in 1324. Asked for countries with an x,
+    it noted "United States - no 'x'" as number 37, 38, 39 and so on.
 
     Only thoughts are looked at. Nobody sees them go round, as they are folded away, while a person
     who asks for a line a hundred times wants exactly that as the answer.
     """
     if len(thoughts) < _CIRCLE_CHARS:
         return False
-    before = thoughts.rfind(thoughts[-_PASSAGE_END:], 0, len(thoughts) - 1)
+    latest = _LIST_NUMBER_RX.sub(r"\1#", thoughts[-_CIRCLE_SPAN:])
+    before = latest.rfind(latest[-_PASSAGE_END:], 0, len(latest) - 1)
     if before < 0:
         return False
-    passage = len(thoughts) - _PASSAGE_END - before
+    passage = len(latest) - _PASSAGE_END - before
     # Every passage is the one before it, so the text is itself, moved on by one passage.
     rounds = max(_CIRCLE_ROUNDS, -(-_CIRCLE_CHARS // passage))
-    end = thoughts[-rounds * passage :]
+    end = latest[-rounds * passage :]
     return len(end) == rounds * passage and end[passage:] == end[:-passage]
 
 
