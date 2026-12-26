@@ -39,6 +39,8 @@ _ID = re.compile(r"\b(?=\w*\d)[a-z]{0,10}_?[0-9a-f]{6,}(?:  | \u2014 )")
 _HAS_IDS = re.compile(r"(?:goal|calendar|reminder|routine|inbox|notification|email)_")
 _RAISED = re.compile(r"^[A-Z]\w*(?:Error|Exception): ")
 _NOT_THERE = re.compile(r"\(no [\w ]+ (?:named|with id)\b")
+# What only the model needs to hear, behind the answer: a line in brackets, or an instruction.
+_FOR_THE_MODEL = re.compile(r"^\[[^\]\n]{20,}\]\n?| Tell the user\.$", re.MULTILINE)
 _STREAM = re.compile(r"--- \w+(?: so far)? ---$")
 _ALIAS = re.compile(r"\n?\[note: '\S+' is an alias for '\S+'\]")
 _LEFT_OUT = re.compile("\u2026" + r"\[([\d,]+ (?:more )?characters)[^\]]*\]")
@@ -55,6 +57,7 @@ _ROWS = {
 # An answer that only says again what the step is called.
 _NOTHING_NEW = re.compile(
     r"(?:deleted|updated|dismissed)$|saved |brief '|skill '|displayed |plan mode|clicked |filled |"
+    r"(?:added to|deleted) note |"
     r"opened tab|navigated to|closed tab|scrolled |captured |slept |workspace |restarted |marked ",
     re.IGNORECASE,
 )
@@ -65,13 +68,16 @@ _NOT_RUN: tuple[tuple[str, str], ...] = (
     (r"denied by the user, who said never|permission cache: never", "You said never for this tool"),
     (r"user denied|denied by the user|the user did not approve", "You said no"),
     (r"not approved, because nobody answered", "Nobody answered in time"),
-    (r"the reply was stopped", "Stopped"),
+    (r"(?:not finished, because )?the reply was stopped", "Stopped"),
     (r"plan mode is on", "Plan mode is on"),
     (r"dry run is on", "Dry run is on"),
     (r"denied by rule (?P<why>.+)", "Your rule {why} forbids it"),
     (r"tool '\S+' is not in an enabled", "This tool is turned off in Settings"),
     (r"blocked by hook(?: \((?P<why>.+)\))?", "Your hook stopped it: {why}"),
 )
+
+# What the model reads of a call that Stop came before.
+STOPPED = "not finished, because the reply was stopped."
 
 _WRONG_WAY = "The model used this tool the wrong way"
 _UNREACHED = "The page couldn\u2019t be reached"
@@ -85,9 +91,10 @@ _FAILED: tuple[tuple[str, str], ...] = (
         r"connection|chat with id|task|background job|skill|memory|team(?:mate)?)\b",
         "It isn\u2019t there",
     ),
-    (r"can't read the (?:\w+ )?time", "It didn\u2019t understand the time"),
-    (r"that time is over", "That time is already over"),
-    (r"a reminder rings once", "A reminder rings only once"),
+    (r"nothing was saved: no time could be read", "It didn\u2019t understand the time"),
+    (r"nothing was saved: a reminder can't repeat", "A reminder can\u2019t repeat like that"),
+    (r"nothing was saved: .+ is over\b", "That time is already over"),
+    (r"nothing was saved: (?P<why>.+)", "{why}"),
     (
         r"path escapes workspace|path is outside the allowed",
         "Outside the folder Cagentic works in",
@@ -121,7 +128,8 @@ _FAILED: tuple[tuple[str, str], ...] = (
     (r".*not (?:inside )?a git repository", "This folder has no git history"),
     (
         r"missing argument|the arguments have|unknown (?:tool|op|language)|unsupported |invalid |"
-        r"provide |give the id|lines are numbered|old_string is|(?:end|start)_line|\w+ requires |"
+        r"provide |give the |lines are numbered|old_string is|(?:end|start)_line|\w+ requires |"
+        r"nothing to (?:change|update): |to snooze it, |\w+ is one of |'.+' matches \d+, |"
         r".* (?:must be|must not be|required)\b",
         _WRONG_WAY,
     ),
@@ -192,7 +200,11 @@ def _outcome(tool: str, args: dict, first: str, result: str, about: str) -> str:
         return _count(len([row for row in rows if row.strip()]), *_ROWS[tool])
     said = re.sub(r"^OK:\s*", "", first)
     if size := _SIZE.match(said):
-        return size[1] + (f", {size[2]}" if size[2] else "")
+        more = size[1] + (f", {size[2]}" if size[2] else "")
+        if about or not _HAS_IDS.match(tool):
+            return more
+        # "Updated an event", by its id: which one is only in the answer.
+        return _bare(said[: size.start(1) - 1]).strip() + ", " + more
     if change := _CHANGE.match(said):
         added, removed = int(change[1]), int(change[2])
         if added and removed:
@@ -204,10 +216,15 @@ def _outcome(tool: str, args: dict, first: str, result: str, about: str) -> str:
         return _count(int(items[1]), items[2])
     if checked := re.match(r"syntax check: (.+)", said):
         return _sentence(checked[1])
-    said = re.sub(r"^\[.\] ", "", _ID.sub("", said))
+    said = _bare(said)
     # Anything longer opens under the step, and a title beside itself says nothing.
-    told_already = _NOTHING_NEW.match(said) or (about and said.startswith(about))
+    told_already = _NOTHING_NEW.match(said) or (about and said.lower().startswith(about.lower()))
     return "" if told_already or not first.startswith("OK:") else _sentence(said)
+
+
+def _bare(said: str) -> str:
+    """The name of a thing without its mark and its number, and what was done to it."""
+    return re.sub(r"^\[.\] |^(?:done|deleted|done for this time): ", "", _ID.sub("", said))
 
 
 def _sentence(text: str, limit: int = 90) -> str:
@@ -245,6 +262,8 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
         text = _RAISED.sub("", first[6:].strip()) + ("\n" + rest if rest else "")
         if _sentence(text, 10_000) == outcome:
             return None
+        if _HAS_IDS.match(tool):
+            text = _ID.sub("", text)
         shown["error"] = shown["prose"] = True
     elif tool in EDIT_TOOLS:
         shown["wrote"], shown["diff"] = True, _change(tool, args)
@@ -258,7 +277,9 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
         if first.startswith("(no ") and "\n" not in text or text.strip() == "(empty)":
             text = ""
         if _HAS_IDS.match(tool):
-            text = _ID.sub("", text)
+            text = _FOR_THE_MODEL.sub("", _ID.sub("", text))
+        elif tool == "note_get":
+            text = re.sub(r"^--- .+ ---\n", "", text)  # the file it is kept in
         text = textwrap.dedent(text)
         if tool == "todo_write":
             text = "\n".join(f"{mark} {item}" for mark, item in _checklist(args))

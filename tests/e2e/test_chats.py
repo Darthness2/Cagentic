@@ -112,66 +112,71 @@ def listed(page):
 
 def test_each_window_stays_in_the_chat_it_shows(app, window):
     here, there = window(), window()
-    say(here, "apples")
+    say(here, "apples for a pie")
     there.click("#sidebarNewChatBtn")
-    say(there, "pears")
+    say(there, "pears for a cake")
 
     say(here, "more apples")
 
     chats = {c["title"]: sessions.load(c["id"])["messages"] for c in sessions.list_all()}
     said = {title: [m["content"] for m in messages] for title, messages in chats.items()}
     assert said == {
-        "About apples": ["apples", "re: apples", "more apples", "re: more apples"],
-        "About pears": ["pears", "re: pears"],
+        "About apples for a pie": [
+            "apples for a pie",
+            "re: apples for a pie",
+            "more apples",
+            "re: more apples",
+        ],
+        "About pears for a cake": ["pears for a cake", "re: pears for a cake"],
     }
-    assert here.inner_text("#conversationTitle") == "About apples"
+    assert here.inner_text("#conversationTitle") == "About apples for a pie"
 
 
 def test_a_new_chat_is_in_the_list_before_it_has_a_name(app, window):
     page = window()
-    say(page, "one")
+    say(page, "one about some trees")
     app.engine.client.title.clear()  # the model is still loading
     page.click("#sidebarNewChatBtn")
-    send(page, "two")
-    until(lambda: listed(page), ["two", "About one"])
+    send(page, "two about some rivers")
+    until(lambda: listed(page), ["two about some rivers", "About one about some trees"])
 
-    page.click(".ci-title:has-text('About one')")
-    page.wait_for_selector(".msg-row.assistant:has-text('re: one')")
+    page.click(".ci-title:has-text('About one about some trees')")
+    page.wait_for_selector(".msg-row.assistant:has-text('re: one about some trees')")
     app.engine.client.title.set()
-    page.click(".ci-title:text-is('two')")
-    until(lambda: page.locator(".user-message-text").all_inner_texts(), ["two"])
-    assert listed(page) == ["two", "About one"]
+    page.click(".ci-title:text-is('two about some rivers')")
+    until(lambda: page.locator(".user-message-text").all_inner_texts(), ["two about some rivers"])
+    assert listed(page) == ["two about some rivers", "About one about some trees"]
 
 
 def test_a_question_typed_while_the_new_chat_opens_goes_into_it(app, window):
     """A model can take seconds to stop, and the new chat opens only then."""
     page = window()
-    say(page, "one")
+    say(page, "one about some trees")
     app._turn_lock.acquire()  # still stopping
     page.click("#sidebarNewChatBtn")
     time.sleep(0.3)
-    send(page, "two")
+    send(page, "two about some rivers")
     app._turn_lock.release()
 
-    until(lambda: listed(page), ["About two", "About one"])
-    until(lambda: page.locator(".user-message-text").all_inner_texts(), ["two"])
-    page.click(".ci-title:has-text('About one')")
-    until(lambda: page.locator(".user-message-text").all_inner_texts(), ["one"])
+    until(lambda: listed(page), ["About two about some rivers", "About one about some trees"])
+    until(lambda: page.locator(".user-message-text").all_inner_texts(), ["two about some rivers"])
+    page.click(".ci-title:has-text('About one about some trees')")
+    until(lambda: page.locator(".user-message-text").all_inner_texts(), ["one about some trees"])
     assert page.input_value("#input") == ""
 
 
 def test_a_chat_that_cannot_be_opened_says_why(app, window):
     page = window()
-    say(page, "one")
+    say(page, "one about some trees")
     page.click("#sidebarNewChatBtn")
-    say(page, "two")
-    gone = next(c["id"] for c in sessions.list_all() if c["title"] == "About one")
+    say(page, "two about some rivers")
+    gone = next(c["id"] for c in sessions.list_all() if c["title"] == "About one about some trees")
     sessions.delete(gone)  # in the terminal
 
-    page.click(".ci-title:has-text('About one')")
+    page.click(".ci-title:has-text('About one about some trees')")
     note = page.wait_for_selector(".note-row.err")
     assert note.inner_text() == "That chat could not be opened. It has been deleted."
-    assert listed(page) == ["About two"]
+    assert listed(page) == ["About two about some rivers"]
     assert page.inner_text("#gatewayStatusText") == ""
 
 
@@ -247,9 +252,11 @@ def test_a_new_chat_in_a_project_says_which(app, window):
     page.wait_for_selector(".j-empty-sub:has-text('instructions apply')", timeout=5000)
     page.reload()  # it is still the one in the project
     page.wait_for_selector(".j-empty-title:has-text('New chat in House move')", timeout=5000)
-    say(page, "one")
+    say(page, "one about some trees")
     assert page.inner_text("#conversationProject") == "House move"
-    assert page.locator(".sess-in-project .chat-item-j").all_inner_texts() == ["About one"]
+    assert page.locator(".sess-in-project .chat-item-j").all_inner_texts() == [
+        "About one about some trees"
+    ]
     page.click("#sidebarNewChatBtn")
     page.wait_for_selector(".j-empty-title:has-text('What should we work on')", timeout=5000)
     assert not page.is_visible("#conversationProject")
@@ -282,7 +289,7 @@ def test_the_sidebar_stays_as_it_was_left(app, window):
 
 def test_coming_back_to_the_window_shows_what_was_added_elsewhere(app, window):
     page = window()
-    say(page, "one")
+    say(page, "one about some trees")
     shared = sessions.load(app.session["id"])  # opened in the terminal too
     shared["messages"].append({"role": "user", "content": "asked in the terminal"})
     sessions.save(shared)
@@ -292,8 +299,8 @@ def test_coming_back_to_the_window_shows_what_was_added_elsewhere(app, window):
 
     time.sleep(3)  # not again right after the last time
     page.evaluate("window.dispatchEvent(new Event('focus'))")
-    until(lambda: listed(page), ["Terminal chat", "About one"])
+    until(lambda: listed(page), ["Terminal chat", "About one about some trees"])
     until(
         lambda: page.locator(".user-message-text").all_inner_texts(),
-        ["one", "asked in the terminal"],
+        ["one about some trees", "asked in the terminal"],
     )

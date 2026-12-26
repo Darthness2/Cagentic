@@ -996,7 +996,7 @@ def test_every_kind_of_reply_says_when_it_is_over(tmp_path, monkeypatch) -> None
     monkeypatch.setattr(
         routine_agent, "run_routine", lambda *a, **k: routine_agent.RoutineRun("ok")
     )
-    gw._run_proactive_routine({"name": "Morning", "prompt": "plan"})
+    gw._run_proactive_routine({"name": "Morning", "prompt": "plan", "asked": True})
     assert len(over) == 4
 
 

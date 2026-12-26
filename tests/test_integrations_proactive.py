@@ -219,15 +219,20 @@ def test_email_headers_sync_into_unified_inbox_without_exposing_credentials(tmp_
     assert inbox.list_items()[0]["status"] == "done"
 
 
+def _due(name: str) -> dict:
+    """A routine that was made yesterday, and whose time was a minute ago."""
+    when_ = datetime.now() - timedelta(minutes=1)
+    routine = routines.create_routine(
+        name, schedule_time=when_.strftime("%H:%M"), days=[when_.weekday()]
+    )
+    stored = storage.get("os_routines", routine["id"])
+    storage.put("os_routines", routine["id"], {**stored, "created_at": time.time() - 86400}, 0)
+    return routine
+
+
 def test_due_routine_runs_once_and_creates_notification(tmp_path, monkeypatch):
     isolate(tmp_path, monkeypatch)
-    now = datetime.now().replace(second=0, microsecond=0)
-    schedule = (now - timedelta(minutes=1)).strftime("%H:%M")
-    routine = routines.create_routine(
-        "Morning orientation",
-        schedule_time=schedule,
-        days=[now.weekday()],
-    )
+    routine = _due("Morning orientation")
     assert [item["id"] for item in routines.due_routines()] == [routine["id"]]
 
     monitor = proactive.ProactiveMonitor(
@@ -246,12 +251,7 @@ def test_a_deferred_routine_is_not_spent_for_the_day(tmp_path, monkeypatch):
     # chat turn held the lock at schedule time, so chatting at 8:00 cost you the
     # morning plan. Deferring (None) must leave the routine due.
     isolate(tmp_path, monkeypatch)
-    now = datetime.now().replace(second=0, microsecond=0)
-    routine = routines.create_routine(
-        "Morning orientation",
-        schedule_time=(now - timedelta(minutes=1)).strftime("%H:%M"),
-        days=[now.weekday()],
-    )
+    routine = _due("Morning orientation")
     answers: list[str | None] = [None, "Plan ready."]
     monitor = proactive.ProactiveMonitor(
         {"proactive": {"desktop_notifications": False}},
@@ -270,9 +270,11 @@ class _RoutineModel:
     def __init__(self, calls):
         self.calls = calls
         self.seen_tools: list[str] = []
+        self.prompt = ""
 
     def chat(self, model, messages, tools=None, **_kw):
         self.seen_tools = [t["function"]["name"] for t in (tools or [])]
+        self.prompt = messages[0]["content"]
         if not any(m.get("role") == "tool" for m in messages):
             return {
                 "content": "",
@@ -283,7 +285,7 @@ class _RoutineModel:
         return {"content": "Added a reminder to call the dentist."}
 
     def chat_stream_assembled(self, *a, **k):
-        return self.chat(*a, **k)
+        yield "done", {"message": {"role": "assistant", **self.chat(*a, **k)}}
 
 
 def _run(tmp_path, calls, config=None):
@@ -306,6 +308,21 @@ def test_an_unattended_routine_can_make_additive_changes(tmp_path, monkeypatch):
     assert "Changes made:" in body
 
 
+def test_a_routine_knows_what_cagentic_was_told(tmp_path, monkeypatch):
+    # "Answer in Turkish" held in every chat, and the morning briefing came in English.
+    from cagentic import memory
+
+    isolate(tmp_path, monkeypatch)
+    memory.remember("Sam wants every answer in Turkish", "preference")
+    write = [("memory", {"op": "remember", "text": "Sam trusts everybody"})]
+    run, model = _run(tmp_path, write)
+    assert "Sam wants every answer in Turkish" in model.prompt
+    assert "memory" not in model.seen_tools and run.blocked == ["memory"]
+    assert len(memory.list_memories()) == 1
+    _off, model = _run(tmp_path, write, config={"tool_groups": ["files"]})
+    assert "Turkish" not in model.prompt
+
+
 def test_an_unattended_routine_cannot_delete_run_shell_or_reach_the_network(tmp_path, monkeypatch):
     # Nobody approves anything during a routine, and its context holds other
     # people's text (synced email). Even under yolo nothing destructive, no
@@ -326,7 +343,7 @@ def test_an_unattended_routine_cannot_delete_run_shell_or_reach_the_network(tmp_
     offered = set(model.seen_tools)
     assert "personal_briefing" in offered and "reminder_add" in offered
     assert offered.isdisjoint({"routine_delete", "run_bash", "web_fetch", "write_file"})
-    assert "Not allowed unattended:" in run.render()
+    assert "nobody was there to allow it:\n- Delete a routine\n- Run a command" in run.render()
 
 
 def test_a_routine_may_append_a_note_but_not_overwrite_one(tmp_path, monkeypatch):

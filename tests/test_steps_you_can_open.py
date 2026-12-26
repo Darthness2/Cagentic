@@ -21,7 +21,7 @@ from cagentic.agent import Agent
 from cagentic.engine import _summarize_args
 from cagentic.gateway import Gateway, _tool_details
 from cagentic.state import AppState
-from cagentic.steps import LIMIT, told
+from cagentic.steps import LIMIT, STOPPED, told
 from cagentic.tools import ToolContext, command_result, dispatch
 
 
@@ -74,14 +74,25 @@ def test_an_answer_without_the_things_meant_for_the_model(run) -> None:
     assert line(*title) == "Added a goal Read more"
     assert line(*run("goal_list")) == "Listed goals 1 goal"
     body = told(*run("goal_list"))["body"]
-    assert body["text"] == "[active]  Read more  0%"  # its id stood in front
+    assert body["text"] == "Read more"  # its id stood in front
     items = [{"text": "Read it", "status": "completed"}, {"text": "Change it"}]
     listed = run("todo_write", items=items)  # "[c] Read it"
     assert line(*listed) == "Kept a checklist 1 of 2 done"
     assert told(*listed)["body"]["text"] == "✓ Read it\n○ Change it"
     reminder = run("reminder_add", text="Call mum", when="tomorrow 9am")
-    assert line(*reminder) == "Set a reminder Call mum tomorrow at 9:00"
+    assert line(*reminder).startswith("Set a reminder Call mum tomorrow at 09:00")
     assert line(*run("reminder_list")) == "Checked reminders 1 reminder"
+    # Changed by its number: which one that was is only in the answer.
+    number = reminder[2].split()[1]
+    moved = line(*run("reminder_update", id=number, when="2099-01-05 10:00"))
+    assert moved == "Updated a reminder Call mum, on Monday 5 January 2099 at 10:00"
+    unclear = told(*run("reminder_add", text="Call mum", when="after lunch"))
+    assert unclear["outcome"] == "It didn’t understand the time"
+    assert "no time could be read from 'after lunch'" in unclear["body"]["text"]
+    assert line(*run("reminder_delete", id=number)) == "Deleted a reminder Call mum"
+    routine = run("routine_create", name="News", prompt="Sum up the news", when="daily at 8:00")
+    assert line(*routine) == "Added a routine News every day at 08:00"
+    assert "routine_update" in routine[2] and "routine_update" not in told(*routine)["body"]["text"]
     run("read_file", path="notes.md")
     wrong = run("replace_lines", path="notes.md")
     assert line(*wrong) == "Couldn’t edit notes.md The model used this tool the wrong way"
@@ -169,6 +180,29 @@ def test_a_chat_opened_again_tells_a_step_like_the_live_reply(run) -> None:
     # A step that was cut off by Stop has no result, and nothing is made up for it.
     [detail] = _tool_details(calls, [], 0)
     assert detail["ok"] is None and "outcome" not in detail
+
+
+def test_a_step_that_stop_came_before_says_so_when_the_chat_is_opened_again() -> None:
+    """A reminder that was never approved stood there as "reminder_add" with a tick beside it."""
+    asked = [
+        {"function": {"name": "reminder_add", "arguments": {"text": "Call the dentist"}}},
+        {"function": {"name": "read_file", "arguments": {"path": "notes.md"}}},
+    ]
+
+    def unrun(name: str, why: str) -> dict:
+        return {"role": "tool", "name": name, "content": f"ERROR: {why}", "_unrun": True}
+
+    stopped = [unrun("reminder_add", STOPPED), unrun("read_file", STOPPED)]
+    first, second = _tool_details(asked, stopped, 0)
+    assert (first["step"], first["outcome"], first["went"]) == (
+        "Create a reminder",
+        "Stopped",
+        "unrun",
+    )
+    assert (second["step"], second["outcome"]) == ("Read a file", "Stopped")
+    # The same step once more is dropped before it is told to anybody.
+    dropped = [unrun("reminder_add", "skipped, because it was the same step again. Try a …")]
+    assert _tool_details(asked[:1], dropped, 0) == []
 
 
 # ------------------------------------------------ opening a file, and its folder --

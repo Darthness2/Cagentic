@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from cagentic import desktop, hang_up, sessions
+from cagentic import desktop, hang_up, learn, sessions, storage
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.engine import STOPPED
@@ -171,7 +171,7 @@ class FakeOllama:
                     if wanted and ability not in known["capabilities"]:
                         return self.answer({"error": f"{model} does not support {ability}"}, 400)
                 gate = fake.can_answer
-                if "You maintain the long-term memory" in str(body["messages"][0]):
+                if "You look after the long-term memory" in str(body["messages"][0]):
                     gate = fake.can_learn
                 elif _for_an_errand(body):
                     gate = fake.can_work
@@ -227,7 +227,7 @@ class FakeOllama:
             for path, body in self.asked
             if path == "/api/chat"
             and "short title" not in str(body["messages"][-1])
-            and "You maintain the long-term memory" not in str(body["messages"][0])
+            and "You look after the long-term memory" not in str(body["messages"][0])
             and not _for_an_errand(body)
         ]
 
@@ -391,13 +391,13 @@ def test_a_load_is_announced_and_is_over_before_the_reply(gw, ollama) -> None:
     # The page said "Thinking 185s" about a model that was still being read from the disk, and
     # the model menu didn't know about it either.
     ollama.can_load.clear()
-    turn = Turn(gw)
+    turn = Turn(gw, "What is a comet made of?")
     _until(lambda: turn.events and turn.events[-1][1].get("size") == 10)
     model = {"waits_for": "", "model": "big", "name": "big", "size": 10}
     assert turn.events[-1] == ("model", {"state": "loading", **model})
     # The message is in the chat already, and the chat in the list: leaving it costs nothing.
     assert [k for k, _ in turn.events][:3] == ["user", "chat_titled", "model"]
-    assert sessions.load(gw.session["id"])["messages"][-1]["content"] == "Hello"
+    assert sessions.load(gw.session["id"])["messages"][-1]["content"] == "What is a comet made of?"
     assert [(m["name"], m["state"]) for m in gw.memory_status()["models"]] == [("big", "loading")]
 
     ollama.can_load.set()
@@ -598,7 +598,7 @@ def test_a_model_chosen_during_the_load_answers_instead(gw, ollama) -> None:
 def test_a_model_is_not_deleted_from_under_its_reply(gw, ollama) -> None:
     # Only the chosen model was protected. With another one picked for the next message, the one
     # still writing could be deleted: it was freed in the middle of a sentence.
-    assert Turn(gw).ends_within(5)
+    assert Turn(gw, "What is a comet?").ends_within(5)  # named after this, and not after the next
     ollama.can_answer.clear()
     turn = Turn(gw, "And now a long story")
     _until(lambda: len(ollama.chats()) == 2)
@@ -660,19 +660,22 @@ def test_an_attachment_is_in_the_name_without_its_path(gw, ollama) -> None:
 # -- what the model learns from a chat ---------------------------------------------------------
 
 
+def _reads_the_chat(ollama) -> list[dict]:
+    return [b for _, b in ollama.asked if "You look after the long-term memory" in str(b)]
+
+
 @pytest.fixture
-def learning(gw, ollama):
-    """A chat whose next message is followed by a pass that finds nothing to say for now."""
+def learning(gw, ollama, monkeypatch):
+    """A chat whose last message was some time ago: a pass has begun that takes long to answer."""
+    monkeypatch.setattr(learn, "LEARN_EVERY_TURNS", 2)
     gw.engine.learning = True
     assert Turn(gw, "I have a dog").ends_within(5)
-    gw.engine.learner.turns = 9
-    asked = len(ollama.asked)
     ollama.can_learn.clear()
+    monkeypatch.setattr(learn, "QUIET_SECONDS", 0.0)
     assert Turn(gw, "She is called Rex").ends_within(5)
-    _until(
-        lambda: any("You maintain the long-term memory" in str(b) for _, b in ollama.asked[asked:])
-    )
-    assert gw.engine.learner.busy()
+    _until(lambda: _reads_the_chat(ollama))
+    monkeypatch.setattr(learn, "QUIET_SECONDS", 3600.0)
+    assert learn.passes.using()
 
 
 def test_a_message_does_not_wait_for_what_the_model_learns_from_the_last(
@@ -683,7 +686,7 @@ def test_a_message_does_not_wait_for_what_the_model_learns_from_the_last(
     assert following.ends_within(5)
     assert following.text("delta") == "Hello there."
     _until(lambda: "/api/chat" in ollama.hung_up)
-    [passed] = [b for _, b in ollama.asked if "You maintain the long-term memory" in str(b)]
+    [passed] = _reads_the_chat(ollama)
     assert passed["think"] is False  # it only has to fill in a form
 
 
@@ -703,35 +706,26 @@ def test_memory_does_not_wait_for_it_either(gw, ollama, learning, need) -> None:
     assert time.monotonic() - began < 2
 
 
-def test_the_question_that_waited_is_learned_from_by_the_model_that_answers(gw, ollama) -> None:
-    # Tired of waiting for a local model, somebody picks a cloud one. What was said to the first
-    # is not the second one's to look through, but the question that waits is told to it anyway:
-    # it counted as read, so what the person said about themselves in it was never remembered.
-    gw.config["providers"] = {"openai": {"api_key": "k", "base_url": f"{ollama.url}/v1"}}
-    gw.engine.learning = True
-    assert Turn(gw, "I have a dog").ends_within(5)
-    ollama.loaded.clear()
-    ollama.can_load.clear()
-    turn = Turn(gw, "I moved to Lisbon")
-    _until(lambda: "model" in [k for k, _ in turn.events])
-    assert gw.set_model("openai:gpt-9") == {"model": "openai:gpt-9"}
-    assert turn.ends_within(5)
-    unread = gw.engine.messages[gw.engine.learner.mark :]
-    assert [m["content"] for m in unread if m["role"] == "user"] == ["I moved to Lisbon"]
-
-
-def test_unload_right_away_waits_for_it_and_does_not_load_twice(gw, ollama) -> None:
+def test_unload_right_away_waits_for_it_and_does_not_load_twice(gw, ollama, monkeypatch) -> None:
+    monkeypatch.setattr(learn, "LEARN_EVERY_TURNS", 1)
     gw.update_settings({"tuning": {"keep_alive": 0}})
     gw.engine.learning = True
-    gw.engine.learner.turns = 9
     ollama.can_learn.clear()
     assert Turn(gw).ends_within(5)
-    _until(lambda: any("You maintain the long-term memory" in str(b) for _, b in ollama.asked))
+    _until(lambda: _reads_the_chat(ollama))
     time.sleep(0.4)
     assert ollama.loaded  # it reads the chat, and would have been loaded again for that
     ollama.can_learn.set()
     _until(lambda: not ollama.loaded)
     assert ollama.loads == ["big"]
+
+
+def test_a_pass_that_unload_ended_does_not_begin_again(gw, ollama, learning) -> None:
+    gw.unload_model("big")
+    _until(lambda: not ollama.loaded and learn.passes.thread is None)
+    assert len(_reads_the_chat(ollama)) == 1 and ollama.loads == ["big"]
+    # Nothing is lost: it is read when there is a reply again.
+    assert len(storage.list_values(learn.NAMESPACE)) == 1
 
 
 # -- what nobody sits waiting for --------------------------------------------------------------
@@ -748,7 +742,8 @@ class Routine:
 
     def _run(self, gw: Gateway) -> None:
         try:
-            routine = {"id": "u1", "name": "Morning", "prompt": "ERRAND: plan my day"}
+            # Asked for by hand, so it doesn't wait for minutes of silence after a message.
+            routine = {"id": "u1", "name": "Morning", "prompt": "ERRAND: plan my day", "asked": 1.0}
             self.said = gw._run_proactive_routine(routine)
         except Exception as exc:
             self.error = str(exc)

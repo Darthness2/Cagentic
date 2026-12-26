@@ -275,7 +275,7 @@ def test_a_new_chat_is_named_first_and_frees_the_composer_when_the_reply_ends(pa
     gw, _workspace = app
     gw.engine.client.title_delay = 1.0
     gw.engine.client.reply_delay = 3.0
-    send(pg, "hi there")
+    send(pg, "say hello to me, please")
     # Listed under its title while the reply is still on its way.
     pg.wait_for_selector("#sessionList >> text=Greeting the fake model", timeout=10000)
     assert pg.query_selector(".msg-body:has-text('Hello from the fake model.')") is None
@@ -324,6 +324,19 @@ def test_the_tuning_page_names_the_model_and_who_runs_it(page):
         shown, ("Magnitude runs this", "This is a cloud", "No model is")
     ):
         assert says.startswith(start)
+    assert errors == []
+
+
+def test_a_notice_uses_the_width_of_a_narrow_window(page):
+    # It got half of the window at most, so a sentence became a tall column over the composer.
+    pg, errors = page
+    pg.set_viewport_size({"width": 390, "height": 740})
+    pg.evaluate(
+        "toast('This page lost its connection. Reload it to go on, what you typed is kept.')"
+    )
+    box = pg.locator(".app-toast").bounding_box()
+    assert box["width"] > 300
+    assert box["x"] >= 0 and box["x"] + box["width"] <= 390
     assert errors == []
 
 

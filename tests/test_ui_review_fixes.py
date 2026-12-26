@@ -472,9 +472,43 @@ def test_forgetting_is_one_click_with_undo_and_removing_a_skill_asks() -> None:
 def test_a_saved_memory_shows_in_the_reply_with_a_way_to_the_list() -> None:
     chip = _function("memoryChipOf")
     assert "Memory updated" in chip and "Skill saved" in chip
+    assert "at:'#stMemTitle'" in chip and "at:'#stSkillTitle'" in chip
     assert "memoryChipOf" in _function("finishToolRow")
-    assert "memoryView(" in _function("finishToolRow")
-    assert "openSettings('personalization',{focus:'#stMemTitle'})" in _function("memoryView")
+    assert "openSettings('personalization',{focus:chip.at})" in _function("showMemoryLine")
+
+
+def test_what_a_chat_remembered_is_undone_from_the_chat(gw) -> None:
+    from cagentic import memory
+    from cagentic.tools import ToolContext, dispatch
+
+    ctx = ToolContext(gw.agent.state.workspace, state=gw.agent.state)
+    args = {"op": "remember", "text": "Sam prefers tabs over spaces"}
+    result = dispatch("memory", args, ctx)
+    call = {"function": {"name": "memory", "arguments": args}}
+    answered = [{"role": "tool", "name": "memory", "content": result, "_undo": ctx.undo}]
+    [row] = gateway_module._tool_details([call], answered, 0)
+    assert row["undo"] == ctx.undo
+
+    assert gw.memory_undo(row["undo"])["memories"] == []
+    # The chat says so after a reload too, and a second click changes nothing.
+    [row] = gateway_module._tool_details([call], answered, 0)
+    assert row["undo"] is False
+    memory.remember("Sam prefers spaces")
+    assert "changed since" in gw.memory_undo(ctx.undo)["error"]
+    assert len(memory.list_memories()) == 1
+
+
+def test_a_skill_removed_in_settings_can_be_put_back(gw) -> None:
+    from cagentic import skills
+
+    steps = (
+        "1. List the folder.\n2. Make one subfolder per type.\n3. Move each file into its folder."
+    )
+    skills.save_skill("tidy-downloads", "Sort the Downloads folder by file type", steps)
+    assert gw.skill_delete({"name": "tidy-downloads"})["skills"] == []
+    [back] = gw.skill_restore({"name": "tidy-downloads"})["skills"]
+    assert back["steps"] == steps
+    assert "error" in gw.skill_restore({"name": "never there"})
 
 
 def test_memory_motion_follows_the_in_app_reduce_motion_setting() -> None:
