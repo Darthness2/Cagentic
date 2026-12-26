@@ -101,7 +101,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
     (
         "models",
         [
-            ("/model", "[name|number]", "show or switch the model"),
+            ("/model", "[name|number]", "choose another model"),
             ("/models", "", "list the models there are"),
             ("/pull", "[name]", "download a model, or see which suit this computer"),
             ("/load", "[name]", "put a model in memory now, so its first reply is quick"),
@@ -195,20 +195,27 @@ def _toolbar_text(context: dict[str, object], columns: int) -> str:
     where = f"{workspace} ({branch})" if branch else workspace
     if columns >= 104:
         parts = [mode, approval, tools, model, where]
-        controls = "Enter send · Esc+Enter newline · / commands · @ files"
     elif columns >= 72:
         parts = [mode, approval, model, where]
-        controls = "/ commands · @ files"
     elif columns >= 48:
         parts = [mode, approval, where]
-        controls = "/ · @"
     else:
         parts = [mode, approval]
-        controls = "/ · @"
 
     separator = "  |  "
-    status_budget = max(1, columns - len(separator) - len(controls) - 2)
     status = " · ".join(parts)
+    # The longest hints that leave the state whole. They took their room first, and all that was
+    # left of the folder at 110 columns was "…".
+    for controls in (
+        "Enter send · Esc+Enter newline · / commands · @ files",
+        "/ commands · @ files",
+    ):
+        status_budget = columns - len(separator) - len(controls) - 2
+        if len(status) <= status_budget:
+            break
+    else:
+        controls = "/ · @"
+        status_budget = max(1, columns - len(separator) - len(controls) - 2)
     if len(status) > status_budget:
         status = status[: max(0, status_budget - 1)] + "…"
     text = " " + status + separator + controls + " "

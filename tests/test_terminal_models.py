@@ -503,6 +503,27 @@ def test_what_cannot_be_an_address_is_not_taken(chat, ollama, typed) -> None:
     assert config.load()["host"] == "http://localhost:11434"
 
 
+def test_model_alone_lists_them_and_asks(chat, ollama, answers, monkeypatch) -> None:
+    """It said "current model: qwen3:8b · use /models, then /model <number|unique words>", so
+    another model took two commands, and what the first one was for had to be read."""
+    ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b", 2.0)]
+    monkeypatch.setattr(ui, "keyboard_attached", lambda: True)
+    asked = answers("2", "")
+    said, agent = chat("/model", "/model")
+    assert asked == [("Number or name", "1"), ("Number or name", "2")]  # Enter keeps the one in use
+    assert "switched to llama3.2:3b, and saved" in said and "llama3.2:3b stays" in said
+    assert agent.state.active_model_spec == config.load()["model"] == "llama3.2:3b"
+
+
+def test_model_alone_takes_no_answer_from_a_script(chat, ollama, answers) -> None:
+    """The next line of a file is its next command."""
+    ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b", 2.0)]
+    asked = answers()
+    said, agent = chat("/model")
+    assert "current model: qwen3:8b" in said and not asked
+    assert agent.state.active_model_spec == "qwen3:8b"
+
+
 # -- the first question ------------------------------------------------------------------------
 
 

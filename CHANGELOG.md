@@ -293,6 +293,10 @@ publishes a release.
 - What didn't work says what to type. It named pages of the app's settings.
 - `/set model`, `/set host` and `cagentic --setup` look at the model before they save it, and
   `cagentic --doctor` checks the one you chose.
+- **`/model` alone lists the models and asks which,** as the first start does. Enter keeps the one in
+  use. It took `/models` and then `/model 2`.
+- The line at the bottom names the folder again in a window of usual width, where only "…" was left
+  of it, and `/undo` says "notes.md is as it was" instead of "reverted edit on" and the whole path.
 
 ### Reading a reply
 

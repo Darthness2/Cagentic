@@ -316,6 +316,9 @@ def test_thoughts_that_go_round_in_circles_are_noticed() -> None:
     seen = next(n for n in range(len(text)) if reasoning.in_circles(text[:n]))
     assert 3 * len(longer) <= seen - len(start) <= 4 * len(longer)
     assert reasoning.in_circles(start + "Wait, " * 2000)
+    # Asked for countries with an x: the list goes on, the thought doesn't.
+    listed = "".join(f"{n}. United States - no 'x'\n" for n in range(37, 400))
+    assert reasoning.in_circles(start + listed)
     assert reasoning.in_circles(start + "\n" * 5000)
 
 
@@ -329,6 +332,7 @@ def test_thoughts_that_go_round_in_circles_are_noticed() -> None:
         "| 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |\n" * 30,  # an empty board
         "-" * 400,
         "".join(f"Line {n}: that is {n * n}.\n" for n in range(900)),
+        "".join(f"{n}. {n} x 7 = {n * 7}\n" for n in range(900)),  # somebody has to try them all
         "".join(f"{ROUND}So offer {n} is out.\n" for n in range(20)),  # it does get further
     ],
 )
