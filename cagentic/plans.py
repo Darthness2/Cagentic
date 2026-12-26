@@ -9,12 +9,15 @@ moved or called off elsewhere is worth a new text: an old time sends somebody to
 
 from __future__ import annotations
 
+import logging
 import textwrap
 import time
 from datetime import date
 from typing import NamedTuple
 
 from . import inbox, personal_os, reminders, routines, when
+
+logger = logging.getLogger(__name__)
 
 _ALWAYS = float("inf")
 
@@ -118,7 +121,15 @@ class Plans:
         self._told = True
 
     def section(self, groups: set[str], now: float | None = None) -> str:
-        now = time.time() if now is None else now
+        try:
+            return self._section(groups, time.time() if now is None else now)
+        except Exception:
+            # The instructions are written while the app opens and before every reply. One entry that
+            # can't be read, from another version or a file edited by hand, kept it from doing either.
+            logger.warning("goals, dates and reminders left out: one is unreadable", exc_info=True)
+            return self._text or ""
+
+    def _section(self, groups: set[str], now: float) -> str:
         # The date in the instructions changes at midnight, and then all of it is read anew anyway.
         made_for = groups & {"life", "reminders"}, date.fromtimestamp(now)
         lists = _lists(groups, now, fixed=True)

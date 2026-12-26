@@ -170,7 +170,14 @@ def list_routines(*, include_disabled: bool = True, now: float | None = None) ->
     if not include_disabled:
         items = [item for item in items if item.get("enabled", True)]
     items.sort(key=lambda item: (str(item.get("schedule_time") or ""), str(item.get("name") or "")))
-    return [_public(item, now=now) for item in items]
+    shown = []
+    for item in items:
+        try:
+            if item["id"] and item["name"]:
+                shown.append(_public(item, now=now))
+        except (KeyError, TypeError, ValueError):
+            continue  # one of another version ended this list, and with it the start of the app
+    return shown
 
 
 def get_routine(routine_id: str, *, now: float | None = None) -> dict | None:
