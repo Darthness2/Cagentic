@@ -390,7 +390,7 @@ def view(pg) -> dict:
         "(() => { const l=document.querySelector('#log'), p=document.querySelector('#jumpBtn');"
         # From the end of what was written: below a short answer there is free space.
         " return {top:l.scrollTop, below:Math.max(0,Math.round(gapBelow())),"
-        " pill:p.classList.contains('hidden')?'':p.innerText.trim()}; })()"
+        " pill:p.classList.contains('hidden')?'':p.innerText.trim()||p.getAttribute('aria-label')}; })()"
     )
 
 
@@ -462,7 +462,7 @@ def test_nothing_moves_under_a_selection_or_a_reader(app, page) -> None:
     until(lambda: view(page)["below"] > 100)
     top = view(page)["top"]
     until(lambda: view(page)["below"] > 200)
-    assert view(page)["top"] == top and view(page)["pill"] == "Latest"
+    assert view(page)["top"] == top and view(page)["pill"] == "Jump to latest message"
     page.evaluate("getSelection().removeAllRanges()")
     until(lambda: view(page)["below"] < 100 and view(page)["pill"] == "")
     # A message that waited its turn goes out by itself, while somebody reads further up.
@@ -470,7 +470,7 @@ def test_nothing_moves_under_a_selection_or_a_reader(app, page) -> None:
     page.press("#input", "Enter")
     page.mouse.move(640, 300)
     page.mouse.wheel(0, -200)
-    until(lambda: view(page)["pill"] == "Latest")
+    until(lambda: view(page)["pill"] == "Jump to latest message")
     top = view(page)["top"]
     app[1].pace = 0.0
     page.wait_for_selector(".perm-box", state="attached")

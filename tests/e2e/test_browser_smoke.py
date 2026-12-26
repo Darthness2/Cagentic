@@ -288,6 +288,7 @@ def test_tuning_saves_each_dial_and_refuses_a_bad_one(page, app):
     pg, errors = page
     gw, _workspace = app
     pg.evaluate("openSettings('tuning')")
+    pg.click("#tnMore > summary")
     pg.fill("#tn-top_k", "25")
     pg.press("#tn-top_k", "Tab")
     pg.wait_for_selector("#settingsStatus:has-text('Saved')", timeout=5000)

@@ -1299,8 +1299,9 @@ def test_a_model_that_is_still_being_tried_out_can_be_used_already(dialog: Dialo
     dialog.says[USE] = lambda asked: {"model": asked["model"]}
     dialog.says[LOAD] = {"models": []}
     row.get_by_role("button", name="Use now").click()
-    page.wait_for_selector("#modelsModal", state="hidden")
+    # At the click, before anything has answered.
     assert page.inner_text("#msName") == "Tiny"
+    page.wait_for_selector("#modelsModal", state="hidden")
 
 
 def test_a_name_that_nobody_has_leads_to_one_that_exists(dialog: Dialog) -> None:
