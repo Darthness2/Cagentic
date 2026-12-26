@@ -3007,15 +3007,16 @@ class Gateway:
 
     # -- model browser --------------------------------------------------------
 
-    def _ensure_ollama_running(self) -> bool:
+    def _ensure_ollama_running(self) -> str:
         """Start a local, installed Ollama that isn't answering, and wait for it.
 
         A download or a load is where nothing answering has an obvious fix: Ollama's tray app
-        quits, or restarts to update itself, in the middle of it.
+        quits, or restarts to update itself, in the middle of it. Returns "" once it answers, else
+        why it doesn't, for the row of the download.
         """
         from . import desktop
 
-        return desktop.wake_ollama(_build_client(self.config, "ollama")) == ""
+        return desktop.wake_ollama(_build_client(self.config, "ollama"))
 
     def start_ollama(self) -> str:
         """Start the Ollama this chat uses, for a load, a message or the button on the page.

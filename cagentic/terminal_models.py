@@ -275,9 +275,7 @@ class Engines:
 
     def __init__(self, cfg: dict) -> None:
         self.cfg = cfg
-        self.pulls = model_hub.ollama_downloads(
-            self._ollama, ensure_ollama=lambda: self._wake_ollama() == ""
-        )
+        self.pulls = model_hub.ollama_downloads(self._ollama, ensure_ollama=self._wake_ollama)
         self.big_pulls = local_models.Downloads(closes="its terminal")
         self.memory: model_memory.ModelMemory = model_memory.ModelMemory(
             self._ollama,
