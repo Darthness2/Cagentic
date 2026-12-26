@@ -712,6 +712,39 @@ def test_the_question_goes_to_the_top_and_nothing_moves_after_that(app, page) ->
     ]
 
 
+@pytest.mark.parametrize("sent", ["a file", "several lines"])
+def test_the_question_is_gone_to_when_the_box_gives_up_its_room(page, sent) -> None:
+    """The message box gets smaller when the file or the lines in it go out. The browser then moved
+    the end of the chat down with it, which was taken for a person who scrolls up: the question
+    stayed half under the box, and the whole answer passed below the edge."""
+    before = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "\n\n".join(f"line {i}" for i in range(40))},
+    ]
+    page.evaluate("many => { clearLog(); drawSaved(many); scrollDown(true); }", before)
+    text = "case plain"
+    if sent == "a file":
+        file = {"name": "notes.txt", "mimeType": "text/plain", "buffer": b"one"}
+        page.set_input_files("#fileInput", files=[file])
+        page.wait_for_selector("text=notes.txt")
+    else:
+        text += "\nand\nthen\nsome\nmore"
+    page.fill("#input", text)
+    until(lambda: page.evaluate("gapBelow() <= 1 && _glide.to === null && _stick"))
+    # The browser tells of its own move before or after the first step to the question, as it comes.
+    page.evaluate(
+        "() => new MutationObserver(() => log.dispatchEvent(new Event('scroll')))"
+        ".observe(log.querySelector('.j-thread'), {childList: true})"
+    )
+    page.press("#input", "Enter")
+    page.wait_for_selector(".msg-row.user >> nth=1")
+    finish(page)
+    until(lambda: page.evaluate("_glide.to === null"))
+    asked = page.locator(".msg-row.user").nth(1).bounding_box()
+    log = page.locator("#log").bounding_box()
+    assert 0 <= asked["y"] - log["y"] <= 30, "the question is at the top of what is in view"
+
+
 def test_nothing_moves_under_a_selection_or_a_reader(app, page) -> None:
     app[1].pace = 0.02
     say(page, "long")

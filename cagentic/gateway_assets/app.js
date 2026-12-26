@@ -633,7 +633,12 @@ function scrollDown(force){
 function showAsked(row,waited){
   _asked=row; if(_drawing) return;
   if(!waited){ _stick=true; dropSelection(); }
-  fitRoom(); if(_stick) moveTo(_askedTop,true);
+  fitRoom();
+  // The message box has just given up the room of its file or its lines, and the browser moved the
+  // chat's end down with it. That looked like a person scrolling up, and the question stayed half
+  // under the box, with the whole answer below the edge.
+  _lastTop=log.scrollTop;
+  if(_stick) moveTo(_askedTop,true);
   syncJump();
 }
 function dropSelection(){
