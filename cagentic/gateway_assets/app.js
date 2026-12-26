@@ -2315,8 +2315,9 @@ function finishToolRow(row,t){
   row.classList.remove('pending','ok','bad','unrun');
   closeCard(row,t);
   if(chip){ showMemoryLine(row,chip,t.undo); return; }
-  // The card itself stands below and says what was done.
-  if(t.ok===true&&row.dataset.name==='show_widget'&&/^OK: displayed /.test(t.first_line||'')){
+  // The card itself stands below and says what was done. So does a question with its answer: "Asked
+  // you a question", with the question once more, came in above it the moment it was answered.
+  if(t.ok===true&&(row._asked||row.dataset.name==='show_widget'&&/^OK: displayed /.test(t.first_line||''))){
     const box=row.closest('.tool-activity'); row.remove();
     if(box.querySelector('.tool-row')) syncToolActivity(box); else box.remove();
     return;
@@ -2557,10 +2558,14 @@ function openCard(){ return log.querySelector('.perm-box:not(.decided)'); }
 const FIELDS='input,textarea,select,[contenteditable]', CONTROLS=FIELDS+',button,a,summary,[role="menu"]';
 function inUse(el,what=CONTROLS){ return !!(el&&el.closest&&el.closest(what)); }
 function menuOpen(){ return modelMenuOpen()||!$('#headerMenu').classList.contains('hidden')||!$('#ctxMenu').classList.contains('hidden'); }
-function placeCard(box,tool,settle){
+// The step that waits for a card. A model may write `bash` where the card says `run_bash`: then it
+// is the call that waits.
+function stepOfCard(tool){
   const waiting=[...live.toolRows.values()].filter(r=>r.classList.contains('pending'));
-  // A model may write `bash` where the card says `run_bash`: then it is the call that waits.
-  const row=waiting.filter(r=>r.dataset.name===tool).pop()||waiting.pop();
+  return waiting.filter(r=>r.dataset.name===tool).pop()||waiting.pop();
+}
+function placeCard(box,tool,settle){
+  const row=stepOfCard(tool);
   if(row){ row._closeCard=settle; box._row=row; }
   asking(box,true);
   addPart(box); holdCard(box); scrollDown(); syncHint();
@@ -2838,6 +2843,7 @@ function showQuestion(d,saved){
     box.innerHTML=question+'<div class="ask-said">'+esc(text===SKIPPED?'Skipped':text)+'</div>';
     if(focused&&!_visibleDialog()) input.focus({preventScroll:true});
   };
+  const step=stepOfCard('ask_user_question'); if(step) step._asked=true;
   if(saved){ addPart(box); settle(d.answer||'Not answered'); return; }
   box._prompt=d.id; box._answered=a=>{ settle(a||'Not answered'); asking(box,false); };
   box.innerHTML=question;

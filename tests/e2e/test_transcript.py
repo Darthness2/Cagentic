@@ -795,6 +795,8 @@ def test_an_answer_does_not_send_the_view_away_from_the_reply(app, page) -> None
     finish(page)
     until(lambda: view(page)["below"] <= 1)
     assert "More 39." in page.inner_text(".j-thread") and page.evaluate("lost") == 0
+    # The card has the question and the answer: no line above it says the question once more.
+    assert page.inner_text(".j-thread").count("Which?") == 1
 
 
 def test_nothing_moves_under_a_selection_or_a_reader(app, page) -> None:
