@@ -487,6 +487,8 @@ body {
 .msg-row.assistant .msg-actions.reply { padding-left: 0; }
 .msg-row.assistant.tool-only .msg-actions.reply,
 .msg-row.assistant.tool-only .msg-body:empty { display: none; }
+/* What a helper found by itself is nobody's answer: there is no question to ask once more. */
+.msg-row.assistant.apart [data-act="regen"] { display: none; }
 /* The mark on its own, the way the app draws it beside a reply — it used to sit in a bordered,
    shadowed chip that nothing on iOS has, which made the same mark read as a different element. */
 .j-avatar {
@@ -3051,8 +3053,8 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .tool-row:not(.pending):not(.bad) .tool-ok { display: block; }
 .tool-row.bad .tool-bad { display: block; color: var(--hot); }
 .tool-row.unrun .tool-bad { color: var(--text-dim); }
-.tool-row.pending .tool-spin {
-  display: block; width: 10px; height: 10px; border-radius: var(--r-pill);
+.tool-row.pending .tool-spin, .queue-row .tool-spin {
+  display: block; flex: none; width: 10px; height: 10px; border-radius: var(--r-pill);
   border: 1.5px solid var(--border-h); border-top-color: var(--text);
   animation: spin .8s linear infinite;
 }
@@ -3124,7 +3126,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 @media (prefers-reduced-motion: reduce) {
   .think-box.live .think-label,
   .thinking-row .thinking-label { animation: none; background: none; color: var(--text-2); }
-  .tool-row.pending .tool-spin { animation: none; }
+  .tool-row.pending .tool-spin, .queue-row .tool-spin { animation: none; }
   .cursor > :last-child::after, .cursor li:last-child::after { animation: none; }
 }
 
@@ -3200,6 +3202,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .queue-row { display: flex; align-items: center; gap: var(--s-1); min-height: 32px; font-size: var(--fs-sm); }
 .queue-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
 .queue-files { flex: none; margin-right: var(--s-2); color: var(--text-dim); font-size: var(--fs-xs); }
+.queue-row .tool-spin { margin-right: var(--s-1); }
 .queue-row .icon-btn.sm { flex: none; width: 28px; height: 28px; }
 .queue-row .icon-btn.sm .ico { width: 14px; height: 14px; }
 

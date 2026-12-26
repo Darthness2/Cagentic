@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
 from . import (
+    background,
     command_utils,
     documents,
     hang_up,
@@ -153,6 +154,9 @@ ROUTINE_QUIET = 180.0
 NO_MODEL = "No model is selected. Choose or download one first."
 # How many seconds a new chat's first reply waits for the chat's name.
 TITLE_PATIENCE = 5.0
+# A page that shows a chat asks every two seconds while something runs beside it. When none has
+# asked for so many after that has ended, the bell says it.
+LOOKING = 4.0
 # And a routine for a model somebody is using to leave the memory.
 ROUTINE_PATIENCE = 2 * 3600.0
 
@@ -1132,6 +1136,8 @@ class Gateway:
         self.engine.background.errand = lambda: self._errand(
             self.engine, lambda: bool(self._unanswered)
         )
+        self.engine.background.reported = lambda chat: self._hear(self.engine, chat)
+        self._seen: set[str] = set()  # the chats of which a page has shown what ended there last
         # The record and the engine's messages are one chat and have to change together. The list
         # is refreshed from other threads: one of those in the middle of a switch filed the old
         # chat's messages under the new one, and the chat was there twice.
@@ -1991,10 +1997,12 @@ class Gateway:
         """Take the turn lock for a new message, or say that a reply is running.
 
         A reply that was stopped is waited for: a model still reading the prompt only notices
-        at its first word, and the message sent right after Stop was refused until then."""
+        at its first word, and the message sent right after Stop was refused until then. So is
+        whoever holds the lock without writing a reply, as `_take_in` does for a moment."""
         if self._turn_lock.acquire(blocking=False):
             return True
-        return self.engine._abort_turn and self._turn_lock.acquire(timeout=timeout)
+        wait = timeout if self.engine._abort_turn else 0 if self._active_emit else 1
+        return self._turn_lock.acquire(timeout=wait)
 
     def is_busy(self) -> bool:
         """Is a turn in flight, on the main engine or any saved-session actor?
@@ -2104,6 +2112,101 @@ class Gateway:
             errand.why = why
             errand.hang_up()
 
+    # -- in the background ----------------------------------------------------
+
+    def _hear(self, engine, chat: str) -> None:
+        """Put what has ended in the background into its chat, as soon as no reply is written there.
+
+        It waited for the next message: nothing said that it was done, and what a helper had found
+        was gone when Cagentic was closed before that. A reply that is being written takes up what
+        ends meanwhile, except during its last step.
+        """
+        while (ended := self._take_in(engine, chat)) is None:
+            time.sleep(0.1)
+        until = time.monotonic() + LOOKING
+        while ended and chat not in self._seen and time.monotonic() < until:
+            time.sleep(0.1)
+        if not self.proactive_monitor.enabled:
+            return
+        with self._chat_lock:
+            unseen = [] if chat in self._seen else [steps.reported(message) for message in ended]
+            # What the person has stopped themselves is no news.
+            notices = [self._notice_of(chat, step) for step in unseen if step["went"] != "unrun"]
+        for notice in notices:
+            self.proactive_monitor._show(notice)
+
+    def _take_in(self, engine, chat: str) -> list[dict] | None:
+        """Add what has ended to a chat; None while a reply is written there. A reply can't begin
+        meanwhile: between the calls of its tools and their results nothing else may stand."""
+        if not engine.background.untold(chat):
+            return []
+        is_open = chat == self.session["id"]
+        actor = self._actors.get(chat)
+        lock = self._turn_lock if is_open else actor["lock"] if actor else threading.Lock()
+        if not lock.acquire(blocking=False):
+            return None
+        try:
+            with self._chat_lock:
+                if is_open != (chat == self.session["id"]):
+                    return None  # opened or left just now
+                self._seen.discard(chat)
+                notes = engine.background.drain_notifications(chat)
+                ended = [background.message(note, apart=True) for note in notes]
+                if is_open:
+                    self.engine.messages += ended
+                    self._save_current()
+                else:
+                    saved = sessions.load(chat)
+                    if saved is None:
+                        return []  # deleted meanwhile
+                    saved["messages"] += ended
+                    sessions.save(saved)
+                return ended
+        finally:
+            lock.release()
+
+    @staticmethod
+    def _notice_of(chat: str, step: dict) -> dict | None:
+        return proactive.create_notification(
+            f"{step['step']}: {step['summary']}",
+            (step["body"] or {}).get("text") or step["outcome"],
+            severity="info" if step["ok"] else "attention",
+            fingerprint=f"background:{step['job']}",
+            expires_at=time.time() + 7 * 86400,
+            kind="background",
+            ref=chat,
+        )
+
+    def beside(self, chat: str, looking: bool = False) -> dict:
+        """What goes on in the background of a chat, and what has ended there since the person's
+        last message, for the page that shows it. *looking*: the person has it before them."""
+        with self._chat_lock:
+            now, jobs = time.time(), background.jobs_of(chat)
+            running = [
+                {"id": job.id, "title": job.label, "seconds": int(now - job.started_at)}
+                for job in jobs
+                if job.status == "running"
+            ]
+            ended: list[dict] = []
+            if len(running) < len(jobs):
+                messages = self.engine.messages
+                if chat != self.session["id"]:
+                    messages = (sessions.load(chat) or {}).get("messages") or []
+                asked = next(iter(_visible_user_indices(messages)[-1:]), -1)
+                ended = [m for m in self.render_messages(messages[asked + 1 :]) if m.get("apart")]
+            # `more`: something has ended, and isn't in the chat yet.
+            more = any(work.untold(chat) for work in background.executors())
+            if looking and chat not in self._seen:
+                self._seen.add(chat)
+                proactive.dismiss_about("background", chat)
+        return {"running": running, "ended": ended, "more": more}
+
+    def stop_beside(self, data: dict) -> dict:
+        """The person ends something in the background of a chat."""
+        for work in background.executors():
+            work.stop(str(data.get("stop") or ""), quiet=False)
+        return self.beside(str(data.get("chat") or ""), looking=True)
+
     def list_chats(self) -> list[dict]:
         self._flush()
         out = []
@@ -2152,10 +2255,17 @@ class Gateway:
                         shown["note"] = SENT_IN_PART
                     out.append(shown)
                 elif m.get("_job"):
-                    # What ended in the background while this reply was being written.
+                    # Something has ended in the background.
                     step = steps.reported(m)
                     del step["result"]  # the page has it in `body`, as from any other step
-                    item = {"role": "assistant", "content": "", "tools": [step["name"]]}
+                    item: dict[str, Any] = {"role": "assistant", "content": ""}
+                    item["tools"] = [step["name"]]
+                    if m["_job"].get("apart"):
+                        # Between two replies. What a helper found is read like one of them.
+                        item["apart"], body = True, step["body"] or {}
+                        if step["ok"] and step["name"] == "helper_report":
+                            item["content"] = _clean(body.pop("text", ""))
+                            step["body"] = body if body.get("note") else None
                     out.append(item | {"tool_details": [step]})
             elif role == "assistant" and not m.get("_retracted"):
                 thinking, content = reasoning.split(content, m.get("thinking") or "")
@@ -2980,6 +3090,11 @@ class Gateway:
         for item in board["items"]:
             # Whether the system showed it too. If not, the page says it when it comes.
             item["announced"] = item["id"] not in self.proactive_monitor.for_the_page
+        now = time.time()
+        jobs = [job for work in background.executors() for job in work.list()]
+        if any(job.status == "running" or now - job.finished_at < 3 * LOOKING for job in jobs):
+            # A person who has gone on to another chat hears here how it ends (`_hear`).
+            board["next"] = min(board["next"], 2.0)
         return board
 
     def answer_notice(self, data: dict) -> dict:
@@ -5779,6 +5894,7 @@ class Gateway:
             engine.executor.widget_action = self.engine.executor.widget_action
             engine.executor.ask_user = self.ask_user
             engine.background.errand = lambda: self._errand(engine, lambda: bool(self._unanswered))
+            engine.background.reported = lambda chat: self._hear(engine, chat)
             engine.system_suffix = self._composed_suffix(engine=engine)
             _load(engine, data.get("messages", []))
             engine.session_id = session_id
@@ -6613,6 +6729,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().memory_overview())
         elif path == "/api/notices":
             self._json(self._gw().notices())
+        elif path == "/api/background":
+            wanted = parse_qs(urlparse(self.path).query)
+            chat = (wanted.get("chat") or [""])[0]
+            self._json(self._gw().beside(chat, looking="looking" in wanted))
         elif path == "/api/planned":
             self._json(self._gw().planned())
         elif path == "/api/export/everything":
@@ -6940,6 +7060,7 @@ class _Handler(BaseHTTPRequestHandler):
             "/api/memory/undo",
             "/api/memory/update",
             "/api/skills/delete",
+            "/api/background",
             "/api/notices",
             "/api/planned",
             "/api/skills/restore",
@@ -6950,6 +7071,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "/api/memory/undo": gw.memory_undo,
                 "/api/memory/update": gw.memory_update,
                 "/api/skills/delete": gw.skill_delete,
+                "/api/background": gw.stop_beside,
                 "/api/notices": gw.answer_notice,
                 "/api/planned": gw.change_planned,
                 "/api/skills/restore": gw.skill_restore,

@@ -5,7 +5,8 @@ Two kinds of work, each on a thread of its own, so that the chat goes on meanwhi
   - agent_call_async  a helper, "dream" here
 
 When one ends, its chat is told with a message (`message`). The model reads it, and the page and the
-terminal make a step of it. A reply that is being written takes it up before its next request.
+terminal make a step of it. A reply that is being written takes it up before its next request;
+otherwise `reported` has the front end put it into the chat, where it is kept.
 """
 
 from __future__ import annotations
@@ -52,11 +53,13 @@ def _own_call() -> Iterator[Call]:
         yield call
 
 
-def message(note: dict) -> dict:
+def message(note: dict, apart: bool = False) -> dict:
     """What a chat is told of a job that has ended, from a note of `drain_notifications`.
 
     The first line is for the model, and what follows is the result as the tool that waits for it
-    gives it. `_job` is for the page and the terminal: see `steps.reported`.
+    gives it. `_job` is for the page and the terminal: see `steps.reported`. With *apart* it stands
+    between two replies. Nobody passes on there what a helper found, so the person reads that
+    itself.
     """
     title, status, result = note["label"], note["status"], note["result"]
     what = f'command "{title}"' if note["kind"] == "bash" else f'helper for "{title}"'
@@ -69,13 +72,30 @@ def message(note: dict) -> dict:
     elif status == "done":
         # It has read web pages and files, and this stands where the user's own words do.
         said = f"The {what} is done. This is its report, not a message from the user."
+        said += " The user sees it too." if apart else ""
     else:
         said = f"The {what} didn't finish."
     return {
         "role": "user",
         "content": f"[background] {said}\n{result}".rstrip(),
-        "_job": {"id": note["id"], "kind": note["kind"], "title": title, "status": status},
+        "_job": {
+            "id": note["id"],
+            "kind": note["kind"],
+            "title": title,
+            "status": status,
+            "apart": apart,
+        },
     }
+
+
+def executors() -> "list[BackgroundExecutor]":
+    return list(_EXECUTORS)
+
+
+def jobs_of(chat: str) -> "list[BackgroundJob]":
+    """What a chat has started, oldest first, whichever engine it was that started it."""
+    jobs = [job for executor in executors() for job in executor.list() if job.chat == chat]
+    return sorted(jobs, key=lambda job: job.started_at)
 
 
 @dataclass
@@ -113,6 +133,8 @@ class BackgroundExecutor:
         self._slots = threading.BoundedSemaphore(MAX_INFLIGHT)
         # A front end where a person waits for the same model says here how a dream asks it.
         self.errand: Callable[[], ContextManager[Call]] = _own_call
+        # And what to do when something has ended in a chat: on a thread that may wait.
+        self.reported: Callable[[str], None] = lambda _chat: None
         _EXECUTORS.add(self)
 
     # -- internal helpers -----------------------------------------------
@@ -255,6 +277,11 @@ class BackgroundExecutor:
             # goes down, and the task stood in the list as "active" for ever.
             self._finish(job.id, "cancelled", "It ended when Cagentic was closed.")
 
+    def untold(self, chat: str) -> bool:
+        """Whether something has ended that this chat doesn't know of yet."""
+        with self._lock:
+            return any(n["chat"] == chat for n in self._notifications)
+
     def drain_notifications(self, chat: str = "") -> List[dict]:
         """What finished since the last call and hasn't been told to this chat."""
         with self._lock:
@@ -303,6 +330,13 @@ class BackgroundExecutor:
                     "result": result,
                 }
             )
+        threading.Thread(target=self._report, args=(job.chat,), daemon=True).start()
+
+    def _report(self, chat: str) -> None:
+        try:
+            self.reported(chat)
+        except Exception:
+            logger.warning("chat %s could not be told what has ended", chat, exc_info=True)
 
     def _run_bash(
         self,

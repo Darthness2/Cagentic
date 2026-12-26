@@ -14,6 +14,7 @@ import pytest
 from test_before_the_first_word import FakeOllama, Turn, _until
 
 from cagentic import gateway as gateway_module
+from cagentic import proactive, sessions
 from cagentic.agent import Agent, _RenderState, render_event
 from cagentic.background import BackgroundExecutor, message
 from cagentic.engine import Message, QueryEngine
@@ -162,6 +163,99 @@ def test_what_the_model_has_read_itself_is_not_told_again(tmp_path) -> None:
         jobs.wait(job, timeout=5)
         assert "Found it." in dispatch(tool, {name: job}, ctx)
         assert jobs.drain_notifications() == []
+
+
+# ------------------------------------------------------ and when nothing is written --
+
+
+def rung(chat: str = "") -> list[dict]:
+    """The notices about work in the background, which the bell shows."""
+    return [n for n in proactive.board()["items"] if n["kind"] == "background"]
+
+
+def test_what_a_helper_found_is_there_without_another_message(gw, ollama) -> None:
+    send_a_helper(gw, ollama)
+    chat = gw.session["id"]
+    [job] = gw.beside(chat)["running"]
+    assert (job["title"], gw.beside(chat)["ended"]) == ("Read it all", [])
+    ollama.can_work.set()
+    _until(lambda: gw.beside(chat)["ended"])
+    now = gw.beside(chat, looking=True)
+    assert (now["running"], now["more"]) == ([], False)
+    [shown] = now["ended"]
+    assert shown["content"] == "All done."
+    assert shown["tool_details"][0]["step"] == "A helper finished"
+    # It is kept, so closing Cagentic doesn't lose it, and it looks the same when opened again.
+    assert sessions.load(chat)["messages"][-1]["content"].endswith("All done.")
+    assert gw.current_chat()["messages"][-1] == shown
+    # The model hears of it with the next message, once.
+    assert Turn(gw, "What did it find?").ends_within(5)
+    assert str(ollama.chats()[-1]["messages"]).count("The helper for") == 1
+    assert gw.beside(chat)["ended"] == []  # that was before this message
+
+
+def test_the_bell_says_it_when_nobody_was_looking(gw, ollama, monkeypatch) -> None:
+    monkeypatch.setattr(gateway_module, "LOOKING", 0.2)
+    send_a_helper(gw, ollama)
+    chat = gw.session["id"]
+    gw.beside(chat, looking=True)
+    gw.new_chat()
+    assert gw.notices()["next"] <= 3  # the page of another chat asks often meanwhile
+    ollama.can_work.set()
+    _until(rung)
+    [notice] = rung()
+    assert notice["title"] == "A helper finished: Read it all"
+    assert (notice["detail"], notice["chat"]) == ("All done.", chat)
+    assert gw.current_chat()["messages"] == []  # not into the chat that is open by now
+    gw.load_chat(chat)
+    assert gw.beside(chat, looking=True)["ended"][0]["content"] == "All done."
+    assert rung() == []
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_the_bell_is_quiet_about_what_the_person_sees_or_stopped(
+    gw, ollama, monkeypatch, stopped
+) -> None:
+    monkeypatch.setattr(gateway_module, "LOOKING", 0.5)
+    job = send_a_helper(gw, ollama)
+    chat = gw.session["id"]
+    if stopped:
+        gw.stop_beside({"stop": job, "chat": "another"})
+    ollama.can_work.set()
+    _until(lambda: gw.beside(chat, looking=not stopped)["ended"])
+    [step] = gw.beside(chat)["ended"][0]["tool_details"]
+    assert step["outcome"] == ("You stopped it" if stopped else "")
+    time.sleep(0.8)
+    assert rung() == []
+
+
+def test_a_chat_that_was_deleted_stays_deleted(gw, ollama) -> None:
+    send_a_helper(gw, ollama)
+    chat = gw.session["id"]
+    gw.delete_chat(chat)
+    ollama.can_work.set()
+    _until(lambda: gw.engine.background.list()[-1].status != "running")
+    time.sleep(0.3)
+    assert sessions.load(chat) is None and rung() == []
+
+
+def test_it_waits_for_the_reply_that_is_being_written(gw, ollama) -> None:
+    # Between the calls of a reply's tools and their results nothing else may stand: OpenAI and
+    # Anthropic refuse such a chat from then on.
+    send_a_helper(gw, ollama)
+    said = len(gw.engine.messages)
+    assert gw._claim_turn()
+    try:
+        gw._active_emit = lambda *_: None
+        ollama.can_work.set()
+        _until(lambda: gw.engine.background.list()[-1].status == "done")
+        time.sleep(0.3)
+        assert len(gw.engine.messages) == said
+        assert not gw._claim_turn()  # it is a reply that holds this
+        gw._active_emit = None
+    finally:
+        gw._turn_lock.release()
+    _until(lambda: len(gw.engine.messages) == said + 1)
 
 
 # ------------------------------------------------------------------------ Stop --
