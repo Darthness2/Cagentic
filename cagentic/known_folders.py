@@ -27,7 +27,7 @@ _NAMES = {
 
 
 def _registered() -> dict[str, str]:
-    if sys.platform != "win32":
+    if sys.platform != "win32" or os.name != "nt":  # tests pretend to be there with the first
         return {}
     import winreg
 
