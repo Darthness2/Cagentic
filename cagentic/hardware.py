@@ -327,7 +327,8 @@ def _wait_for_the_card() -> None:
 # -------------------------------------------------------------------- fit --
 
 # Kinds of model (GGUF architectures, without punctuation) that use a part of themselves at a time.
-# Those whose name ends in "moe" say so, with a number or without.
+# Those whose name ends in "moe" say so, with a number or without. A file of the others says it as
+# `<kind>.expert_count` in its first 64 KB: read from the 200 kinds people download in Dec 2026.
 _MIXTURES = frozenset(
     {
         *("qwen3next", "qwen4exp", "gptoss", "llama4", "dbrx", "grok", "arctic", "jamba", "olmoe"),
@@ -335,7 +336,11 @@ _MIXTURES = frozenset(
         *("inkling2", "inkling2loop", "nemochonk", "mistral4", "mistral5", "mimo2"),
         *("minimaxm2", "minimaxm3"),
         *("hyv3", "hyv4", "hyv4flash", "hunyuanmoe", "laguna", "flint", "step35"),
-        *("kimik2", "kimik3", "kimilinear", "dots1", "cogvlmmoe"),
+        *("kimik2", "kimik3", "kimik31", "kimilinear", "dots1", "dots3note", "cogvlmmoe"),
+        *("bailinghybrid", "bienenelfe1", "clef2", "clefomni", "ernie55", "gigachat4", "glmloop"),
+        *("inkling", "k2horizon", "kolibri1", "longcatflash", "longcatflashngram", "maple"),
+        *("longcatflashsparse", "mellum", "musespark", "olala", "raon1", "solaropen2", "step5"),
+        *("xing40", "zaya", "zaya1"),
     }
 )
 # Kinds that keep only a part of the conversation in full, and so need little memory for it: 5 to
