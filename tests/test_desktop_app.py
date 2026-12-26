@@ -1037,6 +1037,27 @@ def test_a_quit_that_throws_a_download_away_asks_first(tmp_path, monkeypatch):
     assert app._stop.is_set() and app.window.destroyed
 
 
+def test_a_quit_in_the_middle_of_a_reply_asks_first(tmp_path, monkeypatch):
+    # It ended the reply without a word, also one in a chat that wasn't on the screen.
+    app = downloading_app(tmp_path, monkeypatch, answers=[False])
+    app.gateway.quit_warning = lambda: ""
+    unfinished = 'The reply in "Heat pump" isn\'t finished. If you quit now, it ends there.'
+    app.gateway.replies_warning = lambda: unfinished
+    app.quit()
+    [question] = app.window.questions
+    assert (question["message"], question["no"]) == (unfinished, "Not now")
+    assert not app.window.destroyed
+
+    # Both at once: the update waits for the download first, and the question names the two.
+    app.gateway.quit_warning = lambda: LOST
+    assert app._restart_cuts_off() == "download"
+    app.window.answers = [True]
+    app.quit()
+    assert app.window.questions[-1]["message"] == f"{LOST} {unfinished}"
+    assert app.window.questions[-1]["no"] == "Keep downloading"
+    assert app.window.destroyed
+
+
 def test_nothing_is_asked_when_nothing_is_lost(tmp_path, monkeypatch):
     app = downloading_app(tmp_path, monkeypatch, answers=[False])
     app.gateway.quit_warning = lambda: ""

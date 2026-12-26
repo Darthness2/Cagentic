@@ -932,7 +932,7 @@ class DesktopApp:
         """What an update waits for, in `UpdateManager`'s words."""
         if self.gateway is None:
             return ""
-        if self._lost_by_quitting():
+        if self._warning("quit_warning"):
             return "download"
         return "reply" if self.gateway.is_busy() else ""
 
@@ -1009,8 +1009,13 @@ class DesktopApp:
             self._quit_now()
 
     def _lost_by_quitting(self) -> str:
-        """The gateway's sentence about the downloads a quit would throw away, or "" for nothing."""
-        warning = getattr(self.gateway, "quit_warning", None)
+        """The gateway's sentences about the downloads a quit would throw away and the replies it
+        would cut short, or "" for nothing."""
+        said = [self._warning("quit_warning"), self._warning("replies_warning")]
+        return " ".join(filter(None, said))
+
+    def _warning(self, which: str) -> str:
+        warning = getattr(self.gateway, which, None)
         try:
             return str(warning() or "") if callable(warning) else ""
         except Exception:
@@ -1033,7 +1038,9 @@ class DesktopApp:
                 if not asked:
                     self.bring_forward()
                     asked = True
-                question = {"title": title, "message": lost, "yes": yes, "no": "Keep downloading"}
+                only_replies = lost == self._warning("replies_warning")
+                no = "Not now" if only_replies else "Keep downloading"
+                question = {"title": title, "message": lost, "yes": yes, "no": no}
                 if not self._ask_page(question):
                     return self._ask_in_a_box(title, f"{lost}\n\n{yes}?")
                 if self._answered.wait(ASK_AGAIN):

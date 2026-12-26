@@ -3505,6 +3505,18 @@ class Gateway:
         so_far = f"{fmt_bytes(row['completed'])} of {fmt_bytes(row['total'])}"
         return f"{row['label']} is still downloading: {_percent(row)}%, {so_far}. {lost}"
 
+    def replies_warning(self) -> str:
+        """The same about the replies that are being written, in whichever chat."""
+        titles = [c.session.get("title") for c in self._all_chats() if c.emit is not None]
+        named = [f'"{title}"' for title in titles if title not in (None, "", "untitled")]
+        if not titles:
+            return ""
+        if len(titles) == 1:
+            where = f" in {named[0]}" if named else ""
+            return f"The reply{where} isn't finished. If you quit now, it ends there."
+        where = f": in {', '.join(named[:-1])} and {named[-1]}" if len(named) in (2, 3) else ""
+        return f"{len(titles)} replies aren't finished{where}. If you quit now, they end there."
+
     def cancel_pull(self, model: str) -> dict:
         (self.big_pulls if local_models.is_big(model) else self.pulls).cancel(model)
         return {"pulls": self.list_pulls()}

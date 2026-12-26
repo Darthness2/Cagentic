@@ -583,13 +583,20 @@ def test_what_the_chats_have_in_common_counts_in_all_of_them_at_once(gw, model) 
 
 
 def test_quitting_ends_every_reply_and_keeps_what_there_is_of_it(gw, model) -> None:
-    chats, pages = [], []
+    assert gw.replies_warning() == ""
+    chats, pages, asked_first = [], [], []
     for words in ("first", "second"):
         chats.append(gw.session["id"])
         pages.append(send(gw, f"{words} story"))
         model.say(f"{words} begins", to=words)
         until(lambda: pages[-1].text().endswith("begins"))
+        asked_first.append(gw.replies_warning())
         new_chat(gw)
+    assert asked_first == [
+        'The reply in "first story" isn\'t finished. If you quit now, it ends there.',
+        '2 replies aren\'t finished: in "first story" and "second story". '
+        "If you quit now, they end there.",
+    ]
     model.say(" and goes on", to="first")
     model.say(" and goes on", to="second")
     gw.end_replies()
