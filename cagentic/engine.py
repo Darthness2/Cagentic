@@ -1297,7 +1297,9 @@ def event_payload(event: "Message") -> dict:
     return payload
 
 
-def normalize_messages_for_api(messages: list[dict], model: str = "") -> list[dict]:
+def normalize_messages_for_api(
+    messages: list[dict], model: str = "", old_thoughts: bool = False
+) -> list[dict]:
     """The chat as a request: the part *model* still sees, in a shape every model accepts.
 
     All of it on copies. Merging and dropping used to be done to the chat itself, so two
@@ -1309,8 +1311,9 @@ def normalize_messages_for_api(messages: list[dict], model: str = "") -> list[di
     # A model that is part-way through a request (it called a tool) picks up where its reasoning
     # left off. For an answered request the reasoning is spent: chat templates drop it, and
     # sending it anyway fills a small window with thoughts about old questions. A client whose
-    # provider has no field for it leaves it out.
-    request = max((i for i, m in enumerate(shown) if m.get("role") == "user"), default=-1)
+    # provider has no field for it leaves it out, and one that must have all of it says so.
+    asked = (i for i, m in enumerate(shown) if m.get("role") == "user" and not old_thoughts)
+    request = max(asked, default=-1)
     out: list[dict] = []
     for i, m in enumerate(shown):
         cleaned = {k: v for k, v in m.items() if k in keep_keys}
@@ -2935,7 +2938,9 @@ class QueryEngine:
         return options
 
     def _request_messages(self) -> list[dict]:
-        messages = normalize_messages_for_api(self.messages, self.model)
+        insists = getattr(self.client, "wants_old_thoughts", None)
+        old = insists is not None and insists(self.model)
+        messages = normalize_messages_for_api(self.messages, self.model, old_thoughts=old)
         if any(m.get("images") for m in messages) and self.sees_pictures() is False:
             # Ollama drops the picture without a word, and the model describes one it never saw.
             for m in messages:

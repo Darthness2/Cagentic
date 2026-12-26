@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 import requests
 
 from . import hang_up
-from .ollama_client import OllamaError, _error_text, _reason
+from .ollama_client import OllamaError, ToolsUnsupportedError, _error_text, _reason
 
 # How long to wait before asking a service again, each time that didn't help. All of them while
 # it takes no more for the moment, or where a job in the middle would be lost. Otherwise the first
@@ -118,6 +118,10 @@ _NO_CREDIT = (
 _SPENT = ("spend_limit", "usage_limit_exceeded", "specified api usage limits", "billing_hard_limit")
 _BUSY = ("overloaded", "slow_down", "at capacity")
 _NOT_FROM_HERE = ("unsupported_country", "territory not supported", "location is not supported")
+# An account that has to be set up otherwise first: Anthropic, OpenRouter and OpenAI, in this order.
+_NOT_FOR_YOU = ("data retention", "data policy", "must be verified")
+# Not everybody has a 404 for it: DeepSeek, Mistral and Groq, in this order.
+_NO_SUCH_MODEL = ("model_not_found", "model not exist", "invalid_model", "model_decommissioned")
 # OpenAI's names for it, Azure's, and the words of those that have no name for it.
 _DECLINED_RX = re.compile(
     r"\b(?:cyber|bio|misalignment|content)_policy|content_filter|content management policy"
@@ -259,12 +263,12 @@ def explain_refusal(
             "another model.",
             "",
         )
-    if status == 403 or "data retention" in about or "must be verified" in about:
+    if status == 403 or has(_NOT_FOR_YOU):
         return (
             f"{service} doesn't let this key use {name} ({reason}). Pick another model.",
             "",
         )
-    if status == 404 or "model_not_found" in about:
+    if status == 404 or has(_NO_SUCH_MODEL):
         return f"{service} doesn't offer {name} to this key. Pick another model.", ""
     if status == 429 or "rate_limit" in about:
         return (
@@ -274,6 +278,9 @@ def explain_refusal(
         )
     if has(_BUSY):
         return f"{service} has too much to do right now.{_LATER}", "busy"
+    if "tool_use_failed" in about:
+        # Groq reads the model's text for the calls in it. The next text is another one.
+        return f"{name} wrote a step that {service} couldn't read.{_LATER}", "again"
     if status == 413:
         return (
             f"This is more than {service} takes at once. Send fewer or smaller pictures, or start "
@@ -439,9 +446,14 @@ def read_usage(raw: Any) -> dict[str, int]:
 
 
 def read_events(response: requests.Response) -> Iterator[dict]:
-    """The JSON of every event in a stream. The "[DONE]" that ends some comes as an empty one."""
+    """The JSON of every event in a stream. The "[DONE]" that ends some comes as an empty one, and
+    an answer in one piece, from a server that doesn't stream, as the only one."""
+    whole: list[str] = []
     for raw in response.iter_lines():
         line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+        if whole or line.startswith("{"):
+            whole.append(line)
+            continue
         if not line.startswith("data:"):
             continue  # the event's name, which its data repeats, or a sign of life
         payload = line[5:].strip()
@@ -452,6 +464,9 @@ def read_events(response: requests.Response) -> Iterator[dict]:
             event = json.loads(payload)
             if isinstance(event, dict):
                 yield event
+    with contextlib.suppress(json.JSONDecodeError):
+        if whole:
+            yield json.loads("\n".join(whole))
 
 
 _BUILTIN_MODELS = [
@@ -465,15 +480,146 @@ _BUILTIN_MODELS = [
 ]
 
 
-def _reasoning_in(message: dict) -> str:
-    """Reasoning, for the servers that send it: DeepSeek, llama.cpp and older vLLM call the field
-    `reasoning_content`, OpenRouter and newer vLLM `reasoning`. OpenAI itself sends none."""
-    text = message.get("reasoning_content") or message.get("reasoning")
-    return text if isinstance(text, str) else ""
-
-
 def _make_call_id() -> str:
     return f"call_{uuid.uuid4().hex[:12]}"
+
+
+def _words(content: Any, kind: str) -> str:
+    """What a text says, or the parts of this *kind* where it comes as a list, as Mistral's does
+    from a model that thinks: [{"type": "thinking", "thinking": [{"type": "text", ...}]}]."""
+    if not isinstance(content, list):
+        return str(content or "") if kind == "text" else ""
+    parts = [part for part in content if isinstance(part, dict) and part.get("type") == kind]
+    return "".join(_words(part.get(kind), "text") for part in parts)
+
+
+class _Reply:
+    """A reply of `/chat/completions` while it arrives, whoever writes it.
+
+    Everybody copied OpenAI's protocol, each with an accent of its own: there are four places for
+    the reasoning, and calls come without a number, all with the same one, with their name or a
+    new id in every piece, or outside of a list. An answer that isn't streamed is one large piece.
+    """
+
+    def __init__(self) -> None:
+        self.text = self.thinking = self.end = ""
+        self.usage: Any = None
+        self.calls: list[dict] = []
+        self.thinks_in = ""  # the field that this service has for reasoning
+        self.details: list[dict] = []  # OpenRouter's, for the signatures in them
+        self._numbered: dict[Any, dict] = {}
+
+    def read(self, chunk: dict) -> Iterator[tuple[str, str]]:
+        """Take in the next piece. Yields what of it a person reads."""
+        choice = (chunk.get("choices") or [None])[0] or {}
+        self.usage = chunk.get("usage") or choice.get("usage") or self.usage
+        self.end = choice.get("finish_reason") or self.end
+        piece = choice.get("delta") or choice.get("message") or {}
+        thought = _words(piece.get("content"), "thinking")
+        if thought:
+            self.thinks_in = "content"
+        for field in ("reasoning_content", "reasoning"):
+            if not thought and isinstance(piece.get(field), str):
+                thought, self.thinks_in = piece[field], self.thinks_in or field
+        if isinstance(piece.get("reasoning_details"), list):
+            self.thinks_in = "reasoning_details"
+            for detail in piece["reasoning_details"]:
+                said = self._add_detail(detail) if isinstance(detail, dict) else ""
+                thought = thought or said
+        if thought:
+            self.thinking += thought
+            yield ("thinking", thought)
+        # A model that says no does so in a field of its own.
+        if text := _words(piece.get("content"), "text") or str(piece.get("refusal") or ""):
+            self.text += text
+            yield ("delta", text)
+        calls = piece.get("tool_calls") or []
+        for call in [calls] if isinstance(calls, dict) else calls:
+            if isinstance(call, dict):
+                self._add_call(call)
+
+    def _add_detail(self, detail: dict) -> str:
+        """Words that follow each other are one piece until it is signed. Returns the words."""
+        last = self.details[-1] if self.details else {}
+        words = {"reasoning.text": "text", "reasoning.summary": "summary"}.get(
+            str(detail.get("type")), ""
+        )
+        said = str(detail.get(words) or "")
+        if words and last.get("type") == detail["type"] and not last.get("signature"):
+            given = {k: v for k, v in detail.items() if v is not None}
+            last.update({**given, words: str(last.get(words) or "") + said})
+        else:
+            self.details.append(dict(detail))
+        return said
+
+    def _add_call(self, piece: dict) -> None:
+        fn = piece.get("function") or {}
+        number, cid = piece.get("index"), str(piece.get("id") or "")
+        name, args = str(fn.get("name") or ""), fn.get("arguments") or ""
+        args = args if isinstance(args, str) else json.dumps(args)
+        last = self.calls[-1] if self.calls else None
+        call = last if number is None else self._numbered.get(number)
+        if call is not None and name:
+            told = call["function"]
+            if cid and call["id"] and cid != call["id"]:
+                call = None
+            elif name == told["name"] and args in ("", told["arguments"]):
+                return  # said once more
+            elif isinstance(_parsed(told["arguments"]), dict) or (
+                number is None and name != told["name"]
+            ):
+                call = None  # that one has all it needs
+        if call is None:
+            call = {"id": cid, "function": {"name": "", "arguments": ""}}
+            self._numbered[number] = call
+            self.calls.append(call)
+        call["id"] = call["id"] or cid
+        if name != call["function"]["name"]:
+            call["function"]["name"] += name
+        call["function"]["arguments"] += args
+        if piece.get("extra_content"):
+            call["extra_content"] = piece["extra_content"]
+
+    def message(self, taken: Iterable[str]) -> dict:
+        """The reply as the chat keeps it. An id that is *taken* there gets a new one: Gemini calls
+        the first call of every step the same."""
+        seen, calls = set(taken), []
+        for call in self.calls:
+            made = OpenAIClient._call("" if call["id"] in seen else call["id"], call["function"])
+            call["id"] = made["id"]
+            seen.add(made["id"])
+            calls.append(made)
+        return {
+            "role": "assistant",
+            "content": self.text,
+            "thinking": self.thinking,
+            "tool_calls": calls,
+        }
+
+    def marks(self) -> dict:
+        """What the service wants to see again and nobody else can read, by where it belongs."""
+        # Claude's and Gemini's reasoning is refused without its signature. OpenRouter's own
+        # client leaves that out, and takes no format to mean Claude's.
+        signed = ("anthropic-claude-v1", "google-gemini-v1", None)
+        details = [
+            d
+            for d in self.details
+            if d.get("type") != "reasoning.text"
+            or d.get("signature")
+            or d.get("format") not in signed
+        ]
+        extra = {c["id"]: c["extra_content"] for c in self.calls if c.get("extra_content")}
+        return {
+            # An empty list says that there was no reasoning, which some want to be told as well.
+            **({"details": details} if self.thinks_in == "reasoning_details" else {}),
+            **({"extra": extra} if extra else {}),
+        }
+
+
+def _parsed(text: str) -> Any:
+    with contextlib.suppress(json.JSONDecodeError):
+        return json.loads(text)
+    return None
 
 
 _NO_RESULT = "ERROR: this step was interrupted, so there is no result."
@@ -622,8 +768,28 @@ _SPARE = {
     "reasoning.summary": r"reasoning[. ]summar",
     "reasoning.effort": r"reasoning\.effort",
     "reasoning": r"['\"`]reasoning['\"`]",
-    "stream": r"verified to stream",
+    "stream": r"verified to stream|tools with stream",
 }
+# How a service wants a chat to be written, by the refusal that says so.
+_WISHES = {
+    # DeepSeek and Kimi, about every reply in the chat: "The `reasoning_content` in the thinking
+    # mode must be passed back to the API."
+    "all thoughts": r"reasoning_content\W.*(?:passed back|missing|required)",
+    # Groq: "property 'reasoning_content' is unsupported". Mistral: "Extra inputs are not
+    # permitted". Gemini: "Unknown name "reasoning_content"".
+    "no thoughts": r"(?=.*(?:reasoning|thinking|extra_content))"
+    r".*(?:unsupported|not (?:supported|permitted)|unknown|unrecognized|unexpected)",
+    # Mistral: "Tool call id was call_1 but must be a-z, A-Z, 0-9, with a length of 9."
+    "short ids": r"length of 9\b",
+    # The chat templates of Gemma and of older Mistral models, on a server of one's own.
+    "no system": r"system role|roles must alternate",
+}
+_NO_TOOLS = re.compile(
+    r"(?:not|n't|that) support \W?(?:tool|function)"
+    r"|(?:tool|function)s?\b\W?(?: (?:use|calls?|calling)\b\W?)? (?:is|are) (?:currently )?not "
+    r"(?:supported|enabled|available)|(?:tool choice|tools param) requires",
+    re.I,
+)
 # The parts of a reply that go back to the service in the next request, and nothing else of it:
 # it refuses some of what it sends itself, such as a `status` of null.
 _ITEM_KEYS = {
@@ -670,6 +836,23 @@ def name_of(before: str, message: dict) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
+def _found_by(model: str, reply: dict, before: dict) -> str:
+    """The same for one reply of *model*: by its calls, or by its words and what they answered.
+
+    Not by all that came before, which changes: a long chat is summed up in the middle of a job.
+    """
+    if calls := reply.get("tool_calls"):
+        asked = [_call_input(tc["function"]) for tc in calls]
+        return name_of(json.dumps([model, asked]), {"tool_calls": calls})
+    return name_of(json.dumps([model, str(before.get("content"))]), reply)
+
+
+def _call_id(cid: str, wishes: Iterable[str]) -> str:
+    if "short ids" not in wishes or re.fullmatch(r"[a-zA-Z0-9]{9}", cid):
+        return cid
+    return hashlib.sha256(cid.encode("utf-8", "replace")).hexdigest()[:9]
+
+
 def _address(picture: str) -> str:
     return f"data:{picture_type(picture)};base64,{picture}"
 
@@ -681,6 +864,7 @@ class _Asked(NamedTuple):
     responses: bool  # whether it went to /responses
     streamed: bool
     name: str  # of the chat so far, see `name_of`
+    messages: list[dict]
 
 
 class OpenAIClient:
@@ -716,8 +900,10 @@ class OpenAIClient:
         self._eyes = Eyes(most=20 * 1024 * 1024)
         # Replies word for word, by the name of the chat they end. A model picks up its reasoning
         # from them in the next step; the chat itself keeps only what a person reads.
-        self._replies: dict[str, list[dict]] = {}
+        self._replies: dict[str, Any] = {}
         self._keeping = threading.Lock()
+        # Where a model's reasoning was, which is where it wants to find it again.
+        self._thinks_in: dict[str, str] = {}
 
     @property
     def _service(self) -> str:
@@ -773,7 +959,7 @@ class OpenAIClient:
                     timeout=patience(self.timeout),
                 )
                 if r.ok:
-                    return _Asked(r, responses, streamed, name)
+                    return _Asked(r, responses, streamed, name, messages)
                 with r:
                     status, text, headers = r.status_code, r.text[:20_000], r.headers
             except (requests.RequestException, ValueError) as e:
@@ -784,6 +970,8 @@ class OpenAIClient:
                 self._at_responses[model] = not responses
                 moved = True
                 continue
+            if tools and _NO_TOOLS.search(said.text):
+                raise ToolsUnsupportedError(said.text)  # they are described to it in words, then
             effort = (body.get("reasoning") or {}).get("effort")
             if effort == "none" and status == 400 and "'none'" in said.text:
                 self._refused.setdefault(model, set()).add("none")
@@ -795,10 +983,13 @@ class OpenAIClient:
                 if any(item.get("type") == "reasoning" for item in body.get("input") or ()):
                     self._replies.clear()  # it can't read its own reasoning any more: go without
                     continue
-            if status in (400, 404, 415, 422, 500) and self._eyes.refused(
-                model, said, messages, []
+            if status in (400, 404, 415, 422, 500) and (
+                self._eyes.refused(model, said, messages, [])
+                or (not responses and self._learned(model, said))
             ):
                 continue
+            if self._nothing_there(status, said, model):
+                raise OpenAIError(self._not_a_service(), retry=False)
             raise refusal(OpenAIError, self._service, status, text, model, headers)
 
     @staticmethod
@@ -811,6 +1002,30 @@ class OpenAIClient:
         about_model = "model" in said.names or model in said.text
         return status in (404, 405) and not about_model and "rs_" not in said.text
 
+    def _learned(self, model: str, said: _Said) -> bool:
+        """Whether this refusal says how the chat has to be written, so that it can go again."""
+        known = self._refused.setdefault(model, set())
+        for wish, words in _WISHES.items():
+            if wish not in known and re.search(words, said.text, re.I | re.S):
+                known.add(wish)
+                return True
+        if self._replies and re.search(r"signature|thinking|reasoning", said.text):
+            self._replies.clear()  # it can't read its own reasoning any more: go without
+            return True
+        return False
+
+    def _nothing_there(self, status: int, said: _Said, model: str) -> bool:
+        """Whether this is no more than a web server's word for an address it doesn't know. It
+        was told as a model that this key can't use."""
+        about = f"{said.names} {said.text}".lower()
+        return (
+            status in (404, 405)
+            and bool(said.text)
+            and self._service != "OpenAI"
+            and model.lower() not in about
+            and not re.search("model|endpoint|deployment", about)
+        )
+
     # ------------------------------------------------------------------
     # Models
     # ------------------------------------------------------------------
@@ -818,6 +1033,10 @@ class OpenAIClient:
     def model_limits(self, model: str) -> dict:
         """What a model turned out not to be able to do."""
         return self._eyes.limits(model)
+
+    def wants_old_thoughts(self, model: str) -> bool:
+        """Whether the reasoning of every reply has to be sent, not only of the newest ones."""
+        return "all thoughts" in self._refused.get(model, ())
 
     def list_models(self) -> list[str]:
         """Return available models, prefixed with 'openai:' for disambiguation."""
@@ -851,8 +1070,12 @@ class OpenAIClient:
         """Cagentic's messages as `/chat/completions` wants them."""
         out: list[dict] = []
         shown: list[dict] = []  # by tools, whose own messages can only hold text here
-        for m in self._tidy(model, messages):
+        wishes = self._refused.get(model, set())
+        tidy = self._tidy(model, messages)
+        for previous, m in zip([{}, *tidy], tidy):
             role, text = m["role"], m["content"]
+            if role == "system" and "no system" in wishes:
+                role = "user"
             pictures = [
                 {"type": "image_url", "image_url": {"url": _address(p)}}
                 for p in m.get("images") or ()
@@ -861,13 +1084,14 @@ class OpenAIClient:
                 out.append({"role": "user", "content": shown})
                 shown = []
             if role == "tool":
-                out.append({"role": role, "tool_call_id": m["tool_call_id"], "content": text})
+                cid = _call_id(m["tool_call_id"], wishes)
+                out.append({"role": role, "tool_call_id": cid, "content": text})
                 if pictures:
                     shown += [{"type": "text", "text": f"(From {m['name']}:)"}, *pictures]
             elif role == "assistant":
                 calls = [
                     {
-                        "id": tc["id"],
+                        "id": _call_id(tc["id"], wishes),
                         "type": "function",
                         "function": {
                             "name": tc["function"]["name"],
@@ -876,9 +1100,10 @@ class OpenAIClient:
                     }
                     for tc in m["tool_calls"]
                 ]
-                out.append(
-                    {"role": role, "content": text, **({"tool_calls": calls} if calls else {})}
-                )
+                said = {"role": role, "content": text, **({"tool_calls": calls} if calls else {})}
+                if "no thoughts" not in wishes:
+                    self._recall(model, said, _found_by(model, m, previous), m)
+                out.append(said)
             else:
                 parts = [*pictures, {"type": "text", "text": text}] if text.strip() else pictures
                 if not out or out[-1]["role"] != role:
@@ -894,6 +1119,36 @@ class OpenAIClient:
                     )
                     out[-1]["content"] = [*before, *parts]
         return [*out, {"role": "user", "content": shown}] if shown else out
+
+    def _recall(self, model: str, said: dict, name: str, m: dict) -> None:
+        """Put the reasoning behind a reply back into it, for a service that sent some.
+
+        Every job ended at its second step with DeepSeek, Kimi and Gemini, which refuse a tool
+        call without it, and models elsewhere began to think from the start again.
+        """
+        marks = self._replies.get(name) or {}
+        thinking, where = m.get("thinking") or "", self._thinks_in.get(model)
+        if "details" in marks:
+            said["reasoning_details"] = marks["details"]
+        if "all thoughts" in self._refused.get(model, ()):
+            # Those that were lost, or that another model had, are a space: the least they take.
+            said["reasoning_content"] = thinking or " "
+        elif thinking and where == "content":
+            thought = {"type": "thinking", "thinking": [{"type": "text", "text": thinking}]}
+            words = [{"type": "text", "text": said["content"]}] if said["content"] else []
+            said["content"] = [thought, *words]
+        elif thinking and where in ("reasoning_content", "reasoning"):
+            said[where] = thinking
+        for call, tc in zip(said.get("tool_calls") or (), m["tool_calls"]):
+            if tc["id"] in marks.get("extra", {}):
+                call["extra_content"] = marks["extra"][tc["id"]]
+
+    def _remember(self, model: str, asked: _Asked, reply: _Reply, message: dict) -> None:
+        """Keep of a reply what the chat has no place for and the next request needs."""
+        if reply.thinks_in:
+            self._thinks_in[model] = reply.thinks_in
+        if marks := reply.marks():
+            self._store(_found_by(model, message, asked.messages[-1]), marks)
 
     def _chat_body(
         self, model: str, messages: list[dict], tools: list[dict] | None, options: dict | None
@@ -968,8 +1223,11 @@ class OpenAIClient:
             kept.append({k: item[k] for k in keys if item.get(k) is not None})
         if not any(item["type"] == "reasoning" for item in kept):
             return  # nothing in it that the chat doesn't have
+        self._store(name_of(name, message), kept)
+
+    def _store(self, name: str, what: Any) -> None:
         with self._keeping:
-            self._replies[name_of(name, message)] = kept
+            self._replies[name] = what
             while len(self._replies) > _REPLIES_KEPT:
                 del self._replies[next(iter(self._replies))]
 
@@ -1004,22 +1262,18 @@ class OpenAIClient:
             if data.get("error"):
                 raise refused_midway(OpenAIError, self._service, data["error"], model, "")
             message, end = self._reply_in(data, asked.name)
+            usage = read_usage(data.get("usage"))
         else:
-            choice = (data.get("choices") or [{}])[0]
-            msg = choice.get("message") or {}
-            message = {
-                "role": msg.get("role", "assistant"),
-                "content": msg.get("content") or msg.get("refusal") or "",
-                "thinking": _reasoning_in(msg),
-                "tool_calls": [
-                    self._call(tc.get("id"), tc.get("function") or {})
-                    for tc in msg.get("tool_calls") or []
-                ],
-            }
-            end = choice.get("finish_reason") or ""
+            reply = _Reply()
+            for _piece in self._pieces([data], reply, model):
+                pass
+            message, end, usage = (
+                self._ended(asked, model, reply),
+                reply.end,
+                read_usage(reply.usage),
+            )
         if end == "content_filter":
             raise declined(OpenAIError, self._service)
-        usage = read_usage(data.get("usage"))
         message["usage"] = {
             "input": usage["prompt_eval_count"],
             "output": usage["eval_count"],
@@ -1066,9 +1320,10 @@ class OpenAIClient:
         return message, "tool_calls" if calls else "stop"
 
     def _not_a_service(self) -> str:
+        hint = "" if self.base_url.endswith("/v1") else " Most of them have one that ends in /v1."
         return (
             f"What answered at {self.base_url} isn't an OpenAI-style service. Check the address in "
-            "Settings > Models."
+            f"Settings > Models.{hint}"
         )
 
     # ------------------------------------------------------------------
@@ -1105,7 +1360,7 @@ class OpenAIClient:
             elif asked.responses:
                 done = yield from self._read_responses(asked, model)
             else:
-                done = yield from self._read_chat(asked.response, model)
+                done = yield from self._read_chat(asked, model)
         if done["stop_reason"] == "content_filter":
             raise declined(OpenAIError, self._service)
         yield ("done", {**done, "total_duration_ns": int((time.monotonic() - started) * 1e9)})
@@ -1165,67 +1420,51 @@ class OpenAIClient:
             **({} if finished else {"truncated": True}),
         }
 
-    def _read_chat(
-        self, r: requests.Response, model: str
-    ) -> Generator[tuple[str, Any], None, dict]:
-        full = thinking = ""
-        tc_acc: list[dict] = []  # the calls so far, each still arriving in pieces
-        by_index: dict[Any, dict] = {}
-        usage: Any = None
-        finish = ""
-        understood = done = False
-        try:
-            for chunk in read_events(r):
-                understood = True
-                if not chunk:
-                    done = True
-                    break
-                # The status is spent once a reply has begun, so a failure arrives as a line
-                # of the stream. It was skipped, and the reply just stopped.
-                if chunk.get("error"):
-                    raise refused_midway(OpenAIError, self._service, chunk["error"], model, full)
-                usage = chunk.get("usage") or usage
-                choice = (chunk.get("choices") or [{}])[0]
-                finish = choice.get("finish_reason") or finish
-                delta = choice.get("delta") or {}
-                thought = _reasoning_in(delta)
-                if thought:
-                    thinking += thought
-                    yield ("thinking", thought)
-                # A model that says no does so in a field of its own.
-                text = delta.get("content") or delta.get("refusal") or ""
-                if text:
-                    full += text
-                    yield ("delta", text)
+    def _read_chat(self, asked: _Asked, model: str) -> Generator[tuple[str, Any], None, dict]:
+        reply, events = _Reply(), read_events(asked.response)
+        done = False
 
-                for tc_delta in delta.get("tool_calls") or []:
-                    idx, cid = tc_delta.get("index", 0), tc_delta.get("id") or ""
-                    call = by_index.get(idx)
-                    # Some services number every call 0. A new id is a new call: added to the
-                    # one before it, both had arguments that couldn't be read.
-                    if call is None or (cid and call["id"] and cid != call["id"]):
-                        call = {"id": "", "function": {"name": "", "arguments": ""}}
-                        by_index[idx] = call
-                        tc_acc.append(call)
-                    call["id"] = cid or call["id"]
-                    fn_d = tc_delta.get("function") or {}
-                    call["function"]["name"] += fn_d.get("name") or ""
-                    call["function"]["arguments"] += fn_d.get("arguments") or ""
+        def chunks() -> Iterator[dict]:
+            nonlocal done
+            for chunk in events:
+                done = not chunk
+                if chunk:
+                    yield chunk
+
+        try:
+            yield from self._pieces(chunks(), reply, model)
         except requests.RequestException as e:
             raise self._no_answer(e, began=True) from e
+        return {
+            "message": self._ended(asked, model, reply),
+            **read_usage(reply.usage),
+            "stop_reason": reply.end,
+            **({} if reply.end or done else {"truncated": True}),
+        }
+
+    def _pieces(
+        self, chunks: Iterable[dict], reply: _Reply, model: str
+    ) -> Iterator[tuple[str, str]]:
+        """What of *chunks* a person reads, while *reply* takes them in."""
+        understood = False
+        for chunk in chunks:
+            # The status is spent once a reply has begun, so a failure arrives as a line of the
+            # stream. It was skipped, and the reply just stopped.
+            if error := chunk.get("error"):
+                if "Unexpected endpoint" in str(error):
+                    break  # LM Studio, where nothing has this address. It says so with a 200.
+                raise refused_midway(OpenAIError, self._service, error, model, reply.text)
+            understood = understood or "choices" in chunk
+            yield from reply.read(chunk)
         if not understood:
             raise OpenAIError(self._not_a_service(), retry=False)
-        return {
-            "message": {
-                "role": "assistant",
-                "content": full,
-                "thinking": thinking,
-                "tool_calls": [self._call(tc["id"], tc["function"]) for tc in tc_acc],
-            },
-            **read_usage(usage),
-            "stop_reason": finish,
-            **({} if finish or done else {"truncated": True}),
-        }
+
+    def _ended(self, asked: _Asked, model: str, reply: _Reply) -> dict:
+        """The message that a finished reply comes to."""
+        calls = (tc for m in asked.messages for tc in m.get("tool_calls") or ())
+        message = reply.message(str(tc.get("id") or "") for tc in calls)
+        self._remember(model, asked, reply, message)
+        return message
 
     def unload(self, model: str) -> None:
         """No-op — cloud providers manage their own resources."""
