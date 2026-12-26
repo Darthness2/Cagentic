@@ -548,16 +548,16 @@
               <div class="st-range"><input id="setTemp" type="range" min="0" max="2" step="0.05" data-setting="temperature" /><output id="tempVal" for="setTemp">0.40</output></div>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="tn-keep_alive">Keep the model loaded</label><small>A loaded model answers right away but holds on to its memory.</small></div>
+              <div class="st-label"><label for="tn-keep_alive">Keep the model loaded</label><small><span data-runs="ollama">A loaded model answers right away but holds on to its memory.</span><span data-runs="other" hidden>Only for models that run with Ollama.</span></small></div>
               <select id="tn-keep_alive" class="st-select short" data-tune="keep_alive"><option value="0">Unload right away</option><option value="5m">5 minutes</option><option value="30m">30 minutes</option><option value="1h">1 hour</option><option value="4h">4 hours</option><option value="-1">Until Ollama quits</option></select>
             </div>
           </div>
-          <p class="st-note">Thinking and temperature also reach cloud models that take them. The other two are for models that run with Ollama: a new context length loads the model again with your next message, so that reply starts later.</p>
+          <p class="st-note" data-runs="ollama">Thinking and temperature also reach cloud models that take them. The other two are for models that run with Ollama: a new context length loads the model again with your next message, so that reply starts later.</p>
           <!-- What few people need, closed until asked for: 25 rows were too many to find four in. -->
           <details class="st-fold" id="tnMore">
             <summary><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg>Advanced<span class="st-fold-note" id="tnChanged"></span></summary>
             <div class="st-fold-in">
-              <p class="st-note">An empty box is automatic. A change under Memory and speed loads the model again with your next message.</p>
+              <p class="st-note">An empty box is automatic. <span data-runs="ollama">A change under Memory and speed loads the model again with your next message.</span><span data-runs="other" hidden>Memory and speed are only for models that run with Ollama.</span></p>
               <div class="st-section-head"><h4>Long chats</h4></div>
               <div class="st-group">
                 <div class="st-row">

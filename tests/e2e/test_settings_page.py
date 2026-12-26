@@ -708,11 +708,42 @@ def test_a_context_length_the_chosen_model_ignores_is_no_warning(gw, pg):
     pg.evaluate(show, [{"local": True, "model": "small:1b", "limits": {}}, 8192])
     assert "little room" in hint.inner_text()
     pg.evaluate(show, [{"local": False, "model": "hf:a/big.gguf"}, 8192])
-    assert hint.inner_text() == (
-        "How much of the chat a model that runs with Ollama can see at once, in tokens. The one "
-        "you have chosen doesn\u2019t go by it."
-    )
+    assert hint.inner_text() == "Only for models that run with Ollama."
     assert "pending" not in (hint.get_attribute("class") or "")
+
+
+def test_tuning_says_once_which_rows_count_for_the_model_in_use(gw, pg):
+    # With a model of Magnitude's chosen the card on top named two of the rows that don't count, the
+    # context length said so again in three lines, and the line below said it of all four: "These
+    # apply to every model that runs with Ollama". It was read three times.
+    pg.evaluate("openSettings('tuning')")
+    until(lambda: pg.evaluate("_tuneStatus") is not None)
+    show = """([spec,local])=>{ ++_tuneAsk; _tuneStatus={local,model:spec,limits:{}};
+      state.settings.model=spec; tnFill(); }"""
+    only = "Only for models that run with Ollama."
+
+    def says_so():
+        return pg.evaluate(
+            """only=>[...document.querySelectorAll('#stPane-tuning .st-row')].filter(r=>r.offsetParent
+              &&r.innerText.includes(only)).map(r=>r.querySelector('label').textContent)""",
+            only,
+        )
+
+    for spec, card in (
+        ("magnitude:hf:a/b/c.gguf", "Magnitude runs this one, and sets its context length and"),
+        ("openai:gpt-5.5", "This is a cloud model."),
+    ):
+        pg.evaluate(show, [spec, False])
+        assert says_so() == ["Context length", "Keep the model loaded"]
+        assert pg.inner_text("#tnLoaded").startswith(card)
+        assert not pg.get_by_text("The other two are for models that run with Ollama").is_visible()
+        pg.evaluate("document.querySelector('#tnMore').open=true")
+        note = pg.inner_text("#tnMore .st-note")
+        assert note.endswith("Memory and speed are only for models that run with Ollama.")
+    pg.evaluate(show, ["small:1b", True])
+    assert says_so() == []
+    assert pg.get_by_text("The other two are for models that run with Ollama").is_visible()
+    assert "loads the model again with your next message" in pg.inner_text("#tnMore .st-note")
 
 
 def test_a_context_length_that_is_too_much_says_so_before_it_is_loaded(gw, pg):

@@ -7258,7 +7258,7 @@ function tnCtxHint(value){
   let text='How much of the chat the model can see at once, in tokens. Longer uses more memory.'+(value?'':' Automatic is '+tnK(tnAuto())+'.')+(max?' This model supports up to '+tnK(max)+'.':''), warn=true;
   // What this computer has room for comes first: too much of it is a load that takes minutes and fails.
   const room=(_tuneStatus&&_tuneStatus.longest)||{}, asked=Math.min(value||tnAuto(),max||Infinity);
-  if(_tuneStatus&&_tuneStatus.local===false&&_tuneStatus.model){ text='How much of the chat a model that runs with Ollama can see at once, in tokens. The one you have chosen doesn\u2019t go by it.'; warn=false; }
+  if(_tuneStatus&&_tuneStatus.local===false&&_tuneStatus.model){ text='Only for models that run with Ollama.'; warn=false; }
   else if(room.slow===0) text='This model needs more memory than this computer has, however short the context.';
   else if(room.slow&&asked>room.slow) text='This computer has room for about '+tnK(room.slow)+' with this model. With more it probably won\u2019t load.';
   // Below 8K there is no room for a chat, so that is no advice.
@@ -7307,7 +7307,7 @@ function tnPaintStatus(){
     (slow?'. '+memWhy(row)+(cpu<100&&(tuned.num_gpu==null||row.reload)?' A shorter context leaves more room on the card.':''):mem.unified?' of memory.':', all of it on the graphics card.')+
     (row.reload?' Your next message loads it again, with the settings you have now.':'');
   const text=st.kind==='none'?'No model is chosen yet.'
-    :isBig(spec)?'Magnitude runs this one and manages its memory itself, so the context length and most of Memory and speed don\u2019t apply to it.'
+    :isBig(spec)?'Magnitude runs this one, and sets its context length and memory itself.'
     :st.kind==='cloud'?(atHome(spec)?'This one runs at '+providerName(spec)+', which has settings of its own.':'This is a cloud model.')+' Only thinking, steps, how the chat is shortened and, if it takes one, temperature affect it.'
     :appGone()?'Cagentic isn\u2019t responding, so how it is loaded isn\u2019t known.'
     :!mem.known?(mem.ollama==='slow'?'Ollama isn\u2019t answering right now, so how it is loaded isn\u2019t known.':'Checking how it is loaded\u2026')
@@ -7315,6 +7315,9 @@ function tnPaintStatus(){
     :st.kind==='idle'?'Not loaded right now. Your next message loads it with these settings.'
     :(memDetail(row)||describeModel(spec).tip)+(st.kind==='loading'&&row.reload?' This load still has the settings from before. Your next message loads it again, with the ones you have now.':'');
   $('#tnModel').textContent=spec?modelTitle(spec):'Local model';
+  // The rows that don’t count for this model say so themselves, once.
+  const other=isBig(spec)||st.kind==='cloud';
+  document.querySelectorAll('#stPane-tuning [data-runs]').forEach(el=>{ el.hidden=(el.dataset.runs==='other')!==other; });
   if(now.textContent!==text) now.textContent=text;
   now.classList.toggle('pending',slow);
 }
