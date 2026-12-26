@@ -2780,6 +2780,12 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 @media (max-width: 500px) {
   .model-menu { position: fixed; left: var(--s-3); right: var(--s-3); top: 52px; width: auto; max-width: none; }
 }
+/* A small window at a high zoom: what is pinned around the lists left no room for a single model. */
+@media (max-height: 380px) {
+  .model-menu, .mb-card { overflow-y: auto; }
+  .mm-list { flex: none; max-height: 132px; }
+  .mb-body { flex: 1 0 180px; }
+}
 
 
 /* ===========================================================================

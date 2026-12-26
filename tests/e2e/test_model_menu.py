@@ -1611,6 +1611,19 @@ def test_a_notice_covers_neither_the_question_nor_a_button(gw, pg, width) -> Non
     assert box["x"] >= 0 and box["x"] + box["width"] <= width and box["y"] > 0
 
 
+def test_the_smallest_window_at_a_high_zoom_still_shows_models(gw, pg) -> None:
+    # What is pinned around the two lists took all of their room: the menu of models had none in it.
+    pg.set_viewport_size({"width": 434, "height": 297})  # 760 x 520 at 175 %
+    seen = """box => { const list = document.querySelector(box).getBoundingClientRect();
+      return Math.min(list.bottom, innerHeight - 12) - list.top; }"""
+    pg.click("#modelSwitch")
+    assert pg.evaluate(seen, "#mmList") >= 100
+    pg.click("#mmBrowse")
+    pg.evaluate("mbSelectTab('installed')")
+    pg.wait_for_selector("#mbList .mb-row")
+    assert pg.evaluate(seen, "#mbList") >= 100
+
+
 def test_a_notice_makes_way_for_a_window_that_opens_under_it(gw, pg) -> None:
     # It stood in the line of the chat, which is where the tabs of the Models window come: a click on
     # "Hugging Face" closed "Qwen3 14B didn't finish downloading" and opened nothing.
