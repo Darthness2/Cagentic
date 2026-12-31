@@ -507,7 +507,7 @@ def _end_tree(pid: int, look: Callable[[], Any]) -> None:
     if os.name == "nt":
         try:
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                [program("taskkill") or "taskkill", "/F", "/T", "/PID", str(pid)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

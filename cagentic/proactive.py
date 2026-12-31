@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Callable, Iterator
 
-from . import inbox, integrations, personal_os, reminders, routines, storage, when
+from . import inbox, integrations, personal_os, processes, reminders, routines, storage, when
 
 _log = logging.getLogger(__name__)
 _NS = "os_notifications"
@@ -523,7 +523,7 @@ def _windows_toast_command() -> list[str]:
     # Windows PowerShell 5.1 specifically: the WinRT type accelerators above
     # are gone in PowerShell 7 (pwsh), and 5.1 ships with every Windows 10/11.
     return [
-        "powershell.exe",
+        processes.program("powershell") or "powershell.exe",
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",

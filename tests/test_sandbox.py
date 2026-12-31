@@ -419,7 +419,7 @@ class TestAppContainerHelpers(unittest.TestCase):
         from cagentic import appcontainer
 
         cmd = appcontainer.grant_command(Path("C:/work"), "S-1-15-2-1")
-        self.assertEqual(cmd[0], "icacls")
+        self.assertEqual(Path(cmd[0]).stem.lower(), "icacls")
         self.assertIn("*S-1-15-2-1:(OI)(CI)M", cmd)
 
     def test_temp_points_somewhere_the_container_may_write(self) -> None:

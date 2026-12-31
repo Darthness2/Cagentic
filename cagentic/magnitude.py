@@ -764,7 +764,8 @@ class Engine:
             # `magnitude.exe` runs the engine as a child, and ending a process on Windows leaves
             # its children running with the model's memory still taken. Its output isn't read:
             # that takes threads on Windows, and at the end of the program none can start.
-            command = ["taskkill", "/PID", str(process.pid), "/T", "/F"]
+            ending = processes.program("taskkill") or "taskkill"
+            command = [ending, "/PID", str(process.pid), "/T", "/F"]
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 subprocess.run(command, timeout=5, **_unheard())
         else:

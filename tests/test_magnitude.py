@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1089,7 +1090,8 @@ def served(cli, monkeypatch):
     start, run = magnitude.subprocess.Popen, magnitude.subprocess.run
 
     def end(command, **_k):  # as Windows does it
-        return copies[-1].terminate() if command[0] == "taskkill" else run(command, **_k)
+        ends = Path(command[0]).stem.lower() == "taskkill"
+        return copies[-1].terminate() if ends else run(command, **_k)
 
     def begin(command, **_k):
         if command[1:] != ["serve"]:

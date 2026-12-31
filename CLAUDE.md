@@ -170,6 +170,7 @@ arrows), so nothing that rewrites a chat may drop `_versions`.
 
 A card (chart, table, list) is a fenced `hud` block in the answer and is drawn where it stands: there
 is one way from a reply's text to the page, `replyBlocks` and `fillCards` in `app.js`, live and saved.
+The terminal draws the same block with `cards.py`.
 What the sidebar says about a chat is `storage.summaries`, kept up by triggers, so no list reads whole
 chats. A file change can be undone in the app and in the terminal through `tools.revert_edits`, and a
 step names its change by `_edit`.

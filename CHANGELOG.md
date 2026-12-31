@@ -227,7 +227,15 @@ publishes a release.
   comes from Cagentic, and a click on it opens the bell. It came from "PowerShell" and did nothing.
 - Reminders work in a new installation. They were switched off, and the model said "I'll remind you"
   all the same.
-- Calendar events take the same times, and an end like "16:00" or "2 hours".
+- Calendar events take the same times, and an end like "16:00" or "2 hours", and "Thursday 14:00-15:00"
+  is a start and an end.
+- **"What was on last month?" shows last month.** It listed the month to come, and so did "this week".
+- "Make it 10:00" keeps the day a reminder is for. One for Friday moved to tonight.
+- A goal, an event or a reminder that is there already isn't made a second time, and "delete all" no
+  longer deletes the one with "all" in its name.
+- You aren't asked to allow what can't be done, and the question shows what will be saved.
+- **"Is it too late to call?" gets an answer.** The model knew the day but not the hour, and guessed.
+- One notice that couldn't be read emptied the whole bell, and nothing after it rang.
 - **Routines run at their time and say how it went.** One made at 10 for 8 o'clock ran at once, a
   failed one said "Your day is on track", and a chat had to wait for them. Now a routine waits until
   you are done, its results have a chat of their own, and one that needs the web can have it.
@@ -322,6 +330,8 @@ publishes a release.
   numbers too, and a script for PowerShell keeps its letters.
 - Lists from PowerShell come whole. Paths ended in "…".
 - A file that OneDrive or a virus scanner holds for a moment is waited for.
+- **Nothing that lies in your project's folder is started unasked.** Windows looks there first, so a
+  project with an `npx.cmd` or an `ollama.exe` of its own could have had it run.
 - "Open" asks which program to use for a file that has none yet, and when voice input can't work it
   says that Windows key and H dictates.
 - After a flight, "at 15:00" means the clock of the place you are in.
@@ -361,6 +371,12 @@ publishes a release.
 - A command shows what it printed, Ctrl-O shows all of it, and an approval is a question with one line
   of choices. "Not sandboxed" is said once, not under every command.
 - `cagentic -p "…" > file` writes the answer and nothing else.
+- **`git diff | cagentic -p "Write a commit message"` reads what is piped into it,** and says how much
+  came. It answered without, and said nothing about it.
+- **Charts are drawn in the terminal too,** as a table with bars. One from a chat of the app stood there
+  as the code it is written in.
+- **An open terminal follows what you change in the app, and the app what you change there.** With
+  "Learn from chats" switched off in the app, a terminal that was open went on learning.
 - `/rewind`, `/delete` and `/resume` mean the chat you see, and deleting asks first. `/retry` keeps the
   reply that was there.
 - **`/todo` shows your list,** and what runs in the background and what a team has found out come into
