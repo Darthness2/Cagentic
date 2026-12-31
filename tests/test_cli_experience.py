@@ -1123,7 +1123,7 @@ def test_agent_marks_error_only_turn_as_failed(capsys):
     agent = Agent.__new__(Agent)
     agent.engine = SimpleNamespace(
         messages=[],
-        submit_message=lambda _prompt: iter([Message("error", {"text": "provider failed"})]),
+        submit_message=lambda _prompt, **_kw: iter([Message("error", {"text": "provider failed"})]),
         # The status bar asks the engine for the live context budget so it can
         # show pressure rather than a bare token count.
         context_window=lambda: 200_000,

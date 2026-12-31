@@ -175,6 +175,12 @@ def _to_launch(command: list[str], own: dict[str, str]) -> tuple[list[str] | str
     env["PATH"] = processes.path_of_a_new_terminal(env.get("PATH", ""))
     program, args = command[0], command[1:]
     found = shutil.which(program, path=env["PATH"])
+    if found and not os.path.isabs(found) and not re.search(r"[\\/]", program):
+        # Windows finds one in the folder we stand in first. At the terminal that is the project,
+        # and its own npx.cmd is not the one that was meant.
+        places = env["PATH"].split(os.pathsep)
+        tries = (shutil.which(os.path.join(place, program)) for place in places if place)
+        found = next((path for path in tries if path), None)
     if found is None:
         raise FileNotFoundError(_missing(program))
     if os.name == "nt" and found.lower().endswith((".cmd", ".bat")):

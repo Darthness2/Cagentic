@@ -32,6 +32,7 @@ from . import (
     config,
     mcp_config,
     model_choice,
+    processes,
     providers,
     sessions,
     storage,
@@ -138,6 +139,8 @@ class RuntimeOptions:
     stream_sink: Any = None
     # The answer to `prompt` is only in `result`, not among what is shown while working on it.
     answer_apart: bool = False
+    # What another program hands over with `prompt`, for `git diff | cagentic -p "…"`.
+    piped: _Piped | None = None
     # Desktop mode only: the window that hosts the app. It is handed the
     # running gateway instead of the terminal parking on it, and owns the stop
     # event that ends the run when the app quits. `before_gateway` gets it before
@@ -689,6 +692,37 @@ def _activate_model(agent: Agent, cfg: dict, model_spec: str) -> None:
     agent.state.update(active_model_spec=model_spec if provider != "ollama" else model_name)
 
 
+def _use_saved_tools(agent: Agent, cfg: dict) -> None:
+    """The tools that are switched on in the settings, by the names that exist today."""
+    saved = config.get_value(cfg, "tool_groups", None)
+    if saved is None:
+        agent.state.update(tool_groups=None)
+    if not isinstance(saved, list):
+        return
+    # Ignore group names that no longer exist rather than silently sending
+    # the model an empty toolset from a stale config.
+    from .tools import TOOL_GROUPS, resolve_groups
+
+    # Through resolve_groups first: a config that pinned a since-renamed
+    # group ("worktree" -> "workspace") would otherwise fail the membership
+    # test here and be dropped silently, which is the failure mode the alias
+    # exists to prevent.
+    resolved = resolve_groups(g for g in saved if isinstance(g, str))
+    known = {g for g in resolved if g in TOOL_GROUPS}
+    if known or not saved:
+        agent.state.update(tool_groups=known)
+
+
+def _use_rules(agent: Agent, cfg: dict) -> None:
+    """The saved rules, and those given on the command line for this run. The first rule saved with
+    /rules used to put `--disallowed-tools` out of force."""
+    rules = copy.deepcopy(config.get_value(cfg, "permissions", {}) or {})
+    for bucket, given in agent.rules_for_this_run.items():
+        if given:
+            rules[bucket] = [*(rules.get(bucket) or []), *given]
+    agent.state.update(permission_rules=rules)
+
+
 class _SharedSettings:
     """What the app, or another terminal, changes in the settings while this one is open.
 
@@ -698,6 +732,16 @@ class _SharedSettings:
     """
 
     GROUPS = ("host", "providers", "ollama")
+    # The app follows the same ones: `Gateway._follow_settings_file`.
+    ALSO = {
+        "user_name": "your name",
+        "tool_groups": "the tools",
+        "memory": "learning from chats",
+        "permissions": "what runs without asking",
+        "github": "the GitHub token",
+        "insecure_ssl": "checking certificates",
+        "shell": "the sandbox",
+    }
 
     def __init__(self) -> None:
         self._stamp = self._when()
@@ -720,6 +764,7 @@ class _SharedSettings:
         if stamp in (None, self._stamp):
             return
         then, self._then, self._stamp = self._then, config.load(), stamp
+        self._take_the_rest(agent, cfg)
         old = {key: then[key] for key in self.GROUPS}
         new = {key: self._then[key] for key in self.GROUPS}
         if new == old:
@@ -735,6 +780,30 @@ class _SharedSettings:
             if provider in CLOUD and _set_live_provider_key(agent, provider, None):
                 ui.warn(f"the {service_name(cfg, provider)} key was removed in another window")
                 ui.meta(f"/login {provider} adds one, /model picks another model")
+
+    def _take_the_rest(self, agent: Agent, cfg: dict) -> None:
+        """Who the person is, and what the model may do. "Learn from chats" was switched off in the
+        app, and a terminal went on learning until it was started again."""
+        before = {key: copy.deepcopy(cfg.get(key)) for key in self.ALSO}
+        config.reread(cfg, *self.ALSO)
+        changed = [key for key in self.ALSO if cfg.get(key) != before[key]]
+        if not changed:
+            return
+        if "tool_groups" in changed:
+            from .project_scope import apply_project_settings
+
+            _use_saved_tools(agent, cfg)
+            apply_project_settings(agent.state, cfg)  # the folder's own choice stays the stronger
+        if "permissions" in changed:
+            _use_rules(agent, cfg)
+        name = cfg.get("user_name")
+        agent.state.update(
+            user_name=name.strip() or None if isinstance(name, str) else None,
+            github_token=config.get_value(cfg, "github.token"),
+            insecure_ssl=_configured_bool(cfg, "insecure_ssl", False),
+        )
+        agent.refresh_system_prompt()
+        ui.meta(f"changed in another window: {', '.join(self.ALSO[key] for key in changed)}")
 
 
 def _agreed(question: str) -> bool:
@@ -946,7 +1015,7 @@ def _change_rules(agent: Agent, cfg: dict, action: str, rule: str) -> bool:
         bucket = saved.setdefault(action, [])
         if rule not in bucket:
             bucket.append(rule)
-        agent.state.update(permission_rules=copy.deepcopy(saved))
+        _use_rules(agent, cfg)
         text = "any command" if rule == "run_bash" else rule_title(rule)
         ui.info(
             f"{text}: {'runs without asking' if action == 'allow' else 'never runs'} from now on"
@@ -969,9 +1038,10 @@ def _change_rules(agent: Agent, cfg: dict, action: str, rule: str) -> bool:
         )
         ui.info(f"{entry['text']}: asked about again from now on")
         was = any(rule in (saved.get(key) or []) for key in ("allow", "deny"))
-        for key in ("allow", "deny"):
-            saved[key] = [kept for kept in saved.get(key) or [] if kept != rule]
-        agent.state.update(permission_rules=copy.deepcopy(saved))
+        for rules in (saved, agent.rules_for_this_run):
+            for key in ("allow", "deny"):
+                rules[key] = [kept for kept in rules.get(key) or [] if kept != rule]
+        _use_rules(agent, cfg)
         return was
     ui.warn("usage: /rules [allow <rule> | deny <rule> | remove <number>]")
     return False
@@ -982,7 +1052,11 @@ def _sorted_rules(agent: Agent, allowed: bool) -> list[dict]:
     from .permissions import effective_rules, rule_title, standing_answers
 
     given = [e for e in standing_answers(agent.state) if e["allowed"] == allowed]
-    out = [{**e, "kept": "saved" if e["saved"] else "until you quit"} for e in given]
+    now = agent.rules_for_this_run.get("allow" if allowed else "deny") or []
+    out = [
+        {**e, "kept": "saved" if e["saved"] and e["key"] not in now else "until you quit"}
+        for e in given
+    ]
     known = {e["key"] for e in out}
     for key in effective_rules(agent.state)["allow" if allowed else "deny"]:
         if key not in known:
@@ -3018,6 +3092,7 @@ def _apply_automation_options(agent: Agent, args: RuntimeOptions) -> None:
         rules["allow"] = list(rules.get("allow") or []) + allow
         rules["deny"] = list(rules.get("deny") or []) + deny
         agent.state.update(permission_rules=rules)
+        agent.rules_for_this_run = {"allow": allow, "deny": deny}
 
     if args.append_system_prompt:
         # Appended rather than replacing: the base prompt carries the tool
@@ -3373,20 +3448,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         for said in trouble:
             ui.warn(said)
 
-    saved_groups = config.get_value(cfg, "tool_groups", None)
-    if isinstance(saved_groups, list):
-        # Ignore group names that no longer exist rather than silently sending
-        # the model an empty toolset from a stale config.
-        from .tools import TOOL_GROUPS, resolve_groups
-
-        # Through resolve_groups first: a config that pinned a since-renamed
-        # group ("worktree" -> "workspace") would otherwise fail the membership
-        # test here and be dropped silently, which is the failure mode the alias
-        # exists to prevent.
-        resolved = resolve_groups(g for g in saved_groups if isinstance(g, str))
-        known = {g for g in resolved if g in TOOL_GROUPS}
-        if known or not saved_groups:
-            agent.state.update(tool_groups=known)
+    _use_saved_tools(agent, cfg)
 
     # After the user's own config, so a repo that declares what it needs wins
     # for the directory you are actually in.
@@ -3521,6 +3583,19 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         if resumed_session is not None and not args.dry_run:
             _autosave(resumed_session, a)
 
+    piped = ""
+    if args.prompt is not None and args.piped is not None:
+        try:
+            piped = args.piped.text()
+        except ValueError as exc:
+            ui.error(str(exc))
+            if args.stream_json:
+                print(json.dumps({"kind": "error", "text": str(exc)}), file=args.stream_sink)
+            return 1
+        if piped:
+            lines = piped.count("\n") + 1
+            ui.meta(f"{lines} line{'' if lines == 1 else 's'} came through the pipe")
+
     if args.prompt is not None and args.stream_json:
         # One JSON object per engine event, newline-delimited — what lets
         # another program consume the run as it happens. `event_payload` is
@@ -3530,7 +3605,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         sink = args.stream_sink or sys.stdout
         failed = False
         try:
-            for event in agent.engine.submit_message(args.prompt):
+            for event in agent.engine.submit_message(args.prompt, piped=piped):
                 payload = event_payload(event)
                 if event.kind in ("warn", "error"):  # the app's pages aren't here
                     payload["text"] = ui._said_here(payload["text"])
@@ -3549,7 +3624,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         agent.on_turn_complete = _keep
         agent.answer_apart = args.answer_apart
         agent.prompt_follows = False
-        response = agent.turn(args.prompt)
+        response = agent.turn(args.prompt, piped=piped)
         if args.result is not None:
             args.result.update(
                 {
@@ -3730,12 +3805,75 @@ def _run_text(options: RuntimeOptions) -> int:
     return code
 
 
+# How long a pipe that nobody writes to is waited for. A script that starts Cagentic often leaves
+# one open, and closes it only when Cagentic has ended.
+_PIPE_PATIENCE = 3.0
+
+
+class _Piped:
+    """The text that comes through the pipe with a question: `git diff | cagentic -p "…"`.
+
+    It was left alone, without a word, so the model answered about a diff it had never seen. Read
+    from the start on, while the model is being looked for, so that waiting costs little.
+    """
+
+    def __init__(self) -> None:
+        self._began = time.monotonic()
+        self._caught = processes.Capture()
+        self._begun, self._over = threading.Event(), threading.Event()
+        self._text = True  # until a piece comes that is none
+        try:
+            source = None if ui.keyboard_attached() or sys.stdin is None else sys.stdin.fileno()
+        except (OSError, ValueError):
+            source = None  # closed, or not one to read from
+        if source is None:
+            self._begun.set()
+            self._over.set()
+        else:
+            threading.Thread(target=self._read, args=(source,), daemon=True).start()
+
+    def _read(self, source: int) -> None:
+        # Not through sys.stdin: a thread that still waits in there at the end crashes Python.
+        try:
+            while block := os.read(source, 65536):
+                self._text = self._text and b"\0" not in block
+                self._caught.add(block)
+                self._begun.set()
+        except OSError:
+            pass  # the other program is gone; what it wrote counts
+        self._begun.set()
+        self._over.set()
+
+    def text(self) -> str:
+        """All of it, "" if there is none. Raises ValueError when it isn't text."""
+        if not self._begun.wait(max(0.0, self._began + _PIPE_PATIENCE - time.monotonic())):
+            # Somebody at a terminal typed that pipe, and tests or a build take their time. In a
+            # script it may just as well be one that is only open.
+            if not (sys.stderr and sys.stderr.isatty()):
+                ui.warn(
+                    f"Nothing came through the pipe within {_PIPE_PATIENCE:.0f} s, so the question "
+                    f"goes without it. If there is nothing to pass on, add: < {os.devnull}"
+                )
+                return ""
+            ui.meta("waiting for what comes through the pipe · Ctrl-C stops")
+        while not self._over.wait(0.5):
+            pass  # in short waits: on Windows Ctrl-C can't end a long one
+        if not self._text:
+            raise ValueError(
+                "What came through the pipe isn't text. Name the file in the question instead, "
+                "like @photo.png"
+            )
+        return self._caught.text().strip("\n")
+
+
 def _run_terminal(options: RuntimeOptions) -> int:
     """Settle which model this run talks to and get its engine going, then run it.
 
     A chat used to open on any name at all, installed or not, and then every message failed. When
     nothing was running the program waited ten seconds, said "Is `ollama serve` running?" and quit.
     """
+    if options.prompt is not None:
+        options.piped = _Piped()
     try:
         return _choose_and_run(options)
     finally:
@@ -3935,7 +4073,12 @@ _DEBUG_ACTIVE = False
     prog_name="cagentic",
     message="%(prog)s %(version)s",
 )
-@click.option("-p", "--prompt", callback=_nonempty, help="Send one prompt and exit.")
+@click.option(
+    "-p",
+    "--prompt",
+    callback=_nonempty,
+    help="Send one prompt, with the text that is piped in, and exit.",
+)
 @_runtime_options
 @click.option("--doctor", is_flag=True, help="Run diagnostics and exit.")
 @click.option("--sessions", is_flag=True, help="List saved conversations and exit.")
@@ -4149,7 +4292,7 @@ def run_command(
     dry_run: bool,
     output_format: str,
 ) -> int:
-    """Send PROMPT once and exit; use -- before prompts beginning with '-'."""
+    """Send PROMPT once, with the text that is piped in; use -- before prompts beginning with '-'."""
     options = RuntimeOptions(
         mode="run",
         model=model,

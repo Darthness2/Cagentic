@@ -4699,9 +4699,11 @@ def t_show_widget(args: dict, ctx: ToolContext) -> str:
     emitted = ctx.widget_action(widget_type, title, data) if ctx.widget_action else None
     if emitted == "emitted":
         return f"OK: displayed {widget_type} widget '{title}'"
+    # It said "widget fallback", and the model told the person to look at the chart.
     return _truncate(
-        f"OK: widget fallback — {title} ({widget_type})\n"
-        + json.dumps(data, indent=2, ensure_ascii=False, default=str)
+        "OK: no card can be drawn here, so the user doesn't see one. Put this into your answer, in "
+        "words or as a Markdown table:\n"
+        + json.dumps({"title": title, **data}, indent=2, ensure_ascii=False, default=str)
     )
 
 

@@ -476,6 +476,12 @@ def render_markdown(text: str, columns: int = 0) -> str:
     return whole.feed(_printable(text)) + whole.close()
 
 
+def card(markdown: str) -> None:
+    """Print the chart or the table that a step shows, below its line and as far in."""
+    rows = render_markdown(markdown, max(20, width() - 4)).strip("\n").split("\n")
+    sync_write("".join(f"    {row}".rstrip() + "\n" for row in rows))
+
+
 def _wrap_visible(text: str, width: int) -> list[str]:
     """Wrap `text` to `width` *visible* columns, leaving ANSI escapes intact."""
     width = max(1, width)
