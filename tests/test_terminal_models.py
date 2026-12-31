@@ -458,6 +458,7 @@ def test_a_new_address_counts_though_a_variable_names_another(chat, ollama, monk
     variable is read before the settings."""
     monkeypatch.setenv("OLLAMA_HOST", "http://10.0.0.1:11434")
     monkeypatch.setattr(cli, "_OLLAMA_HOST", "http://10.0.0.1:11434")
+    monkeypatch.setattr(OllamaClient, "_show", lambda *_a, **_kw: {})
     ollama.models = [tag("qwen3:8b")]
     said, agent = chat("/host", "/host 10.0.0.2", "/model qwen3")
     assert "http://10.0.0.1:11434 · it comes from OLLAMA_HOST" in said
