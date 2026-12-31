@@ -24,6 +24,8 @@ import re
 import unicodedata
 from typing import Callable, NamedTuple
 
+from .cards import from_block
+
 Style = tuple[str, ...]  # names, the outermost first; ui.py knows the colour of each
 Piece = tuple[Style, str]
 Paint = Callable[[Style, str], str]
@@ -724,6 +726,7 @@ class Markdown:
         self.nested = 0
         self.maths: list[str] | None = None
         self.plan: str | None = None  # what stands in a <plan>, as long as it is open
+        self.card: str | None = None  # and in a ```hud block, which the app draws as a chart
         self.header: str | None = None  # a line that is a table's first, if the next one says so
         self.table: _Grid | None = None
         self.drawn: list[str] = []
@@ -739,6 +742,8 @@ class Markdown:
         self.src += text
         while True:
             if self.plan is not None and not self._past_plan():
+                return self.rows.take()
+            if self.card is not None and not self._past_card():
                 return self.rows.take()
             line, newline, rest = self.src.partition("\n")
             if not newline:
@@ -756,6 +761,9 @@ class Markdown:
         if self.plan is not None:
             self._past_plan(final=True)
             return self.feed("") + self.close()
+        if self.card is not None:
+            self._past_card(final=True)
+            return self.feed("") + self.close()
         self._end_table()
         self._end_maths()
         self.rows.end()
@@ -772,6 +780,21 @@ class Markdown:
         if end < 0:  # never finished, so nothing else shows it
             behind = self.plan
         self.src, self.plan = behind.removeprefix("\n"), None
+        return True
+
+    def _past_card(self, final: bool = False) -> bool:
+        """Put a card in words. It stood here as the JSON it is written in. False until it is over."""
+        self.card, self.src = (self.card or "") + self.src, ""
+        end = re.search(r"\n?[ \t]*```[ \t]*(?:\n|$)", self.card)
+        if end is None or (end[0][-1:] != "\n" and not final):
+            if not final:
+                return False
+            source, behind = self.card, ""
+        else:
+            source, behind = self.card[: end.start()], self.card[end.end() :]
+        # What can't be read is shown as it was written.
+        shown = from_block(source) or f"```json\n{source}\n```"
+        self.src, self.card = f"{shown}\n\n{behind}", None
         return True
 
     def _took(self, count: int) -> None:
@@ -968,6 +991,9 @@ class Markdown:
     def _open_code(self, line: str) -> None:
         fence = _FENCE.fullmatch(line)
         if fence is None:
+            return
+        if fence.group(3).lower() == "hud":
+            self.card, self.behind = "", ""
             return
         self.code = _Code(len(fence.group(1)), fence.group(2), fence.group(3), self.quotes)
         self.code_lines, self.code_col, self.nested = [], 0, 1

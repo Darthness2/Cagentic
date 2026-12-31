@@ -168,7 +168,7 @@ def executable() -> str | None:
     Magnitude was installed (this one) still has the old PATH.
     """
     found = shutil.which("magnitude")
-    if found:
+    if found and os.path.isabs(found):  # Windows finds one in the project first, at the terminal
         return found
     places: list[Path] = []
     if sys.platform == "win32":

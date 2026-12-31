@@ -156,10 +156,11 @@ def whose_token(token: str, insecure_ssl: bool = False) -> dict[str, str]:
     """
     if insecure_ssl:
         _suppress_insecure_warnings()
+    # By the certificates of the computer, or a token was saved without a word about whose it is
+    # wherever an antivirus program or an office reads https on its way.
+    ask = requests.get if insecure_ssl else hang_up.get
     try:
-        r = requests.get(
-            f"{API}/user", headers=_headers(token), timeout=10, verify=not insecure_ssl
-        )
+        r = ask(f"{API}/user", headers=_headers(token), timeout=10, verify=not insecure_ssl)
         login = r.json().get("login") if r.status_code == 200 else None
     except (requests.RequestException, ValueError, AttributeError):
         logger.warning("could not ask GitHub about the token", exc_info=True)

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
-from . import ui
+from . import cards, ui
 from .engine import STOPPED, Message, QueryEngine
 from .ollama_client import OllamaClient
 from .state import AppState
@@ -24,6 +24,7 @@ from .tools import (
     canonical_name,
     last_truncated,
     was_cut,
+    widget_call,
 )
 
 
@@ -75,6 +76,7 @@ class Agent:
             compact_schemas=compact_schemas,
         )
         self.engine.executor.ask_user = ask_at_the_terminal
+        self.engine.executor.widget_action = self._draws
         # --allowed-tools and --disallowed-tools: rules that are never saved.
         self.rules_for_this_run: dict[str, list[str]] = {}
         self.client = client
@@ -242,6 +244,11 @@ class Agent:
                     pass
             self.answering = False
         return rs.final_text
+
+    def _draws(self, kind: str, title: str, data: object) -> str | None:
+        """Whether the person sees this card: with its step, see `_render_result`. In an answer that
+        goes into a file they don't, and the model is told to put the figures in there."""
+        return "emitted" if not self.answer_apart and cards.as_markdown(kind, title, data) else None
 
     def _say_unconfined(self, tool: str, rs: _RenderState) -> None:
         """Before the first command of a session, say so if nothing confines it to the folder."""
@@ -472,6 +479,12 @@ def _render_result(call: dict, result: str, first_line: str, ok: bool, rs: _Rend
         return
 
     heading = _tool_heading(name, labels, 1)
+    if ok and canonical_name(name) == "show_widget" and not rs.answer_apart:
+        kind, title, data = widget_call(call.get("args") or {})
+        if card := cards.as_markdown(kind, title, data):
+            _print_tool_line("✓", heading, "", "", ui.OK)
+            ui.card(card)
+            return
     in_short = str(call.get("outcome") or "")
     whole = _whole(result)
     if (
