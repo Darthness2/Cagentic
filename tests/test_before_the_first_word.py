@@ -1476,6 +1476,8 @@ def test_a_helper_does_not_load_its_model_again(gw, ollama) -> None:
     _start_helper(gw, ollama)
     gw.unload_model("big")
     _until(lambda: not gw._errands and not ollama.loaded)
+    # The chat hears of it from another thread, a moment after the helper has ended.
+    _until(lambda: gw.engine.messages[-1].get("_job"))
     time.sleep(0.3)
     assert ollama.loads == ["big"]
     told = gw.engine.messages[-1]
