@@ -681,6 +681,21 @@ def test_a_choice_goes_to_the_chat_it_was_made_for_when_somebody_clicks_on(gw, p
         pg.wait_for_timeout(30)
 
 
+def test_two_choices_for_two_chats_that_are_both_still_opening_both_stand(gw, pg) -> None:
+    # Only the last one was sent, and the first chat kept the model it had.
+    one, two = two_chats(pg)
+    arrives = held(pg, "**/api/chats/load")
+    for chat, model in ((one, LLAMA), (two, GEMMA)):
+        pg.click(f'.chat-item-j[data-id="{chat}"] .ci-title')
+        pg.click("#modelSwitch")
+        pg.click(f'#mmList [data-m="{model}"]')
+    arrives()
+
+    until(pg, "!mm.switching&&!_openingId")
+    assert pg.evaluate("state.currentId") == two
+    assert (gw.shown_chat(one).spec, gw.shown_chat(two).spec) == (LLAMA, GEMMA)
+
+
 def test_the_second_of_two_quick_choices_stays_with_its_chat_too(gw, pg) -> None:
     # It is sent when the first one has been answered, and by then another chat was on the screen.
     one, two = two_chats(pg)
@@ -1667,6 +1682,19 @@ def test_a_model_that_was_said_not_to_see_a_picture_isnt_offered_for_it(gw, pg) 
     note.get_by_role("button").click()
     expect(pg.locator("#mmOnly")).to_be_visible()
     assert sorted(offered(pg)) == sorted([LLAMA, GEMMA])
+
+
+def test_get_one_that_can_see_pictures_leads_to_those_that_can(gw, pg, ollama) -> None:
+    # It opened the recommendations, where nothing said which of them do.
+    ollama.sees = set()
+    pg.reload()
+    pg.wait_for_selector("#modelSwitch:enabled")
+    pg.set_input_files("#fileInput", files=[PHOTO])
+    pg.locator("#attachNote").get_by_role("button").click()
+    pg.click("#mmList [data-mm-first]")
+    pg.wait_for_selector("#mbList .mb-row")
+    rows = pg.locator("#mbList .mb-row").all_inner_texts()
+    assert rows and all("Sees pictures" in row for row in rows)
 
 
 def test_a_picture_for_a_model_that_cant_see_it_says_so_before_it_is_sent(gw, pg, ollama) -> None:

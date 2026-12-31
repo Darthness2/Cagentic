@@ -59,6 +59,7 @@ import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from typing import Any
 
 from . import config, hang_up, loopback
 from .config import _write as _replace_file

@@ -108,3 +108,21 @@ def test_the_portable_windows_app_opens_without_unblocking_its_files(tmp_path):
     assert settings.find("runtime/loadFromRemoteSources").get("enabled") == "true"
     text = build.read_text(encoding="utf-8")
     assert text.index("    let_net_load(app_dir)") < text.index("shutil.make_archive(")
+
+
+def test_a_version_with_four_parts_is_newer_everywhere_and_whole_in_the_exe(tmp_path, monkeypatch):
+    """0.7.1.1 was the first. The Details tab of the exe would have said 0.7.1.0."""
+    import importlib.util
+
+    from cagentic import updater
+
+    assert updater.is_newer("0.7.1.1", "0.7.1") and updater.is_newer("0.7.2", "0.7.1.1")
+    assert not updater.is_newer("0.7.1", "0.7.1.1")
+    path = ROOT / "packaging" / "windows" / "build.py"
+    spec = importlib.util.spec_from_file_location("windows_build", path)
+    build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build)
+    monkeypatch.setattr(build, "BUILD", tmp_path)
+    text = build.write_version_info("0.7.1.1").read_text(encoding="utf-8")
+    assert "filevers=(0, 7, 1, 1), prodvers=(0, 7, 1, 1)" in text
+    assert "(0, 7, 2, 0)" in build.write_version_info("0.7.2").read_text(encoding="utf-8")

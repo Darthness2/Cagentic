@@ -296,7 +296,9 @@ def speaks_no_https(exc: Exception) -> bool:
     "An antivirus program is intercepting HTTPS" was said for a router's own page.
     """
     text = str(exc).lower().replace("_", " ")
-    return any(sign in text for sign in ("wrong version number", "unknown protocol", "http request"))
+    return any(
+        sign in text for sign in ("wrong version number", "unknown protocol", "http request")
+    )
 
 
 def _was_refused(exc: BaseException | None) -> bool:

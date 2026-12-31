@@ -4,6 +4,24 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **Cards from more models are drawn.** Muse Glimmer marks them as `json`, and they stood there as code.
+- **"Too big for this computer" is no longer said of Magnitude's models because of a long context
+  length** in Settings. That setting is Ollama's. The label now says so when it is the context
+  length, and not the model, that doesn't fit.
+- **Chats that 0.7.0 had shortened are whole again** when you open them.
+- **An Ollama that freezes during a reply is given up on after about four minutes,** where it was half
+  an hour, and a cloud service that goes silent in the middle says so.
+- **Approving a click, a text or a script in the browser shows which page it is on.**
+- **Two models chosen for two chats that are still opening** both count.
+- "Get one that can", for pictures, lists the models that see them, and more of those are marked in
+  the search on Hugging Face.
+- A server that only speaks http isn't called a certificate problem any more, and a picture that is
+  too large for the terminal says what the limit is.
+- After an update, Cagentic says once that "Act without asking" now ends when you quit, and that an
+  older version is still running, if one is.
+
 ## 0.7.1 — 2026-12-31
 
 ### Replies and chats you can rely on

@@ -3746,3 +3746,11 @@ def test_the_page_has_words_for_every_fit_and_for_no_other():
     table = page.split("const FIT={")[1].split("};")[0]
     given = re.findall(r'"fit": "(\w+)"', code.read_text(encoding="utf-8"))
     assert set(re.findall(r"(\w+):\[", table)) == set(given) - {"unknown"}  # which draws nothing
+
+
+def test_a_model_whose_part_that_sees_is_only_among_its_files_sees_pictures() -> None:
+    files = ("SmolVLM-500M-Instruct-Q8_0.gguf", "mmproj-SmolVLM-500M-Instruct-Q8_0.gguf")
+    assert model_hub._repo_summary(_found("ggml-org/SmolVLM-GGUF", *files))["vision"]
+    assert not model_hub._repo_summary(_found("a/Qwen3-GGUF", files[0]))["vision"]
+    hears = _found("ggml-org/ultravox-GGUF", *files, purpose="audio-text-to-text")
+    assert not model_hub._repo_summary(hears)["vision"]

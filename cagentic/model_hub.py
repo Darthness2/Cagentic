@@ -478,7 +478,10 @@ def _repo_summary(item: dict) -> dict | None:
         "context_length": int(gguf.get("context_length") or 0),
         "completes": _only_completes(name, gguf, files, "conversational" in tags),
         "vision": "image-text-to-text" == item.get("pipeline_tag")
-        or any(t in ("vision", "image-text-to-text", "multimodal") for t in tags),
+        or any(t in ("vision", "image-text-to-text", "multimodal") for t in tags)
+        # SmolVLM's own page says nothing of it, and has the part that sees among its files.
+        or "audio" not in f"{item.get('pipeline_tag')} {' '.join(tags)}"
+        and any(map(_is_projector, files or [])),
         "cannot_chat": cannot_chat(item, files),
         # What Hugging Face read of a split model can be its first part, which holds next to nothing,
         # and without a size in the name nothing tells: Kimi K3 "ran well" here, with 541 GB.

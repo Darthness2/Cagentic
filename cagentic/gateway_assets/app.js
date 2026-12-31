@@ -3125,7 +3125,7 @@ async function notSent(shown,text,presentation,why){
 // final; `seen` counts its events, and the first `old` of them were there before this page was.
 // `sending`: the message is on its way, and the gateway hasn't said yet that it has it. `writing`
 // and `quiet`: see `quietSoon`.
-const newLive=()=>({chat:'',id:'',writing:null,quiet:0,word:0,paused:null,sending:false,stopping:false,began:0,old:0,seen:0,row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,tokensIn:0,tokensOut:0});
+const newLive=()=>({chat:'',id:'',writing:null,quiet:0,word:0,heard:0,paused:null,sending:false,stopping:false,began:0,old:0,seen:0,row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,tokensIn:0,tokensOut:0});
 let live=newLive();
 let _liveRenderFrame=0;
 let _liveLastPaint=0;
@@ -3332,6 +3332,9 @@ function waitHint(seconds){
   if(phase==='loading'&&why==='silent') return 'It is open but doesn’t react. If it stays like this, quit Ollama and start it again.';
   if(phase==='line'&&seconds>=4) return 'Models on this computer answer one chat after the other.';
   if(/^(?:pause|again)$/.test(phase)) return wait.why;
+  // Its connection can stay open with nothing behind it, for ten minutes. Ollama is asked by the gateway.
+  if(/^(?:thinking|writing)$/.test(phase)&&live.heard&&isCloudModel(modelNamed())&&clock()-live.heard>=SILENT_MS)
+    return 'Nothing has arrived for a while. It may still be thinking, or the connection was lost. You can stop it and try again.';
   if(phase==='writing'&&!live.writing&&seconds>=8) return 'If it’s writing a file, you’ll see it when it’s done.';
   if(phase==='loading'&&why==='load') return seconds>=4?'Models are loaded one after the other.':'';
   if(phase==='loading'&&why==='program') return 'This model is loaded as soon as that is done.';
@@ -3418,10 +3421,13 @@ function showStatus(phase,since){ statusLine(); wait.again=true; setWaitPhase(ph
 // more: there was one sentence with a dot behind it, or "Thinking 12s" that didn't count on, as if
 // it were stuck. Magnitude and the services say what is coming (`live.writing`). Ollama says
 // nothing until it is complete, so there a silence means that.
-const QUIET_MS=3000;
+const QUIET_MS=3000, SILENT_MS=45000;
 function callsAreSilent(){ const spec=modelNamed(); return !!spec&&!isCloudModel(spec)&&!isBig(spec); }
 function quietSoon(){
-  clearTimeout(live.quiet); if(!live.writing&&!callsAreSilent()&&live.thinkBox) return;
+  clearTimeout(live.quiet);
+  // The line of its thoughts counts on by itself, until a service is silent for too long to be a pause.
+  const thinks=!live.writing&&!callsAreSilent()&&live.thinkBox;
+  if(thinks&&!isCloudModel(modelNamed())) return;
   // Not at every breath of a model that takes seconds for a word.
   const from=clock(), mine=live, slow=Math.min(5000,from-(live.word||from)); live.word=from;
   live.quiet=setTimeout(()=>{
@@ -3430,7 +3436,7 @@ function quietSoon(){
     if(live.body) live.body.classList.remove('cursor');
     // A service that would have said so has gone back to thinking.
     showStatus(live.writing||callsAreSilent()?'writing':'thinking',from);
-  },live.writing?600:Math.max(QUIET_MS,slow*3));
+  },thinks?SILENT_MS:live.writing?600:Math.max(QUIET_MS,slow*3));
 }
 function showThinking(again){
   statusLine(); scrollDown();
@@ -3489,6 +3495,7 @@ function handle(ev){
     else if(wait.phase==='tool'){ wait.since=clock(); paintWait(); }
     return;
   }
+  live.heard=clock();
   if(!_drawing&&/^(?:delta|assistant|narration|thinking|tool_call)$/.test(k)) memHeard();
   // The waiting line ends with the first word that can be seen (`paintLiveBody`), a card, or the
   // reply. Everything else happens above it.
@@ -4380,7 +4387,7 @@ function changeWaiting({chat,id},change){
   if(chat===_draftKey){ _queue=_queue.filter(q=>q.id!==id||change(q)); saveDraft(); renderQueue(); syncHint(); return; }
   const all=_drafts(), draft=_draftOf(all[chat]);
   draft.queue=draft.queue.map(q=>q.id===id?change(q):q).filter(Boolean);
-  if(draft.text||draft.files.length||draft.queue.length) all[chat]=draft; else delete all[chat];
+  if(draft.text||draft.files.length||draft.queue.length) all[chat]=_draftKept(draft); else delete all[chat];
   _keepDrafts(all);
 }
 async function lookAtChats(){
@@ -4468,19 +4475,21 @@ function saveDraft(){
     // A message waiting for the reply to end has not been sent either: closing the window lost it.
     queue:_queue.map(q=>({id:q.id,text:q.presentation.displayText||'',files:files(q.presentation.attachments)})),
   };
-  if(draft.text.trim()||draft.files.length||draft.queue.length) all[_draftKey]=draft; else delete all[_draftKey];
+  if(draft.text.trim()||draft.files.length||draft.queue.length) all[_draftKey]=_draftKept(draft); else delete all[_draftKey];
   // Bounded: drafts for chats long gone must not pile up for ever.
   const keys=Object.keys(all); if(keys.length>40) keys.slice(0,keys.length-40).forEach(k=>delete all[k]);
   _keepDrafts(all);
 }
 function _draftFile({name,path,size,kind,chars}){ return {name,path,size,kind,chars}; }
 // Up to 0.7.0 a draft was its text.
+// Words alone are kept as 0.7.0 kept them: it wrote "[object Object]" into the box of whoever went back to it.
+function _draftKept(draft){ return draft.files.length||draft.queue.length?draft:draft.text; }
 function _draftOf(kept){ return {text:'',files:[],queue:[],...(typeof kept==='string'?{text:kept}:kept)}; }
 // Something for the box of a chat that has been left: a file that was still being added, a message
 // that could not be sent.
 function addToDraft(key,{text='',files=[]}){
   const all=_drafts(), draft=_draftOf(all[key]);
-  draft.text=[text,draft.text].filter(t=>t.trim()).join('\n\n'); draft.files.push(...files.map(_draftFile)); all[key]=draft;
+  draft.text=[text,draft.text].filter(t=>t.trim()).join('\n\n'); draft.files.push(...files.map(_draftFile)); all[key]=_draftKept(draft);
   _keepDrafts(all);
 }
 function forgetDraft(key){ const all=_drafts(); delete all[key]; _keepDrafts(all); }
@@ -5005,7 +5014,7 @@ window.addEventListener('focus',()=>{
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,chat:'',whose:{},taken:{},settled:null,wish:'',effort:'',why:'',sees:false};
+const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,chat:'',whose:{},sent:false,others:[],taken:{},settled:null,wish:'',effort:'',why:'',sees:false};
 const MM_GROUPS=['local','openai','anthropic'];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -5547,14 +5556,19 @@ function refreshModelMenu(){
 // header shows the choice at once. One made while another is on its way is sent after it, never
 // beside it, so that the last choice is the one that stands.
 async function chooseModel(spec){
-  const under=mm.switching; mm.wish=spec; mm.switching=true;
+  const under=mm.switching, before={model:mm.wish,...mm.whose};
   // It is for the chat that was clicked last, else for the one on screen, whichever is there when it is sent.
-  mm.whose=state.creatingChat?{}:_openingId?{chat:_openingId}:shownChat(); mm.chat=mm.whose.chat||''; setModelBadge();
+  mm.whose=state.creatingChat?{}:_openingId?{chat:_openingId}:shownChat(); mm.chat=mm.whose.chat||'';
+  // One for another chat that hasn't gone out yet stands as well. With both chats still opening it was lost.
+  mm.others=mm.others.filter(o=>o.chat!==mm.chat);
+  if(under&&!mm.sent&&before.chat&&before.chat!==mm.chat) mm.others.push(before);
+  mm.wish=spec; mm.switching=true; mm.sent=false; setModelBadge();
   if(under) return null;
   let sent, model, error, later, done, here; mm.settled=new Promise(r=>{ done=r; });
   do{
     while(state.creatingChat||_openingId) await new Promise(r=>setTimeout(r,30));
-    sent=mm.wish; error=null; here=mm.whose.chat?mm.whose:shownChat(); mm.chat=here.chat;
+    while(mm.others.length) try{ await api('/api/model',mm.others.shift()); }catch(e){ toast(e.message||'Couldn’t switch the model. Try again.',true); }
+    mm.sent=true; sent=mm.wish; error=null; here=mm.whose.chat?mm.whose:shownChat(); mm.chat=here.chat;
     // What somebody chooses is also what their new chats begin with.
     try{ const r=await api('/api/model',{model:sent,...here}); model=state.settings.default_model=r.model; later=!!r.after_reply; setConnectionState('online'); }
     catch(e){ error=e; if(e.isNetworkError) setConnectionState('offline'); }
@@ -5752,7 +5766,8 @@ $('#mmList').addEventListener('click',e=>{
   if(!get&&!first&&!find) return;
   const query=$('#mmSearch').value.trim();
   closeModelMenu();
-  if(first) openModels('recommended'); else findModel(get?get.dataset.mmGet:query,!!get);
+  // The recommendations are for everything. Only some of them see pictures.
+  if(first&&!mm.sees) openModels('recommended'); else if(first) findModel('vision'); else findModel(get?get.dataset.mmGet:query,!!get);
 });
 $('#mmBrowse').onclick=()=>{ closeModelMenu(); openModels('recommended'); };
 $('#mmTuning').onclick=()=>{ closeModelMenu(); openSettings('tuning'); };
@@ -8787,7 +8802,7 @@ function mbRenderRecommended(){
   const best=mbInstalledSet().has(mbKey(r.best_installed))?r.best_installed:'', mine=best&&mbInstalledRow(best);
   const cards=(best?'<div class="mb-pick lead" data-row="'+esc(best)+'"><div class="mb-pick-head"><span class="mb-eyebrow">'+role.best+'</span></div>'+
       '<h4 title="'+esc(best)+'">'+esc(modelTitle(best))+'</h4><p>You already have the model that suits this computer best.</p>'+
-      '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([mine&&mine.size?fmtSize(mine.size):''])+'</span>'+mbUseButton(best,true)+'</div></div>':'')+picks.map((p,i)=>{
+      '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([mine&&mine.size?fmtSize(mine.size):'',(catalogRow(best)||{}).sees?'Sees pictures':''])+'</span>'+mbUseButton(best,true)+'</div></div>':'')+picks.map((p,i)=>{
     // Two cards under one heading left it open what tells them apart.
     const says=!had.has(p.role)?role[p.role]||'':p.role==='big'?'Another big one':'Another choice'; had.add(p.role);
     // For the others the heading has said it: "For writing code. Trained for writing and fixing code."

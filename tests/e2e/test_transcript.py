@@ -542,6 +542,27 @@ def test_a_silence_is_a_call_that_is_being_written(app, page, monkeypatch) -> No
     assert re.fullmatch("Thought for [3-5]s", thoughts())
 
 
+def test_a_service_that_has_gone_silent_says_so(app, page, monkeypatch) -> None:
+    """Its words stood there with a dot for ten minutes, as if more were on its way."""
+    goes_on = threading.Event()
+
+    def reply(*_args, **_kwargs):
+        yield ("delta", "The first words")
+        goes_on.wait(20)
+        done = {"role": "assistant", "content": "The first words"}
+        yield ("done", {"message": done, "eval_count": 5, "prompt_eval_count": 5})
+
+    monkeypatch.setattr(app[1], "chat_stream_assembled", reply)
+    page.evaluate("isCloudModel = () => true")
+    say(page, "of silence")
+    page.wait_for_selector(".thinking-row.in-reply")
+    assert page.inner_text(".thinking-hint") == ""
+    page.evaluate("live.heard -= SILENT_MS")
+    until(lambda: page.inner_text(".thinking-hint").startswith("Nothing has arrived for a while."))
+    goes_on.set()
+    finish(page)
+
+
 def test_a_reply_stopped_in_a_bold_word_keeps_its_look(app, page) -> None:
     """The bold line turned into "**Day 2: Bel" the moment it was stopped."""
     app[1].pace = 0.15
