@@ -2,9 +2,9 @@
 
 For an agent (or a person) who has never seen this project and should start working now.
 
-**Current as of 0.7.1** (2026-12-31). Everything under [Where it stands](#where-it-stands) is
+**Current as of 0.7.1.1** (2026-12-31). Everything under [Where it stands](#where-it-stands) is
 rewritten with every release; a test fails when the version here isn't the one being released.
-What changed after that is in `git log v0.7.1..origin/main` and the open pull requests.
+What changed after that is in `git log v0.7.1.1..origin/main` and the open pull requests.
 
 ## Start here
 
@@ -69,15 +69,17 @@ Mete owns the project. These are settled; don't reopen or work around them witho
 
 ## Where it stands
 
-### What 0.7.1 changed
+### What 0.7.1.1 changed
 
-The result of three long bug hunts, over models, everyday annoyances and the rest of the app,
-several hundred fixes in all. The ones that change how you should think about the code:
+Errors that the bug hunts before 0.7.1 had written down and left, two that Mete found, and
+Magnitude's own versions of models. What changes how you should work here:
 
-- Thinking and answer are separate channels from the model to the screen.
-- A reply belongs to the gateway, not to the page: it goes on through a reload or a closed window.
-- Ollama and Magnitude are one list of models, and Cagentic picks the engine.
-- Edit and Regenerate keep every earlier version of a message.
+- Ollama's context length says nothing about a Magnitude model: use `local_models.its_context` and
+  `fit_here`, never `ollama.num_ctx`.
+- Files from `magnitudedev`, and any EQ1 to EQ8 file, go to Magnitude (`magnitude_builds.py`). It is
+  pinned to 0.3.60 now, and an older one is updated only after a yes.
+- A card can come in a `json` block. `cards.begins_card` and `withCards` in `app.js` decide that.
+- Changes to a project go through `projects._one_at_a_time`; reading it, then saving it, lost others'.
 
 The whole list is in [CHANGELOG.md](CHANGELOG.md).
 
@@ -96,20 +98,24 @@ Nothing. The hunts are over, and Mete asked to stop there: don't start another r
 
 The tests can't show these, so don't call them working, and say so if you get to try one:
 
-- A real graphics card: speeds and "Runs well" were checked against made-up hardware in this round.
+- Speeds and "Runs well" on a real graphics card: checked against made-up hardware. Mete uses the
+  app on one, and what is known from there is what Mete reported.
+- An EQ file of Magnitude's answering anything, and whether its own versions are faster.
 - Voice input inside the app's own window on Windows, and most of the app on a real Mac.
 - Real OpenAI and Anthropic keys, mailboxes and calendars; Excel; a real OneDrive.
-- The in-app update from 0.7.0 to 0.7.1. The installer was run over an installed 0.7.0 in Wine,
-  and chats and settings were kept.
+- The in-app update to 0.7.1.1, the first version with four parts. The comparison of versions is
+  tested; pressing the button isn't.
 
 ### Known and not fixed
 
 - Tasks are listed nowhere on the page.
-- An Ollama that freezes in the middle of a reply holds `cagentic -p` for up to 30 minutes.
 - Small models of the two engines are never in memory together.
 - The making of room for a model exists twice, in the gateway and in the terminal.
-- On Windows with ripgrep, file search gave full paths where relative ones are expected, and three
-  tests failed for it (seen on 24 December, not checked since).
+- On Windows with ripgrep, file search gave full paths and three tests failed (24 December).
+  `search.py` reads as if that is fixed, but nobody has run them there since.
+- When Ollama's address changes between two tries of a download, the half file stays at the first.
+- Quitting can free a model that another program is getting an answer from at that moment.
+- "Thought for 8 h" after the computer slept during a thought.
 - The audit in `ci.yml` skips one Pillow advisory, CVE-2026-137940. Remove the flag, and the
   excludes in the two `.spec` files, once a fixed Pillow is pinned.
 

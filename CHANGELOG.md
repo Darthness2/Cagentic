@@ -4,7 +4,7 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
-## Unreleased
+## 0.7.1.1 — 2026-12-31
 
 - **Magnitude's own versions of models are easy to find, and say why you would take them.** A search
   for a model now includes the version made by Magnitude's own team (`magnitudedev`), its page says
