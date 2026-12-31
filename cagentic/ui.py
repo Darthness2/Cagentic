@@ -971,7 +971,10 @@ _HERE: list[tuple[str, str]] = [
     ("Unload other models(?=,)", "Unload other models (/unload)"),
     ("Turn thinking off(?=, or raise)", "Turn thinking off (/set ollama.think false)"),
     ("Turn thinking off" + _TUNING, "Turn thinking off (/set ollama.think false)"),
-    ("raise the context length,?" + _TUNING, "raise the context length (/set ollama.num_ctx 65536)"),
+    (
+        "raise the context length,?" + _TUNING,
+        "raise the context length (/set ollama.num_ctx 65536)",
+    ),
     ("Set “Longest reply”" + _TUNING, "Set one: /set ollama.num_predict 4096"),
     ("raise the longest reply," + _TUNING, "raise the longest reply (/set ollama.num_predict -1)"),
     ('"Give up after"' + _TUNING, "the time limit (/set ollama.read_timeout 7200)"),
