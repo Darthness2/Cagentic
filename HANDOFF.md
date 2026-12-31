@@ -1,0 +1,148 @@
+# Handoff
+
+For an agent (or a person) who has never seen this project and should start working now.
+
+**Current as of 0.7.1** (2026-12-31). Everything under [Where it stands](#where-it-stands) is
+rewritten with every release; a test fails when the version here isn't the one being released.
+What changed after that is in `git log v0.7.1..origin/main` and the open pull requests.
+
+## Start here
+
+1. Read this page. It is the only one that says where the project *is*.
+2. Read [CLAUDE.md](CLAUDE.md): how the code works, and the "change recipes", the places that
+   have to move together. It is long; the layout, the architecture section you touch and the
+   recipes are enough to begin.
+3. Read [AGENTS.md](AGENTS.md) before you open a pull request.
+4. Look at what is under way, so you don't do it twice: open pull requests, and the
+   `## Unreleased` section at the top of [CHANGELOG.md](CHANGELOG.md), if there is one.
+
+Set up and check that it works (Python 3.10 or newer; on Windows it is `.venv\Scripts\`):
+
+```bash
+python run.py --install --version             # makes .venv, prints the version
+.venv/bin/python -m pip install -e ".[dev]"   # pytest, ruff, mypy
+.venv/bin/pytest tests/test_packaging.py -q   # a few seconds
+```
+
+No model, key or network is needed for that, nor for any test.
+
+| You want to | Do this |
+|---|---|
+| Use it in the terminal | `python run.py` (needs Ollama or a cloud key to answer) |
+| Use the desktop app | `python run.py --desktop` |
+| See the page in a browser without a model | the tests in `tests/e2e/`: they start the real page with a pretend model. Needs `pip install playwright`; `CAGENTIC_E2E_CHROMIUM` names a Chromium you already have |
+| Try real Ollama and Magnitude | the workflow *Real engines* on GitHub (`tests/real/drive.py`); it downloads a few GB |
+| Publish a release | [packaging/release/README.md](packaging/release/README.md) |
+
+## What it is
+
+Cagentic is a personal AI assistant that runs on your own computer: a desktop app and a terminal
+program over one agent loop, with models from Ollama, Magnitude, OpenAI or Anthropic. It chats,
+works on files and code, runs commands with approval, and keeps reminders, notes and goals.
+
+Where to look first:
+
+| Part | File |
+|---|---|
+| The agent loop | `cagentic/engine.py` |
+| Terminal | `cagentic/cli.py`, `cagentic/agent.py` |
+| Desktop app and the server behind its page | `cagentic/desktop.py`, `cagentic/gateway.py` |
+| The page itself | `cagentic/gateway_assets/app.js`, `app.css`, `index.html` |
+| Tools, and who may run them | `cagentic/tools.py`, `cagentic/permissions.py` |
+| Finding, downloading and loading models | `cagentic/model_hub.py`, `cagentic/local_models.py`, `cagentic/model_memory.py` |
+| Updates of the installed app | `cagentic/updater.py`, `packaging/` |
+
+## What Mete has decided
+
+Mete owns the project. These are settled; don't reopen or work around them without asking.
+
+- **A release goes out only when Mete says so.** Merged isn't released.
+- **Annoyances count as bugs.** "Just make things MAKE SENSE": fix what is clumsy or confusing,
+  not only what is broken.
+- **A download that is stopped leaves nothing on the disk.**
+- **The app is the product.** The gateway runs only inside it; there is no hosted version and no
+  server mode. The iOS app is shelved, and its rebuild starts when Mete says so.
+- **The look is black and white with the ring logo** ([design-system/](design-system/)).
+- **The Mac app is not signed with an Apple Developer certificate** for now.
+- **Say whose idea something was.** A choice an agent made is written down as the agent's, never
+  as Mete's.
+
+## Where it stands
+
+### What 0.7.1 changed
+
+The result of three long bug hunts, over models, everyday annoyances and the rest of the app,
+several hundred fixes in all. The ones that change how you should think about the code:
+
+- Thinking and answer are separate channels from the model to the screen.
+- A reply belongs to the gateway, not to the page: it goes on through a reload or a closed window.
+- Ollama and Magnitude are one list of models, and Cagentic picks the engine.
+- Edit and Regenerate keep every earlier version of a message.
+
+The whole list is in [CHANGELOG.md](CHANGELOG.md).
+
+### Under way
+
+Nothing. The hunts are over, and Mete asked to stop there: don't start another round unasked.
+
+### Next
+
+- The iOS rebuild is next on Mete's list. It moved from 0.6 to 0.7 and hasn't been started. The
+  old app is in the history (`git checkout 2378967 -- iOS`).
+- With it comes TLS for phones on the same network; until then the app doesn't offer LAN access
+  (`gateway.LAN_PAUSED`).
+
+### Never tried for real
+
+The tests can't show these, so don't call them working, and say so if you get to try one:
+
+- A real graphics card: speeds and "Runs well" were checked against made-up hardware in this round.
+- Voice input inside the app's own window on Windows, and most of the app on a real Mac.
+- Real OpenAI and Anthropic keys, mailboxes and calendars; Excel; a real OneDrive.
+- The in-app update from 0.7.0 to 0.7.1. The installer was run over an installed 0.7.0 in Wine,
+  and chats and settings were kept.
+
+### Known and not fixed
+
+- Tasks are listed nowhere on the page.
+- An Ollama that freezes in the middle of a reply holds `cagentic -p` for up to 30 minutes.
+- Small models of the two engines are never in memory together.
+- The making of room for a model exists twice, in the gateway and in the terminal.
+- On Windows with ripgrep, file search gave full paths where relative ones are expected, and three
+  tests failed for it (seen on 24 December, not checked since).
+- The audit in `ci.yml` skips one Pillow advisory, CVE-2026-137940. Remove the flag, and the
+  excludes in the two `.spec` files, once a fixed Pillow is pinned.
+
+## What has cost people time
+
+- `main` is protected: pull requests only, and lint plus every system has to be green. GitHub is
+  short of Macs, so a Mac job that was *cancelled* after 15 minutes without a machine isn't a
+  failure of yours; it needs a re-run.
+- A new push to a pull request ends the checks of the push before it.
+- Windows' clock moves in steps of about 16 ms. Order things by a counter, never by time.
+- Ollama doesn't end a reply that fills the context; it drops the start of the chat and goes on.
+  Every request to a local model needs a limit on the reply's length.
+- No lookbehind in the page's regular expressions: it stops the whole script on older Macs.
+- GitHub refuses a push with anything that looks like a key, so tests write those in pieces.
+
+## Private notes
+
+This repository is public. Anything about Mete's computers, accounts or keys, open questions to
+Mete, and security matters that aren't settled belong in the memory of the Claude project
+"Cagentic", not here. An agent in that project starts with its `MEMORY.md`; any other agent asks
+Mete.
+
+## Keeping this page true
+
+With **every release**, in the same pull request as the version:
+
+1. Set the version and date at the top, and in `git log v…`.
+2. Rename "What … changed" to the new version and rewrite it: only what changes how somebody
+   should work here, not the changelog again.
+3. Go through *Under way*, *Next*, *Never tried for real* and *Known and not fixed*. Delete what
+   is done, add what is new. Check each line, don't carry it over.
+4. Add to *What Mete has decided* only what Mete said.
+
+Keep it to what fits in a few minutes of reading. How the code works goes into CLAUDE.md, how to
+contribute into AGENTS.md. `tests/test_packaging.py` checks the version, the headings and the links;
+whether the words are true is up to you.

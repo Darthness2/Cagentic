@@ -638,7 +638,7 @@ For commercial licensing, priority support, or custom integrations, contact the 
 
 ## Contributing
 
-Contributions are welcome. Please open an issue to discuss what you'd like to change before submitting a pull request.
+Contributions are welcome. Please open an issue to discuss what you'd like to change before submitting a pull request. [HANDOFF.md](HANDOFF.md) says where the project stands and how to start; coding agents begin there too.
 
 1. Fork the repository
 2. Create a feature branch (`git checkout -b feature/amazing-feature`)
