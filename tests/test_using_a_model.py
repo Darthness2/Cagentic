@@ -393,7 +393,7 @@ const LOAD_TIMES_KEY='k', localStorage={getItem:()=>SAVED,setItem(){}};
 const getThread=()=>({querySelectorAll:()=>({length:1})});
 """
 _WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "loadStep", "waitLabel")
-_WAITING += ("isBig", "firstLoad", "waitHint")
+_WAITING += ("isBig", "firstLoad", "waitHint", "loadsInLine")
 
 
 @needs_node
@@ -481,7 +481,7 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     const memKey=mbKey, mm={catalog:{groups:[{models:[{spec:'gemma3:12b',size:8e9}]}]}};
     """
     names = ("loadTimes", "noteLoadTime", "setWaitPhase", "waitForModel", "noteHeld", "loadWaits")
-    names += ("catalogRow",)
+    names += ("catalogRow", "loadsInLine")
 
     def learned(*steps: str) -> dict:
         said = f"({', '.join(steps)}, [loadTimes(), Math.round((Date.now()-wait.since)/1000)])"
@@ -525,6 +525,7 @@ def test_the_clock_of_a_load_begins_with_the_loading() -> None:
         "loadWaits",
         "noteHeld",
         "waitForModel",
+        "loadsInLine",
         "catalogRow",
     )
     # Its own steps, such as starting the engine, are part of the loading.
@@ -538,6 +539,39 @@ def test_the_clock_of_a_load_begins_with_the_loading() -> None:
         "waits_for:'reply'", "waits_for:''"
     )
     assert page("[secs(), told('engine'), told('')]", *names, before=before) == [146, 146, 146]
+
+
+@needs_node
+def test_a_message_whose_model_is_loaded_beside_the_other_reply_says_so() -> None:
+    """The header said "Loading 9s" and the chat under it "Waiting for the reply in \u201cA lighthouse\u201d
+    9s", with "Models on this computer answer one chat after the other." There was room for both models:
+    it was answered as soon as its own one was loaded, while the other reply went on."""
+    setup = _WAIT.replace("SAVED", "'{}'").replace(
+        "wait={phase:'loading',spec:'gemma3:12b',since:0,again:false}",
+        "wait={phase:'line',spec:'gemma3:12b',since:Date.now(),waitsFor:'reply',size:8e9,chat:{id:'a',title:'A lighthouse'}}",
+    )
+    setup += """state.chats=[]; live.thinking={}; const loadHeld=new Map(), loadWaited=new Map();
+    const mem={rows:new Map(),also:new Map(),since:new Map()}, clock=()=>Date.now();
+    const setWaitPhase=()=>{}, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{}, plainTitle=t=>t;
+    const row=(state,waits_for)=>{ mem.rows=new Map([['gemma3:12b',{name:'gemma3:12b',state,waits_for}]]); };
+    """
+    more = ("memKey", "memRow", "noteHeld", "waitForModel", "fmtSize", "catalogRow")
+    names = tuple(dict.fromkeys((*_WAITING, *more)))
+    says = "[waitLabel(), waitHint(9)]"
+    theirs = [
+        "Waiting for the reply in \u201cA lighthouse\u201d",
+        "Models on this computer answer one chat after the other.",
+    ]
+    loading = ["Loading Gemma 3 12B into memory (8 GB)", "The next messages won’t wait for this."]
+    assert page(says, *names, before=setup) == theirs
+    assert page(f"(row('loading',''), {says})", *names, before=setup) == loading
+    # No room for both: then the load waits for that reply, too.
+    assert page(f"(row('loading','reply'), {says})", *names, before=setup) == theirs
+    assert page(f"(row('loaded',''), {says})", *names, before=setup) == theirs
+    # The other reply ends first: its clock goes on, as the loading had begun before that.
+    ends = "waitForModel({model:'gemma3:12b',state:'ready'}), loadWaited.size"
+    assert page(f"(row('loading',''), {ends})", *names, before=setup) == 0
+    assert page(f"(row('loading','reply'), {ends})", *names, before=setup) == 1
 
 
 _STATE = r"""
@@ -1134,7 +1168,8 @@ def test_the_line_at_the_end_says_which_step_is_going_on() -> None:
     const live={};"""
 
     def said(*rows: tuple) -> str:
-        return page(f"said({json.dumps(rows)})", "waitLabel", "toolNow", before=row)
+        names = ("waitLabel", "loadsInLine", "toolNow")
+        return page(f"said({json.dumps(rows)})", *names, before=row)
 
     read = ("ok", "Reading a file", False)
     assert said(read, ("pending", "Running a command", False)) == "Running a command"

@@ -1895,6 +1895,32 @@ def test_no_notice_about_a_model_that_the_header_is_at_work_with(dialog: Dialog)
     assert note.get_by_role("button", name="Use").is_visible()
 
 
+def test_the_notice_about_a_download_offers_only_what_can_be_done(dialog: Dialog) -> None:
+    """ "Nomic Embed Text is downloaded. Use": the header had its name for a blink and went back, and
+    nobody said that this one can't chat. A Use that was refused for any other reason was as quiet."""
+    page, note = dialog.page, dialog.page.locator("#appToast.show")
+    texts, chats = "nomic-embed-text", "qwen3:8b"
+    dialog.choose("gemma3:4b")
+    dialog.says[INSTALLED] = {
+        "available": True,
+        "models": [model(texts, can_chat=False), model(chats), model("gemma3:4b")],
+    }
+    page.evaluate("mbRefreshSettings=async()=>{}")  # the gateway of these tests has another model
+    use = note.get_by_role("button", name="Use")
+    for name, title in ((texts, "Nomic Embed Text"), (chats, "Qwen3 8B")):
+        dialog.says[PULLS] = {"pulls": [pull(name)]}
+        page.evaluate("mbPoll()")
+        dialog.until(lambda: page.evaluate("mb.said.length") == 1, "the download")
+        page.wait_for_timeout(100)
+        dialog.says[PULLS] = {"pulls": [pull(name, "done")]}
+        sync_api.expect(note).to_contain_text(title + " is downloaded.")
+        assert use.is_visible() == (name == chats)
+
+    dialog.says[USE] = 400
+    use.click()
+    sync_api.expect(note).to_contain_text("the server said no")
+
+
 def test_a_download_that_cagentic_was_closed_on_is_told_when_it_opens(dialog: Dialog) -> None:
     """Somebody lets it run over night, and Windows restarts for an update. The only word about it
     was in the Models window, which nobody opens to look for one."""
@@ -2403,6 +2429,20 @@ def test_a_first_download_that_failed_says_why_and_can_be_tried_again(dialog: Di
     assert "The disk is full" in page.inner_text("#firstModel")
     assert "Start with a smaller one" in page.inner_text("#starterPromptList")
     assert page.is_visible("#firstModel [data-pull]:has-text('Try again')")
+    # "Couldn't download Qwen3 30B. Show why" stood in red right above the reason, and led away from it.
+    notice = page.locator("#appToast.show")
+    assert notice.count() == 0
+    assert (
+        page.text_content("#responseStatus") == "Couldn’t download Qwen3 30B."
+    )  # for a screen reader
+    # Behind a window nobody sees that row.
+    dialog.says[PULL] = dialog.says[PULLS] = {"pulls": [{**row, "state": "running", "error": ""}]}
+    page.click("#firstModel [data-pull]:has-text('Try again')")
+    page.wait_for_selector("#firstModel .mb-bar")
+    page.evaluate("openSettings('general')")
+    dialog.says[PULLS] = {"pulls": [row]}
+    sync_api.expect(notice).to_contain_text("Couldn’t download Qwen3 30B.")
+    page.evaluate("closeSettings()")
     dialog.says["/api/models/pull/dismiss"] = dialog.says[PULLS] = {"pulls": []}
     page.click("#firstModel [data-dismiss]")
     page.wait_for_selector("#firstModel .first-card [data-pull]")
