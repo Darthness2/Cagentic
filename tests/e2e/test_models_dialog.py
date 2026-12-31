@@ -967,6 +967,28 @@ def test_the_results_say_what_cannot_run_as_soon_as_it_is_known(dialog: Dialog) 
     assert sum(path == SEARCH for path, _ in dialog.asked) == asked
 
 
+def test_the_question_before_a_download_that_cannot_be_meant_has_its_numbers(
+    dialog: Dialog,
+) -> None:
+    """ "Download Kimi K3 anyway? It needs more memory than this computer has": 541 GB, not a word."""
+    page, asks = dialog.page, dialog.page.locator("#confirmModal")
+    note = "Needs about 590 GB; this computer has 63 GB of memory"
+    dialog.says[SEARCH] = {"results": [repo("acme/Huge-GGUF"), repo("acme/New-GGUF")]}
+    dialog.says[FILES] = lambda q: {
+        "quants": [file(q["repo"], "Q4_K_M", size=541 * GB, fit="no", fit_note=note)],
+        "recommended": "",
+        "unsupported": "Ollama can't run this model yet." if "New" in q["repo"] else "",
+    }
+    dialog.open("Hf")
+    for row, why in (("Huge", "It needs about 590 GB; this computer has 63 GB"), ("New", "can’t")):
+        page.click(f"#mbList .mb-row[data-row='acme/{row}-GGUF']")
+        page.click(f"#mbQuants [data-pull*='{row}']")
+        sync_api.expect(asks).to_contain_text("The download is 541 GB. ")
+        sync_api.expect(asks).to_contain_text(why)
+        page.keyboard.press("Escape")
+        sync_api.expect(asks).to_be_hidden()
+
+
 def test_the_results_say_what_runs_well(dialog: Dialog) -> None:
     """Only what can't run was marked. What one looks for took a click on every row."""
     page, expect = dialog.page, sync_api.expect
@@ -1339,7 +1361,9 @@ def test_a_model_that_the_library_does_not_list_is_said_to_be_missing(dialog: Di
     the list is a selection was only said when nothing at all was found."""
     page, expect = dialog.page, sync_api.expect
     dialog.says[LIBRARY] = lambda q: {
-        "results": [{**FAMILIES[0], "only_close": q["q"].startswith("mistral")}]
+        "results": [
+            {**FAMILIES[0], "only_close": q["q"].startswith("mistral"), "slip": q["q"] == "qwem3"}
+        ]
     }
     dialog.open("Lib")
     note, direct = page.locator("#mbList .mb-callout"), page.locator("#mbList .mb-direct code")
@@ -1350,6 +1374,10 @@ def test_a_model_that_the_library_does_not_list_is_said_to_be_missing(dialog: Di
     expect(note).to_contain_text("“mistral small” isn’t in this list")
     expect(note).to_contain_text("type that")
     assert direct.count() == 0 and dialog.rows() == ["Qwen3"]
+    # A slip of the finger gets the word, too, but no model of that name to download.
+    page.fill("#mbSearch", "qwem3")
+    expect(note).to_contain_text("“qwem3” isn’t in this list")
+    assert direct.count() == 0
     # As Ollama writes it, it can be downloaded right here.
     page.fill("#mbSearch", "mistral-small3.2")
     expect(direct).to_have_text("mistral-small3.2")

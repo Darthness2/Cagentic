@@ -8555,7 +8555,7 @@ function mbRenderChoices(box,rows,o){
       '<span class="mb-quant-name"><code>'+esc(r.name)+'</code></span></div>'+
       '<span class="mb-quant-fit">'+mbFit(r.fit,r.note)+'</span><span class="mb-quant-size">'+esc(size(r))+'</span>'+
       '<span class="mb-quant-action">'+(r.cant?'<span class="mb-state-pill" title="These files don’t add up to one model.">Incomplete</span>'
-        :mbActionButton(r.model,{primary:lead&&r===top[0]&&(r===wanted||r.fit!=='slow'),fit:r.fit,blocked:!!o.warn}))+'</span></div>';
+        :mbActionButton(r.model,{primary:lead&&r===top[0]&&(r===wanted||r.fit!=='slow'),fit:r.fit,blocked:!!o.warn,size:size(r),note:r.note}))+'</span></div>';
   const open=rest.length&&(!top.length||rest.length<=5||mb.more.has('sizes'));
   let html=o.warn?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+esc(o.warn)+'</span></div>':'';
   if(!can.length) html+=mbEmpty('Nothing to download',o.none);
@@ -8684,7 +8684,7 @@ function mbActionButton(model,opts={}){
     return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(name)+'"><i style="width:'+pct+'%"></i><b>'+mbShort(pull)+'</b></span>';
   }
   if(mbInstalledSet().has(mbKey(model))||pull&&pull.usable) return mbUseButton(model);
-  return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(name)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+' aria-label="Download '+esc(name)+'"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
+  return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(name)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+(opts.size?' data-size="'+esc(opts.size)+'"':'')+(opts.note?' data-note="'+esc(opts.note)+'"':'')+' aria-label="Download '+esc(name)+'"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
 }
 // For a model that is on this computer: Use, or why there is nothing to press.
 function mbUseButton(model,primary=false){
@@ -8707,9 +8707,9 @@ function mbBusy(button,text){
 function mbBindActions(root){
   root.querySelectorAll('[data-pull]').forEach(b=>b.onclick=()=>{
     const model=b.dataset.pull, name=b.dataset.label||modelTitle(model), sure=(why,anyway)=>
-      showConfirm(why,()=>mbStartPull(model,name,anyway),{title:'Download '+name+' anyway?',ok:'Download anyway',danger:false});
+      showConfirm((b.dataset.size?'The download is '+b.dataset.size+'. ':'')+why,()=>mbStartPull(model,name,anyway),{title:'Download '+name+' anyway?',ok:'Download anyway',danger:false});
     if(b.dataset.blocked!==undefined) sure('Your Ollama can’t run this kind of model, so it won’t start until Ollama adds support for it.',true);
-    else if(b.dataset.fit==='no') sure('It needs more memory than this computer has, so it may not load, or will run very slowly.');
+    else if(b.dataset.fit==='no') sure((b.dataset.note||'It needs more memory than this computer has').replace(/^Needs/,'It needs')+', so it may not load, or will run very slowly.');
     else mbStartPull(model,name);
   });
   root.querySelectorAll('[data-use]').forEach(b=>b.onclick=()=>mbUse(b.dataset.use,b));
@@ -8802,7 +8802,7 @@ function mbCleanName(text){
 function mbRenderLibraryList(){
   const list=$('#mbList'), typed=(mb.query.library||'').trim(), name=mbCleanName(typed), here=[...mbInstalledSet()];
   // The list is a selection. "mistral small" was answered with two others, as if there were none.
-  const close=mb.results.some(m=>m.only_close), asked=mbRead(typed);
+  const close=mb.results.some(m=>m.only_close), slip=mb.results.some(m=>m.slip), asked=mbRead(typed);
   // A tag or an owner in it means one exact model. A single word is a search, unless it finds nothing.
   const exact=/^[A-Za-z0-9][\w.\-/:]{0,199}$/.test(name)&&(/[:/]/.test(name)||!mb.results.length||close)&&!mbNoSuch(name);
   const whole=exact?'':' If you know its exact name at Ollama, type that.';
@@ -8819,7 +8819,7 @@ function mbRenderLibraryList(){
       side:FIT[judged]?'<span class="mb-fit mb-fit-'+judged+'" title="'+esc((m.fit_notes||{})[m.asked]||FIT[judged][1])+'"><i aria-hidden="true"></i>'+esc(m.asked.toUpperCase())+' '+(judged==='no'?'is too big':FIT[judged][0].toLowerCase())+'</span>'
         :best?'<span class="mb-fit mb-fit-good" title="The largest size that runs well on this computer"><i aria-hidden="true"></i>'+(sizes.length>1?esc(best.toUpperCase())+' runs well':'Runs well')+'</span>':mbFit(fits.includes('slow')?'slow':fits.length&&fits.every(f=>f==='no')?'no':'')});
   }).join('');
-  const others=close?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-info"/></svg><span>“'+esc(asked.hub||asked.name||asked.words)+'” isn’t in this list of Ollama’s best known models. These come closest.'+whole+'</span><button class="mb-btn" type="button" data-hub>Search Hugging Face</button></div>':'';
+  const others=close||slip?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-info"/></svg><span>“'+esc(asked.hub||asked.name||asked.words)+'” isn’t in this list of Ollama’s best known models. These come closest.'+whole+'</span><button class="mb-btn" type="button" data-hub>Search Hugging Face</button></div>':'';
   mbDraw(list,direct+others+(rows||mbEmpty('Not in this list','The list has Ollama’s best known models. Hugging Face has many more.'+whole,
     typed?'<button class="mb-btn" type="button" data-hub>Search Hugging Face instead</button>':'')));
   mbBindActions(list);

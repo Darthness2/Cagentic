@@ -596,6 +596,8 @@ def _found(typed: str, cfg: dict) -> list[Model]:
             repos = model_hub.find(typed, here=lambda: here)["results"]
         except model_hub.HubError as exc:
             trouble = str(exc)
+        repos = [r for r in repos if not r["cannot_chat"] and r["fit"] not in ("no", "none")]
+        cannot_run = _kinds_ollama_cannot_run(repos[:6], cfg)
     if trouble:
         ui.warn(trouble)
     # With the right name and a size that there isn't, as in "qwen3:9b", it is one of its sizes that
@@ -610,11 +612,29 @@ def _found(typed: str, cfg: dict) -> list[Model]:
         facts = " · ".join(filter(None, [f"about {size_text(row['about'][size])}", desc]))
         notes = tuple(filter(None, [_Here.FIT.get(row["fits"][size])]))
         found.append(Model(spec, spec, facts, group="Ollama's library", notes=notes))
-    for repo in [r for r in repos if not r["cannot_chat"] and r["fit"] != "no"][: 3 if its else 6]:
+    for repo in repos[: 3 if its else 6]:
         spec, by = f"hf.co/{repo['id']}", repo["author"]
         facts = f"{by} · {repo['downloads']:,} downloads"
-        found.append(Model(spec, display_name(spec, ()), facts, group="Hugging Face"))
+        cannot = repo.get("architecture") in cannot_run
+        notes = tuple(filter(None, ["can't run yet" if cannot else _Here.FIT.get(repo["fit"])]))
+        found.append(Model(spec, display_name(spec, ()), facts, group="Hugging Face", notes=notes))
     return found
+
+
+def _kinds_ollama_cannot_run(repos: list[dict], cfg: dict) -> set[str]:
+    """The architectures among *repos* that this Ollama doesn't know. It is asked about each once,
+    which takes a moment; a frozen one says nothing, and nothing is said against a model then."""
+    client = build_client(cfg, "ollama")
+    kinds = {
+        kind
+        for repo in repos
+        if model_hub.is_kind(kind := str(repo.get("architecture") or ""))
+        and not magnitude.suits(kind, repo["id"])
+    }
+    late = ollama_support.Asking(lambda: client, lambda: True).about(kinds, patience=3.0)
+    if late:
+        return set()
+    return {kind for kind in kinds if ollama_support.can_run(client, kind, ask=False) is False}
 
 
 def _which(question: str, default: str = "") -> str:

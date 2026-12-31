@@ -100,8 +100,10 @@ def pick_installed_model(
         name = str(model["name"]).lower().rsplit("/", 1)[-1]
         known = [f for f in families if name.startswith(f)]
         able = model.get("capabilities") or []
+        kind = str((model.get("details") or {}).get("family") or "")
+        size = int(model.get("size") or 0)
         return (
-            hardware.fit(computer, int(model.get("size") or 0)) == "no",
+            hardware.fit(computer, size, name=str(model["name"]), architecture=kind) == "no",
             bool(able) and "tools" not in able,
             families.index(max(known, key=len)) if known else len(families),
         )

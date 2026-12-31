@@ -153,6 +153,33 @@ def test_a_file_is_as_large_as_what_its_download_fetches(monkeypatch):
     assert large["size"] == sum(part["size"] for part in fetched) == 58_852_786_720
 
 
+def test_the_part_that_reads_images_is_the_one_hugging_face_sends(monkeypatch):
+    # Qwen/Qwen3-VL-4B-Instruct-GGUF and unsloth's, Dec 2026, with what `ollama pull` fetched of
+    # them. "3.3 GB" in the list, 2.95 GB in the download bar.
+    qwen = {"F16": 836, "Q8_0": 454}
+    unsloth = {"BF16": 839, "F16": 836, "F32": 1661}
+    sent = [
+        (qwen, "Q4_K_M", 454),
+        (qwen, "Q8_0", 454),
+        (qwen, "F16", 836),
+        (unsloth, "UD-Q4_K_XL", 836),
+        (unsloth, "BF16", 839),
+    ]
+    for parts, quant, size in sent:
+        tree = _tree(
+            (f"Qwen3VL-4B-Instruct-{quant}.gguf", 2_497),
+            *(
+                (f"mmproj-Qwen3VL-4B-Instruct-{q}.gguf", megabytes)
+                for q, megabytes in parts.items()
+            ),
+            unit=MB,
+        )
+        monkeypatch.setattr(model_hub, "_hf_get", lambda path, params=None, tree=tree: tree)
+        model_hub.clear_cache()
+        (row,) = model_hub.hf_files("a/Qwen3-VL-4B-Instruct-GGUF")["quants"]
+        assert row["size"] == (2_497 + size) * MB, (parts, quant)
+
+
 def test_draft_heads_are_not_quants_and_split_ones_are_recommended(monkeypatch):
     # unsloth/Qwen4-35B-A3B-GGUF, Dec 2026: every real quant is two files, and the only single
     # files are speculative-decoding heads under MTP/. The 240 MB dflash head became the
@@ -1484,6 +1511,11 @@ def test_library_search_matches_name_and_description():
         ("deepsek r1", "deepseek-r1"),
         ("qwem3", "qwen3"),
         ("gemma 2", "gemma4"),
+        # What it is for, around the name. "for" stands in some descriptions and not in others.
+        ("qwen3 8b for coding", "qwen3"),
+        ("llama 3.1 8b for writing", "llama3.1"),
+        ("the best model for coding", "qwen3-coder"),
+        ("qwem3 for coding", "qwen3"),
     ],
 )
 def test_the_library_is_searched_the_way_people_remember_a_name(typed, first):
@@ -1516,8 +1548,19 @@ def test_a_library_search_says_which_size_was_asked_for(typed, asked):
         ("mistral", True),
         ("gemma 27b", True),
         ("gpt-oss:20b", True),
+        # These were taken for slips of the finger: SmolLM2, which can't see, came without a word.
+        ("smolvlm2", False),
+        ("gemma3n", False),
+        ("gemma 3n", False),
+        ("mixtral", False),
+        ("magistral", False),
         ("qwem3", True),  # a slip of the finger
-        # What a model can do is no name that could be missing.
+        # What a model can do is no name that could be missing, nor are the words around it.
+        ("qwen3 8b for coding", True),
+        ("llama 3.1 8b for writing", True),
+        ("qwen4 8b for coding", False),
+        ("mistral small for coding", False),
+        ("the best model for coding", True),
         ("coding", True),
         ("qwen vision", True),
         ("", True),
@@ -1525,6 +1568,13 @@ def test_a_library_search_says_which_size_was_asked_for(typed, asked):
 )
 def test_a_library_search_says_when_the_model_that_was_named_is_not_listed(typed, listed):
     assert {row["only_close"] for row in model_hub.search_library(typed)} == {not listed}
+
+
+@pytest.mark.parametrize(
+    "typed, slip", [("qwem3", True), ("deapseek", True), ("qwen3", False), ("smolvlm2", False)]
+)
+def test_a_library_search_says_when_it_took_the_text_for_a_slip(typed, slip):
+    assert {row["slip"] for row in model_hub.search_library(typed)} == {slip}
 
 
 def test_a_library_search_puts_names_before_descriptions():
