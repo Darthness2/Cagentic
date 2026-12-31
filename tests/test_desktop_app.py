@@ -2243,8 +2243,11 @@ def test_a_long_reply_in_a_window_behind_others_is_said_once(tmp_path, monkeypat
         app.tray.clicked()
         assert opened == ["window"] and app.window.scripts[-1] == f'loadChat("{chat.id}")'
         gateway._replies.clear()  # so that the next one isn't the message that waited for it
+        # A tenth of a second was long for the first one; GitHub's Windows took that for this one, too.
+        monkeypatch.setattr(gateway_module, "LONG_REPLY", 30)
         reply("Two days.", takes=0)
         assert len(app.tray.notes) == 1, "nobody goes away for a short one"
+        monkeypatch.setattr(gateway_module, "LONG_REPLY", 0.1)
         gateway._replies.clear()
         app.window.focused = True
         reply("Three days.")
