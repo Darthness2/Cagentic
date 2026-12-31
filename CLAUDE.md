@@ -165,7 +165,8 @@ nothing before a call is complete (`OllamaClient.silent_calls`), for a whole fil
 so with its models the page goes by the silence (`quietSoon` in `app.js`).
 A reply that was stopped, failed or cut off keeps what was written and says so in `ending`
 (`{how, text, code?}`, the codes are `ollama_client.ERROR_CODES`) on its last message, so it looks
-the same live and when the chat is opened again. Every user message has an `_id`: edits,
+the same live and when the chat is opened again. One in which the app was killed has none, and
+`gateway._left_off` tells it by that. Every user message has an `_id`: edits,
 regenerations and a queue name the message by it, never by a position. What an edit or a regenerate
 takes out of the chat stays with the message that took its place (`versions.py`, the "2/3" with two
 arrows), so nothing that rewrites a chat may drop `_versions`.
@@ -241,7 +242,8 @@ system depends on:
   outside a repository, MCP without a server), which the model isn't told of until there is.
 
 The tools stand on leaves that hold what went wrong before: `text_files.py` (a file keeps its
-encoding, byte order mark and line ends), `documents.py` (Office and PDF), `search.py` (glob and
+encoding, byte order mark and line ends), `documents.py` (Office and PDF, with `aes.py` for a PDF
+that anybody may open and nobody may change), `search.py` (glob and
 grep, the same with and without ripgrep), `processes.py`, `web.py` and `web_text.py` (a page as the
 article a person reads; every hop checked, every wait with an end).
 
@@ -264,11 +266,13 @@ rebuilding the client, in *both* directions — cloud→local included.
 and drops them without a word where its chat template doesn't hand them on
 (`ollama_client._shows_tools`). One that nobody can tell about raises `ToolsUnsupportedError`,
 and the engine notes that per model in the config. Without them it is a **text tool protocol**.
-`written_calls.py` tells such a model every tool with an example, as the last thing
-in its instructions, and reads what it makes of that: `<tool>{…}</tool>`, code blocks,
-Python calls, DeepSeek's `<|tool▁call▁begin|>`, JSON that is nearly right. A call ends
-the reply, because what a model writes behind one is made up. It also finds the calls
-that a model with native ones writes as text now and then.
+`calls_in_words.py` tells such a model every tool with an example, as the last thing in its
+instructions, and reads what it makes of that: `<tool>{…}</tool>`, code blocks, Python calls, JSON
+that is nearly right. A call ends the reply, because what a model writes behind one is made up. It
+also finds the calls that a model with native ones writes as text now and then. How each family of
+models was trained to write one (`<function=…>`, `[TOOL_CALLS]`, …), which Ollama often passes on
+as text for a file from Hugging Face, is `written_calls.py`: a new way goes there, into `CALL_RX`
+and `BLOCKS` (what stays off the screen) together.
 
 ### Context, tokens, effort
 

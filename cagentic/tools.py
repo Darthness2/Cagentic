@@ -7,6 +7,8 @@ fed back to the model as the tool's output.
 from __future__ import annotations
 
 import base64
+import contextlib
+import errno
 import functools
 import itertools
 import json
@@ -30,6 +32,7 @@ from . import diff as _diff
 from . import documents as _documents
 from . import inbox as _inbox
 from . import integrations as _integrations
+from . import known_folders, text_files, ui, web_text, when
 from . import notes as _notes
 from . import personal_os as _personal_os
 from . import proactive as _proactive
@@ -37,7 +40,6 @@ from . import reminders as _reminders
 from . import routines as _routines
 from . import search as _search
 from . import tasks as _task_store
-from . import text_files, ui, web_text, when
 from . import web as _web
 from .config import config_dir, config_path
 from .fmt import fmt_bytes
@@ -156,12 +158,34 @@ def _contain(p: Path, root: Path) -> Path:
     return target_real
 
 
+def _from_git_bash(path: str) -> str:
+    """``/c/Users/Ada`` as Windows writes it.
+
+    That is what `pwd` and `ls` say in Git Bash, and a model takes it from there to the file tools:
+    "path escapes workspace: C:\\c\\Users\\Ada".
+    """
+    drive = re.match(r"/(?:mnt/|cygdrive/)?([A-Za-z])(?=/|$)", path)
+    if not drive or os.path.isdir(drive[0]):
+        return path
+    return f"{drive[1].upper()}:/{path[drive.end() + 1 :]}"
+
+
 def _resolve(path: str, root: Path) -> Path:
     expanded = os.path.expanduser(os.path.expandvars(path))
+    expanded = _from_git_bash(expanded) if _WINDOWS else expanded
     p = Path(expanded)
     if not p.is_absolute():
         p = root / p
-    return p
+    if _from_the_top(expanded) and not os.path.exists(p):
+        # Small models take the folder they work in for the top of everything.
+        inside = root / expanded.lstrip("/\\")
+        p = inside if os.path.exists(inside) else p
+    return known_folders.really(p, root)
+
+
+def _from_the_top(path: str) -> bool:
+    """ "/src/app.py", which names no drive on Windows and no other computer."""
+    return path[:1] in ("/", "\\") and path[1:2] not in ("/", "\\")
 
 
 def _resolve_contained(path: str, root: Path) -> Path:
@@ -169,7 +193,14 @@ def _resolve_contained(path: str, root: Path) -> Path:
 
     Returns the resolved (real) path, which callers may use directly.
     """
-    return _contain(_resolve(path, root), root)
+    p = _resolve(path, root)
+    try:
+        return _contain(p, root)
+    except PathEscapeError as exc:
+        if not _from_the_top(path) or os.path.exists(p):
+            raise
+        inside = path.lstrip("/\\")
+        raise PathEscapeError(f"{exc} For a file in this folder write {inside}, without the slash.")
 
 
 @dataclass
@@ -312,8 +343,24 @@ def _find_file(path: Any, root: Path) -> Path:
     raise ToolError(_not_found(path, p, root))
 
 
+_ALLOWED_IN = (
+    "The user can allow it in System Settings > Privacy & Security > {}, for Cagentic or for the "
+    "terminal it runs in."
+)
+
+
 def _blocked(path: str, exc: OSError) -> str:
     """Why the system refused, in words that say what to do about it."""
+    with contextlib.suppress(OSError, TypeError, ValueError):
+        if text_files.elsewhere(os.stat(exc.filename)):
+            return (
+                f"{path} is only online (OneDrive or iCloud) and could not be downloaded now. Ask "
+                "the person to check the internet connection, and that OneDrive or iCloud is on."
+            )
+    if sys.platform == "darwin" and exc.errno == errno.EPERM:
+        # Not "access denied" (EACCES), which is about whose file it is. This is the answer when
+        # the person said "Don't Allow" once: macOS never asks again.
+        return f"macOS keeps {path} back. {_ALLOWED_IN.format('Files and Folders')}"
     if isinstance(exc, PermissionError):
         # What Windows answers for a file that Word or Excel has open, as well as for one that
         # is read-only or somebody else's.
@@ -322,6 +369,24 @@ def _blocked(path: str, exc: OSError) -> str:
             "read-only, or belong to another user. Ask the person to check that."
         )
     return f"could not open {path}: {exc.strerror or exc}"
+
+
+def _not_saved(path: str, p: Path, exc: OSError) -> str:
+    """Why a file could not be written. Windows calls two things "not found" that are something
+    else, and a model then looked for a folder that was there all along."""
+    if _WINDOWS and isinstance(exc, FileNotFoundError):
+        if len(str(p)) > 259:
+            return (
+                f"{path} is too long for Windows: {len(str(p))} characters with all its folders, "
+                "and it takes 259. Use shorter names."
+            )
+        if p.parent.is_dir():
+            return (
+                f'Windows did not let {path} be saved. "Controlled folder access" may be on, in '
+                "Windows Security under Ransomware protection. Ask the person to allow Cagentic "
+                "there, or save it outside Documents, Desktop and Pictures."
+            )
+    return _blocked(path, exc)
 
 
 def _numbered(lines: list[str], first: int) -> tuple[str, int]:
@@ -398,6 +463,10 @@ def t_read_file(args: dict, ctx: ToolContext) -> str:
         else:
             lines = text_files.split_lines(text_files.load(p)[0])
     except _documents.DocumentError as exc:
+        # Open in Word or Excel, for instance: only the system's own refusal names the file.
+        why = exc.__cause__
+        if isinstance(why, OSError) and why.filename:
+            return f"ERROR: {_blocked(path, why)}"
         return f"ERROR: {exc}"
     except text_files.NotTextError:
         size = _size(p.stat().st_size)
@@ -757,40 +826,104 @@ def _find_text(raw: str, old: str) -> list[tuple[int, int]]:
     return [m.span() for m in re.finditer(r"(?:\r\n|\r|\n)".join(lines), raw)]
 
 
-def _shared_indent(region: list[str], want: list[str]) -> str | None:
-    """The indentation that `region` has in front of every line of `want`, if it is one and the
-    same; "" when they differ only at the line ends; None when they differ in more."""
-    shared: str | None = None
+def _indent(line: str) -> str:
+    return line[: len(line) - len(line.lstrip())]
+
+
+def _indents(region: list[str], want: list[str]) -> dict[str, str] | None:
+    """What stands in front of the lines in the file, by what stands in front of them in `want`.
+
+    None when the lines differ in more than that, or when one indentation would have to be two.
+    """
+    pairs: dict[str, str] = {}
     for have, line in zip(region, want):
-        have, line = have.rstrip(), line.rstrip()
-        extra = have[: len(have) - len(line)]
-        if extra + line != have or extra.strip() or (line and shared not in (None, extra)):
+        if have.strip() != line.strip():
             return None
-        if line:
-            shared = extra
-    return shared or ""
+        if line.strip() and pairs.setdefault(_indent(line), _indent(have)) != _indent(have):
+            return None
+    return pairs
+
+
+def _indent_there(lead: str, pairs: dict[str, str]) -> str:
+    """The indentation a new line gets in the file, where the model has given it `lead`."""
+    if lead in pairs or not lead or not pairs:
+        return pairs.get(lead, lead)
+    known = sorted((len(k), len(v)) for k, v in pairs.items())
+    (first, there), (last, there_too) = known[0], known[-1]
+    signs = "".join(pairs.values())
+    sign = "\t" if "\t" in signs else " " if signs else lead[0]
+    # How far one of its spaces goes: half as far where it writes two and the file has four.
+    if last > first and there_too > there:
+        far = (there_too - there) / (last - first)
+    elif sign == lead[0]:
+        far = 1.0
+    else:
+        far = there / first if first and there else 1 / 4 if sign == "\t" else 4.0
+    near = max((k for k in known if k[0] <= len(lead)), default=known[0])
+    return sign * max(0, round(near[1] + (len(lead) - near[0]) * far))
 
 
 def _loose_edit(rows: list[str], old: str, new: str) -> tuple[int, int, list[str], str] | None:
-    """Where `old` fits apart from trailing spaces or missing indentation, and what to put there.
+    """Where `old` fits apart from the spaces in front of its lines and behind them, and what to
+    put there.
 
     Only when there is exactly one such place. Lines the edit doesn't change keep the file's own
-    spaces, and new ones get the indentation that was left out. Anything looser is a guess.
+    spaces, and new ones get the file's indentation. Anything looser is a guess.
     """
     want = old.strip("\n").split("\n")
     found = []
     for i in range(len(rows) - len(want) + 1):
         if rows[i].strip() == want[0].strip():
-            indent = _shared_indent(rows[i : i + len(want)], want)
-            if indent is not None:
-                found.append((i, indent))
+            pairs = _indents(rows[i : i + len(want)], want)
+            if pairs is not None:
+                found.append((i, pairs))
     if len(found) != 1:
         return None
-    i, indent = found[0]
+    i, pairs = found[0]
     kept = {line.rstrip(): row for line, row in zip(want, rows[i : i + len(want)])}
     put = new.strip("\n").split("\n") if new.strip("\n") else []
-    put = [kept.get(line.rstrip(), indent + line if line.strip() else line) for line in put]
-    return i, i + len(want), put, indent
+    put = [
+        kept.get(line.rstrip())
+        or (_indent_there(_indent(line), pairs) + line.lstrip() if line.strip() else line)
+        for line in put
+    ]
+    return i, i + len(want), put, "" if all(k == v for k, v in pairs.items()) else "indented"
+
+
+_ESCAPES = re.compile(r"\\([nrt\"'\\])")
+
+
+def _unescaped(text: str) -> str:
+    return _ESCAPES.sub(lambda m: {"n": "\n", "t": "\t", "r": ""}.get(m[1], m[1]), text)
+
+
+def _escaped_twice(text: str, suffix: str) -> bool:
+    """Whether the line breaks of a text for a file came as a backslash and an n.
+
+    Some small models send all of them that way, and the file was one long line. Only when there
+    is no real one, and not between quotes: a script of one line that prints "a\\nb" means it.
+    """
+    first = text.find("\\n")
+    if first < 0 or "\n" in text.strip() or re.search(r"[A-Za-z]:\\", text):
+        return False
+    if suffix in (".tex", ".bat", ".cmd", ".ps1", ".reg"):  # \newcommand, src\new
+        return False
+    before = re.sub(r"\w'\w", "", text[:first])
+    return not any(before.count(quote) % 2 for quote in "\"'`") and (
+        text.count("\\n") > 1 or text.endswith("\\n")
+    )
+
+
+def _text_meant(text: str, suffix: str) -> str:
+    """What a file is to say, without what small models do to it on the way."""
+    if _escaped_twice(text, suffix):
+        text = _unescaped(text)
+    if suffix not in ("", ".md", ".markdown", ".mdx", ".rst", ".txt"):
+        # A whole answer in a code block. In a .py file the first line was "```python".
+        fenced = re.fullmatch(r"\s*```[\w+.#-]*[ \t]*\r?\n(.*?\n)[ \t]*```\s*", text, re.DOTALL)
+        if fenced and not re.search(r"(?m)^[ \t]*```", fenced[1]):
+            text = fenced[1]
+    return text
 
 
 def _closest_region(text: str, old: str) -> str:
@@ -849,11 +982,17 @@ def _plan_edit(raw: str, old: str, new: str, replace_all: bool) -> tuple[str | N
             "ERROR: old_string is empty. Copy the text to change from the file, or use "
             "replace_lines or write_file",
         )
-    spans, label = _find_text(raw, old), "exact"
-    if not spans and (plain := _without_line_numbers(old)) is not None:
-        spans = _find_text(raw, plain) if plain.strip() else []
-        if spans:
-            old, new, label = plain, re.sub(r"(?m)^ *\d+(?:  |$)", "", _norm_eol(new)), "numbered"
+    tries = [(old, new, "exact")]
+    if (plain := _without_line_numbers(old) or "").strip():
+        tries.append((plain, re.sub(r"(?m)^ *\d+(?:  |$)", "", _norm_eol(new)), "numbered"))
+    if (plain := _unescaped(old)) != old and plain.strip():
+        tries.append((plain, new if "\n" in new.strip() else _unescaped(new), "escaped"))
+    spans: list[tuple[int, int]] = []
+    label = ""
+    for sent, put, label in tries:
+        if spans := _find_text(raw, sent):
+            new = put
+            break
 
     if len(spans) == 1 or (spans and replace_all):
         # The model writes LF; splicing that into a CRLF file would leave mixed
@@ -866,8 +1005,8 @@ def _plan_edit(raw: str, old: str, new: str, replace_all: bool) -> tuple[str | N
         return "".join([*parts, raw[at:]]), label, ""
 
     if spans:
-        lines = [raw.count("\n", 0, begin) + 1 for begin, _ in spans]
-        where = ", ".join(map(str, lines[:10])) + (", …" if len(lines) > 10 else "")
+        numbers = [raw.count("\n", 0, begin) + 1 for begin, _ in spans]
+        where = ", ".join(map(str, numbers[:10])) + (", …" if len(numbers) > 10 else "")
         return (
             None,
             "",
@@ -876,12 +1015,14 @@ def _plan_edit(raw: str, old: str, new: str, replace_all: bool) -> tuple[str | N
         )
 
     rows = text_files.split_lines(raw)
-    loose = _loose_edit([row.rstrip("\r\n") for row in rows], _norm_eol(old), _norm_eol(new))
+    plain_rows = [row.rstrip("\r\n") for row in rows]
+    fits = (_loose_edit(plain_rows, _norm_eol(sent), _norm_eol(put)) for sent, put, _ in tries)
+    loose = next((found for found in fits if found), None)
     if loose is None:
         return None, "", _EDIT_NOT_FOUND
-    i, j, put, indent = loose
+    i, j, lines, indent = loose
     label = f"lines {i + 1}-{j}, indented" if indent else "spaces at the line ends"
-    return "".join(rows[:i] + _as_rows(put, rows, i, j) + rows[j:]), label, ""
+    return "".join(rows[:i] + _as_rows(lines, rows, i, j) + rows[j:]), label, ""
 
 
 def _as_rows(lines: list[str], rows: list[str], i: int, j: int) -> list[str]:
@@ -980,6 +1121,9 @@ def _plan_write(args: dict, root: Path, ctx: ToolContext | None) -> Change:
     path, content = args.get("path"), args.get("content")
     if content is None:
         raise ToolError("missing argument 'content': the whole text of the file")
+    if isinstance(content, (dict, list)) and str(path).lower().endswith(".json"):
+        # The object itself, where its text was asked for. There is one way to write it down.
+        content = json.dumps(content, indent=2, ensure_ascii=False) + "\n"
     if not isinstance(content, str):
         raise ToolError(f"'content' must be a string, got {type(content).__name__}")
     if not isinstance(path, str) or not path.strip():
@@ -1008,7 +1152,7 @@ def _plan_write(args: dict, root: Path, ctx: ToolContext | None) -> Change:
             f"If you really meant to empty it, pass allow_empty=true."
         )
     plain = _without_line_numbers(content, 1)
-    content = content if plain is None else plain
+    content = _text_meant(content if plain is None else plain, p.suffix.lower())
     if existed:
         # Overwriting a CRLF file with the model's LF text would flip every
         # line ending in it; keep the file's own convention.
@@ -1023,6 +1167,8 @@ def _plan_write(args: dict, root: Path, ctx: ToolContext | None) -> Change:
 
 def _plan_edit_file(args: dict, path: str, p: Path, before: str) -> Change:
     old, new = args.get("old_string"), args.get("new_string")
+    if old is None and args.get("edits"):  # several at once, the way multi_edit takes them
+        return _plan_batch(args, path, p, before)
     if not isinstance(old, str) or not isinstance(new, str):
         missing = "old_string" if not isinstance(old, str) else "new_string"
         raise ToolError(
@@ -1036,15 +1182,47 @@ def _plan_edit_file(args: dict, path: str, p: Path, before: str) -> Change:
         # The pure planner doesn't know the path; name it here so the model
         # still gets the file in the message it has to act on.
         raise ToolError(f"in {path}: {error.removeprefix('ERROR: ')}")
-    return Change(path, p, before, after, "edit", f"edited {path}", _loose_note(label))
+    note = _loose_note(label)
+    if _syntax_note(p, before, after) and (fitting := _indented_like(p, before, old, new)):
+        again = _plan_edit(before, old, fitting, False)[0]
+        if again is not None and not _syntax_note(p, before, again):
+            after, note = again, _INDENT_NOTE
+    return Change(path, p, before, after, "edit", f"edited {path}", note)
+
+
+def _with_indent(text: str, by: str, *, after_first: bool = False) -> str:
+    """`text` with `by` in front of its lines, or of all but the first."""
+    head, _, rest = text.partition("\n") if after_first else ("", "", text)
+    rest = re.sub(r"(?m)^(?=[^\n]*\S)", by, rest)
+    return f"{head}\n{rest}" if after_first and "\n" in text else head or rest
+
+
+def _indented_like(p: Path, before: str, old: str, new: str) -> str:
+    """The replacement with the indentation of the line it goes into, "" when that isn't it.
+
+    Small models leave it out of the new text, or give it to the first line alone, and the file
+    no longer ran. Python itself says whether that was all that was wrong.
+    """
+    spans = _find_text(before, old)
+    if p.suffix.lower() != ".py" or len(spans) != 1:
+        return ""
+    at = spans[0][0]
+    line = before[max(before.rfind("\n", 0, at), before.rfind("\r", 0, at)) + 1 :]
+    lead = _indent(line.splitlines()[0]) if line else ""
+    inside = at > 0 and before[at - 1] not in "\r\n"
+    fitting = _with_indent(_norm_eol(new), lead, after_first=inside) if lead else ""
+    return fitting if fitting != _norm_eol(new) else ""
+
+
+_INDENT_NOTE = "NOTE: the new text came without its indentation, so it was given that of the file."
 
 
 def _loose_note(label: str) -> str:
     if not label.endswith("indented"):
         return ""
     return (
-        f"NOTE: old_string was missing the file's indentation ({label.removesuffix(', indented')})"
-        ", so the new text got the same one."
+        f"NOTE: old_string had another indentation than {label.removesuffix(', indented')}, so the "
+        "new text was given the file's."
     )
 
 
@@ -1076,14 +1254,23 @@ def _plan_line_range(args: dict, path: str, p: Path, before: str) -> Change:
             f"missing argument 'new_content': the text for lines {start}-{end}. "
             'To delete them, pass new_content="".'
         )
+    new_content = _text_meant(new_content, p.suffix.lower())
     after, s, e, error = _plan_replace_lines(before, start, end, new_content)
     if error or after is None:
         raise ToolError(f"{path}: {error.removeprefix('ERROR: ')}")
+    said = ""
+    if p.suffix.lower() == ".py" and _syntax_note(p, before, after):
+        there = next((row for row in text_files.split_lines(before)[s:e] if row.strip()), "")
+        short = _indent(there)[len(_indent(new_content.splitlines()[0])) :] if new_content else ""
+        again = _plan_replace_lines(before, start, end, _with_indent(new_content, short))[0]
+        if short and again is not None and not _syntax_note(p, before, again):
+            after, said = again, _INDENT_NOTE
     moved = len(text_files.split_lines(after)) - len(text_files.split_lines(before))
     note = ""
     if moved and e < len(text_files.split_lines(before)):
         # The next call of a batch still has the numbers from before this one.
         note = f"NOTE: what was line {e + 1} is now line {e + 1 + moved}."
+    note = "\n".join(filter(None, (said, note)))
     return Change(path, p, before, after, "replace_lines", f"replaced {path}:{s + 1}-{e}", note)
 
 
@@ -1091,6 +1278,8 @@ def _plan_batch(args: dict, path: str, p: Path, before: str) -> Change:
     from .coding_tools import plan_multi_edit
 
     edits = args.get("edits")
+    if not edits and args.get("old_string"):  # a single one, the way edit_file takes it
+        edits = [args]
     after, error, notes = plan_multi_edit(before, edits if isinstance(edits, list) else [])
     if error or after is None:
         raise ToolError(error.removeprefix("ERROR: "))
@@ -1118,10 +1307,16 @@ def plan_change(name: str, args: dict, root: Path, ctx: ToolContext | None = Non
     p = _find_file(path, root)
     assert isinstance(path, str)
     blocked = _stale_file_error(ctx, p, path) if ctx is not None else None
-    if blocked:
+    known = str(p.resolve()) in (getattr(getattr(ctx, "state", None), "file_versions", None) or {})
+    if blocked and (known or name == "replace_lines"):
         raise ToolError(blocked.removeprefix("ERROR: "))
     before, encoding = _text_to_edit(path, p)
     change = _EDIT_PLANS[name](args, path, p, before)
+    if blocked and change.note:
+        # Never read. Text that is in the file word for word is no guess, though: it was in a
+        # search, or in the part of the chat from before a restart. Refusing it cost a round for
+        # nothing, and stood in the chat as a failure.
+        raise ToolError(blocked.removeprefix("ERROR: "))
     change.encoding = encoding
     if change.after == before:
         raise ToolError(f"{path} already says that, so nothing would change")
@@ -1144,6 +1339,33 @@ def change_problem(name: str, args: dict, ctx: ToolContext) -> str:
     return ""
 
 
+def _for_windows_programs(change: Change) -> tuple[text_files.Encoding | None, str]:
+    """How to save a text that has just got its first letters beyond ASCII, and what to say of it.
+
+    Windows PowerShell, Excel and cmd.exe take UTF-8 for the computer's old code page unless they
+    are told. A "–" ends in a quotation mark then, so a script with one in it broke off with
+    "unexpected token", a folder was called "Åžubat" and Excel, where we send every table, showed
+    "MÃ¼ller". The first two read the mark that says UTF-8. A project's tables are for its programs,
+    which stumble over that mark.
+    """
+    kind, text, encoding = change.file.suffix.lower(), change.after, change.encoding
+    if encoding not in (None, text_files.UTF8) or not change.before.isascii() or text.isascii():
+        return encoding, ""
+    if kind in (".ps1", ".psm1", ".psd1") and not text.startswith("#!"):
+        return text_files.MARKED, ""
+    if kind == ".csv" and not any((folder / ".git").exists() for folder in change.file.parents):
+        return text_files.MARKED, (
+            "NOTE: It starts with a byte order mark, for Excel. In Python read it with "
+            "encoding='utf-8-sig'."
+        )
+    if kind in (".bat", ".cmd") and "65001" not in text:
+        return encoding, (
+            "NOTE: Opened with a double click it shows the wrong letters for some of its text. "
+            "The line `chcp 65001 >nul` at the top prevents that."
+        )
+    return encoding, ""
+
+
 def apply_change(name: str, args: dict, ctx: ToolContext) -> str:
     """The body of every tool that changes one text file."""
     try:
@@ -1157,12 +1379,14 @@ def apply_change(name: str, args: dict, ctx: ToolContext) -> str:
         return "ERROR: user denied edit"
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        recoded = _write_text_raw(p, after, change.encoding)
+        encoding, letters = _for_windows_programs(change)
+        recoded = _write_text_raw(p, after, encoding)
     except OSError as exc:
-        return f"ERROR: {_blocked(change.path, exc)}"
+        return f"ERROR: {_not_saved(change.path, p, exc)}"
     _record_edit(ctx, p, before, after, change.op, change.encoding)
     adds, dels = _diff.stats(before, after)
-    notes = "".join(f"\n{note}" for note in (change.note, recoded and f"NOTE: {recoded}") if note)
+    said = (change.note, recoded and f"NOTE: {recoded}", letters)
+    notes = "".join(f"\n{note}" for note in said if note)
     return f"OK: {change.done} +{adds} -{dels}{notes}" + _syntax_note(p, before, after)
 
 
@@ -1302,10 +1526,15 @@ def t_grep(args: dict, ctx: ToolContext) -> str:
     # `.*word` finds the lines `word` finds, but Python tries it from every letter of a line. On
     # a minified file, one line of a megabyte, that stopped the whole app.
     pattern = re.sub(r"^(?:\.\*\??)+(?!\+)", "", pattern)
-    path = args.get("path") or "."
+    path = str(args.get("path") or ".")
     before, after, file_glob, mode = _grep_options(args)
     root = ctx.root.resolve()
     try:
+        if not file_glob and set(path) & set("*?{") and not _resolve(path, root).exists():
+            # "src/**/*.py" as the place to look in: that is a folder and a filter.
+            path, wanted = _split_glob(path)
+            within = _shown(_resolve_contained(path, root), root)
+            file_glob = wanted if within == "." else f"{within}/{wanted}"
         base = _resolve_contained(path, root)
         if not base.is_dir():
             named = base.exists() or base.suffix
@@ -1366,21 +1595,33 @@ def t_grep(args: dict, ctx: ToolContext) -> str:
         )
     if skipped.big:
         notes.append(f"[Not searched, too big: {', '.join(skipped.big[:5])}]")
+    if skipped.elsewhere:
+        names = ", ".join(skipped.elsewhere[:5])
+        more = len(skipped.elsewhere) - 5
+        notes.append(
+            f"[Not searched, because they are only online (OneDrive, iCloud): {names}"
+            f"{f' and {more:,} more' if more > 0 else ''}. read_file on one downloads it.]"
+        )
     return "\n".join([*(rows or ["(no matches)"]), *notes])
 
 
+def _split_glob(pattern: str) -> tuple[str, str]:
+    """("src", "**/*.py"): the folders that are written out, and what is searched for in there."""
+    parts = pattern.replace("\\", "/").split("/")
+    fixed = next(
+        (i for i, part in enumerate(parts[:-1]) if set(part) & set("*?[{")), len(parts) - 1
+    )
+    return "/".join(parts[:fixed]), "/".join(parts[fixed:])
+
+
 def t_glob(args: dict, ctx: ToolContext) -> str:
-    pattern = str(args.get("pattern") or "").strip().replace("\\", "/")
+    pattern = str(args.get("pattern") or "").strip()
     if not pattern:
         return "ERROR: missing argument 'pattern', for example **/*.md"
     root = ctx.root.resolve()
     # The folders that are written out are walked to, not searched for. That takes no time, and
     # it is the only way into one that searches leave out, such as node_modules.
-    parts = pattern.split("/")
-    fixed = next(
-        (i for i, part in enumerate(parts[:-1]) if set(part) & set("*?[{")), len(parts) - 1
-    )
-    folder, wanted = "/".join(parts[:fixed]), "/".join(parts[fixed:])
+    folder, wanted = _split_glob(pattern)
     try:
         inside = _contain(_resolve(folder or ".", _find_folder(args.get("path"), root)), root)
     except (PathEscapeError, ToolError) as exc:
@@ -1550,7 +1791,7 @@ def t_chat_search(args: dict, ctx: ToolContext) -> str:
             f"({_sessions.fmt_time(chat['updated_at'])}, id {chat['id']}) ---"
         )
         around = _sessions.snippets(
-            chat["messages"], query, before=80, after=160, most=3, title=chat["title"]
+            chat["said"], query, before=80, after=160, most=3, title=chat["title"]
         )
         out.extend(f"  [{role}] {text}" for role, text in around)
         if len(out) >= 40:
@@ -2629,6 +2870,8 @@ def call_problem(name: str, args: dict, ctx: ToolContext) -> str:
         from . import github
 
         return github.problem(name, args, ctx)
+    if name == "config_set":
+        return _setting_problem(args)
     if name == "git_commit":
         from .git_tools import commit_problem
 
@@ -3221,8 +3464,14 @@ def windows_posix_shell() -> str | None:
     return None
 
 
-def _shell_run_invocation(cmd: str):
-    """Return (args, shell) for subprocess to execute `cmd` under a shell.
+# Git Bash takes the command line that starts it apart by rules of its own, in which "\\" is one
+# backslash: `sed 's/\\/\//g'` reached it broken. What it finds in a variable it takes as it is.
+_BASH_COMMAND = "CAGENTIC_COMMAND"
+_RUN_IT = f'eval "unset {_BASH_COMMAND}; ${_BASH_COMMAND}"'
+
+
+def _shell_run_invocation(cmd: str) -> "tuple[str | list[str], bool, dict[str, str]]":
+    """Return (args, shell, variables) for subprocess to execute `cmd` under a shell.
 
     On POSIX, shell=True uses /bin/sh. On Windows, shell=True uses cmd.exe,
     which rejects the Unix shell syntax the model often emits (&&, $VAR,
@@ -3238,9 +3487,102 @@ def _shell_run_invocation(cmd: str):
     if os.name == "nt":
         posix_shell = windows_posix_shell()
         if posix_shell:
-            return ([posix_shell, "-c", cmd], False)
-        return (_cmd_line(cmd), False)
-    return (cmd, True)
+            variables = {_BASH_COMMAND: cmd}
+            if _SLASH_OPTIONS.search(cmd) and not re.search(r"\s//[A-Za-z?]", cmd):
+                variables |= {"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"}
+            return [posix_shell, "-c", _RUN_IT], False, variables
+        return _cmd_line(cmd), False, {}
+    return cmd, True, {}
+
+
+# Programs of Windows whose options begin with a slash. Git Bash takes those for paths:
+# `taskkill /F /PID 12` arrived as "taskkill F:/ C:/Program Files/Git/PID 12", and failed. What says
+# "//F" has thought of that.
+_SLASH_OPTIONS = re.compile(
+    r"(?:^|[;&|(\n])\s*(?:attrib|chkdsk|cmd|dism|driverquery|explorer|findstr|getmac|gpresult|gpupdate"
+    r"|icacls|ipconfig|msiexec|net|netsh|powercfg|reg|regedit|robocopy|sc|schtasks|sfc|shutdown"
+    r"|systeminfo|takeown|taskkill|tasklist|tree|where|wmic|xcopy)(?:\.exe|\.com)?"
+    r"\s(?:[^;&|\n]*\s)?/[A-Za-z?]",
+    re.IGNORECASE,
+)
+# Two that don't end with 0 when all went well. The model read "FAIL", said it couldn't, or did it
+# again: Explorer opens the window and ends with 1, whatever happens, and Robocopy counts what it did.
+_EXPLORER = re.compile(r"(?:^|[;&|\n])\s*explorer(?:\.exe)?(?:\s[^;&|\n]*)?$", re.IGNORECASE)
+_ROBOCOPY = re.compile(r"(?:^|[;&|\n])\s*robocopy(?:\.exe)?\s(?:[^;&|\n]|>&)*$", re.IGNORECASE)
+
+# What models write for Windows, and what there is instead. wmic is gone since Windows 11 24H2.
+_START = "On Windows it is `start`, for example `start report.html`."
+_WINGET = (
+    "Windows has winget for programs, for example `winget install -e --id VideoLAN.VLC "
+    "--accept-package-agreements --accept-source-agreements`."
+)
+_INSTEAD = {
+    "wmic": "Windows 11 has no wmic any more. PowerShell answers the same questions, for example "
+    "`Get-CimInstance Win32_Battery`.",
+    "zip": "Windows has no `zip`. PowerShell does it: "
+    "`Compress-Archive -Path folder -DestinationPath folder.zip`.",
+    "sudo": "Windows has no `sudo`. What needs an administrator, the user has to run in a terminal "
+    'that they opened with "Run as administrator".',
+    **dict.fromkeys(("open", "xdg-open"), _START),
+    **dict.fromkeys(("apt", "apt-get", "brew"), _WINGET),
+}
+
+
+def python_here() -> str:
+    """The command that starts Python on this computer, "" when there is none.
+
+    Its installer leaves `python` off the PATH unless asked, and Windows has links of that name to
+    its own Store. So the `python script.py` that every model writes failed on a PC with Python.
+    """
+    from . import processes
+
+    if sys.platform == "darwin" and processes.program("python3") in (None, "/usr/bin/python3"):
+        # Apple's own opens a window that offers the developer tools, as long as they aren't there.
+        its = ("/Library/Developer/CommandLineTools", "/Applications/Xcode.app")
+        return "python3" if any(map(os.path.isdir, its)) else ""
+    if os.name != "nt":
+        return "python3"
+    found = processes.program("python")
+    folder = Path(found).parent if found else None
+    # The Store's own Python has its links there too, and beside them a folder with its name.
+    if folder and (folder.name != "WindowsApps" or any(folder.glob("PythonSoftwareFoundation*"))):
+        return "python"
+    return "py" if processes.program("py") else ""
+
+
+def _where_python_is() -> str:
+    here = python_here()
+    if here:
+        return f"Python is `{here}` here: `{here} script.py`, `{here} -m pip install name`."
+    return (
+        "Python isn't installed on this PC. Do it with PowerShell, or ask the user to install "
+        "Python from python.org."
+    )
+
+
+def end_on_windows(cmd: str, code: int, printed: str) -> tuple[int, list[str]]:
+    """The exit code to believe, and what a person who knows Windows would say about it."""
+    cmd = cmd.strip()
+    if os.name != "nt" or code == 0:
+        return code, []
+    if code == 1 and not printed.strip() and _EXPLORER.search(cmd):
+        return 0, ["NOTE: explorer ended with 1, as it always does. The window should be open."]
+    if 0 < code < 8 and _ROBOCOPY.search(cmd):
+        return 0, [f"NOTE: robocopy ended with {code}. Up to 7 it worked; from 8 on it didn't."]
+    if "about_Execution_Policies" in printed or "PSSecurityException" in printed:
+        return code, [
+            "NOTE: this PC is set to run no script files. This one can be allowed by itself: "
+            "`powershell -ExecutionPolicy Bypass -File script.ps1`."
+        ]
+    python = dict.fromkeys(("python", "python3", "pip", "pip3"), "")
+    for name, instead in {**_INSTEAD, **python}.items():
+        # The system's own sentence about it is in the language of the PC.
+        missing = f"{name}: command not found" in printed or re.search(
+            rf"['\"]{name}['\"]", printed
+        )
+        if missing and re.search(rf"(?:^|[;&|\n(])\s*{name}(?:\s|$)", cmd):
+            return code, [f"NOTE: {instead or _where_python_is()}"]
+    return code, []
 
 
 def _cmd_line(cmd: str) -> str:
@@ -3274,6 +3616,8 @@ def shell_description(config: object = None, commands: bool = True) -> str:
         return system
     if not windows:
         text = f"{system}. run_bash is sh."
+        if not python_here():
+            text += " There is no Python on this Mac."
     elif windows_posix_shell():
         text = "Windows. run_bash is Git Bash: Unix commands, paths like /c/Users."
     else:
@@ -3283,9 +3627,22 @@ def shell_description(config: object = None, commands: bool = True) -> str:
         )
     if windows:
         text += " Every command starts in the working dir, so write `cd folder && ...`."
-    if sandbox.backend(config or {}) == "none":
+        python = python_here()
+        text += f" Python is `{python}`." if python else " There is no Python on this PC."
+    if sandbox.unconfined(config):
         text += " Commands are not sandboxed here, and always have the network."
+    elif windows:
+        text += " Commands write only in the working dir, and have no network without network=true."
     return text
+
+
+def shell_goes_on(config: object = None) -> bool:
+    """Whether `cd` and exported variables last from one run_bash to the next."""
+    from .shell_session import POOL
+
+    shell = config.get("shell") if isinstance(config, dict) else None
+    session = shell.get("session", "auto") if isinstance(shell, dict) else "auto"
+    return POOL.supported() and str(session).lower() != "off"
 
 
 def shell_sandbox_settings(ctx: ToolContext, args: dict) -> tuple[bool, bool]:
@@ -3325,9 +3682,23 @@ def seconds_argument(args: dict, default: float, most: float = 3600.0) -> float:
 # What a command prints when it asked something and got no answer.
 _WANTED_INPUT = re.compile(
     r"EOFError|EOF when reading|not a (?:tty|terminal)|no tty present|terminal is required|"
-    r"stdin is not|could not read (?:Username|Password)|\[y/n\]|\(y(?:es)?/n(?:o)?\)",
+    r"stdin is not|could not read (?:Username|Password)|\[y/n\]|\(y(?:es)?/n(?:o)?\)|"
+    r"NonInteractive mode|PSInvalidOperationException",  # PowerShell
     re.IGNORECASE,
 )
+
+
+def _refused(network: bool, confined: bool) -> list[str]:
+    """Why the system may have said no to a command. `mkdir` outside the workspace was told on a
+    Mac that it had no network, asked for it, and failed again."""
+    said = ""
+    if confined:
+        said = " A command may only change files inside the workspace"
+        said += "." if network else ", and has no network unless you pass network=true."
+        said += " set_workspace switches to another folder."
+    if sys.platform == "darwin":
+        said += f" macOS also keeps some folders back. {_ALLOWED_IN.format('Files and Folders')}"
+    return [f"NOTE:{said}"] if said else []
 
 
 def command_result(
@@ -3336,12 +3707,14 @@ def command_result(
     *,
     ended: str = "",
     network: bool = True,
+    confined: bool = False,
     notes: "list[str] | None" = None,
 ) -> str:
     """What the model, and the person who opens the row, reads about a command.
 
     `ended` says why it was cut off, if it was. What it printed until then is kept:
     "timed out after 60s" alone told nobody that the server had been up all along.
+    `network` and `confined` say what it was allowed: to connect, and to change files anywhere.
     """
     from . import sandbox as _sandbox
 
@@ -3365,15 +3738,23 @@ def command_result(
                 "command genuinely needs the network, call run_bash again with "
                 "network=true — the user will be shown that it wants network access."
             )
+        elif any(word in printed.lower() for word in _sandbox.REFUSALS):
+            parts.extend(_refused(network, confined))
         if _WANTED_INPUT.search(printed):
             parts.append(
                 "NOTE: nobody can type into a command here. Put the answer in the command "
-                "itself, for example with -y or `echo y | …`."
+                "itself, for example with -y, -Force or `echo y | …`."
             )
-        if "Python was not found" in printed:
+        if sys.platform == "darwin":
+            # The text is in the language of the Mac, the numbers are not.
+            for sign, where in (("(-1743)", "Automation"), ("(-25211)", "Accessibility")):
+                if sign in printed:
+                    parts.append(f"NOTE: macOS doesn't let it. {_ALLOWED_IN.format(where)}")
+        if re.search(r"\bPython\b.{0,200}Microsoft Store", printed, re.DOTALL):
+            # In the language of the PC, too: "Python was not found; run without arguments to …".
             parts.append(
-                "NOTE: Python isn't installed on this PC. This `python` is only Windows' link "
-                "to the Microsoft Store. Try `py`, or ask the user to install it from python.org."
+                "NOTE: this name is only Windows' link to its Microsoft Store. "
+                + _where_python_is()
             )
         hint = _analyze_failure(printed, "")
         if hint:
@@ -3384,8 +3765,8 @@ def command_result(
 
 TIMED_OUT_NOTE = (
     "NOTE: it was ended, with everything it started. Pass a longer timeout if it needs one. "
-    "A server or a watcher never finishes: use bash_async for that. If it was waiting for "
-    "input, it can't get any here."
+    "A server, a watcher or a program with a window never finishes: use bash_async for that. "
+    "If it was waiting for input, it can't get any here."
 )
 
 
@@ -3416,15 +3797,13 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
     from . import sandbox as _sandbox
     from .shell_session import EXITED, NOT_RUNNING, POOL, STOPPED
 
-    if not POOL.supported():
-        return None
     engine = getattr(ctx, "engine", None)
     cfg = getattr(engine, "config", None) or {}
-    shell_cfg = cfg.get("shell") if isinstance(cfg, dict) else None
-    shell_cfg = shell_cfg if isinstance(shell_cfg, dict) else {}
-    if str(shell_cfg.get("session", "auto")).lower() == "off":
+    if not shell_goes_on(cfg):
         return None
     enabled, network = shell_sandbox_settings(ctx, args)
+    confined = enabled and _sandbox.backend(cfg) != "none"
+    network = network or not confined  # nothing takes it away
     # The sandbox profile is baked into the shell at launch, so a call whose
     # confinement differs from the session's cannot reuse it.
     # A chat has a shell of its own, or one chat's `cd` moved the next one's commands.
@@ -3460,6 +3839,7 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
         [("output", output)],
         ended=ended,
         network=network,
+        confined=confined,
         notes=[*notes, *_confinement_note(ctx)],
     )
 
@@ -3481,8 +3861,10 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         if via_session is not None:
             return via_session
 
-    run_cmd, use_shell = _shell_run_invocation(cmd)
+    run_cmd, use_shell, variables = _shell_run_invocation(cmd)
     enabled, network = shell_sandbox_settings(ctx, args)
+    config = getattr(getattr(ctx, "engine", None), "config", None)
+    confined = enabled and _sandbox.backend(config) != "none"
     try:
         # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
         # bubblewrap) or a launch inside the Windows AppContainer.
@@ -3493,30 +3875,67 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
             timeout=timeout,
             network=network,
             enabled=enabled,
-            config=getattr(getattr(ctx, "engine", None), "config", None),
+            config=config,
             stop=stop_requested(ctx),
+            variables=variables,
+            leave_windows=True,
         )
     except (subprocess.TimeoutExpired, processes.Stopped) as exc:
         return ended_result(exc)
-    except FileNotFoundError as exc:
-        # The sandbox binary vanished between the availability check and the
-        # run. Say so rather than reporting it as the command's own failure.
-        return (
-            f"ERROR: could not start the sandbox ({exc}). Set shell.sandbox=off to run unconfined."
-        )
     except OSError as exc:
-        # The Windows AppContainer couldn't start. Never fall back to running
-        # unconfined behind the user's back: they turned the sandbox on.
+        return not_started(
+            exc, cmd, Path(ctx.root), _sandbox.backend(config) if enabled else "none"
+        )
+    code, said = end_on_windows(cmd, proc.returncode, proc.stdout + proc.stderr)
+    return command_result(
+        code,
+        [("stdout", proc.stdout), ("stderr", proc.stderr)],
+        # Without a sandbox there is a network. A server that wasn't up yet was "the shell sandbox
+        # denies network access" on Windows, and the model asked for what it had.
+        network=network or not confined,
+        confined=confined,
+        notes=[*said, *left_open(proc), *_confinement_note(ctx)],
+    )
+
+
+def left_open(done: subprocess.CompletedProcess) -> list[str]:
+    """What to say when a command wasn't waited for, because it opened a window."""
+    window = getattr(done, "window", "")
+    if not window:
+        return []
+    return [
+        f"NOTE: {window} has a window open, so it wasn't waited for. It goes on until the user "
+        "closes it, or until it is done. Whatever follows it in the command runs after that."
+    ]
+
+
+def not_started(exc: OSError, cmd: str, folder: Path, sandbox: str = "none") -> str:
+    """Why a command never ran. `sandbox` is the one it was to run in.
+
+    Whatever it was, this used to blame the sandbox: with the project's folder renamed, or its
+    drive unplugged, the advice was to let commands out of a sandbox that wasn't even on.
+    """
+    if not folder.is_dir():
+        return (
+            f"ERROR: the working dir {folder} isn't there any more. It was moved, renamed or "
+            "deleted, or its drive isn't connected. Ask the user which folder to use."
+        )
+    if getattr(exc, "winerror", None) == 206:
+        return (
+            f"ERROR: this command is too long for Windows ({len(cmd):,} characters). Write long "
+            "text into a file with write_file first."
+        )
+    # Never fall back to running unconfined behind the user's back: they turned the sandbox on.
+    if sandbox == "appcontainer":
         return (
             f"ERROR: could not start the Windows sandbox ({exc}). Turn off "
             '"Confine commands" in Settings > Tools to run commands unconfined.'
         )
-    return command_result(
-        proc.returncode,
-        [("stdout", proc.stdout), ("stderr", proc.stderr)],
-        network=network,
-        notes=_confinement_note(ctx),
-    )
+    if sandbox != "none":
+        return (
+            f"ERROR: could not start the sandbox ({exc}). Set shell.sandbox=off to run unconfined."
+        )
+    return f"ERROR: the command could not be started ({exc})."
 
 
 def ended_result(exc: Exception) -> str:
@@ -3939,23 +4358,40 @@ def t_config_get(args: dict, ctx: ToolContext) -> str:
     return f"{key} = {v}"
 
 
-# Keys the model is allowed to set via the config_set tool. Anything that
-# affects security posture (insecure_ssl), networking (ports/hosts), secrets
-# (tokens/keys), or process execution (MCP commands) is deliberately excluded —
-# those must be edited in the config file by the user directly.
-_CONFIG_SET_ALLOWLIST = frozenset(
-    {
-        "model",
-        "temperature",
-        "max_tokens",
-        "system_prompt",
-        "theme",
-        "editor",
-        "default_workspace",
-        "yolo",
-        "auto_continue",
-    }
-)
+# All that the model itself may change: it counts from the next message on, in every chat, and gives
+# no permission away. "theme", "editor" and "yolo" were among eight more. Nothing reads some of
+# them, and the others count from the next start only: "dark mode is on now", said the model, and
+# the page stayed light.
+_CONFIG_SET_ALLOWLIST = frozenset({"user_name"})
+# Where the user finds the others, by the words a model may ask with.
+_SETTING_PLACES = {
+    "theme appearance dark light color colour font text_size": "in Settings > Appearance",
+    "keep_alive num_ctx temperature top_ think tuning token": "in Settings > Tuning",
+    "effort": "in Settings > Models, or in the terminal with /effort",
+    "model provider api_key": "in the model menu and in Settings > Models, or in the terminal with /model",
+    "prompt instruction style tone language memory": "in Settings > Personalization",
+    "yolo approv permission sandbox tool mcp github": "in Settings > Tools",
+    "notif proactive sound": "in Settings > Notifications",
+    "voice speech": "in Settings > Voice",
+    "workspace folder director": "in Settings > General",
+}
+
+
+def _setting_problem(args: dict) -> str:
+    """Why the model can't make this change, "" when it can."""
+    key = str(args.get("key") or "").strip()
+    if key in _CONFIG_SET_ALLOWLIST:
+        name = args.get("value")
+        name = name.strip() if isinstance(name, str) else name
+        if name is not None and (not isinstance(name, str) or len(name) > 60 or "\n" in name):
+            return f"ERROR: {key} is a name, on one short line."
+        return ""
+    asked = key.casefold()
+    place = next(
+        (at for words, at in _SETTING_PLACES.items() if any(w in asked for w in words.split())),
+        "in Settings",
+    )
+    return f"ERROR: nothing was changed. '{key}' is for the user to change, {place}."
 
 
 def t_config_set(args: dict, ctx: ToolContext) -> str:
@@ -3964,20 +4400,19 @@ def t_config_set(args: dict, ctx: ToolContext) -> str:
         return "ERROR: config not available"
     from .config import save, set_value
 
-    key = args["key"]
-    val = args["value"]
-    if key not in _CONFIG_SET_ALLOWLIST:
-        return (
-            f"ERROR: config_set refuses to write '{key}'. Only user-facing keys "
-            f"are settable here ({', '.join(sorted(_CONFIG_SET_ALLOWLIST))}). "
-            f"Security/networking/secret/MCP keys must be edited in the config "
-            f"file manually."
-        )
-    if not ctx.confirm("config set", f"{key} = {val}"):
+    if problem := _setting_problem(args):
+        return problem
+    name = str(args.get("value") or "").strip() or None
+    if not ctx.confirm("config set", f"user_name = {name}"):
         return "ERROR: user denied"
-    set_value(engine.config, key, val)
+    set_value(engine.config, "user_name", name)
     save(engine.config)
-    return f"OK: {key} = {val} (saved)"
+    # The next message is asked with it. Building the prompt anew right here would make a local
+    # model read the whole chat again in the middle of its answer.
+    engine.state.update(user_name=name)
+    return (
+        f"OK: the user is called {name} from now on" if name else "OK: the user's name is removed"
+    )
 
 
 def t_sleep(args: dict, ctx: ToolContext) -> str:
@@ -5570,7 +6005,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "session": {
                         "type": "boolean",
-                        "description": "Default true: run in the workspace's persistent shell, so a `cd` or an exported variable carries over to your next call. Pass false to run in a clean one-shot shell instead.",
+                        "description": "false: a clean shell. Otherwise `cd` and exported variables last to your next call.",
                     },
                 },
                 "required": ["command"],
@@ -5581,7 +6016,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "bash_async",
-            "description": "Run a shell command in the background: a server, a watcher, anything slow. Returns a job id for task_status (what it printed so far) and task_wait. No network unless you pass network=true. It ends when Cagentic closes. Like run_bash, it writes only inside the workspace.",
+            "description": "Run a shell command in the background: a server, a watcher, a program with a window, anything slow. Returns a job id for task_status (what it printed so far) and task_wait. No network unless you pass network=true. It ends when Cagentic closes. Like run_bash, it writes only inside the workspace.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -5756,7 +6191,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "config_get",
-            "description": "Read a value from the persistent config (e.g. 'user_name').",
+            "description": "Read a setting (e.g. 'user_name', 'model').",
             "parameters": {
                 "type": "object",
                 "properties": {"key": {"type": "string"}},
@@ -5768,7 +6203,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "config_set",
-            "description": "Set a config value. Asks for approval.",
+            "description": (
+                "Change what the user is called: key user_name. The user changes every other "
+                "setting; for those the answer says where they find it."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -6112,12 +6550,48 @@ def _compact_schema(schema: dict) -> dict:
     return {**schema, "function": new_fn}
 
 
+# What the shell tools say that isn't so on every computer.
+_CONFINED = (
+    " It has no network unless you pass network=true, and writes only inside the workspace.",
+    " No network unless you pass network=true.",
+    " Like run_bash, it writes only inside the workspace.",
+)
+_LASTING = (
+    " Commands share one persistent shell, so `cd` and exported variables persist between calls."
+)
+
+
+def _as_it_is_here(schema: dict, confined: bool, lasting: bool) -> dict:
+    """A shell tool without the sandbox, or without the lasting shell, where there is none.
+
+    Windows has neither, unless "Confine commands" is on. The model was told there that it can
+    write only inside the workspace, and a small one believed that over the line in its prompt.
+    """
+    fn = schema.get("function") or {}
+    if fn.get("name") not in ("run_bash", "bash_async") or (confined and lasting):
+        return schema
+    text, takes = fn["description"], dict(fn["parameters"]["properties"])
+    if not confined:
+        takes.pop("network")
+        for said in _CONFINED:
+            text = text.replace(said, "")
+    if not lasting:
+        takes.pop("session", None)
+        text = text.replace(_LASTING, "")
+    fn = {**fn, "description": text, "parameters": {**fn["parameters"], "properties": takes}}
+    return {**schema, "function": fn}
+
+
 def all_tool_schemas(
     enabled_groups: set[str] | None = None,
     compact: bool = True,
+    confined: bool = True,
+    lasting: bool = True,
 ) -> list[dict]:
+    """The definitions of the tools in these groups. *confined* and *lasting* say what a command
+    is on this computer: kept to the workspace, and run in a shell that goes on."""
     groups = DEFAULT_GROUPS if enabled_groups is None else resolve_groups(enabled_groups)
-    return list(_cached_tool_schemas(frozenset(groups), compact))
+    return list(_cached_tool_schemas(frozenset(groups), compact, confined, lasting))
 
 
 # Group names that have been renamed. `TOOL_GROUPS.get(g, ())` yields nothing
@@ -6140,15 +6614,78 @@ def active_groups(groups) -> set[str]:
     return set(DEFAULT_GROUPS) if groups is None else resolve_groups(groups)
 
 
+def _shell_on_windows(schema: dict) -> dict:
+    """What the shell tools are there. The definitions tell of one shell for all commands and of a
+    sandbox, and the prompt next to them said that Windows has neither."""
+    function = schema["function"]
+    said = {
+        "run_bash": (
+            "Run a shell command in the workspace folder. The user approves each call. Nobody can "
+            "type into it: pass -y and the like. Every call starts in that folder again."
+        ),
+        "bash_async": (
+            "Run a shell command in the background: a server, a watcher, a program with a window, "
+            "anything slow. Returns a job id for task_status (what it printed so far) and "
+            "task_wait. It ends when Cagentic closes."
+        ),
+        "powershell": "Run a PowerShell command. The user approves each call."
+        # What nearly every PC has, and what models write for the newer one.
+        + ("" if shutil.which("pwsh") else " It is version 5.1: `;` between commands, never `&&`."),
+    }.get(function["name"])
+    if not said:
+        return schema
+    parameters = function["parameters"]
+    kept = {name: spec for name, spec in parameters["properties"].items() if name != "session"}
+    parameters = {**parameters, "properties": kept}
+    return {**schema, "function": {**function, "description": said, "parameters": parameters}}
+
+
+def _signs_of_the_country() -> tuple[str, str]:
+    """What stands between the entries of a list and before the cents, in Windows' settings."""
+    if sys.platform != "win32":
+        return ",", "."
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\International") as key:
+            return tuple(str(winreg.QueryValueEx(key, name)[0]) for name in ("sList", "sDecimal"))
+    except OSError:
+        return ",", "."
+
+
+def _tables_on_windows(schema: dict) -> dict:
+    """Excel reads a .csv by the country set in Windows. With a comma in its numbers it splits at
+    ";", so a table with commas stood in one column, and it made the third of May out of 3.5."""
+    function = schema["function"]
+    if function["name"] != "write_file":
+        return schema
+    between, decimal = _signs_of_the_country()
+    wants = [f"{between} between columns"] if between == ";" else []
+    if decimal == ",":
+        wants.append("12,50 for numbers")
+    if not wants:
+        return schema
+    said = f"{function['description']} In a .csv, Excel here wants {' and '.join(wants)}."
+    return {**schema, "function": {**function, "description": said}}
+
+
 @lru_cache(maxsize=32)
-def _cached_tool_schemas(groups: frozenset[str], compact: bool) -> tuple[dict, ...]:
+def _cached_tool_schemas(
+    groups: frozenset[str], compact: bool, confined: bool = True, lasting: bool = True
+) -> tuple[dict, ...]:
     from .coding_tools import CODING_TOOL_SCHEMAS
     from .git_tools import GIT_TOOL_SCHEMAS
     from .github import GITHUB_TOOL_SCHEMAS
 
     allowed = {n for g in groups for n in TOOL_GROUPS.get(g, ())}
     schemas = TOOL_SCHEMAS + CODING_TOOL_SCHEMAS + GIT_TOOL_SCHEMAS + GITHUB_TOOL_SCHEMAS
-    filtered = [s for s in schemas if s.get("function", {}).get("name") in allowed]
+    filtered = [
+        _as_it_is_here(s, confined, lasting)
+        for s in schemas
+        if s.get("function", {}).get("name") in allowed
+    ]
+    if _WINDOWS:
+        filtered = [_tables_on_windows(s if confined else _shell_on_windows(s)) for s in filtered]
     result = [_compact_schema(s) for s in filtered] if compact else filtered
     return tuple(result)
 
@@ -6163,18 +6700,31 @@ TOOL_ALIASES: dict[str, str] = {
     "cat": "read_file",
     "write": "write_file",
     "create": "write_file",
+    "create_file": "write_file",
+    "save_file": "write_file",
+    "write_to_file": "write_file",
     "edit": "edit_file",
+    "str_replace": "edit_file",
+    "multiedit": "multi_edit",
     "patch": "edit_file",
     "replace": "edit_file",
     "ls": "list_dir",
     "list": "list_dir",
     "dir": "list_dir",
+    "list_directory": "list_dir",
+    "list_files": "list_dir",
     "search": "grep",
+    "grep_search": "grep",
+    "search_file_content": "grep",
     "find": "glob",
+    "find_files": "glob",
     "bash": "run_bash",
     "shell": "run_bash",
     "exec": "run_bash",
     "run": "run_bash",
+    "run_command": "run_bash",
+    "execute_command": "run_bash",
+    "run_shell_command": "run_bash",
     "cd": "set_workspace",
     "fetch": "web_fetch",
     "curl": "web_fetch",
@@ -6209,9 +6759,9 @@ TOOL_ALIASES: dict[str, str] = {
 
 def canonical_name(name: str) -> str:
     """The tool a call by this name runs, found the way dispatch() finds it."""
-    if name in _all_tools():
-        return name
-    return TOOL_ALIASES.get(str(name).lower(), name)
+    known, low = _all_tools(), str(name).lower()
+    # "Grep" and "Glob", as another program calls its own, were no tools at all here.
+    return name if name in known else low if low in known else TOOL_ALIASES.get(low, name)
 
 
 # What models call an argument when they misremember its name.
@@ -6222,23 +6772,31 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
         "file",
         "filename",
         "file_name",
+        "absolute_path",
+        "target_file",
         "directory",
         "dir",
         "folder",
         "endpoint",
     ),
     "paths": ("files", "file_paths", "path", "file"),
-    "content": ("text", "contents", "file_content", "file_text", "message", "body"),
+    "content": ("text", "contents", "file_content", "file_text", "message", "body", "code"),
     "new_content": ("content", "text", "new_text", "new_string"),
     "text": (
         *("fact", "memory", "reminder", "title", "message", "task", "content", "note", "value"),
         "what",
     ),
-    "old_string": ("old_str", "old_text", "old"),
-    "new_string": ("new_str", "new_text", "new"),
+    "old_string": ("old_str", "old_text", "old", "search", "find"),
+    "new_string": ("new_str", "new_text", "new", "replace", "replacement", "new_content"),
     "start_line": ("start", "line_start"),
     "end_line": ("end", "line_end"),
     "pattern": ("query", "regex", "name", "glob"),
+    "glob": ("include", "file_pattern", "file_glob", "include_pattern"),
+    "mode": ("output_mode",),
+    "case_insensitive": ("ignore_case", "-i"),
+    "context": ("context_lines", "-C"),
+    "before": ("-B",),
+    "after": ("-A",),
     "command": ("cmd",),
     "server": ("server_name", "mcp_server", "mcp"),
     "tool": ("name", "tool_name", "function", "method"),
@@ -6310,8 +6868,32 @@ def tidy_arguments(name: str, args: dict) -> dict:
     if not args or not isinstance(args, dict):
         return args
     name = canonical_name(name)
+    if name == "edit_file" and args.get("edits"):
+        name = "multi_edit"  # a list of edits is one whichever of the two it is sent to
     tidy = _tidy(args, _argument_schemas().get(name, {}))
+    if name == "read_file":
+        _tidy_page(tidy)
     return _tidy_mcp_call(tidy) if name == "mcp_call" else tidy
+
+
+def _tidy_page(args: dict) -> None:
+    """`offset` and `limit`, or "20-40", as the lines they mean.
+
+    Other programs page through a file that way, and models have learned it. Left aside without a
+    word, every page of a long file was its first one.
+    """
+    if args.get("start_line") is None and args.get("end_line") is None:
+        span = re.fullmatch(r"\s*(\d+)\s*(?:-|:|,|to)\s*(\d+)\s*", str(args.pop("lines", "")))
+        first, most = (
+            _as_type(args.pop(k, None), {"type": "integer"}) for k in ("offset", "limit")
+        )
+        if span:
+            args["start_line"], args["end_line"] = int(span[1]), int(span[2])
+        elif isinstance(first, int) or isinstance(most, int):
+            start = max(1, first) if isinstance(first, int) else 1
+            args["start_line"] = start
+            if isinstance(most, int) and most > 0:
+                args["end_line"] = start + most - 1
 
 
 def _tidy_mcp_call(args: dict) -> dict:
@@ -6367,6 +6949,12 @@ def _each_of(days: str) -> str:
 def _tidy(args: dict, schema: dict) -> dict:
     takes = schema.get("properties") or {}
     tidy = dict(args)
+    for key in [k for k in args if k not in takes]:
+        # `filePath` and `oldString`, as other programs name them.
+        snake = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).lower()
+        means = snake in takes or any(snake in _ARGUMENT_ALIASES.get(k, ()) for k in takes)
+        if snake != key and snake not in args and means:
+            tidy[snake] = tidy.pop(key)
     _join_times(tidy, takes)
     for right, wrong in _ARGUMENT_ALIASES.items():
         if right in takes and tidy.get(right) is None:
@@ -6442,6 +7030,9 @@ def _plain_path(path: str) -> str:
         from urllib.request import url2pathname
 
         path = url2pathname(urlsplit(path).path)
+    if _WINDOWS:
+        # C:\notes, whose backslash a model didn't write twice, came as "C:", a line break and "otes".
+        path = re.sub(r"[\b\t\n\f\r]", lambda m: json.dumps(m[0])[1:-1], path)
     return path
 
 
@@ -6449,8 +7040,8 @@ def dispatch(name: str, args: dict, ctx: ToolContext) -> str:
     all_tools = _all_tools()
     fn = all_tools.get(name)
     if fn is None:
-        canonical = TOOL_ALIASES.get(name.lower())
-        if canonical and canonical in all_tools:
+        canonical = canonical_name(name)
+        if canonical in all_tools:
             # Run the aliased tool under the same exception guard as a canonical
             # call so a KeyError/ValueError surfaces as an "ERROR: ..." string
             # instead of propagating uncaught out of the tool dispatch.
@@ -6474,6 +7065,14 @@ def dispatch(name: str, args: dict, ctx: ToolContext) -> str:
             return result
         import difflib
 
+        if re.match(
+            r"(delete|remove|move|rename|copy|make|create)_?(file|dir|folder|path)|mkdir", name
+        ):
+            # It got "did you mean write_file", and the file to be deleted was emptied.
+            return (
+                f"ERROR: there is no tool '{name}'. run_bash does that, with rm, mv, cp or mkdir "
+                "(del, move, copy and md in cmd.exe)."
+            )
         pool = list(all_tools.keys()) + list(TOOL_ALIASES.keys())
         suggestions = difflib.get_close_matches(name.lower(), pool, n=3, cutoff=0.4)
         canonical_suggestions: list[str] = []

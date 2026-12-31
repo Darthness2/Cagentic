@@ -135,16 +135,17 @@ _BIG: tuple[dict[str, Any], ...] = (
         "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
         "name": "Mistral 5 Nano 95B",
         "size": 53_382_844_864,
-        "desc": "This is Mistral 5 Nano, as its makers call it on Hugging Face. It uses 7 of its "
-        "95 billion parameters for each word, which keeps it quick.",
+        # Its heading is what the file is called, like everywhere else.
+        "desc": "Also called Mistral 5 Nano. It uses 7 of its 95 billion parameters for each word, "
+        "which keeps it quick.",
     },
     {
         "id": "hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF/"
         "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
         "name": "Nemotron 3.5 Bolt 74B",
         "size": 22_018_326_528,
-        "desc": "NVIDIA trained it to be packed this small. It uses 9 of its 74 billion parameters "
-        "for each word, which keeps it quick.",
+        "desc": "NVIDIA trained it to stay good at this small size. It uses 9 of its 74 billion "
+        "parameters for each word, which keeps it quick.",
     },
     {
         "id": "hf:unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
@@ -199,6 +200,22 @@ def big_picks(
     return picks[:limit]
 
 
+def runs_better(model: str, hw: hardware.Hardware, context: int) -> dict | None:
+    """A file of a model that runs well here, for one that is slow as Ollama's library has it.
+
+    *model* is what `model_hub.which_model` calls it. Mistral 5 Nano was "Runs well, about 53.4 GB"
+    on the first tab and "Runs slowly, about 58 GB" in the library: two files of one model, which
+    nobody could know.
+    """
+    for m in _BIG:
+        if model_hub.which_model(PREFIX + m["id"]) == model:
+            about: dict[str, Any] = {"name": m["name"], "architecture": "moe", "context": context}
+            verdict = hardware.verdict(hw, m["size"], **about)
+            if verdict["fit"] == "good":
+                return {"model": PREFIX + m["id"], "size": m["size"], **verdict}
+    return None
+
+
 # --------------------------------------------------------------- the list ----
 
 
@@ -228,12 +245,13 @@ def facts(row: dict) -> dict:
     }
 
 
-def installed(ollama_names: set[str], patience: float = 60.0) -> list[dict]:
+def installed(ollama_names: set[str] | None, patience: float = 60.0) -> list[dict]:
     """Magnitude's models. Never starts it: what it had when it last ran stands in, and what it
     said last when it takes longer than *patience* seconds to answer.
 
     Magnitude also lists the models in Ollama's folder, which it can run in place. Those are
-    left out while Ollama lists them itself, or each would be there twice.
+    left out while Ollama lists them itself, or each would be there twice, and until it has said
+    what it has (None): offered as Magnitude's own, they were gone again once it answered.
     """
     listed = magnitude.engine.look(patience).value or []
     rows = [m for m in listed if m["state"] in magnitude.HAVE] or magnitude.engine.known_models()
@@ -246,7 +264,9 @@ def installed(ollama_names: set[str], patience: float = 60.0) -> list[dict]:
             "unsupported": _cannot_run(m),
         }
         for m in rows
-        if m.get("found_in") != "Ollama" or m["name"] not in ollama_names
+        if m.get("found_in") != "Ollama"
+        or ollama_names is not None
+        and m["name"] not in ollama_names
     ]
 
 
@@ -388,6 +408,9 @@ class Downloads(model_hub.PullManager):
                 )
             seen = time.monotonic()
             if row["state"] != "downloading":
+                if row["short_of"]:
+                    (need, free), whole = row["short_of"], run.layers.get(model, (0, 0))[1]
+                    raise magnitude.MagnitudeError(*magnitude.no_room(need, free, whole))
                 if row["problem"] is not None:
                     raise magnitude.MagnitudeError(*row["problem"])
                 self._update(run, **run.all_here())
@@ -569,24 +592,19 @@ class Memory:
             if op.get("state") != "loading":
                 self._cancelled.discard(model)
                 self._begin(model, "loading", self._load)
-                # Nothing listed: it isn't running. A message says at once what it waits for, and
-                # said "Loading" for a second before "Starting Magnitude".
-                self._ops[model].setdefault("waits_for", "" if listed else "engine")
 
     def _load(self, model: str, op: dict) -> None:
         engine, error, code = magnitude.engine, "", "other"
-        running = magnitude.alive(magnitude.base_url())
 
         def hold(reason: str) -> bool:
-            op["waits_for"] = reason or ("" if running else "engine")
+            op["waits_for"] = reason
             return op["state"] == "loading"
 
         try:
             if hold("") and self._make_room is not None:
                 self._make_room(hold, op["turn"])
-            if hold(""):
-                running = engine.ensure()
-                if not running:
+            if hold("" if magnitude.alive(magnitude.base_url()) else "engine"):
+                if not engine.ensure():
                     raise OllamaUnreachableError(engine.trouble)
                 # Magnitude has one model in memory. Once it has heard of the next one it throws
                 # the last one out after its answer, also when nobody wants the next any more, and

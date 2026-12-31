@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import socket
 import threading
 import time
 
@@ -135,6 +136,39 @@ def window(app):
         assert errors == []
 
 
+class Line:
+    """The connections of all windows to the app. The browser cuts them when the computer goes to
+    sleep; `set_offline` only refuses new ones, and a reply went on under it."""
+
+    def __init__(self, server) -> None:
+        self._open: list[socket.socket] = []
+        self._cut = False
+        self._server, self._take = server, server.process_request
+
+    def process_request(self, request, address) -> None:
+        if self._cut:
+            self._server.shutdown_request(request)
+            return
+        self._open.append(request)
+        self._take(request, address)
+
+    def cut(self) -> None:
+        self._cut = True
+        for connection in self._open:
+            with contextlib.suppress(OSError):
+                connection.shutdown(socket.SHUT_RDWR)
+
+    def mend(self) -> None:
+        self._cut = False
+
+
+@pytest.fixture()
+def line(app, monkeypatch):
+    line = Line(app._server)
+    monkeypatch.setattr(app._server, "process_request", line.process_request)
+    return line
+
+
 def until(read, wanted, seconds=10.0):
     """Wait for `read()` to be `wanted`, and fail with what it was instead."""
     end = time.monotonic() + seconds
@@ -253,6 +287,42 @@ def test_an_answer_that_was_asked_for_again_is_the_second_one_after_a_reload(app
     until(lambda: versions(here), ["3/3"])
 
 
+def test_a_second_answer_that_was_stopped_leads_back_to_the_first(model, window):
+    # The arrows come with the end of the reply, and after Stop the page didn't hear that any more:
+    # the first answer seemed to be gone for good.
+    page = window()
+    send(page, "a tale")
+    model.go("a tale")
+    until(lambda: answering(page), False)
+    model.gate("a tale").clear()
+    page.hover(".msg-row.assistant")
+    page.click('.msg-row.assistant [data-act="regen"]')
+    until(lambda: reply(page), "First of a tale.")
+    page.click("#stopBtn")
+    until(lambda: versions(page), ["2/2"])
+    assert not answering(page)
+    page.click('.versions [aria-label="Earlier reply"]')
+    until(lambda: reply(page), "First of a tale. And the rest.")
+
+
+def test_what_was_written_until_the_stop_got_there_is_shown(model, window):
+    # The page let go of the reply first. What the model wrote in that moment was in the chat, and on
+    # the page only after a reload, and a reply that was done by then stood there as stopped.
+    page = window()
+    page.evaluate(
+        """() => { const ask = window.fetch; window.fetch = async (url, how) => {
+          if (url === '/api/abort') await new Promise(go => setTimeout(go, 500));
+          return ask(url, how); }; }"""
+    )
+    send(page, "a tale")
+    until(lambda: reply(page), "First of a tale.")
+    page.click("#stopBtn")
+    model.go("a tale")
+    until(lambda: answering(page), False)
+    assert reply(page) == "First of a tale. And the rest."
+    assert page.locator(".note-row").count() == 0
+
+
 def to_front(page):
     """The person comes to this window, some seconds after they were last in it."""
     page.evaluate("_caughtUpAt = 0; window.dispatchEvent(new Event('focus'))")
@@ -285,6 +355,49 @@ def test_a_window_shows_what_another_one_has_done_to_its_chat(app, model, window
     here.click('.msg-row.assistant [data-act="regen"]')
     here.wait_for_selector(".note-row.err:has-text('changed in another window')")
     assert versions(here) == ["2/3"] and not answering(here) and len(model.asked) == asked
+
+
+def test_a_message_from_another_window_is_seen_before_one_from_here(model, window):
+    """Only the last question was compared, so the one just before it stayed unseen for good."""
+
+    def ask(page, text):
+        send(page, text)
+        model.go(text)
+        until(lambda: answering(page), False)
+
+    here = window()
+    ask(here, "first")
+    ask(window(), "from there")
+    ask(here, "from here")
+    to_front(here)
+    until(
+        lambda: here.locator(".user-message-text").all_inner_texts(),
+        ["first", "from there", "from here"],
+    )
+
+
+def test_a_chat_that_was_deleted_elsewhere_is_left_for_a_new_one(app, model, window):
+    """Its messages stood there all the same, and every Enter said once more that it is gone."""
+    said = ".note-row:has-text('deleted in another window. This is a new one')"
+    here, box = window(), "#input"
+    for how in ("sent", "looked at"):
+        send(here, f"a tale {how}")
+        model.go(f"a tale {how}")
+        until(lambda: answering(here), False)
+        until(lambda: here.evaluate("state.chats.some(c => c.id === state.currentId)"), True)
+        here.fill(box, "and tomorrow?")
+        app.delete_chat(here.evaluate("state.currentId"))
+        if how == "sent":
+            here.press(box, "Enter")
+        else:
+            to_front(here)
+        here.wait_for_selector(said)
+        assert here.input_value(box) == "and tomorrow?" and here.locator(".msg-row").count() == 0
+    # And that is a chat like any other.
+    model.go("and tomorrow?")
+    here.press(box, "Enter")
+    until(lambda: reply(here), "First of and tomorrow?. And the rest.")
+    assert here.locator(said).count() == 0
 
 
 def test_a_question_waits_for_the_next_window(model, window):
@@ -340,17 +453,24 @@ def test_stop_in_one_window_is_stop_in_all_of_them(model, window):
         assert not answering(page)
 
 
-def test_a_connection_that_breaks_costs_nothing(app, model, window):
+@pytest.mark.parametrize("away", [0, 2], ids=["for a moment", "for seconds"])
+def test_a_connection_that_breaks_costs_nothing(app, model, window, line, away):
+    # When the second try failed as well, the window said that the app isn't responding and left it
+    # at that, with the message box off, though the app was there and went on with the reply.
     page = window()
     send(page, "a tale")
     until(lambda: reply(page), "First of a tale.")
-    page.context.set_offline(True)
-    time.sleep(0.3)
+    page.fill("#input", "typed meanwhile")
+    line.cut()
+    if away:
+        page.wait_for_selector(".note-row:has-text('isn\u2019t responding')")
+        time.sleep(away)
+    line.mend()
     model.go("a tale")
-    page.context.set_offline(False)
     until(lambda: reply(page), "First of a tale. And the rest.")
     until(lambda: answering(page), False)
     assert page.locator(".note-row").count() == 0
+    assert page.is_enabled("#input") and page.input_value("#input") == "typed meanwhile"
 
 
 # -- another chat ------------------------------------------------------------------------------

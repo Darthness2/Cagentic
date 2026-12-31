@@ -14,6 +14,7 @@ It opens a window, so it runs only when asked to. The Desktop workflow does that
 from __future__ import annotations
 
 import ctypes
+import faulthandler
 import json
 import os
 import socket
@@ -42,6 +43,27 @@ def until(true: Callable[[], Any], seconds: float = 10.0) -> Any:
     while not (value := true()) and time.monotonic() < deadline:
         time.sleep(0.1)
     return value
+
+
+class Notes(dict):
+    """What was seen, on the disk at once: an app that stands still halfway says how far it got."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__()
+        self.path = path
+
+    def __setitem__(self, what: str, value: Any) -> None:
+        super().__setitem__(what, value)
+        with self.path.open("a", encoding="utf-8") as out:
+            out.write(json.dumps({what: value}) + "\n")
+
+
+def read(notes: Path) -> dict:
+    lines = notes.read_text(encoding="utf-8").splitlines() if notes.exists() else []
+    found: dict = {}
+    for line in lines:
+        found.update(json.loads(line))
+    return found
 
 
 class Page:
@@ -95,7 +117,7 @@ def look_at_the_page(page: Page, seen: dict) -> None:
     page.scale_after(0)
 
     # The menus for a right click, which are noted and then not opened: one would wait for a click.
-    menus = seen["menus"] = {}
+    menus: dict = {}
     where = ""
     leaves_out = desktop_windows.menu_leaves_out
 
@@ -119,6 +141,7 @@ def look_at_the_page(page: Page, seen: dict) -> None:
         page.click(selector, "right", 2)
         until(lambda: where in menus, 5)
     desktop_windows.menu_leaves_out = leaves_out
+    seen["menus"] = menus
 
     seen["pages in the history"] = page.js("history.length")
     page.click("#input", "back", 8)
@@ -128,6 +151,9 @@ def look_at_the_page(page: Page, seen: dict) -> None:
     page.js("window.before = true")
     page.devtools("Page.crash")
     seen["the page came back"] = until(lambda: page.js(f"!window.before && {ready}"), 30)
+    # Not what Windows has on these machines, so the title bar shows whose it is.
+    page.js("applyTheme('dark')")
+    seen["the app is dark"] = until(lambda: page.app.theme == "dark", 5)
 
 
 def look_at_the_window(app: Any, seen: dict, painted: list[bool]) -> None:
@@ -163,28 +189,29 @@ def look_at_the_window(app: Any, seen: dict, painted: list[bool]) -> None:
     def shape() -> list:
         return [bool(user32.IsWindowVisible(wintypes.HWND(hwnd))), app._shape()]
 
-    seen["shapes"] = shapes = {}
+    shapes: dict = {}
     user32.ShowWindow(wintypes.HWND(hwnd), 3)
     until(lambda: app._shape() == "maximized", 5)
     app._hide()
     until(lambda: not shape()[0], 5)
-    shapes["closed"] = shape()
+    seen["shapes"] = shapes = {**shapes, "closed": shape()}
     app.bring_forward()
     until(lambda: shape()[0], 5)
-    shapes["opened from the tray"] = shape()
+    seen["shapes"] = shapes = {**shapes, "opened from the tray": shape()}
     user32.ShowWindow(wintypes.HWND(hwnd), 6)
     until(lambda: app._shape() == "minimized", 5)
     app.bring_forward()
     until(lambda: app._shape() != "minimized", 5)
-    shapes["opened from the taskbar"] = shape()
+    seen["shapes"] = {**shapes, "opened from the taskbar": shape()}
 
     # "May Windows end?" goes to every window: the big one, and the hidden one of the tray icon.
-    seen["Windows may end"] = answers = {}
+    answers: dict = {}
     windows = {"window": hwnd, "tray": app.tray._icon._hwnd if app.tray else 0}
     for name, window in windows.items():
         answer = ctypes.c_size_t()
         if window and send(window, 0x11, 0, None, 2, 5000, ctypes.byref(answer)):
             answers[name] = answer.value
+    seen["Windows may end"] = answers
     time.sleep(1)
     seen["goes on when Windows doesn't end"] = not app._stop.is_set()
 
@@ -192,8 +219,11 @@ def look_at_the_window(app: Any, seen: dict, painted: list[bool]) -> None:
 def inside(notes: Path) -> None:
     from cagentic import desktop
 
-    seen: dict = {}
+    seen = Notes(notes)
     painted: list[bool] = []
+    # Every thread and where it stands, should the app stand still. This needs nothing from Python,
+    # whose lock may be what they are waiting for.
+    faulthandler.dump_traceback_later(90, file=notes.with_suffix(".stacks").open("w"))
     boot, paint = desktop.DesktopApp.boot, desktop.apply_windows_chrome
 
     def look(app: Any) -> None:
@@ -202,7 +232,7 @@ def inside(notes: Path) -> None:
             look_at_the_window(app, seen, painted)
         except Exception:
             seen["error"] = traceback.format_exc()
-        notes.write_text(json.dumps(seen, indent=1), encoding="utf-8")
+        seen["looked at everything"] = True
         app._quit_now()
 
     def boot_and_look(app: Any) -> None:
@@ -243,16 +273,18 @@ def seen(tmp_path_factory) -> dict:
         "OLLAMA_HOST": "http://127.0.0.1:9",
         "PYTHONPATH": str(ROOT),
     }
-    notes = folder / "notes.json"
+    notes = folder / "notes.txt"
     process = subprocess.Popen([sys.executable, __file__, str(notes)], env=env, cwd=folder)
-    until(lambda: notes.exists() or process.poll() is not None, 180)
-    found: dict = json.loads(notes.read_text(encoding="utf-8")) if notes.exists() else {}
+    until(lambda: "looked at everything" in read(notes) or process.poll() is not None, 120)
+    found = read(notes)
     try:
         found["exit code"] = process.wait(30)
     except subprocess.TimeoutExpired:
         process.kill()
         found["exit code"] = "it stayed"
     print(json.dumps(found, indent=1))
+    stacks = notes.with_suffix(".stacks")
+    print(stacks.read_text(errors="replace")[-20_000:] if stacks.exists() else "")
     log = settings / "logs" / "desktop.log"
     print(log.read_text(encoding="utf-8", errors="replace")[-6000:] if log.exists() else "no log")
     return found
@@ -261,6 +293,7 @@ def seen(tmp_path_factory) -> dict:
 def test_the_app_opens_its_page_and_ends_when_asked_to(seen):
     assert seen.get("error") is None
     assert seen["the page came"] is True
+    assert seen.get("looked at everything"), "the app stands still: where is in what it printed"
     assert seen["exit code"] == 0
 
 
@@ -287,6 +320,7 @@ def test_a_crashed_page_comes_back(seen):
 
 
 def test_the_title_bar_stays_the_apps_when_something_changes_in_windows(seen):
+    assert seen["the app is dark"] is True
     painted = seen["dark title bar after a change in Windows"]
     assert painted and all(painted)
 

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from cagentic import tools
 from cagentic.engine import QueryEngine
 from cagentic.state import AppState
 from cagentic.tools import (
@@ -65,6 +66,32 @@ def change(ctx: ToolContext, tool: str, before: str, **args) -> tuple[str, str]:
         # spaces at the line ends, blank lines around
         ("    if x:  \n        return 1 ", "    if y:\n        return 1", PY.replace("x", "y")),
         ("\n    return 2\n\n", "\n    return 3\n\n", PY.replace("2", "3")),
+        # too much of it, as when the gap behind read_file's numbers is copied along
+        (
+            "      if x:\n          return 1",
+            "      if x:\n          if y:\n              return 1",
+            PY.replace("        return 1", "        if y:\n            return 1"),
+        ),
+        # two spaces for the file's four, and tabs for spaces
+        (
+            "  if x:\n    return 1",
+            "  if x:\n    y(\n      1)",
+            PY[:19] + "        y(\n            1)\n" + PY[36:],
+        ),
+        (
+            "\tif x:\n\t\treturn 1",
+            "\tif x:\n\t\tif y:\n\t\t\tz()",
+            PY[:19] + "        if y:\n            z()\n" + PY[36:],
+        ),
+        # line breaks as a backslash and an n
+        (
+            r"if x:\n        return 1",
+            r"if y:\n        return \"1\"",
+            PY.replace("x", "y").replace("1", '"1"'),
+        ),
+        # the new text without its indentation, or with it in the first line alone
+        ("        return 1\n", "return 3\n", PY.replace("1", "3")),
+        ("return 1", "y = 1\nreturn y", PY.replace("return 1", "y = 1\n        return y")),
     ],
 )
 def test_an_edit_that_is_clear_is_made(ctx, old, new, expected):
@@ -91,7 +118,7 @@ def test_the_same_edits_work_in_a_batch_and_on_windows_line_endings(ctx):
         ("return", "yield", "matches 2 times (lines 3, 4)"),
         ("return 1", "return 1", "are the same"),
         ("return 7", "return 8", "    3          return 1"),  # shows the closest lines
-        ("  if x:\n    return 1", "  pass", "not found"),  # no single shift makes that fit
+        ("if x:\nreturn 1", "pass", "not found"),  # one indentation would have to be two
     ],
 )
 def test_an_edit_that_is_not_clear_changes_nothing_and_says_why(ctx, old, new, says):
@@ -130,6 +157,81 @@ def test_replace_lines(ctx):
     # Left out, new_content used to count as "", which deletes the lines.
     out, after = change(ctx, "replace_lines", PY, start_line=1, end_line=3)
     assert "missing argument 'new_content'" in out and after == PY
+
+
+def test_a_file_with_tabs_keeps_them(ctx):
+    go = "func f() {\n\tif x {\n\t\treturn\n\t}\n}\n"
+    out, after = change(
+        *(ctx, "edit_file", go),
+        old_string="    if x {\n        return",
+        new_string="    if x {\n        if y {\n            g()\n        }\n        return",
+    )
+    assert out.startswith("OK"), out
+    assert after == go.replace("\t\treturn", "\t\tif y {\n\t\t\tg()\n\t\t}\n\t\treturn")
+
+
+def test_new_lines_get_the_indentation_that_python_needs(ctx):
+    out, after = change(
+        ctx, "replace_lines", PY, start_line=3, end_line=3, new_content="y = 1\nreturn y"
+    )
+    assert after == PY.replace("return 1", "y = 1\n        return y")
+    assert "without its indentation" in out
+    # Already right, or wrong in another way as well: then it is left as it was sent.
+    assert change(ctx, "replace_lines", PY, start_line=1, end_line=1, new_content="def g():")[
+        1
+    ] == PY.replace("f()", "g()")
+    broken = change(ctx, "replace_lines", PY, start_line=3, end_line=3, new_content="return (")[1]
+    assert broken == PY.replace("        return 1", "return (")
+
+
+@pytest.mark.parametrize(
+    "name, content, text",
+    [
+        # line breaks as a backslash and an n, everywhere
+        ("a.py", 'def f():\\n    print(\\"hi\\")\\n', 'def f():\n    print("hi")\n'),
+        ("a.md", "# It's here\\n\\nMore", "# It's here\n\nMore"),
+        # and where they are meant that way
+        ("a.py", 'print("a\\nb\\n")', 'print("a\\nb\\n")'),
+        ("a.json", '{"a": "x\\ny\\n"}', '{"a": "x\\ny\\n"}'),
+        ("a.txt", "C:\\new\\notes", "C:\\new\\notes"),
+        ("a.tex", "\\newcommand{\\nu}{n}\\n", "\\newcommand{\\nu}{n}\\n"),
+        # a whole answer in a code block
+        ("a.py", "```python\nx = 1\n```", "x = 1\n"),
+        ("a.md", "```python\nx = 1\n```", "```python\nx = 1\n```"),
+        # the object where its text was asked for
+        ("a.json", {"ü": [1]}, '{\n  "ü": [\n    1\n  ]\n}\n'),
+    ],
+)
+def test_a_new_file_says_what_was_meant(ctx, name, content, text):
+    out = dispatch("write_file", {"path": name, "content": content}, ctx)
+    assert out.startswith("OK"), out
+    assert (ctx.root / name).read_bytes().decode() == text
+
+
+def test_text_that_is_there_word_for_word_can_be_changed_unread(ctx):
+    """From a search, or read before Cagentic was started again. A guess still isn't enough."""
+    (ctx.root / "f.py").write_text(PY)
+    edit = {"path": "f.py", "old_string": "return 1", "new_string": "return 3"}
+    assert dispatch("edit_file", edit, ctx).startswith("OK")
+    (ctx.root / "g.py").write_text(PY)
+    guess = {"path": "g.py", "old_string": "if x:\n    return 1", "new_string": "pass"}
+    assert "read g.py before editing it" in dispatch("edit_file", guess, ctx)
+    lines = {"path": "g.py", "start_line": 1, "end_line": 1, "new_content": "x"}
+    assert "read g.py before editing it" in dispatch("replace_lines", lines, ctx)
+
+
+def test_a_path_from_the_top_means_the_folder(ctx, monkeypatch):
+    (ctx.root / "src").mkdir()
+    (ctx.root / "src" / "f.py").write_text(PY)
+    assert "return 1" in dispatch("read_file", {"path": "/src/f.py"}, ctx)
+    assert dispatch("list_dir", {"path": "/src"}, ctx).startswith("/src")
+    out = dispatch("write_file", {"path": "/new.md", "content": "x"}, ctx)
+    assert out.startswith("ERROR") and "write new.md, without the slash" in out
+    # Somewhere else on the disk is still somewhere else.
+    assert "outside" in dispatch("read_file", {"path": "/etc/hostname"}, ctx)
+    # What `pwd` answers in Git Bash.
+    monkeypatch.setattr(tools, "_WINDOWS", True)
+    assert tools._resolve("/c/Users/me/a.py", Path("/x")).as_posix().endswith("C:/Users/me/a.py")
 
 
 def test_numbers_that_belong_to_the_text_stay(ctx):
@@ -216,6 +318,28 @@ def test_a_long_file_is_cut_between_lines_and_says_where_to_go_on(ctx):
             {"path": "a", "edits": '[{"old_str": "x", "new_string": "y"}]'},
             {"path": "a", "edits": [{"old_string": "x", "new_string": "y"}]},
         ),
+        # as other programs name them, and models have learned it
+        (
+            "edit_file",
+            {"filePath": "a", "oldString": "x", "newString": "y", "replaceAll": "true"},
+            {"path": "a", "old_string": "x", "new_string": "y", "replace_all": True},
+        ),
+        (
+            "edit_file",
+            {"path": "a", "edits": [{"oldText": "x", "newText": "y"}]},
+            {"path": "a", "edits": [{"old_string": "x", "new_string": "y"}]},
+        ),
+        (
+            "Read",
+            {"file_path": "a", "offset": "40", "limit": 20},
+            {"path": "a", "start_line": 40, "end_line": 59},
+        ),
+        ("read_file", {"path": "a", "lines": "3-9"}, {"path": "a", "start_line": 3, "end_line": 9}),
+        (
+            "Grep",
+            {"pattern": "x", "include": "*.py", "output_mode": "count", "-i": True},
+            {"pattern": "x", "glob": "*.py", "mode": "count", "case_insensitive": True},
+        ),
         ("git_diff", {"path": "a.py", "staged": "true"}, {"paths": ["a.py"], "staged": True}),
         ("git_commit", {"message": 5, "paths": "a.py"}, {"message": "5", "paths": ["a.py"]}),
         (
@@ -251,6 +375,13 @@ def test_a_long_file_is_cut_between_lines_and_says_where_to_go_on(ctx):
 )
 def test_arguments_that_are_nearly_right(tool, sent, meant):
     assert tidy_arguments(tool, sent) == meant
+
+
+def test_a_windows_path_whose_backslashes_were_not_written_twice(monkeypatch):
+    r"""The \n of C:\notes came as a line break, and there is no file "C:", line break, "otes"."""
+    monkeypatch.setattr("cagentic.tools._WINDOWS", True)
+    sent = {"path": r"C:\Users\Ada" + "\notes" + "\temp.txt\n"}
+    assert tidy_arguments("read_file", sent) == {"path": r"C:\Users\Ada\notes\temp.txt"}
 
 
 @pytest.fixture()
@@ -346,3 +477,26 @@ def test_the_model_reads_every_description_to_the_end():
         if schema["function"]["name"] in mine and schema["function"]["description"].endswith("…")
     ]
     assert not cut
+
+
+def test_a_pattern_as_the_place_to_search(ctx):
+    for name in ("src/a.py", "src/deep/b.py", "src/c.js", "d.py"):
+        (ctx.root / name).parent.mkdir(parents=True, exist_ok=True)
+        (ctx.root / name).write_text("needle\n")
+
+    def found(path: str) -> list[str]:
+        args = {"pattern": "needle", "path": path, "mode": "files_with_matches"}
+        return sorted(dispatch("grep", args, ctx).splitlines())
+
+    assert found("src/**/*.py") == ["src/a.py", "src/deep/b.py"]
+    assert found("src/*.py") == ["src/a.py"]
+    assert found(f"{ctx.root}/src/*.js") == ["src/c.js"]
+    assert found("*.py") == ["d.py", "src/a.py", "src/deep/b.py"]
+    assert "outside" in dispatch("grep", {"pattern": "x", "path": "../*.py"}, ctx)
+
+
+def test_a_tool_by_the_name_another_program_gives_it(ctx):
+    (ctx.root / "a.py").write_text(PY)
+    assert "return 1" in dispatch("Grep", {"pattern": "return"}, ctx)
+    # "Did you mean write_file?" emptied the file that was to be deleted.
+    assert "run_bash" in dispatch("delete_file", {"path": "a.py"}, ctx)

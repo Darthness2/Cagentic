@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import itertools
 import re
+import sys
 import threading
 import time
 from collections.abc import Iterable, Iterator
@@ -138,6 +139,33 @@ def test_graphics_inside_the_processor_are_not_a_card(name, gigabytes, expected)
     assert hardware.adapters([(name, gigabytes * GB)]) == expected
 
 
+def test_a_card_is_found_behind_a_gap_in_windows_numbers(monkeypatch) -> None:
+    # A new card gets the next free number, and the old one's goes with its driver: "0001" alone.
+    keys = {
+        "0001": {"DriverDesc": "AMD Radeon RX 9070 XT", "HardwareInformation.qwMemorySize": 16 * GB}
+    }
+
+    class Key(dict):
+        __enter__ = lambda self: self  # noqa: E731
+        __exit__ = lambda self, *_: None  # noqa: E731
+
+    def opened(root, name):
+        if root == "HKLM":
+            return Key()
+        if name not in keys:
+            raise FileNotFoundError(2, "The system cannot find the file specified")
+        return Key(keys[name])
+
+    def value(key, name):
+        if name not in key:
+            raise FileNotFoundError(2, "The system cannot find the file specified")
+        return key[name], 11
+
+    winreg = SimpleNamespace(HKEY_LOCAL_MACHINE="HKLM", OpenKey=opened, QueryValueEx=value)
+    monkeypatch.setitem(sys.modules, "winreg", winreg)
+    assert hardware._windows_adapters() == [("AMD Radeon RX 9070 XT", 16 * GB)]
+
+
 def test_detection_never_raises(monkeypatch) -> None:
     def boom(*args, **kwargs):
         raise OSError("no such thing")
@@ -212,7 +240,8 @@ QWEN35 = {"name": "qwen3.5:9b", "architecture": "qwen35"}
 LLAMA = {"name": "bartowski/Llama-3.3-70B-Instruct-GGUF", "architecture": "llama"}
 GPT_OSS = {"name": "gpt-oss:20b", "architecture": "gptoss"}
 DEEPSEEK = {"name": "unsloth/DeepSeek-V4.1-Flash-GGUF", "architecture": "deepseek41"}
-KINDS = (QWEN4, GEMMA_31B, QWEN3, QWEN35, LLAMA, GPT_OSS, DEEPSEEK, {})
+LING = {"name": "inclusionAI/Ling-mini-2.0-GGUF", "architecture": "bailingmoe2"}
+KINDS = (QWEN4, GEMMA_31B, QWEN3, QWEN35, LLAMA, GPT_OSS, DEEPSEEK, LING, {})
 
 
 def _gb(size: float) -> int:
@@ -235,6 +264,8 @@ def _gb(size: float) -> int:
         ("owner", LLAMA, 42.5, "slow"),
         ("owner", LLAMA, 75, "no"),
         ("owner", GPT_OSS, 13.8, "good"),
+        # The number behind "moe" says which of them it is, and only the kind tells here.
+        ("owner", LING, 17.3, "good"),
         ("gaming", QWEN35, 6.6, "good"),
         ("gaming", QWEN3, 9.3, "slow"),
         ("gaming", GPT_OSS, 13.8, "good"),
@@ -394,6 +425,13 @@ def test_the_sentence_on_the_first_tab_is_true_by_the_same_rule() -> None:
     assert _gb(8) < hardware.describe(OWNER)["comfortable"] < _gb(11)
     assert _gb(45) < hardware.describe(OWNER)["comfortable_mixture"] < _gb(60)
     assert "about 9" in hardware.describe(OWNER)["summary"]
+    # "some kinds up to 55 GB" stood above five cards that were all of that kind, and left it to the
+    # reader to find out which one it is.
+    assert hardware.describe(OWNER)["summary"].endswith(", mixture-of-experts models up to 55 GB")
+    # Without a graphics card it is another kind that may be larger, and that one has no name.
+    small = hardware.describe(Hardware(ram=8 * GB))
+    assert small["comfortable_lean"] > small["comfortable_mixture"]
+    assert small["summary"].endswith(" run well here, some up to 2.9 GB")
     assert hardware.describe(UNKNOWN)["summary"] == "This computer's memory couldn't be read"
 
 
@@ -504,6 +542,20 @@ def test_a_model_for_code_is_offered_where_there_is_a_good_one() -> None:
 )
 def test_one_model_is_known_under_all_its_names(name: str, model: tuple[str, str]) -> None:
     assert model_hub.identity(name) == model
+
+
+def test_the_rows_of_every_list_say_which_model_they_are() -> None:
+    # The first thing Hugging Face offered Mete for "qwen" was the model he has from Ollama.
+    which = model_hub.which_model
+    everywhere = ["qwen4:35b-a3b", "hf.co/unsloth/Qwen4-35B-A3B-GGUF", "qwen4:35b-a3b-q8_0"]
+    assert {which(name) for name in everywhere} == {"qwen4 35b"}
+    (family,) = (m for m in model_hub.search_library("qwen4") if m["name"] == "qwen4")
+    assert set(family["identities"].values()) == {"qwen4 35b"}
+    # Its size tells which one "latest" is, where the library knows the family.
+    assert which("gemma4:latest", 8_000_000_000) == which("gemma4:12b")
+    assert which("somebodys-own:latest", 8_000_000_000) == "somebodysown"
+    # What was changed, and what runs on Ollama's servers, are others.
+    assert which("hf.co/x/Qwen4-35B-A3B-abliterated-GGUF") != "qwen4 35b" != which("qwen4:cloud")
 
 
 @pytest.mark.parametrize(
@@ -1005,11 +1057,65 @@ def test_a_row_says_that_nothing_in_it_fits_before_it_is_opened(gw, monkeypatch)
     lists = {"a/Flash-GGUF": [105, 140], "a/Lite-GGUF": [9, 140], "a/Lite-7B-GGUF": [4]}
     _without_sizes(monkeypatch, lists, asked)
     first = gw.hub_search("", "trending")
-    assert first["asking"] and {row["fit"] for row in first["results"]} == {"unknown"}
+    fits = {row["id"]: row["fit"] for row in first["results"]}
+    assert first["asking"] and fits["a/Flash-GGUF"] == fits["a/Lite-GGUF"] == "unknown"
+    assert fits["a/Lite-7B-GGUF"] == "good"  # its name tells
     said = _fits(gw)
     assert list(said) == ["a/Flash-GGUF"] and "at least 111 GB" in said["a/Flash-GGUF"]
     # Each once, and only those that a search can't tell about.
     assert _fits(gw) == said and sorted(asked) == ["a/Flash-GGUF", "a/Lite-GGUF"]
+
+
+def test_a_row_near_the_limit_is_looked_into_as_well(gw, monkeypatch) -> None:
+    """Muse Glimmer 1.5 30B looked like any other on a computer with 16 GB, and every file in it was
+    "Too big" once it was opened. By its name a decent copy takes 10 GB, which would just have
+    fitted, so nobody looked: the smallest there is has 14.6. And the "1M" in one's name, tokens
+    that it reads at once, was taken for a million parameters."""
+    asked: list[str] = []
+    lists = {"a/Muse-22B-GGUF": [15, 22], "a/Muse-Mini-22B-GGUF": [11, 22], "a/Muse-8B-GGUF": [5]}
+    lists |= {"a/Muse-Long-22B-1M-GGUF": [15, 22]}
+    _without_sizes(monkeypatch, lists, asked)
+    small = hardware.Hardware(ram=16 * GB)
+    monkeypatch.setattr(hardware, "detect", lambda refresh=False: small)
+    assert sorted(_fits(gw)) == ["a/Muse-22B-GGUF", "a/Muse-Long-22B-1M-GGUF"]
+    assert sorted(asked) == [*sorted(_fits(gw)), "a/Muse-Mini-22B-GGUF"]
+
+
+def test_a_row_says_that_there_is_nothing_to_download_in_it(gw, monkeypatch) -> None:
+    """It opened to an empty list, though the look into it had found that before the click."""
+    _without_sizes(monkeypatch, {"a/Flash-GGUF": [9], "a/Lite-GGUF": [9]}, [])
+    answer = model_hub._hf_get
+    monkeypatch.setattr(
+        model_hub,
+        "_hf_get",
+        lambda path, params=None: [] if "Flash" in path else answer(path, params),
+    )
+    assert _fits(gw) == {}
+    rows = {row["id"]: row for row in gw.hub_search("", "trending")["results"]}
+    assert (rows["a/Flash-GGUF"]["fit"], rows["a/Lite-GGUF"]["fit"]) == ("none", "good")
+    assert "Nothing here can be downloaded" in rows["a/Flash-GGUF"]["fit_note"]
+
+
+def test_a_repository_of_adapters_offers_none_to_chat_with(gw, monkeypatch) -> None:
+    """Four files of 0.04 GB, called after a purpose and not after a model, were offered as "Runs
+    well". Hugging Face says of one it read that it takes no context, which a whole model does."""
+    _without_sizes(monkeypatch, {"a/Guardian-GGUF": [4]}, [])
+    rows = model_hub._hf_get("/models")
+    said = {**rows[0], "gguf": {"architecture": "qwen3", "eos_token": "<e>"}}
+    size = {"now": 44_000_000}
+    tree = [{"type": "file", "path": "guardian-r8-f16.gguf"}]
+    monkeypatch.setattr(
+        model_hub,
+        "_hf_get",
+        lambda path, params=None: (
+            [{**tree[0], "size": size["now"]}] if path.endswith("main") else said
+        ),
+    )
+    monkeypatch.setattr(model_hub, "_file_head", lambda repo, path: b"")
+    assert model_hub.repository("a/Guardian-GGUF")["cannot_chat"].startswith("These files are only")
+    model_hub.clear_cache()
+    size["now"] = 700_000_000  # a model that somebody packed without that
+    assert model_hub.repository("a/Guardian-GGUF")["cannot_chat"] == ""
 
 
 def test_looking_into_the_rows_of_a_search_stays_polite(gw, monkeypatch) -> None:

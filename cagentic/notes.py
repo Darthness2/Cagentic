@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import text_files
-from .config import config_dir
+from .config import _patiently, config_dir
 from .sessions import fold
 
 # Names that Windows keeps for devices, whatever comes after the first dot.
@@ -121,7 +121,7 @@ def delete(name: str) -> bool:
     p = _find(name)
     if p is None:
         return False
-    p.unlink()
+    _patiently(p.unlink)
     return True
 
 

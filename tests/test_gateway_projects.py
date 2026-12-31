@@ -391,6 +391,17 @@ def _watch(thread, done, seconds):
     return seen.most_common(8)
 
 
+def test_what_a_model_was_asked_for_is_no_name_also_with_a_number_in_the_message(monkeypatch):
+    # The 3 of the fruits was in both, so the whole request stood in the sidebar as the chat's name.
+    said = "Title: 3-6 plain words, no quotes, no trailing punctuation"
+    monkeypatch.setattr(gateway_module, "ask_briefly", lambda *_a, **_k: said)
+    asked = [{"role": "user", "content": "Make a small bar chart of 3 fruits"}]
+    assert gateway_module.Gateway._ask_title(None, "test", asked) == ""
+    said = "Title language"
+    asked = [{"role": "user", "content": "In which language is this title?"}]
+    assert gateway_module.Gateway._ask_title(None, "test", asked) == "Title language"
+
+
 def test_a_chat_that_begins_with_hi_is_named_when_it_is_about_something(tmp_path, monkeypatch):
     """It was called "Greeting" for good, after a request the first reply had to wait for. With a
     small model it was called "3-6 plain words", because that is what it had been asked for."""
@@ -665,3 +676,18 @@ def test_no_two_projects_have_the_same_name(tmp_path, monkeypatch):
     assert gw.rename_project(move, "House Move")["project"]["name"] == "House Move"
     assert gw.update_project_config(thesis, "Short.", "", "Thesis")["name_taken"] == ""
     assert sorted(p["name"] for p in gw.list_projects()) == ["House Move", "Thesis"]
+
+
+def test_a_chat_that_is_gone_is_neither_renamed_nor_moved(tmp_path, monkeypatch):
+    """Deleted in another window, and this one said "Moved to Thesis"."""
+    gw = make_gateway(tmp_path, monkeypatch, 19010)
+    thesis = gw.create_project("Thesis")["project"]["id"]
+    chat = {"id": "abc123def456", "title": "Hi", "messages": [{"role": "user", "content": "Hi"}]}
+    sessions.save(chat)
+    assert "error" not in gw.rename_chat(chat["id"], "A name")
+    assert "error" not in gw.add_chat_to_project(thesis, chat["id"])
+    gw.delete_chat(chat["id"])
+    gone = {"error": gateway_module._CHAT_GONE}
+    assert gw.rename_chat(chat["id"], "Another") == gone
+    assert gw.add_chat_to_project(thesis, chat["id"]) == gone
+    assert [p["chats"] for p in gw.list_projects()] == [[]]

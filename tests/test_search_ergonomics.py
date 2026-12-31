@@ -15,13 +15,17 @@ has already happened once here.
 
 from __future__ import annotations
 
+import os
 import shutil
+import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import cagentic.tools as tools
+from cagentic import search, text_files
 from cagentic.state import AppState
 from cagentic.tools import ToolContext, t_glob, t_grep
 
@@ -204,3 +208,45 @@ def test_a_pipe_among_the_files_is_not_waited_for(ctx, tree, either_backend):
     os.mkfifo(tree / "pipe")
     assert t_grep({"pattern": "appears"}, ctx).startswith("notes.txt:1:")
     assert t_grep({"pattern": "x", "path": "pipe"}, ctx).startswith("ERROR")
+
+
+def test_a_search_does_not_download_what_is_only_in_onedrive(ctx, tree, monkeypatch):
+    """Looking for one word fetched every file of somebody's OneDrive, and took as long."""
+    for n in range(7):
+        (tree / f"online{n}.txt").write_text("the needle\n")
+    (tree / "here.txt").write_text("a needle\n")
+    read = Path.read_bytes
+    monkeypatch.setattr(
+        Path,
+        "read_bytes",
+        lambda self: pytest.fail("read") if "online" in self.name else read(self),
+    )
+    online = {os.stat(p).st_ino for p in tree.glob("online*")}
+    monkeypatch.setattr(text_files, "elsewhere", lambda info: info.st_ino in online)
+    monkeypatch.setenv("OneDrive", str(tree.parent))  # or ripgrep, which reads them, is asked
+    out = t_grep({"pattern": "needle"}, ctx)
+    assert "here.txt:1: a needle" in out and "the needle" not in out
+    assert "only online (OneDrive, iCloud): online0.txt, " in out and "and 2 more" in out
+    # One that is named is wanted.
+    monkeypatch.setattr(Path, "read_bytes", read)
+    assert "the needle" in t_grep({"pattern": "needle", "path": "online3.txt"}, ctx)
+
+
+def test_a_file_that_is_only_online_is_known_by_what_the_system_says(tree):
+    plain = tree / "plain.txt"
+    plain.write_text("here")
+    assert not text_files.elsewhere(os.stat(plain))
+    assert not text_files.elsewhere(SimpleNamespace(st_file_attributes=0x20))
+    assert text_files.elsewhere(SimpleNamespace(st_file_attributes=5248544))  # OneDrive's
+    assert text_files.elsewhere(SimpleNamespace(st_flags=0x40000000))  # iCloud's
+    if sys.platform == "win32":
+        import ctypes
+
+        assert ctypes.windll.kernel32.SetFileAttributesW(str(plain), 0x1000)
+        assert text_files.elsewhere(os.stat(plain))
+
+
+def test_ripgrep_is_not_asked_where_onedrive_is(tmp_path, monkeypatch):
+    monkeypatch.setenv("OneDrive", str(tmp_path / "OneDrive"))
+    assert search._in_onedrive(tmp_path) and search._in_onedrive(tmp_path / "OneDrive" / "Taxes")
+    assert not search._in_onedrive(tmp_path / "Code")

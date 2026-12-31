@@ -4,7 +4,9 @@ gateway's Collama-compat surface."""
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
 
+from cagentic import coding_tools, config
 from cagentic.coding_tools import (
     t_brief,
     t_check_syntax,
@@ -33,6 +36,7 @@ from cagentic.tools import (
     ToolContext,
     _all_tools,
     all_tool_schemas,
+    call_problem,
     dispatch,
     mark_file_seen,
     t_config_get,
@@ -126,6 +130,31 @@ def test_config_get_model_reports_the_active_runtime_model(tmp_path):
     assert t_config_get({"key": "model"}, tool_ctx) == "model = openai:active-session-model"
 
 
+def test_only_a_setting_that_counts_at_once_is_said_to_be_changed(tmp_path):
+    """ "OK: theme = dark (saved)": the model said that dark mode is on. Nothing reads that key."""
+    state = AppState(workspace=tmp_path, home=tmp_path)
+    engine = SimpleNamespace(config={}, model="m", state=state)
+    ctx = ToolContext(root=tmp_path, state=state, engine=engine)
+    for key, place in (
+        ("theme", "Settings > Appearance"),
+        ("model", "the model menu"),
+        ("yolo", "Settings > Tools"),
+        ("ollama.num_ctx", "Settings > Tuning"),
+        ("something", "Settings"),
+    ):
+        args = {"key": key, "value": "x"}
+        said = dispatch("config_set", args, ctx)
+        assert said.startswith("ERROR: nothing was changed") and place in said, said
+        assert call_problem("config_set", args, ctx) == said, "nobody is asked for it either"
+    assert engine.config == {}
+
+    mine = {"key": "user_name", "value": " Ada "}
+    assert not call_problem("config_set", mine, ctx)
+    assert dispatch("config_set", mine, ctx) == "OK: the user is called Ada from now on"
+    assert state.user_name == "Ada" and config.load()["user_name"] == "Ada"
+    assert dispatch("config_set", {"key": "user_name", "value": "A\nB"}, ctx).startswith("ERROR")
+
+
 def test_collama_coding_groups_are_default_enabled():
     assert {"coding", "workspace", "subagent"} <= DEFAULT_GROUPS
     default_names = {s["function"]["name"] for s in all_tool_schemas()}
@@ -162,6 +191,71 @@ def test_check_syntax_fails_broken_python(ctx, tmp_path):
 def test_check_syntax_inline_json(ctx):
     assert t_check_syntax({"content": '{"a": 1}', "language": "json"}, ctx).startswith("PASS")
     assert t_check_syntax({"content": "{oops}", "language": "json"}, ctx).startswith("FAIL")
+
+
+def test_check_syntax_gives_a_program_the_source_as_it_is(tmp_path):
+    """Windows gave every line an end of its own, and a file for tsc was in its old code page."""
+    show = "import sys; sys.stdout.write(ascii(sys.stdin.buffer.read())); sys.exit(3)"
+    assert coding_tools._asked(sys.executable, ["-c", show], "x = 1\ny\n") == (3, "b'x = 1\\ny\\n'")
+    read = "import sys; sys.stdout.write(ascii(open('ş.ts', 'rb').read())); sys.exit(3)"
+    code, words = coding_tools._asked(sys.executable, ["-c", read], "ş\n", "ş.ts")
+    assert (code, words) == (3, "b'\\xc5\\x9f\\n'")
+    assert coding_tools._asked(None, [], "")[0] == -1
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js")
+def test_a_module_is_no_broken_script(ctx, tmp_path):
+    """Every file with an `import` in it came back as FAIL."""
+    good = {
+        "module.js": 'import a from "./x.js";\nexport const b = await a();\n',
+        "script.js": 'const a = require("a");\nif (a) return;\n',
+    }
+    bad = {"module.js": 'import a from "./x.js";\nconst b = ;\n', "script.js": "let b;\nlet b;\n"}
+    for name, text in good.items():
+        (tmp_path / name).write_text(text)
+    assert "all passed" in t_check_syntax({"paths": list(good)}, ctx)
+    for name, text in bad.items():
+        (tmp_path / name).write_text(text)
+        said = t_check_syntax({"path": name}, ctx)
+        assert "FAIL" in said and f"{name}:2" in said and "SyntaxError" in said, said
+        assert "node:internal" not in said and "outside a module" not in said
+
+
+def test_typescript_is_asked_only_about_how_it_is_written(ctx, tmp_path, monkeypatch):
+    """The file was looked at alone, so everything it imports was missing: FAIL, in every project."""
+    tools = tmp_path / "npm of Jörg & Co"
+    tools.mkdir()
+    wrong = "source.ts(1,17): error TS2307: Cannot find module './b'."
+    if os.name == "nt":
+        script = tools / "tsc.cmd"
+        script.write_text(f"@echo {wrong}\n@type source.ts\n@exit /b 2\n")
+    else:
+        script = tools / "tsc"
+        script.write_text(f'#!/bin/sh\necho "{wrong}"\ncat source.ts\nexit 2\n')
+        script.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
+    (tmp_path / "a.ts").write_text('import {b} from "./b";\n')
+    assert "PASS  a.ts" in t_check_syntax({"path": "a.ts"}, ctx)
+    (tmp_path / "a.ts").write_text("source.ts(3,5): error TS1005: ';' expected.\n")
+    said = t_check_syntax({"path": "a.ts"}, ctx)
+    assert "FAIL" in said and "a.ts:3: TS1005: ';' expected." in said and "TS2307" not in said
+    # It is started by node, and that isn't on the path of every program. This was "ok".
+    script.write_text("@node_is_not_here\n" if os.name == "nt" else "#!/bin/sh\nnode_is_not_here\n")
+    said = t_check_syntax({"path": "a.ts"}, ctx)
+    assert said.startswith("syntax check: nothing was checked\nSKIP  a.ts"), said
+    assert "skipped (TypeScript's tsc didn't answer)" in said, said
+    (tmp_path / "b.json").write_text("{}")
+    said = t_check_syntax({"paths": ["a.ts", "b.json"]}, ctx)
+    assert said.startswith("syntax check: 1 passed, 1 not checked\n"), said
+    said = t_check_syntax({"content": "let a = 1", "language": "typescript"}, ctx)
+    assert said.startswith("SKIP  <inline:typescript>"), said
+
+
+def test_braces_in_quotation_marks_and_comments_close_nothing(ctx):
+    css = 'a::before { content: "}"; } /* } */\n'
+    assert t_check_syntax({"content": css, "language": "css"}, ctx).startswith("PASS")
+    said = t_check_syntax({"content": css + "b { }\n}\n", "language": "css"}, ctx)
+    assert said.startswith("FAIL") and "line 3" in said
 
 
 # -------------------------------------------------------------- multi_edit --
@@ -324,6 +418,8 @@ def test_task_graph_crud_via_tools(ctx):
 def test_brief_set_get_delete(ctx):
     assert t_brief({"name": "s", "content": "hello"}, ctx).startswith("OK")
     assert t_brief({"op": "get", "name": "s"}, ctx) == "hello"
+    assert "unknown op" in t_brief({"op": "read", "name": "s"}, ctx)
+    assert t_brief({"name": "s"}, ctx) == "hello", "asking for it emptied it"
     assert t_brief({"op": "delete", "name": "s"}, ctx).startswith("OK")
     assert "(no brief" in t_brief({"op": "get", "name": "s"}, ctx)
 

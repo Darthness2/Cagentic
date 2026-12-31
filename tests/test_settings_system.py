@@ -129,6 +129,33 @@ def test_one_field_can_change_without_touching_the_others(gw) -> None:
         assert after[key] == before[key]
 
 
+def test_what_a_terminal_sets_counts_in_the_app_too(gw) -> None:
+    # The app reads the file when it starts, and it stays in the tray for weeks. "Learning from
+    # chats is off", said a terminal, and the app went on learning.
+    gw.config = _config.load()
+    assert gw.get_settings()["memory_learn"]
+    terminal = _config.load()
+    _config.set_value(terminal, "user_name", "Nora")
+    _config.set_value(terminal, "tool_groups", ["files", "web"])
+    _config.set_value(terminal, "memory.learn", False)
+    _config.set_value(terminal, "mcpServers", {"notes": {"command": "notes"}})
+    _config.save(terminal)
+
+    seen = gw.get_settings()
+
+    assert seen["user_name"] == "Nora" and not seen["memory_learn"]
+    assert {g["name"] for g in seen["tool_groups"] if g["enabled"]} == {"files", "web"}
+    assert gw.agent.state.user_name == "Nora"
+    # Whoever looks at the servers in the file next must not find it "looked at already".
+    _config.reread(gw.config, "mcp", "mcpServers")
+    assert "notes" in gw.config["mcpServers"]
+    # What is changed here goes on top, and takes nothing back.
+    gw.update_settings({"user_name": "Mia"})
+    saved = _config.load()
+    assert saved["user_name"] == "Mia" and saved["tool_groups"] == ["files", "web"]
+    assert saved["memory"]["learn"] is False
+
+
 def test_the_model_in_the_settings_is_switched_like_in_the_menu(gw, monkeypatch) -> None:
     # Settings had a way of its own, without what the menu's does: from Magnitude to Ollama the
     # model left behind stayed in memory, and the next one was sized to what was over.

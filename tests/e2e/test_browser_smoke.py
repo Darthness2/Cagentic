@@ -218,7 +218,7 @@ def test_stop_closes_an_open_approval_card(page):
     pg.click("#stopBtn")
     # The card goes; its tool row says the call never ran.
     pg.wait_for_selector(".perm-box", state="detached", timeout=5000)
-    assert pg.query_selector(".tool-row.pending") is None
+    pg.wait_for_selector(".tool-row.pending", state="detached", timeout=5000)
     assert errors == []
 
 
@@ -610,13 +610,16 @@ def test_a_failed_download_explains_itself_and_a_pasted_command_is_understood(ap
 
 
 def test_the_page_says_what_a_message_waits_for(app, page, monkeypatch) -> None:
-    """A 36 GB model takes minutes to load, and the page called that "Thinking 185s"."""
+    """A 36 GB model takes minutes to load, and the page called that "Thinking 185s". What it waits
+    for before that isn't loading, and is no part of how long the model takes the next time."""
     gw, _ = app
     pg, errors = page
-    steps = {name: threading.Event() for name in ("engine", "loading", "loaded")}
+    steps = {name: threading.Event() for name in ("program", "engine", "loading", "loaded")}
     model = {"model": "qwen3:8b", "name": "qwen3:8b", "size": 5_200_000_000}
 
     def bring_in(_engine, emit, _call) -> int:
+        emit("model", {"state": "loading", "waits_for": "program", **model, "size": 0})
+        steps["program"].wait(10)
         emit("model", {"state": "loading", "waits_for": "engine", **model, "size": 0})
         steps["engine"].wait(10)
         emit("model", {"state": "loading", "waits_for": "", **model})
@@ -628,11 +631,17 @@ def test_the_page_says_what_a_message_waits_for(app, page, monkeypatch) -> None:
     monkeypatch.setattr(gw, "_bring_in_model", bring_in)
     send(pg, "hi there")
     label = pg.locator(".thinking-label")
-    sync_api.expect(label).to_have_text("Starting Ollama")
+    sync_api.expect(label).to_have_text("Waiting for another program’s answer to finish")
+    pg.wait_for_timeout(2300)  # a load of less than two seconds isn't noted
+    steps["program"].set()
+    sync_api.expect(label).to_have_text("Loading Qwen3 8B into memory")  # Ollama starts, or is off
     steps["engine"].set()
     sync_api.expect(label).to_have_text("Loading Qwen3 8B into memory (5.2 GB)")
     steps["loading"].set()
     sync_api.expect(label).not_to_contain_text("Loading")
+    assert (
+        pg.evaluate("loadTimes()") == {}
+    )  # "1s of about 2m 6s" was said of every load from then on
     steps["loaded"].set()
     pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')", timeout=10000)
     assert errors == []
@@ -718,7 +727,7 @@ def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) ->
     button.click()
     sync_api.expect(button).to_have_text("Cancel")
     sync_api.expect(button).to_have_text("Unload")
-    sync_api.expect(pg.locator("#mmList .mem-detail").first).to_contain_text("Loaded · 6 GB")
+    sync_api.expect(pg.locator("#mmList .mem-detail").first).to_contain_text("Loaded, using 6 GB")
     # Pressing Load is not choosing the model: the menu stays open.
     sync_api.expect(pg.locator("#modelMenu")).to_be_visible()
     # One model in memory has its own Unload; "Unload all" is for two or more.
@@ -786,7 +795,7 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     listed.locator("[data-dots]").click()
     pg.click("#ctxMenu >> text=Load into memory")
     sync_api.expect(listed.locator("[data-mem]")).to_have_text("Unload")
-    sync_api.expect(listed).to_contain_text("Loaded · 6 GB")
+    sync_api.expect(listed).to_contain_text("Loaded, using 6 GB")
     listed.locator("[data-mem]").click()
     sync_api.expect(listed.locator("[data-mem]")).to_be_hidden()
     listed.locator("[data-dots]").click()

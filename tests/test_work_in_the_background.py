@@ -36,7 +36,7 @@ from cagentic.ollama_client import OllamaClient, OllamaError
 from cagentic.prompt import above_the_prompt
 from cagentic.state import AppState
 from cagentic.steps import reported
-from cagentic.tools import ToolContext, dispatch
+from cagentic.tools import ToolContext, dispatch, windows_posix_shell
 
 
 @pytest.fixture(autouse=True)
@@ -66,6 +66,12 @@ def gw(ollama, tmp_path, monkeypatch) -> Iterator[Gateway]:
     yield gw
     background.end_quietly(lambda _job: True)
     gw.proactive_monitor.enabled = False  # what just ended would ring in the next test's folder
+
+
+# The stand-in for a server is a loop in sh.
+SH = pytest.mark.skipif(
+    sys.platform == "win32" and not windows_posix_shell(), reason="needs Git Bash"
+)
 
 
 def run_a_command(gw: Gateway, ollama: FakeOllama, folder: Path) -> Path:
@@ -110,6 +116,8 @@ class ChatAndHelper:
     def chat(self, model, messages, **_k):
         first = next(m for m in messages if m["role"] == "user")
         if first["content"].startswith("JOB"):
+            # Never before the chat's second request, which would already have the answer in it.
+            _until(lambda: len(self.asked) > 1)
             if isinstance(self.helper, Exception):
                 raise self.helper
             return {"content": self.helper}
@@ -204,9 +212,8 @@ def test_the_terminal_says_what_was_started_in_words_for_a_person(tmp_path, caps
     for event in events:
         render_event(event, screen)
     [started] = [row for row in capsys.readouterr().out.splitlines() if "Started a helper" in row]
-    assert (
-        started.split() == "✓ Started a helper Check the notes It goes on in the background".split()
-    )
+    # True then and for as long as the line is there: "It goes on" was not.
+    assert started.split() == "✓ Started a helper Check the notes In the background".split()
 
 
 def test_what_the_model_has_read_itself_is_not_told_again(tmp_path) -> None:
@@ -352,7 +359,7 @@ def test_the_list_of_chats_has_no_gap_between_a_helper_and_its_news(
     assert list(dict.fromkeys(seen)) == ["helping", "new"]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in for a server is a sh loop")
+@SH
 @pytest.mark.parametrize("bell", [True, False])
 def test_the_page_of_another_chat_hears_that_a_command_has_ended(
     gw, ollama, tmp_path, monkeypatch, bell
@@ -396,7 +403,7 @@ def test_a_chat_that_was_deleted_stays_deleted(gw, ollama) -> None:
 # ------------------------------------------------------- when its chat is there no more --
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in for a server is a sh loop")
+@SH
 @pytest.mark.parametrize("how", ["delete_chat", "delete_all_chats", "erase_all_data"])
 def test_what_runs_ends_with_its_chat(gw, ollama, tmp_path, how) -> None:
     # A server kept its port and a helper the model, with nothing on the page to stop either.
@@ -480,7 +487,7 @@ def test_what_a_helper_found_goes_to_the_version_that_sent_it(gw, ollama, monkey
 
 
 def test_a_version_that_was_replaced_says_what_came_of_its_helpers(gw, ollama) -> None:
-    # "It goes on in the background" was the last that was heard of them there.
+    # That they had been started was the last that was heard of them there.
     ollama.can_work.clear()
     names = ("First", "Second")
     ollama.tool_calls = [

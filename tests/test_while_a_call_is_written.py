@@ -16,7 +16,7 @@ from contextlib import redirect_stdout
 import pytest
 from cloud_services import CloudServices, call, say
 
-from cagentic import agent, engine, gateway, reasoning, tool_labels, written_calls
+from cagentic import agent, calls_in_words, engine, gateway, reasoning, tool_labels
 from cagentic.engine import Message, QueryEngine
 from cagentic.magnitude_client import MagnitudeClient
 from cagentic.ollama_client import OllamaClient
@@ -31,8 +31,8 @@ def home_config(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
 
 
-def follow(name: str, text: str, size: int) -> written_calls.Underway:
-    call = written_calls.Underway()
+def follow(name: str, text: str, size: int) -> calls_in_words.Underway:
+    call = calls_in_words.Underway()
     for at in range(0, len(text), size):
         call.add(1, name, text[at : at + size])
     return call
@@ -61,7 +61,7 @@ def test_the_lines_of_a_file_are_counted_and_not_its_backslashes() -> None:
 
 def test_a_name_is_read_to_its_end() -> None:
     """`skill` is a tool and `skill_save` is another."""
-    call = written_calls.Underway()
+    call = calls_in_words.Underway()
     assert not call.add(1, "", '{"name": "skill')
     assert call.name == ""
     assert call.add(1, "", '_save"') and call.name == "skill_save"

@@ -206,6 +206,16 @@ WRITTEN = {
     "Here:```py\nx=1```\nb": '<p>Here:</p><div class="codeblock" data-raw="x=1">',
     "```py\nx=1\n": 'data-raw="x=1"',
     "\\[ \\frac{a+b}{2} \\times x^{2} \\]": '<div class="tex">(a+b)/2 × x<sup>2</sup></div>',
+    r"\(\bar{x} = \frac{1}{n}\sum_{i=1}^{n} x_i\)": (
+        "x̄ = 1/n ∑<sub>i=1</sub><sup>n</sup> x<sub>i</sub>"
+    ),
+    r"\(P(A \mid B) = \frac{P(A \cap B)}{P(B)}\)": "P(A | B) = P(A ∩ B)/P(B)<",
+    r"\(\binom{n}{k} = \frac{n!}{k!(n-k)!}\)": ">C(n, k) = n!/(k!(n-k)!)<",
+    r"\(\mathbf{x}\cdot\mathbf{y} = 2\times\frac{a^2}{b}\)": ">x·y = 2×a<sup>2</sup>/b<",
+    r"\(\|v\| \\ 5\%\ \&\ |x|\)": ">‖v‖ <br> 5% &amp; |x|<",
+    r"\(a \equiv b \pmod{7}, 1, \dots, \sqrt{x^2} \lt 90\degree\)": (
+        ">a ≡ b (mod 7), 1, …, √(x<sup>2</sup>) &lt; 90°<"
+    ),
     "It is $5 or $10, and $x_1$.": 'It is $5 or $10, and <span class="tex">x<sub>1</sub></span>.',
     # Where Markdown writes down what a number stands for, a person reads a source.
     'So [1].\n\n[1]: https://a.b/lion "How a lion [roars]"\n[2]: https://www.a.b/x/': (

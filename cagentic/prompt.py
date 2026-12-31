@@ -190,25 +190,32 @@ def _toolbar_text(context: dict[str, object], columns: int) -> str:
     if len(branch) > 20:
         branch = branch[:19] + "…"
 
-    if len(model) > 24:
-        model = model[:23] + "…"
-    if len(workspace) > 28:
-        workspace = "…" + workspace[-27:]
+    # A model's file can have any name at all.
+    if len(model) > 40:
+        model = model[:39] + "…"
+    # Where there is no room for the way to a folder: its own name.
+    last = max(workspace.rfind("/"), workspace.rfind(os.sep))
+    folder = "…" + workspace[last:] if last > 1 and len(workspace) - last > 1 else workspace
+    if len(folder) > 28:
+        folder = "…" + folder[-27:]
 
     # Branch sits next to the workspace: together they answer "where am I?",
     # which is what people get wrong when several sessions are open.
-    where = f"{workspace} ({branch})" if branch else workspace
-    if columns >= 104:
-        parts = [mode, approval, tools, *beside, model, where]
-    elif columns >= 72:
-        parts = [mode, approval, *beside, model, where]
-    elif columns >= 48:
-        parts = [mode, approval, *beside, where]
-    else:
-        parts = [mode, approval, *beside]
-
+    places = [f"{place} ({branch})" if branch else place for place in (workspace, folder)]
     separator = "  |  "
-    status = " · ".join(parts)
+    # The fullest of these that has room. It went by the width alone: "Qwen3 0.6B (Q4_K_M, uns…"
+    # at 120 columns with room for all of it, and a folder that ended before its own name at 80.
+    room = columns - len(separator) - len("/ · @") - 2
+    for parts in (
+        [mode, approval, tools, *beside, model, places[0]],
+        [mode, approval, *beside, model, places[0]],
+        [mode, approval, *beside, model, places[1]],
+        [mode, approval, *beside, places[1]],
+        [mode, approval, *beside],
+    ):
+        status = " · ".join(parts)
+        if len(status) <= room:
+            break
     # The longest hints that leave the state whole. They took their room first, and all that was
     # left of the folder at 110 columns was "…".
     for controls in (

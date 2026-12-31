@@ -510,7 +510,14 @@ class TypeAhead:
             if key == "\n" and self._buf.endswith("\r"):
                 return
             if key in "\r\n\t" or (len(key) == 1 and ord(key) >= 0x20 and key != "\x7f"):
-                self._buf += key
+                self._add(key)
+
+    def _add(self, char: str) -> None:
+        """Windows hands an emoji over in two halves, which nothing can write out."""
+        self._buf += char
+        if len(self._buf) > 1 and "\ud800" <= self._buf[-2] <= "\udbff":
+            pair = self._buf[-2:].encode("utf-16", "surrogatepass")
+            self._buf = self._buf[:-2] + pair.decode("utf-16", "replace")
 
     def _handle_char(self, ch: str) -> None:
         if ch in _UP:
@@ -535,11 +542,7 @@ class TypeAhead:
                 self._buf = re.sub(r"\S+\s*$", "", self._buf)
         elif ord(ch) >= 0x20:
             with self._lock:
-                self._buf += ch
-                if len(self._buf) > 1 and "\ud800" <= self._buf[-2] <= "\udbff":
-                    # Windows hands an emoji over in two halves, which nothing can write out.
-                    pair = self._buf[-2:].encode("utf-16", "surrogatepass")
-                    self._buf = self._buf[:-2] + pair.decode("utf-16", "replace")
+                self._add(ch)
         # other control chars (Tab, etc.): ignore
 
     def _submit(self) -> None:

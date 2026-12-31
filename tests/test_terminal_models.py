@@ -199,8 +199,8 @@ def test_a_model_of_both_engines_is_not_called_by_the_name_of_the_other(ollama, 
     monkeypatch.setattr(magnitude.engine, "ensure", lambda: True)
     monkeypatch.setattr(terminal_models.Engines, "_rows", lambda _self: [])
     chosen = model_choice.resolve(BIG, {}, exact=True)
-    assert chosen.name == terminal_models.display_name(BIG)
-    assert chosen.name != terminal_models.display_name("qwen4:35b-a3b") == "Qwen4 35B A3B"
+    assert chosen.name == terminal_models.display_name(BIG) == "Qwen4 35B A3B (Magnitude)"
+    assert terminal_models.display_name("qwen4:35b-a3b") == "Qwen4 35B A3B (Ollama)"
     # And one that is off, or slow, is no reason to wait or to fail.
     monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
     ollama.down = OllamaUnreachableError("connection refused")
@@ -513,6 +513,23 @@ def test_model_alone_lists_them_and_asks(chat, ollama, answers, monkeypatch) -> 
     assert asked == [("Number or name", "1"), ("Number or name", "2")]  # Enter keeps the one in use
     assert "switched to Llama 3.2 3B, and saved" in said and "Llama 3.2 3B stays" in said
     assert agent.state.active_model_spec == config.load()["model"] == "llama3.2:3b"
+
+
+@pytest.mark.parametrize("answer", ["", KeyboardInterrupt])
+def test_a_number_means_the_row_of_the_question_too(chat, ollama, monkeypatch, answer) -> None:
+    """`/model` shows the list as well. "/unload 3" below it counted the models in memory instead:
+    "There is no number 3 in the list: it has 1", or it unloaded another one than the third."""
+    ollama.models = [tag("qwen3:8b"), tag("llama3.2:3b"), tag("gemma3:4b")]
+    monkeypatch.setattr(ui, "keyboard_attached", lambda: True)
+
+    def types(_label: str, _default: str = "") -> str:
+        if answer:
+            raise answer
+        return ""
+
+    monkeypatch.setattr(ui, "input_prompt", types)
+    said, _ = chat("/load gemma3:4b", "/model", "/unload 3")
+    assert "Gemma 3 4B is unloaded" in said and "no number 3" not in said
 
 
 def test_model_alone_takes_no_answer_from_a_script(chat, ollama, answers) -> None:
@@ -948,6 +965,40 @@ def test_a_size_that_there_is_not_leads_to_those_there_are(
     ollama.models.append(tag("gemma4:26b"))
     said, _ = chat("/pull gemma4")
     assert "and 26b suits this computer best" in said  # and nothing was asked
+
+
+def test_a_size_can_be_the_answer(chat, hub, ollama, answers) -> None:
+    """ "gemma4 comes as e2b, e4b, 12b, 26b, 31b… Download 26B? [Y/n]", and "12b" was a no."""
+    asked = answers("12B")
+    said, _ = chat("/pull gemma4")
+    assert ollama.models[-1]["name"] == "gemma4:12b" and "Gemma 4 12B is ready" in said
+    assert [default for _, default in asked] == ["Y/n, or a size"]
+
+    hub["unsloth/Qwen3-8B-GGUF"] = repository("unsloth/Qwen3-8B-GGUF", ("Q2_K", 3), ("Q4_K_M", 5))
+    answers("q2_k")
+    chat(f"/pull {HUB}")
+    assert ollama.models[-1]["name"] == f"{HUB}:Q2_K"
+
+    answers("99b", "no")
+    said, _ = chat("/pull gemma3", "/pull gemma3")
+    assert said.count("It doesn't come as 99b.") == 1
+    assert not any("gemma3" in m["name"] for m in ollama.models)
+
+
+def test_a_model_that_is_gone_has_the_name_of_the_lists(ollama) -> None:
+    """ "! hf.co/unsloth/SmolLM2-135M-Instruct-GGUF:Q4_K_M isn't installed. It's the one in your
+    settings." was the first line of a terminal, for "SmolLM2 135M Instruct"."""
+    spec = "hf.co/unsloth/Qwen3-14B-GGUF:Q4_K_M"
+    with pytest.raises(model_choice.Unusable) as gone:
+        model_choice.resolve(spec, {}, exact=True)
+    assert str(gone.value) == "Qwen3 14B isn't installed."
+    assert gone.value.outside == f"download it with: ollama pull {spec}"
+
+    ollama.models.append(tag("hf.co/unsloth/Qwen3-14B-GGUF:Q8_0"))
+    with pytest.raises(model_choice.Unusable) as gone:
+        model_choice.resolve(spec, {}, exact=True)
+    other = "Did you mean Qwen3 14B (Q8_0)?"
+    assert str(gone.value) == f"Qwen3 14B (Q4_K_M) isn't installed. {other}"
 
 
 def test_a_suggested_download_is_not_missing(ollama, hub, registry, answers, capsys) -> None:
@@ -1623,6 +1674,16 @@ def test_the_doctor_looks_at_the_chosen_model(ollama, model, ok, says) -> None:
     report = diagnostics.run(config.load() | {"model": model})
     check = next(c for c in report["checks"] if c["name"] == "provider")
     assert check["ok"] is ok and says in check["detail"], check
+
+
+@pytest.mark.parametrize("backend", ["none", "bwrap"])
+def test_the_doctor_says_that_the_network_is_kept_only_where_it_is(monkeypatch, backend) -> None:
+    """It read "none; network deny" where commands can go anywhere."""
+    from cagentic import diagnostics, sandbox
+
+    monkeypatch.setattr(sandbox, "backend", lambda config=None: backend)
+    said = {c["name"]: c["detail"] for c in diagnostics.run({})["checks"]}["shell_sandbox"]
+    assert said.endswith("; network deny") == (backend != "none")
 
 
 def test_enter_takes_the_model_that_was_meant(ollama, answers) -> None:

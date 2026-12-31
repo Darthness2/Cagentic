@@ -514,6 +514,7 @@ class OnThisComputer(NamedTuple):
     magnitude: list[dict]
     problem: str  # why `ollama` is only what it said earlier, if anything; "" when it said so now
     running: bool  # whether Ollama is there, however slow
+    asked: float  # when `ollama` was asked for (`time.monotonic`), which can be a while ago
 
 
 def on_this_computer(cfg: dict, *, hurry: bool = False, patience: float = 12.0) -> OnThisComputer:
@@ -528,7 +529,7 @@ def on_this_computer(cfg: dict, *, hurry: bool = False, patience: float = 12.0) 
     after a download only, so a model deleted in a terminal stayed on offer until a restart.
     """
     global _MODEL_CACHE, _OLLAMA_LIST
-    from . import local_models
+    from . import desktop, local_models
     from .ollama_client import can_chat
 
     client = build_client(cfg, "ollama")
@@ -544,7 +545,8 @@ def on_this_computer(cfg: dict, *, hurry: bool = False, patience: float = 12.0) 
     rows: list[dict] = list(answer.value or [])
     slow = answer.error is None or isinstance(answer.error.__cause__, requests.ReadTimeout)
     names = {str(m["name"]) for m in rows}
-    big = local_models.installed(names, PATIENCE if hurry else patience)
+    known = answer.value is not None or desktop.ollama_is_missing(client.host)
+    big = local_models.installed(names if known else None, PATIENCE if hurry else patience)
     with _MODEL_CACHE_LOCK:
         _MODEL_CACHE = {
             **_MODEL_CACHE,
@@ -556,6 +558,7 @@ def on_this_computer(cfg: dict, *, hurry: bool = False, patience: float = 12.0) 
         magnitude=big,
         problem=_list_problem(client.host, answer.error, answer.late),
         running=slow and answer.value is not None,
+        asked=answer.asked,
     )
 
 

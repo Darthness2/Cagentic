@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from cagentic import cli, providers, written_calls
+from cagentic import calls_in_words, cli, providers
 from cagentic.agent import Agent
 from cagentic.engine import QueryEngine, _Markup
 from cagentic.gateway import Gateway
@@ -100,7 +100,7 @@ def screen(text: str, size: int) -> str:
 
 @pytest.mark.parametrize("text, before, calls", CALLS)
 def test_a_call_is_found_however_the_model_writes_it(text, before, calls) -> None:
-    found, rest = written_calls.find(text, native=False)
+    found, rest = calls_in_words.find(text, native=False)
     if calls is not None:
         assert found == calls
     assert found and rest == before.strip()
@@ -110,7 +110,7 @@ def test_a_call_is_found_however_the_model_writes_it(text, before, calls) -> Non
 
 @pytest.mark.parametrize("text", NONE)
 def test_what_is_no_call_is_shown_as_it_is(text) -> None:
-    assert written_calls.find(text, native=False) == ([], text)
+    assert calls_in_words.find(text, native=False) == ([], text)
     for size in (1, 3, 7, len(text)):
         assert screen(text, size) == text, f"in pieces of {size}"
 
@@ -121,7 +121,7 @@ def test_what_it_says_after_a_call_is_made_up(text, before, _calls) -> None:
     if text.startswith("```tool_code") and not text.endswith("```"):
         return  # still inside the block
     told = f"{text}\n\nOkay, I've read it. It says you like tea."
-    found, rest = written_calls.find(told, native=False)
+    found, rest = calls_in_words.find(told, native=False)
     assert found and rest == before.strip()
     for size in (1, 5, len(told)):
         assert "tea" not in screen(told, size) and "Okay" not in screen(told, size)
@@ -209,9 +209,9 @@ def test_it_is_told_every_tool_with_what_it_takes_and_last_of_all(engine) -> Non
 def test_the_example_is_a_tool_that_it_has(engine) -> None:
     chat = engine("Hello.")
     chat.state.update(tool_groups={"reminders"})
-    how = written_calls.how_to_call(chat._tool_schemas())
+    how = calls_in_words.how_to_call(chat._tool_schemas())
     assert '<tool>{"name": "reminder_add"' in how and "read_file" not in how
-    assert written_calls.how_to_call([]) == ""
+    assert calls_in_words.how_to_call([]) == ""
 
 
 def test_such_a_model_isnt_taught_to_draw_cards(tmp_path, monkeypatch) -> None:
@@ -300,3 +300,11 @@ def test_a_model_found_out_at_its_first_message_is_told_right_then(tmp_path, mon
     system = first["messages"][0]["content"]
     assert first["tools"] is None
     assert "HOW YOU USE A TOOL" in system and "Cards in your reply" not in system
+
+
+def test_code_that_calls_none_of_our_tools_is_there_as_it_is_written() -> None:
+    """Not only once the block is complete, which takes a slow model a minute."""
+    for text in ("```\nprint_all(rows)\nmore = 1", "```python\nread_file(path)\nmore = 1"):
+        markup = _Markup(native=False)
+        shown = "".join(p for letter in text for kind, p in markup.feed(letter) if kind == "delta")
+        assert shown == text

@@ -145,6 +145,13 @@ def is_ours(host: str, model: str) -> bool:
     return (host, memory_key(host, model)) in _LAST_ASKED and not used_elsewhere(host, model)
 
 
+def asks(host: str, model: str) -> bool:
+    """Whether a request of ours to *model* is under way."""
+    with _uses:
+        use = _USES.get((host, memory_key(host, model)))
+        return use is not None and use.running > 0
+
+
 def used_briefly(host: str) -> list[str]:
     """The models used under "Unload right away" since this was last asked."""
     used = [(where, model) for where, model in list(_BRIEFLY_USED) if where == host]

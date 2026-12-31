@@ -1,14 +1,25 @@
-"""Tool calls that a model writes into its answer instead of making them.
+"""The calls that a model writes into its answer, in the way it was trained to write them.
 
-Two kinds of models do that. Some can't call tools at all as far as the engine that runs them knows:
-Gemma 3, Phi 4, and many of the files on Hugging Face. `how_to_call` tells them how to write a call
-down, and `in_words` reads what they make of it. The others can, and now and then write one as text
-all the same: Llama 3 behind a sentence, Qwen in the tags it was trained with, DeepSeek with its own
-marks. `find` tells those from an example that the person asked for.
+Whatever runs a model makes tool calls of these, if it knows the model. Of a file from Hugging Face
+it often doesn't, and then they come as text: a person read "<function=read_file>" as the answer,
+and nothing happened.
 
-What a model writes after a call it writes without knowing what came out, so a call ends the reply.
-A real Gemma 3 said "I've added a reminder for tomorrow at 5pm" right behind the call, before there
-was one, and would have said so just as well when it failed.
+    <tool_call>{"name": NAME, "arguments": {…}}</tool_call>        Qwen 3, Granite 4, Hermes
+    <function=NAME><parameter=KEY>…</parameter></function>         Qwen 3.5 and Coder, Nemotron
+    <function=NAME>{…}</function>, <|python_tag|>{"name": …}       Llama 3
+    <tool_call>NAME<arg_key>…</arg_key><arg_value>…</arg_value>    GLM
+    <|tool_call>call:NAME{KEY:<|"|>…<|"|>}<tool_call|>             Gemma 4
+    <|tool_call_start|>[NAME(KEY="…")]<|tool_call_end|>            LFM
+    [TOOL_CALLS]NAME[ARGS]{…}, [TOOL_CALLS][{"name": …}]           Mistral
+    <|tool_call|>[{"name": …}]                                     Granite 3, Phi
+    <invoke name="NAME"><parameter name="KEY">…</parameter>        MiniMax
+    <｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME {…}              DeepSeek
+    ```tool_code, and in the block NAME(KEY="…") or JSON           Gemma 3
+
+<tool>, with JSON in it, is our own, for a model that has no way of its own.
+
+A leaf. Which tools there are, and whether a call that stands in a code block is only being talked
+about, is for `calls_in_words` to know.
 """
 
 from __future__ import annotations
@@ -17,418 +28,296 @@ import ast
 import contextlib
 import json
 import re
-from typing import Any, Iterator, NamedTuple
+import warnings
+from json.scanner import py_make_scanner  # type: ignore[attr-defined]
+from typing import Any
 
-from .tools import _all_tools, _argument_schemas, _call_form, canonical_name
+Call = tuple[str, dict]
 
-Call = tuple[str, Any]  # a tool and what it is called with, which should be an object
-
-# A line break in the text of a file is one in the call as well, as small models write it.
-_JSON = json.JSONDecoder(strict=False)
-_ARGUMENT_KEYS = {"arguments", "args", "parameters"}
 _BAR = r"[｜|]"
+CALL_RX = re.compile(
+    r"<(?P<tag>tool|tool_call|tools)>\s*(?=[{\[])"
+    r"|<tool_call>\s*(?P<glm>[\w.-]+)\s*(?=<arg_key>|</tool_call>)"
+    r'|<(?:function=|invoke name=")(?P<xml>[\w.-]+)"?>'
+    r"|<\|tool_call>\s*call:(?P<gemma>[\w.-]+)\s*(?=\{)"
+    r"|<\|tool_call_start\|>\s*(?P<python>)(?=\[)"
+    r"|(?:\[TOOL_CALLS\]|<\|(?:python_tag|tool_call)\|>)\s*"
+    r"(?:(?=[{\[])|(?P<mistral>[\w.-]+)(?:\[CALL_ID\]\w+)?(?:\[ARGS\])?\s*(?=\{))"
+    rf"|<{_BAR}tool▁call▁begin{_BAR}>\s*(?:function\s*<{_BAR}tool▁sep{_BAR}>\s*)?"
+    rf"(?P<deepseek>[A-Za-z_][\w-]*)\s*(?:<{_BAR}tool▁sep{_BAR}>)?\s*(?:```(?:json)?)?\s*(?=\{{)"
+    r"|```(?P<block>tool_(?:code|call|use))\b\s*"
+)
+# What begins a call, for the screen, and what ends it. "" is the end of the reply.
+BLOCKS = {
+    "<tool>": "</tool>",
+    "<tools>": "</tools>",
+    "<tool_call>": "</tool_call>",
+    "<function=": "</function>",
+    "<invoke name=": "</invoke>",
+    "<|tool_call>": "<tool_call|>",
+    "<|tool_call_start|>": "<|tool_call_end|>",
+    "[tool_calls]": "",
+    "<|python_tag|>": "",
+    "<|tool_call|>": "",
+    "<|tool▁calls▁begin|>": "<|tool▁calls▁end|>",
+    "<|tool▁call▁begin|>": "<|tool▁call▁end|>",
+    "<｜tool▁calls▁begin｜>": "<｜tool▁calls▁end｜>",
+    "<｜tool▁call▁begin｜>": "<｜tool▁call▁end｜>",
+    "```tool_code": "```",
+    "```tool_call": "```",
+    "```tool_use": "```",
+}
+# What stands around one that shows itself by what is inside. Some models forget the first of them.
+WRAPS = (
+    "<minimax:tool_call>",
+    "</minimax:tool_call>",
+    "<function_calls>",
+    "</function_calls>",
+    "</tool_call>",
+)
+# With the call gone, all of these say nothing.
+WRAP_RX = re.compile(
+    r"</?(?:tool|tools|tool_calls?|function_calls|minimax:tool_call)>"
+    r"|<\|/tool_call\|>|<tool_call\|>|<\|tool_call_end\|>"
+    rf"|<{_BAR}tool▁calls?▁(?:begin|end){_BAR}>"
+)
 
-# <tool_call> is what Qwen and Hermes models were trained to write.
-_TAG_RX = re.compile(r"<(tool|tool_call)>\s*(\{.*?\})\s*</\1>", re.DOTALL)
-_FENCE_RX = re.compile(r"```(?:json|JSON)?\s*\n?(.*?)\n?\s*```", re.DOTALL)
-_DEEPSEEK_RX = re.compile(
-    rf"<{_BAR}tool▁call▁begin{_BAR}>"
-    rf"\s*(?:function\s*<{_BAR}tool▁sep{_BAR}>\s*)?"
-    rf"([A-Za-z_][\w-]*)"
-    rf".*?```(?:json)?\s*(\{{.*?\}})\s*```"
-    rf".*?<{_BAR}tool▁call▁end{_BAR}>",
+_XML_RX = re.compile(
+    r'<parameter(?:=| name=")([\w.-]+)[^>]*>\n?(.*?)\n?(?:</parameter>|(?=<parameter)|\Z)',
     re.DOTALL,
 )
-_DEEPSEEK_WRAP_RX = re.compile(rf"<{_BAR}tool▁calls▁(?:begin|end){_BAR}>")
+_GLM_RX = re.compile(r"<arg_key>\s*(.*?)\s*</arg_key>\s*<arg_value>(.*?)</arg_value>", re.DOTALL)
+_XML_END_RX = re.compile("</function>|</invoke>|</tool_call>")
+_NAME_RX = re.compile(r'"name"\s*:\s*"([\w.-]+)"')
+_BETWEEN_RX = re.compile(r"[\s,;`]*")
+_IN_BLOCK_RX = re.compile(r"[\s,;]*")
+_STRING_RX = re.compile(r'"((?:[^"\\]|\\.)*)"', re.DOTALL)
+_ESCAPE_RX = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
+_DRIVE_RX = re.compile(r"\b[A-Za-z]:\\(?!\\)")
+_PATH_RX = re.compile(r'"([A-Za-z]:(?:\\[^\\/:*?"<>|\n]+)+\\?)"')
 
 
-def in_code(text: str, at: int) -> bool:
-    """Whether this place in an answer is inside a code block or behind a backtick: markup
-    there is being talked about."""
-    return text.count("```", 0, at) % 2 == 1 or text[at - 1 : at] == "`"
+class _Decoder(json.JSONDecoder):
+    r"""JSON as small models write it: the line breaks of a file as they are, and C:\Users or \d+
+    with one backslash.
+
+    The second was answered with "not a JSON object", and then it came the same way again.
+    """
+
+    def raw_decode(self, s: str, idx: int = 0) -> tuple[Any, int]:
+        try:
+            return super().raw_decode(s, idx)
+        except ValueError:
+            try:
+                return _LOOSE.raw_decode(s, idx)
+            except RecursionError as err:  # hundreds of open brackets
+                raise ValueError(str(err)) from err
 
 
-def is_tool(name: str) -> bool:
-    return canonical_name(name) in _all_tools()
+def _string(text: str, at: int, strict: bool) -> tuple[str, int]:
+    """The string whose first letter is at `at`, and where it ends."""
+    try:
+        return _LINES.raw_decode(text, at - 1)
+    except ValueError:
+        # The "\n" of C:\Users\notes is no line break, and a folder's last backslash hides no quote.
+        if path := _PATH_RX.match(text, at - 1):
+            return path[1], path.end()
+        m = _STRING_RX.match(text, at - 1)
+        # In "del C:\Users\notes" it can be either, and a command must not be guessed.
+        if m is None or _DRIVE_RX.search(m[1]):
+            raise
+        twice = _ESCAPE_RX.sub(lambda e: e[0] if len(e[0]) > 1 else r"\\", m[0])
+        return _LINES.raw_decode(twice)[0], m.end()
 
 
-def _as_call(obj: object) -> Call | None:
+JSON = _Decoder(strict=False)
+# For a text that is still coming in, which is tried again at every word: only what is right.
+QUICK = _LINES = json.JSONDecoder(strict=False)
+_LOOSE = json.JSONDecoder(strict=False)
+_LOOSE.parse_string = _string  # type: ignore[attr-defined]
+_LOOSE.scan_once = py_make_scanner(_LOOSE)  # type: ignore[attr-defined]
+
+
+class Unreadable(dict):
+    """The arguments of a call that didn't come as an object: it is answered, never run."""
+
+
+def arguments(raw: Any) -> dict:
+    """What a model sent as a tool's arguments, as the object every tool takes.
+
+    Nothing at all ("" or null) is how some models call a tool that needs none. Anything else
+    that isn't an object used to go on as it was: a list of paths ended the turn, was saved
+    with the chat, and then neither that chat nor the app would open again.
+    """
+    if isinstance(raw, str):
+        try:
+            raw = JSON.decode(raw) if raw.strip() else {}
+        except ValueError:
+            return Unreadable()
+    if raw is None or raw == []:
+        return {}
+    return raw if isinstance(raw, dict) else Unreadable()
+
+
+def as_call(obj: Any) -> Call | None:
+    """A JSON object that has a name, as the call it may be."""
     if not isinstance(obj, dict):
         return None
+    if isinstance(obj.get("function"), dict):
+        obj = obj["function"]  # {"type": "function", "function": {"name": …}}
     name = obj.get("name") or obj.get("tool") or obj.get("function")
     if not isinstance(name, str) or not name:
         return None
     args = obj.get("arguments")
     if args is None:
         args = obj.get("args") or obj.get("parameters") or {}
-    if not isinstance(args, dict):
-        return None
-    return name, args
+    if isinstance(args, str):
+        args = arguments(args)
+    return (name, args) if isinstance(args, dict) else None
 
 
-def _our_call(obj: object) -> Call | None:
-    """The call this object is, if it calls one of our tools by name.
+def read(text: str, m: re.Match, decoder: json.JSONDecoder = JSON) -> tuple[list[Call], int]:
+    """The calls behind a mark that `CALL_RX` found, and where they end.
 
-    An object with a name is not a call: {"name": "Ada", "age": 36} was run, and the person who
-    had asked for an example got "unknown tool 'Ada'" instead.
+    Without its closing mark only JSON counts, which shows by itself that it is whole: half a file
+    is not to be written because the reply was cut off in the middle of it.
     """
-    call = _as_call(obj)
-    if call is None or not is_tool(call[0]) or not isinstance(obj, dict):
-        return None
-    return call if _ARGUMENT_KEYS & set(obj) or len(obj) == 1 else None
-
-
-# -- a model that can call tools --------------------------------------------------------------
-
-
-def find(content: str, native: bool) -> tuple[list[Call], str]:
-    """The calls a model wrote into its answer, and the answer without them.
-
-    `native` is a model that can call tools properly. Its tags always mean a call. Plain JSON does
-    when it is all it wrote, which is how some builds (qwen2.5-coder) call, or when the answer ends
-    with it (see `at_the_end`). In a code block, or with words after it, it is an example the
-    person asked for, and it used to be run.
-    """
-    if not native:
-        calls, begin, _ = in_words(content)
-        return (calls, content[:begin].strip()) if calls else ([], content)
-    calls = []
-    kept: list[str] = []
-    at = 0
-    for rx, name_group in ((_TAG_RX, 0), (_DEEPSEEK_RX, 1)):
-        for m in rx.finditer(content):
-            if in_code(content, m.start()):
-                continue
-            try:
-                body = json.loads(m.group(2))
-            except ValueError:
-                continue
-            call = (m.group(1), body) if name_group else _as_call(body)
-            if call and isinstance(call[1], dict):
-                calls.append(call)
-                kept.append(content[at : m.start()])
-                at = m.end()
-        if calls:
-            return calls, _DEEPSEEK_WRAP_RX.sub("", "".join([*kept, content[at:]])).strip()
-    if content.lstrip()[:1] in ("{", "`"):
-        for call, start, end in _objects(content):
-            if not (content[:start] + content[end:]).strip():
-                return [call], ""
-    calls, begin = at_the_end(content)
-    return (calls, content[:begin].strip()) if calls else ([], content)
-
-
-def _objects(content: str) -> Iterator[tuple[Call, int, int]]:
-    """Every object in an answer that calls one of our tools, those in a code block first."""
-    fenced = [(m.start(1), m.end(1), m.start(), m.end()) for m in _FENCE_RX.finditer(content)]
-    bare = ((m.start(), 0, m.start(), 0) for m in re.finditer("{", content))
-    for at, limit, start, end in (*fenced, *bare):
-        try:
-            obj, stop = _JSON.raw_decode(content, at)
-        except ValueError:
-            continue
-        if (call := _our_call(obj)) and not content[stop:limit].strip():
-            yield call, start, end or stop
-
-
-# -- a call that is still being written ---------------------------------------------------------
-
-# A value that is complete, however it is written down: "path": "notes.txt" or path='notes.txt'.
-_GIVEN_RX = re.compile(r"""\b(\w+)["']?\s*[:=]\s*(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)')""")
-_WORD_RX = re.compile(r"[A-Za-z_]\w*(?=\W)")
-_LINE_END_RX = re.compile(r"(?<!\\)(?:\\\\)*\\n|\n")
-_HEAD = 2000  # characters that are looked through for the tool and what the call is about
-
-
-class Underway:
-    """A call that is still being written, for the line that says what is going on.
-
-    Nobody can read any of it before it is complete, and a whole file takes a model minutes. All
-    there was meanwhile was a sentence with a dot behind it, as if it were stuck.
-    """
-
-    def __init__(self) -> None:
-        self.name, self.lines = "", 0
-        self.args: dict[str, str] = {}  # those that are complete
-        self._number: object = None
-        self._head = self._tail = ""
-
-    def add(self, number: object, name: str, piece: str) -> bool:
-        """Take in the next *piece* of call *number*, which goes to the tool *name*, or "" for one
-        that has to be found in the text. Whether anything new is known of it now."""
-        if number != self._number:
-            self.__init__()  # type: ignore[misc]
-            self._number = number
-        known = self.name, self.args, self.lines
-        if len(self._head) < _HEAD:
-            self._head += piece
-            words = _WORD_RX.findall(self._head)
-            self.name = name or self.name or next(filter(is_tool, words), "")
-            given: dict[str, str] = {}
-            for key, one, other in _GIVEN_RX.findall(self._head):
-                given.setdefault(key, _said(one or other))
-            self.args = given
-        text = self._tail + piece
-        self.lines += len(_LINE_END_RX.findall(text))
-        self._tail = text[len(text.rstrip("\\")) :]  # half of a line's end
-        return (self.name, self.args, self.lines) != known
-
-
-def _said(text: str) -> str:
-    try:
-        return str(json.loads(f'"{text}"', strict=False))
-    except ValueError:
-        return text
-
-
-# -- a model that can call tools, going on to write one as text ----------------------------------
-
-# An object that begins like a call, up to the end of its name, and the end of a text that may still
-# turn into one.
-_NAMED = (
-    r"""\{\s*(?:["']type["']\s*:\s*["']function["']\s*,\s*)?"""
-    r"""["'](?:name|function|tool)["']\s*:\s*["']([^"'\n]*)["']"""
-)
-_NAMED_RX = re.compile(_NAMED)
-_NAMED_LINE_RX = re.compile(rf"^[ \t]*({_NAMED})", re.MULTILINE)
-_BEGUN_LINE_RX = re.compile(r'^[ \t]*\{[\s"\w:,.-]{0,60}\Z', re.MULTILINE)
-_BEGUN_RX = re.compile(r"""\s*(?:\{[\s"'\w:,.-]{0,60})?\Z""")
-
-
-def at_the_end(text: str, since: int = 0) -> tuple[list[Call], int]:
-    """The calls that stand open at the end of an answer, and where they, or what may still
-    become one, begin (the length of the text if there is nothing). `since` is where a line starts.
-
-    Llama 3 says what it is going to do and then writes the call, and Ollama only takes it for one
-    when nothing stands before it. The person read the JSON, and nothing was done.
-    """
-    if text.find("{", since) < 0:  # nearly always, and this is asked for every word
-        return [], len(text)
-    for m in _NAMED_LINE_RX.finditer(text, since):
-        if not is_tool(m[2]) or in_code(text, m.start(1)):
-            continue
-        calls, at = [], m.start(1)
-        while text[at : at + 1] == "{":
-            try:
-                obj, at = _JSON.raw_decode(text, at)
-            except ValueError:
-                return [], m.start(1)  # not finished, or never a call: the end of the answer tells
-            call = _our_call(obj)
-            if call is None or not _ARGUMENT_KEYS & set(obj):
-                break
-            calls.append(call)
-            at = _behind(text, at)
-        if at == len(text) and calls:
-            return calls, m.start(1)
-    begun = _BEGUN_LINE_RX.search(text, since)
-    return [], begun.start() if begun and not in_code(text, begun.start()) else len(text)
-
-
-def _behind(text: str, at: int) -> int:
-    """Where the next thing begins: behind spaces, and what a model puts between two calls."""
-    return len(text) - len(text[at:].lstrip(" \t\r\n;,"))
-
-
-# -- a model that has no other way ------------------------------------------------------------
-
-
-# One call, for as long as the model has the tool. The first is what a person asks for most.
-_EXAMPLES: tuple[Call, ...] = (
-    ("read_file", {"path": "notes.txt"}),
-    ("web_search", {"query": "weather in Rome"}),
-    ("reminder_add", {"text": "Water the plants", "when": "tomorrow 9:00"}),
-    ("memory", {"op": "list"}),
-)
-
-
-def how_to_call(tools: list[dict]) -> str:
-    """What a model without tool calls of its own is told: how to write one, and every tool it has.
-
-    It knew their names and not what they take, in the middle of a long text. Asked to read a file,
-    a real Gemma 3 4B made up what was in it; asked for a reminder, it said "I'll set it", and
-    there was none. For the same reason this stands at the very end of its instructions.
-    """
-    functions = [tool["function"] for tool in tools]
-    if not functions:
-        return ""
-    names = {fn["name"] for fn in functions}
-    name, arguments = next(
-        (call for call in _EXAMPLES if call[0] in names), (functions[0]["name"], {})
-    )
-    example = json.dumps({"name": name, "arguments": arguments})
-    listed = "\n".join(f"- {_call_form(fn)}: {fn['description']}" for fn in functions)
-    return f"""=== HOW YOU USE A TOOL ===
-Only your tools can look something up or do something on this computer. To use one, write a line like this, and stop right there:
-
-<tool>{example}</tool>
-
-It is run, and the next message shows you what came out. Never write down a result yourself, and never say that something is done before you have seen its result.
-
-Your tools, each with what it takes (? can be left out):
-{listed}"""
-
-
-class _Unfinished:
-    """What may still become a call, once more of the answer is there."""
-
-
-_UNFINISHED = _Unfinished()
-
-
-class _Read(NamedTuple):
+    at = m.end()
     calls: list[Call]
-    end: int
-
-
-_STARTS_RX = re.compile(
-    r"<(?P<tag>tool|tool_call)>"
-    rf"|(?P<deepseek><{_BAR}tool▁calls?▁begin{_BAR}>)"
-    r"|^[ \t]*(?P<fence>```)[ \t]*(?P<language>[\w-]*)[ \t]*(?P<line>\n|\Z)"
-    r"|(?P<object>\{)"
-    r"|^[ \t]*(?P<python>\[?[a-z]+(?:_[a-z]+)+\()",
-    re.MULTILINE,
-)
-_CALL_LANGUAGES = ("", "json", "tool", "tools", "tool_code", "tool_call", "tool_calls")
-
-
-def in_words(text: str, since: int = 0, final: bool = True) -> tuple[list[Call], int, int]:
-    """The first call in an answer and those right behind it, where they begin and where they end.
-
-    Without one it is where a call may just be beginning, for a text that is still coming in
-    (`final` is False), and otherwise the length of the text.
-    """
-    at = since
-    while m := _STARTS_RX.search(text, at):
-        begin = next((m.start(kind) for kind in ("fence", "python") if m[kind]), m.start())
-        read = _read(text, m, final)
-        if isinstance(read, _Unfinished):
-            return [], begin, len(text)
-        if read is None:
-            at = m.end()
-            continue
-        calls, end = list(read.calls), read.end
-        while following := _STARTS_RX.match(text, _behind(text, end)):
-            more = _read(text, following, final)
-            if isinstance(more, _Unfinished):
-                return [], begin, len(text)
-            if more is None:
-                break
-            calls, end = calls + more.calls, more.end
-        return calls, begin, end
-    # Not even the first word of it is there yet.
-    word = None if final else _BEGUN_WORD_RX.search(text, since)
-    if word and (word[1][0] == "`" or _may_name_ours(word[1])) and not in_code(text, word.start(1)):
-        return [], word.start(1), len(text)
-    return [], len(text), len(text)
-
-
-_BEGUN_WORD_RX = re.compile(r"^[ \t]*(`{1,2}|\[[a-z_]*|[a-z_]+)\Z", re.MULTILINE)
-
-
-def _may_name_ours(word: str) -> bool:
-    word = word.lstrip("[")
-    return any(name.startswith(word) for name in _all_tools() if "_" in name)
-
-
-def _read(text: str, m: re.Match[str], final: bool) -> _Read | _Unfinished | None:
-    """What begins at *m*: calls, something that is none, or something not finished yet."""
-    if m["tag"]:
-        return _in_tag(text, m, final)
-    if m["deepseek"]:
-        return _in_marks(text, m, final)
-    if m["fence"]:
-        return _in_fence(text, m, final)
-    if in_code(text, m.start()):
-        return None
-    return _object(text, m.start("object"), final) if m["object"] else _python_line(text, m, final)
-
-
-def _in_tag(text: str, m: re.Match[str], final: bool) -> _Read | _Unfinished | None:
-    closing = f"</{m['tag']}>"
-    end = text.find(closing, m.end())
-    if end >= 0:
-        calls = _calls_in(text[m.end() : end], sure=True)
-        return _Read(calls, end + len(closing)) if calls else None
-    # Not closed yet, or never: some go on with what they expect to come out.
-    start = m.end() + len(text[m.end() :]) - len(text[m.end() :].lstrip())
-    read = _object(text, start, final) if text[start : start + 1] == "{" else None
-    if read is None:
-        return None if final else _UNFINISHED
-    if isinstance(read, _Read):
-        behind = text[read.end :].strip()
-        if not final and closing.startswith(behind):
-            return _UNFINISHED
-    return read
-
-
-def _in_marks(text: str, m: re.Match[str], final: bool) -> _Read | _Unfinished | None:
-    wrapped = _DEEPSEEK_WRAP_RX.match(text, m.start())
-    at = wrapped.end() if wrapped else m.start()
-    calls: list[Call] = []
-    while call := _DEEPSEEK_RX.match(text, _behind(text, at)):
+    if name := m["xml"] or m["glm"]:
+        closing = _XML_END_RX.search(text, at)
+        if closing is None:
+            return [], at
+        body = text[at : closing.start()]
+        if m["xml"] and body.lstrip().startswith("{"):
+            return [(name, arguments(body))], closing.end()
+        return [(name, dict((_XML_RX if m["xml"] else _GLM_RX).findall(body)))], closing.end()
+    if name := m["gemma"]:
+        end = text.find("<tool_call|>", at)
+        return ([(name, _gemma(text[at:end]))], end) if end >= 0 else ([], at)
+    if m["block"] and text[at : at + 1] not in ("{", "["):
+        end = text.find("```", at)
+        return python_calls(text[at : end if end >= 0 else None]), (
+            end + 3 if end >= 0 else len(text)
+        )
+    if m["python"] is not None:
+        end = text.find("<|tool_call_end|>", at)
+        end = end if end >= 0 else len(text)
+        return python_calls(text[at:end]), end
+    calls = []
+    while text[at : at + 1] in ("{", "["):
         try:
-            arguments = json.loads(call[2])
+            found, at = decoder.raw_decode(text, at)
         except ValueError:
+            # A call all the same: told that it can't be read, the model writes it once more.
+            end = text.find(f"</{m['tag']}>", at)
+            if end >= 0 and (called := _NAME_RX.search(text, at, end)):
+                return [*calls, (called[1], Unreadable())], end
             break
-        calls.append((call[1], arguments))
-        at = call.end()
-    closing = _DEEPSEEK_WRAP_RX.match(text, _behind(text, at))
-    if closing and calls:
-        return _Read(calls, closing.end())
-    if not final:
-        return _UNFINISHED
-    return _Read(calls, at) if calls else None
+        if name := m["mistral"] or m["deepseek"]:
+            calls.append((name, found))
+        else:
+            for obj in found if isinstance(found, list) else [found]:
+                # <tools> is also where a model was told which there are, with their "parameters".
+                if m["tag"] != "tools" or (isinstance(obj, dict) and "arguments" in obj):
+                    calls += [call] if (call := as_call(obj)) else []
+        # Its own block ends with the first ```; DeepSeek has a pair of them around the arguments.
+        between = _IN_BLOCK_RX if m["block"] else _BETWEEN_RX
+        at = between.match(text, at).end()  # type: ignore[union-attr]
+        if m["block"] and text.startswith("```", at):
+            return calls, at + 3
+    return calls, at
 
 
-def _in_fence(text: str, m: re.Match[str], final: bool) -> _Read | _Unfinished | None:
-    language = m["language"].lower()
-    if in_code(text, m.start("fence")):
-        return None  # the end of a block
-    if language not in _CALL_LANGUAGES:
-        begun = not final and not m["line"] and any(x.startswith(language) for x in _CALL_LANGUAGES)
-        return _UNFINISHED if begun else None
-    end = text.find("```", m.end())
-    if end >= 0:
-        calls = _calls_in(text[m.end() : end], sure=language.startswith("tool"))
-        return _Read(calls, end + 3) if calls else None
-    body = text[m.end() :]
-    if final:
-        calls = _calls_in(body, sure=language.startswith("tool"))
-        return _Read(calls, len(text)) if calls else None
-    if language.startswith("tool") or _BEGUN_RX.match(body):
-        return _UNFINISHED
-    body = body.lstrip()
-    if body.startswith("{"):
-        named = _NAMED_RX.match(body)
-        return _UNFINISHED if named and is_tool(named[1]) else None
-    return _UNFINISHED if _may_name_ours(body.partition("(")[0]) else None
+def _gemma(body: str) -> dict:
+    """{path:<|"|>notes.txt<|"|>,lines:3}: JSON, but for the quotes."""
+    out = ""
+    for n, part in enumerate(body.split('<|"|>')):
+        out += json.dumps(part) if n % 2 else re.sub(r"([{,]\s*)([\w.-]+)\s*:", r'\1"\2":', part)
+    return arguments(out)
 
 
-def _object(text: str, at: int, final: bool) -> _Read | _Unfinished | None:
+def _parsed(code: str) -> ast.Module | None:
+    with warnings.catch_warnings():
+        warnings.simplefilter(
+            "ignore"
+        )  # "\\d" in a pattern: Python would tell the person's terminal
+        with contextlib.suppress(ValueError, SyntaxError, RecursionError, MemoryError):
+            return ast.parse(code.strip())
+    return None
+
+
+def python_calls(code: str) -> list[Call]:
+    """`read_file(path="notes.txt")`, each on a line of its own or in a list, also in a print() or
+    with a name for what comes out. Nothing for a program that does more than call.
+
+    A value without a name has its number for one: which name belongs there, the tool knows.
+    """
+    tree = _parsed(code)
+    calls: list[Call] = []
+    named: set[str] = set()
+    for line in tree.body if tree else []:
+        value = line.value if isinstance(line, (ast.Expr, ast.Assign)) else None
+        if isinstance(line, ast.Assign):
+            named |= {target.id for target in line.targets if isinstance(target, ast.Name)}
+        for said in value.elts if isinstance(value, ast.List) else [value]:
+            one = _printed(said)
+            if isinstance(one, ast.Name) and one.id in named:
+                continue  # print(result)
+            call = _python_call(one)
+            if call is None:
+                return []
+            calls.append(call)
+    return calls
+
+
+def _printed(node: ast.AST | None) -> ast.AST | None:
+    while (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "print"
+        and len(node.args) == 1
+    ):
+        node = node.args[0]
+    return node
+
+
+def _python_call(node: ast.AST | None) -> Call | None:
+    if not isinstance(node, ast.Call):
+        return None
+    # Gemini's kind of it is default_api.read_file(…).
+    name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+    arguments: dict[Any, Any] = {}
     try:
-        obj, end = _JSON.raw_decode(text, at)
-    except ValueError:
-        named = _NAMED_RX.match(text, at)
-        if not final:
-            begun = is_tool(named[1]) if named else _BEGUN_RX.match(text, at)
-            return _UNFINISHED if begun else None
-        if not named or not is_tool(named[1]):
-            return None
-        # Its own end is missing, or the text behind it is taken for a part of it.
-        for behind in ("\n\n", "\n", ""):
-            obj, length = _mended(text[at:].partition(behind)[0] if behind else text[at:])
-            if obj is not None:
-                break
-        end = at + length
-    call = _our_call(obj)
-    return _Read([call], end) if call else None
+        for number, value in enumerate(node.args):
+            arguments[number] = _value(value)
+        for word in node.keywords:
+            if word.arg is None:
+                return None
+            arguments[word.arg] = _value(word.value)
+    except (ValueError, SyntaxError, TypeError):
+        return None  # a variable: written about, not called
+    return (name, arguments) if name else None
 
 
-def _mended(text: str) -> tuple[object, int]:
-    """An object that is nearly one, and how long it is: with a bracket forgotten or of the wrong
-    kind, a comma too many, or the quotes of Python. None if it can't be told what is meant.
+class _AsPython(ast.NodeTransformer):
+    """The three words that JSON has and Python writes otherwise."""
 
-    A real Gemma 3 wrote `"tags": ["personal"}}`. The person read that, and had no reminder.
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        words = {"true": True, "false": False, "null": None}
+        return ast.Constant(words[node.id]) if node.id in words else node
+
+
+def _value(node: ast.expr) -> Any:
+    return ast.literal_eval(_AsPython().visit(node))
+
+
+def mended(text: str) -> tuple[Any, int]:
+    """JSON that is nearly that, and how long it is: with a bracket forgotten or of the wrong kind,
+    a comma too many, or the quotes of Python. None if it can't be told what is meant.
+
+    A real Gemma 3 wrote `"tags": ["personal"}}`. The person read that, and had no reminder. An open
+    quote is not closed for it: half a file is not to be written as if it were all of it.
     """
     out: list[str] = []
     ends: list[str] = []
@@ -453,89 +342,14 @@ def _mended(text: str) -> tuple[object, int]:
         out.append(letter)
         if not ends:
             break
-    whole = "".join(out) + quote + "".join(reversed(ends))
+    whole = "".join(out) + "".join(reversed(ends))
+    if quote:
+        return None, length
     with contextlib.suppress(ValueError):
-        return json.loads(whole, strict=False), length
-    with contextlib.suppress(ValueError, SyntaxError, RecursionError, MemoryError):
-        return ast.literal_eval(whole), length
+        return JSON.decode(whole), length
+    # A folder of Windows says something else in Python's strings, and must not be guessed.
+    tree = None if _DRIVE_RX.search(whole) else _parsed(whole)
+    value = tree.body[0].value if tree and isinstance(tree.body[0], ast.Expr) else None
+    with contextlib.suppress(ValueError, SyntaxError, TypeError, RecursionError):
+        return (_value(value) if value else None), length
     return None, length
-
-
-def _calls_in(body: str, sure: bool) -> list[Call]:
-    """The calls that a tag or a code block holds and nothing else, as JSON or as Python."""
-    calls: list[Call] = []
-    at = _behind(body, 0)
-    while body[at : at + 1] == "{":
-        read = _object(body, at, final=True)
-        if not isinstance(read, _Read):
-            named = _NAMED_RX.match(body, at)
-            # It goes on as it is. The model hears that it can't be read, and writes it again.
-            unread = sure and named and is_tool(named[1])
-            return [(named[1], body[named.end() :])] if named and unread else []
-        calls += read.calls
-        at = _behind(body, read.end)
-    return calls if calls and at == len(body) else _python_calls(body, sure)
-
-
-# Gemma 3 was trained to write a call as Python, in a block of its own, and Llama as a list of them:
-# [read_file(path="notes.txt")]. With an underscore in its name it can only be one of ours, where
-# `sleep(5)` and `glob("*.py")` are what somebody asked an example of.
-_PYTHON_RX = re.compile(r"\[?([a-z]+(?:_[a-z]+)+)\(")
-
-
-def _python_line(text: str, m: re.Match[str], final: bool) -> _Read | _Unfinished | None:
-    name = _PYTHON_RX.match(text, m.start("python"))
-    if name is None or name[1] not in _all_tools():
-        return None
-    end = text.find("\n", m.end())
-    if end < 0 and not final:
-        return _UNFINISHED
-    end = len(text) if end < 0 else end
-    calls = _python_calls(text[m.start("python") : end], sure=False)
-    return _Read(calls, end) if calls else None
-
-
-def _python_calls(code: str, sure: bool) -> list[Call]:
-    """`read_file(path="notes.txt")`, also in print(…) or a list, as calls. `sure` is a place where
-    only calls stand, so that short names count as well."""
-    try:
-        lines = ast.parse(code.strip()).body
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return []
-    calls: list[Call] = []
-    for line in lines:
-        value = line.value if isinstance(line, (ast.Expr, ast.Assign)) else None
-        for one in value.elts if isinstance(value, ast.List) else [value]:
-            call = _python_call(one, sure)
-            if call is None:
-                return []  # a program
-            calls.append(call)
-    return calls
-
-
-def _python_call(node: ast.AST | None, sure: bool) -> Call | None:
-    while (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "print"
-        and len(node.args) == 1
-    ):
-        node = node.args[0]
-    if not isinstance(node, ast.Call):
-        return None
-    # Gemini's kind of it is default_api.read_file(…).
-    name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
-    if not (is_tool(name) if sure else "_" in name and name in _all_tools()):
-        return None
-    takes = _argument_schemas().get(canonical_name(name), {}).get("properties") or {}
-    arguments: dict[str, object] = {}
-    try:
-        for key, value in zip(takes, node.args, strict=False):
-            arguments[key] = ast.literal_eval(value)
-        for word in node.keywords:
-            if word.arg is None:
-                return None
-            arguments[word.arg] = ast.literal_eval(word.value)
-    except (ValueError, SyntaxError, TypeError):
-        return None  # a variable: written about, not called
-    return name, arguments

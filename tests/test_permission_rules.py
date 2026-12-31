@@ -551,7 +551,8 @@ class TestSuggestRule(unittest.TestCase):
         for rule, words in (
             ("run_bash(git status *)", "git status …"),
             ("run_bash(rm -rf build)", "rm -rf build"),
-            ("edit_file(src/app/*)", "changes to files in src/app"),
+            # The card above the button writes it the system's way, too: src\app on Windows.
+            ("edit_file(src/app/*)", f"changes to files in {Path('src', 'app')}"),
             ("web_fetch(https://docs.python.org/*)", "pages on docs.python.org"),
             ("mcp_call(notion/*)", "everything in notion"),
         ):

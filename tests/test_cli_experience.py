@@ -1058,6 +1058,28 @@ def test_the_toolbars_hints_give_way_to_where_you_are():
     assert "@ files" in _toolbar_text(context, 110)
 
 
+def test_the_toolbar_cuts_no_name_that_has_room():
+    """ "Qwen3 0.6B (Q4_K_M, uns… · …Documents/projects/cagentic" stood in 120 columns, and in 80
+    the folder ended before its own name."""
+    model = "Qwen3 0.6B (Q4_K_M, unsloth)"
+    context = {
+        "model": model,
+        "workspace": "/home/me/Documents/projects/cagentic",
+        "mode": "act",
+        "approval": "ask changes",
+        "tools": "tools off",
+    }
+    for columns in (76, 80, 100, 120, 160):
+        toolbar = _toolbar_text(context, columns)
+        assert f"· {model} ·" in toolbar and "/cagentic  |  " in toolbar, columns
+        assert len(toolbar) <= columns
+    assert "/home/me/Documents/projects/cagentic" in _toolbar_text(context, 120)
+    # Too narrow for both: the folder stays, as a whole.
+    assert _toolbar_text(context, 60) == " act · ask changes · …/cagentic  |  / commands · @ files "
+    # A short model still has its place there.
+    assert "· SmolLM2 135M ·" in _toolbar_text({**context, "model": "SmolLM2 135M"}, 60)
+
+
 def test_repl_toolbar_context_tracks_live_workspace_and_mode(tmp_path, monkeypatch):
     agent = _agent(tmp_path, monkeypatch)
     workspace = tmp_path / "next workspace"
@@ -1860,8 +1882,13 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
     (tmp_path / "AGENTS.md").write_text("# already here\n", encoding="utf-8")
 
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    # /whoami sends the token of whoever runs the tests to GitHub.
-    monkeypatch.setattr(github, "_request", lambda *_a, **_k: (200, {"login": "somebody"}))
+    # /whoami sends the token of whoever runs the tests to GitHub. It did so again when the
+    # request moved to another function than the one replaced here, so what was asked is looked at.
+    asked: list[str] = []
+    monkeypatch.setenv("GITHUB_TOKEN", "made-up")
+    monkeypatch.setattr(
+        github, "_json", lambda path, *_a, **_k: asked.append(path) or {"login": "somebody"}
+    )
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
     monkeypatch.setattr(cli.config, "save", lambda _cfg: None)
     monkeypatch.setattr(cli.sessions, "save", lambda _session, **_: None)
@@ -1876,6 +1903,7 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
         lines = (probe, "/quit")
         monkeypatch.setattr(cli, "Prompt", lambda lines=lines: _ScriptedPrompt(*lines))
         assert cli.repl(agent, {}) == 0, name
+    assert asked == ["/user"]
 
 
 def test_terminal_command_aliases_have_safe_smoke_paths(tmp_path, monkeypatch, capsys):

@@ -20,23 +20,28 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Generator, Iterator, Literal, NamedTuple
+from typing import Any, Callable, Generator, Iterable, Iterator, Literal, NamedTuple
 
 from . import (
+    calls_in_words,
     hang_up,
     hooks,
+    known_folders,
     learn,
     mcp_config,
     permissions,
     reasoning,
+    sandbox,
     text_files,
     tuning,
     ui,
     versions,
+    when,
     written_calls,
 )
 from .background import BackgroundExecutor
 from .background import message as background_message
+from .calls_in_words import in_code, is_tool
 from .config import set_model_capability
 from .ollama_client import (
     OllamaClient,
@@ -63,6 +68,7 @@ from .services.compact import (
     forget_small_window,
     is_result,
     is_summary,
+    is_turn_start,
     manage_context,
     sent_images,
     sent_text,
@@ -87,6 +93,7 @@ from .tools import (
     call_problem,
     canonical_name,
     dispatch,
+    shell_goes_on,
     tidy_arguments,
 )
 
@@ -253,6 +260,11 @@ _IN_CIRCLES = (
 # as `ending` and shown under it, so a stopped or failed reply looks the same in front of the
 # person and after they come back to it. Never sent to the model.
 STOPPED = {"how": "stopped", "text": "This reply was stopped."}
+CLOSED_AT_ONCE = {"how": "stopped", "text": "Cagentic was closed before it answered."}
+CLOSED = {
+    "how": "cut",
+    "text": 'Cagentic was closed before this reply was finished. Say "continue" to get the rest.',
+}
 CUT_OFF = {
     "how": "cut",
     "text": 'The connection closed before the reply was finished. Say "continue" to get the rest.',
@@ -344,7 +356,7 @@ _DEEPSEEK_STRAY_TOKEN_RX = re.compile(rf"<{_DS_BAR}tool▁outputs?▁(?:begin|en
 
 
 def without_plans(text: str) -> str:
-    return _PLAN_RX.sub(lambda m: m[0] if written_calls.in_code(text, m.start()) else "", text)
+    return _PLAN_RX.sub(lambda m: m[0] if in_code(text, m.start()) else "", text)
 
 
 def _plan_steps(body: str) -> list[str]:
@@ -354,7 +366,7 @@ def _plan_steps(body: str) -> list[str]:
 
 def _extract_plan(text: str) -> tuple[list[str], str]:
     for m in _PLAN_RX.finditer(text):
-        if not written_calls.in_code(text, m.start()):
+        if not in_code(text, m.start()):
             return _plan_steps(m.group(1)), without_plans(text).strip()
     return [], text
 
@@ -373,58 +385,71 @@ _TURN_MARKS = (
     "<|end|>",
     "<end_of_turn>",
     "<start_of_turn>",
+    "<turn|>",
+    "<|turn>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|observation|>",
+    "<|return|>",
+    "<｜end▁of▁sentence｜>",
+    "<｜User｜>",
+    "<｜Assistant｜>",
 )
 # Only with nothing behind it on the line: "the <|im_end|> token means…" is an answer about it.
 _TURN_MARK_RX = re.compile("(?:" + "|".join(map(re.escape, _TURN_MARKS)) + r")(?=[ \t]*(?:\n|<|$))")
-_BLOCKS = {
-    "<plan>": "</plan>",
-    "<tool>": "</tool>",
-    "<tool_call>": "</tool_call>",
-    "<|tool▁calls▁begin|>": "<|tool▁calls▁end|>",
-    "<|tool▁call▁begin|>": "<|tool▁call▁end|>",
-    "<｜tool▁calls▁begin｜>": "<｜tool▁calls▁end｜>",
-    "<｜tool▁call▁begin｜>": "<｜tool▁call▁end｜>",
-}
-_MARKUP_RX = re.compile("|".join(map(re.escape, (*_BLOCKS, *_TURN_MARKS))), re.IGNORECASE)
-_LONGEST_MARK = max(map(len, (*_BLOCKS, *_TURN_MARKS)))
+_BLOCKS = {"<plan>": "</plan>", **written_calls.BLOCKS}
+_MARKS = (*_BLOCKS, *written_calls.WRAPS, *_TURN_MARKS)
+_LONGEST_MARK = max(map(len, _MARKS))
+
+
+def _any_of(marks: Iterable[str]) -> re.Pattern[str]:
+    return re.compile("|".join(map(re.escape, marks)), re.IGNORECASE)
+
+
+def _turn_mark(text: str, since: int = 0) -> re.Match[str] | None:
+    marks = _TURN_MARK_RX.finditer(text, since)
+    return next((m for m in marks if not in_code(text, m.start())), None)
 
 
 def _until_turn_mark(text: str) -> str:
-    for m in _TURN_MARK_RX.finditer(text):
-        if not written_calls.in_code(text, m.start()):
-            return text[: m.start()].rstrip()
-    return text
+    mark = _turn_mark(text)
+    return text[: mark.start()].rstrip() if mark else text
 
 
 class _Markup:
     """Keeps a reply's machinery off the screen while it streams.
 
     A plan or a tool call written as text was shown raw, "<plan>Look at the folder…", until the
-    reply was done, and then again as the plan and the tool it is.
+    reply was done, and then again as the plan and the tool it is. What is shown has to be what
+    `calls_in_words.find` leaves of the answer in the end.
     """
+
+    # A model with no tool calls of its own writes them anywhere, and `in_words` finds them all.
+    _LOOKS_FOR = {True: _any_of((*_BLOCKS, *written_calls.WRAPS)), False: _any_of(["<plan>"])}
 
     def __init__(self, native: bool) -> None:
         self.text = ""  # the answer so far
-        self.over = False  # the model wrote the mark that ends its turn
+        self.over = False  # the turn has ended, or all that follows is made up
         self._native = native
         self._at = 0  # how much of it has been shown or put away
         self._looked = 0  # how far the end of an open block has been looked for
+        self._put_away = False  # a call, so what stands around it goes as well
         self._held = self._told = 0  # where what is held back begins, and how much was handed on
 
     def feed(self, piece: str, final: bool = False) -> list[tuple[str, Any]]:
-        self.text += piece
-        line = self.text.rfind("\n", 0, self._at) + 1
-        called = False
-        if self._native:
-            calls, begun = written_calls.at_the_end(self.text, line)
-        else:
-            calls, begun, end = written_calls.in_words(self.text, line, final)
-            behind = self.text[end:].lstrip(" \t\r\n;,") if calls else ""
-            # The model goes on without knowing what came out, and whatever it says is made up.
-            called = bool(behind) and behind[0] not in "<`{["
-        # What may be a call waits for its end. If it is one, the page shows the step.
-        text = self.text if final and not calls else self.text[: max(begun, self._at)]
+        if not self.over:
+            self.text += piece
         out: list[tuple[str, Any]] = []
+        text = self._decided(final)
+        # From here on nothing is decided. With only spaces before it, that is a line from its start.
+        line = text.rfind("\n", 0, self._at) + 1
+        since = self._at if text[line : self._at].strip() else line
+        if not self._native:
+            found = calls_in_words.in_words(text, since, final)
+            self.over = self.over or found.over
+            if found.calls or not final:
+                # What may be a call waits for its end. If it is one, the page shows the step.
+                text = text[: max(found.begin, self._at)]
 
         def show(end: int) -> None:
             if end > self._at:
@@ -432,44 +457,47 @@ class _Markup:
                 self._at = end
 
         search = self._at
-        while not self.over:
-            mark = _MARKUP_RX.search(text, search)
-            if mark is None:
-                show(len(text) - (0 if final else _begun_mark(text, self._at)))
-                break
+        while mark := self._LOOKS_FOR[self._native].search(text, search):
             kind, start = mark[0].lower(), mark.start()
-            if written_calls.in_code(text, start) and (
-                self._native or kind not in _BLOCKS or kind == "<plan>"
-            ):
-                search = mark.end()
+            search = mark.end()
+            if in_code(text, start):
                 continue
-            if kind not in _BLOCKS:
-                if not final and not text[mark.end() :].strip(" \t"):
-                    show(start)  # what follows it decides
-                    break
-                if _TURN_MARK_RX.match(text, start):
+            if kind in written_calls.WRAPS:
+                if self._put_away or not kind.startswith("</"):
                     show(start)
-                    self.over = True
-                search = mark.end()
+                    self._at = search
+                continue
+            closing = _BLOCKS[kind]
+            closed = closing and _any_of([closing]).search(text, max(search, self._looked))
+            if closed:
+                block = text[start : closed.end()]
+                if kind == "<plan>":
+                    show(start)
+                    out.append(("plan", _plan_steps(text[search : closed.start()])))
+                    self._at = closed.end()
+                elif calls_in_words.find(block, native=True)[0]:
+                    show(start)
+                    self._at, self._put_away = closed.end(), True
+                search = closed.end()
+                continue
+            if kind != "<plan>" and calls_in_words.is_talked_about(text, mark):
                 continue
             show(start)
-            closing = _BLOCKS[kind]
-            found = re.compile(re.escape(closing), re.IGNORECASE).search(
-                text, max(mark.end(), self._looked)
-            )
-            if found is None:
-                self._looked = len(text) - len(closing)
-                if final:
-                    show(len(text))
-                break
-            end = found.end()
-            if kind == "<plan>":
-                out.append(("plan", _plan_steps(text[mark.end() : found.start()])))
-                self._at = end
-            elif written_calls.find(text[start:end], native=False)[0]:
-                self._at = end
-            search = end
-        self.over = self.over or called
+            self._looked = max(search, len(text) - len(closing))
+            if final:
+                calls, words = calls_in_words.find(text[start:], native=True)
+                if calls and kind != "<plan>":
+                    # Only the end of it is missing, or it has none and more was said behind it.
+                    self._at = len(text)
+                    out += [("delta", words)] if words else []
+                show(len(text))
+            break
+        else:
+            end = len(text)
+            if self._native and not self._put_away:
+                calls, begin = calls_in_words.at_the_end(text, since, final)
+                end = begin if calls or not final else end
+            show(end)
         if not final and not self.over and self._at < len(self.text):
             # Held back: a call, if it names one of our tools. The person reads that it is coming.
             if self._held != self._at:
@@ -479,13 +507,22 @@ class _Markup:
             self._told = len(self.text)
         return out
 
-
-def _begun_mark(text: str, start: int) -> int:
-    """How much of the end of `text` could still turn into one of our marks."""
-    at = text.rfind("<", max(start, len(text) - _LONGEST_MARK))
-    tail = text[at:].lower()
-    marks = (*_BLOCKS, *_TURN_MARKS)
-    return len(text) - at if at >= 0 and any(m.startswith(tail) for m in marks) else 0
+    def _decided(self, final: bool) -> str:
+        """The answer without an end that may still turn into a mark, and up to the end of the turn
+        if the model has written that."""
+        if mark := _turn_mark(self.text, self._at):
+            if not final and not self.text[mark.end() :].strip(" \t"):
+                return self.text[: mark.start()]  # what follows it decides
+            self.text, self.over = self.text[: mark.start()].rstrip(), True
+            self._at = min(self._at, len(self.text))
+        if final or self.over:
+            return self.text
+        for at in range(max(self._at, len(self.text) - _LONGEST_MARK), len(self.text)):
+            if self.text[at] in "<[`":
+                begun = self.text[at:].lower()
+                if any(mark.startswith(begun) for mark in _MARKS):
+                    return self.text[:at]
+        return self.text
 
 
 def _strip_fakes(text: str) -> tuple[bool, str]:
@@ -493,27 +530,6 @@ def _strip_fakes(text: str) -> tuple[bool, str]:
     out = _DEEPSEEK_OUTPUTS_BLOCK_RX.sub("", text)
     out = _DEEPSEEK_STRAY_TOKEN_RX.sub("", out)
     return had, out
-
-
-class _Unreadable(dict):
-    """The arguments of a call that didn't come as an object: it is answered, never run."""
-
-
-def _call_arguments(raw: Any) -> dict:
-    """What a model sent as a tool's arguments, as the object every tool takes.
-
-    Nothing at all ("" or null) is how some models call a tool that needs none. Anything else
-    that isn't an object used to go on as it was: a list of paths ended the turn, was saved
-    with the chat, and then neither that chat nor the app would open again.
-    """
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw) if raw.strip() else {}
-        except ValueError:
-            return _Unreadable()
-    if raw is None or raw == []:
-        return {}
-    return raw if isinstance(raw, dict) else _Unreadable()
 
 
 def _tidy_calls(message: dict) -> dict:
@@ -526,19 +542,22 @@ def _tidy_calls(message: dict) -> dict:
         # Some builds of gpt-oss leave their template's marker on the name:
         # "read_file<|channel|>commentary".
         name = str(function.get("name") or "").split("<|")[0].strip()
-        arguments = _call_arguments(function.get("arguments"))
+        arguments = written_calls.arguments(function.get("arguments"))
         calls.append({**call, "function": {**function, "name": name, "arguments": arguments}})
     return {**message, "tool_calls": calls} if calls else message
 
 
 def _cannot_run(name: str, args: dict) -> str:
     """Why this call can't be run whatever the permissions say, or ""."""
-    if not written_calls.is_tool(name):
+    if not is_tool(name):
         # Said as what it is. It used to come back as "permission denied", which reads as if
         # the person had refused a tool that doesn't exist.
         return dispatch(name, {}, None)  # type: ignore[arg-type]
-    if isinstance(args, _Unreadable):
-        return "ERROR: the arguments have to be one JSON object. Nothing was run; call it again."
+    if isinstance(args, written_calls.Unreadable):
+        return (
+            r"ERROR: the arguments have to be one JSON object, with every \ in it written twice. "
+            "Nothing was run; call it again."
+        )
     return ""
 
 
@@ -1021,6 +1040,7 @@ def _not_available(groups: set[str], chosen: set[str], window: int, user_name: s
 def _today() -> str:
     """The date for the prompt. Never the time: the prompt would differ in every request, and a
     local model would read all of it again, tool definitions included, for each message."""
+    when.follow_the_zone()
     now = time.localtime()
     return f"{time.strftime('%A, %B', now)} {now.tm_mday}, {time.strftime('%Y (%Y-%m-%d)', now)}"
 
@@ -1116,7 +1136,7 @@ Environment:
 - Computer:       {shell_description(config, "run_bash" in named)}
 - User home dir:  {state.home}
 - Working dir:    {state.workspace}
-- The model behind you is {parse_model(model)[1]}.
+{known_folders.for_the_prompt()}- The model behind you is {parse_model(model)[1]}.
 """
     if named.keys() & EDIT_TOOLS:
         out += _CODING_WORKFLOW
@@ -1127,7 +1147,7 @@ Environment:
             f"--- {path} ---\n{text.strip()}" for path, text, _ in found
         )
     if named and not state.tools_enabled:
-        out += "\n\n" + written_calls.how_to_call(tools)
+        out += "\n\n" + calls_in_words.how_to_call(tools)
     return out
 
 
@@ -1200,7 +1220,7 @@ Environment:
 - Computer:       {shell_description(config, "shell" in groups)}
 - User home dir:  {home}
 - Working dir:    {workspace}
-{f"- The model behind you is {model_name}." + chr(10) if model_name else ""}{chatting}- Address them as "{user_name}" (or "you" — both fine). Use their name lightly,
+{known_folders.for_the_prompt()}{f"- The model behind you is {model_name}." + chr(10) if model_name else ""}{chatting}- Address them as "{user_name}" (or "you" — both fine). Use their name lightly,
   the way a person would — not in every sentence.{here}
 
 Tone & style:
@@ -1301,8 +1321,7 @@ def _resolve_mention(
         p = home / expanded[2:]
     else:
         p = Path(_os.path.expanduser(expanded))
-    if not p.is_absolute():
-        p = workspace / p
+    p = known_folders.really(p if p.is_absolute() else workspace / p, workspace)
     # "Look at @notes.txt." The last dot ends the sentence, and the file was left out for it.
     for file in (p.with_name(p.name.rstrip(".")) if p.name.rstrip(".") else p, p):
         if file.is_file():
@@ -1534,6 +1553,10 @@ def _call_is_concurrent_safe(
     unrestricted one inherits the parent's write access and must stay serial.
     """
     name, args = canonical_name(call[0]), call[1]
+    if name == "show_widget":
+        # Its card stands where its step is. With its neighbours announced first, it came below
+        # their steps, and stood above them when the chat was opened again.
+        return False
     if (
         asks_everything
         or name == "ask_user_question"
@@ -1962,6 +1985,7 @@ class QueryEngine:
         # What this turn's requests go over, so that a stop ends the one that is open.
         self._call = hang_up.Call()
         self._partial = _PartialReply()
+        self._begun = 0  # how many calls of the last step a front end has seen begin
         self._turn_open = self._declined = False
         self._plan_shown_this_turn = False
         self._nudge = ""
@@ -2144,7 +2168,16 @@ class QueryEngine:
     def _tool_schemas(self) -> list[dict]:
         """The schemas actually offered to the model this turn."""
         groups = self.tool_groups()
-        schemas = all_tool_schemas(groups, compact=self.compact_schemas) if groups else []
+        schemas = (
+            all_tool_schemas(
+                groups,
+                compact=self.compact_schemas,
+                confined=not sandbox.unconfined(self.config),
+                lasting=shell_goes_on(self.config),
+            )
+            if groups
+            else []
+        )
         allowlist = getattr(self.state, "tool_allowlist", None)
         if allowlist is not None:
             schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) in allowlist]
@@ -2460,7 +2493,7 @@ class QueryEngine:
             if planned := self.plans.section(self.tool_groups()):
                 prompt += "\n\n" + planned
         if self.sent_from is None and not self.state.tools_enabled and self.tool_groups():
-            prompt = prompt.rstrip() + "\n\n" + written_calls.how_to_call(self._tool_schemas())
+            prompt = prompt.rstrip() + "\n\n" + calls_in_words.how_to_call(self._tool_schemas())
         return prompt
 
     def _write_sections_anew(self) -> None:
@@ -2529,6 +2562,27 @@ class QueryEngine:
         self._warned_window = 0
         self.learner.restart()
 
+    def settle_cut_off(self) -> None:
+        """Leave a chat in order whose reply ended with the program that wrote it."""
+        self.settle(CLOSED_AT_ONCE if is_turn_start(self.messages[-1]) else CLOSED)
+
+    def _edited_at(self, before: list[dict]) -> int | None:
+        """Where the message is that took the place of one of *before*."""
+        known = {m.get("_id") for m in before}
+        ids = [m.get("_id") for m in self.messages]
+        return next((i for i, one in enumerate(ids) if one and one not in known), None)
+
+    def edit_so_far(self, before: list[dict], target: int) -> list[dict] | None:
+        """The chat as it is kept if this edit ends here (see `settle_edit`). None while there is
+        no word of a new answer: the chat as it was is the one to keep then."""
+        at = self._edited_at(before)
+        if at is None or not any(
+            str(m.get("content") or "").strip() or m.get("tool_calls")
+            for m in self.messages[at + 1 :]
+        ):
+            return None
+        return versions.keep(before[target:], self.messages, at)
+
     def settle_edit(self, before: list[dict], target: int) -> dict | None:
         """What becomes of the messages that an edit, a regenerate or /retry took out of the chat:
         those of *before* from *target* on.
@@ -2538,21 +2592,18 @@ class QueryEngine:
         the edit is undone, and None is returned: a good reply was gone, with nothing in its place.
         """
         messages, removed = self.messages, before[target:]
-        known = {m.get("_id") for m in before}
-        at = next(
-            (i for i, m in enumerate(messages) if m.get("_id") and m["_id"] not in known), None
-        )
-        answer = messages[at + 1 :] if at is not None else []
-        if at is not None and any(
-            str(m.get("content") or "").strip() or m.get("tool_calls") for m in answer
-        ):
-            self.background.leave(removed, self.session_id or "")
+        at = self._edited_at(before)
+        if at is not None and self.edit_so_far(before, target) is not None:
+            self.background.leave(removed, self.session_id or "")  # adds to it what came of that
             self.messages = versions.keep(removed, messages, at)
             return self.messages[at]
         why = messages[-1].get("ending") if at is not None else None
-        if why and why.get("how") == "failed" and removed[-1].get("ending"):
+        last = removed[-1]
+        was = last["role"] != "user" and (last.get("ending") or {}).get("how")
+        if why and why.get("how") == "failed" and last.get("ending") and was != "stopped":
             # What is put back had failed as well. One line says why there is no reply, the newest.
-            removed = [*removed[:-1], {**removed[-1], "ending": why}]
+            # Not below a reply that was stopped: its words didn't fail.
+            removed = [*removed[:-1], {**last, "ending": why}]
         self.messages = messages[:at] + removed
         return None
 
@@ -2621,7 +2672,7 @@ class QueryEngine:
         finally:
             turn.close()
             if ending is not None and self._turn_open:
-                self._settle(ending)
+                self.settle(ending)
             _poke_browser(self.state, activity="idle")
             if self.sent_from is None:
                 # The end of a helper isn't the end of the reply, which this is for: a sound, say.
@@ -2630,7 +2681,7 @@ class QueryEngine:
             self._note_for_learning(self.messages[start:])
             self.maybe_learn()
 
-    def _settle(self, ending: dict) -> None:
+    def settle(self, ending: dict) -> None:
         """Leave the chat in order after a turn that did not reach its end.
 
         Every tool call gets its one result, what was on screen is kept, and the last message
@@ -2663,13 +2714,26 @@ class QueryEngine:
         )
         message = self.messages[at]
         role = "tool" if message.get("tool_calls") else "user"
-        answered = sum(
-            1
-            for m in self.messages[at + 1 :]
-            if m.get("role") == "tool" or str(m.get("content") or "").startswith("Tool result for ")
-        )
-        for call in _calls_of(message)[answered:]:
-            self._record_unrun_call(call["function"]["name"], role, STOPPED_STEP)
+        still_open = [call["function"]["name"] for call in _calls_of(message)]
+        for m in self.messages[at + 1 :]:
+            said = str(m.get("content") or "")
+            name = str(m.get("name") or "")
+            if said.startswith("Tool result for "):
+                name = said.partition("\n")[0].removeprefix("Tool result for ").rstrip(":")
+            elif m.get("role") != "tool":
+                continue
+            # By name: the calls that the loop guard left out are answered before the others.
+            if name in still_open:
+                still_open.remove(name)
+            self._begun -= not m.get("_unrun")
+        for n, name in enumerate(still_open):
+            # One that hadn't begun was never on screen. A chat opened again had it as "Stopped".
+            self._record_unrun_call(
+                name,
+                role,
+                STOPPED_STEP if n < self._begun else "not run, because the reply was stopped.",
+            )
+        self._begun = 0
 
     def sees_pictures(self, model: str = "") -> bool | None:
         """Whether the model can look at a picture. None when its server doesn't say."""
@@ -2782,7 +2846,10 @@ class QueryEngine:
         )
         if prompt_verdict == "deny":
             yield Message("user", {"text": visible_prompt})
-            yield Message("error", {"text": f"Your hook stopped this message: {prompt_note}"})
+            # `refused`: it isn't in the chat, so the page puts it back in the box. It stood there
+            # as if it had been sent, with a button to ask another model, and a reload took it away.
+            text = f"Your hook stopped this message: {prompt_note}"
+            yield Message("error", {"text": text, "refused": True})
             yield Message(
                 "done",
                 {
@@ -2927,6 +2994,7 @@ class QueryEngine:
             calls = [(name, tidy_arguments(name, args), role) for name, args, role in calls]
             self.messages.append(msg)
             self._partial.forget()
+            self._begun = 0
 
             self._record_transcript(
                 "assistant",
@@ -3094,8 +3162,8 @@ class QueryEngine:
                 if not streamed:
                     raise
             streamed = False
-            text = "no answer came back; trying once more."
-            yield Message("warn", {"text": text, "restart": True})
+            text = "No answer came back. Trying again."
+            yield Message("warn", {"text": text, "restart": True, "wait": 0})
 
     def _sit_out(self, error: CloudError, tried: int, patient: bool) -> Iterator[Message]:
         """Wait until a service may answer the same request, or raise *error* where that is not
@@ -3120,13 +3188,18 @@ class QueryEngine:
         return _Reply(message, usage, end=end)
 
     def _stream_reply(self, source: _StreamGen) -> Generator[Message, None, _Reply]:
+        from .providers import sent_to
+
         final: dict | None = None
+        # A model on this computer reads the whole chat before its first word, minutes for a long
+        # one; as the app says it (`waitHint` in app.js). It was called "prompt-eval" here.
+        here = not sent_to(str(self.state.active_model_spec or self.model))
+        long_wait = "reading the whole chat" if here else "still thinking"
         spinner = ui.Spinner(
             "thinking",
             escalations=[
-                (10.0, "thinking · prompt-eval"),
-                (30.0, "still thinking · check VRAM in /diag"),
-                (60.0, "still thinking · Ctrl+C to abort"),
+                (10.0, long_wait),
+                (60.0, f"{long_wait} · Ctrl+C stops it"),
             ],
             # A helper's stood over the reply of its chat, and over the prompt after that.
             shown=not self.state.unattended,
@@ -3332,7 +3405,10 @@ class QueryEngine:
         messages = self._as_sent(self.messages)
         if self._nudge:
             # Said to the model, not by the user, so it is never part of the chat.
-            messages.append({"role": "user", "content": self._nudge})
+            if messages[-1]["role"] == "user":  # it said nothing at all, and some insist on turns
+                messages[-1]["content"] += "\n\n" + self._nudge
+            else:
+                messages.append({"role": "user", "content": self._nudge})
         # What we think this request costs, to compare with what the model says it cost.
         self._request_tokens = estimate_tokens(messages) + self._tool_schema_tokens()
         return messages
@@ -3428,13 +3504,12 @@ class QueryEngine:
             for fn in native:
                 self._by_its_server(fn)
             return [(fn["name"], fn["arguments"], "tool") for fn in native], content
-        found, rest = written_calls.find(content, native=self.state.tools_enabled)
+        found, rest = calls_in_words.find(content, native=self.state.tools_enabled)
         if not found:
             return [], content
         if not self.state.tools_enabled:
             # It said what came out before the call was made. Read again, that would be true.
-            _, _, end = written_calls.in_words(msg["content"])
-            msg["content"] = msg["content"][:end]
+            msg["content"] = msg["content"][: calls_in_words.in_words(msg["content"]).end]
         # The model has to see the calls the way it wrote them. A person never did, while it
         # streamed, and after a reload the tool was gone and its markup was in the reply.
         calls = [{"function": {"name": name, "arguments": args}} for name, args in found]
@@ -3454,7 +3529,7 @@ class QueryEngine:
         """
         name, args = function["name"], function["arguments"]
         find = getattr(self.state.mcp, "find_tool", None)
-        if find is None or written_calls.is_tool(name) or isinstance(args, _Unreadable):
+        if find is None or is_tool(name) or isinstance(args, written_calls.Unreadable):
             return
         if found := find(name):
             function["name"] = "mcp_call"
@@ -3549,7 +3624,7 @@ class QueryEngine:
         """Run the calls of one step and write down what came of each.
 
         Asked to stop, it doesn't start the next one: the rest of a step (a file to write, say)
-        used to run after the person had pressed Stop. `_settle` answers what was left.
+        used to run after the person had pressed Stop. `settle` answers what was left.
         """
         # New assistant turn → reset the per-turn dedup sets so a repeated
         # signature is counted once for THIS turn (genuine same-turn fan-out of
@@ -3577,6 +3652,7 @@ class QueryEngine:
         answered = 0
         for ev in self.executor.execute(cleaned_calls):
             if ev.kind == "tool_call":
+                self._begun += 1
                 _poke_browser(self.state, activity=running_label(ev.data.get("name", "")))
             if ev.kind != "tool_result":
                 yield ev
@@ -3714,7 +3790,7 @@ class _Announced:
     """Tells of a call while the model still writes it: which tool, what about, how many lines."""
 
     def __init__(self) -> None:
-        self._call = written_calls.Underway()
+        self._call = calls_in_words.Underway()
         self._last: tuple = ()
         self._at = 0.0
 

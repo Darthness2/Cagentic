@@ -151,7 +151,7 @@ class Config(dict):
     def __init__(self, values: dict) -> None:
         super().__init__(values)
         self.base: dict[str, Any] = copy.deepcopy(values)
-        self.stamp = 0  # of the file, when `reread` last looked at it
+        self.stamps: dict[tuple[str, ...], int] = {}  # of the file, when `reread` last looked
         self.mistake = ""  # what it said about the file then
 
 
@@ -433,20 +433,20 @@ def save(cfg: dict) -> None:
 def reread(cfg: dict, *keys: str) -> str:
     """Take over what config.json says now about these settings. "", or what is wrong with it.
 
-    For the ones that people write there by hand, going by a server's own instructions. The app
-    only read them when it started, and closing its window doesn't end it.
+    For the ones that people write there by hand, going by a server's own instructions, and for what
+    a terminal sets. The app only read them when it started, and closing its window doesn't end it.
     """
     if not isinstance(cfg, Config):
         return ""
     try:
         stamp = config_path().stat().st_mtime_ns
-        if stamp == cfg.stamp:
+        if stamp == cfg.stamps.get(keys):
             return cfg.mistake
         raw = _patiently(config_path().read_bytes)
     except OSError:
         return cfg.mistake
     with _SAVE_LOCK:
-        cfg.stamp, cfg.mistake = stamp, ""
+        cfg.stamps[keys], cfg.mistake = stamp, ""
         try:
             stored = _parse(raw)
         except ValueError as exc:

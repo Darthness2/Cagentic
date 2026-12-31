@@ -35,28 +35,36 @@ RECLAIM = "reclaim"
 
 Event = tuple[str, str]
 
-# [THINK] is how Mistral's reasoning models spell it.
-_TAGS = ("<think>", "</think>", "<thinking>", "</thinking>", "[THINK]", "[/THINK]")
-_TOKEN_RX = re.compile(r"\n|`+|~{3,}|</?tool>|(?i:</?think(?:ing)?>)|\[/?THINK\]")
+# As the models of Mistral ([THINK]), Gemma 4 (<|channel>), Kimi, Seed and others spell it. A program
+# that knows the model keeps the thoughts apart itself; with a file from Hugging Face they often come
+# in the text.
+_PAIRS = {
+    **{f"<{name}>": f"</{name}>" for name in ("think", "thinking", "thought", "reasoning")},
+    "<seed:think>": "</seed:think>",
+    "<|channel>thought": "<channel|>",
+    "[THINK]": "[/THINK]",
+    "◁think▷": "◁/think▷",
+}
+_TAGS = (*_PAIRS, *_PAIRS.values())
+_TOOL_TAGS = ("<tool>", "</tool>", "<tool_call>", "</tool_call>")
+_ANY_TAG = "|".join(re.escape(tag) if tag[0] == "[" else f"(?i:{re.escape(tag)})" for tag in _TAGS)
+_TAG_RX = re.compile(_ANY_TAG)
+_TOKEN_RX = re.compile(r"\n|`+|~{3,}|</?tool(?:_call)?>|" + _ANY_TAG)
+_LONGEST_TAG = max(map(len, (*_TAGS, *_TOOL_TAGS)))
 _FENCE_LINE_RX = re.compile(r"^[ \t]*(?:`{3,}|~{3,})", re.MULTILINE)
 # "wrap it in <think>...</think>" names the pair. Anything longer between them is a thought.
 _MENTION_CHARS = 60
 
 
-def _may_have_tags(text: str) -> bool:
-    low = text.lower()
-    return "think>" in low or "thinking>" in low or "THINK]" in text
-
-
 def _held(text: str) -> int:
     """How much of the end of `text` could still turn into a tag."""
-    for start in range(max(0, len(text) - 10), len(text)):
+    for start in range(max(0, len(text) - _LONGEST_TAG), len(text)):
         tail = text[start:]
         if tail[0] == "<":
             tail = tail.lower()
-        elif tail[0] != "[":
+        elif tail[0] not in "[◁":
             continue
-        if any(tag.startswith(tail) and tag != tail for tag in (*_TAGS, "<tool>", "</tool>")):
+        if any(tag.startswith(tail) and tag != tail for tag in (*_TAGS, *_TOOL_TAGS)):
             return len(text) - start
     return 0
 
@@ -222,9 +230,9 @@ class Splitter:
     def _judge(self, token: str, before: str, buf: str, pos: int, final: bool) -> str:
         """What a tag is here: open, again (already open), close, text, or wait for more."""
         low = token.lower()
-        if low in ("<tool>", "</tool>"):
+        if low in _TOOL_TAGS:
             if not self._inside and not self._fence:
-                self._in_tool = low == "<tool>"
+                self._in_tool = low[1] != "/"
             return "text"
         if not self._inside:
             quoted = self._fence and self._fence != "?"
@@ -237,7 +245,7 @@ class Splitter:
             if closing is not None and closing.group() != "\n":
                 return "text"
             self._ticks = 0
-        if low[1] != "/":
+        if token in _PAIRS or low in _PAIRS:
             if self._inside:
                 return "again"
             if not before.strip():
@@ -342,7 +350,7 @@ def _merged(events: list[Event]) -> list[Event]:
 def split(text: str, reasoning: str = "") -> tuple[str, str]:
     """(reasoning, answer) of a finished message. `reasoning` is what came in its own field."""
     text, reasoning = text or "", reasoning or ""
-    if not _may_have_tags(text):
+    if not _TAG_RX.search(text):
         return reasoning.strip(), text.strip()
     splitter = Splitter()
     if reasoning:

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from . import storage
-from .config import config_dir
+from .config import _patiently, config_dir
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +79,7 @@ def save(proj: dict) -> Path:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_name, p)
+            _patiently(lambda: os.replace(tmp_name, p))
         except OSError:
             logger.warning("project save failed for %s", p, exc_info=True)
             try:
@@ -113,11 +113,10 @@ def delete(project_id: str) -> bool:
         p = _path(project_id)
     except ValueError:
         return False
-    deleted = storage.delete("projects", project_id)
-    if p.exists():
-        p.unlink()
-        return True
-    return deleted
+    # The file first, as with a chat: the next start imported one that was left behind.
+    existed = p.exists()
+    _patiently(lambda: p.unlink(missing_ok=True))
+    return storage.delete("projects", project_id) or existed
 
 
 def list_all() -> list[dict]:
