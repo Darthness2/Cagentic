@@ -16,6 +16,8 @@ publishes a release.
   full strength first, so the name came after the reply.
 - **"Thinking off" is heeded by more models:** Marlin 9B no longer thinks then, and Muse Glimmer 1.5,
   which can't stop thinking, keeps it as short as it can.
+- **The Reload button stays after Cagentic was restarted.** Sending the first message of a new chat
+  took it away, and nothing said any more why the message didn't go out.
 
 ## 0.7.1.1 — 2026-12-31
 

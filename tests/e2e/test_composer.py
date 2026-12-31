@@ -973,11 +973,17 @@ def test_after_a_restart_the_page_says_to_reload(page, app):
     assert page.evaluate("Object.values(_drafts())") == ["still there?"]
 
 
-def test_a_refused_message_is_not_lost_with_the_page(page, app):
+@pytest.mark.parametrize("known", [False, True])
+def test_a_refused_message_is_not_lost_with_the_page(page, app, known):
     # Reload stood there before the message was back in the box, and took it along.
     gw, _workspace = app
     page.evaluate("newChat()")
     gw.token = "made anew"
+    if known:
+        # Something the page asks by itself was refused first. Sending then cleared the empty chat,
+        # Reload with it, and it was never offered again.
+        page.evaluate("fetch('/api/notices').then(() => {})")
+        page.wait_for_selector(".note-row.err")
     # What came back is still being read.
     page.evaluate("() => { Response.prototype.json = () => new Promise(() => {}); }")
     page.fill("#input", "Is it still raining?")

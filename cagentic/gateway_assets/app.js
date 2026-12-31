@@ -21,13 +21,12 @@ window.fetch = (resource, options={}) => {
 };
 // The page's token is made anew each time the app starts. A page left open over a restart was
 // refused everything it asked, as "failed (403)", with no word on what to do.
-let _saidRestarted=false, _saidGone=null;
+let _saidRestarted=null, _saidGone=null;
 function sayRestarted(){
-  if(_saidRestarted) return;
-  _saidRestarted=true;
+  if(_saidRestarted?.isConnected) return;   // a chat that is cleared or left takes the note along
   _saidGone?.remove();   // it answers again
   setConnectionState('restarted');
-  addNote('Cagentic was restarted. Reload this page to go on. What you typed is kept.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
+  _saidRestarted=addNote('Cagentic was restarted. Reload this page to go on. What you typed is kept.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
 }
 let state = {
   chats: [], currentId: null, settings: {}, busy: false, bootReady: false, creatingChat: false,
