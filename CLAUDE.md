@@ -160,6 +160,8 @@ of a turn must be in an event or in the saved chat (`versions` for the arrows, f
 Thinking and answer are two channels from the client to the screen (`thinking` and `delta`, saved
 as `thinking` beside `content`). `reasoning.py` is the only place that reads `<think>` tags, for
 models that write them into their answer and for old chats; nothing else may cut them out again.
+A chat's name is asked for before its first reply, for at most `TITLE_PATIENCE`; a model that needs longer
+names it after the reply (`Gateway._name_later`), and the page hears of it from `/api/background`.
 Thoughts that go round (`reasoning.in_circles`: one passage, letter by letter, again and again) end
 the request, and the rest of that turn goes without. An answer is never judged that way.
 A tool call on its way is a third channel: clients hand on its pieces (`("call", (number, name,

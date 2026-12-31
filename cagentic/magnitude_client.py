@@ -27,7 +27,7 @@ from typing import Any
 import requests
 
 from .fmt import fmt_bytes
-from .ollama_client import OllamaError, OllamaUnreachableError
+from .ollama_client import SHORT_THOUGHTS, OllamaError, OllamaUnreachableError
 from .openai_client import OpenAIClient, OpenAIError, _make_call_id, read_usage
 
 _log = logging.getLogger(__name__)
@@ -52,8 +52,8 @@ _always_think: set[str] = set()
 # Whether each model can look at a picture.
 _sees: dict[str, bool] = {}
 _CANT_STOP_THINKING = re.compile(r"reasoning cannot be disabled", re.IGNORECASE)
-# How many tokens such a model may think before a short answer, whose own limit is for a few words.
-_THOUGHTS = 512
+# Those that were asked for a short answer without thoughts, and thought without a word about it.
+_think_anyway: set[str] = set()
 
 # Cagentic's dial names (Ollama's) and Magnitude's. The rest of the dials have no equivalent.
 _OPTIONS = {
@@ -382,20 +382,25 @@ class MagnitudeClient(OpenAIClient):
         """A few words for the app itself, such as a chat's name. Like `OllamaClient`'s."""
         if model not in _contexts:
             self._learn()
-        thinks = model in _always_think
+        thinks = model in _always_think or model in _think_anyway
         body = self._body(
             model,
             [{"role": "user", "content": prompt}],
             None,
-            {"temperature": 0.2, "num_predict": limit + _THOUGHTS * thinks},
+            {"temperature": 0.2, "num_predict": limit + SHORT_THOUGHTS * thinks},
         )
-        if not thinks:
+        if model not in _always_think:
             body["enable_thinking"] = False  # or it reasons about a name first, limit and all
         try:
-            message = self._post(body, stream=False).json()["choices"][0]["message"]
-        except (ValueError, KeyError, IndexError, TypeError):
+            choice = self._post(body, stream=False).json()["choices"][0]
+            message = choice["message"]
+            text, thoughts = message.get("content") or "", message.get("reasoning_content")
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             return ""
-        return str(message.get("content") or "")
+        if thoughts and not text and not thinks and choice.get("finish_reason") == "length":
+            _think_anyway.add(model)  # all it may write went into them
+            return self.short_answer(model, prompt, limit)
+        return str(text)
 
     @staticmethod
     def _calls(raw: list[dict]) -> list[dict]:

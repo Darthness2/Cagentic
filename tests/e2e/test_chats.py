@@ -132,6 +132,18 @@ def test_each_window_stays_in_the_chat_it_shows(app, window):
     assert here.inner_text("#conversationTitle") == "About apples for a pie"
 
 
+def test_a_name_that_comes_after_the_reply_is_shown_by_itself(app, window, monkeypatch):
+    # With a slow model a chat was called what had been typed, for good.
+    monkeypatch.setattr(gateway_module, "TITLE_PATIENCE", 0.1)
+    app.engine.client.title.clear()
+    page = window()
+    say(page, "one about some trees")
+    assert listed(page) == ["one about some trees"]
+    app.engine.client.title.set()
+    until(lambda: page.inner_text("#conversationTitle").startswith("About one"), True)
+    assert listed(page)[0].startswith("About one")
+
+
 def test_a_new_chat_is_in_the_list_before_it_has_a_name(app, window):
     page = window()
     say(page, "one about some trees")

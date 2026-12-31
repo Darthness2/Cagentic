@@ -12,6 +12,10 @@ publishes a release.
 - **Magnitude's small files (EQ1 to EQ8) can be downloaded and used.** They were offered with Ollama,
   which can't open them. They need Magnitude 0.3.60; Cagentic asks before it updates an older one.
 - **Cards from more models are drawn.** Muse Glimmer marks them as `json`, and they stood there as code.
+- **Chats get a real name with slow models too, and with ones that always think.** A model that needed
+  more than five seconds for the name was never asked again, and one that can't stop thinking ran out
+  of room before the name, so their chats were called what you had typed. Now they are named right
+  after the reply, without keeping you waiting.
 - **"Too big for this computer" is no longer said of Magnitude's models because of a long context
   length** in Settings. That setting is Ollama's. The label now says so when it is the context
   length, and not the model, that doesn't fit.
