@@ -642,6 +642,7 @@ log.addEventListener('scroll',()=>{
   _lastTop=top; syncJump();
 });
 // Before the scroll it causes: text arriving in between would take the step back.
+function goUp(top){ if(log.scrollTop>0) _stick=false; log.scrollTo({top}); syncJump(); }
 log.addEventListener('wheel',e=>{
   if(e.deltaY>=0||log.scrollTop<=0) return;
   // Over a code block or a list that scrolls by itself, the chat does not move.
@@ -6707,10 +6708,10 @@ function scrollsChat(e){
   const own=inUse(e.target,FIELDS)&&e.target!==input, long=e.target===input&&input.scrollHeight>input.clientHeight+2;
   if(own||long||e.altKey||e.shiftKey) return false;
   const page=log.clientHeight*.9;
-  if(!e.ctrlKey&&!e.metaKey&&(e.key==='PageUp'||e.key==='PageDown')){ log.scrollBy({top:e.key==='PageUp'?-page:page}); return true; }
+  if(!e.ctrlKey&&!e.metaKey&&(e.key==='PageUp'||e.key==='PageDown')){ if(e.key==='PageUp') goUp(log.scrollTop-page); else log.scrollBy({top:page}); return true; }
   // A small Mac has no Home and End, and goes there with Cmd and an arrow.
   const cmd=IS_MAC&&e.metaKey, top=e.key==='Home'||cmd&&e.key==='ArrowUp', end=e.key==='End'||cmd&&e.key==='ArrowDown';
-  if((e.ctrlKey||e.metaKey)&&!input.value&&(top||end)){ if(end) scrollDown(true); else log.scrollTo({top:0}); return true; }
+  if((e.ctrlKey||e.metaKey)&&!input.value&&(top||end)){ if(end) scrollDown(true); else goUp(0); return true; }
   return false;
 }
 // When Esc last found something open. A window takes a moment to fade away, and many press Esc twice:

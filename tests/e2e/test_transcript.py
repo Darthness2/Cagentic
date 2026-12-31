@@ -951,6 +951,24 @@ def test_the_view_stays_with_the_reply_whatever_is_typed(app, page) -> None:
     until(lambda: view(page)["pill"] == "Jump to latest message")
 
 
+@pytest.mark.parametrize(("key", "ctrl"), [("PageUp", False), ("Home", True)])
+def test_text_that_arrives_does_not_take_a_step_up_back(app, page, key, ctrl) -> None:
+    """Page Up in the message box did nothing now and then while a reply was written: the browser
+    tells of the step a moment later, and the text that came in between took it back."""
+    app[1].pace = 0.0
+    say(page, "long")
+    finish(page)
+    until(lambda: view(page)["below"] <= 1 and not view(page)["pill"])
+    page.evaluate(
+        """([key, ctrlKey]) => {
+          const press = {key, ctrlKey, bubbles: true, cancelable: true};
+          input.dispatchEvent(new KeyboardEvent('keydown', press)); scrollDown(); }""",
+        [key, ctrl],
+    )
+    until(lambda: view(page)["pill"] == "Jump to latest message")
+    assert view(page)["below"] > 100
+
+
 def test_an_answer_does_not_send_the_view_away_from_the_reply(app, page) -> None:
     """The card got smaller, the status line came below it, and the reply went on out of sight."""
     say(page, "long-ask")
