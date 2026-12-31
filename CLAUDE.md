@@ -127,7 +127,9 @@ front end is a renderer of that stream:
   `--background`. On macOS the icon is in the menu bar and must share pywebview's
   Cocoa loop (pystray `run_detached`; never `icon.stop()` there, it stops that
   loop). Everything else Mac-only — Cmd+Q vs the close button, Dock reopen, the
-  Dock icon while hidden, the `/usr/local/bin/cagentic` link — is in
+  Dock icon while hidden, the `/usr/local/bin/cagentic` link, the window without a bar of its own (its
+  three buttons sit in the page's top row: `install_title_bar`, `mac_bar.js`, `.mac-bar` in `app.css`,
+  and `tests/test_mac_real_window.py` tries it on a real Mac in the Desktop workflow) — is in
   `desktop_macos.py`, the only module allowed to import PyObjC. Its Windows counterpart is
   `desktop_windows.py` (where the window opens, the page's right click and zoom, the tray icon after
   sign-in, no sleep in the middle of work).

@@ -7,6 +7,7 @@ bar, Gatekeeper — is the Desktop workflow's macOS self-test and a person tryin
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import os
 import plistlib
@@ -552,6 +553,70 @@ def test_the_size_of_the_page_changes_on_a_mac_too(cocoa, monkeypatch):
     page.configuration = None
     app._set_up_page()  # the next start, with a web view that has no such setting
     assert sizes == [1.1, 1.25, 1.1, 1.1]
+
+
+# ----------------------------------------------------------- the window without a bar -----
+
+
+class _Button:
+    """One of the window's three, where macOS puts it: in a bar 28 high."""
+
+    def __init__(self, x: float, bar) -> None:
+        self.at = SimpleNamespace(
+            origin=SimpleNamespace(x=x, y=7.0), size=SimpleNamespace(width=14.0, height=14.0)
+        )
+        self.superview = lambda: SimpleNamespace(superview=lambda: bar)
+
+    def frame(self):
+        return copy.deepcopy(self.at)
+
+    def setFrameOrigin_(self, origin) -> None:
+        self.at.origin = origin
+
+
+def _mac_window():
+    bar = SimpleNamespace(
+        at=SimpleNamespace(origin=SimpleNamespace(y=672.0), size=SimpleNamespace(height=28.0))
+    )
+    bar.frame = lambda: copy.deepcopy(bar.at)
+    bar.setFrame_ = lambda frame: setattr(bar, "at", frame)
+    buttons = [_Button(x, bar) for x in (7.0, 27.0, 47.0)]
+    return SimpleNamespace(
+        bar=bar,
+        buttons=buttons,
+        standardWindowButton_=lambda kind: buttons[kind],
+        frame=lambda: SimpleNamespace(size=SimpleNamespace(height=700.0)),
+    )
+
+
+def test_the_windows_buttons_sit_in_the_middle_of_the_pages_top_row(monkeypatch):
+    """A grey bar with the app's name lay above the black page."""
+    window = _mac_window()
+    bar = desktop_macos._TitleBar(window)
+    monkeypatch.setattr(desktop_macos, "_bar", bar)
+    for zoom, middle, room in ((1.0, 28, 78), (2.0, 56, 39), (0.5, 14, 156)):
+        bar.zoom = zoom
+        desktop_macos._lay_out_title_bar()
+        desktop_macos._lay_out_title_bar()  # each change of the window's size does this again
+        assert [b.at.origin.x for b in window.buttons] == [20, 40, 60]
+        assert {window.bar.at.size.height - b.at.origin.y - 7 for b in window.buttons} == {middle}
+        assert window.bar.at.origin.y + window.bar.at.size.height == 700, "it hangs from the top"
+        assert desktop_macos.title_bar_room() == room
+    bar.full_screen = True
+    window.bar.at.size.height = 28.0
+    desktop_macos._lay_out_title_bar()
+    assert window.bar.at.size.height == 28.0, "in full screen they are macOS' own business"
+    assert desktop_macos.title_bar_room() == 0
+
+
+def test_the_page_makes_room_only_when_the_window_has_no_bar(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    for works in (True, False):
+        monkeypatch.setattr(desktop_macos, "install_title_bar", lambda window, tell: works)
+        app = desktop.DesktopApp(Path("app.log"))
+        app.window = SimpleNamespace(native=object())
+        app.on_before_show()
+        assert app._page_has_bar is works
 
 
 # ------------------------------------------------- the page's script policy on the Mac -----

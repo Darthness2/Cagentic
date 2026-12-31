@@ -4888,7 +4888,7 @@ async function boot(){
     // "Use ChatGPT or Claude instead", said the button on the start screen. The page asked for Ollama
     // again, with that as its last line.
     if(IS_DESKTOP&&new URLSearchParams(location.search).get('open')==='keys'){
-      history.replaceState(null,'',location.pathname+'?shell=desktop'); NO_MODEL[1].run();
+      history.replaceState(null,'',location.href.replace('&open=keys','')); NO_MODEL[1].run();
     }
   }catch(e){
     console.error('Opening failed:',e);
@@ -6449,6 +6449,8 @@ function syncThemeChrome(t){
 // and open the next launch in the same theme. A no-op in a browser tab.
 const IS_DESKTOP=new URLSearchParams(location.search).get('shell')==='desktop';
 if(IS_DESKTOP) document.documentElement.classList.add('shell-desktop');
+// On a Mac the window has no bar of its own: its three buttons sit in the top row (desktop_assets/mac_bar.js).
+if(IS_DESKTOP&&new URLSearchParams(location.search).get('bar')==='mac') document.documentElement.classList.add('mac-bar');
 let _desktopDark=null;
 function desktopThemeChanged(dark){
   if(!IS_DESKTOP) return;

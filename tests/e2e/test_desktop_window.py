@@ -210,3 +210,42 @@ def test_the_zoom_keys_on_a_mac_are_with_cmd(pg):
         assert called(pg) == [["zoom", step]]
     pg.keyboard.press("Control+Minus")
     assert called(pg) == []
+
+
+def test_the_top_row_is_the_title_bar_of_a_mac(pg):
+    """The Mac app's window has no bar of its own: its three buttons sit in the page's top row."""
+    left = "s => document.querySelector(s).getBoundingClientRect().left"
+    pg.goto(pg.url + "?shell=desktop&bar=mac")
+    pg.wait_for_selector("#input:enabled")
+    script = desktop._asset_path("mac_bar.js").read_text(encoding="utf-8")
+    for _ in range(2):  # it comes with every change
+        pg.evaluate(script + "\ncagenticBar.room(78)")
+    assert pg.evaluate(left, "#closeSessionsBtn") == 78
+    pg.click("#closeSessionsBtn")
+    pg.wait_for_timeout(500)  # the sidebar slides away
+    assert pg.evaluate(left, "#logsBtn") == 78, "it stays where it was"
+    assert pg.evaluate("called.filter(c => c[0] === 'drag_window').length") == 0
+
+    def drag(x: float, y: float) -> list:
+        pg.evaluate("called.length = 0")
+        pg.mouse.move(x, y)
+        pg.mouse.down()
+        pg.mouse.move(x + 30, y + 20, steps=5)
+        pg.mouse.up()
+        pg.mouse.move(x, y, steps=3)
+        return [name for name, *_ in pg.evaluate("called") if name == "drag_window"]
+
+    assert drag(700, 20) == ["drag_window"]
+    assert drag(98, 28) == [], "a button is a button"
+    assert drag(700, 90) == [], "below the row is the chat"
+    pg.mouse.dblclick(700, 20)
+    assert "title_bar_double_click" in [name for name, *_ in pg.evaluate("called")]
+
+    pg.evaluate("cagenticBar.room(0)")  # full screen
+    assert pg.evaluate(left, "#logsBtn") == 16
+
+    pg.set_viewport_size({"width": 760, "height": 520})  # the smallest window
+    pg.evaluate("cagenticBar.room(78)")
+    pg.evaluate("openSettings()")
+    top = "document.querySelector('.st-card').getBoundingClientRect().top"
+    assert pg.evaluate(top) >= 38, "Settings began under the buttons"
