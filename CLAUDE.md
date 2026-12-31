@@ -488,6 +488,7 @@ because the HTTP API has no public route for them. Rules that matter:
 - We stop only the `magnitude serve` this process started. Listing models never starts it;
   picking, loading, messaging or deleting one of its models does, and so does a download.
 - With nothing loaded, the one we started ends after some minutes (`Engine._rest`): it kept 900 MB.
+  Its list shows a load only once it has taken the order, so ours are counted (`Engine.at_work`).
 - A load frees the other engine first and waits until it has left the memory
   (`Gateway._make_room`), since each sizes itself against free memory. Choosing alone frees nothing.
 - A stopped download is deleted, where Magnitude would keep it and resume. Ours are noted in

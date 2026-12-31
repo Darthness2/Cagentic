@@ -342,6 +342,12 @@ class MagnitudeClient(OpenAIClient):
         return body
 
     def _post(self, body: dict, *, stream: bool) -> requests.Response:
+        from . import magnitude
+
+        with magnitude.engine.at_work():  # it may have to load the model first
+            return self._send(body, stream=stream)
+
+    def _send(self, body: dict, *, stream: bool) -> requests.Response:
         url = f"{self.base_url}/chat/completions"
         for attempt in (1, 2):
             if self._prepare is not None:
