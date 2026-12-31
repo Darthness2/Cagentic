@@ -1288,6 +1288,7 @@ def test_a_list_from_before_says_nothing_about_a_model_that_is_gone(gateway, mon
     answered.set()
     look.join(5)
     assert [m["state"] for m in gateway.memory_status()["models"]] == ["error"]
+    time.sleep(0.05)  # Windows' clock stands still for 16 ms, and one from the same moment won't do
     gateway.model_catalog()  # this one was asked for since
     assert gateway.memory_status()["models"] == []
 

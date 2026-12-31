@@ -1146,6 +1146,7 @@ def test_a_magnitude_that_is_too_busy_to_answer_is_not_taken_for_an_idle_one(
     cli.models = [record({"_tag": "Installed", "residencyState": {"_tag": "Ready"}})]
     assert magnitude.engine.ensure()
     monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    magnitude.engine.changed()  # a look that is still under way has seen it alive
     time.sleep(0.4)
     assert magnitude.engine.rows() == [] and not served[0].ended
     cli.error = "Magnitude can't be reached"
