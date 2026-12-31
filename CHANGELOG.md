@@ -29,15 +29,29 @@ publishes a release.
   instance. It joins the reply that is being written, and shows what was changed in the first one.
 - **The first message is never lost,** not even when Cagentic is closed during the reply. An app
   window, a terminal and a phone can use one chat: before, the last one to save won.
-- **A chat looks the same when you open it again.** Steps, times, cards and answered buttons stay as
-  they were.
+- **A chat looks the same when you open it again.** Steps, times, cards, answered buttons and what was
+  said on the way stay as they were, in the same order.
+- **A reply goes on after the laptop was closed,** and so do a command and a tool that were at work.
+  Hours of sleep counted as silence, so the reply ended half a second after you opened the lid.
+- **After a crash or a power cut the chat says so,** with Continue for a job that had begun and Try
+  again for a question. The question stood there with nothing under it.
+- **When a reply took longer than half a minute and you are somewhere else, a notification says that
+  it is done,** and a click on it opens the chat.
 - **Every version of a reply and of a question stays.** "2/3" with two arrows under it leafs through
   them, each with all that came after it, also when the chat is opened again. Editing an earlier
   message removed everything below it for good.
 - Edit and Regenerate hit the right message, also in a long chat.
 - Opening a chat doesn't move it to the top, and chats are named after what they are about.
 - **Word, Excel, PowerPoint and PDF files can be read.** A file that can't be is refused with the
-  reason, and Turkish and other letters in names and texts arrive as they are.
+  reason, and Turkish and other letters in names and texts arrive as they are. A PDF from a bank,
+  which may be opened but not changed, can be read too, and a damaged file is called damaged.
+- **A photo from a phone goes along, whatever its size.** One above 8 MB was refused.
+- **Cagentic stays quick however much is in it.** With many pictures in the chats the window opens in
+  0.4 seconds instead of 2.5. With 3,000 chats the page stood still for half a second after every
+  reply, and deleting a chat took more than a second.
+- **Ctrl+P prints the whole chat,** black on white. It was one page, cut off, with the message box on it.
+- Arabic, Hebrew and Persian read from right to left, and formulas such as binomials and remainders
+  are shown as formulas.
 - **A long chat stays readable after it was condensed** for the model, and room is made before every
   request. Ollama used to cut off the start of the chat without a word.
 - **Commands that hang are ended, with everything they started,** and what they had printed is kept.
@@ -56,6 +70,11 @@ publishes a release.
 - **Tuning no longer warns about the model we recommend.** A mixture of experts is made to run with a
   part of it on the processor. It said "Runs well" in one place, and "that makes it slower", in
   orange, in the other.
+- **Tools work with models that write the call into their text.** Qwen, Llama, GLM, Gemma, Mistral,
+  Granite and others each do it in their own way, and "<function=read_file>" stood there as the
+  answer while nothing happened. Thoughts between marks of their own stay out of the answer, too.
+- **A chat says so before it leaves this computer.** After a change from a local to a cloud model, a
+  line above the message box says that the next message takes the whole chat along, with the way back.
 - **A model that thinks in circles is stopped** and asked for its answer, without more thoughts. A
   small one went through the same paragraph thirty times in six minutes, and would have gone on until
   its context was full. All there was to see was "Thinking".
@@ -127,6 +146,12 @@ publishes a release.
   gone for a moment is made again. Both ended the reply, also at step 20 of a job.
 - A chat goes on when you change from one company's model to another's, and after a reply that a
   safety check stopped. Every later message was refused.
+- **The price under a reply is all of it,** with its helpers and the name of the chat. Long jobs with
+  GPT-6.2 and later cost about a third less, because what was sent before is paid once.
+- **A pasted key goes to the service it is from.** One from OpenRouter or Groq was sent to OpenAI,
+  which refused it.
+- LM Studio loads a model with room for 4,096 tokens until somebody changes that. Cagentic notices and
+  says so. After the first message the model had no tools any more, without a word.
 - DeepSeek, Kimi, Gemini and Mistral models can finish a job with tools. They ended at the second step.
 
 ### One look
@@ -165,6 +190,9 @@ publishes a release.
   what was found, the text of a page. All you could see before was one line, cut off.
 - **A file the model wrote stands at the end of the reply,** with Open and Show in folder. Open is
   there for documents, pictures and web pages, never for something that would run.
+- **What the model did to a file can be undone,** with one click in its step, until you quit Cagentic.
+- **An edit that is nearly right is made.** With one space too many in the text to replace, a small
+  model got "Couldn't edit" and tried again and again. Where only one place can be meant, it is done.
 - **Approving a change shows the text that changes,** not a patch's technical lines, and "Always
   allow" says what it covers: "Always allow writing any file".
 - The time under a reply leaves out the minutes it waited for your answer.
@@ -178,7 +206,8 @@ publishes a release.
 - "Allow … until I quit" stands apart from Approve. What you allowed stays in the chat until your
   next message, with Undo. It used to be on screen for a blink.
 - A plan you approved, or didn't, stays in the chat, also after you open it again.
-- A question from the model takes an answer in your own words first, and has a Skip button.
+- A question from the model takes an answer in your own words first, and has a Skip button. Once
+  answered it stands in the chat once.
 
 ### Helpers and work in the background
 
@@ -189,12 +218,23 @@ publishes a release.
   box what still runs in the background, with Stop.
 - **A helper says what it really did.** One that failed, or wasn't allowed to save its file, was shown
   as done, and the model reported success.
-- A helper can do no more than its chat may do without asking. It had the web where you had switched
-  it off.
+- A helper can do no more than its chat may do without asking, so sending one is no question any more.
+  It had the web where you had switched it off.
 - With a local model a helper begins to work much sooner, in our test after 7 seconds instead of 86.
 - Quitting asks when something still runs, an update waits for it, and after a power cut the chat says
   what was cut off.
 - Commands find programs that you installed while Cagentic was open.
+
+### Git, GitHub and hooks
+
+- **A commit shows which files go into it before you say yes,** and Stop ends the checks it waits for.
+  It refuses a file that still has the marks of a conflict in it.
+- Looking at a change or at the history starts no program that the folder itself names, and never waits
+  for a passphrase that nobody can type.
+- "What did I do in the last commit?" gets an answer, and a comment or an issue that can't be made says
+  why before you are asked for your yes.
+- **A hook copied from Claude Code works,** and one that is missing or broken says that nothing was
+  checked. Both were passed over in silence.
 
 ### Reminders, calendar and routines
 
@@ -210,7 +250,15 @@ publishes a release.
   comes from Cagentic, and a click on it opens the bell. It came from "PowerShell" and did nothing.
 - Reminders work in a new installation. They were switched off, and the model said "I'll remind you"
   all the same.
-- Calendar events take the same times, and an end like "16:00" or "2 hours".
+- Calendar events take the same times, and an end like "16:00" or "2 hours", and "Thursday 14:00-15:00"
+  is a start and an end.
+- **"What was on last month?" shows last month.** It listed the month to come, and so did "this week".
+- "Make it 10:00" keeps the day a reminder is for. One for Friday moved to tonight.
+- A goal, an event or a reminder that is there already isn't made a second time, and "delete all" no
+  longer deletes the one with "all" in its name.
+- You aren't asked to allow what can't be done, and the question shows what will be saved.
+- **"Is it too late to call?" gets an answer.** The model knew the day but not the hour, and guessed.
+- One notice that couldn't be read emptied the whole bell, and nothing after it rang.
 - **Routines run at their time and say how it went.** One made at 10 for 8 o'clock ran at once, a
   failed one said "Your day is on track", and a chat had to wait for them. Now a routine waits until
   you are done, its results have a chat of their own, and one that needs the web can have it.
@@ -251,6 +299,9 @@ publishes a release.
 - **A server may take its time to start, and when it can't you read why:** "npx isn't installed on this
   computer. It comes with Node.js". After ten seconds it was "timeout waiting for 'initialize'".
 - The question before a connected tool is used names the tool, its server and each value it is given.
+- "claude mcp add …", "codex mcp add …" and "npx …", which most pages show first, can be pasted there
+  too.
+- **Calendars and mailboxes are connected in Settings,** and the assistant knows which ones are.
 - **Connecting a calendar or a mailbox says whether it worked.** It is read at once, and what is wrong
   comes with what helps, such as the app password that Google, Apple and Yahoo ask for. A wrong
   password was "OK", and nothing ever arrived.
@@ -265,11 +316,13 @@ publishes a release.
 
 ### Charts and cards
 
+- **A chart, a table or another card stands in the reply, where the model made it.** It opened in a
+  panel that pushed the chat aside, and with the panel closed there was a button "1 outputs". Charts
+  are black, white and grey like the rest, and a long table scrolls in its place.
 - **Charts show what the model wrote and nothing it didn't.** Data in any of the usual shapes is
   read, "n/a" is a gap and not a number, and bars below zero are there. Weather, shares, sports and
   calendar cards no longer fill in things nobody said.
-- Text in charts is as large as the text around it, a Copy button takes tables to a spreadsheet, and
-  cards stand beside the chat from a window of 768 pixels up instead of on top of it.
+- Text in charts is as large as the text around it, and a Copy button takes tables to a spreadsheet.
 - A form can't be sent empty, and a list keeps its ticks.
 
 ### The window, the tray and updates
@@ -282,10 +335,37 @@ publishes a release.
   nothing has started by itself before. There it did nothing.
 - **An update can be cancelled and tried again,** keeps your choices, and is not blocked by an app in
   the tray. Uninstalling closes the app first.
+- **An update says what it waits for,** and can go ahead when that is only a server in the background,
+  which never ends by itself. Settings says why a check for updates failed.
 - A PC without WebView2 gets a sentence and a link instead of a white window, and the version from the
   zip starts.
 - On Linux, updates, quitting and Settings work in the app's window.
 - Your computer doesn't go to sleep in the middle of a reply or a download.
+
+### On Windows
+
+- **Commands arrive as they were written.** Git Bash took one of two backslashes away, and Stop didn't
+  reach what it had started.
+- **"Put it on my desktop" finds your desktop,** also when OneDrive has it. A second folder called
+  Desktop was made. Searching for a word no longer downloads your whole OneDrive.
+- **A program with a window stays open.** Notepad was closed after two minutes, with all you had typed.
+- **A table for Excel opens with its letters and in columns,** in countries with a comma in their
+  numbers too, and a script for PowerShell keeps its letters.
+- Lists from PowerShell come whole. Paths ended in "…".
+- A file that OneDrive or a virus scanner holds for a moment is waited for.
+- **Nothing that lies in your project's folder is started unasked.** Windows looks there first, so a
+  project with an `npx.cmd` or an `ollama.exe` of its own could have had it run.
+- "Open" asks which program to use for a file that has none yet, and when voice input can't work it
+  says that Windows key and H dictates.
+- After a flight, "at 15:00" means the clock of the place you are in.
+
+### On a Mac
+
+- **The window has the usual menus:** Undo and Redo, Minimize, a right click with Paste and spelling,
+  and Cmd with + and - for the size. Tab reaches every button.
+- **Messages come from Cagentic,** and a click on one opens its chat. They came from "Script Editor".
+- **The app works on macOS 11 to 13.2.** The window opened there, and nothing in it did anything.
+- Shortcuts leave your Mac's own ones alone, and it stays awake during a reply or a download.
 
 ### Your data
 
@@ -296,7 +376,9 @@ publishes a release.
 - A chat keeps the folder it works in, and opens when that folder is gone.
 - Theme, text size and voice stay when the port changes. When its port is taken, the app starts on
   another one and says so.
-- "Export everything" leaves out every key, also those inside addresses and command lines.
+- "Export everything" has your skills in it as well, and leaves out every key, also those inside
+  addresses and command lines.
+- The daily copies take 1 GB at most. With many photos in the chats they had several.
 - No website can find out that Cagentic runs here, or try pairing codes.
 
 ### The terminal
@@ -312,7 +394,16 @@ publishes a release.
 - A command shows what it printed, Ctrl-O shows all of it, and an approval is a question with one line
   of choices. "Not sandboxed" is said once, not under every command.
 - `cagentic -p "…" > file` writes the answer and nothing else.
-- `/rewind`, `/delete` and `/resume` mean the chat you see, and deleting asks first.
+- **`git diff | cagentic -p "Write a commit message"` reads what is piped into it,** and says how much
+  came. It answered without, and said nothing about it.
+- **Charts are drawn in the terminal too,** as a table with bars. One from a chat of the app stood there
+  as the code it is written in.
+- **An open terminal follows what you change in the app, and the app what you change there.** With
+  "Learn from chats" switched off in the app, a terminal that was open went on learning.
+- `/rewind`, `/delete` and `/resume` mean the chat you see, and deleting asks first. `/retry` keeps the
+  reply that was there.
+- **`/todo` shows your list,** and what runs in the background and what a team has found out come into
+  the chat, as in the app.
 - **`/load` and `/unload` are there,** and a message says that its model is being loaded, how big it is,
   and that Ctrl-C stops it.
 - **`/pull` says before the download** that a model can't chat or that your Ollama can't run it, and
@@ -455,6 +546,9 @@ publishes a release.
 - **A chat found by what was said opens at that place**, lit up for a moment, instead of at its end.
 - **A row in the chat list opens wherever you click it.** Only the words reacted, with 11 pixels
   above and below them that lit up and did nothing.
+- The search answers at once with hundreds of chats, and knows more words: "alarm", "microphone",
+  "disk space".
+- A chat's name keeps what belongs to it. "C# basics" stood there as "C basics".
 - A project's chats are indented under it, with "New chat" one click away, and opening one from
   the search opens its project in the list.
 - More chats fit in the list, above all in a small window, which had the tallest rows.
@@ -497,7 +591,12 @@ publishes a release.
 - **Deleting says exactly what goes and what stays.** "Erase all data" didn't mention projects,
   reminders and routines, and backups were kept for the last seven days you opened the app, which
   can be months. Now they go after 7 days, and a deleted chat is taken out of the file as well.
-- Every change says "Saved". Appearance, the voice and the send key changed without a word.
+- Every change says "Saved". Appearance, the voice and the send key changed without a word. What you
+  typed last is saved when the window closes, and the app follows what you change in a terminal.
+- **Replies are read aloud in their own language,** by a voice of this computer. It was a British voice
+  for everything, in Chrome often one that sends the text to Google.
+- Switches and chosen rows can be seen in Windows' contrast themes, shortcuts work with every keyboard,
+  and writing Japanese, Chinese or Korean no longer opens or sends things.
 - About says how an update is going in a sentence. The version stood there twice.
 - Notifications has a button that switches Reminders on when it is off, instead of a sentence about
   it. Devices is there when there is one.

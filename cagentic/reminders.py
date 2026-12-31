@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import stat
 import threading
@@ -223,6 +224,38 @@ def time_of(said: str) -> tuple[float, dict | None]:
     return moment.at, None
 
 
+def moved(known: Reminder, said: str) -> tuple[float, dict | None]:
+    """The new time of a reminder, and its new days when it comes back. What isn't said stays.
+
+    "Make it 10:00" about the one on Friday set it to ten in the evening of today, "Monday" lost
+    its hour, and one that comes back every day at nine rang at ten once.
+    """
+    now, old, rhythm = time.time(), known.due_at, known.rhythm()
+    if new := when.parse_repeat(said):
+        clock = rhythm.clock if rhythm else when.clock(old) if old else ""
+        if clock and not new.timed:
+            new = when.parse_repeat(f"{said} at {clock}") or new
+        return new.after(now), {"days": list(new.days), "time": new.clock}
+    if old and (at := when.shifted(said, max(old, now))):
+        if at <= now:
+            raise ValueError(f"'{said}' would be {when.say(at).removeprefix('on ')}, which is over")
+        return at, None
+    moment = when.parse(said)
+    if moment is None or moment.kind == "offset" or not old:
+        return time_of(said)
+    if rhythm and moment.kind == "clock":
+        new = when.parse_repeat(f"every day at {said}")
+        if new and new.timed:
+            new = when.Repeat(rhythm.days, new.minutes)
+            return new.after(now), {"days": list(new.days), "time": new.clock}
+    if moment.kind == "clock" or not moment.timed:
+        day, clock = (old, said) if moment.kind == "clock" else (moment.at, when.clock(old))
+        there = when.parse(f"{datetime.fromtimestamp(day):%Y-%m-%d} {clock}")
+        if there and there.at > now:
+            return there.at, None
+    return time_of(said)
+
+
 def _same_time(first: str, second: str) -> bool:
     one, other = when.parse(first), when.parse(second)
     if one and other:
@@ -253,7 +286,21 @@ def add_said(text: str, said: str = "", *, tags: list[str] | None = None) -> Rem
     """
     text, said = apart(text, said)
     due_at, repeat = time_of(said) if said else (None, None)
-    return add(text, due_at=due_at, tags=tags, repeat=repeat)
+    return add(thing(text), due_at=due_at, tags=tags, repeat=repeat)
+
+
+_ASKED = re.compile(
+    r"(?:(?i:please )?(?i:remind) (?:me|the user|user|him|her|them)(?: (?:to|that|about))?|to) (?=\w)"
+)
+
+
+def thing(text: str) -> str:
+    """What to do, out of "Remind me to call the bank.": that is how a small model passes it on, and
+    how the reminder then rang. The same one told twice is one, whichever way."""
+    text = " ".join(text.split())
+    said = _ASKED.sub("", text, count=1) if _ASKED.match(text) else text
+    said = said[:1].upper() + said[1:] if said != text and text[:1].isupper() else said
+    return said[:-1] if said.endswith(".") and not said.endswith("..") else said
 
 
 def _match(rems: list[Reminder], rid: str) -> Reminder | None:

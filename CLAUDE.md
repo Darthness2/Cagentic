@@ -165,11 +165,19 @@ nothing before a call is complete (`OllamaClient.silent_calls`), for a whole fil
 so with its models the page goes by the silence (`quietSoon` in `app.js`).
 A reply that was stopped, failed or cut off keeps what was written and says so in `ending`
 (`{how, text, code?}`, the codes are `ollama_client.ERROR_CODES`) on its last message, so it looks
-the same live and when the chat is opened again. One in which the app was killed has none, and
-`gateway._left_off` tells it by that. Every user message has an `_id`: edits,
+the same live and when the chat is opened again (`QueryEngine.settle`). A stored chat holds which
+program is writing in it (`answering`, `sessions.py`); one whose writer is gone was cut off by a crash
+and gets its ending when it is opened (`settle_cut_off`). Every user message has an `_id`: edits,
 regenerations and a queue name the message by it, never by a position. What an edit or a regenerate
 takes out of the chat stays with the message that took its place (`versions.py`, the "2/3" with two
 arrows), so nothing that rewrites a chat may drop `_versions`.
+
+A card (chart, table, list) is a fenced `hud` block in the answer and is drawn where it stands: there
+is one way from a reply's text to the page, `replyBlocks` and `fillCards` in `app.js`, live and saved.
+The terminal draws the same block with `cards.py`.
+What the sidebar says about a chat is `storage.summaries`, kept up by triggers, so no list reads whole
+chats. A file change can be undone in the app and in the terminal through `tools.revert_edits`, and a
+step names its change by `_edit`.
 
 ### State and permissions
 
@@ -244,7 +252,8 @@ system depends on:
 The tools stand on leaves that hold what went wrong before: `text_files.py` (a file keeps its
 encoding, byte order mark and line ends), `documents.py` (Office and PDF, with `aes.py` for a PDF
 that anybody may open and nobody may change), `search.py` (glob and
-grep, the same with and without ripgrep), `processes.py`, `web.py` and `web_text.py` (a page as the
+grep, the same with and without ripgrep), `known_folders.py` (where Desktop and Documents really are
+when OneDrive has them), `processes.py`, `web.py` and `web_text.py` (a page as the
 article a person reads; every hop checked, every wait with an end).
 
 **Every tool call the model emits must get exactly one result.** The assistant
@@ -430,7 +439,8 @@ if not, why, as a sentence. `Gateway.default_model`: what new chats begin with, 
 pick in the app, a terminal or Settings, and all that `config["model"]` ever holds; the open chat's
 model is another thing. `Gateway._model_after`: who comes next when that one is deleted, never a cloud
 model. On the page `modelNamed()` is what the header names and `choiceTaken()` what a message waits for.
-What is known about a cloud key is `providers.check_cloud`'s to say. The terminal has the same list and
+What is known about a cloud key is `providers.check_cloud`'s to say; what Cagentic asks a cloud model
+by itself goes through `providers.ask_briefly`, and `QueryEngine.count_cost` puts it on the bill. The terminal has the same list and
 names through `model_choice.py`, and downloads and loads through `terminal_models.Engines`.
 
 A message brings its model into memory as a step of its own, before the first request of the turn
@@ -487,6 +497,15 @@ block on a terminal prompt. `teams.py` holds long-lived teammate personas with
 mailboxes; `coordinator.py` ticks them, forking a sub-agent per teammate with
 non-empty mail. Exposed as `agent_call` / `agent_call_async` and the `teams`
 group.
+
+What ends in the background (`background.py`: a helper, a command, a team) goes to its chat through
+`background.tell`, into the version of the reply that sent it; `Gateway._hear` and
+`terminal_background.Beside` say so. A job is written down while it runs, with its process, so the next
+start (`background.catch_up`) can say that it was cut off and end a server that was left behind.
+
+There are three lists, and each tool points to the others (`tools._elsewhere`): the person's own to-dos
+are reminders without a time, `checklist` is the model's for one chat (`session["todos"]`), `tasks` are
+for longer projects.
 
 ### Workspaces, the browser bridge, and discovery
 

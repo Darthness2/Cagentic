@@ -1032,6 +1032,26 @@ def test_no_learning_when_turned_off_for_subagents_or_in_dry_run(tmp_path, passe
         assert storage.list_values(learn.NAMESPACE) == []
 
 
+@pytest.mark.parametrize("off", [("memory.learn", False), ("tool_groups", ["files"])])
+def test_learning_switched_off_in_another_window_counts_for_what_waits(
+    tmp_path, passes, off
+) -> None:
+    """A pass comes long after the last message, and an open terminal hears of the settings only
+    with the next one."""
+    from cagentic import config
+
+    client = _Client([json.dumps({"memories": [_fact("I study physics", "Mete studies physics")]})])
+    engine = QueryEngine(client, _state(tmp_path, tools_enabled=False), "m", stream=False)
+    _talk(engine, "hi", "I study physics")
+    app = config.load()
+    config.set_value(app, *off)
+    config.save(app)
+
+    _wait_until_quiet(engine)
+
+    assert client.asked == [] and memory.list_memories() == []
+
+
 @pytest.mark.parametrize("cloud", ["openai:gpt-4o", "gpt-oss:120b-cloud"])
 @pytest.mark.parametrize("leave", ["new_chat", "reopen"])
 def test_a_chat_with_a_local_model_is_not_shown_to_a_cloud_model(

@@ -124,6 +124,8 @@ _FAILED: tuple[tuple[str, str], ...] = (
     (r"the helper ended without an answer: (?P<why>.+)", "{why}"),
     (r"nothing was saved: no time could be read", "It didn\u2019t understand the time"),
     (r"nothing was saved: a reminder can't repeat", "A reminder can\u2019t repeat like that"),
+    (r"nothing was saved: an event here is once", "An event can\u2019t repeat here"),
+    (r"one [\w ]+ at a time, each by its id", "It has to do them one by one"),
     (r"nothing was saved: .+ is over\b", "That time is already over"),
     (r"nothing was saved: (?P<why>.+)", "{why}"),
     (

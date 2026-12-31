@@ -85,6 +85,7 @@ READ_ONLY: set[str] = {
     # Hands out the steps of a skill, a file read_file may read as well.
     "skill",
     "reminder_list",
+    "clock",
     "goal_list",
     "calendar_event_list",
     "personal_briefing",

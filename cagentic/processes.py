@@ -346,6 +346,11 @@ class _Family:
     `taskkill /T` goes from parent to child. In Git Bash a program takes the place of the shell that
     started it, and that shell is gone: nothing leads from the command to its dev server. A job
     object holds them all, whoever started them, and lets them run on when it is closed.
+
+    It has a second one inside it, for build tools that start a helper outside of every job: they
+    are told "access denied" where a job doesn't allow that. One job alone that allows it is no
+    good. Git Bash asks, and then starts everything outside, so Stop left a server running again.
+    From the inner one they get out, and the outer one still has them.
     """
 
     def __init__(self, proc: subprocess.Popen) -> None:
@@ -385,12 +390,16 @@ class _Family:
                 ("memory", ctypes.c_size_t * 4),
             ]
 
-        # A build tool that starts its helper outside of every job would be told "access denied".
+        inner = kernel32.CreateJobObjectW(None, None)
         limits = Limits(flags=0x800)  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
-        kernel32.SetInformationJobObject(self._job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
-        if not kernel32.AssignProcessToJobObject(self._job, int(getattr(proc, "_handle"))):
-            _log.info("no job for a command (Windows error %s)", ctypes.get_last_error())
-            self.close()
+        kernel32.SetInformationJobObject(inner, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+        for job in (self._job, inner):
+            if not kernel32.AssignProcessToJobObject(job, int(getattr(proc, "_handle"))):
+                _log.info("no job for a command (Windows error %s)", ctypes.get_last_error())
+                if job == self._job:
+                    self.close()
+                break
+        kernel32.CloseHandle(inner)  # it is there for as long as something runs in it
 
     def running(self) -> list[int]:
         """The command-line programs among them that haven't ended. The others have a window, like
@@ -498,7 +507,7 @@ def _end_tree(pid: int, look: Callable[[], Any]) -> None:
     if os.name == "nt":
         try:
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                [program("taskkill") or "taskkill", "/F", "/T", "/PID", str(pid)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

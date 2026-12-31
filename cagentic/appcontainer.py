@@ -68,7 +68,8 @@ def grant_command(path: Path, sid: str) -> list[str]:
     (OI)(CI) makes the ACE inheritable, and Windows applies it to what is
     already there, so a workspace is granted once, not file by file.
     """
-    return ["icacls", str(path), "/grant", f"*{sid}:(OI)(CI)M", "/Q"]
+    icacls = processes.program("icacls") or "icacls"
+    return [icacls, str(path), "/grant", f"*{sid}:(OI)(CI)M", "/Q"]
 
 
 def child_environment(base: dict[str, str], scratch: Path) -> dict[str, str]:

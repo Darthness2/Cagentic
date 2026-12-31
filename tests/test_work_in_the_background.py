@@ -1035,12 +1035,16 @@ def test_a_retry_that_gets_no_reply_ends_nothing(terminal, ollama, monkeypatch, 
     model = ollama.models["big"]
     at_work = []
 
+    def is_gone() -> None:
+        _until(ollama.worked)  # the helper has asked it already, only the retry finds it gone
+        del ollama.models["big"]
+
     def is_back() -> None:
         at_work.extend(background.running())
         ollama.models["big"] = model
         its_end(ollama)
 
-    lines = ("In the background", lambda: ollama.models.pop("big"), "/retry", is_back, "")
+    lines = ("In the background", is_gone, "/retry", is_back, "")
     typed(terminal, monkeypatch, *lines)
     out = capsys.readouterr().out
     assert len(at_work) == 1 and "the earlier one stays" in out

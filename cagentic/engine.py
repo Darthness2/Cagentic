@@ -1225,7 +1225,7 @@ Who you are: warm, attentive, and unflappable. You're the friend who remembers t
 You help with anything a personal assistant would: {abilities}.
 
 Environment:
-- Today is {_today()}.
+- Today is {_today()}.{" What time it is, the tool clock says." if "reminders" in groups else ""}
 - Computer:       {shell_description(config, "shell" in groups)}
 - User home dir:  {home}
 - Working dir:    {workspace}
@@ -2647,6 +2647,7 @@ class QueryEngine:
         prompt: str,
         *,
         display_prompt: str | None = None,
+        piped: str = "",
     ) -> Iterator[Message]:
         """Run one user turn, firing the Stop hook however the turn ends.
 
@@ -2656,7 +2657,7 @@ class QueryEngine:
         next to each `done` yield would have missed two of them.
         """
         start = len(self.messages)
-        turn = self._submit_message(prompt, display_prompt=display_prompt)
+        turn = self._submit_message(prompt, display_prompt=display_prompt, piped=piped)
         ending: dict | None = STOPPED
         self._turn_open = self._declined = False
         learn.passes.reply_begins()
@@ -2756,7 +2757,9 @@ class QueryEngine:
             self._sight[key] = sight
         return self._sight.get(key)
 
-    def user_message(self, prompt: str, visible_prompt: str) -> tuple[dict, list[Message]]:
+    def user_message(
+        self, prompt: str, visible_prompt: str, piped: str = ""
+    ) -> tuple[dict, list[Message]]:
         """The message a turn adds to the chat, and what to say about the files with it."""
         prompt = self._command_filled_in(prompt)
         user_msg = process_user_input(prompt, workspace=self.state.workspace, home=self.state.home)
@@ -2774,6 +2777,12 @@ class QueryEngine:
             said = f"This model can't see pictures, so it only got {it}."
             hint = "Choose one that can, and ask again."  # the app has a button for it
             notes.append(Message("warn", {"text": said, "topic": "unseen", "hint": hint}))
+        if piped:
+            # Added only here, so that an "@~/.ssh/id_rsa" in it attaches nothing: it can come from
+            # anywhere, a web page for example. The chat shows it like something pasted.
+            piped = f"\n\n--- What came through the pipe ---\n{piped}"
+            user_msg["content"] += piped
+            visible_prompt += piped
         if str(user_msg.get("content") or "") != visible_prompt:
             # Display-only metadata is deliberately stripped by
             # normalize_messages_for_api, so providers still receive the full
@@ -2814,6 +2823,7 @@ class QueryEngine:
         prompt: str,
         *,
         display_prompt: str | None = None,
+        piped: str = "",
     ) -> Generator[Message, None, None]:
         """Run one user turn.
 
@@ -2821,7 +2831,7 @@ class QueryEngine:
         ``display_prompt`` is the text the user actually submitted. Keeping the
         two separate prevents a saved web chat from changing shape after reload
         and exposing a large inline attachment as if the user had pasted it into
-        the composer.
+        the composer. ``piped`` is what another program handed over with it.
         """
         # `_usage` accumulates for the whole session, so a per-turn figure has
         # to be a delta against this snapshot. Without it the "tokens ... in"
@@ -2874,7 +2884,7 @@ class QueryEngine:
             # Allowed, with something to say. It goes in as context the model
             # reads rather than as chat the user has to scroll past.
             prompt = f"{prompt}\n\n[hook] {prompt_note}"
-        user_msg, notes = self.user_message(prompt, visible_prompt)
+        user_msg, notes = self.user_message(prompt, visible_prompt, piped)
         # In the chat before anyone is told: a front end that is gone by then (Stop pressed, window
         # closed) ends the turn at the next line, and the message was on the page but never saved.
         self.messages.append(user_msg)

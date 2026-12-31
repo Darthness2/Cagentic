@@ -1843,12 +1843,16 @@ class Gateway:
             self.config["yolo"] = False
 
     def _follow_settings_file(self) -> None:
-        """Take over what a terminal has set since: the name, the tools, whether to learn.
+        """Take over what a terminal has set since: the name, the tools, whether to learn, the rules.
 
         The app read the file when it started, and it stays in the tray for weeks. "Learning from
-        chats is off", said a terminal, and the app went on learning.
+        chats is off", said a terminal, and the app went on learning. After "/rules deny …" the app
+        went on doing it, and a /login there never reached it.
         """
-        keys = ("user_name", "tool_groups", "memory", "system_prompt", "response_style")
+        keys = (
+            *("user_name", "tool_groups", "memory", "system_prompt", "response_style"),
+            *("permissions", "github", "insecure_ssl"),
+        )
         before = {key: copy.deepcopy(self.config.get(key)) for key in keys}
         _config.reread(self.config, *keys)
         new = {key: self.config.get(key) for key in keys if self.config.get(key) != before[key]}
@@ -1862,6 +1866,18 @@ class Gateway:
             known = resolve_groups(named) & set(TOOL_GROUPS)
             if known or not groups:  # none by a known name: a slip in a file edited by hand
                 self._apply_shared_runtime_setting("tool_groups", None if groups is None else known)
+        if "permissions" in new:
+            rules = new["permissions"] if isinstance(new["permissions"], dict) else {}
+            self.engine.state.update(permission_rules=copy.deepcopy(rules))
+        if "github" in new:
+            self._apply_shared_runtime_setting(
+                "github.token", _config.get_value(self.config, "github.token")
+            )
+            self._github_said = {}  # that was about the one before
+        if "insecure_ssl" in new:
+            self._apply_shared_runtime_setting(
+                "insecure_ssl", command_utils.boolean_value(new["insecure_ssl"], False)
+            )
         if "system_prompt" in new:
             self._user_system_prompt = str(new["system_prompt"] or "").strip()
         if new.get("response_style") in RESPONSE_STYLES:

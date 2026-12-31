@@ -363,3 +363,28 @@ def test_a_message_of_the_system_shows_no_formatting():
     )
     assert proactive.plain(text) == "Today\n• Call the dentist\n• git push"
     assert proactive.plain("2 * 3 * 4 and snake_case_name") == "2 * 3 * 4 and snake_case_name"
+
+
+def test_one_notice_that_cannot_be_read_does_not_empty_the_bell():
+    """A time that is no number, or no title, as another version may write it: the bell stayed empty,
+    and nothing rang any more."""
+    now = time.time()
+    reminders.add("Call Ben", due_at=now - 60)
+    proactive.scan(now=now)
+    (good,) = proactive.list_notifications()
+    for field, wrong in (
+        ("created_at", "soon"),
+        ("expires_at", {"at": 1}),
+        ("at", [1]),
+        ("title", None),
+        ("id", ""),
+        ("body", None),
+        ("kind", 7),
+        ("fingerprint", None),
+    ):
+        odd = {**good, "id": "nodd", "kind": "routine", "ref": "gone", field: wrong}
+        storage.put("os_notifications", "nodd", odd, now)
+        assert "Call Ben" in [item["title"] for item in proactive.board()["items"]], field
+        assert proactive.unread_count() >= 1
+        proactive.still_open(now + 86400)
+        proactive.prune(now)

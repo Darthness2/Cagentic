@@ -94,6 +94,25 @@ def _read(text: str) -> str:
         ("yesterday at 15:00", "2026-12-24 15:00"),
         ("now", "2026-12-25 17:27"),
         (str(int(NOW * 1000)), "2026-12-25 17:27"),
+        # As a model or a program writes it.
+        ("+30m", "2026-12-25 17:57"),
+        ("PT1H30M", "2026-12-25 18:57"),
+        ("27-12-2026 09:00", "2026-12-27 09:00"),
+        ("2026-12-27 0900", "2026-12-27 09:00"),
+        ("at 1930", "2026-12-25 19:30"),
+        # Longer than a day: the first one of it, and the last one of what ends.
+        ("in april", "2027-04-01"),
+        ("June 2027", "2027-06-01"),
+        ("next year", "2027-01-01"),
+        ("end of the month", "2026-12-31"),
+        ("Ende April", "2027-04-30"),
+        ("by the end of the week", "2026-12-25"),
+        ("end of next week", "2027-01-01"),
+        ("new year's eve at 6pm", "2026-12-31 18:00"),
+        # Half past five on Christmas Day.
+        ("christmas", "2026-12-25"),
+        ("this afternoon", "2026-12-25 17:59"),
+        ("this evening", "2026-12-25 19:00"),
         # Never a guess: the caller asks for a date instead.
         ("3/4 09:00", "?"),
         ("Friday, December 26 at 9:00", "?"),
@@ -109,6 +128,9 @@ def _read(text: str) -> str:
         ("friday or saturday", "?"),
         ("after lunch", "?"),
         ("next weekend", "?"),
+        ("this week", "?"),
+        ("last month", "?"),
+        ("in 2008", "?"),
         ("may", "?"),
         ("am", "?"),
         ("", "?"),
@@ -127,6 +149,15 @@ def test_what_people_and_models_write(said, meant):
         ("every friday at 3", "every Friday at 15:00"),
         ("jeden Morgen um 7", "every day at 07:00"),
         ("her pazartesi 10:00", "every Monday at 10:00"),
+        ("every week on Tuesday at 10", "every Tuesday at 10:00"),
+        ("Tuesday and Thursday evenings at 7", "every Tuesday and Thursday at 19:00"),
+        ("every mon/wed/fri 7am", "every Monday, Wednesday and Friday at 07:00"),
+        ("Friday to Sunday at 9", "every Friday, Saturday and Sunday at 09:00"),
+        ("hafta içi her gün 8'de", "every weekday at 08:00"),
+        ("0 8 * * 1-5", "every weekday at 08:00"),
+        ("30 7 * * 1,3,7", "every Monday, Wednesday and Sunday at 07:30"),
+        ("0 9 * * *", "every day at 09:00"),
+        ("0 9 1 * *", ""),
         ("every 2 hours", ""),
         ("monthly on the 1st", ""),
         ("friday at 3", ""),
@@ -147,6 +178,11 @@ def test_what_comes_back(said, meant):
         ("Wait 5 minutes", "Wait 5 minutes", ""),
         ("Prepare for tomorrow", "Prepare for tomorrow", ""),
         ("Call Dr. May", "Call Dr. May", ""),
+        ("Finish it by the end of the week", "Finish it", "by the end of the week"),
+        # What it is about, and no time to ring at.
+        ("Read about the crisis in 2008", "Read about the crisis in 2008", ""),
+        ("Ask Ben about the trip in March", "Ask Ben about the trip in March", ""),
+        ("Take a pill at 8 am and 8 pm", "Take a pill at 8 am and 8 pm", ""),
     ],
 )
 def test_the_time_in_a_sentence(sentence, rest, time):
@@ -372,12 +408,133 @@ def test_a_week_that_is_asked_about_has_all_its_days():
     for said, days in (("next week", 7), ("nächste Woche", 7), ("weekend", 2), ("tomorrow", 1)):
         assert _days(start=said) == _days(start=said, end=said) == days, said
     assert _days(start="today", end="next week") == 14 - noon.weekday()
-    assert _days(start="next month") == when.lasts("next month") in (28, 29, 30, 31)
-    assert when.lasts("next month", datetime(2027, 1, 31, 12).timestamp()) == 28
+    assert _days(start="next month") == when.period("next month")[1] in (28, 29, 30, 31)
+    assert when.period("next month", datetime(2027, 1, 31, 12).timestamp())[1] == 28
     # To set something to next week is still to set it to one day.
     assert "Monday" in _call("calendar_event_add", title="Dentist", start="next week")
-    assert "Those days weren't understood" in _call("calendar_event_list", start="last week")
+    assert "Those days weren't understood" in _call("calendar_event_list", start="some day")
     assert "Those days" not in _call("calendar_event_list", start="next week")
+
+
+@pytest.mark.parametrize(
+    ("said", "first", "days"),
+    [
+        ("this week", "2026-12-21", 7),
+        ("letzte Woche", "2026-12-14", 7),
+        ("this month", "2026-12-01", 31),
+        ("last month", "2026-11-01", 30),
+        ("the next 5 days", "2026-12-25", 5),
+        ("past 3 days", "2026-12-22", 4),
+        ("next weekend", "2027-01-02", 2),
+        # The nearest one: March is ahead, and November has just been.
+        ("March", "2027-03-01", 31),
+        ("november", "2026-11-01", 30),
+        ("2027", "2027-01-01", 365),
+        ("friday", "", 0),
+    ],
+)
+def test_days_that_are_asked_about(said, first, days):
+    """ "What was on last week?" was answered with the month to come."""
+    found = when.period(said, NOW)
+    assert (found and (f"{found[0]}", found[1])) == ((first, days) if first else None)
+
+
+def test_the_calendar_tells_what_is_over_and_what_comes_later():
+    now = time.time()
+    personal_os.create_event("Meeting", start_at=now - 7200, end_at=now - 3600)
+    personal_os.create_event("Dentist", start_at=now + 50 * 86400)
+    listed = _call("calendar_event_list", start="yesterday", end="tomorrow")
+    assert "over)" in listed and "Dentist" not in listed
+    # "When is my dentist appointment?" was looked up in the next 30 days: there is none.
+    assert "After that comes Dentist" in _call("calendar_event_list")
+
+
+def test_monday_to_friday_is_one_week_whatever_day_it_is():
+    """On a Wednesday the Friday came first, and the days "weren't understood"."""
+    start, end = personal_os.asked_span("monday", "friday")
+    assert round((end - start) / 86400) == 5
+    assert datetime.fromtimestamp(start).weekday() == 0
+
+
+def test_from_when_to_when_in_one_piece():
+    """ "Thursday 14:00-15:00" was no time at all."""
+    for said, meant in (
+        ("2027-01-07 14:00-15:30", "on Thursday 7 January at 14:00 to 15:30"),
+        ("7 January 2027 2-3pm", "on Thursday 7 January at 14:00 to 15:00"),
+        ("7 January 2027 11-1pm", "on Thursday 7 January at 11:00 to 13:00"),
+        ("2027-01-10 to 2027-01-14", "on Sunday 10 January to Thursday 14 January, all day"),
+        ("from 14:00 to 15:00 on 2027-01-07", "on Thursday 7 January at 14:00 to 15:00"),
+    ):
+        both = when.from_to(said, NOW)
+        assert both, said
+        start, end, all_day = personal_os.event_span(*both)
+        event = {"start_at": start, "end_at": end, "all_day": all_day}
+        assert personal_os.say_span(event, NOW) == meant, said
+    assert when.from_to("2027-01-07 14:00", NOW) is None
+    assert "14:00 to 15:30" in _call(
+        "calendar_event_add", title="Meeting", start="2027-01-07 14:00-15:30"
+    )
+
+
+def test_an_event_that_should_come_back_is_said_to_be_once():
+    """It was saved once under an "OK", and the person was told that it is every week."""
+    answer = _call("calendar_event_add", title="Gym", start="every monday at 18:00")
+    assert answer.startswith("ERROR") and "reminder_add" in answer
+    assert personal_os.list_events() == []
+    answer = _call("calendar_event_add", title="Mum", start="2027-03-03", recurrence="yearly")
+    assert answer.startswith("OK") and "doesn't come back ('yearly')" in answer
+    assert "come back" not in _call(
+        "calendar_event_add", title="Dad", start="2027-03-04", repeat=False
+    )
+
+
+def test_an_event_told_twice_is_one_with_what_is_new_in_it():
+    _call("calendar_event_add", title="Dentist", start="2027-01-04 15:00")
+    again = _call("calendar_event_add", title="dentist", start="2027-01-04T15:00:00")
+    assert again.startswith("OK") and "it was there already" in again
+    more = _call(
+        "calendar_event_add",
+        title="Dentist",
+        start="2027-01-04 15:00",
+        end="16:30",
+        location="Main Street 4",
+    )
+    assert "15:00 to 16:30, Main Street 4" in more
+    (event,) = personal_os.list_events()
+    assert event["location"] == "Main Street 4"
+
+
+def test_a_new_time_leaves_what_it_does_not_name():
+    """ "Make it 10:00" about the one on Monday set it to ten in the evening of today, "Tuesday"
+    lost its hour, and one that comes back every day rang at the new hour once."""
+
+    def moved(said: str) -> datetime:
+        assert _call("reminder_update", id="ben", when=said).startswith("OK"), said
+        return datetime.fromtimestamp(reminders.list_all()[0].due_at)
+
+    day = datetime.now() + timedelta(days=20)
+    _call("reminder_add", text="Call Ben", when=f"{day:%Y-%m-%d} 15:00")
+    assert moved("10:00") == day.replace(hour=10, minute=0, second=0, microsecond=0)
+    assert f"{moved('monday'):%A %H:%M}" == "Monday 10:00"
+    then = moved(f"{day:%Y-%m-%d} 15:00")
+    assert moved("an hour later") == then + timedelta(hours=1)
+    assert moved("2 days earlier") == then + timedelta(hours=1, days=-2)
+    assert _call("reminder_update", id="ben", when="90 days earlier").startswith("ERROR")
+
+    _call("reminder_add", text="Pills", when="every day at 21:00")
+    assert "every day at 22:00" in _call("reminder_update", id="pills", when="22:00")
+    assert "every weekday at 22:00" in _call("reminder_update", id="pills", when="every weekday")
+    assert "every weekday at 08:00" in _call("reminder_update", id="pills", when="8 am")
+
+
+def test_an_event_moved_by_an_hour():
+    _call("calendar_event_add", title="Meeting", start="2027-01-04 15:00", end="16:30")
+    later = _call("calendar_event_update", id="meeting", start="an hour later")
+    assert "16:00 to 17:30" in later
+    assert "16:00 to 18:00" in _call("calendar_event_update", id="meeting", end="30 min later")
+    # The day for both of them, as small models give it: how long it takes wasn't said.
+    moved = _call("calendar_event_update", id="meeting", start="2027-01-05", end="2027-01-05")
+    assert "Tuesday 5 January" in moved and "16:00 to 18:00" in moved
 
 
 def test_a_goal_says_what_is_wrong_with_it():
@@ -388,8 +545,26 @@ def test_a_goal_says_what_is_wrong_with_it():
         "ERROR: nothing was saved"
     )
     assert "50%" in _call("goal_update", title="learn spanish", progress=0.5)
+    assert "25%" in _call("goal_update", title="learn spanish", progress="3 of 12 lessons")
+    assert "percentage" in _call("goal_update", title="learn spanish", progress="6 km")
+    assert "nothing to change" in _call("goal_update", title="learn spanish")
     assert "completed)" in _call("goal_update", id="spanish", status="done")
     assert [g["title"] for g in personal_os.list_goals()] == ["Learn Spanish"]
+
+
+def test_a_goal_by_april_is_over_when_april_begins():
+    def day(said: str) -> str:
+        return f"{datetime.fromtimestamp(personal_os.target_day(said)):%m-%d}"
+
+    assert (day("by April"), day("April"), day("this year")) == ("04-01", "04-30", "12-31")
+
+
+def test_the_same_goal_twice_is_one():
+    """After that every change by its name failed: "matches 2"."""
+    _call("goal_create", title="Run 10 km", target="2027-04-01")
+    assert "it was there already" in _call("goal_create", title="run 10 km", target="2027-05-01")
+    (goal,) = personal_os.list_goals()
+    assert f"{datetime.fromtimestamp(goal['target_at']):%Y-%m-%d}" == "2027-05-01"
 
 
 def test_the_card_shows_what_is_agreed_to():
@@ -405,6 +580,12 @@ def test_the_card_shows_what_is_agreed_to():
     (kept,) = reminders.list_all()
     assert "Call the dentist" in card("reminder_delete", id=kept.id)
     assert "every weekday at 08:00" in card("reminder_update", id=kept.id, when="weekdays at 8")
+    assert "when: tomorrow at 10:00" in card("reminder_update", id=kept.id, when="an hour later")
+    assert "when: in 20 minutes" in card("reminder_update", id=kept.id, when="in 20 minutes")
+    assert "without a time" in card("reminder_update", id=kept.id, when="")
+    # As it will be kept, with the year of the next one.
+    tidied = card("reminder_add", text="Remind me to pay.", when="31 dec 2025")
+    assert tidied.startswith("text: Pay\nwhen: ") and "2025" not in tidied
     assert "on Monday 4 January at 15:00 to 16:00" in card(
         "calendar_event_add", title="Meeting", start="2027-01-04 15:00"
     )
