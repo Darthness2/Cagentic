@@ -883,6 +883,27 @@ def test_a_finished_download_whose_model_is_gone_again_is_not_offered(dialog: Di
     assert row.count() == 0
 
 
+def test_a_deleted_model_is_not_counted_among_the_loaded_ones(dialog: Dialog) -> None:
+    """ "3 models loaded" stood over the two rows that were left, until the page looked again."""
+    names = ["gemma3:4b", "llama3.2:3b", "qwen3:4b"]
+
+    def loaded(names: list[str]) -> dict:
+        rows = [{"name": n, "state": "loaded", "size": 2 * GB, "error": ""} for n in names]
+        return {"available": True, "ollama": "running", "big": False, "models": rows}
+
+    dialog.says[INSTALLED] = {"available": True, "models": [model(n) for n in names]}
+    dialog.says[LOADED] = loaded(names)
+    dialog.open("Installed")
+    total = dialog.page.locator("#modelsModal [data-mem-total]:visible")
+    sync_api.expect(total).to_contain_text("3 models loaded")
+    dialog.page.evaluate("clearTimeout(mem.timer)")  # its next look by itself is far off
+    left = {"available": True, "models": [model(n) for n in names[1:]]}
+    dialog.says["/api/models/delete"] = dialog.says[INSTALLED] = left
+    dialog.says[LOADED] = loaded(names[1:])
+    dialog.delete()
+    sync_api.expect(total).to_contain_text("2 models loaded", timeout=1000)
+
+
 # -- a repository's files -----------------------------------------------------------
 
 

@@ -9305,7 +9305,7 @@ function mbDelete(model){
       const r=await api('/api/models/delete',{model,then});
       mb.deleting.delete(key);
       if(r.settings) adoptSettings(r.settings,since);
-      mbTakeInstalled(r); redraw();
+      mbTakeInstalled(r); redraw(); memPoll(); // or it is counted among the loaded ones for seconds
       const first=forNew&&r.settings&&r.settings.default_model;
       if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label+'.'+(first?' New chats begin with '+modelTitle(first)+' now.':''));
     }catch(e){ mb.deleting.delete(key); redraw(); mbToast(e.message||'Couldn’t delete the model. Try again.',true); }
