@@ -385,7 +385,10 @@ def test_what_is_typed_before_a_reply_has_ended_is_read_ahead_of_as_well(
     pg.type("#input", "And now?")
     assert pg.evaluate("state.busy")
     until(pg, "!state.busy")
-    pg.wait_for_timeout(400)
+    deadline = time.monotonic() + 5  # it was looked at after 0.4 s, and a busy computer took longer
+    while len(ollama.read) == before and time.monotonic() < deadline:
+        pg.wait_for_timeout(30)
+    pg.wait_for_timeout(200)  # and no more often than that
     assert len(ollama.read) == before + 1
     assert [m["role"] for m in ollama.read[-1]] == ["system", "user", "assistant", "user"]
 

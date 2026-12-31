@@ -5530,7 +5530,9 @@ class Gateway:
         """
         provider, name = _parse_model(self._model_spec)
         if provider != "ollama" or not name:
-            return {"local": False, "model": name}
+            # What the meter under the chat says. The page showed the number saved for Ollama here:
+            # 64K, about a model of Magnitude's that reads 128K.
+            return {"local": False, "model": name, "context": self._open_window()}
         limits = _build_client(self.config, "ollama").model_limits(name)
         return {
             "local": True,
@@ -5540,6 +5542,14 @@ class Gateway:
             "auto_context": min(tuning.AUTO_CONTEXT, limits.get("context") or tuning.AUTO_CONTEXT),
             "longest": self._longest_context(name, limits.get("context") or 0),
         }
+
+    def _open_window(self) -> int:
+        """How much the open chat's chosen model reads at once, by the same rule as the meter."""
+        engine, spec = self._open.engine, self._model_spec
+        if engine._spec == spec:
+            return engine.context_window()
+        # The engine keeps the old model until its reply has ended.
+        return command_utils.context_window(self.config, model_spec=spec)
 
     def _longest_context(self, name: str, made_for: int) -> dict[str, int | None]:
         """How long a context this computer has room for with an installed model."""

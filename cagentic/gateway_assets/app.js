@@ -7691,12 +7691,19 @@ async function tnLoadStatus(){
 // What an empty box means for this model. It was read as 0: "0K tokens", the slider at the far left,
 // and a warning that so little leaves no room for the chat, on every new installation.
 function tnAuto(){ return (_tuneStatus&&_tuneStatus.auto_context)||32768; }
+// Whether the chosen model has a context length of its own, which nothing on this page changes.
+function tnElsewhere(){ return !!(_tuneStatus&&_tuneStatus.local===false&&_tuneStatus.model); }
 function tnCtxHint(value){
   const el=$('#tnCtxHint'), max=_tuneStatus&&_tuneStatus.limits&&_tuneStatus.limits.context;
   let text='How much of the chat the model can see at once, in tokens. Longer uses more memory.'+(value?'':' Automatic is '+tnK(tnAuto())+'.')+(max?' This model supports up to '+tnK(max)+'.':''), warn=true;
   // What this computer has room for comes first: too much of it is a load that takes minutes and fails.
   const room=(_tuneStatus&&_tuneStatus.longest)||{}, asked=Math.min(value||tnAuto(),max||Infinity);
-  if(_tuneStatus&&_tuneStatus.local===false&&_tuneStatus.model){ text='Only for models that run with Ollama.'; warn=false; }
+  if(tnElsewhere()){
+    // The number saved for Ollama is told apart from this model's, or it is taken for it.
+    const spec=state.settings.model, who=isBig(spec)?'Magnitude':atHome(spec)?providerName(spec):'';
+    text=(who?'Set by '+who+' for this model.':'What this model can read at once, in tokens.')+
+      ' For models that run with Ollama you have '+(!value?'automatic':value%1024?value.toLocaleString(UI_LANG):tnK(value))+'.'; warn=false;
+  }
   else if(room.slow===0) text='This model needs more memory than this computer has, however short the context.';
   else if(room.slow&&asked>room.slow) text='This computer has room for about '+tnK(room.slow)+' with this model. With more it probably won\u2019t load.';
   // Below 8K there is no room for a chat, so that is no advice.
@@ -7715,6 +7722,10 @@ function tnPaintCtx(){
   range.max=stops.length-1;
   if(range!==document.activeElement&&!_tnMoving) range.value=at<0?stops.length-1:at;
   range.setAttribute('aria-valuetext',(length?'':'Automatic, ')+tnK(tokens)+' tokens');
+  // The slider stood at Ollama's 64K while the meter under the chat said 128K, and both were right.
+  const own=tnElsewhere()&&_tuneStatus.context||0;
+  $('#tnCtxOwn').hidden=!!own; $('#tnCtxOther').hidden=!own;
+  $('#tnCtxOther').textContent=own?ctxTokens(own,own)+' tokens':'';
   if(!_tnMoving) tnCtxHint(length);
 }
 function tnFill(){

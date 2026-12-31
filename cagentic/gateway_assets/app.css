@@ -2488,6 +2488,8 @@ kbd {
 .st-range output { font: var(--fs-xs) var(--code); color: var(--text-2); width: 34px; text-align: right; }
 /* Tuning: a slider with the exact number beside it, and boxes wide enough for "Auto (0.95)". */
 .st-range.wide { width: 280px; flex: none; }
+.st-range.wide[hidden] { display: none; }
+.st-fixed { flex: none; font-size: var(--fs-sm); color: var(--text-2); }
 #stPane-tuning .st-input.narrow { width: 112px; flex: none; }
 #stPane-tuning input[type=number] { appearance: textfield; -moz-appearance: textfield; }
 #stPane-tuning input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }

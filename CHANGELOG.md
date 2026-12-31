@@ -21,6 +21,9 @@ publishes a release.
   which can't stop thinking, keeps it as short as it can.
 - **The Reload button stays after Cagentic was restarted.** Sending the first message of a new chat
   took it away, and nothing said any more why the message didn't go out.
+- **Settings > Tuning shows the context length your model really has.** With a model that runs with
+  Magnitude, LM Studio or a cloud service it showed the number saved for Ollama, so it could say 64K
+  while the chat said 128K.
 
 ## 0.7.1.1 — 2026-12-31
 
