@@ -894,18 +894,21 @@ def test_the_context_of_one_of_magnitudes_models_is_a_slider_of_its_sizes(gw, pg
         "usual": 131072,
     }
 
-    def change(route):
-        asked.append(route.request.post_data_json)
+    def change(model, tokens):
+        asked.append({"model": model, "tokens": tokens})
         if refuse:
-            route.fulfill(status=409, json={"error": "This model is writing a reply."})
-            return
-        status["context"] = asked[-1]["tokens"]
-        route.fulfill(json=status)
+            return {"error": "This model is writing a reply."}, 409
+        status["context"] = tokens
+        return status, 200
 
-    pg.route("**/api/tuning", lambda r: r.fulfill(json=status))
-    pg.route("**/api/models/context", change)
+    # In the gateway, not on the way to it: an answer Playwright gives in its place got lost now
+    # and then on a busy machine, and the slider waited for it for good.
+    gw.tuning_status, gw.set_model_context = lambda: status, change
     pg.evaluate("openSettings('tuning')")
     until(lambda: pg.evaluate("_tuneStatus") is not None)
+    # The gateway here has another model, and every answer of its own that came in between put that
+    # one back: the slider was gone for a moment, now and then just as the key was pressed.
+    pg.evaluate("adoptModel=()=>{}")
     show = "s=>{ ++_tuneAsk; _tuneStatus=s; state.settings.model='" + big + "'; tnFill(); }"
     pg.evaluate(show, status)
     slider, value, hint = (pg.locator(s) for s in ("#tnBigRange", "#tnBigVal", "#tnCtxHint"))
