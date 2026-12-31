@@ -1617,6 +1617,19 @@ def test_the_library_knows_the_models_of_today():
     assert {"qwen3.8:27b", "ornith-1.5:9b", "mistral-5-nano:95b-a7b", "lfm2.5:8b"} <= have
 
 
+def test_what_is_too_big_for_this_computer_comes_last_in_the_library() -> None:
+    """On a laptop the list began with four red "Too big" rows, and seven of the first ten were."""
+    laptop = hardware.Hardware(ram=16 * 1024**3)
+    rows = model_hub.search_library("", laptop)
+    too_big = [set(row["fits"].values()) == {"no"} for row in rows]
+    assert too_big == sorted(too_big) and not too_big[0] and too_big[-1]
+    # Whoever types a name gets that one first, whether it fits or not.
+    assert model_hub.search_library("qwen3-coder", laptop)[0]["name"] == "qwen3-coder"
+    # And where everything fits, it is the order of the list.
+    here = [row["name"] for row in model_hub.search_library("", hardware.Hardware(ram=2**43))]
+    assert here == [entry["name"] for entry in model_hub.OLLAMA_LIBRARY if entry["name"] in here]
+
+
 def test_a_model_that_cannot_chat_is_listed_only_for_who_asks():
     everything = [m["name"] for m in model_hub.search_library("")]
     assert not any("embed" in name for name in everything) and "bge-m3" not in everything
