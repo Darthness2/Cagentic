@@ -6109,7 +6109,8 @@ async function send(text,presentation={}){
     clearThinking(); finishTurn(done);
     return;
   }
-  const shown=shownChat();
+  const shown=shownChat(), said=$('#appToast');
+  if(said&&said._about&&said._about!=='download') said.onclick(); // that a model couldn't be loaded: the chat says it from here on
   if(log.querySelector('.j-empty')) clearLog();
   const optimistic=addUser(text,presentation);
   // The first message gives a chat its id. What is typed from here on is filed under it: under

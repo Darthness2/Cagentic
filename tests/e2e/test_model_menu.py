@@ -1214,6 +1214,26 @@ def test_a_load_that_fails_under_a_message_is_told_once(gw, pg, ollama, monkeypa
     expect(pg.locator("#appToast.show")).to_have_count(0)
 
 
+def test_the_notice_about_a_failed_load_makes_way_for_the_next_message(
+    pg, ollama, monkeypatch
+) -> None:
+    """It stayed for its eight seconds, over the question that was asked meanwhile, and said word for
+    word what the line under that question said."""
+
+    def load(*_a, **_k):
+        raise ModelMemoryError("This model ran out of memory.")
+
+    monkeypatch.setattr(ollama, "load", load)
+    notice = pg.locator("#appToast.show")
+    pg.evaluate("m => loadModel(m)", QWEN)
+    expect(notice).to_contain_text("This model ran out of memory.")
+    pg.fill("#input", "hi")
+    pg.press("#input", "Enter")
+    expect(notice).to_have_count(0, timeout=1000)
+    expect(pg.locator(".ending .note-text")).to_have_text("This model ran out of memory.")
+    expect(notice).to_have_count(0)
+
+
 def test_a_second_try_to_load_takes_back_what_was_said_of_the_first(
     gw, pg, ollama, monkeypatch
 ) -> None:
