@@ -2766,6 +2766,7 @@ function waysOut({how,code,text},note){
   // Words that did arrive have Copy and Regenerate under them. A thought alone, or nothing, does not.
   if(how==='stopped') return note.parentElement?.matches('.assistant-content')||note.previousElementSibling?.matches('.msg-row.assistant:not(.tool-only)')?[]:[again];
   if(says('raise the limit in')) return [go,tune('Raise the limit','max_steps')];
+  if(says('or raise the context length')&&_ctxUsage?.adjustable) return [go,tune('Raise the context length','num_ctx')];
   if(says('Say "continue"')) return how==='failed'?[go,again]:[go];
   // Another one was chosen since, in whatever way, and what stopped the model before says nothing
   // about it. The question stood there without an answer and without a button that asks it.

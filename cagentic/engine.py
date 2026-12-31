@@ -260,6 +260,15 @@ _IN_CIRCLES = (
 # as `ending` and shown under it, so a stopped or failed reply looks the same in front of the
 # person and after they come back to it. Never sent to the model.
 STOPPED = {"how": "stopped", "text": "This reply was stopped."}
+CUT_SHORT = {
+    "how": "length",
+    "text": 'The reply reached its length limit. Say "continue" to get the rest.',
+}
+CONTEXT_FULL = {
+    "how": "length",
+    "text": 'The reply ends here because the model\'s context is full. Say "continue" to get the '
+    "rest, or raise the context length in Settings > Tuning.",
+}
 CLOSED_AT_ONCE = {"how": "stopped", "text": "Cagentic was closed before it answered."}
 CLOSED = {
     "how": "cut",
@@ -3120,13 +3129,7 @@ class QueryEngine:
                     f"Turn thinking off, or raise the {'context length' if full else 'longest reply'}"
                     ", in Settings > Tuning."
                 )
-            text = 'The reply reached its length limit. Say "continue" to get the rest.'
-            if full:
-                text = (
-                    'The reply ends here because the model\'s context is full. Say "continue" to get '
-                    "the rest, or raise the context length in Settings > Tuning."
-                )
-            return {"how": "length", "text": text}
+            return dict(CONTEXT_FULL if full else CUT_SHORT)
         if reply.end == "circles":
             return _failed(
                 "The model kept thinking the same thing over and over, so Cagentic stopped it. Turn "
