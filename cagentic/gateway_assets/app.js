@@ -6072,7 +6072,8 @@ function withMentions(text,attachments){
 // window once more instead of sending.
 $('#attachBtn').onclick=()=>{ input.focus({preventScroll:true}); $('#fileInput').click(); };
 $('#fileInput').addEventListener('change',e=>{
-  if(_fileQuestion&&e.target.files.length&&!input.value.trim()) startWith('Summarize this file');
+  // Selected, so that a question of one's own takes its place, and Enter sends it as it is.
+  if(_fileQuestion&&e.target.files.length&&!input.value.trim()){ startWith('Summarize this file'); input.select(); }
   _fileQuestion=false; addFiles(e.target.files); e.target.value='';
 });
 input.addEventListener('paste',e=>{
