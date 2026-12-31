@@ -2253,7 +2253,8 @@ class QueryEngine:
             "fewer_tools": self.tool_groups() != active_groups(self.state.tool_groups),
             "files": self.instruction_labels(),
             # Only a local model's window is a setting here.
-            "adjustable": parse_model(self._spec)[0] == "ollama" and not self._reads_no_more(),
+            "adjustable": parse_model(self._spec)[0] in ("ollama", "magnitude")
+            and not self._reads_no_more(),
         }
 
     def _reads_no_more(self) -> bool:
@@ -2264,8 +2265,13 @@ class QueryEngine:
         """
         from .providers import parse_model
 
-        if parse_model(self._spec)[0] == "ollama":
+        provider, name = parse_model(self._spec)
+        if provider == "ollama":
             return self._model_maximum() == self.context_window()
+        if provider == "magnitude":  # as much as was chosen for it, of the sizes it offers
+            from . import magnitude
+
+            return self.context_window() >= max(magnitude.known_sizes(name), default=0)
         return not self.own_server()
 
     def _more_room(self) -> str:

@@ -4728,6 +4728,26 @@ class Gateway:
             return {"error": str(exc)}, 502
         return self.memory_status(wait=False), 200
 
+    def set_model_context(self, model: str, tokens: Any) -> tuple[dict, int]:
+        """How long a chat one of Magnitude's models takes. It keeps that itself, for each model."""
+        provider, name = _parse_model((model or "").strip())
+        if provider != "magnitude" or not magnitude.valid_model(name):
+            return {"error": "That isn't a model that runs with Magnitude."}, 400
+        if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens <= 0:
+            return {"error": "The context length must be a whole number of tokens."}, 400
+        # The model is loaded again for it: between two steps of a reply that is a wait of minutes.
+        if self._at_work(model):
+            busy = "This model is writing a reply. Change its context length when that is done."
+            return {"error": busy}, 409
+        if self.big_memory.turn_of(name) is not None:
+            busy = "This model is still loading. Change its context length when that is done."
+            return {"error": busy}, 409
+        try:
+            magnitude.engine.set_context(name, tokens)
+        except (OllamaError, RuntimeError) as exc:
+            return {"error": str(exc)}, 502
+        return self.tuning_status(), 200
+
     def _make_room(self, engine: str, hold: Callable[[str], bool], turn: int) -> None:
         """Before a load by *engine*: have the other one free what it holds, as Ollama does among
         its own models, and wait until it has.
@@ -5490,7 +5510,11 @@ class Gateway:
         if provider != "ollama" or not name:
             # What the meter under the chat says. The page showed the number saved for Ollama here:
             # 64K, about a model of Magnitude's that reads 128K.
-            return {"local": False, "model": name, "context": self._open_window()}
+            told = {"local": False, "model": name, "context": self._open_window()}
+            if provider == "magnitude" and name:
+                sizes = magnitude.engine.context_sizes(name)
+                told.update(sizes=sizes, usual=magnitude.usual_size(sizes))
+            return told
         limits = _build_client(self.config, "ollama").model_limits(name)
         return {
             "local": True,
@@ -8172,6 +8196,11 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/models/ahead":
             gw.read_ahead(self._shown_chat(self._body(), away=True))
             self._json({"ok": True})
+            return
+        if path == "/api/models/context":
+            data = self._body()
+            result, status = gw.set_model_context(str(data.get("model") or ""), data.get("tokens"))
+            self._json(result, status=status)
             return
         if path == "/api/models/unload":
             data = self._body()

@@ -2775,7 +2775,7 @@ function waysOut({how,code,text},note){
   const again=['Try again',()=>regenerate(note)], go=['Continue',()=>send('Continue')];
   // With nobody else here to ask, the menu held the model that had just failed, and nothing more.
   const other=readyModels().some(m=>memKey(m.spec)!==memKey(spec))?['Try another model',()=>toggleModelMenuSoon(0,()=>regenerate(note))]:['Get another model',()=>openModels()];
-  const tune=(label,dial)=>[label,()=>openSettings('tuning',{focus:'#tn-'+dial})];
+  const tune=(label,dial)=>[label,()=>openSettings('tuning',{focus:dial==='num_ctx'&&isBig(spec)?'#tnBigRange':'#tn-'+dial})];
   const setup=(label,at)=>[label,()=>openSettings('models',{focus:at})];
   // Words that did arrive have Copy and Regenerate under them. A thought alone, or nothing, does not.
   if(how==='stopped') return note.parentElement?.matches('.assistant-content')||note.previousElementSibling?.matches('.msg-row.assistant:not(.tool-only)')?[]:[again];
@@ -5298,6 +5298,9 @@ function memPaint(){
   });
   paintOllamaStrip();
   if(tnOpen()) tnPaintStatus();
+  // Magnitude says what sizes a model takes only while it runs, which it does now.
+  const ofBig=state.settings.model;
+  if(tnOpen()&&isBig(ofBig)&&_tuneStatus&&!tnSizes().length&&_tnSizesFor!==ofBig&&modelState(ofBig).kind==='loaded'){ _tnSizesFor=ofBig; tnLoadStatus(); }
   // "Couldn't be loaded" goes when it is loaded again, or gone.
   const said=$('#appToast'); if(said&&said._about&&said._about!=='download'&&(mem.rows.get(said._about)||{}).state!=='error') said.onclick();
 }
@@ -7658,7 +7661,7 @@ $('#stDeleteAll').onclick=()=>{
 // dial in data-tune and posts only that one; an empty box is "automatic" (null). What the
 // model allows comes from /api/tuning, asked for when the pane opens rather than on every
 // settings read, because it talks to Ollama.
-let _tuneStatus=null, _tuneAsk=0, _tnMoving=false;
+let _tuneStatus=null, _tuneAsk=0, _tnMoving=false, _tnSizesFor='';
 const TN_CTX=[4096,8192,16384,24576,32768,49152,65536,98304,131072,196608,262144,524288,1048576];
 const TN_THINK=$('#tnThinkHint').textContent;
 const tnK=n=>n%1024===0||n>=10240?Math.round(n/1024)+'K':n.toLocaleString(UI_LANG);
@@ -7680,15 +7683,34 @@ async function tnLoadStatus(){
 function tnAuto(){ return (_tuneStatus&&_tuneStatus.auto_context)||32768; }
 // Whether the chosen model has a context length of its own, which nothing on this page changes.
 function tnElsewhere(){ return !!(_tuneStatus&&_tuneStatus.local===false&&_tuneStatus.model); }
+// The sizes Magnitude offers for the chosen model. It takes no others, and keeps one for each model.
+function tnSizes(){ return isBig(state.settings.model)&&tnElsewhere()&&_tuneStatus.sizes||[]; }
+let _tnBigMoving=false, _tnBigSaving=false;
+async function tnSetBig(tokens){
+  const model=state.settings.model, range=$('#tnBigRange'), kept=document.activeElement===range;
+  _tnBigSaving=true; range.disabled=true; stStatus('Saving…');
+  try{
+    const got=await api('/api/models/context',{model,tokens});
+    if(state.settings.model===model){ ++_tuneAsk; _tuneStatus=got; }
+    stStatus('Saved'); refreshContextMeter(); memPoll();
+  }catch(e){ stStatus(e.message||'Couldn’t change the context length. Try again.',true); }
+  _tnBigSaving=_tnBigMoving=false; range.disabled=false; tnFill();
+  if(kept&&tnOpen()) range.focus({preventScroll:true});
+}
 function tnCtxHint(value){
   const el=$('#tnCtxHint'), max=_tuneStatus&&_tuneStatus.limits&&_tuneStatus.limits.context;
   let text='How much of the chat the model can see at once, in tokens. Longer uses more memory.'+(value?'':' Automatic is '+tnK(tnAuto())+'.')+(max?' This model supports up to '+tnK(max)+'.':''), warn=true;
   // What this computer has room for comes first: too much of it is a load that takes minutes and fails.
   const room=(_tuneStatus&&_tuneStatus.longest)||{}, asked=Math.min(value||tnAuto(),max||Infinity);
-  if(tnElsewhere()){
+  if(tnSizes().length>1){
+    const at=_tnBigMoving?tnSizes()[+$('#tnBigRange').value]:_tuneStatus.context;
+    text='How much of the chat this model can see at once, in tokens. Longer uses more memory. A change loads the model again with your next message, which can take a few minutes.'; warn=false;
+    // Measured with a 35B model on a 16 GB card: at 768K half as fast as at 128K, and 15 s to the first word.
+    if(at>_tuneStatus.usual){ text='With more than '+tnK(_tuneStatus.usual)+', this model can get a lot slower.'; warn=true; }
+  } else if(tnElsewhere()){
     // The number saved for Ollama is told apart from this model's, or it is taken for it.
     const spec=state.settings.model, who=isBig(spec)?'Magnitude':atHome(spec)?providerName(spec):'';
-    text=(who?'Set by '+who+' for this model.':'What this model can read at once, in tokens.')+
+    text=(who?'Set by '+who+' for this model.'+(isBig(spec)&&!tnSizes().length?' Load it to change this.':''):'What this model can read at once, in tokens.')+
       ' For models that run with Ollama you have '+(!value?'automatic':value%1024?value.toLocaleString(UI_LANG):tnK(value))+'.'; warn=false;
   }
   else if(room.slow===0) text='This model needs more memory than this computer has, however short the context.';
@@ -7710,8 +7732,13 @@ function tnPaintCtx(){
   if(range!==document.activeElement&&!_tnMoving) range.value=at<0?stops.length-1:at;
   range.setAttribute('aria-valuetext',(length?'':'Automatic, ')+tnK(tokens)+' tokens');
   // The slider stood at Ollama's 64K while the meter under the chat said 128K, and both were right.
-  const own=tnElsewhere()&&_tuneStatus.context||0;
-  $('#tnCtxOwn').hidden=!!own; $('#tnCtxOther').hidden=!own;
+  const own=tnElsewhere()&&_tuneStatus.context||0, sizes=tnSizes(), big=sizes.length>1;
+  $('#tnCtxOwn').hidden=!!own; $('#tnCtxOther').hidden=!own||big; $('#tnCtxBig').hidden=!big;
+  if(big&&!_tnBigMoving){
+    const at=sizes.findIndex(n=>n>=own), slide=$('#tnBigRange');
+    slide.max=sizes.length-1; slide.value=at<0?sizes.length-1:at;
+    slide.setAttribute('aria-valuetext',ctxTokens(own,own)+' tokens'); $('#tnBigVal').textContent=ctxTokens(own,own);
+  }
   $('#tnCtxOther').textContent=own?ctxTokens(own,own)+' tokens':'';
   if(!_tnMoving) tnCtxHint(length);
 }
@@ -7753,7 +7780,7 @@ function tnPaintStatus(){
     (slow?'. '+memWhy(row)+(cpu<100&&(row.context||Infinity)>16384&&(tuned.num_gpu==null||row.reload)?' A shorter context leaves more room on the card.':''):mem.unified?' of memory.':', all of it on the graphics card.')+
     (row.reload?' Your next message loads it again, with the settings you have now.':'');
   const text=st.kind==='none'?'No model is chosen yet.'
-    :isBig(spec)?'Magnitude runs this one, and sets its context length and memory itself.'
+    :isBig(spec)?'Magnitude runs this one, and manages its memory itself.'
     :st.kind==='cloud'?(atHome(spec)?'This one runs at '+providerName(spec)+', which has settings of its own.':'This is a cloud model.')+' Only thinking, steps, how the chat is shortened and, if it takes one, temperature affect it.'
     :appGone()?'Cagentic isn\u2019t responding, so how it is loaded isn\u2019t known.'
     :!mem.known?(mem.ollama==='slow'?'Ollama isn\u2019t answering right now, so how it is loaded isn\u2019t known.':'Checking how it is loaded\u2026')
@@ -7815,10 +7842,19 @@ $('#tn-num_ctx').addEventListener('input',()=>{ clearTimeout(tnPaintCtx.soon); t
 for(const type of ['pointerup','change','blur']) $('#tnCtxRange').addEventListener(type,()=>{ _tnMoving=false; });
 $('#tnCtxRange').addEventListener('input',e=>{ const n=tnStops()[+e.target.value]; _tnMoving=true; $('#tn-num_ctx').value=n; tnCtxHint(n); });
 $('#tnCtxRange').addEventListener('change',e=>tnSave('num_ctx',tnStops()[+e.target.value]));
+$('#tnBigRange').addEventListener('input',e=>{
+  const n=tnSizes()[+e.target.value]; _tnBigMoving=true;
+  $('#tnBigVal').textContent=ctxTokens(n,n); e.target.setAttribute('aria-valuetext',ctxTokens(n,n)+' tokens'); tnCtxHint();
+});
+$('#tnBigRange').addEventListener('change',e=>{ if(!_tnBigSaving) tnSetBig(tnSizes()[+e.target.value]); });
 $('#tnReset').onclick=()=>showConfirm('Everything on this page goes back to its original value, temperature included.',
-  ()=>{ tnForget(); saveSetting({tuning_reset:true}).then(memPoll); },{title:'Reset this page?',ok:'Reset'});
+  async()=>{
+    tnForget(); const kept=await saveSetting({tuning_reset:true}); memPoll();
+    const usual=tnSizes().length>1&&_tuneStatus.usual;
+    if(kept&&usual&&usual!==_tuneStatus.context) tnSetBig(usual);
+  },{title:'Reset this page?',ok:'Reset'});
 $('#tokenStats').onclick=toggleContextPanel;
-$('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettingsAt('tuning',()=>$('#tn-num_ctx')); };
+$('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettingsAt('tuning',()=>$(isBig(state.settings.model)?'#tnBigRange':'#tn-num_ctx')); };
 $('#ctxTools').onclick=()=>{ closeContextPanel(true); openSettings('tools'); };
 document.addEventListener('click',e=>{ if(!e.target.closest('#ctxPanel,#tokenStats')) closeContextPanel(); });
 $('#ctxPanel').addEventListener('focusout',e=>{ if(e.relatedTarget&&!e.relatedTarget.closest('#ctxPanel,#tokenStats')) closeContextPanel(); });
