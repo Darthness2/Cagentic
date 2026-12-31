@@ -23,18 +23,20 @@ update. It never goes in the repository or a chat.
 2. Write `packaging/release/notes/<version>.md`: a few lines a person will read in the update
    card's "What's new" and on the release page. The release fails without it.
 3. Move the CHANGELOG's *Unreleased* section under the version.
-4. Merge all of that to `main` in one PR.
-5. On GitHub: **Actions > Desktop > Run workflow**, branch `main`, tick **Publish**, Run.
+4. Bring `HANDOFF.md` up to date, as its last section says. It is what the next agent starts from;
+   the tests fail while it names another version.
+5. Merge all of that to `main` in one PR.
+6. On GitHub: **Actions > Desktop > Run workflow**, branch `main`, tick **Publish**, Run.
    (Pushing the tag `v<version>` does the same and still works, but needs a machine with push
    rights; the button needs only a browser.)
-6. The run checks first, in seconds: on `main`, the signing secret is set, the notes file exists,
-   and `v<version>` isn't already released. Then it builds the Windows installer and the two Mac
+7. The run checks first, in seconds: on `main`, the signing secret is set, the notes file exists,
+   `HANDOFF.md` names this version, and `v<version>` isn't already released. Then it builds the Windows installer and the two Mac
    apps (Apple silicon, Intel) and self-tests each. Its `release` job signs one `latest.json`
    naming all of them, puts everything on a draft release, and publishes it as a full release
    (not a pre-release: `releases/latest` skips those) only when every file is there. A Mac build
    that failed is left out (Mac apps see no update for that release); a failed Windows build
    stops the release.
-7. Check the release page has the installer, the portable zip, both `.dmg`s and zips, and
+8. Check the release page has the installer, the portable zip, both `.dmg`s and zips, and
    `latest.json`.
 
 Things that are easy to get wrong:

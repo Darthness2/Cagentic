@@ -126,3 +126,31 @@ def test_a_version_with_four_parts_is_newer_everywhere_and_whole_in_the_exe(tmp_
     text = build.write_version_info("0.7.1.1").read_text(encoding="utf-8")
     assert "filevers=(0, 7, 1, 1), prodvers=(0, 7, 1, 1)" in text
     assert "(0, 7, 2, 0)" in build.write_version_info("0.7.2").read_text(encoding="utf-8")
+
+
+def test_the_handoff_is_the_one_of_this_release():
+    """Mete's rule (Dec 31, 2026): the handoff for new agents is updated with every release. The
+    version is bumped in a pull request, so that pull request is where this has to turn red. It
+    can't tell whether the words are true, only that somebody has been there."""
+    import cagentic
+
+    text = (ROOT / "HANDOFF.md").read_text(encoding="utf-8")
+    version = cagentic.__version__
+    how = "bring HANDOFF.md up to date; its last section says how"
+    assert f"**Current as of {version}**" in text, how
+    assert f"git log v{version}..origin/main" in text, how
+    assert f"### What {version} changed" in text, how
+    for heading in ("Start here", "Under way", "Next", "Known and not fixed"):
+        assert re.search(rf"^##+ {heading}$", text, re.M), f"HANDOFF.md lost '{heading}'"
+
+
+def test_new_agents_are_sent_to_the_handoff_and_its_links_work():
+    for name in ("CLAUDE.md", "AGENTS.md", "README.md"):
+        assert "(HANDOFF.md)" in (ROOT / name).read_text(encoding="utf-8"), name
+    text = (ROOT / "HANDOFF.md").read_text(encoding="utf-8")
+    named = re.findall(r"\]\(([^)#]+)\)", text) + re.findall(
+        r"`((?:cagentic|tests)/[\w./]+)`", text
+    )
+    assert named
+    missing = [path for path in named if not (ROOT / path).exists()]
+    assert not missing, f"HANDOFF.md names what isn't there: {missing}"

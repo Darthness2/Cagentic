@@ -2,6 +2,9 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+**New here? Read [HANDOFF.md](HANDOFF.md) first**: where the project stands, what is decided, what is
+open. It is updated with every release, in the same pull request as the version.
+
 ## What this is
 
 Cagentic is a local-first personal assistant: a terminal REPL and a desktop app,

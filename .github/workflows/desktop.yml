@@ -76,6 +76,9 @@ jobs:
           if [ ! -f "packaging/release/notes/$version.md" ]; then
             echo "::error::packaging/release/notes/$version.md is missing; every release needs its notes"; exit 1
           fi
+          if ! grep -qF "**Current as of $version**" HANDOFF.md; then
+            echo "::error::HANDOFF.md isn't up to date for $version; its last section says how"; exit 1
+          fi
           # AnyGear's gotcha: publishing without bumping the version re-uploads the old release in
           # place, and apps already on it are never offered the new build. A release that already
           # has its latest.json is finished; one without it (a run that died halfway) may be resumed.

@@ -1,5 +1,8 @@
 # Repository Guidelines
 
+**New here? Start with [HANDOFF.md](HANDOFF.md)**: where the project stands, what is decided
+and what is open.
+
 Contributor workflow for Cagentic: how to build it, test it, and get a change
 merged. **Architecture lives in [CLAUDE.md](CLAUDE.md)** — the agent loop, the
 permission gate, the provider abstraction, the import graph, and the "these
@@ -27,9 +30,9 @@ The gateway runs only inside the desktop app (window or tray): there is no
 `--serve`, login service, `daemon.py` or container, and the terminal never
 hosts one. Its `/token` talks to the running app.
 
-`extension/` is a client of the gateway's HTTP+SSE surface and is
-**not covered by pytest** — a payload change can break it silently. Exercise
-it by hand and say so in the PR.
+`extension/` talks to `browser.py`, and its side panel shows the gateway's page.
+`tests/e2e/test_extension.py` loads it into a real Chromium; without Playwright
+that test is skipped, so run it when you change either side.
 
 ## Build, Test, and Development Commands
 
@@ -95,8 +98,8 @@ module that names that *class* of bug (`test_safety_regressions.py`,
 `test_stale_edits.py`, `test_context_overflow.py`) rather than a new file per
 fix. Name tests for the behaviour or invariant being protected.
 
-- **Isolate persistent state yourself.** There is no `conftest.py`: a test that
-  writes config must set `XDG_CONFIG_HOME` to a temp dir
+- **Isolate persistent state yourself.** `tests/conftest.py` gives the whole run one
+  temporary folder, but a test that writes config must still set `XDG_CONFIG_HOME` to a temp dir
   (`monkeypatch.setenv`, or save/restore in `setUp`/`tearDown`) — that is the one
   knob `config.config_dir()` reads. Teardown must tolerate an un-unlinkable
   SQLite file on Windows.
@@ -138,7 +141,9 @@ The version lives in `cagentic/__init__.py` and nowhere else — `pyproject.toml
 reads it via `[tool.setuptools.dynamic]`. Pushing a `v*` tag publishes to PyPI
 through trusted publishing, gated on the full lint+test matrix, and CI fails the
 release if the tag disagrees with `cagentic.__version__`. Bump the version and
-move the `## Unreleased` section under it before tagging. The desktop apps are
+move the `## Unreleased` section under it before tagging, and bring
+[HANDOFF.md](HANDOFF.md) up to date in the same pull request (its last section
+says how; a test fails when its version is behind). The desktop apps are
 published by the *Desktop* workflow: Actions > Desktop > Run workflow on `main`
 with **Publish** ticked (or a `v*` tag); `packaging/release/README.md` is the
 checklist.
