@@ -1091,6 +1091,7 @@ def test_an_engine_that_was_already_running_is_left_alone(monkeypatch):
 def served(cli, monkeypatch):
     """The copies of `magnitude serve` that this process started, one after the other."""
     copies: list[_Process] = []
+    before = threading.enumerate()
     start, run = magnitude.subprocess.Popen, magnitude.subprocess.run
 
     def end(command, **_k):  # as Windows does it
@@ -1110,7 +1111,8 @@ def served(cli, monkeypatch):
     yield copies
     magnitude.engine._over = True
     for thread in threading.enumerate():
-        if thread.name == "cagentic-magnitude":  # or it goes on with what the next test puts there
+        # Or it goes on with what the next test puts there. Those of other tests sleep for minutes.
+        if thread.name == "cagentic-magnitude" and thread not in before:
             thread.join(5)
 
 
