@@ -60,6 +60,7 @@ from . import (
     local_models,
     loopback,
     magnitude,
+    magnitude_builds,
     mcp_config,
     model_hub,
     model_memory,
@@ -4372,7 +4373,7 @@ class Gateway:
 
         def for_ollama(architecture: str, repo: str) -> bool:
             # What Ollama can't run says nothing about the files Magnitude would.
-            return not magnitude.suits(architecture, repo)
+            return not (magnitude.suits(architecture, repo) or magnitude_builds.is_ours(repo))
 
         @functools.cache
         def here() -> model_hub.Here:
@@ -4422,6 +4423,7 @@ class Gateway:
             self.big_pulls.refused,
             **about,
         )
+        info["why"] = local_models.why_magnitude(info, architecture, hw, **about)
         if info["cannot_chat"]:
             return {**info, "unsupported": info["cannot_chat"], "recommended": "", "asking": False}
         # What Ollama can't run says nothing about the files Magnitude would.
@@ -4476,13 +4478,14 @@ class Gateway:
 
         `needs_setup` in the answer means nothing was started: this model needs Magnitude, which
         isn't here yet or can't start as it is, and a second program is only installed after
-        somebody said yes (`setup`).
+        somebody said yes (`setup`). With `update` it is here, but too old for this file.
         """
         try:
             if not local_models.is_big(model):
                 entry = self.pulls.start(model, label, anyway)
-            elif magnitude.missing() and not setup:
-                return {"needs_setup": True, "pulls": self.list_pulls()}, 200
+            elif not setup and (needs := magnitude.needs(local_models.bare(model))):
+                asks = {"needs_setup": True, "update": needs == "update"}
+                return {**asks, "pulls": self.list_pulls()}, 200
             else:
                 entry = self.big_pulls.start(model, label)
         except ValueError as exc:
@@ -4544,8 +4547,8 @@ class Gateway:
     def _pull_with_ollama(self, spec: str, label: str) -> bool:
         """Magnitude won't take this model. Let Ollama have it, if it could run it at all."""
         repo, path = local_models.hub_parts(spec)
-        if not repo:
-            return False
+        if not repo or magnitude_builds.elastic_bits(path):
+            return False  # nobody else opens that format
         hw, context = self._computer()
         # What Magnitude is asked for is a mixture of experts, though not every name says so.
         about = {"architecture": "moe", "context": context}

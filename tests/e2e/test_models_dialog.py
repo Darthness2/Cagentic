@@ -277,6 +277,51 @@ def test_a_search_typed_just_before_changing_tab_stays_in_its_own_tab(dialog: Di
     assert dialog.rows() == ["Llama 3.2 3B"]
 
 
+def test_magnitudes_version_stands_out_and_says_why(dialog: Dialog) -> None:
+    """Mete, Dec 2026: "right now it just looks like any other lab's version"."""
+    own = "magnitudedev/Glimmer-30B-Magnitude"
+    spec = f"magnitude:hf:{own}/EQ3/g-EQ3.gguf"
+    why = [
+        {"kind": "fits", "title": "Fits your graphics card", "text": "EQ3 takes 12.1 GB."},
+        {"kind": "helper", "title": "A helper guesses ahead", "text": "Quicker."},
+    ]
+    dialog.says[SEARCH] = {
+        "results": [repo("acme/Glimmer-30B-GGUF", variants=[repo(own, for_magnitude=True)])]
+    }
+    dialog.says[FILES] = lambda q: (
+        {
+            "quants": [file(own, "EQ3", 12 * GB, model=spec, hint="3-bit")],
+            "recommended": spec,
+            "why": why,
+        }
+        if q["repo"] == own
+        else {"quants": [file(q["repo"], "Q4_K_M")], "recommended": "", "why": []}
+    )
+    pulls = "/api/models/pull"
+    dialog.says[pulls] = {"needs_setup": True, "update": True, "pulls": []}
+    dialog.open("Hf")
+    page = dialog.page
+    row = page.locator("#mbList button.mb-row")
+    row.wait_for()
+    assert "also from Magnitude" in row.inner_text()
+    row.click()
+    page.click("#mbMagnitude .mb-magnitude")
+    page.wait_for_selector(".mb-why li")
+    assert page.locator(".mb-why li").count() == 2
+    assert "3-bit" in page.locator("#mbQuants").inner_text()
+    assert page.locator("#mbMagnitude .mb-magnitude").count() == 0  # it is the one that is open
+    page.locator("#mbQuants .mb-quant-action button").first.click()
+    page.get_by_role("button", name="Update and download").click()
+    dialog.until(lambda: any(p == pulls and a.get("setup") for p, a in dialog.asked), "the yes")
+    page.wait_for_timeout(300)  # the files are asked for once more, and the page closes after this
+
+
+def test_magnitudes_versions_are_one_click_away(dialog: Dialog) -> None:
+    dialog.open("Hf")
+    dialog.page.click("[data-magnitude]")
+    dialog.until(lambda: any(a.get("q") == "magnitudedev" for _, a in dialog.asked), "the search")
+
+
 def test_the_words_go_along_to_the_other_search(dialog: Dialog) -> None:
     """ "gpt-oss 120b" was typed under Hugging Face, and a look at Ollama's library for the same model
     began with an empty box."""
@@ -2014,7 +2059,7 @@ def test_a_download_that_cagentic_was_closed_on_is_told_when_it_opens(dialog: Di
     # Once for each start of the app: a page that is loaded again doesn't begin with it again.
     page.reload()
     page.wait_for_selector("#sidebarPullBadge:has-text('Failed')")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(300)  # the files are asked for once more, and the page closes after this
     assert note.count() == 0
 
     # More than one: to the window, where each has its button.
@@ -2220,7 +2265,7 @@ def test_a_first_model_is_one_click_away_and_the_first_message_can_wait_for_it(
     dialog.until(lambda: sent == ["Hello there"], "the message that waited")
     assert page.inner_text("#msName") == "Qwen3 30B"
     # "Qwen3 30B is ready." stood over the chat while the line below it said that it was loading.
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(300)  # the files are asked for once more, and the page closes after this
     assert page.query_selector("#appToast.show") is None
 
 

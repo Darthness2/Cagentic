@@ -781,6 +781,8 @@ def test_search_maps_hub_fields_and_falls_back_without_expand(monkeypatch):
         "read_whole": True,
         "vision": True,
         "cannot_chat": "",
+        "for_magnitude": False,
+        "helper": False,
     }
 
 
@@ -813,6 +815,8 @@ def _hugging_face(monkeypatch, *repos, asked=None):
                     return repo
             raise model_hub.HubError("This repository is private or gated on Hugging Face.")
         needs = [value for key, value in params if key == "filter"]
+        if "author" in ask:
+            return [repo for repo in repos if repo["id"].startswith(ask["author"] + "/")]
         words = re.split(r"[ _/-]+", ask.get("search", "").lower())
         found = [
             repo
@@ -3746,6 +3750,54 @@ def test_the_page_has_words_for_every_fit_and_for_no_other():
     table = page.split("const FIT={")[1].split("};")[0]
     given = re.findall(r'"fit": "(\w+)"', code.read_text(encoding="utf-8"))
     assert set(re.findall(r"(\w+):\[", table)) == set(given) - {"unknown"}  # which draws nothing
+
+
+GLIMMER = [
+    _found("meta-llama/Muse-Glimmer-1.5-30B-GGUF", "m-Q4_K_M.gguf", context=9, downloads=2500000),
+    _found("unsloth/Muse-Glimmer-1.5-30B-GGUF", "m-Q4_K_M.gguf", context=9, downloads=900000),
+    _found("magnitudedev/Muse-Glimmer-1.5-30B-Magnitude", "EQ3/m-EQ3.gguf", tags=["dflash"]),
+    _found("magnitudedev/Qwen4-35B-A3B-Magnitude", "EQ3/q-EQ3.gguf"),
+]
+
+
+@pytest.mark.parametrize("words", ["muse glimmer", "glimmer 30b", ""])
+def test_magnitudes_version_is_with_the_model_it_was_made_from(monkeypatch, words):
+    # 1,600 downloads beside 2.5 million: Hugging Face's first hundred for "muse" didn't have it.
+    _hugging_face(monkeypatch, *GLIMMER)
+    found = model_hub._hf_get
+    ours = model_hub.magnitude_builds.OWNER
+
+    def few(path, params=None):
+        rows = found(path, params)
+        if path != "/models" or "author" in dict(params or []):
+            return rows
+        return [row for row in rows if not row["id"].startswith(ours)]
+
+    monkeypatch.setattr(model_hub, "_hf_get", few)
+    rows = model_hub.find(words, "downloads")["results"]
+    assert len(rows) == 1  # one line for the model, and Qwen4 isn't what was asked for
+    everybody = [rows[0], *rows[0]["variants"]]
+    own = [row for row in everybody if row["for_magnitude"]]
+    assert [row["name"] for row in own] == ["Muse-Glimmer-1.5-30B-Magnitude"] and own[0]["helper"]
+
+
+def test_magnitude_can_be_searched_for_by_name(monkeypatch):
+    _hugging_face(monkeypatch, *GLIMMER)
+    rows = model_hub.find("magnitudedev", "downloads")["results"]
+    assert {row["author"] for row in rows} == {"magnitudedev"} and len(rows) == 2
+
+
+def test_a_search_works_when_magnitudes_versions_cannot_be_asked_for(monkeypatch):
+    _hugging_face(monkeypatch, *GLIMMER[:2])
+    found = model_hub._hf_get
+
+    def busy(path, params=None):
+        if "author" in dict(params or []):
+            raise model_hub.HubError("Hugging Face is busy.")
+        return found(path, params)
+
+    monkeypatch.setattr(model_hub, "_hf_get", busy)
+    assert model_hub.find("glimmer", "downloads")["results"]
 
 
 def test_a_model_whose_part_that_sees_is_only_among_its_files_sees_pictures() -> None:
