@@ -630,7 +630,7 @@ def test_a_reply_that_says_nothing_for_a_while_says_that_it_goes_on(app, page) -
     stood there with its dot for a minute, and the reply looked stuck."""
     app[1].whole.clear()
     say(page, "long")
-    page.wait_for_selector(".thinking-row.in-reply .thinking-label:has-text('Working')")
+    page.wait_for_selector(".thinking-row.in-reply .thinking-label:has-text('Writing')")
     assert page.locator(".cursor").count() == 0  # the line says it, so no dot does
     assert page.text_content(".thinking-timer") >= "3"
     app[1].whole.set()
