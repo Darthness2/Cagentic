@@ -1431,11 +1431,14 @@ def _reply_with_a_helper(gw, ollama, *steps: list[dict]) -> Turn:
     return Turn(gw)
 
 
-def test_a_helper_does_not_get_between_two_steps_of_a_reply(gw, ollama) -> None:
+def test_a_helper_does_not_get_between_two_steps_of_a_reply(gw, ollama, monkeypatch) -> None:
     # Ollama answers one request after the other. The reply stood still for as long as the whole
     # answer of the helper took, and that at every step.
+    # On a slow computer such a small step is a long one, and then the helper may. It never ends here,
+    # so a reply that waits for it doesn't either.
+    monkeypatch.setattr(gateway_module, "LONG_STEP", 60.0)
     turn = _reply_with_a_helper(gw, ollama, _call("list_dir", path="."), _call("glob", pattern="*"))
-    assert turn.ends_within(3), "it waits for the helper"
+    assert turn.ends_within(20), "it waits for the helper"
     assert turn.text("delta") == "Hello there."
     _until(lambda: ollama.worked())  # now it is the helper's turn
 
