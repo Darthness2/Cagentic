@@ -10,12 +10,15 @@ Skipped unless Playwright is installed, like test_browser_smoke.py.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
+import threading
 import time
 
 import pytest
+from pypdf import PdfReader
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
@@ -105,7 +108,7 @@ CASES: dict[str, list[tuple]] = {
     # A name the model knows from elsewhere: the card says run_bash, the call says bash.
     "alias": [("", "Running it.", [call("bash", command="touch new.txt")]), ("", "Ran.", [])],
     "prints": [("", "", [call("run_bash", command="echo hi")]), ("", "It said hi.", [])],
-    "misused": [("", "", [call("list_files", path=".")]), ("", "I couldn't look.", [])],
+    "misused": [("", "", [call("read_file")]), ("", "I couldn't look.", [])],
     "ask": [
         (
             "",
@@ -120,6 +123,10 @@ CASES: dict[str, list[tuple]] = {
     ],
     "written-call": [
         ("", 'Listing.\n<tool>{"name": "list_dir", "arguments": {"path": "."}}</tool>', []),
+        ("", "There are notes.", []),
+    ],
+    "own-way": [
+        ("", "Listing.\n<function=list_dir>\n<parameter=path>\n.\n</parameter>\n</function>", []),
         ("", "There are notes.", []),
     ],
     "json-call": [
@@ -171,6 +178,23 @@ CASES: dict[str, list[tuple]] = {
         ),
         ("", "It goes down.", []),
     ],
+    "card-among": [
+        (
+            "",
+            "",
+            [
+                call(
+                    "show_widget",
+                    type="stats",
+                    title="Sold",
+                    data={"items": [{"label": "a", "value": 1}]},
+                ),
+                call("list_dir", path="."),
+                READ,
+            ],
+        ),
+        ("", "There it is.", []),
+    ],
     "remember": [
         ("", "", [READ, call("memory", op="remember", text="Sam prefers tabs", kind="work")]),
         ("", "Noted.", []),
@@ -191,6 +215,7 @@ CASES: dict[str, list[tuple]] = {
         ),
         ("", "Saved.", []),
     ],
+    "halted": [("", "", [READ, call("run_bash", command="echo tick; sleep 30"), READ])],
     "fails": [("", "", [READ]), ("Now the answer.", "Half an ans", OllamaError("it stopped"))],
     "long": [
         (
@@ -199,6 +224,14 @@ CASES: dict[str, list[tuple]] = {
             [call("run_bash", command="git status")],
         ),
         ("", "Done.", []),
+    ],
+    "long-ask": [
+        (
+            "",
+            "\n\n".join(f"Line {i}." for i in range(40)),
+            [call("ask_user_question", question="Which?", options=["Red", "Blue"])],
+        ),
+        ("", "\n\n".join(f"More {i}." for i in range(40)), []),
     ],
     "retried": [("", "", [READ]), ("Now the answer.", "The full ans", ConnectionResetError())],
     "markdown": [
@@ -213,12 +246,16 @@ CASES: dict[str, list[tuple]] = {
     ],
 }
 
+ENDING = [case for case in CASES if case != "halted"]
+
 
 class CaseClient:
     """Plays the case named in the last message, one step per request."""
 
     def __init__(self) -> None:
         self.pace = 0.0
+        self.whole = threading.Event()  # a call comes when it is whole, and that can take a while
+        self.whole.set()
 
     def list_models(self):
         return [{"name": "test-model"}]
@@ -248,6 +285,7 @@ class CaseClient:
             for i in range(0, len(whole), 5):
                 time.sleep(self.pace)
                 yield (kind, whole[i : i + 5])
+        self.whole.wait(30)
         if isinstance(calls, Exception):
             raise OllamaError("connection lost") from calls
         message = {"role": "assistant", "content": text, "thinking": thinking}
@@ -324,18 +362,18 @@ def reloaded(pg) -> str:
     return pg.evaluate(DUMP)
 
 
-@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize("case", ENDING)
 def test_a_chat_opened_again_looks_as_it_did(page, case) -> None:
     say(page, case)
     finish(page)
     live = page.evaluate(DUMP)
     assert live.count("div.assistant.msg-row") == 1  # one reply, whatever it took
-    assert "<plan>" not in live and "<tool>" not in live and '"name"' not in live
+    assert not any(mark in live for mark in ("<plan>", "<tool>", "<function", '"name"'))
     assert "  img" not in live  # what a model writes is text, in a plan's steps too
     assert reloaded(page) == live
 
 
-@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize("case", ENDING)
 def test_a_reply_looks_the_same_to_a_window_that_came_halfway(app, page, case) -> None:
     app[1].pace = 0.03
     say(page, case)
@@ -466,6 +504,30 @@ def test_a_pause_of_a_cloud_service_counts_down_and_leaves_nothing(app, page) ->
     assert reloaded(page) == live
 
 
+def test_a_second_try_is_said_only_while_it_lasts(app, page) -> None:
+    """ "No answer came back; trying once more" stood above a good answer for as long as the chat."""
+    model, answer = app[1], threading.Event()
+
+    def nothing(**_k):
+        raise OllamaError("bad gateway")
+        yield
+
+    def second(messages=(), **_k):
+        if "short title" not in str(messages[-1]["content"]):
+            answer.wait(20)
+        return {"role": "assistant", "content": "Here it is."}
+
+    model.chat_stream_assembled, model.chat = nothing, second
+    say(page, "steps")
+    until(lambda: "Trying again" in page.inner_text(".thinking-label"))
+    assert page.inner_text(".thinking-hint") == "No answer came back."
+    answer.set()
+    finish(page)
+    live = page.evaluate(DUMP)
+    assert "came back" not in live and "Here it is." in live
+    assert reloaded(page) == live
+
+
 @pytest.mark.parametrize("case", ["approve", "alias"])
 def test_stop_closes_an_open_approval(app, page, case) -> None:
     say(page, case)
@@ -481,6 +543,40 @@ def test_stop_closes_an_open_approval(app, page, case) -> None:
     page.evaluate("document.querySelector('.tool-activity').open = true")
     page.wait_for_timeout(100)
     assert page.locator(".tool-view").count() == 0
+
+
+def test_a_reply_that_says_nothing_for_a_while_says_that_it_goes_on(app, page) -> None:
+    """A model that writes a file into a call sends nothing until it is whole. The last sentence
+    stood there with its dot for a minute, and the reply looked stuck."""
+    app[1].whole.clear()
+    say(page, "long")
+    page.wait_for_selector(".thinking-row.in-reply .thinking-label:has-text('Working')")
+    assert page.locator(".cursor").count() == 0  # the line says it, so no dot does
+    assert page.text_content(".thinking-timer") >= "3"
+    app[1].whole.set()
+    page.wait_for_selector(".perm-box:not(.fresh)")
+    assert page.locator(".thinking-row").count() == 0
+    page.click(".perm-box .no")
+    finish(page)
+
+
+def test_a_command_that_was_stopped_says_what_it_had_printed(app, page) -> None:
+    # The row was a dead end until the page was loaded again, when it said "Couldn't run", and a
+    # step stood below it that had never begun.
+    say(page, "halted")
+    page.click(".perm-box:not(.fresh) .yes")
+    page.wait_for_selector(".thinking-label:has-text('Running a command')")
+    time.sleep(0.7)
+    page.click("#stopBtn")
+    page.wait_for_selector(".tool-row:last-child button.tool-line", state="attached")
+    live = page.evaluate(DUMP)
+    assert page.text_content(".tool-activity > summary") == "Read a file, 1 stopped"
+    page.click(".tool-activity > summary")
+    page.click(".tool-row:last-child button.tool-line")
+    assert page.inner_text(".tool-view pre") == "$ echo tick; sleep 30\ntick"
+    assert page.locator(".tool-row").count() == 2
+    until(lambda: not app[0].is_busy())
+    assert reloaded(page) == live
 
 
 def workspace_has(gw, name: str) -> bool:
@@ -745,6 +841,50 @@ def test_the_question_is_gone_to_when_the_box_gives_up_its_room(page, sent) -> N
     assert 0 <= asked["y"] - log["y"] <= 30, "the question is at the top of what is in view"
 
 
+# Whether the button that leads back to the reply was there at any moment.
+WATCH_PILL = """() => { window.lost = 0; const p = document.querySelector('#jumpBtn');
+  (function look() { if (!p.classList.contains('hidden')) lost++; requestAnimationFrame(look); })(); }"""
+
+
+def test_the_view_stays_with_the_reply_whatever_is_typed(app, page) -> None:
+    """The message box grows and gives its lines back, and the browser moves the view for it. That
+    counted as the person scrolling up: the answer to a question of three lines was written out of
+    sight, and so was the rest of a reply once the next message had a second line."""
+    say(page, "plain")
+    finish(page)
+    page.evaluate(WATCH_PILL)
+    more = "and here is what I am after, so that you know before I ask. " * 5
+    page.fill("#input", "case long " + more)
+    page.press("#input", "Enter")
+    app[1].pace = 0.02
+    asked = page.locator(".msg-row.user").nth(1)
+    until(lambda: asked.count() and asked.evaluate("row => row.offsetTop - log.scrollTop") < 150)
+    until(lambda: "Line 25." in page.inner_text(".j-thread"))
+    page.keyboard.type("case plain " + more, delay=1)
+    assert page.evaluate("input.offsetHeight") > 60
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#queueBox .queue-row, #queueBox :text('case plain')")
+    until(lambda: "Line 60." in page.inner_text(".j-thread"))
+    assert page.evaluate("lost") == 0
+    # A key is the person's.
+    page.keyboard.press("PageUp")
+    until(lambda: view(page)["pill"] == "Jump to latest message")
+
+
+def test_an_answer_does_not_send_the_view_away_from_the_reply(app, page) -> None:
+    """The card got smaller, the status line came below it, and the reply went on out of sight."""
+    say(page, "long-ask")
+    page.wait_for_selector(".ask-box:not(.fresh)")
+    page.evaluate(WATCH_PILL)
+    app[1].pace = 0.01
+    page.click(".ask-options button")
+    finish(page)
+    until(lambda: view(page)["below"] <= 1)
+    assert "More 39." in page.inner_text(".j-thread") and page.evaluate("lost") == 0
+    # The card has the question and the answer: no line above it says the question once more.
+    assert page.inner_text(".j-thread").count("Which?") == 1
+
+
 def test_nothing_moves_under_a_selection_or_a_reader(app, page) -> None:
     app[1].pace = 0.02
     say(page, "long")
@@ -782,7 +922,7 @@ def test_a_command_answers_in_lines_below_the_reply(page) -> None:
     page.press("#input", "Enter")
     page.wait_for_selector(".j-thread > .note-row")  # its own row, not part of the last reply
     lines = page.inner_text(".j-thread > .note-row").splitlines()
-    assert any(line.startswith("Commands") for line in lines) and len(lines) > 10
+    assert any(line.startswith("Commands") for line in lines) and len(lines) > 15
 
 
 def test_a_step_opens_to_what_came_of_it_live_and_after_a_reload(page) -> None:
@@ -986,6 +1126,97 @@ def test_finding_in_a_long_chat_looks_through_all_of_it(page) -> None:
     page.keyboard.type("assistant 3")
     # 3, 30 to 39
     until(lambda: page.inner_text("#findCount").endswith("of 11"))
+
+
+def test_a_language_from_right_to_left_reads_that_way(page) -> None:
+    """A Latin word in an Arabic sentence put its two halves in the wrong order, and the question
+    mark of a Hebrew one stood at its beginning."""
+    page.evaluate(
+        "said => { clearLog(); drawSaved(said); }",
+        [
+            {"role": "user", "content": "\u05de\u05d4 \u05e9\u05dc\u05d5\u05de\u05da?"},
+            {
+                "role": "assistant",
+                "content": "\u0645\u0631\u062d\u0628\u0627.\n\n"
+                "- \u0627\u0644\u063a\u062f\u0627\u0621 Roma \u0627\u0644\u0646\u0647\u0631\n\n"
+                "```\nprint(1)\n```\n\nIn English.",
+            },
+        ],
+    )
+    # Where a piece of the text stands, from the left.
+    left = """([css, text]) => {
+        const words = document.createTreeWalker(document.querySelector(css), NodeFilter.SHOW_TEXT);
+        for (let node; (node = words.nextNode()); ) {
+            const at = node.data.indexOf(text);
+            if (at < 0) continue;
+            const part = document.createRange();
+            part.setStart(node, at);
+            part.setEnd(node, at + text.length);
+            return part.getBoundingClientRect().left;
+        }
+    }"""
+
+    def stands(css, text):
+        return page.evaluate(left, [css, text])
+
+    assert stands(".user-message-text", "?") < stands(".user-message-text", "\u05de\u05d4")
+    first, latin, last = (
+        stands(".msg-body li", w)
+        for w in ("\u0627\u0644\u063a\u062f\u0627\u0621", "Roma", "\u0627\u0644\u0646\u0647\u0631")
+    )
+    assert last < latin < first
+    body = page.locator(".msg-body").bounding_box()
+    assert first > body["x"] + body["width"] / 2  # at the right edge, beside its marker
+    assert stands(".codeblock pre", "print") < body["x"] + 40
+    assert stands(".msg-body > p:last-child", "In English") < body["x"] + 4
+
+
+def test_the_keys_move_the_chat_after_a_click_into_it(page) -> None:
+    """The box around it had the focus. That has nothing to scroll, so the arrows did nothing."""
+    many = [{"role": r, "content": f"{r} {i}"} for i in range(60) for r in ("user", "assistant")]
+    page.evaluate("many => { clearLog(); drawSaved(many); }", many)
+    area = page.locator("#log").bounding_box()
+    page.mouse.click(area["x"] + 6, area["y"] + 200)
+
+    def moves(key):
+        page.evaluate("log.scrollTop = 1000")
+        page.keyboard.press(key)
+        time.sleep(0.4)
+        return page.evaluate("Math.round(log.scrollTop)") - 1000
+
+    assert moves("ArrowDown") > 0 > moves("ArrowUp")
+    assert moves("Space") > 200 and moves("Shift+Space") < -200
+    assert moves("Home") == -1000
+    assert moves("End") > 1000 and view(page)["below"] <= 1
+    # On the way up the view lets go of the end at once, or the next words take it back there.
+    page.evaluate("log.dispatchEvent(new KeyboardEvent('keydown', {key: 'Home', bubbles: true}))")
+    assert page.evaluate("_stick") is False
+    page.keyboard.type("x")
+    assert page.input_value("#input") == "x"
+
+
+def test_a_chat_is_printed_whole_and_black_on_white(page) -> None:
+    """Ctrl+P gave one page: the window as it stood, pale grey, with the message box on it."""
+    said = [{"role": "user", "content": "My opening question"}]
+    for n in range(30):
+        said.append({"role": "assistant", "content": f"Answer {n}. " + "Some more words. " * 60})
+    wide = "|" + "|".join(f"c{n}" for n in range(12)) + "|\n|" + "---|" * 12
+    said.append({"role": "assistant", "content": f"{wide}\n|" + "value|" * 11 + "lastcell|"})
+    page.evaluate("said => { clearLog(); drawSaved(said); applyTheme('dark'); }", said)
+    page.evaluate(
+        "() => addEventListener('beforeprint', () => { window._ink = getComputedStyle("
+        "document.querySelector('.msg-row.assistant')).color; })"
+    )
+    page.fill("#input", "not sent yet")
+
+    pages = [p.extract_text() for p in PdfReader(io.BytesIO(page.pdf(format="A4"))).pages]
+
+    text = "\n".join(pages)
+    assert len(pages) > 5
+    assert "My opening question" in pages[0] and "Answer 29." in text and "lastcell" in text
+    assert "not sent yet" not in text and "New chat" not in text
+    assert page.evaluate("window._ink") == "rgb(10, 10, 10)"
+    assert page.get_attribute("html", "data-theme") == "dark"  # as it was before
 
 
 def test_a_long_chat_opens_whole(page) -> None:
@@ -1552,3 +1783,16 @@ def test_the_voice_stops_when_the_person_goes_on(page) -> None:
         assert page.evaluate(reading) == aloud
         page.evaluate(go_on)
         assert page.evaluate(reading) == [False, ""], go_on
+
+
+def test_a_question_that_was_open_at_the_stop_was_asked(app, page) -> None:
+    """The line above its card said "Couldn't ask you a question"."""
+    say(page, "ask")
+    page.wait_for_selector(".ask-box:not(.decided)")
+    page.click("#stopBtn")
+    page.wait_for_selector(".note-row.ending")
+    for _ in ("live", "opened again"):
+        assert page.inner_text(".ask-box") == "Which?\nNot answered"
+        assert "ask you" not in page.inner_text(".j-thread")
+        page.evaluate("loadChat(state.currentId)")
+        page.wait_for_timeout(400)

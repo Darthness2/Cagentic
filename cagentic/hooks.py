@@ -35,6 +35,7 @@ import re
 import subprocess
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import NamedTuple
 
 from . import processes
@@ -129,6 +130,17 @@ def _fits(matcher: str, names: list[str]) -> bool:
         return True  # a guard that nobody can read watches everything, rather than nothing
 
 
+def _the_file(path: str, folder: str) -> str:
+    """Where the tool goes with that path. A guard for ~/.ssh was told of a file in the project,
+    in a folder called "~"."""
+    from .tools import _resolve
+
+    try:
+        return os.path.normpath(_resolve(path, Path(folder)))
+    except (OSError, ValueError, RuntimeError):
+        return os.path.normpath(os.path.join(folder, path))
+
+
 def _told(event: str, payload: dict, names: list[str]) -> str:
     """The event as JSON: our fields, and the same under Claude Code's names."""
     folder, args = str(payload.get("workspace") or ""), payload.get("args")
@@ -136,7 +148,7 @@ def _told(event: str, payload: dict, names: list[str]) -> str:
     if names and isinstance(args, dict):
         told["tool_name"], told["tool_input"] = names[0], dict(args)
         if isinstance(path := args.get("path"), str):
-            told["tool_input"]["file_path"] = os.path.normpath(os.path.join(folder, path))
+            told["tool_input"]["file_path"] = _the_file(path, folder)
         if names[-1] == "mcp_call":
             told["tool_input"] = args.get("arguments") or {}
     if "result" in payload:

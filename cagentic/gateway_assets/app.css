@@ -68,6 +68,7 @@
    --mono is the historical name for the UI face; it now points at the
    sans stack. Real monospace lives in --code, used for code & payloads. */
 :root {
+  --page-h: 100vh;
   --bg:       #000000;
   --accent:   #ededed;
   --accent-dim:rgba(255,255,255,.07);
@@ -177,6 +178,9 @@
   --on-hot:   #000000;
   --stage-bg: #000000;
 }
+/* This one follows the bars of a phone's browser. macOS before 12.3 doesn't know it, and a height
+   made of it counted for nothing there: the settings ran out of the window. */
+@supports (height: 100dvh) { :root { --page-h: 100dvh; } }
 
 /* Light theme. The dark theme inverted, not re-tinted: pure white, near-black
    ink, and the same semantic colours darkened to hold their contrast. Applied
@@ -293,10 +297,14 @@ body {
   text-rendering: optimizeLegibility;
 }
 ::selection { background: var(--accent-glow); color:var(--text-hi); }
+/* The browser's own grey is too faint to read on these backgrounds, in light as in dark. */
+::placeholder { color: var(--text-dim); opacity: 1; }
+/* A Mac draws its own search field, with a magnifier and room for one, in place of ours. */
+input[type=search], ::-webkit-search-decoration { -webkit-appearance: none; appearance: none; }
 .hidden { display: none !important; }
 
 .scanlines, .vignette { display: none; }
-#app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+#app { display: flex; flex-direction: column; height: var(--page-h); }
 
 /* ---- ICONS ----------------------------------------------------------------
    One sprite, one stroke weight, currentColor everywhere — see the <defs> in
@@ -533,7 +541,7 @@ body {
 .md-small h3 { font-size: 1em; }
 /* Every level of a list moves in by the same step, wide enough for "10.", and its points have air
    between them: when each ran over two lines they melted into one block. */
-:is(.msg-body, .md-small) :is(ul, ol) { padding-left: 1.625em; }
+:is(.msg-body, .md-small) :is(ul, ol) { padding-left: 0; padding-inline-start: 1.625em; }
 :is(.msg-body, .md-small) li + li, :is(.msg-body, .md-small) li > :is(ul, ol, .codeblock, .md-table-wrap, blockquote) { margin-top: var(--md-point); }
 :is(.msg-body, .md-small) code { color: var(--accent); background: var(--accent-dim); padding: 1px 5px; border-radius: var(--r-control); font: var(--fs-sm) var(--code); }
 .md-small code { font-size: var(--fs-xs); }
@@ -615,7 +623,7 @@ body {
 .think-box > summary {
   display: flex; align-items: center; gap: var(--s-2);
   cursor: pointer; font-size: var(--fs-xs); color: var(--text-dim);
-  list-style: none; user-select: none;
+  list-style: none; -webkit-user-select: none; user-select: none;
 }
 .think-box > summary::-webkit-details-marker { display: none; }
 .think-box > summary::before { content: "\25e6"; }
@@ -666,15 +674,15 @@ body {
    scrolls sideways. */
 .md-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--r-card); }
 .md-table { border-collapse: collapse; width: 100%; font-size: .9375em; line-height: 1.5; font-variant-numeric: tabular-nums; }
-.md-table th, .md-table td { padding: 7px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+.md-table th, .md-table td { padding: 7px 12px; text-align: start; border-bottom: 1px solid var(--border); }
 .md-table th {
   background: var(--surface); color: var(--text-2); font-size: var(--fs-sm); font-weight: 500; white-space: nowrap;
 }
 .md-table tbody tr:last-child td { border-bottom: 0; }
 .md-table tbody tr:hover { background: var(--surface); }
 :is(.msg-body, .md-small) blockquote {
-  padding: 2px 0 2px 12px;
-  border-left: 2px solid var(--border-h); color: var(--text-2);
+  padding: 2px 0; padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--border-h); color: var(--text-2);
 }
 /* Maths as text. It scrolls by itself: a wide formula must not widen the chat. */
 :is(.msg-body, .md-small) div.tex { overflow-x: auto; text-align: center; font-size: 1.05em; line-height: 1.8; }
@@ -683,7 +691,7 @@ body {
 :is(.msg-body, .md-small) li.task { list-style: none; }
 /* The app's own box, not the browser's: that one is grey, because nobody can click it here. */
 :is(.msg-body, .md-small) li.task > input {
-  appearance: none; display: inline-block; position: relative; width: 14px; height: 14px; margin: 0 8px 0 -22px; vertical-align: -1.5px;
+  -webkit-appearance: none; appearance: none; display: inline-block; position: relative; width: 14px; height: 14px; margin: 0; margin-inline: -22px 8px; vertical-align: -1.5px;
   border: 1px solid var(--text-dim); border-radius: calc(var(--r-control) - 2px);
 }
 :is(.msg-body, .md-small) li.task > input:checked { background: var(--accent); border-color: var(--accent); }
@@ -694,7 +702,7 @@ body {
 :is(.msg-body, .md-small) hr { border: 0; border-top: 1px solid var(--border); }
 :is(.msg-body, .md-small) del { color: var(--text-dim); }
 :is(.msg-body, .md-small) mark { background: var(--surface-2); color: inherit; border-radius: calc(var(--r-control) / 2); padding: 0 2px; }
-.cb-head { user-select: none; }
+.cb-head { -webkit-user-select: none; user-select: none; }
 .md-img { max-width: 100%; height: auto; border-radius: var(--r-card); margin: 8px 0; border: 1px solid var(--border); display: block; }
 
 /* ---- ATTACHMENTS ----------------------------------------------------------- */
@@ -730,7 +738,7 @@ body {
 
 .drop-overlay {
   position: fixed; inset: 0; z-index: 400;
-  background: var(--scrim); backdrop-filter: blur(3px);
+  background: var(--scrim); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px);
   display: flex; align-items: center; justify-content: center;
   pointer-events: none; animation: fadeIn .12s ease;
 }
@@ -811,7 +819,7 @@ body {
 .pn-card :is(.s2, .l2, .l5, .l8) { --shade: var(--chart-2); }
 .pn-card :is(.s3, .l3, .l6) { --shade: var(--chart-3); }
 .pn-card .s4 { --shade: var(--chart-4); }
-.pn-plot { font-size: var(--fs-xs); user-select: none; }
+.pn-plot { font-size: var(--fs-xs); -webkit-user-select: none; user-select: none; }
 .pn-plot.rows { font-size: inherit; }
 .pn-area { position: relative; touch-action: pan-y; }
 .pn-svg { display: block; overflow: visible; }
@@ -1064,7 +1072,7 @@ body {
 .icon-btn:hover { color: var(--accent); }
 .session-list { flex: 1; overflow-y: auto; }
 .sess-group { border-bottom: 1px solid var(--border); }
-.sess-group-head { display: flex; align-items: center; padding: 7px 8px; cursor: pointer; color: var(--text-2); font-size: var(--fs-xs); gap: 6px; user-select: none; }
+.sess-group-head { display: flex; align-items: center; padding: 7px 8px; cursor: pointer; color: var(--text-2); font-size: var(--fs-xs); gap: 6px; -webkit-user-select: none; user-select: none; }
 .sess-group-head:hover { background: var(--surface); color: var(--text); }
 .sess-group-head.active { color: var(--accent); }
 .sess-group-head .sg-caret { width: 14px; height: 14px; color: var(--text-dim); transition: transform var(--t-fast) var(--ease); }
@@ -1102,7 +1110,7 @@ body {
 .ctx-item {
   width: 100%; min-height: 32px; display: flex; align-items: center; gap: 10px;
   padding: 6px 10px; border: 0; border-radius: var(--r-control);
-  appearance: none; background: transparent; color: var(--text);
+  -webkit-appearance: none; appearance: none; background: transparent; color: var(--text);
   font: 400 var(--fs-sm)/20px var(--ui); text-align: left; text-decoration: none; cursor: pointer;
 }
 .ctx-item[hidden] { display: none; }
@@ -1134,6 +1142,7 @@ body {
   background: var(--elev-4); border: 1px solid var(--border);
   border-radius: var(--r-sheet); width: 440px; max-width: calc(100vw - var(--s-5));
   box-shadow: var(--e-3); animation: modalIn 140ms var(--ease-out);
+  min-width: 0; /* a long project name made it wider than a narrow window */
 }
 @keyframes modalIn { from { transform: scale(.98) translateY(6px); } }
 .modal-card:is(.sm, .md) { width: 420px; }
@@ -1142,8 +1151,10 @@ body {
 .modal-input:focus { outline: 0; border-color: var(--accent); }
 .modal-textarea { width: 100%; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-control); color: var(--text); padding: var(--s-2) var(--s-3); font: var(--fs-sm)/1.5 var(--ui); resize: vertical; box-sizing: border-box; }
 .modal-textarea:focus { outline: 0; border-color: var(--accent); }
-.modal-title { font-size: var(--fs-sm); color: var(--text); }
-.modal-msg { color: var(--text-2); font-size: var(--fs-sm); margin: 0; }
+/* A chat is often called after a link. One long word ran out of the question about it, and pushed its
+   close button off the window. */
+.modal-title { font-size: var(--fs-sm); color: var(--text); min-width: 0; overflow-wrap: anywhere; }
+.modal-msg { color: var(--text-2); font-size: var(--fs-sm); margin: 0; overflow-wrap: anywhere; }
 .empty-hint { color: var(--text-dim); font-size: var(--fs-xs); padding: 6px 22px; }
 .empty-hint.md { font-size: var(--fs-sm); padding: 0; }
 #projectModalNewBtn { margin-right: auto; }
@@ -1188,7 +1199,7 @@ body {
 }
 .btn-ghost:hover { background: var(--surface); color: var(--text); }
 /* ---- BACKDROP + SCROLLBARS ------------------------------------------------- */
-.backdrop { position: fixed; inset: 0; z-index: 150; background: var(--elev-1); backdrop-filter: blur(2px); }
+.backdrop { position: fixed; inset: 0; z-index: 150; background: var(--elev-1); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px); }
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--accent-glow); border-radius: var(--r-control); border: 2px solid transparent; background-clip: padding-box; }
@@ -1248,7 +1259,7 @@ body {
   .msg-act-btn span { display: none; }
   .attach-chip { max-width: 100%; }
   .drop-card { padding: 24px 28px; }
-  .modal-card { width: calc(100vw - 20px); max-height: calc(100dvh - 40px); }
+  .modal-card { width: calc(100vw - 20px); max-height: calc(var(--page-h) - 40px); }
   /* iOS Safari zooms any input under 16px on focus, which breaks the layout. */
   .cmd-box textarea, .pal-search input, .modal-input { font-size: 16px; }
   .md-table th, .md-table td { padding: 6px 8px; }
@@ -1331,7 +1342,7 @@ body {
      gives way after that: it used to be written across a long model name. */
   display: grid; grid-template-columns: minmax(min-content, 1fr) minmax(0, max-content) minmax(min-content, 1fr);
   padding: 0 var(--s-5); border-color: var(--border);
-  background: var(--header-bg); backdrop-filter: blur(18px);
+  background: var(--header-bg); -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px);
 }
 .hdr-left, .hdr-right { min-width: 0; }
 .hdr-right { justify-content: flex-end; }
@@ -1496,9 +1507,9 @@ kbd {
 .gateway-version { margin-left: auto; }
 .backdrop { z-index: 190; background: var(--scrim); }
 
-.modal { padding: var(--s-4); backdrop-filter: blur(4px); }
+.modal { padding: var(--s-4); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); }
 /* A question on top of a window. Blurred and darkened twice, what it was about had vanished. */
-.modal:not(.hidden) ~ .modal { background: rgba(0,0,0,.5); backdrop-filter: none; }
+.modal:not(.hidden) ~ .modal { background: rgba(0,0,0,.5); -webkit-backdrop-filter: none; backdrop-filter: none; }
 .modal-card { border-color: var(--border); }
 .modal-head { min-height: 58px; padding: var(--s-3) var(--s-5); }
 .modal-body { padding: var(--s-5); gap: var(--s-4); }
@@ -1591,8 +1602,8 @@ kbd {
   .field select, .field input[type=text], .field input[type=number] { font-size: var(--fs-base); }
   .cmd-footer { display: none; }
   .modal { padding: var(--s-2); }
-  .modal-card { width: 100%; max-width: none; max-height: calc(100dvh - var(--s-4)); }
-  .modal-body { max-height: calc(100dvh - 148px); }
+  .modal-card { width: 100%; max-width: none; max-height: calc(var(--page-h) - var(--s-4)); }
+  .modal-body { max-height: calc(var(--page-h) - 148px); }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1612,7 +1623,7 @@ kbd {
 
 .hud-header {
   height: 56px; min-height: 56px; padding-inline: var(--s-4);
-  border-color: transparent; background: var(--stage-bg); backdrop-filter: none;
+  border-color: transparent; background: var(--stage-bg); -webkit-backdrop-filter: none; backdrop-filter: none;
 }
 @media (min-width: 601px) {
   .hdr-left { grid-column: 1; }
@@ -1789,7 +1800,7 @@ kbd {
 .notice-count:empty { display: none; }
 .notice-panel {
   position: absolute; z-index: 420; top: calc(100% + var(--s-1)); right: 0;
-  width: min(360px, calc(100vw - var(--s-4))); max-height: min(520px, calc(100dvh - 90px)); overflow-y: auto;
+  width: min(360px, calc(100vw - var(--s-4))); max-height: min(520px, calc(var(--page-h) - 90px)); overflow-y: auto;
   background: var(--elev-4); border: 1px solid var(--border-h);
   border-radius: var(--r-card); box-shadow: var(--e-3); animation: menuIn var(--t-slow) var(--ease-out);
 }
@@ -1894,7 +1905,7 @@ kbd {
    and the downloads along the bottom. Names, sizes and one clear button carry it: no tiles, no
    chips, and the only colour is the dot that says how well a model runs here. */
 .mb-card {
-  width: min(1120px, calc(100vw - 64px)); max-width: none; height: min(820px, calc(100dvh - 64px));
+  width: min(1120px, calc(100vw - 64px)); max-width: none; height: min(820px, calc(var(--page-h) - 64px));
   display: flex; flex-direction: column; overflow: hidden; position: relative;
 }
 .mb-head { flex: none; display: flex; align-items: center; gap: var(--s-4); padding: var(--s-3) var(--s-3) var(--s-3) var(--s-5); }
@@ -1912,7 +1923,9 @@ kbd {
 .mb-tab:hover { color: var(--text); }
 .mb-tab[aria-selected="true"] { background: var(--elev-4); color: var(--text); box-shadow: var(--e-1); }
 .mb-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.mb-count { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+/* On the grey of the tabs --text-dim is a shade too light. */
+.mb-count { color: color-mix(in srgb, var(--text-dim) 85%, var(--text)); font-variant-numeric: tabular-nums; }
+.mb-tab[aria-selected="true"] .mb-count { color: var(--text-2); }
 .mb-count:empty { display: none; }
 
 .mb-toolbar { flex: none; display: flex; gap: var(--s-2); padding: 0 var(--s-5) var(--s-3); }
@@ -2107,7 +2120,7 @@ kbd {
 .mb-dl:is(.mb-dl-error, .mb-dl-warn) .mb-dl-meta { color: var(--hot); }
 .mb-dl-raw { font: var(--fs-xs) var(--ui); color: var(--text-dim); }
 .mb-dl-raw summary { cursor: pointer; width: fit-content; }
-.mb-dl-raw code { display: block; padding: var(--s-1) 0; font-family: var(--code); overflow-wrap: anywhere; user-select: text; }
+.mb-dl-raw code { display: block; padding: var(--s-1) 0; font-family: var(--code); overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
 .mb-dl-actions { flex: none; display: flex; align-items: center; gap: var(--s-1); }
 .mb-dl-x { width: 32px; height: 32px; color: var(--text-dim); }
 .mb-bar { position: relative; height: 4px; margin: var(--s-1) 0; border-radius: var(--r-pill); background: var(--surface-2); overflow: hidden; }
@@ -2133,7 +2146,7 @@ kbd {
 
 /* The tabs name the window by themselves once there is no room for a title beside them. */
 @media (max-width: 860px) {
-  .mb-card { width: calc(100vw - 24px); height: calc(100dvh - 24px); }
+  .mb-card { width: calc(100vw - 24px); height: calc(var(--page-h) - 24px); }
   .mb-head { padding: var(--s-2) var(--s-2) var(--s-2) var(--s-3); }
   .mb-head h2 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .mb-tabs { margin: 0 auto 0 0; overflow-x: auto; scrollbar-width: none; }
@@ -2245,7 +2258,7 @@ kbd {
    explanation on the left and exactly one control on the right, so every pane
    scans the same way. */
 .modal-card.st-card {
-  width: 880px; max-width: calc(100vw - var(--s-6)); height: min(860px, calc(100dvh - 96px));
+  width: 880px; max-width: calc(100vw - var(--s-6)); height: min(860px, calc(var(--page-h) - 96px));
   display: grid; grid-template-columns: 208px minmax(0, 1fr); overflow: hidden;
 }
 .st-nav { border-right: 1px solid var(--border); padding: var(--s-4) var(--s-2); display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
@@ -2293,7 +2306,10 @@ kbd {
 .hdr-project::after { content: "/"; margin-left: var(--s-2); color: var(--border-h); }
 .hdr-project:hover { color: var(--text); }
 .hdr-project:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-@container header (max-width: 760px) { .hdr-project { display: none; } }
+/* The chat's own name needs the room in a narrow header. This was a @container rule for a container
+   that never existed, so beside a long project's name a chat was called "D". */
+@media (max-width: 760px) { .hdr-project { display: none; } }
+@media (min-width: 901px) and (max-width: 1020px) { body:not(.sidebar-collapsed) .hdr-project { display: none; } }
 /* The name of a project is its settings' title, and can be typed over right there. */
 .pc-name { flex: 1; min-width: 0; height: 32px; margin: 0 var(--s-3) 0 calc(-1 * var(--s-2) - 1px); padding: 0 var(--s-2); background: transparent; border: 1px solid transparent; border-radius: var(--r-control); color: var(--text); font: 600 var(--fs-base)/1.2 var(--ui); text-overflow: ellipsis; }
 .pc-name:hover { border-color: var(--border); }
@@ -2317,9 +2333,9 @@ kbd {
 .st-row.st-risk.on .st-label > small { color: var(--warn); }
 .st-btns { display: inline-flex; flex: none; gap: var(--s-2); }
 /* A whole path: cut short, the part that tells two folders apart was missing. */
-.st-path { display: block; margin-top: 2px; color: var(--text-2); font: var(--fs-xs)/1.5 var(--code); overflow-wrap: anywhere; user-select: all; }
+.st-path { display: block; margin-top: 2px; color: var(--text-2); font: var(--fs-xs)/1.5 var(--code); overflow-wrap: anywhere; -webkit-user-select: all; user-select: all; }
 .st-value { font: var(--fs-xs) var(--code); color: var(--text-2); max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#stLanAddress { user-select: all; }
+#stLanAddress { -webkit-user-select: all; user-select: all; }
 .st-note { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.5; }
 .st-note-act { display: flex; align-items: center; gap: var(--s-3); }
 .st-note-act[hidden] { display: none; }
@@ -2366,9 +2382,9 @@ kbd {
 .st-mem-text { flex: 1; min-width: 0; min-height: 40px; display: flex; flex-direction: column; justify-content: center; gap: 2px; } /* one line stands level with its buttons */
 .st-mem-text > small:empty { display: none; }
 .st-mem-text > span { color: var(--text); font-size: var(--fs-sm); line-height: 1.45; overflow-wrap: anywhere; }
-.st-mem-text > small { color: var(--text-dim); font-size: var(--fs-xs); }
+.st-mem-text > small { color: var(--text-dim); font-size: var(--fs-xs); overflow-wrap: anywhere; }
 .st-mem-text > input { width: 100%; }
-.st-mem-acts { display: flex; gap: 2px; flex-shrink: 0; opacity: .55; transition: opacity var(--t-fast) var(--ease); }
+.st-mem-acts { display: flex; gap: 2px; flex-shrink: 0; opacity: .8; transition: opacity var(--t-fast) var(--ease); }
 .st-mem-row:hover .st-mem-acts, .st-mem-row:focus-within .st-mem-acts { opacity: 1; }
 .st-mem-text > small.pending { color: var(--hot); }
 .st-mem-text .st-btn-row { display: flex; flex-wrap: wrap; gap: var(--s-2); margin-top: var(--s-2); }
@@ -2536,7 +2552,7 @@ kbd {
 
 /* Pairing code */
 .st-pair { display: flex; align-items: center; justify-content: space-between; gap: var(--s-4); padding: var(--s-4); }
-.st-pair-code { font: 500 28px/1 var(--code); color: var(--text); user-select: all; }
+.st-pair-code { font: 500 28px/1 var(--code); color: var(--text); -webkit-user-select: all; user-select: all; }
 .st-pair-meta { display: flex; align-items: center; gap: var(--s-3); color: var(--text-dim); font: var(--fs-xs) var(--code); }
 
 /* Shortcuts */
@@ -2563,7 +2579,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 /* The smallest window (760 x 520) still has room for the list. It had the strip below, with five of
    the twelve sections beyond its right edge, where a mouse without a sideways wheel can't get. */
 @media (max-width: 820px) {
-  .modal-card.st-card { grid-template-columns: 180px minmax(0, 1fr); max-width: calc(100vw - var(--s-5)); height: min(640px, calc(100dvh - var(--s-5))); }
+  .modal-card.st-card { grid-template-columns: 180px minmax(0, 1fr); max-width: calc(100vw - var(--s-5)); height: min(640px, calc(var(--page-h) - var(--s-5))); }
   .modal-body.st-body { padding: var(--s-4); }
   .st-provider-kind { display: none; }
   /* Beside the slider and its box, the explanation had room for three words a line. */
@@ -2577,7 +2593,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 }
 /* Phones: the sections become a strip across the top. */
 @media (max-width: 640px) {
-  .modal-card.st-card { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); width: 100%; height: calc(100dvh - var(--s-5)); }
+  .modal-card.st-card { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); width: 100%; height: calc(var(--page-h) - var(--s-5)); }
   .st-nav { border-right: 0; border-bottom: 1px solid var(--border); padding: var(--s-3) var(--s-3) var(--s-2); overflow: visible; }
   .st-nav-title { padding: 0 var(--s-1) var(--s-2); }
   .st-tabs { flex-direction: row; overflow-x: auto; scrollbar-width: none; gap: var(--s-1); }
@@ -2629,7 +2645,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 
 /* Command palette: sits high in the window like every launcher. */
 /* Opened many times a day, over the chat it is about: that stays readable. */
-.modal.pal-modal { align-items: flex-start; padding-top: min(18vh, 140px); background: color-mix(in srgb, var(--scrim) 60%, transparent); backdrop-filter: none; }
+.modal.pal-modal { align-items: flex-start; padding-top: min(18vh, 140px); background: color-mix(in srgb, var(--scrim) 60%, transparent); -webkit-backdrop-filter: none; backdrop-filter: none; }
 .modal-card.pal-card { width: 620px; max-width: calc(100vw - var(--s-5)); display: flex; flex-direction: column; overflow: hidden; box-shadow: var(--shadow-lg); }
 .pal-search { display: flex; align-items: center; gap: var(--s-3); height: 52px; padding: 0 var(--s-4); border-bottom: 1px solid var(--border); color: var(--text-dim); }
 .pal-search input { flex: 1; min-width: 0; height: 100%; background: transparent; border: 0; outline: 0; color: var(--text); font: var(--fs-base) var(--ui); }
@@ -2646,6 +2662,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .pal-item .ico { color: var(--text-dim); }
 .pal-item.active { background: var(--surface-2); color: var(--text); }
 .pal-item.active .ico { color: var(--text); }
+.pal-item.active .pal-hint { color: var(--text-2); }
 .pal-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .pal-label, .pal-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pal-sub { color: var(--text-dim); font-size: var(--fs-xs); }
@@ -2766,7 +2783,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .mm-effort-label { font-size: var(--fs-sm); color: var(--text-2); }
 .mm-effort .seg { flex: none; }
 .mm-foot {
-  flex: none; display: flex; justify-content: space-between; gap: var(--s-1); padding: var(--s-1);
+  flex: none; display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--s-1); padding: var(--s-1);
   border-top: 1px solid var(--border);
 }
 .mm-link {
@@ -2832,7 +2849,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 /* -- The app-wide toast. Same component as the Models dialog's, pinned to the
    window instead of a card. Above dialogs, because "Copied" can come from one. */
 /* Under the header, not at the bottom: down there it sat on the composer's edge. */
-.mb-toast.app-toast { position: fixed; top: calc(60px + var(--s-2)); bottom: auto; z-index: 1200; width: max-content; max-width: min(420px, calc(100vw - var(--s-6))); transform: translate(-50%, -8px); }
+.mb-toast.app-toast { overflow-wrap: anywhere; position: fixed; top: calc(60px + var(--s-2)); bottom: auto; z-index: 1200; width: max-content; max-width: min(420px, calc(100vw - var(--s-6))); transform: translate(-50%, -8px); }
 .mb-toast.app-toast.show { transform: translate(-50%, 0); pointer-events: auto; }
 
 /* -- Reply actions wait until the reply is finished. Their row is there from the first word on: it
@@ -2939,9 +2956,10 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
   /* The name of the app is in the sidebar; what this chat is about needs the room. */
   #app:not(.empty-chat) .hdr-left .wordmark { display: none; }
 }
-/* #mainContent takes focus from script (after opening a chat) so the next Tab
-   starts in the conversation. It is not a control, so it draws no ring. */
-.main-area:focus { outline: none; }
+/* The chat takes the focus, from script after one is opened and from a click into it. Then the arrow keys
+   move it, as they do in any window. The box around it had the focus, and that has nothing to scroll.
+   It is not a control, so it draws no ring. */
+.chat-log:focus { outline: none; }
 
 /* -- Composer footer: the key hint. */
 .keyboard-hint.show { display: block; color: var(--text-dim); font-size: var(--fs-xs); }
@@ -2995,7 +3013,7 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .tool-activity summary {
   display: inline-flex; align-items: center; gap: 6px; min-height: var(--disclosure-h, 28px); width: fit-content;
   font-size: var(--fs-sm); font-weight: 500; color: var(--text-2);
-  cursor: pointer; list-style: none; user-select: none;
+  cursor: pointer; list-style: none; -webkit-user-select: none; user-select: none;
   transition: color var(--t-fast) var(--ease);
 }
 .think-box > summary:hover, .tool-activity summary:hover { color: var(--text); }
@@ -3040,7 +3058,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .tool-line .tname { color: var(--text); }
 .tsum, .tres { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tsum { flex: 0 1000 auto; font-weight: 400; color: var(--text-2); }
-.tsum.code { font: var(--fs-xs) var(--code); }
+.tsum.code, .queue-text.code { font: var(--fs-xs) var(--code); }
 /* What it was about gives way first: the end of a sentence says how it went. A share alone would be
    one of the line, which is as long as its words, and cut them with room to spare. */
 .tres { flex: 0 1 auto; max-width: max(60%, 38em); font-weight: 400; color: var(--text-dim); }
@@ -3187,10 +3205,10 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .ctx-bar { display: flex; gap: 2px; height: 6px; margin: var(--s-3) 0; border-radius: var(--r-pill); background: var(--surface-2); overflow: hidden; }
 .ctx-seg { min-width: 2px; }
 .ctx-dot { width: 8px; height: 8px; border-radius: 2px; background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border-h); }
-.ctx-seg.instructions, .ctx-dot.instructions { background: color-mix(in srgb, var(--text) 34%, transparent); }
-.ctx-seg.tools, .ctx-dot.tools { background: color-mix(in srgb, var(--text) 54%, transparent); }
+.ctx-seg.instructions, .ctx-dot.instructions { background: var(--text-dim); background: color-mix(in srgb, var(--text) 34%, transparent); }
+.ctx-seg.tools, .ctx-dot.tools { background: var(--text-dim); background: color-mix(in srgb, var(--text) 54%, transparent); }
 .ctx-seg.conversation, .ctx-dot.conversation { background: var(--text); }
-.ctx-seg.results, .ctx-dot.results { background: color-mix(in srgb, var(--text) 76%, transparent); }
+.ctx-seg.results, .ctx-dot.results { background: var(--text-dim); background: color-mix(in srgb, var(--text) 76%, transparent); }
 .ctx-rows { display: grid; gap: var(--s-2); margin: 0; padding: 0; list-style: none; }
 .ctx-rows li { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: var(--s-2); }
 .ctx-rows small { display: block; color: var(--text-dim); font-size: var(--fs-xs); overflow-wrap: anywhere; }
@@ -3287,6 +3305,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .sess-project:is(:hover, :focus-within) :is(.sg-menu, .sg-new), :is(.sg-menu, .ci-menu-btn)[aria-expanded="true"] { opacity: 1; }
 /* A name being changed. The field takes the place of the name, letter on letter. */
 .name-field {
+  -webkit-user-select: text; user-select: text;   /* it stands in a row where nothing can be selected */
   flex: 1; min-width: 0; height: calc(var(--row-h) - 4px); margin: 0 2px; padding: 0 calc(var(--s-2) - 3px);
   background: var(--bg); border: 1px solid var(--text-dim); border-radius: var(--r-control); outline: 0;
   color: var(--text); font: inherit;
@@ -3337,6 +3356,10 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
   .sess-date::after { content: ""; position: absolute; left: 0; right: 0; top: 100%; height: 12px; pointer-events: none; background: linear-gradient(var(--bg), transparent); }
 }
 .chat-item-j { scroll-margin: 36px 0 var(--s-5); }
+/* The list is drawn anew after every reply. With thousands of chats in it that held the page up for
+   half a second, most of it for rows nobody sees. A row keeps to its box then, its focus ring too. */
+.long .chat-item-j[data-id] { content-visibility: auto; contain-intrinsic-block-size: auto var(--row-h); }
+.long .chat-item-j[data-id] :focus-visible { outline-offset: -2px; }
 /* The list ends softly, like the chat, not in the middle of a line. A mask, because what stands under
    it can be the update card as well as the buttons. */
 .session-list { padding-bottom: var(--s-5); -webkit-mask-image: linear-gradient(to top, transparent, #000 20px); mask-image: linear-gradient(to top, transparent, #000 20px); }
@@ -3450,3 +3473,45 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
    same black to most eyes. */
 :is(.chat-item-j, .sess-project, .sidebar-new-chat, .sidebar-utility, .mb-row, .st-tab, .proj-item-j):hover { background: var(--row-hover); }
 :is(.chat-item-j, .mb-row, .st-tab, .pal-item, .slash-item).active { background: var(--row-on); }
+/* -- Contrast themes. Windows takes every background away in them, and with it whether a switch is on, what
+   is chosen and which row is the open one. */
+@media (forced-colors: active) {
+  .toggle span::after { background: ButtonText; forced-color-adjust: none; }
+  .toggle input:checked + span { background: Highlight; border-color: Highlight; forced-color-adjust: none; }
+  .toggle input:checked + span::after { background: HighlightText; }
+  :is(.chat-item-j, .mb-row, .st-tab, .pal-item, .slash-item).active, .mm-row.is-marked, .mb-tab[aria-selected="true"],
+  .seg [role="radio"][aria-checked="true"], .theme-tile[aria-checked="true"] .tt-art { outline: 2px solid Highlight; outline-offset: -2px; }
+  :is(.tt-art, .mb-fit, .mb-bar, .track) i, :is(.ctx-gauge, .ctx-bar) *, .ms-dot, .st-dot, .hdr-free-dot, .gateway-status-dot, .chat-mark { forced-color-adjust: none; }
+}
+/* -- Arabic, Hebrew and Persian run from right to left. A message goes by its first letter (dir="auto"), and
+   each paragraph again by its own: a Latin word in an Arabic sentence put its two halves in the wrong order,
+   and the full stop stood at the beginning. Code and drawings stay as they are. */
+:is(.msg-body, .md-small) :is(p, h1, h2, h3, h4, h5, h6, li, td, th), .user-message-text { unicode-bidi: plaintext; text-align: start; }
+:is(.msg-body, .md-small) :is(code, .tex) { direction: ltr; unicode-bidi: isolate; }
+:is(.msg-body, .md-small) :is(.codeblock, .card-slot, div.tex) { direction: ltr; }
+.codeblock :is(pre, code) { text-align: left; }
+/* -- On paper a chat is its messages, all of them. What came out was the window: one page, cut off below,
+   pale grey, with the message box on it. The page puts the light colours on for as long as it prints. */
+@media print {
+  @page { margin: 16mm 14mm; }
+  body > :not(#app), #app > :not(.main-area), .chat-stage > :not(.center-stack), .center-stack > :not(.chat-log),
+  .msg-actions, .msg-act-btn, .cb-copy, .pn-copy, .done-stats, .note-acts { display: none !important; }
+  html, body, #app, .main-area, .chat-stage, .center-stack, .chat-log {
+    display: block; position: static; width: auto; height: auto; min-height: 0; max-height: none; margin: 0; padding: 0;
+    overflow: visible; background: none; -webkit-mask-image: none; mask-image: none;
+  }
+  .j-thread { max-width: none; padding: 0; }
+  /* The soft end above the message box: it lay over the last line of the first sheet. */
+  .center-stack::after { content: none !important; }
+  .msg-row.user .bubble { border: 1px solid var(--border-h); }
+  .codeblock pre, .codeblock code { overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; }
+  /* Nobody can scroll to the last columns there: a wide table is written smaller, and breaks a word if it must. */
+  .md-table-wrap { overflow: visible; }
+  .md-table th, .md-table td { padding: 5px 6px; white-space: normal; }
+  .md-table:has(th:nth-child(8)) { font-size: .75em; }
+  .md-table:has(th:nth-child(8)) :is(th, td) { font-size: inherit; overflow-wrap: anywhere; }
+  /* Printers leave backgrounds out, and with them the tick of a done task and the bars of a chart. */
+  li.task > input, .card-slot, .card-slot * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .bubble, .card-slot, tr, img, svg { break-inside: avoid; }
+  h1, h2, h3, h4, .cb-head { break-after: avoid; }
+}

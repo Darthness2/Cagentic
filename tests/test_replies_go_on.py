@@ -374,6 +374,28 @@ def test_while_a_message_is_answered_again_the_old_answer_is_not_shown(gw, model
     assert saved(chat) == ["one", "re: one", "two", "re: two"]
 
 
+def test_a_second_try_that_fails_leaves_a_stopped_reply_as_it_was(gw, model, monkeypatch) -> None:
+    # Its half answer seemed to have failed as well after a reload, and for the new reason.
+    page = send(gw, "tell me a story")
+    model.say("Once upon")
+    page.first("delta")
+    chat = gw.session["id"]
+    ask(gw, "/api/abort", {"chat": chat})
+    model.say(" a time", None)
+    page.ends()
+    first = ask(gw, "/api/bootstrap")[1]["current"]["messages"][0]
+
+    def fails(self, model=None, messages=(), **_options):
+        raise OllamaError("llama runner process has terminated")
+        yield
+
+    monkeypatch.setattr(Model, "chat_stream_assembled", fails)
+    page = Page(gw, "POST", "/api/chat/edit", {"id": first["id"], "message": "tell me a story"})
+    page.ends()
+    last = sessions.load(chat)["messages"][-1]
+    assert last["content"].startswith("Once upon") and last["ending"]["how"] == "stopped"
+
+
 def test_a_page_that_comes_during_a_second_answer_is_told_that_there_are_two(gw, model) -> None:
     # Which version this is can only be said once it stays. A page that asked for the answer, one
     # that came while it was written and one that is opened later draw the same arrows.
@@ -395,6 +417,54 @@ def test_a_page_that_comes_during_a_second_answer_is_told_that_there_are_two(gw,
     # Going back is for the window that asks, and the other chats have nothing to do with it.
     status, back = ask(gw, "/api/chat/version", {"id": told["id"], "version": 0, "chat": chat})
     assert status == 200 and [m["content"] for m in back["messages"]] == ["tell me", "First."]
+
+
+@pytest.mark.parametrize(
+    "path, change",
+    [
+        ("/api/chats/rename", {"title": "Mine"}),
+        ("/api/chats/config", {"mode": "ask_all"}),
+    ],
+)
+def test_the_answer_that_is_replaced_is_kept_until_the_new_one_is_there(
+    gw, model, path, change
+) -> None:
+    # A new name was stored together with the messages in memory, which end at the question then.
+    # Closed in that moment, the app had lost the old answer and everything that came after it.
+    for text in ("one", "two"):
+        model.say(f"re: {text}", None)
+        send(gw, text).ends()
+    chat = gw.session["id"]
+    first = ask(gw, "/api/bootstrap")[1]["current"]["messages"][0]
+    page = Page(gw, "POST", "/api/chat/edit", {"id": first["id"], "message": "one again"})
+    page.first("user")
+    status, _said = ask(gw, path, {"id": chat, **change})
+    assert status == 200 and saved(chat) == ["one", "re: one", "two", "re: two"]
+    model.say("new", None)
+    page.ends()
+    assert saved(chat) == ["one again", "new"]
+    stored = sessions.load(chat) or {}
+    assert stored["title"] == change.get("title", stored["title"])
+    assert (stored.get("chat_config") or {}).get("mode") == change.get("mode")
+
+
+def test_a_chat_is_stored_step_by_step_after_it_was_put_in_a_project(gw, model, tmp_path) -> None:
+    # Filed while it worked, a chat looked as if somebody else had written in it, and nothing more
+    # of that reply was stored until its end.
+    (tmp_path / "work" / "notes.txt").write_text("hello")
+    page = send(gw, "read my notes")
+    until(lambda: bool(model.asked))
+    chat = gw.session["id"]
+    project = ask(gw, "/api/projects/create", {"name": "Garden"})[1]["project"]["id"]
+    ask(gw, "/api/projects/add_chat", {"project_id": project, "chat_id": chat})
+    model.say([{"name": "read_file", "arguments": {"path": "notes.txt"}}])
+    until(lambda: len(model.asked) == 2)
+    stored = sessions.load(chat) or {}
+    assert [m["role"] for m in stored["messages"]] == ["user", "assistant", "tool"]
+    assert stored["project_id"] == project
+    model.say("done", None)
+    page.ends()
+    assert saved(chat)[-1] == "done" and (sessions.load(chat) or {})["project_id"] == project
 
 
 # -- approvals and questions ------------------------------------------------------------------
@@ -434,6 +504,29 @@ def test_a_question_that_was_answered_is_shown_with_its_answer(gw, model) -> Non
     assert late.first("question")["answer"] == "Blue"
     model.say("Blue it is.", None)
     late.ends()
+
+
+def test_what_is_answered_is_known_before_the_turn_that_asked_is_awake(gw, model) -> None:
+    # Two windows had the question on the screen. One said "Blue", and the model got "Red" of the
+    # other. A window that was opened just then asked it again.
+    page, chat = send(gw, "paint it"), gw.session["id"]
+    model.say([{"name": "ask_user_question", "arguments": {"question": "Which colour?"}}])
+    asked = page.first("question")["id"]
+    with gw._ask_cv:  # the turn can't wake up as long as this is held
+        assert gw.deliver_answer("Blue", asked) and not gw.deliver_answer("Red", asked)
+        assert join(gw, chat).first("question")["answer"] == "Blue"
+        assert gw.waiting() == {} and gw.chat_marks()[chat] == "answering"
+    model.say([{"name": "write_file", "arguments": {"path": "a.txt", "content": "blue"}}])
+    prompt = page.first("permission")["id"]
+    with gw._perm_cv:
+        assert gw.deliver_permission("no", prompt) and not gw.deliver_permission("yes", prompt)
+        late = join(gw, chat)
+        assert late.first("answered")["answer"] == "Blue"
+    model.say("Blue it is, on paper only.", None)
+    for window in (page, late):
+        window.ends()
+    assert [e["data"]["result"] for e in page.events if e["kind"] == "tool_result"][0] == "Blue"
+    assert page.kinds().count("answered") == 2 and "permission" not in late.kinds()
 
 
 # -- several chats ----------------------------------------------------------------------------

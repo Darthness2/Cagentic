@@ -17,6 +17,11 @@ What a Mac person expects from a resident app, and where each lives:
   (applicationShouldHandleReopen_hasVisibleWindows_);
 - while the window is hidden the app leaves the Dock, the way a Windows tray app leaves the
   taskbar, and comes back when the window opens (the activation policy);
+- a message in the corner of the screen comes from Cagentic, and a click on it opens Cagentic
+  (`notify`);
+- the Mac doesn't fall asleep in the middle of a download (`stay_awake`);
+- Undo and Redo in Edit, a Window menu (Cmd+M), and a right click that offers Copy, Paste and
+  better spellings, all of which pywebview leaves out (`install_menus`);
 - the `cagentic` terminal command, which a drag-to-Applications install has no installer step
   to set up: a link in /usr/local/bin into the app, made once on request after macOS's own
   administrator prompt. Being a link, every app update moves the command with it.
@@ -34,6 +39,8 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -44,6 +51,7 @@ CLI_NAME = "cagentic-cli"  # beside the app's own executable in Contents/MacOS (
 
 _hooks: dict[str, Callable[[], None]] = {}
 _category: Any = None
+_menus = False
 
 
 # ---------------------------------------------------------------------------- the bundle ----
@@ -173,6 +181,114 @@ def set_dock_visible(visible: bool) -> None:
     on_main_thread(apply)
 
 
+_work: Any = None  # what macOS has been told about
+
+
+def stay_awake(on: bool) -> None:
+    """Whether macOS leaves out sending the Mac to sleep because nobody touches it.
+
+    Nor does it slow the app down for having no window open ("App Nap") while this is on. The
+    screen turns off as always, and closing the lid or choosing "Sleep" still does what it says.
+    """
+    global _work
+    try:
+        from Foundation import NSActivityUserInitiated, NSProcessInfo
+
+        process = NSProcessInfo.processInfo()
+        if on and _work is None:
+            _work = process.beginActivityWithOptions_reason_(
+                NSActivityUserInitiated, "Cagentic is working"
+            )
+        elif not on and _work is not None:
+            process.endActivity_(_work)
+            _work = None
+    except Exception:
+        _log.debug("could not tell macOS about sleep", exc_info=True)
+
+
+# ------------------------------------------------------------------------- notifications ----
+
+# Seconds in which macOS says that it has taken a message. After that it goes the other way.
+TAKEN_WITHIN = 4.0
+_clicks: dict[str, Callable[[], None]] = {}  # what a click on each message does
+_taken: set[str] = set()
+_listener: Any = None  # macOS itself keeps no hold of it
+
+
+def notify(
+    title: str, body: str, clicked: Callable[[], None], otherwise: Callable[[], None]
+) -> None:
+    """A message in the corner of the screen in Cagentic's own name. A click on it does *clicked*.
+
+    `osascript` sends one in the name of "Script Editor", which is also what a click on it opens,
+    and shows none at all before that program is allowed to. But macOS needn't take ours either: a
+    source checkout has no name, and nobody known has signed the app. *otherwise* is for then.
+    """
+    key = uuid.uuid4().hex
+    _clicks[key] = clicked
+    for old in list(_clicks)[:-50]:
+        del _clicks[old]
+
+    def send() -> None:
+        try:
+            from Foundation import NSUserNotification, NSUserNotificationCenter
+
+            center = NSUserNotificationCenter.defaultUserNotificationCenter()
+            if center is not None:
+                center.setDelegate_(_hears_of_messages())
+                message = NSUserNotification.alloc().init()
+                message.setIdentifier_(key)
+                message.setTitle_(title)
+                message.setInformativeText_(body)
+                center.deliverNotification_(message)
+        except Exception:
+            _log.debug("no message in Cagentic's own name", exc_info=True)
+
+    def look() -> None:
+        if key in _taken:
+            _taken.discard(key)
+        else:
+            _clicks.pop(key, None)
+            otherwise()
+
+    on_main_thread(send)
+    later = threading.Timer(TAKEN_WITHIN, look)
+    later.daemon = True
+    later.start()
+
+
+def _hears_of_messages() -> Any:
+    global _listener
+    if _listener is None:
+        import objc
+        from Foundation import NSObject
+
+        class CagenticMessages(NSObject):
+            @objc.typedSelector(b"Z@:@@")
+            def userNotificationCenter_shouldPresentNotification_(
+                self, center: Any, message: Any
+            ) -> bool:
+                return True  # or nothing shows while a window of ours is in front
+
+            @objc.typedSelector(b"v@:@@")
+            def userNotificationCenter_didDeliverNotification_(
+                self, center: Any, message: Any
+            ) -> None:
+                _taken.add(str(message.identifier()))
+
+            @objc.typedSelector(b"v@:@@")
+            def userNotificationCenter_didActivateNotification_(
+                self, center: Any, message: Any
+            ) -> None:
+                # One from before the last start opens the window.
+                does = _clicks.pop(str(message.identifier()), None) or _hooks.get("reopen")
+                if does is not None:
+                    threading.Thread(target=does, name="cagentic-message", daemon=True).start()
+
+        _listener = CagenticMessages.alloc().init()
+    return _listener
+
+
 def _session_ends() -> bool:
     """Whether macOS wants the app to quit because the person logs out, restarts or shuts down.
 
@@ -257,9 +373,137 @@ def install_app_hooks(
         return False
 
 
-def _call(name: str) -> None:
-    import threading
+# What WebKit's menu for a right click offers and this window has no use for. Most of it leads away
+# from the app's one page, and nothing but another start leads back. Its other entries stay, the
+# ones without a name too: those are for text, like cutting or a word spelled better.
+NOT_IN_THE_MENU = frozenset(
+    f"WKMenuItemIdentifier{name}"
+    for name in (
+        "GoBack GoForward Reload InspectElement OpenLink OpenLinkInNewWindow OpenFrameInNewWindow "
+        "OpenImageInNewWindow OpenMediaInNewWindow DownloadLinkedFile DownloadImage DownloadMedia"
+    ).split()
+)
 
+
+def install_menus() -> bool:
+    """What a Mac app's menus have and pywebview's don't, before webview.start().
+
+    Its Edit menu knows no Undo and no Redo, there is no Window menu, so Cmd+M did nothing, and a
+    right click opened nothing at all: no Copy, no Paste, no spelling. False when pywebview isn't
+    what this expects.
+    """
+    global _menus
+    if _menus:
+        return True
+    try:
+        import objc
+        from webview.platforms import cocoa
+
+        view, page = cocoa.BrowserView, cocoa.BrowserView.WebKitHost
+        build = view._recreate_menus
+
+        def _recreate_menus(self: Any, *args: Any) -> Any:
+            menu = build(self, *args)
+            try:
+                _complete_menus(menu, view.app)
+            except Exception:
+                _log.warning("the menus stay as pywebview makes them", exc_info=True)
+            return menu
+
+        @objc.typedSelector(b"v@:@@")
+        def willOpenMenu_withEvent_(self: Any, menu: Any, event: Any) -> None:
+            if not cocoa._state["debug"]:
+                _right_click(menu)
+
+        objc.classAddMethods(page, [willOpenMenu_withEvent_])
+        view._recreate_menus = _recreate_menus
+        _menus = True
+        return True
+    except Exception:
+        _log.warning("could not install the macOS menus", exc_info=True)
+        return False
+
+
+def _items(menu: Any) -> list[Any]:
+    return [menu.itemAtIndex_(i) for i in range(menu.numberOfItems())]
+
+
+def _complete_menus(main: Any, app: Any) -> None:
+    from AppKit import NSMenu, NSMenuItem
+
+    for item in _items(main):
+        edit = item.submenu()
+        keys = {str(entry.keyEquivalent()) for entry in _items(edit)} if edit is not None else set()
+        if "v" in keys and "z" not in keys:
+            for at, (title, action, key) in enumerate(
+                (("Undo", "undo:", "z"), ("Redo", "redo:", "Z"))
+            ):
+                edit.insertItemWithTitle_action_keyEquivalent_atIndex_(title, action, key, at)
+            edit.insertItem_atIndex_(NSMenuItem.separatorItem(), 2)
+    window = NSMenu.alloc().initWithTitle_("Window")
+    for title, action, key in (
+        ("Minimize", "performMiniaturize:", "m"),
+        ("Zoom", "performZoom:", ""),
+        ("Close Window", "performClose:", "w"),
+    ):
+        window.addItemWithTitle_action_keyEquivalent_(title, action, key)
+    main.addItemWithTitle_action_keyEquivalent_("Window", None, "").setSubmenu_(window)
+    app.setWindowsMenu_(window)  # macOS adds its own there, like the places on the screen
+
+
+def _right_click(menu: Any) -> None:
+    """Take out what doesn't fit, in the place where pywebview takes out everything."""
+    from .desktop_windows import menu_leaves_out
+
+    try:
+        entries = [
+            (str(item.identifier() or ""), "Separator" if item.isSeparatorItem() else "")
+            for item in _items(menu)
+        ]
+        for i in reversed(menu_leaves_out(entries, lambda name: name not in NOT_IN_THE_MENU)):
+            menu.removeItemAtIndex_(i)
+    except Exception:
+        _log.warning("no menu for a right click", exc_info=True)
+        menu.removeAllItems()
+
+
+def set_up_page(zoom: float) -> None:
+    """Before the app's page is opened. Tab goes to its buttons and links too, as it does on Windows.
+
+    A Mac's web view stops only at what can be written in, so without a mouse nobody got to a chat,
+    a setting or a menu, unless "Keyboard navigation" is on in System Settings.
+    """
+    _with_the_page(lambda page: page.configuration().preferences().setTabFocusesLinks_(True))
+    if zoom != 1.0:
+        set_zoom(zoom)
+
+
+def set_zoom(zoom: float) -> bool:
+    """How large the page is, as Cmd and + change it in a browser."""
+    return _with_the_page(lambda page: page.setPageZoom_(zoom))
+
+
+def _with_the_page(change: Callable[[Any], Any]) -> bool:
+    try:
+        from webview.platforms import cocoa
+
+        pages = [view.webview for view in list(cocoa.BrowserView.instances.values())]
+    except Exception:
+        _log.warning("could not get at the page", exc_info=True)
+        return False
+
+    def apply() -> None:
+        try:
+            for page in pages:
+                change(page)
+        except Exception:
+            _log.warning("could not change the page", exc_info=True)
+
+    on_main_thread(apply)
+    return bool(pages)
+
+
+def _call(name: str) -> None:
     hook = _hooks.get(name)
     if hook is not None:
         # Off the main thread: both hooks end in pywebview calls that queue work back onto it.

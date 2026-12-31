@@ -28,11 +28,14 @@ import requests
 
 os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp(prefix="cagentic-tests-")
 os.environ.pop("OLLAMA_HOST", None)
+for _name in [name for name in os.environ if name.upper().endswith("_PROXY")]:
+    del os.environ[_name]  # through one on this computer, a request to the internet looks local
 
 from cagentic.loopback import is_this_computer
 
 _ENGINES = (11434, 10100)  # Ollama, Magnitude
 _asked: list[str] = []  # what another computer was asked for
+_older: set[threading.Thread] = set()  # left running by an earlier test: not this one's fault
 _send, _open = requests.adapters.HTTPAdapter.send, urllib.request.OpenerDirector.open
 _look_up = socket.getaddrinfo
 
@@ -41,7 +44,8 @@ def _leaves(url: str) -> bool:
     at = urlsplit(url)
     if is_this_computer(at.hostname or ""):
         return False
-    _asked.append(f"{at.scheme}://{at.hostname}{at.path}")
+    if threading.current_thread() not in _older:
+        _asked.append(f"{at.scheme}://{at.hostname}{at.path}")
     return True
 
 
@@ -76,6 +80,8 @@ socket.getaddrinfo = _only_here_look_up
 @pytest.fixture(autouse=True)
 def _nothing_leaves_this_computer() -> Iterator[list[str]]:
     _asked.clear()
+    _older.clear()
+    _older.update(t for t in threading.enumerate() if t is not threading.main_thread())
     yield _asked
     assert not _asked, f"asked another computer, so it needs a stand-in: {', '.join(_asked)}"
 
@@ -87,6 +93,9 @@ def _no_real_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     def refused(self: socket.socket, address) -> None:
         if isinstance(address, tuple) and address[1] in _ENGINES:
             raise ConnectionRefusedError(f"tests don't talk to a real engine: {address}")
+        if isinstance(address, tuple) and self.type == socket.SOCK_STREAM:
+            if not str(address[0]).startswith(("127.", "localhost", "::1")):
+                raise ConnectionRefusedError(f"tests don't talk to the internet: {address}")
         connect(self, address)
 
     monkeypatch.setattr(socket.socket, "connect", refused)

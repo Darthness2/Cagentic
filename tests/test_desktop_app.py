@@ -1121,6 +1121,33 @@ def test_opening_from_the_tray_leaves_the_size_alone(tmp_path, monkeypatch):
     assert back == [7] and "restore" not in window.asked
 
 
+def test_the_window_comes_to_the_front_on_its_own_thread(tmp_path, monkeypatch):
+    """pywebview puts it on top on the thread that asks, with Python's lock in its hand. Windows
+    then waits for the window's thread, which may be waiting for that lock: the app stood still."""
+    generic = {"Func": {"Type": lambda do: do}, "Type": "Type"}
+    monkeypatch.setitem(sys.modules, "System", SimpleNamespace(**generic))
+    done: list[tuple[bool, str]] = []
+
+    class Form:
+        def Invoke(self, do) -> None:
+            thread = threading.Thread(target=do, name="the window's own")
+            thread.start()
+            thread.join()
+
+        def __setattr__(self, name: str, value: bool) -> None:
+            assert name == "TopMost"
+            done.append((value, threading.current_thread().name))
+
+    app = desktop.DesktopApp(tmp_path / "log")
+    app.window = window = NativeWindow()
+    window.native = Form()
+    on_windows(monkeypatch, window)
+    monkeypatch.setattr(desktop.desktop_windows, "bring_into_view", lambda hwnd: None)
+    app.bring_forward()
+    assert window.asked == ["show"]
+    assert done == [(True, "the window's own"), (False, "the window's own")]
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="asks Windows itself")
 def test_windows_says_how_a_window_is_and_gives_it_back():
     import ctypes
@@ -1618,6 +1645,23 @@ def test_the_self_test_passes_from_source(monkeypatch, capsys):
     assert desktop.self_test() == 0
 
 
+def test_the_self_test_misses_what_nobody_would_notice_at_first(tmp_path, monkeypatch):
+    """A build without the certificates starts, chats with Ollama, and can't open one web page."""
+    import certifi
+
+    from cagentic import gateway, updater
+
+    assert desktop._left_out() == []
+    monkeypatch.setitem(sys.modules, "cagentic.documents", None)
+    monkeypatch.setitem(sys.modules, "pypdf", None)
+    monkeypatch.setattr(certifi, "where", lambda: str(tmp_path / "cacert.pem"))
+    monkeypatch.setattr(updater, "public_key", lambda: None)
+    monkeypatch.setattr(gateway, "_FONTS", {})
+    said = "\n".join(desktop._left_out())
+    for what in ("cagentic.documents", "pypdf", "https", "updates", "typefaces"):
+        assert what in said, what
+
+
 def test_windows_gets_an_ico_and_every_entry_is_a_bitmap(monkeypatch):
     """The first Windows launch crashed: pywebview handed a PNG to System.Drawing.Icon.
 
@@ -2000,10 +2044,12 @@ class WindowInUse(HideableWindow):
         return self.focused if "hasFocus" in script else None
 
 
-def app_in_the_corner(tmp_path, monkeypatch, gateway) -> tuple[desktop.DesktopApp, list[str]]:
+def app_in_the_corner(
+    tmp_path, monkeypatch, gateway, platform="win32"
+) -> tuple[desktop.DesktopApp, list[str]]:
     app = desktop.DesktopApp(tmp_path / "log")
     app.window, app.tray = WindowInUse(), TrayStub()
-    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "platform", platform)
     opened: list[str] = []
     monkeypatch.setattr(app, "bring_forward", lambda: opened.append("window"))
     app._before_gateway(gateway)
@@ -2039,9 +2085,10 @@ def test_a_reminder_comes_from_cagentic_and_a_click_opens_the_bell(tmp_path, mon
         app._stop.set()
 
 
-def test_the_computer_stays_awake_while_cagentic_works(tmp_path, monkeypatch):
-    """Windows sends it to sleep when nobody touches it, also in the middle of a download."""
-    from cagentic import desktop_windows
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_the_computer_stays_awake_while_cagentic_works(tmp_path, monkeypatch, platform):
+    """It is sent to sleep when nobody touches it, also in the middle of a download."""
+    from cagentic import desktop_macos, desktop_windows
     from cagentic.agent import Agent
     from cagentic.gateway import Gateway
     from cagentic.ollama_client import OllamaClient
@@ -2065,9 +2112,10 @@ def test_the_computer_stays_awake_while_cagentic_works(tmp_path, monkeypatch):
     download["state"] = "done"
 
     asked: list[bool] = []
-    monkeypatch.setattr(desktop_windows, "stay_awake", asked.append)
+    system = desktop_macos if platform == "darwin" else desktop_windows
+    monkeypatch.setattr(system, "stay_awake", asked.append)
     monkeypatch.setattr(desktop, "AWAKE_LOOK", 0.01)
-    app, _ = app_in_the_corner(tmp_path, monkeypatch, gateway)
+    app, _ = app_in_the_corner(tmp_path, monkeypatch, gateway, platform)
 
     def wait_for(expected: list[bool]) -> None:
         deadline = time.monotonic() + 5
@@ -2115,16 +2163,15 @@ def test_a_question_in_a_window_behind_others_is_said(tmp_path, monkeypatch):
     gateway._active_emit = lambda kind, data: asked.append(data["id"])
     app, opened = app_in_the_corner(tmp_path, monkeypatch, gateway)
 
-    def ask(answer: str, call, *args, said: bool = True) -> None:
-        count, notes = len(asked), len(app.tray.notes)
+    def ask(answer: str, call, *args, notes: int) -> None:
+        """Ask, and answer once there are that many *notes* in all."""
+        count = len(asked)
         turn = threading.Thread(target=call, args=args, daemon=True)
         turn.start()
-        deadline = time.monotonic() + 5  # a busy computer looks later
-        while time.monotonic() < deadline and (
-            len(asked) == count or (said and len(app.tray.notes) == notes)
-        ):
+        deadline = time.monotonic() + 5
+        while (len(asked) == count or len(app.tray.notes) < notes) and time.monotonic() < deadline:
             time.sleep(0.01)
-        time.sleep(0.2)  # several looks
+        time.sleep(0.2)  # several looks more
         if answer:
             gateway.deliver_answer(answer, asked[-1])
         else:
@@ -2137,19 +2184,19 @@ def test_a_question_in_a_window_behind_others_is_said(tmp_path, monkeypatch):
     try:
         with left.lock:  # its reply is being written, while the window shows another chat
             gateway.new_chat()
-            ask("Red", gateway.ask_user, "Which colour?", ["Red", "Blue"], left)
+            ask("Red", gateway.ask_user, "Which colour?", ["Red", "Blue"], left, notes=1)
         assert app.tray.titles == ["Waiting for your answer"]
         assert app.tray.notes == ["Cagentic has a question in \u201cPaint\u201d."]
         app.tray.clicked()
         assert opened == ["window"] and app.window.scripts[-1] == f'loadChat("{left.id}")'
         gateway._active_emit = left.emit
-        ask("", gateway._resolve, "run_bash", {"command": "ls"}, gateway.engine.state)
+        ask("", gateway._resolve, "run_bash", {"command": "ls"}, gateway.engine.state, notes=2)
         assert app.tray.titles[1:] == ["Waiting for your OK"], "once, however long it waits"
         app.window.focused = True
-        ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"], said=False)
+        ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"], notes=2)
         app.window.focused = False
         gateway.proactive_monitor.desktop_notifications = False
-        ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"], said=False)
+        ask("Blue", gateway.ask_user, "And now?", ["Red", "Blue"], notes=2)
         assert len(app.tray.notes) == 2
     finally:
         app._stop.set()

@@ -7,6 +7,7 @@ unless Playwright is installed, like test_browser_smoke.py.
 from __future__ import annotations
 
 import os
+import re
 import time
 
 import pytest
@@ -90,6 +91,7 @@ def test_the_sidebar_opens_the_one_search(page) -> None:
     ]
     hints = page.locator("#paletteList .pal-hint").all_inner_texts()
     assert hints[1] == "Yesterday" and hints[2].startswith("Lisbon trip · ")
+    assert re.fullmatch(r"[0-2]\d:[0-5]\d", hints[0])  # as reminders say it, in every country
     page.keyboard.press("Control+k")
     expect(page.locator("#paletteModal")).to_be_hidden()
 
@@ -163,6 +165,21 @@ def test_nothing_found_says_so_once_it_has_looked(page) -> None:
     page.keyboard.type("zebra")
     expect(page.locator("#paletteList")).to_have_text("Searching your messages…")
     expect(page.locator("#paletteList")).to_have_text("Nothing found for “zebra”")
+
+
+def test_a_search_that_failed_is_not_nothing_found(page, monkeypatch) -> None:
+    def full(*_a, **_k):
+        raise OSError("disk I/O error")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(sessions, "search", full)
+        page.keyboard.press("Control+k")
+        page.keyboard.type("heating")
+        expect(page.locator("#paletteList")).to_have_text(
+            "What was said in your chats couldn’t be searched. Try again."
+        )
+    page.keyboard.press("Backspace")
+    expect(page.locator("#paletteList .pal-group").last).to_have_text("In messages")
 
 
 @pytest.mark.parametrize("edge", ["top", "bottom"])

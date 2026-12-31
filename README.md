@@ -226,7 +226,7 @@ When you launch Cagentic, overdue reminders are surfaced in the greeting so they
 
 ## Configuring MCP servers
 
-[Model Context Protocol](https://modelcontextprotocol.io/) servers let Cagentic talk to outside services. A server's own page usually shows a block that starts with `"mcpServers"`, for Claude Desktop, Cursor or VS Code. Paste it into **Settings > Tools > MCP servers** in the app, with your own key in it. Settings also shows how each server is doing, and has its switch.
+[Model Context Protocol](https://modelcontextprotocol.io/) servers let Cagentic talk to outside services. A server's own page usually shows a block that starts with `"mcpServers"`, for Claude Desktop, Cursor or VS Code. Paste it into **Settings > Tools > MCP servers** in the app, with your own key in it. The command that many pages show instead, such as `claude mcp add …` or `npx …`, works there too. Settings also shows how each server is doing, and has its switch.
 
 Or put the block into `~/.config/cagentic/config.json` as it is (on Windows: `%USERPROFILE%\.config\cagentic\config.json`). It counts at once, without a restart:
 
@@ -394,9 +394,9 @@ config (default `8700`), loopback only unless LAN mode is on. If that port is
 busy it tries the next 20, then any free one; set `gateway.auto_port` to `false`
 to fail instead.
 
-Type `/help` in its composer for its focused command list. Chat saving is
-automatic. **Edit** under a message and **Regenerate** under a reply keep what was
-there before: two arrows lead back to it.
+Type `/help` in its message box for its short list of commands. Chats are saved by
+themselves. **Edit and resend** under a message and **Regenerate** (or `/retry`) under a
+reply keep what was there before: two arrows lead back to it.
 
 **Pairing a phone** is paused: connections over Wi-Fi aren't encrypted yet, so anyone
 on the same network could read the key. It comes back, encrypted, with the phone app.
@@ -613,6 +613,7 @@ Something leaves your computer only in these cases:
 | The assistant searches the web | The search words | DuckDuckGo (Bing as a fallback) |
 | The assistant opens a page, or you load an image in a reply | An ordinary request for that address | That site |
 | You browse or download models | Your search words; the download itself | Hugging Face, Ollama |
+| You dictate a message, or pick a voice marked as online | What you say; the text it reads out | The speech service of your browser or system |
 | The desktop app checks for updates (on start and every 6 hours) | A request for the release list, no identifiers | GitHub |
 | You connect a calendar, email account, GitHub or an MCP server | What that connection needs | The service you connected |
 

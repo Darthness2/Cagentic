@@ -212,7 +212,7 @@
       var label = text('span', '', '');
       label.id = 'cu-settings-text';
       side.appendChild(label);
-      side.appendChild(text('small', '', 'Cagentic checks for a new version when it opens and every six hours.'));
+      side.appendChild(text('small', '', ''));
       var btn = text('button', 'st-btn', '');
       btn.id = 'cu-settings-btn';
       btn.type = 'button';
@@ -232,11 +232,15 @@
       downloading: 'Downloading version ' + (s && s.version) + '…',
       waiting: next + ' installs ' + ({
         download: 'when your model has finished downloading',
-        reply: 'when Cagentic has finished its reply'
+        reply: 'when Cagentic has finished its reply',
+        background: 'when what runs in the background has ended'
       }[s && s.reason] || 'when your terminal sessions close'),
       restarting: 'Restarting to finish the update…',
       error: s && s.doing === 'install' ? 'The update didn’t work' : 'Couldn’t check for updates'
     }[step] || 'Updates';
+    // What went wrong is said here as well: the card that says it lies behind the dialog.
+    row.querySelector('small').textContent = (step === 'error' && s.message) ||
+      'Cagentic checks for a new version when it opens and every six hours.';
     btn2.disabled = step === 'checking' || step === 'restarting';
     // Primary only when there is something to install, as AnyGear's Settings row does.
     btn2.className = step === 'available' ? 'st-btn primary' : 'st-btn';
@@ -310,14 +314,16 @@
     }
     // The installer also replaces the terminal CLI, so it holds off while `cagentic` is open in
     // a terminal rather than ending that conversation (updater.py, enter_cli_session). And it
-    // restarts the app, which would throw away a download or cut a reply short.
+    // restarts the app, which would throw away a download, cut a reply short or end a server.
+    // "Restart now" says what that is and asks. A terminal only its owner can close.
     if (step === 'waiting') {
       el.appendChild(text('p', 'cu-title', 'Cagentic ' + s.version + ' is ready'));
       el.appendChild(text('p', 'cu-note', 'It installs as soon as ' + ({
         download: 'your model has finished downloading',
-        reply: 'Cagentic has finished its reply'
+        reply: 'Cagentic has finished its reply',
+        background: 'what runs in the background has ended'
       }[s.reason] || 'you close Cagentic in your terminal') + ', then reopens here.'));
-      if (s.reason === 'download') {
+      if (s.reason !== 'terminal') {
         var now = text('button', 'cu-primary', 'Restart now');
         now.type = 'button';
         now.onclick = function () { call('restart_now'); };
@@ -352,7 +358,9 @@
     window.addEventListener(kind, function (e) { if (e.button > 2) e.preventDefault(); }, true);
   });
 
-  // A browser's keys are off in this window on Windows, and these with them.
+  // A browser's keys are off in this window on Windows, and these with them. A Mac's window never
+  // had them; there it is Cmd.
+  var mac = /Mac/.test(navigator.platform);
   function zoom(step) {
     var a = api();
     if (!a || !a.zoom) return;
@@ -362,7 +370,7 @@
   }
   window.addEventListener('keydown', function (e) {
     var step = { '+': 1, '=': 1, '-': -1, _: -1, '0': 0 }[e.key];
-    if (step === undefined || !e.ctrlKey || e.altKey) return; // Alt with it is AltGr, for a sign
+    if (step === undefined || !(mac ? e.metaKey : e.ctrlKey) || e.altKey) return; // Alt: AltGr, a sign
     e.preventDefault();
     zoom(step);
   });

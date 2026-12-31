@@ -180,6 +180,75 @@ def test_a_chat_that_cannot_be_opened_says_why(app, window):
     assert page.inner_text("#gatewayStatusText") == ""
 
 
+def test_the_keyboard_keeps_its_place_in_the_sidebar(app, window):
+    # The list is drawn anew at each change, and the keyboard was at the top of the page after
+    # every chat that was deleted.
+    page = window()
+    for n in ("one", "two", "three"):
+        page.click("#sidebarNewChatBtn")
+        say(page, f"{n} about some trees")
+    left = ["About three about some trees", "About one about some trees"]
+    gone = "About two about some trees"
+    until(lambda: listed(page), [left[0], gone, left[1]])
+    at = "document.activeElement.getAttribute('aria-label')"
+    page.focus(f"[aria-label='Open menu for {gone}']")
+    page.evaluate("renderSessions()")
+    assert page.evaluate(at) == f"Open menu for {gone}"
+    page.keyboard.press("Enter")  # and the same while its menu is open
+    page.evaluate("renderSessions()")
+    page.keyboard.press("Escape")
+    until(lambda: page.evaluate(at), f"Open menu for {gone}")
+    for key in ("Enter", "End", "Enter", "Tab"):
+        page.keyboard.press(key)
+        page.wait_for_timeout(60)
+    # The app can answer before the next picture is drawn, and only then the dialog let go.
+    page.evaluate("window.requestAnimationFrame=go=>setTimeout(go,300)")
+    page.keyboard.press("Enter")
+    until(lambda: listed(page), left)
+    until(lambda: page.evaluate(at), f"Open menu for {left[1]}")
+
+
+def test_a_first_screen_forgets_a_project_that_was_deleted(app, window):
+    project = projects.create("House")["id"]
+    page = window()
+    page.evaluate("id => newChatInProject(id)", project)
+    page.wait_for_selector(".j-empty-title:has-text('New chat in House')")
+    page.evaluate("id => startNaming('project', id)", project)
+    page.keyboard.type("Garden")
+    page.keyboard.press("Enter")
+    page.wait_for_selector(".j-empty-title:has-text('New chat in Garden')")
+    page.click("#sessionList .sg-menu")
+    page.click("#ctxMenu [data-action=proj-delete]")
+    page.click("#confirmOk")
+    page.wait_for_selector(".j-empty-title:has-text('What should we work on')")
+
+
+def test_the_chat_that_was_clicked_stands_out_at_once(app, window, monkeypatch):
+    # The one before it stayed lit until the answer was there, as if the click had missed.
+    page = window()
+    say(page, "one about some trees")
+    page.click("#sidebarNewChatBtn")
+    say(page, "two about some rivers")
+    lit = lambda: page.locator("#sessionList .chat-item-j.active").all_inner_texts()  # noqa: E731
+    until(lit, ["About two about some rivers"])
+    opened, go = app.load_chat, threading.Event()
+    monkeypatch.setattr(app, "load_chat", lambda *how: go.wait(10) and opened(*how))
+
+    page.click(".ci-title:has-text('About one about some trees')")
+    until(lit, ["About one about some trees"], seconds=2)
+    assert page.inner_text("#conversationTitle") == "About two about some rivers"
+    go.set()
+    until(lambda: page.inner_text("#conversationTitle"), "About one about some trees")
+
+    def refuse(*_how):
+        raise OSError("The disk is full.")
+
+    monkeypatch.setattr(app, "load_chat", refuse)
+    page.click(".ci-title:has-text('About two about some rivers')")
+    page.wait_for_selector(".note-row.err")
+    assert lit() == ["About one about some trees"]
+
+
 def test_selecting_text_past_the_edge_does_not_close_the_dialog(app, window):
     """Letting go of the mouse outside the dialog counts as a click there, and closed it."""
     page = window()
@@ -198,6 +267,37 @@ def test_selecting_text_past_the_edge_does_not_close_the_dialog(app, window):
     page.wait_for_selector("#projConfigModal", state="hidden", timeout=5000)
     saved = lambda: {p["id"]: p["system_prompt"] for p in app.list_projects()}  # noqa: E731
     until(saved, {project: "five minutes of writing"})
+
+
+def test_a_chat_called_after_a_link_fits_into_what_is_asked_about_it(app, window):
+    # One long word ran out of the dialog, and pushed its close button far beside it.
+    link = (
+        "https://www.example.com/kitchen/washing-machines?brand=bosch&energy=a&width=60&sort=price"
+    )
+    page = window()
+    say(page, "one")
+    app.rename_chat(sessions.list_all()[0]["id"], link)
+    projects.create(
+        "University_Theoretical_Computer_Science_II_winter_term_2026_2027_exam_preparation"
+    )
+    page.reload()
+    page.wait_for_selector("#input:enabled")
+    page.set_viewport_size({"width": 420, "height": 800})
+    page.evaluate("confirmDeleteChat(state.chats[0].id)")
+    inside = (
+        "([a, b]) => { const r = document.querySelector(a).getBoundingClientRect(), "
+        "w = document.querySelector(b).getBoundingClientRect(); "
+        "return r.width > 0 && r.left >= w.left && r.right <= w.right; }"
+    )
+    for part in ("#confirmTitle", "#confirmClose"):
+        assert page.evaluate(inside, [part, "#confirmModal .modal-card"]), part
+    page.keyboard.press("Escape")
+    page.evaluate("showProjectPicker(state.chats[0].id)")
+    card = page.locator("#projectModal .modal-card").bounding_box()
+    assert card["x"] > 0 and card["x"] + card["width"] < 420
+    page.keyboard.press("Escape")
+    page.evaluate("toast(state.chats[0].title + ' is waiting for you.', false, {label: 'Open'})")
+    assert page.evaluate(inside, [".toast-act", "#appToast"])
 
 
 def test_what_is_written_about_a_project_is_kept(app, window, monkeypatch):
@@ -327,6 +427,9 @@ def test_an_answer_that_comes_in_late_does_not_bring_back_an_old_list(app, windo
 def test_coming_back_to_the_window_shows_what_was_added_elsewhere(app, window):
     page = window()
     say(page, "one about some trees")
+    back = "window.dispatchEvent(new Event('focus'))"
+    page.evaluate(back)
+    page.wait_for_timeout(600)
     shared = sessions.load(app.session["id"])  # opened in the terminal too
     shared["messages"].append({"role": "user", "content": "asked in the terminal"})
     sessions.save(shared)
@@ -334,13 +437,21 @@ def test_coming_back_to_the_window_shows_what_was_added_elsewhere(app, window):
         {**sessions.make("test-model", title="Terminal chat"), "messages": shared["messages"][:1]}
     )
 
-    time.sleep(3)  # not again right after the last time
-    page.evaluate("window.dispatchEvent(new Event('focus'))")
+    # Back again a moment after the last time: that look was left out, and what is new was missing.
+    page.evaluate(back)
     until(lambda: listed(page), ["Terminal chat", "About one about some trees"])
     until(
         lambda: page.locator(".user-message-text").all_inner_texts(),
         ["one about some trees", "asked in the terminal"],
     )
+
+
+def test_a_new_name_greets_in_every_window(app, window):
+    page = window()
+    assert page.inner_text(".j-empty-title") == "What should we work on?"
+    app.update_settings({"user_name": "Nora"})
+    page.evaluate("_caughtUpAt = 0; window.dispatchEvent(new Event('focus'))")
+    until(lambda: page.inner_text(".j-empty-title"), "What should we work on, Nora?")
 
 
 def test_a_chat_is_renamed_where_its_name_stands(app, window):
@@ -397,6 +508,64 @@ def test_a_chat_is_renamed_where_its_name_stands(app, window):
     until(
         lambda: sorted(c["title"] for c in sessions.list_all()), ["About pears for a cake", "Nuts"]
     )
+
+
+def test_a_name_keeps_its_signs(app, window):
+    # Every # and _ was taken for markup: "C basics", "parseargs", in the box to rename them too.
+    page = window()
+    say(page, "apples for a pie")
+    until(lambda: listed(page), ["About apples for a pie"])
+    page.locator(".ci-title").dblclick()
+    page.wait_for_selector(".name-field:focus")
+    page.keyboard.type("C# and parse_args")
+    page.keyboard.press("Enter")
+    until(lambda: listed(page), ["C# and parse_args"])
+    assert page.inner_text("#conversationTitle") == "C# and parse_args"
+    page.click("#conversationTitle")
+    assert page.input_value(".name-field") == "C# and parse_args"
+    page.keyboard.press("Escape")
+    app.rename_chat(app.session["id"], "**Apples** for a `pie`")
+    page.reload()
+    until(lambda: listed(page), ["Apples for a pie"])
+
+
+def test_a_menu_closes_when_its_row_scrolls_away(app, window):
+    for n in range(40):
+        chat = sessions.make("test", title=f"Chat {n}")
+        chat["messages"] = [{"role": "user", "content": "hi"}]
+        sessions.save(chat)
+    page = window()
+    until(lambda: len(listed(page)), 40)
+    page.locator(".ci-menu-btn").nth(3).click(force=True)
+    page.wait_for_selector("#ctxMenu .ctx-item:focus")
+    page.mouse.move(120, 400)
+    page.mouse.wheel(0, 200)
+    page.wait_for_selector("#ctxMenu", state="hidden", timeout=3000)
+
+
+def test_an_old_chat_among_hundreds_is_in_view_and_renamed(app, window):
+    """Past two hundred chats the browser leaves out the rows nobody sees."""
+    for n in range(230):
+        chat = sessions.make("test", title=f"Chat {n}")
+        chat["messages"] = [{"role": "user", "content": "hi"}]
+        sessions.save(chat)
+    page = window()
+    until(lambda: page.locator("#sessionList.long .chat-item-j[data-id]").count(), 230)
+    title = page.evaluate(
+        "async () => { const c = state.chats[180]; await loadChat(c.id); return c.title; }"
+    )
+    row = page.locator(".chat-item-j.active")
+    until(lambda: row.inner_text().strip(), title)
+    assert row.evaluate(
+        "row => { const a = row.getBoundingClientRect(),"
+        " b = row.closest('#sessionList').getBoundingClientRect();"
+        " return a.height > 20 && a.top >= b.top && a.bottom <= b.bottom; }"
+    )
+    row.locator(".ci-title").dblclick()
+    page.wait_for_selector("#sessionList .name-field:focus")
+    page.keyboard.type("Found again")
+    page.keyboard.press("Enter")
+    until(lambda: row.inner_text().strip(), "Found again")
 
 
 def test_a_name_that_cannot_be_saved_goes_back_and_says_so(app, window):

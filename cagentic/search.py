@@ -188,6 +188,7 @@ class Skipped:
 
     def __init__(self) -> None:
         self.big: list[str] = []
+        self.elsewhere: list[str] = []  # see text_files.elsewhere
 
 
 def python_hits(
@@ -216,7 +217,12 @@ def python_hits(
             # A pipe or a device among the files would be waited for, and a link can lead out.
             if path.is_symlink() or not path.is_file():
                 continue
-            if path.stat().st_size > MAX_FILE_BYTES and not single:
+            info = path.stat()
+            # One search for a word would fetch somebody's whole OneDrive.
+            if text_files.elsewhere(info) and not single:
+                skipped.elsewhere.append(rel)
+                continue
+            if info.st_size > MAX_FILE_BYTES and not single:
                 skipped.big.append(rel)
                 continue
             data = path.read_bytes()
@@ -330,6 +336,13 @@ def _rg_text(field: dict[str, str]) -> str:
     return text_files.decode(base64.b64decode(field["bytes"]))
 
 
+def _in_onedrive(base: Path) -> bool:
+    """Whether a search under `base` comes through somebody's OneDrive on Windows."""
+    names = ("OneDrive", "OneDriveConsumer", "OneDriveCommercial")
+    places = [Path(place) for name in names if (place := os.environ.get(name))]
+    return any(base.is_relative_to(place) or place.is_relative_to(base) for place in places)
+
+
 def hits(
     root: Path,
     base: Path,
@@ -342,7 +355,8 @@ def hits(
     window: dict[str, Any],
 ) -> Iterator[Hit]:
     """The lines under `base` (a folder or one file) that match, file by file."""
-    rg = shutil.which("rg")
+    # ripgrep reads what is only in OneDrive as well, which downloads it.
+    rg = None if _in_onedrive(base) else shutil.which("rg")
     # Windows finds one in the folder we stand in first. At the terminal that is the project, and
     # its own rg.exe is not one to run for a search nobody is asked about.
     if rg and os.path.isabs(rg):

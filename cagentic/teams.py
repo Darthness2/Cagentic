@@ -23,7 +23,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .config import config_dir
+from .config import _patiently, config_dir
 from .tasks import TaskKind, new_id
 
 _log = logging.getLogger(__name__)
@@ -88,7 +88,7 @@ class TeamRegistry:
         if not d.exists():
             return False
         for f in d.glob("*.json"):
-            f.unlink()
+            _patiently(f.unlink)
         d.rmdir()
         return True
 
@@ -170,7 +170,7 @@ class TeamRegistry:
             / f"{_safe_component(tm.id, 'teammate id')}.json"
         )
         try:
-            p.unlink()
+            _patiently(p.unlink)
             return True
         except OSError:
             return False
@@ -211,7 +211,7 @@ class TeamRegistry:
                     f.write(payload)
                     f.flush()
                     os.fsync(f.fileno())
-                os.replace(tmp_name, p)
+                _patiently(lambda: os.replace(tmp_name, p))
             except OSError as e:
                 _log.warning("teammate write failed: %s", e, exc_info=True)
                 try:

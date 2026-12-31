@@ -20,7 +20,7 @@ import pytest
 sync_api = pytest.importorskip("playwright.sync_api")
 
 from cagentic import gateway as gateway_module  # noqa: E402
-from cagentic import memory, skills  # noqa: E402
+from cagentic import memory, projects, reminders, skills  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 
@@ -132,6 +132,29 @@ def test_instructions_that_could_not_be_saved_are_kept(gw, pg):
     until(lambda: gw.get_settings()["system_prompt"] == "Answer in Dutch.")
 
 
+def test_what_was_typed_last_outlives_the_window(gw, pg):
+    """These boxes save when they are left. A window that was closed with the cursor in one lost it."""
+    project = projects.create("Garden")
+    pg.reload()
+    pg.wait_for_selector("#input:enabled")
+    pg.evaluate("openSettings('general')")
+    pg.fill("#setName", "Nora")
+    pg.reload()
+    until(lambda: gw.get_settings()["user_name"] == "Nora")
+    pg.wait_for_selector("#input:enabled")
+    pg.evaluate("openSettings('personalization')")
+    pg.click("#setSysPrompt")
+    pg.keyboard.type("Answer in one line.")
+    pg.reload()
+    until(lambda: gw.get_settings()["system_prompt"] == "Answer in one line.")
+    pg.wait_for_selector("#input:enabled")
+    pg.evaluate("id => showProjectConfig(id)", project["id"])
+    pg.click("#projConfigPrompt")
+    pg.keyboard.type("Metric units.")
+    pg.goto("about:blank")
+    until(lambda: projects.load(project["id"])["system_prompt"] == "Metric units.")
+
+
 def test_instructions_that_are_too_long_say_they_were_cut(pg):
     pg.evaluate("openSettings('personalization')")
     pg.focus("#setSysPrompt")
@@ -176,17 +199,49 @@ def test_a_page_that_can_not_open_says_why_and_how_to_go_on(gw, pg, monkeypatch)
 
 def test_after_erasing_everything_settings_lists_nothing(gw, pg):
     memory.remember("Sam has a cat named Miso")
+    reminders.add("Pay the rent", due_at=time.time() - 60)
     send(pg, "hi there")
     pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')", timeout=15000)
     pg.evaluate("openSettings('personalization')")
     pg.wait_for_selector("#stMemList:has-text('Miso')", timeout=5000)
+    pg.click("#stTab-notifications")
+    pg.wait_for_selector("#stReminders:has-text('Pay the rent')", timeout=5000)
+    pg.evaluate("lookAtNotices()")
+    sync_api.expect(pg.locator("#noticeWrap")).to_be_visible()
     pg.click("#stTab-data")
     pg.click("#stEraseAll")
     pg.click("#confirmOk")
     pg.wait_for_selector("#settingsStatus:has-text('All data erased')", timeout=5000)
+    # The bell and the list went on for up to half a minute with what was gone.
+    until(lambda: "Pay the rent" not in pg.inner_text("#stReminders"))
+    sync_api.expect(pg.locator("#noticeWrap")).to_be_hidden()
+    pg.click("#stDeleteAll")  # it asked "Delete all 0 chats?"
+    sync_api.expect(pg.locator("#settingsStatus")).to_have_text("There are no chats to delete.")
     pg.click("#stTab-personalization")
     pg.wait_for_selector("#stMemList:has-text('Nothing yet')", timeout=5000)
     assert "Miso" not in pg.inner_text("#stMemList")
+
+
+def test_a_list_that_could_not_be_read_says_so_and_can_be_asked_again(gw, pg, monkeypatch):
+    # "Loading…" stood there for good, also when the answer had been an error.
+    def full(*_a):
+        raise OSError("The disk is full.")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(gw, "memory_overview", full)
+        broken.setattr(gw, "planned", full)
+        pg.evaluate("openSettings('notifications')")
+        for box in ("#stReminders", "#stRoutines"):
+            until(lambda box=box: pg.inner_text(box).endswith("Try again"))
+        pg.click('.st-tab[data-pane="personalization"]')
+        for box in ("#stMemList", "#stSkillList"):
+            until(lambda box=box: pg.inner_text(box).endswith("Try again"))
+    pg.click("#stMemList button")
+    until(lambda: pg.inner_text("#stMemList").startswith("Nothing yet"))
+    # The button that was pressed is gone; the keyboard stays in Settings.
+    assert pg.evaluate("document.activeElement.dataset.pane") == "personalization"
+    pg.click('.st-tab[data-pane="notifications"]')
+    until(lambda: pg.inner_text("#stReminders").startswith("No reminders"))
 
 
 def test_a_refused_memory_edit_keeps_what_was_typed(gw, pg):
@@ -223,15 +278,38 @@ def test_what_a_switch_says_is_what_happens(gw, pg):
     pg.evaluate("voices=[]; speechSynthesis.onvoiceschanged=null; loadVoices=()=>{}")
     pg.click("#stVoiceTest")
     pg.wait_for_selector("#settingsStatus.error:has-text('no voices')", timeout=5000)
-    # Every voice can be picked, not only the English ones.
+    # Every voice can be picked, not only the English ones, and the list says which ones send what
+    # they read to a company.
     pg.evaluate(
-        "voices=[{name:'Xander',lang:'nl-NL'},{name:'David',lang:'en-US'}]; populateVoiceSelect()"
+        "voices=[{name:'Google Deutsch',lang:'de-DE',localService:false},"
+        "{name:'Anna',lang:'de-DE',localService:true},{name:'Xander',lang:'nl-NL',localService:true},"
+        "{name:'Google UK English Female',lang:'en-GB',localService:false},"
+        "{name:'David',lang:'en-US',localService:true}]; populateVoiceSelect()"
     )
     assert pg.locator("#setVoice option").all_inner_texts() == [
         "Auto",
-        "David \u2014 en-US",
-        "Xander \u2014 nl-NL",
+        "Google UK English Female, online",
+        "David",
+        "Xander",
+        "Anna",
+        "Google Deutsch, online",
     ]
+    sync_api.expect(pg.locator("#stVoiceOnline")).to_be_visible()
+    # Auto speaks the language of the reply, with a voice that keeps the text on this computer.
+    picked = pg.evaluate("""() => ['The weather is fine and you can go for a walk.',
+        'Das Wetter ist schön und du kannst mit dem Hund auf die Wiese.',
+        'Het weer is mooi en je kunt met de hond naar het park.',
+        'Hava çok güzel ve bugün bir yürüyüş için uygun.', 'OK'].map(t => pickVoice(t).name)""")
+    assert picked == ["David", "Anna", "Xander", "David", "David"]
+    pg.evaluate("voices=voices.filter(isOnlineVoice); populateVoiceSelect()")
+    assert pg.evaluate("pickVoice('The weather is fine and you can go.')") is None
+    pg.click("#stVoiceTest")
+    pg.wait_for_selector("#settingsStatus.error:has-text('only online voices')", timeout=5000)
+    # Without the web tools nothing on the empty chat offers to search the web.
+    looking = pg.locator(".qcard:has-text('Look something up')")
+    assert looking.count() == 1
+    pg.evaluate("saveSetting({tool_groups:{web:false}})")
+    sync_api.expect(looking).to_have_count(0)
     # Without suggestions the empty chat doesn't point at any.
     pg.click("#closeSettings")
     sync_api.expect(pg.locator("#starterPromptsTitle")).to_be_visible()
@@ -278,6 +356,24 @@ def test_a_notice_stays_for_the_pointer_and_goes_with_a_click(pg):
     pg.keyboard.press("Enter")
     sync_api.expect(pg.locator("#appToast.show")).to_have_text("It is back.")
     assert pg.evaluate("document.activeElement.id") == "input"
+
+
+def test_a_notice_keeps_off_the_message_box_in_a_small_window(pg):
+    """As narrow as the side panel, it lay over the box for eight seconds and took the clicks."""
+
+    def apart():
+        return pg.evaluate(
+            "() => { const [a, b] = ['#appToast.show', '#cmdBox'].map("
+            "s => document.querySelector(s).getBoundingClientRect());"
+            " return a.height > 40 && (a.bottom <= b.top || a.top >= b.bottom); }"
+        )
+
+    pg.set_viewport_size({"width": 420, "height": 500})
+    pg.evaluate("toast('A notice that says at some length what could be done. '.repeat(3), true)")
+    until(apart)
+    send(pg, "hello")  # and the box goes to the foot of the window, where the notice was
+    pg.wait_for_selector(".msg-row.assistant")
+    until(apart)
 
 
 def test_the_mouse_wheel_reaches_every_section_on_a_narrow_window(pg):
@@ -382,6 +478,41 @@ def test_a_question_hands_the_keyboard_back_to_settings(gw, pg):
     until(lambda: not pg.is_visible("#stTab-devices"))
 
 
+def test_a_switch_shows_its_state_in_a_contrast_theme(gw, pg):
+    # Windows takes every background away in those, and a switch that was on looked like one that was off.
+    browser = pg.context.browser.new_context(forced_colors="active")
+    page = browser.new_page()
+    page.goto(pg.url)
+    until(lambda: page.evaluate("state.bootReady"))
+    page.evaluate("openSettings('tools')")
+    drawn = [
+        page.evaluate(f"getComputedStyle(document.querySelector('{one} + span')).backgroundColor")
+        for one in ("#tg-files", "#setYolo")
+    ]
+    assert page.is_checked("#tg-files") and not page.is_checked("#setYolo")
+    assert drawn[0] != drawn[1]
+    chosen = "getComputedStyle(document.querySelector('.st-tab%s')).outlineStyle"
+    assert page.evaluate(chosen % ".active") == "solid"
+    assert page.evaluate(chosen % ":not(.active)") == "none"
+    browser.close()
+
+
+def test_a_look_chosen_in_one_tab_counts_in_the_other(gw, pg):
+    # The other tab kept its own, and the next change there put the first one back for both.
+    browser = pg.context.browser.new_context()
+    one, two = browser.new_page(), browser.new_page()
+    for tab in (one, two):
+        tab.goto(pg.url)
+        until(lambda tab=tab: tab.evaluate("state.bootReady"))
+    look = "[document.documentElement.dataset.theme, document.documentElement.dataset.text]"
+    one.evaluate("applyTheme('light'); setPref('textSize','large')")
+    until(lambda: two.evaluate(look) == ["light", "large"])
+    two.evaluate("setPref('codeWrap',true)")
+    one.reload()
+    assert one.evaluate(look) == ["light", "large"]
+    browser.close()
+
+
 def test_the_look_stays_when_the_app_comes_up_on_another_port(gw, pg):
     # A browser keeps localStorage per port: after "Port" was changed, or when another program had
     # it, theme, text size and voice were back to how they came.
@@ -428,6 +559,16 @@ def test_acting_without_asking_is_asked_once_and_shown_everywhere(gw, pg):
     # The command does the same, so it shows the same.
     send(pg, "/yolo on")
     pg.wait_for_selector("#freeBadge", state="visible", timeout=5000)
+    # So does another window, such as the side panel in Chrome, as soon as somebody turns to it.
+    other = pg.context.browser.new_page()
+    other.goto(pg.url)
+    until(lambda: other.evaluate("state.bootReady"))
+    sync_api.expect(other.locator("#freeBadge")).to_be_visible()
+    pg.click("#freeBadge")
+    until(lambda: not on())
+    other.evaluate("dispatchEvent(new Event('focus'))")
+    sync_api.expect(other.locator("#freeBadge")).to_be_hidden()
+    other.close()
 
 
 def test_a_tool_says_what_it_still_needs(gw, pg, monkeypatch):
@@ -592,6 +733,7 @@ def test_the_folder_is_chosen_in_settings(gw, pg, tmp_path):
     pg.evaluate("openSettings('general')")
     assert pg.inner_text("#stWorkspace") == str(tmp_path / "work")
     assert pg.is_visible("#stWorkspaceCopy") and not pg.is_visible("#stWorkspaceChange")
+    assert pg.is_visible("#stFolderElsewhere")  # or nobody finds where it is changed
 
     other = tmp_path / "work" / "Letters"
     other.mkdir()
@@ -1091,6 +1233,13 @@ def test_a_number_in_tuning_changes_only_by_what_is_typed(gw, pg):
     pg.mouse.wheel(0, 60)
     pg.wait_for_timeout(100)
     assert port.input_value() == was
+    port.fill("9000")
+    port.press("Tab")
+    until(lambda: gw.config["gateway"]["port"] == 9000)
+    port.fill("")  # it said "Enter a port number", with the usual one written in the empty box
+    port.press("Tab")
+    until(lambda: gw.config["gateway"]["port"] == 8700)
+    assert port.input_value() == "8700"
 
 
 def test_a_comma_is_a_decimal_point_in_tuning(gw, pg):
@@ -1456,3 +1605,27 @@ def test_an_ollama_on_another_computer_is_not_called_this_one(gw, pg, monkeypatc
         pg.evaluate("mbDelete('small:1b')")
         question = pg.locator("#confirmModal")
         sync_api.expect(question).to_contain_text("on the computer Ollama runs on.")
+
+
+def test_tab_reaches_everything_in_the_settings_and_stays_in_them(gw, pg):
+    """With "Advanced" folded at the end of a page, Tab walked out of the window from there, and the
+    links under About were never reached: from the button before them Tab went back to the start."""
+    here = (
+        "const a=document.activeElement; return a===document.body?'out':"
+        "(a.matches('summary')?'folded: ':'')+(a.id||a.getAttribute('href')||a.textContent.trim())"
+    )
+    walked = {}
+    for pane in ("general", "about"):
+        pg.evaluate("p=>openSettings(p)", pane)
+        pg.locator(f"#stTab-{pane}").focus()
+        walked[pane] = []
+        for _ in range(12):
+            pg.keyboard.press("Tab")
+            walked[pane].append(pg.evaluate(f"()=>{{{here}}}"))
+        assert "out" not in walked[pane]
+        assert f"stTab-{pane}" in walked[pane], "it never came round"
+    after = walked["general"].index("folded: Advanced") + 1
+    assert walked["general"][after] in ("closeSettings", "stTab-general")
+    links = pg.locator("#stPane-about a[href]:visible")
+    assert links.count() == 2
+    assert {one.get_attribute("href") for one in links.all()} <= set(walked["about"])

@@ -94,6 +94,7 @@ _NOT_RUN: tuple[tuple[str, str], ...] = (
 
 # What the model reads of a call that Stop came before.
 STOPPED = "not finished, because the reply was stopped."
+_CUT_SHORT = "stopped by the user"  # and of a command that Stop ended (see `processes.Stopped`)
 
 # Added to the result of a step whose change to a file was taken back. The model would go on from a
 # file that isn't there any more, and the chat has to say so when it is opened again.
@@ -199,10 +200,14 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
     if refused:
         body = {"command": str(args.get("command") or "")} if tool in SHELL_TOOLS else None
         return _step(tool, "unrun", "unrun", about, refused, body)
+    if error.startswith(_CUT_SHORT):
+        # It was at work until then: "Couldn't run" was wrong.
+        name = "ok" if tool in SHELL_TOOLS else "unrun"
+        return _step(tool, "unrun", name, about, "Stopped", _body(tool, args, result, "Stopped"))
     if tool == "agent_call" and (not failed or error.startswith("the helper ")):
         return _helped(about, failed, error, result)
     if tool == "agent_call_async" and not failed:
-        return _step(tool, "ok", "ok", about, "It goes on in the background", None)
+        return _step(tool, "ok", "ok", about, _BESIDE, None)
     exit_code, http = _EXIT.match(first), _HTTP.match(first)
     if exit_code and exit_code[1] != "0":
         # It did run. Only what it ran went wrong.
@@ -244,6 +249,8 @@ def _helped(about: str, failed: bool, error: str, result: str) -> dict[str, Any]
     return _step("agent_call", "bad" if failed else "ok", "ok", about, outcome, shown)
 
 
+# "It goes on in the background" stood there for good, also above "A helper finished".
+_BESIDE = "In the background"
 _ENDED_BY = {"cancelled": "You stopped it", "closed": "Cagentic was closed"}
 
 
@@ -299,7 +306,7 @@ def _outcome(tool: str, args: dict, first: str, result: str, about: str) -> str:
     if first.startswith("(no "):
         return "None" if "_list" in tool else "Nothing found"
     if tool in _SHOWN_ELSEWHERE or tool in SHELL_TOOLS or _HTTP.match(first):
-        return "It goes on in the background" if tool == "bash_async" else ""
+        return _BESIDE if tool == "bash_async" else ""
     if tool == "checklist":
         marks = [mark for mark, _ in _checklist(args)]
         done = marks.count("\u2713")

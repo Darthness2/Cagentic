@@ -501,6 +501,7 @@ FRAGMENT = '"notion": {"command": "npx", "args": ["-y", "x"]}'
         '{\n  // your servers\n  "mcpServers": {%s,},\n}' % FRAGMENT,
         "{%s}" % FRAGMENT.replace('"notion"', "\u201cnotion\u201d"),
         "\ufeff{%s}" % FRAGMENT,
+        "{%s} // and that is it" % FRAGMENT.replace('"-y"', '/* no questions */ "-y"'),
     ],
 )
 def test_a_block_is_taken_the_way_its_page_shows_it(text):
@@ -515,11 +516,61 @@ def test_the_address_of_a_hosted_server_is_enough():
     assert list(mcp_config.pasted("http://localhost:8000/mcp")) == ["localhost"]
 
 
+_NOTION = {"command": "npx", "args": ["-y", "@notionhq/notion-mcp-server"]}
+_HOSTED = {"url": "https://mcp.notion.com/mcp", "type": "http"}
+
+
+@pytest.mark.parametrize(
+    "line, server",
+    [
+        ("claude mcp add notion -- npx -y @notionhq/notion-mcp-server", _NOTION),
+        ("claude mcp add notion npx -y @notionhq/notion-mcp-server", _NOTION),
+        ("$ npx -y @notionhq/notion-mcp-server", _NOTION),
+        (
+            "claude mcp add --env KEY=abc --transport stdio notion \\\n"
+            "  -- npx -y @notionhq/notion-mcp-server",
+            _NOTION | {"env": {"KEY": "abc"}},
+        ),
+        ("KEY=abc npx -y @notionhq/notion-mcp-server", _NOTION | {"env": {"KEY": "abc"}}),
+        ("claude mcp add --transport http notion https://mcp.notion.com/mcp", _HOSTED),
+        ("codex mcp add notion --url https://mcp.notion.com/mcp", _HOSTED),
+        (
+            "claude mcp add -s user -t http notion https://mcp.notion.com/mcp "
+            '--header "Authorization: Bearer abc"',
+            _HOSTED | {"headers": {"Authorization": "Bearer abc"}},
+        ),
+        ("claude mcp add-json notion '%s'" % json.dumps(_HOSTED), _HOSTED),
+    ],
+)
+def test_the_command_that_its_page_shows_is_enough(line, server):
+    """Many pages show only that one. "This isn't a whole block. Copy all of it, from the first {
+    to the last }" was the answer, and there was no { on the page."""
+    assert mcp_config.pasted(line) == {"notion": server}
+
+
+def test_a_server_without_a_name_gets_one_from_its_command():
+    for command, name in {
+        "npx -y @modelcontextprotocol/server-filesystem C:/notes": "filesystem",
+        "npx @playwright/mcp@latest": "playwright",
+        "npx -y mcp-remote https://mcp.linear.app/sse": "linear",
+        "uvx mcp-server-git --repository work": "git",
+        "docker run -i --rm -e TOKEN ghcr.io/github/github-mcp-server": "github",
+        "python tools/my_notes.py --port 3": "my_notes",
+    }.items():
+        assert list(mcp_config.pasted(command)) == [name]
+
+
+def test_a_path_on_windows_is_taken_as_it_is_written():
+    text = r'{"mcpServers": {"notes": {"command": "C:\tools\new notes\server.exe"}}}'
+    assert mcp_config.pasted(text)["notes"]["command"] == r"C:\tools\new notes\server.exe"
+
+
 @pytest.mark.parametrize(
     "text, said",
     [
         ("", "Paste the block"),
-        ("npx -y @notionhq/notion-mcp-server", "isn't a whole block"),
+        ("npm install @notionhq/notion-mcp-server", "There is no server in this"),
+        ("claude mcp add notion", "There is no server in this"),
         ('{"mcpServers": {"notion": {"command": "npx"', "isn't a whole block"),
         ('{"command": "npx"}', "has no name"),
         ('{"name": "notion"}', "There is no server in this"),

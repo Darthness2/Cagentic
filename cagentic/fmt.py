@@ -24,6 +24,16 @@ def fmt_duration(seconds: float) -> str:
     return f"{s // 86400}d"
 
 
+def fmt_left(seconds: float) -> str:
+    """The time until something: "2h", "1h 50m", "5m".
+
+    To the nearest minute. A reminder "in 2 hours" was confirmed with "in 1h", because a moment
+    later 1 hour and 59 minutes are left, and so was one in 1 hour and 50 minutes.
+    """
+    hours, minutes = divmod(max(1, round(seconds / 60)), 60)
+    return f"{hours}h {minutes}m" if hours and minutes else f"{hours}h" if hours else f"{minutes}m"
+
+
 def fmt_ago(ts: int | float | None) -> str:
     """Relative time string ("3m ago", "2d ago"). Returns "?" for falsy input."""
     if not ts:
