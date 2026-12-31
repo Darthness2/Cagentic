@@ -522,8 +522,8 @@ class _Reply:
         self.details: list[dict] = []  # OpenRouter's, for the signatures in them
         self._numbered: dict[Any, dict] = {}
 
-    def read(self, chunk: dict) -> Iterator[tuple[str, str]]:
-        """Take in the next piece. Yields what of it a person reads."""
+    def read(self, chunk: dict) -> Iterator[tuple[str, Any]]:
+        """Take in the next piece. Yields what of it a person reads, and the pieces of a call."""
         choice = (chunk.get("choices") or [None])[0] or {}
         self.usage = chunk.get("usage") or choice.get("usage") or self.usage
         self.end = choice.get("finish_reason") or self.end
@@ -548,8 +548,8 @@ class _Reply:
             yield ("delta", text)
         calls = piece.get("tool_calls") or []
         for call in [calls] if isinstance(calls, dict) else calls:
-            if isinstance(call, dict):
-                self._add_call(call)
+            if isinstance(call, dict) and (fresh := self._add_call(call)):
+                yield ("call", fresh)
 
     def _add_detail(self, detail: dict) -> str:
         """Words that follow each other are one piece until it is signed. Returns the words."""
@@ -565,7 +565,8 @@ class _Reply:
             self.details.append(dict(detail))
         return said
 
-    def _add_call(self, piece: dict) -> None:
+    def _add_call(self, piece: dict) -> tuple[int, str, str] | None:
+        """Returns which call it belongs to, that one's name, and what is new of its arguments."""
         fn = piece.get("function") or {}
         number, cid = piece.get("index"), str(piece.get("id") or "")
         name, args = str(fn.get("name") or ""), fn.get("arguments") or ""
@@ -577,7 +578,7 @@ class _Reply:
             if cid and call["id"] and cid != call["id"]:
                 call = None
             elif name == told["name"] and args in ("", told["arguments"]):
-                return  # said once more
+                return None  # said once more
             elif isinstance(_parsed(told["arguments"]), dict) or (
                 number is None and name != told["name"]
             ):
@@ -592,6 +593,7 @@ class _Reply:
         call["function"]["arguments"] += args
         if piece.get("extra_content"):
             call["extra_content"] = piece["extra_content"]
+        return id(call), call["function"]["name"], args
 
     def message(self, taken: Iterable[str]) -> dict:
         """The reply as the chat keeps it. An id that is *taken* there gets a new one: Gemini calls
@@ -1427,7 +1429,7 @@ class OpenAIClient:
         yield ("done", {**done, "total_duration_ns": int((time.monotonic() - started) * 1e9)})
 
     def _read_responses(self, asked: _Asked, model: str) -> Generator[tuple[str, Any], None, dict]:
-        full = thinking = ""
+        full = thinking = called = ""
         items: dict[int, dict] = {}
         whole: dict = {}
         understood = False
@@ -1452,11 +1454,18 @@ class OpenAIClient:
                 elif kind == "response.reasoning_summary_part.added" and thinking:
                     thinking += "\n\n"
                     yield ("thinking", "\n\n")
-                elif kind == "response.output_item.added" and full:
+                elif kind == "response.output_item.added":
+                    item = event.get("item") or {}
+                    if item.get("type") == "function_call":
+                        called = str(item.get("name") or "")
+                        yield ("call", (event.get("output_index"), called, ""))
                     # What it says before a tool call and its answer are messages of their own.
-                    if (event.get("item") or {}).get("type") == "message":
+                    elif item.get("type") == "message" and full:
                         full += "\n\n"
                         yield ("delta", "\n\n")
+                elif kind == "response.function_call_arguments.delta":
+                    part = str(event.get("delta") or "")
+                    yield ("call", (event.get("output_index"), called, part))
                 elif kind == "response.output_item.done":
                     items[event.get("output_index", len(items))] = event.get("item") or {}
                 elif kind in ("response.completed", "response.incomplete"):
@@ -1505,8 +1514,8 @@ class OpenAIClient:
 
     def _pieces(
         self, chunks: Iterable[dict], reply: _Reply, model: str
-    ) -> Iterator[tuple[str, str]]:
-        """What of *chunks* a person reads, while *reply* takes them in."""
+    ) -> Iterator[tuple[str, Any]]:
+        """What `_Reply.read` yields of *chunks*, while *reply* takes them in."""
         understood = False
         for chunk in chunks:
             # The status is spent once a reply has begun, so a failure arrives as a line of the

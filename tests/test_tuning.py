@@ -111,6 +111,20 @@ def test_dials_reach_the_right_requests(gw, sent) -> None:
     assert "top_k" not in title and "seed" not in title
 
 
+def test_how_a_model_runs_is_not_put_down_to_a_dial_set_since(gw, sent, monkeypatch) -> None:
+    """ "86% of it runs on the processor, because “Layers on the graphics card” is 7": that was set
+    while a reply was written, and until its end the model runs with what it was loaded with."""
+    row = {"name": "test", "size": 100, "size_vram": 14, "context_length": 8192}
+    monkeypatch.setattr(OllamaClient, "loaded_models", lambda _self, **_kw: [row])
+    gw.config["host"] = gw.engine.client.host
+    gw.update_settings({"tuning": {"num_ctx": 8192}})
+    gw._begin_reply(lambda *_: None)
+    gw.engine._chat_once(yield_deltas=False)
+    for layers, again in ((None, False), (7, True), (None, False)):
+        gw.update_settings({"tuning": {"num_gpu": layers}})
+        assert [m["reload"] for m in gw.memory_status()["models"]] == [again]
+
+
 def test_a_dial_changed_during_a_reply_waits_for_its_end(gw, sent) -> None:
     # A reply that uses tools sends a request after each of them. With another context length from
     # the second one on, Ollama loaded the model again in the middle of the answer: minutes for a
@@ -131,6 +145,23 @@ def test_a_dial_changed_during_a_reply_waits_for_its_end(gw, sent) -> None:
     gw.update_settings({"tuning": {"num_ctx": 4096}})
     gw.engine._chat_once(yield_deltas=False)
     assert sent[-1]["options"]["num_ctx"] == 4096
+
+
+def test_a_model_chosen_during_a_reply_gets_what_is_set_before_its_end(gw, sent) -> None:
+    # Its client was made when it was chosen. A dial set after that went to the one still answering,
+    # and to the open chat's.
+    chat = gw._open
+    with chat.lock:  # as `run_turn` holds it
+        gw._begin_reply(lambda *_: None)
+        assert "error" not in gw.set_model("another")
+        gw.new_chat()
+        assert "error" not in gw.set_model("a-third-one")
+        gw.update_settings({"tuning": {"num_predict": 300, "keep_alive": "1h", "num_ctx": 8192}})
+        gw._end_reply(chat)
+    chat.engine._chat_once(yield_deltas=False)
+    asked = sent[-1]
+    assert (asked["model"], asked["keep_alive"]) == ("another", "1h")
+    assert (asked["options"]["num_predict"], asked["options"]["num_ctx"]) == (300, 8192)
 
 
 def test_a_dial_goes_back_to_automatic(gw, sent) -> None:
@@ -278,6 +309,108 @@ def test_one_request_can_ask_for_no_thoughts(sent) -> None:
     assert once == {"temperature": 0.4, "think": False}
     list(client.chat_stream("m", [], options={"temperature": 0.4}))
     assert sent[-1]["think"] is True
+
+
+# How the chat templates end that `/api/show` gives for real models (Dec 2026).
+_ENDS = {
+    # hf.co/Qwen/Qwen3-4B-GGUF: thinks whatever it is asked, but goes on after an empty thought
+    "qwen3": "<think>{{ .Thinking }}</think>\n{{ end -}}\n{{ .Content }}{{ end }}\n"
+    '{{- if and (ne .Role "assistant") $last }}<|im_start|>assistant\n<think>\n{{ end }}\n{{- end }}',
+    # unsloth/DeepSeek-R1-Distill-Qwen-1.5B-GGUF: thinks, and that's that
+    "r1": "{% if add_generation_prompt and not ns.is_tool %}{{'<|Assistant|><think>\\n'}}{% endif %}",
+    # unsloth/Qwen3.5-0.8B-GGUF: does as it is told
+    "qwen3.5": "{{- '<think>\\n' }}\n    {%- else %}\n        {{- '<think>\\n\\n</think>\\n\\n' }}\n"
+    "    {%- endif %}\n{%- endif %}",
+}
+
+
+@pytest.fixture
+def templates(monkeypatch) -> list[tuple[str, dict]]:
+    """An Ollama with the models of `_ENDS`. Every request it gets, by what was asked."""
+    asked: list[tuple[str, dict]] = []
+
+    def post(url, json=None, **kwargs):
+        asked.append((url.rsplit("/", 1)[-1], json))
+        if url.endswith("/api/show"):
+            return _Reply({"template": _ENDS[json["model"]], "capabilities": ["thinking"]})
+        return _Reply({"message": {"role": "assistant", "content": "ok"}})
+
+    monkeypatch.setattr("cagentic.ollama_client.requests.post", post)
+    monkeypatch.setattr("cagentic.ollama_client.hang_up.post", post)
+    monkeypatch.setattr("cagentic.ollama_client._TEMPLATES", {})
+    return asked
+
+
+def test_no_thoughts_from_a_model_that_thinks_whatever_it_is_asked(templates) -> None:
+    """Qwen3 from Hugging Face went on thinking with thinking switched off, and because Ollama
+    then no longer sorts thoughts out, they stood there as the answer for half a minute. A chat's
+    name, asked for without thoughts too, was thrown away."""
+    client = OllamaClient(think=False)
+    chat = [{"role": "user", "content": "hi"}]
+    list(client.chat_stream("qwen3", chat))
+    client.chat("qwen3", chat, think=False)
+    client.short_answer("qwen3", "Name this chat")
+    assert [what for what, _ in templates] == ["show", "chat", "chat", "chat"]  # asked once
+    for _, body in templates[1:]:
+        assert body["think"] is False
+        assert body["messages"][-1] == {"role": "assistant", "content": "", "thinking": "\n\n"}
+        assert body["messages"][-2]["role"] == "user"
+    assert chat == [{"role": "user", "content": "hi"}]
+    client.think = None
+    list(client.chat_stream("qwen3", chat))
+    assert templates[-1][1]["messages"] == chat and templates[-1][1]["think"] is True
+
+
+def test_what_cant_be_kept_from_thinking_is_sorted_at_least(templates) -> None:
+    client = OllamaClient(think=False)
+    chat = [{"role": "user", "content": "hi"}]
+    list(client.chat_stream("r1", chat))
+    assert templates[-1][1]["think"] is True and templates[-1][1]["messages"] == chat
+    list(client.chat_stream("qwen3.5", chat))
+    assert templates[-1][1]["think"] is False and templates[-1][1]["messages"] == chat
+
+
+def test_tuning_says_when_a_model_leaves_no_choice(monkeypatch) -> None:
+    told = {}
+    monkeypatch.setattr("cagentic.ollama_client.hang_up.post", lambda *a, **k: _Reply(told))
+    for name, says in {"qwen3": None, "qwen3.5": None, "r1": "always"}.items():
+        told = {"template": _ENDS[name], "capabilities": ["completion", "thinking"]}
+        assert OllamaClient().model_limits(name).get("thinks") == says
+    told = {"template": "{{ .Prompt }}", "capabilities": ["completion"]}
+    assert OllamaClient().model_limits("gemma3").get("thinks") == "never"
+    # Gemma 4 from Hugging Face, which Ollama doesn't list as thinking.
+    told["template"] = "{%- if not enable_thinking -%}{{- '<|channel>thought\\n<channel|>' -}}"
+    assert "thinks" not in OllamaClient().model_limits("gemma4")
+    assert 'id="tnThinkHint"' in _HTML
+
+
+def test_thinking_off_reaches_a_model_that_is_not_listed_as_thinking(monkeypatch) -> None:
+    """Gemma 4 from Hugging Face isn't, and thinks unless it is told not to. "Ollama refuses the
+    field" was only true of the yes: with thinking off it went on, and its chats got no name."""
+    bodies: list[dict] = []
+
+    def post(url, json=None, **kwargs):
+        if url.endswith("/api/show"):
+            return _Reply({"capabilities": ["completion", "tools"]})
+        bodies.append(json)
+        if json.get("think"):
+            return _Reply({"error": '"gemma4" does not support thinking'}, 400)
+        return _Reply({"message": {"role": "assistant", "content": "Cat names"}})
+
+    monkeypatch.setattr("cagentic.ollama_client.requests.post", post)
+    client = OllamaClient()
+    assert client.short_answer("gemma4", "Name it") == "Cat names"
+    for client.think in (True, False, False):  # the first time it isn't known what the model can
+        assert list(client.chat_stream_assembled("gemma4", []))
+    asked = [body.get("think") for body in bodies]
+    assert asked == [False, True, None, False, False]
+    bodies.clear()
+    monkeypatch.setattr(
+        "cagentic.ollama_client.known_facts", lambda *_a: {"can": ["completion"], "context": 0}
+    )
+    for client.think in (True, False):
+        assert list(client.chat_stream_assembled("gemma4", []))
+    assert [body.get("think") for body in bodies] == [None, False]
 
 
 def test_thinking_off_survives_a_model_that_refuses_the_field(monkeypatch) -> None:

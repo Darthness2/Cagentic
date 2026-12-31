@@ -469,7 +469,7 @@ def test_a_failed_reply_is_put_right_where_it_failed(page, app):
         "lower the context length in Settings > Tuning, or use a smaller model."
     )
     buttons = ".ending .note-act:visible"
-    ways = ["Try another model", "Lower the context length", "Try again"]
+    ways = ["Get another model", "Lower the context length", "Try again"]  # the only one here
     send(pg, "hello there")
     pg.wait_for_selector(buttons, timeout=15000)
     said = "This model ran out of memory: it needs 24.1 GB and 11.2 GB is free."

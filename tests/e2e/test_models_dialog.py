@@ -883,6 +883,27 @@ def test_a_finished_download_whose_model_is_gone_again_is_not_offered(dialog: Di
     assert row.count() == 0
 
 
+def test_a_deleted_model_is_not_counted_among_the_loaded_ones(dialog: Dialog) -> None:
+    """ "3 models loaded" stood over the two rows that were left, until the page looked again."""
+    names = ["gemma3:4b", "llama3.2:3b", "qwen3:4b"]
+
+    def loaded(names: list[str]) -> dict:
+        rows = [{"name": n, "state": "loaded", "size": 2 * GB, "error": ""} for n in names]
+        return {"available": True, "ollama": "running", "big": False, "models": rows}
+
+    dialog.says[INSTALLED] = {"available": True, "models": [model(n) for n in names]}
+    dialog.says[LOADED] = loaded(names)
+    dialog.open("Installed")
+    total = dialog.page.locator("#modelsModal [data-mem-total]:visible")
+    sync_api.expect(total).to_contain_text("3 models loaded")
+    dialog.page.evaluate("clearTimeout(mem.timer)")  # its next look by itself is far off
+    left = {"available": True, "models": [model(n) for n in names[1:]]}
+    dialog.says["/api/models/delete"] = dialog.says[INSTALLED] = left
+    dialog.says[LOADED] = loaded(names[1:])
+    dialog.delete()
+    sync_api.expect(total).to_contain_text("2 models loaded", timeout=1000)
+
+
 # -- a repository's files -----------------------------------------------------------
 
 
@@ -965,6 +986,28 @@ def test_the_results_say_what_cannot_run_as_soon_as_it_is_known(dialog: Dialog) 
     asked = sum(path == SEARCH for path, _ in dialog.asked)
     dialog.page.wait_for_timeout(1700)
     assert sum(path == SEARCH for path, _ in dialog.asked) == asked
+
+
+def test_the_question_before_a_download_that_cannot_be_meant_has_its_numbers(
+    dialog: Dialog,
+) -> None:
+    """ "Download Kimi K3 anyway? It needs more memory than this computer has": 541 GB, not a word."""
+    page, asks = dialog.page, dialog.page.locator("#confirmModal")
+    note = "Needs about 590 GB; this computer has 63 GB of memory"
+    dialog.says[SEARCH] = {"results": [repo("acme/Huge-GGUF"), repo("acme/New-GGUF")]}
+    dialog.says[FILES] = lambda q: {
+        "quants": [file(q["repo"], "Q4_K_M", size=541 * GB, fit="no", fit_note=note)],
+        "recommended": "",
+        "unsupported": "Ollama can't run this model yet." if "New" in q["repo"] else "",
+    }
+    dialog.open("Hf")
+    for row, why in (("Huge", "It needs about 590 GB; this computer has 63 GB"), ("New", "can’t")):
+        page.click(f"#mbList .mb-row[data-row='acme/{row}-GGUF']")
+        page.click(f"#mbQuants [data-pull*='{row}']")
+        sync_api.expect(asks).to_contain_text("The download is 541 GB. ")
+        sync_api.expect(asks).to_contain_text(why)
+        page.keyboard.press("Escape")
+        sync_api.expect(asks).to_be_hidden()
 
 
 def test_the_results_say_what_runs_well(dialog: Dialog) -> None:
@@ -1141,6 +1184,47 @@ def test_the_library_knows_a_model_that_came_from_hugging_face(dialog: Dialog) -
     lead = page.locator("#mbQuants .mb-quant.lead")
     for text in ("You have it from unsloth", "8B", "9 GB", "Use"):
         expect(lead).to_contain_text(text)
+
+
+def test_the_library_shows_the_size_that_is_here_first(dialog: Dialog) -> None:
+    """The list said "Installed", and the page behind it "Recommended for this computer: 14B" with
+    seven other sizes folded away, one of which was the one on this computer."""
+    page, expect = dialog.page, sync_api.expect
+    here = [model("qwen3:4b", 3 * GB), model("qwen3:8b", 5 * GB)]
+    dialog.says[INSTALLED] = {"available": True, "models": here}
+    sizes = ["0.6b", "1.7b", "4b", "8b", "14b", "30b", "32b", "235b"]
+    family = {**FAMILIES[0], "sizes": sizes, "best": "14b", "fits": dict.fromkeys(sizes, "good")}
+    dialog.says[LIBRARY] = {"results": [family]}
+    dialog.open("Lib")
+    page.click("#mbList [role=option]")
+    lead = page.locator("#mbQuants .mb-quant.lead")
+    for text in ("On this computer", "4B", "Use"):
+        expect(lead.nth(0)).to_contain_text(text)
+    for text in ("On this computer", "8B", "Use"):
+        expect(lead.nth(1)).to_contain_text(text)
+    for text in ("Recommended for this computer", "14B", "Download"):
+        expect(lead.nth(2)).to_contain_text(text)
+    expect(page.locator("#mbQuants .mb-fold")).to_have_text("5 other sizes")
+    # The one that was typed goes first, whatever is here.
+    dialog.says[LIBRARY] = {"results": [{**family, "asked": "30b"}]}
+    page.fill("#mbSearch", "qwen3:30b")
+    expect(page.locator("#mbList [role=option]")).to_contain_text("30B runs well")
+    page.click("#mbList [role=option]")
+    expect(lead.nth(0)).to_contain_text("The one you asked for")
+
+
+def test_a_model_with_one_size_is_not_spoken_of_as_several(dialog: Dialog) -> None:
+    """ "All of these are too big", and below it "Bigger models answer better": there was one."""
+    page, expect = dialog.page, sync_api.expect
+    family = {**FAMILIES[0], "sizes": ["122b"], "best": "", "fits": {"122b": "no"}}
+    dialog.says[LIBRARY] = {"results": [family]}
+    dialog.open("Lib")
+    page.click("#mbList [role=option]")
+    choices = page.locator("#mbQuants")
+    expect(choices).to_contain_text(
+        "This model is too big for this computer. It would be very slow"
+    )
+    expect(choices).not_to_contain_text("Bigger models")
 
 
 # -- what people paste ----------------------------------------------------------------
@@ -1339,7 +1423,9 @@ def test_a_model_that_the_library_does_not_list_is_said_to_be_missing(dialog: Di
     the list is a selection was only said when nothing at all was found."""
     page, expect = dialog.page, sync_api.expect
     dialog.says[LIBRARY] = lambda q: {
-        "results": [{**FAMILIES[0], "only_close": q["q"].startswith("mistral")}]
+        "results": [
+            {**FAMILIES[0], "only_close": q["q"].startswith("mistral"), "slip": q["q"] == "qwem3"}
+        ]
     }
     dialog.open("Lib")
     note, direct = page.locator("#mbList .mb-callout"), page.locator("#mbList .mb-direct code")
@@ -1350,6 +1436,10 @@ def test_a_model_that_the_library_does_not_list_is_said_to_be_missing(dialog: Di
     expect(note).to_contain_text("“mistral small” isn’t in this list")
     expect(note).to_contain_text("type that")
     assert direct.count() == 0 and dialog.rows() == ["Qwen3"]
+    # A slip of the finger gets the word, too, but no model of that name to download.
+    page.fill("#mbSearch", "qwem3")
+    expect(note).to_contain_text("“qwem3” isn’t in this list")
+    assert direct.count() == 0
     # As Ollama writes it, it can be downloaded right here.
     page.fill("#mbSearch", "mistral-small3.2")
     expect(direct).to_have_text("mistral-small3.2")
@@ -1867,6 +1957,32 @@ def test_no_notice_about_a_model_that_the_header_is_at_work_with(dialog: Dialog)
     assert note.get_by_role("button", name="Use").is_visible()
 
 
+def test_the_notice_about_a_download_offers_only_what_can_be_done(dialog: Dialog) -> None:
+    """ "Nomic Embed Text is downloaded. Use": the header had its name for a blink and went back, and
+    nobody said that this one can't chat. A Use that was refused for any other reason was as quiet."""
+    page, note = dialog.page, dialog.page.locator("#appToast.show")
+    texts, chats = "nomic-embed-text", "qwen3:8b"
+    dialog.choose("gemma3:4b")
+    dialog.says[INSTALLED] = {
+        "available": True,
+        "models": [model(texts, can_chat=False), model(chats), model("gemma3:4b")],
+    }
+    page.evaluate("mbRefreshSettings=async()=>{}")  # the gateway of these tests has another model
+    use = note.get_by_role("button", name="Use")
+    for name, title in ((texts, "Nomic Embed Text"), (chats, "Qwen3 8B")):
+        dialog.says[PULLS] = {"pulls": [pull(name)]}
+        page.evaluate("mbPoll()")
+        dialog.until(lambda: page.evaluate("mb.said.length") == 1, "the download")
+        page.wait_for_timeout(100)
+        dialog.says[PULLS] = {"pulls": [pull(name, "done")]}
+        sync_api.expect(note).to_contain_text(title + " is downloaded.")
+        assert use.is_visible() == (name == chats)
+
+    dialog.says[USE] = 400
+    use.click()
+    sync_api.expect(note).to_contain_text("the server said no")
+
+
 def test_a_download_that_cagentic_was_closed_on_is_told_when_it_opens(dialog: Dialog) -> None:
     """Somebody lets it run over night, and Windows restarts for an update. The only word about it
     was in the Models window, which nobody opens to look for one."""
@@ -2375,6 +2491,20 @@ def test_a_first_download_that_failed_says_why_and_can_be_tried_again(dialog: Di
     assert "The disk is full" in page.inner_text("#firstModel")
     assert "Start with a smaller one" in page.inner_text("#starterPromptList")
     assert page.is_visible("#firstModel [data-pull]:has-text('Try again')")
+    # "Couldn't download Qwen3 30B. Show why" stood in red right above the reason, and led away from it.
+    notice = page.locator("#appToast.show")
+    assert notice.count() == 0
+    assert (
+        page.text_content("#responseStatus") == "Couldn’t download Qwen3 30B."
+    )  # for a screen reader
+    # Behind a window nobody sees that row.
+    dialog.says[PULL] = dialog.says[PULLS] = {"pulls": [{**row, "state": "running", "error": ""}]}
+    page.click("#firstModel [data-pull]:has-text('Try again')")
+    page.wait_for_selector("#firstModel .mb-bar")
+    page.evaluate("openSettings('general')")
+    dialog.says[PULLS] = {"pulls": [row]}
+    sync_api.expect(notice).to_contain_text("Couldn’t download Qwen3 30B.")
+    page.evaluate("closeSettings()")
     dialog.says["/api/models/pull/dismiss"] = dialog.says[PULLS] = {"pulls": []}
     page.click("#firstModel [data-dismiss]")
     page.wait_for_selector("#firstModel .first-card [data-pull]")

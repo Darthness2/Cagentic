@@ -510,6 +510,38 @@ def test_a_chat_is_renamed_where_its_name_stands(app, window):
     )
 
 
+def test_what_was_opened_with_the_mouse_leaves_no_ring_behind(app, window):
+    """To the browser Esc is the keyboard: "Models" had a thick ring around it once its window was
+    closed again, and a chat kept its three dots after a right click."""
+    page = window()
+    say(page, "apples for a pie")
+    at = "document.activeElement.id || document.activeElement.className"
+    ring = "document.activeElement.matches(':focus-visible')"
+    dots = "getComputedStyle(document.querySelector('#sessionList .ci-menu-btn')).opacity"
+
+    page.click("#sidebarModelsBtn")
+    page.wait_for_selector("#modelsModal:not(.hidden)")
+    page.keyboard.press("Escape")
+    until(lambda: page.evaluate(at), "sidebarModelsBtn")
+    assert not page.evaluate(ring)
+    page.locator("#sessionList .chat-item-j").click(button="right")
+    page.wait_for_selector("#ctxMenu .ctx-item:focus")
+    page.keyboard.press("Escape")
+    page.mouse.move(700, 300)
+    until(lambda: page.evaluate(at), "ci-menu-btn")
+    until(lambda: page.evaluate(dots), "0")
+
+    # Who goes there with the keys sees where they are, there and back.
+    page.keyboard.press("Tab")
+    page.keyboard.press("Shift+Tab")
+    until(lambda: page.evaluate(dots), "1")
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#ctxMenu .ctx-item:focus")
+    page.keyboard.press("Escape")
+    until(lambda: page.evaluate(at), "ci-menu-btn")
+    assert page.evaluate(ring) and page.evaluate(dots) == "1"
+
+
 def test_a_name_keeps_its_signs(app, window):
     # Every # and _ was taken for markup: "C basics", "parseargs", in the box to rename them too.
     page = window()

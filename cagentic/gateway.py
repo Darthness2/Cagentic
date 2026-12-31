@@ -50,6 +50,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import (
     background,
+    calls_in_words,
     command_utils,
     documents,
     hang_up,
@@ -182,7 +183,7 @@ LAN_PAUSED = (
 )
 
 # What comes while the model is still answering. Everything else says that it is done with that.
-_WHILE_ASKED = {"delta", "thinking", "plan", "warn", "model"}
+_WHILE_ASKED = {"delta", "thinking", "plan", "writing", "warn", "model"}
 # What works in the background gets the model that replies use when a step of a reply takes longer
 # than this many seconds, a command for instance. And after so many in any case: a reply can go on
 # asking whether that has come to an end.
@@ -581,7 +582,6 @@ from .engine import (
     SMALL_WINDOW,
     _calls_of,
     _extract_plan,
-    _text_calls,
     normalize_messages_for_api,
     without_plans,
 )
@@ -882,7 +882,7 @@ def _written_call(messages: list[dict], start: int, content: str) -> tuple[list[
     if following.get("role") == "user" and str(following.get("content") or "").startswith(
         "Tool result for "
     ):
-        found, rest = _text_calls(content, native=False)
+        found, rest = calls_in_words.find(content, native=False)
         if found:
             return [{"function": {"name": n, "arguments": a}} for n, a in found], rest
     return [], content
@@ -1667,9 +1667,12 @@ class Gateway:
         style = _RESPONSE_STYLE_PROMPTS.get(self._response_style)
         if style:
             parts.append(style)
-        # A thousand tokens about panels are more than a small model has to spare for looks.
+        # A thousand tokens about panels are more than a small model has to spare for looks. And one
+        # that has to write its calls down made a card of the reminder it was asked for, and no
+        # reminder.
         window = engine.context_window(ask=False)
-        if (self.panels_enabled if panels is None else panels) and not 0 < window < SMALL_WINDOW:
+        spare = engine.state.tools_enabled and not 0 < window < SMALL_WINDOW
+        if (self.panels_enabled if panels is None else panels) and spare:
             parts.append(_HUD_INSTRUCTIONS)
         return "\n\n".join(part for part in parts if part)
 
@@ -1748,11 +1751,7 @@ class Gateway:
         # message out of its own chat for five seconds.
         if not known_facts(getattr(engine.client, "host", ""), engine.model)["context"]:
             engine.context_window()
-        engine.system_suffix = self._composed_suffix(
-            system_prompt=profile["system_prompt"] or None,
-            panels=panels,
-            engine=engine,
-        )
+        engine.system_suffix = self._chat_suffix(chat, panels)
         if profile["temperature"] is not None:
             engine.temperature = profile["temperature"]
         with engine.state.own(**own):
@@ -1762,6 +1761,11 @@ class Gateway:
                 yield config
             finally:
                 engine.temperature = self.agent.engine.temperature
+
+    def _chat_suffix(self, chat: _Chat, panels: bool | None) -> str:
+        """`_composed_suffix` for one turn of a chat, with its own instructions."""
+        own = self.chat_config(chat.session)["profile"]["system_prompt"]
+        return self._composed_suffix(system_prompt=own or None, panels=panels, engine=chat.engine)
 
     def set_chat_config(self, chat_id: str, mode=None, profile=None) -> dict:
         """Pin a profile and/or approval mode to one chat."""
@@ -1806,7 +1810,15 @@ class Gateway:
         kept = [c.engine.client for c in chats if c.emit is not None]
         kept = kept if name in tuning.MEMORY_OPTIONS else []
         # The app's own engine answers nobody. It keeps what the next chat starts with.
-        for engine in (self.agent.engine, *(chat.engine for chat in chats)):
+        engines: list[Any] = [self.agent.engine, *(chat.engine for chat in chats)]
+        if key.startswith("ollama."):
+            # And a model that was chosen during a reply is only waiting for its end.
+            engines += [
+                SimpleNamespace(client=chat.client)
+                for chat in chats
+                if chat.client is not chat.engine.client
+            ]
+        for engine in engines:
             if any(engine.client is client for client in kept):
                 self._late_dials.add(name)
                 continue
@@ -2554,7 +2566,9 @@ class Gateway:
         row, _ = self._in_memory(self._spec_of(engine))
         if row.get("state") != "loaded" or row.get("reload"):
             return
-        engine.context_window()  # may ask Ollama, and a message must not wait for that
+        # These may ask Ollama, and a message must not wait for that.
+        engine.context_window()
+        takes_tools(self._spec_of(engine), engine.config or {})
         # Not between two steps of a reply either: a model keeps what it has read of one chat, and
         # the next step would find the other one there.
         replies = any(c.emit is not None and self._runs_here(c.engine) for c in self._all_chats())
@@ -2564,6 +2578,7 @@ class Gateway:
         try:
             if chat.deleted:
                 return
+            self._fit_to_model(engine, ask=False)
             self._rebuild_suffix(chat)
             with self._chat_settings_applied(chat):
                 request = engine.next_request()
@@ -4509,7 +4524,10 @@ class Gateway:
         repo, path = local_models.hub_parts(spec)
         if not repo:
             return False
-        info = model_hub.fit_quants(model_hub.hf_files(repo), hardware.detect())
+        hw, context = self._computer()
+        # What Magnitude is asked for is a mixture of experts, though not every name says so.
+        about = {"architecture": "moe", "context": context}
+        info = model_hub.fit_quants(model_hub.hf_files(repo), hw, **about)
         for q in info["quants"]:
             if path in q["files"] and q["downloadable"] and q["fit"] != "no":
                 self.pulls.start(q["model"], label)
@@ -4556,6 +4574,13 @@ class Gateway:
         """What is in memory, whichever engine put it there. `available` is about Ollama. The
         answer to a click doesn't *wait* for it: see `ModelMemory.status`."""
         status = self.model_memory.status(wait)
+        if self._late_dials:
+            # Set during a reply, and used from its end on. The page puts how a model runs down to
+            # the settings, unless they aren't the ones it was loaded with.
+            later = _build_client(self.config, "ollama")
+            for row in status["models"]:
+                about = {"name": row["name"], "context_length": row["context"]}
+                row["reload"] |= row["state"] == "loaded" and later.loads_again(about)
         if magnitude.executable() is None:
             return {**status, "big": False}
         rows = [
@@ -4987,7 +5012,8 @@ class Gateway:
         The token handed over is the device's own (paired_devices), not the
         gateway's, so one device can be removed without touching the others.
         """
-        supplied = "".join(ch for ch in str(supplied) if ch.isdigit())
+        # A phone set to Arabic types digits of its own.
+        supplied = "".join(str(int(ch)) for ch in str(supplied) if ch.isdecimal())
         client = str(client or "")
         with self._pair_lock:
             expired = self._pair_code is None or time.monotonic() > self._pair_expires_at
@@ -5937,14 +5963,16 @@ class Gateway:
         return str(engine.state.active_model_spec or engine.model or "")
 
     @staticmethod
-    def _fit_to_model(engine, *, ask: bool = True) -> None:
+    def _fit_to_model(engine, *, ask: bool = True) -> bool:
         """Have *engine* offer its tools in the way its model can take them: named in the
         instructions instead of defined beside them when the model doesn't know tools, because it
-        refuses the whole message over those."""
+        refuses the whole message over those. Whether that is another way than before."""
         native = takes_tools(Gateway._spec_of(engine), engine.config or {}, ask=ask)
-        if native != engine.state.tools_enabled:
-            engine.state.update(tools_enabled=native)
-            engine.refresh_system_prompt()
+        if native == engine.state.tools_enabled:
+            return False
+        engine.state.update(tools_enabled=native)
+        engine.refresh_system_prompt()
+        return True
 
     def _begin_reply(self, emit: Any, chat: _Chat | None = None) -> None:
         chat = chat or self._open
@@ -6603,7 +6631,7 @@ class Gateway:
             theirs = self._spec_of(other.engine)
             if not 0 < other.place < chat.place or other.rests or not self._runs_here(other.engine):
                 continue
-            if self._model_id(theirs) == self._model_id(mine):
+            if self._model_id(theirs) in self._ids(mine):
                 if self._loaded_with(engine) != self._loaded_with(other.engine):
                     return other
             elif not all(
@@ -6667,7 +6695,8 @@ class Gateway:
     def _tell_the_line(self) -> None:
         first: dict[str, _Chat] = {}
         for chat in self._line:
-            ahead = first.setdefault(self._model_id(self._spec_of(chat.engine)), chat)
+            # Two names of one file are one model in memory, with one line of requests.
+            ahead = first.setdefault(min(self._ids(self._spec_of(chat.engine))), chat)
             now = ahead if ahead is not chat else None
             if now is not chat.behind:
                 self._tell_whose_turn(chat, now)
@@ -6736,8 +6765,9 @@ class Gateway:
                 words = self._list_chat(engine, chat.session, emit, save)
                 self._wait_in_line(chat, call)
                 loading = self._bring_in_model(engine, emit, call)
-                if not call.ended:
-                    self._fit_to_model(engine)
+                if not call.ended and self._fit_to_model(engine):
+                    engine.system_suffix = self._chat_suffix(chat, panels)
+                    engine.refresh_system_prompt()
                 if words and not call.ended:
                     self._line_up(chat)
                     self._name_chat(chat, words, emit, call, save)
@@ -7360,7 +7390,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not supplied:
             _log.warning("rejected /api request with missing/invalid token")
             return False
-        if secrets.compare_digest(str(supplied), str(expected)):
+        if secrets.compare_digest(str(supplied).encode(), str(expected).encode()):
             return True
         # A paired device presents its own token (paired_devices).
         if paired_devices.token_is_paired(str(supplied)):

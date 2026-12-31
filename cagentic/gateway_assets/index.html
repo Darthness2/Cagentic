@@ -505,7 +505,7 @@
                   <input id="setOpenaiBase" class="st-input mono" type="text" spellcheck="false" autocomplete="off" placeholder="https://api.openai.com/v1" />
                   <button class="st-btn" type="button" data-act="save-base">Save</button>
                 </div>
-                <small class="st-provider-note"><a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">Get a key from OpenAI</a>. It is paid by use, apart from a ChatGPT subscription. LM Studio and other programs of your own work here too, by their address alone (<code>http://localhost:1234/v1</code>), and OpenRouter, Groq and Hugging Face by their key alone. Other services need both.</small>
+                <small class="st-provider-note"><a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">Get a key from OpenAI</a>. It is paid by use. A ChatGPT subscription doesn’t include it. LM Studio and other programs of your own work here too, by their address alone (<code>http://localhost:1234/v1</code>), and OpenRouter, Groq and Hugging Face by their key alone. Other services need both.</small>
               </div>
             </div>
             <div class="st-provider" data-provider="anthropic">
@@ -522,7 +522,7 @@
                   <button class="st-btn quiet" type="button" data-act="remove-key">Remove</button>
                 </div>
                 <small class="st-provider-note st-problem" role="status"></small>
-                <small class="st-provider-note"><a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener noreferrer">Get a key from Anthropic</a>. It is paid by use, apart from a Claude subscription.</small>
+                <small class="st-provider-note"><a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener noreferrer">Get a key from Anthropic</a>. It is paid by use. A Claude subscription doesn’t include it.</small>
               </div>
             </div>
           </div>
@@ -541,7 +541,7 @@
               <div class="st-range wide"><input id="tnCtxRange" type="range" min="0" max="12" step="1" aria-label="Context length" /><input id="tn-num_ctx" class="st-input narrow" type="number" inputmode="numeric" min="1024" max="10485760" step="1" autocomplete="off" aria-describedby="tnCtxHint" data-tune="num_ctx" /></div>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="tn-think">Thinking</label><small>Some models think before they answer. You can read it above the reply. Off answers sooner.</small></div>
+              <div class="st-label"><label for="tn-think">Thinking</label><small id="tnThinkHint">Some models think before they answer. You can read it above the reply. Off answers sooner.</small></div>
               <label class="toggle"><input id="tn-think" type="checkbox" data-tune="think" /><span></span></label>
             </div>
             <div class="st-row">

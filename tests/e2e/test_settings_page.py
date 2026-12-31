@@ -860,32 +860,30 @@ def test_tuning_says_once_which_rows_count_for_the_model_in_use(gw, pg):
     # apply to every model that runs with Ollama". It was read three times.
     pg.evaluate("openSettings('tuning')")
     until(lambda: pg.evaluate("_tuneStatus") is not None)
-    show = """([spec,local])=>{ ++_tuneAsk; _tuneStatus={local,model:spec,limits:{}};
-      state.settings.model=spec; tnFill(); }"""
-    only = "Only for models that run with Ollama."
-
-    def says_so():
-        return pg.evaluate(
-            """only=>[...document.querySelectorAll('#stPane-tuning .st-row')].filter(r=>r.offsetParent
-              &&r.innerText.includes(only)).map(r=>r.querySelector('label').textContent)""",
-            only,
-        )
-
+    # Read in the same moment it is set: Settings ask for themselves and for the models when they open,
+    # and on a busy computer those answers came in between, with the real model.
+    show = """([spec,local])=>{
+      ++_tuneAsk; _tuneStatus={local,model:spec,limits:{}}; state.settings.model=spec; tnFill();
+      const pane=document.querySelector('#stPane-tuning'), more=pane.querySelector('#tnMore');
+      const seen=what=>[...pane.querySelectorAll(what)].filter(el=>el.offsetParent);
+      more.open=false;
+      const rows=seen('.st-row').filter(r=>r.innerText.includes('Only for models that run with Ollama.'))
+        .map(r=>r.querySelector('label').textContent);
+      const said=seen('p').map(p=>p.innerText).join(' ');
+      more.open=true;
+      return {rows, two:said.includes('The other two are for models that run with Ollama'),
+        card:pane.querySelector('#tnLoaded').innerText, note:more.querySelector('.st-note').innerText}; }"""
     for spec, card in (
         ("magnitude:hf:a/b/c.gguf", "Magnitude runs this one, and sets its context length and"),
         ("openai:gpt-5.5", "This is a cloud model."),
     ):
-        pg.evaluate(show, [spec, False])
-        assert says_so() == ["Context length", "Keep the model loaded"]
-        assert pg.inner_text("#tnLoaded").startswith(card)
-        assert not pg.get_by_text("The other two are for models that run with Ollama").is_visible()
-        pg.evaluate("document.querySelector('#tnMore').open=true")
-        note = pg.inner_text("#tnMore .st-note")
-        assert note.endswith("Memory and speed are only for models that run with Ollama.")
-    pg.evaluate(show, ["small:1b", True])
-    assert says_so() == []
-    assert pg.get_by_text("The other two are for models that run with Ollama").is_visible()
-    assert "loads the model again with your next message" in pg.inner_text("#tnMore .st-note")
+        said = pg.evaluate(show, [spec, False])
+        assert said["rows"] == ["Context length", "Keep the model loaded"]
+        assert said["card"].startswith(card) and not said["two"]
+        assert said["note"].endswith("Memory and speed are only for models that run with Ollama.")
+    said = pg.evaluate(show, ["small:1b", True])
+    assert said["rows"] == [] and said["two"]
+    assert "loads the model again with your next message" in said["note"]
 
 
 def test_the_menus_way_to_the_dials_is_called_what_the_page_is(gw, pg):
@@ -907,6 +905,20 @@ def test_a_shorter_context_is_no_advice_where_there_is_little_room_already(gw, p
         until(lambda s=said: f"Loaded with {s} context" in local.says())
         assert "40% of it runs on the processor" in local.says()
         assert ("A shorter context leaves more room on the card." in local.says()) is helps
+
+
+def test_a_mixture_of_experts_partly_on_the_processor_is_no_warning(gw, pg):
+    # "Best for this computer", "Runs well", and then Tuning said of it, in orange, that it is slow.
+    local = Local(pg)
+    pg.evaluate("openSettings('tuning')")
+    for mixture in (True, False):
+        local.loaded(context=32768, cpu_percent=40, mixture=mixture)
+        until(lambda m=mixture: ("which suits this kind of model" in local.says()) is m)
+        assert "40% of it runs on the processor" in local.says()
+        assert ("That makes it slower" in local.says()) is not mixture
+        assert "A shorter context leaves more room on the card." in local.says()
+        orange = pg.evaluate("document.querySelector('#tnLoaded').classList.contains('pending')")
+        assert orange is not mixture
 
 
 def test_a_context_length_is_judged_while_it_is_typed(gw, pg):

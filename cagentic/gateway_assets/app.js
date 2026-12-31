@@ -499,6 +499,9 @@ function _mdBlocks(lines) {
     if(bare[0]==='>'){
       const body=[];
       while(i<lines.length&&/^\s*>/.test(lines[i])) body.push(lines[i++].replace(/^\s*>\s?/,''));
+      // "[!NOTE]", as GitHub has it: what the quote is, or its title behind that.
+      const c=/^\[!(note|tip|important|warning|caution)\]\s*(.*)$/i.exec(body[0]);
+      if(c) body.splice(0,1,'**'+(c[2]||c[1][0].toUpperCase()+c[1].slice(1).toLowerCase())+'**','');
       i--; flushPara(); out.push('<blockquote>'+_mdBlocks(body).join('')+'</blockquote>'); continue;
     }
     // A number starts a list anywhere but in the middle of a sentence: "in\n1984. Then".
@@ -639,6 +642,7 @@ log.addEventListener('scroll',()=>{
   _lastTop=top; syncJump();
 });
 // Before the scroll it causes: text arriving in between would take the step back.
+function goUp(top){ if(log.scrollTop>0) _stick=false; log.scrollTo({top}); syncJump(); }
 log.addEventListener('wheel',e=>{
   if(e.deltaY>=0||log.scrollTop<=0) return;
   // Over a code block or a list that scrolls by itself, the chat does not move.
@@ -813,7 +817,7 @@ async function refreshContextMeter(){
 function closeContextPanel(restoreFocus=false){
   const panel=$('#ctxPanel'), wasOpen=!panel.classList.contains('hidden');
   panel.classList.add('hidden'); $('#tokenStats').setAttribute('aria-expanded','false');
-  if(wasOpen&&restoreFocus) $('#tokenStats').focus();
+  if(wasOpen&&restoreFocus) refocus($('#tokenStats'));
 }
 function toggleContextPanel(){
   const opening=$('#ctxPanel').classList.contains('hidden');
@@ -846,6 +850,12 @@ function _focusableIn(el){
   return [...el.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, a[href], [tabindex]')]
     .filter(node=>node.tabIndex>=0&&!node.hidden&&node.getClientRects().length&&!node.closest('details:not([open])>:not(summary)'));
 }
+// The ring is for finding your way with the keys. To the browser Esc is one of them, so "Models",
+// opened with a click, had a thick ring around it once its window was closed again.
+let _withKeys=false;
+document.addEventListener('pointerdown',()=>{ _withKeys=false; },true);
+document.addEventListener('keydown',e=>{ if(e.key==='Tab'||e.key.startsWith('Arrow')) _withKeys=true; },true);
+function refocus(el){ el.focus(_withKeys||el===input?{}:{focusVisible:false}); }
 function openDialog(target, initialSelector, returnFocus){
   const modal=typeof target==='string'?$(target):target; if(!modal) return;
   hideCtx(); closeModelMenu(); closeHeaderMenu();
@@ -869,7 +879,7 @@ function closeDialog(target){
   const giveBack=later=>{
     const under=_visibleDialog(), el=document.activeElement;
     if(el&&el!==document.body&&el.isConnected&&!el.closest('.modal.hidden')) return;
-    if(opener&&opener.isConnected&&opener.getClientRects().length&&(!under||under.contains(opener))) opener.focus();
+    if(opener&&opener.isConnected&&opener.getClientRects().length&&(!under||under.contains(opener))) refocus(opener);
     else if(!later) return;
     else if(under) (_focusableIn(under)[0]||under).focus();
     else if(input&&!input.disabled) input.focus();
@@ -993,7 +1003,7 @@ function addThinking(row,text,ms){
 }
 function liveThinking(d){
   let text=d.text||'';
-  const old=live.row&&thinkBoxOf(live.row), more=!!(old&&(old._from||d.reclaim));
+  const old=live.row&&thinkBoxOf(live.row), more=!!(old&&(old._from||old===live.paused||d.reclaim));
   // Each step's thoughts are a paragraph of their own, without the blank lines models wrap
   // them in: those were on screen while it streamed and gone in the saved chat.
   if(!more) text=text.replace(/^\s+/,'');
@@ -1013,13 +1023,15 @@ function liveThinking(d){
     if(!partsBelow(box)){ box.classList.add('live'); clearThinking(); }
     else showStatus('thinking');
   }
-  addThinking(row,text,d.ms);
+  addThinking(row,text,d.ms); box._last=clock(); quietSoon();
 }
 function partsBelow(box){ return [...box.parentElement.children].slice([...box.parentElement.children].indexOf(box)+1).some(el=>!el.matches('.thinking-row,.msg-actions')); }
-function finishThinking(){
+function finishThinking(goesOn){
   const box=live.thinkBox; live.thinkBox=null; if(!box||!box._from) return;
-  box._ended=clock(); box._ms+=Math.max(1,box._ended-box._from); box._from=0;
-  box._said=box._said.trimEnd(); paintThoughts(box);
+  const now=clock(); box._ended=callsAreSilent()&&now-box._last>QUIET_MS?box._last:now;
+  box._ms+=Math.max(1,box._ended-box._from); box._from=0;
+  if(!goesOn) box._said=box._said.trimEnd();
+  paintThoughts(box);
   box.classList.remove('live'); labelThinkBox(box);
 }
 // The plan of a reply, above the text it came with. One per reply, like the gateway's: a model
@@ -2709,6 +2721,7 @@ function addEnding(e){
   if(live.row&&!live.body) closeLastLine(live.row);
   const failed=e.how==='failed', n=document.createElement('div');
   n.className='note-row ending'+(failed?' err':''); n.setAttribute('role',failed?'alert':'status'); n.ending=e;
+  if(!_drawing) n.spec=wait.spec; // whose failure it is. A saved chat doesn't say.
   n.innerHTML=(failed?'<svg class="ico" aria-hidden="true"><use href="#i-warning"/></svg>':'')+'<div class="note-text"></div><div class="note-acts"></div>';
   getThread().appendChild(n);
   // One sentence with nothing to press ends the words above it. It stood under their Copy and Regenerate.
@@ -2747,13 +2760,18 @@ function paintLastEnding(){ const n=log.querySelector('.j-thread > .ending:last-
 function waysOut({how,code,text},note){
   const spec=state.settings.model||'', says=what=>text.includes(what);
   const again=['Try again',()=>regenerate(note)], go=['Continue',()=>send('Continue')];
-  const other=['Try another model',()=>toggleModelMenuSoon(0,()=>regenerate(note))];
+  // With nobody else here to ask, the menu held the model that had just failed, and nothing more.
+  const other=readyModels().some(m=>memKey(m.spec)!==memKey(spec))?['Try another model',()=>toggleModelMenuSoon(0,()=>regenerate(note))]:['Get another model',()=>openModels()];
   const tune=(label,dial)=>[label,()=>openSettings('tuning',{focus:'#tn-'+dial})];
   const setup=(label,at)=>[label,()=>openSettings('models',{focus:at})];
   // Words that did arrive have Copy and Regenerate under them. A thought alone, or nothing, does not.
   if(how==='stopped') return note.parentElement?.matches('.assistant-content')||note.previousElementSibling?.matches('.msg-row.assistant:not(.tool-only)')?[]:[again];
   if(says('raise the limit in')) return [go,tune('Raise the limit','max_steps')];
+  if(says('or raise the context length')&&_ctxUsage?.adjustable) return [go,tune('Raise the context length','num_ctx')];
   if(says('Say "continue"')) return how==='failed'?[go,again]:[go];
+  // Another one was chosen since, in whatever way, and what stopped the model before says nothing
+  // about it. The question stood there without an answer and without a button that asks it.
+  if(note?.spec&&spec&&memKey(note.spec)!==memKey(spec)) return [['Try again with '+modelTitle(spec),()=>regenerate(note)],other];
   if(code==='not_running'&&/^Ollama isn/.test(text)) return note.looked&&mem.available?[again,other]
     :/isn.t installed/.test(text)?[['Get Ollama',getOllama],again,other]
     :note.looked&&mem.problem?[again,other] // a service, say: nothing to start from here
@@ -2762,9 +2780,14 @@ function waysOut({how,code,text},note){
   if(code==='cant_run'&&/download it again/.test(text)&&!isBig(spec)) return [['Download it again',()=>fetchAgain(spec.replace(/^ollama:/,''))],other];
   if(code==='cant_run'||says('Pick another model.')) return [other];
   if(code==='no_memory'&&memOthers(spec).length) return [['Unload the others',async()=>{ await memAlone(spec); note.busy=false; regenerate(note); },'Unloading…'],other,...(isBig(spec)?[]:[tune('Lower the context length','num_ctx')])];
-  if(says('Lower the context length')) return [tune('Lower the context length','num_ctx'),other,again];
   if(code==='no_memory') return isBig(spec)?[other,again]:[other,tune('Lower the context length','num_ctx'),again];
-  if(code==='too_long') return [['Ask in a new chat',()=>askInNewChat(note)],says('context length')&&_ctxUsage?.adjustable?tune('Raise the context length','num_ctx'):other];
+  if(says('Lower the context length')) return [tune('Lower the context length','num_ctx'),other,again];
+  if(code==='too_long'){
+    const more=says('context length')&&_ctxUsage?.adjustable&&tune('Raise the context length','num_ctx');
+    // It is the question that is too long, or the model that reads very little: a new chat is the same again.
+    if(note.parentElement?.querySelectorAll('.msg-row.user').length===1) return more?[more,other]:[other];
+    return [['Ask in a new chat',()=>askInNewChat(note)],more||other];
+  }
   if(says('Turn thinking off')) return [tune('Change it in Tuning','think'),again,other];
   if(says('Set “Longest reply”')) return [tune('Change it in Tuning','num_predict'),again,other];
   if(says('"Give up after"')) return [again,other,tune('Wait longer','read_timeout')];
@@ -3025,18 +3048,6 @@ function takeEvent(ev){
   try{ handle(ev); }catch(e){ console.error('Part of the reply could not be drawn:',e); }
   _drawing=false; _eventAt=0;
   if(old&&ev.n===live.old) scrollDown();
-  if(!old||ev.n===live.old) watchSilence();
-}
-// A model that writes a long call, a file of 200 lines say, sends nothing until it is whole. For a
-// minute the last sentence stood there with its dot, and the reply looked stuck.
-const SILENT_MS=3000;
-function watchSilence(){
-  const mine=live; clearTimeout(mine.silence);
-  mine.silence=setTimeout(()=>{
-    if(live!==mine||!state.busy||!mine.body||mine.thinking) return;
-    mine.body.classList.remove('cursor');
-    showStatus('tool'); wait.since-=SILENT_MS; paintWait();
-  },SILENT_MS);
 }
 // Draws the reply until it is over, and tells how it went. Without a *response* it asks for one.
 async function followReply(response, ctrl){
@@ -3099,14 +3110,15 @@ async function notSent(shown,text,presentation,why){
 // ---- LIVE TURN --------------------------------------------------------------
 // The reply being drawn. `toolRows` holds its rows by call id; `planned` is set once the plan is
 // final; `seen` counts its events, and the first `old` of them were there before this page was.
-// `sending`: the message is on its way, and the gateway hasn't said yet that it has it.
-const newLive=()=>({chat:'',id:'',sending:false,stopping:false,began:0,old:0,seen:0,row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,tokensIn:0,tokensOut:0});
+// `sending`: the message is on its way, and the gateway hasn't said yet that it has it. `writing`
+// and `quiet`: see `quietSoon`.
+const newLive=()=>({chat:'',id:'',writing:null,quiet:0,word:0,paused:null,sending:false,stopping:false,began:0,old:0,seen:0,row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,tokensIn:0,tokensOut:0});
 let live=newLive();
 let _liveRenderFrame=0;
 let _liveLastPaint=0;
 function resetLive(){
   if(_liveRenderFrame) clearTimeout(_liveRenderFrame);
-  _liveRenderFrame=0;
+  _liveRenderFrame=0; clearTimeout(live.quiet);
   live=newLive();
 }
 function ensureLiveAssistant(){
@@ -3192,6 +3204,7 @@ function paintLiveBody(final){
   if(drawing){ wait.what=/"(?:panel|type)"\s*:\s*"(?:bar|column|line|area|pie|donut|chart)/.test(live.raw.slice(card))?'Drawing a chart':'Making a card'; if(wait.phase!=='card') showStatus('card'); }
   else if(blocks.length) clearThinking();
   live.body.classList.toggle('cursor',!drawing); scrollDown();
+  if(!final&&!drawing) quietSoon();
 }
 // Re-parsing and re-inserting the whole answer at 60fps is both wasteful and
 // uneven on a long reply — a frame that overruns its budget lands the next one
@@ -3284,8 +3297,12 @@ function loadWaits(spec,why){
     :why==='program'?'Waiting for another program’s answer to finish'
     :why==='silent'?'Waiting for Ollama to answer':'';
 }
+// Behind another chat's reply, while its own model is loaded beside the one that writes there: then the
+// loading is what it waits for. The chat named that reply, and the header above it said "Loading".
+function loadsInLine(){ const row=wait.phase==='line'&&memRow(wait.spec); return !!row&&row.state==='loading'&&!row.waits_for; }
 function waitLabel(){
-  if(wait.phase==='loading') return loadWaits(wait.spec,wait.waitsFor)
+  const beside=loadsInLine();
+  if(beside||wait.phase==='loading') return loadWaits(wait.spec,beside?'':wait.waitsFor)
     ||'Loading '+modelTitle(wait.spec)+' into memory'+(wait.size?' ('+fmtSize(wait.size)+')':'');
   if(wait.phase==='reading'&&!wait.again) return 'Reading your message';
   if(wait.phase==='tool') return toolNow()?._tool.doing||'Working';
@@ -3293,18 +3310,21 @@ function waitLabel(){
   if(wait.phase==='line') return 'Waiting for the reply in \u201c'+plainTitle((state.chats.find(c=>c.id===wait.chat.id)||wait.chat).title)+'\u201d';
   if(/^(?:pause|again)$/.test(wait.phase)) return 'Trying again';
   if(wait.phase==='card') return wait.what;
+  if(wait.phase==='writing') return live.writing?live.writing.doing:'Writing';
   return 'Thinking';
 }
 function toolNow(){ return [...live.toolRows.values()].find(row=>row.classList.contains('pending')&&!row._asking); }
 function waitHint(seconds){
-  if(wait.phase==='loading'&&wait.waitsFor==='silent') return 'It is open but doesn’t react. If it stays like this, quit Ollama and start it again.';
-  if(wait.phase==='line'&&seconds>=4) return 'Models on this computer answer one chat after the other.';
-  if(/^(?:pause|again)$/.test(wait.phase)) return wait.why;
-  if(wait.phase==='loading'&&wait.waitsFor==='load') return seconds>=4?'Models are loaded one after the other.':'';
-  if(wait.phase==='loading'&&wait.waitsFor==='program') return 'This model is loaded as soon as that is done.';
-  if(wait.phase==='loading'&&seconds>=4) return loadStep(wait.spec,wait.waitsFor)||(firstLoad(wait.spec)?'The first time can take a few minutes: Magnitude tries out what runs fastest here.'
+  const beside=loadsInLine(), phase=beside?'loading':wait.phase, why=beside?'':wait.waitsFor;
+  if(phase==='loading'&&why==='silent') return 'It is open but doesn’t react. If it stays like this, quit Ollama and start it again.';
+  if(phase==='line'&&seconds>=4) return 'Models on this computer answer one chat after the other.';
+  if(/^(?:pause|again)$/.test(phase)) return wait.why;
+  if(phase==='writing'&&!live.writing&&seconds>=8) return 'If it’s writing a file, you’ll see it when it’s done.';
+  if(phase==='loading'&&why==='load') return seconds>=4?'Models are loaded one after the other.':'';
+  if(phase==='loading'&&why==='program') return 'This model is loaded as soon as that is done.';
+  if(phase==='loading'&&seconds>=4) return loadStep(wait.spec,why)||(firstLoad(wait.spec)?'The first time can take a few minutes: Magnitude tries out what runs fastest here.'
     :seconds>=60&&!usualLoadTime(wait.spec)&&!(wait.size&&wait.size<4e9)?'Large models can take a few minutes.':'The next messages won’t wait for this.');
-  if(wait.phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
+  if(phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
     ?'It reads the whole chat before it answers.':'The first message takes longest: the model reads Cagentic’s instructions too.';
   return '';
 }
@@ -3312,7 +3332,7 @@ function paintWait(){
   const row=live.thinking; if(!row) return;
   const left=wait.phase==='pause'?Math.ceil((wait.until-Date.now())/1000):0;
   if(wait.phase==='pause'&&left<1) return setWaitPhase('thinking');
-  const loads=wait.phase==='loading', seconds=(Date.now()-(loads&&loadSince(wait.spec)||wait.since))/1000, usual=loads&&!wait.waitsFor?usualLoadTime(wait.spec):0;
+  const loads=wait.phase==='loading'||loadsInLine(), seconds=(Date.now()-(loads&&loadSince(wait.spec)||wait.since))/1000, usual=loads&&!wait.waitsFor?usualLoadTime(wait.spec):0;
   if(loads) paintModelState();
   const label=row.querySelector('.thinking-label'), text=waitLabel();
   if(label.textContent!==text){
@@ -3324,7 +3344,8 @@ function paintWait(){
   row.querySelector('.thinking-timer').textContent=left?'in '+fmtSeconds(left*1000):seconds<1?'':fmtSeconds(Math.floor(seconds)*1000)+(usual>seconds?' of about '+fmtSeconds(usual*1000):'');
   // What a step is about: "Running a command", then the command.
   const tool=wait.phase==='tool'&&toolNow(), about=row.querySelector('.thinking-about'), at=row.querySelector('.thinking-at');
-  const what=tool&&tool.querySelector('.tsum')?.textContent||'', step=tool&&tool._at?'\u00b7 '+tool._at:'';
+  const call=wait.phase==='writing'&&live.writing, lines=call&&call.lines>4?call.lines.toLocaleString(UI_LANG)+' lines':'';
+  const what=tool&&tool.querySelector('.tsum')?.textContent||call&&call.summary||'', far=tool&&tool._at||lines, step=far?'\u00b7 '+far:'';
   if(about.textContent!==what) about.textContent=what;
   if(at.textContent!==step) at.textContent=step;
   const hint=row.querySelector('.thinking-hint'), more=waitHint(seconds);
@@ -3338,7 +3359,7 @@ function setWaitPhase(phase,since){
 }
 // What the last look at the engines says about the model being waited for.
 function syncWait(){
-  if(!wait.phase||/^(?:thinking|tool|card|again)$/.test(wait.phase)||wait.told) return;
+  if(!wait.phase||/^(?:thinking|tool|card|writing|again)$/.test(wait.phase)||wait.told) return;
   const row=memRow(wait.spec);
   if(row&&row.state==='loaded') setWaitPhase('reading');
   else if(memCan(wait.spec)&&mem.known) setWaitPhase('loading',memSince(wait.spec));
@@ -3348,7 +3369,7 @@ function syncWait(){
 function waitForModel(d){
   if(!live.thinking) return;
   if(wait.spec!==d.model) wait.since=clock(); // another one was chosen, and its load begins now
-  else if(wait.waitsFor) noteHeld(d.model,wait.waitsFor,clock());
+  else if(wait.waitsFor&&!loadsInLine()) noteHeld(d.model,wait.waitsFor,clock());
   wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||(catalogRow(d.model)||{}).size||0; wait.chat={id:d.chat,title:d.title};
   // At the end of the line it says that it is this chat's turn, and nothing about its model.
   if(d.state==='ready'&&wait.phase!=='line') memHeard();
@@ -3379,7 +3400,25 @@ function statusLine(){
   }
   keepThinkingLast(); clearInterval(wait.timer); wait.timer=setInterval(paintWait,250);
 }
-function showStatus(phase){ statusLine(); wait.again=true; setWaitPhase(phase); scrollDown(); }
+function showStatus(phase,since){ statusLine(); wait.again=true; setWaitPhase(phase,since); scrollDown(); }
+// None of a tool call can be read while a model writes it, and a whole file takes it a minute or
+// more: there was one sentence with a dot behind it, or "Thinking 12s" that didn't count on, as if
+// it were stuck. Magnitude and the services say what is coming (`live.writing`). Ollama says
+// nothing until it is complete, so there a silence means that.
+const QUIET_MS=3000;
+function callsAreSilent(){ const spec=modelNamed(); return !!spec&&!isCloudModel(spec)&&!isBig(spec); }
+function quietSoon(){
+  clearTimeout(live.quiet); if(!live.writing&&!callsAreSilent()&&live.thinkBox) return;
+  // Not at every breath of a model that takes seconds for a word.
+  const from=clock(), mine=live, slow=Math.min(5000,from-(live.word||from)); live.word=from;
+  live.quiet=setTimeout(()=>{
+    if(mine!==live||!state.busy||!(live.writing||live.thinkBox||live.body&&!live.thinking)) return;
+    if(live.thinkBox){ live.paused=live.thinkBox; finishThinking(true); }
+    if(live.body) live.body.classList.remove('cursor');
+    // A service that would have said so has gone back to thinking.
+    showStatus(live.writing||callsAreSilent()?'writing':'thinking',from);
+  },live.writing?600:Math.max(QUIET_MS,slow*3));
+}
 function showThinking(again){
   statusLine(); scrollDown();
   const spec=modelNamed(), row=memRow(spec);
@@ -3444,7 +3483,8 @@ function handle(ev){
   // Every step of a turn starts with one. After a tool has run, a local model reads the result for
   // seconds or minutes, and the screen showed nothing at all.
   if(k==='context'&&state.busy&&live.row&&wait.phase!=='thinking') showThinking(true);
-  if(k!=='thinking'&&k!=='chat_titled') finishThinking();
+  if(k!=='thinking'&&k!=='chat_titled'){ finishThinking(); live.paused=null; }
+  if(k!=='writing'&&k!=='chat_titled'){ live.writing=null; clearTimeout(live.quiet); if(k!=='delta'&&k!=='thinking') live.word=0; }
   if(live.retrying&&!['info','warn','error','compact','chat_titled'].includes(k)) dropStep();
   if(k==='user'){
     if(d.id&&live.userRow) live.userRow._id=d.id;
@@ -3464,6 +3504,9 @@ function handle(ev){
     liveThinking(d);
   } else if(k==='plan'){
     addPlanBlock(d.steps||[],true);
+  } else if(k==='writing'){
+    // Shown when it takes longer than a blink: most calls are one line.
+    const first=!live.writing; live.writing=d; if(first&&wait.phase!=='writing') quietSoon();
   } else if(k==='tool_call'){
     // Text still open here was the call itself, written out by a model without tool support:
     // anything meant for the reader has arrived as `assistant` by now.
@@ -3831,7 +3874,7 @@ function hideCtx(restoreFocus=false){
   $('#ctxMenu').classList.add('hidden');
   opener?.setAttribute('aria-expanded','false');
   _ctxChatId=null; _projCtxId=null; _ctxOpener=null;
-  if(restoreFocus) opener?.focus();
+  if(restoreFocus&&opener?.isConnected) refocus(opener);
 }
 document.addEventListener('click',e=>{
   const m=$('#ctxMenu');
@@ -5149,10 +5192,16 @@ function memDetail(row){
   return ['Loaded'+(row.size?', using '+fmtSize(row.size):''),memSlow(row)||memStays(row)].filter(Boolean).join(' · ');
 }
 function memSlow(row){ return row.cpu_percent>0&&!mem.unified?(row.cpu_percent<100?'partly ':'')+'on the processor':''; }
+// A mixture of experts is made for a part of it on the processor, and is what we recommend for just that
+// ("Best for this computer", "Runs well"). Tuning then said in orange that it is slow.
+function memFine(row){ return !!row.mixture&&row.cpu_percent<100&&memSet(row)==null; }
+// How many layers the person put on the graphics card, if that is what the model was loaded with.
+function memSet(row){ return row.reload||isBig(row.name)?null:(state.settings.tuning||{}).num_gpu??null; }
 // Why it is slow. With all of it on the processor there may be no graphics card to blame at all.
 function memWhy(row){
-  const share=row.cpu_percent, set=isBig(row.name)?null:(state.settings.tuning||{}).num_gpu;
-  if(set!=null&&!row.reload) return (share<100?share+'% of it':'All of it')+' runs on the processor, because “Layers on the graphics card” is '+set+' in Settings > Tuning. That makes it slower.';
+  const share=row.cpu_percent, set=memSet(row);
+  if(set!=null) return (share<100?share+'% of it':'All of it')+' runs on the processor, because “Layers on the graphics card” is '+set+' in Settings > Tuning. That makes it slower.';
+  if(memFine(row)) return share+'% of it runs on the processor, which suits this kind of model: it uses only a small part of itself for each word.';
   return share<100?share+'% of it runs on the processor, because the graphics card is too small for all of it. That makes it slower.'
     :'It runs on the processor alone, which makes it slower.';
 }
@@ -5324,7 +5373,7 @@ function memFound(){
 // then for the header, so that it notices Ollama stopping or a model timing out by itself.
 function memEvery(){
   if(mem.failed) return document.hidden?20000:Math.min(5000,mem.failed*1000);
-  if(mem.stale||memPending()||mem.ollama==='starting'||(wait.phase&&wait.phase!=='thinking')) return 1000;
+  if(mem.stale||memPending()||mem.ollama==='starting'||(wait.phase&&!/^(?:thinking|writing)$/.test(wait.phase))) return 1000;
   if(document.hidden) return 120000;  // coming back asks at once, see lookAtModels
   // When a model's time is up it goes by itself, and it was "in memory and ready" for 20 s more.
   const goes=[...mem.rows.values()].filter(r=>r.state==='loaded'&&r.expires_in>0).map(r=>r.expires_in*1000+1500);
@@ -5666,7 +5715,7 @@ $('#mmSearch').addEventListener('keydown',e=>{
   }
 });
 $('#modelMenu').addEventListener('keydown',e=>{
-  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); mm.from.focus(); return; }
+  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); refocus(mm.from); return; }
   // A click on Unload leaves the keyboard on it: a word went nowhere, and the space after it pressed
   // the button again. It looks for a model, and the arrows go through the list.
   if(inUse(e.target,FIELDS)) return;
@@ -5700,7 +5749,7 @@ function closeHeaderMenu(restoreFocus=false){
   const menu=$('#headerMenu'), trigger=$('#headerMenuBtn'); if(!menu||!trigger) return;
   const wasOpen=!menu.classList.contains('hidden');
   menu.classList.add('hidden'); trigger.setAttribute('aria-expanded','false');
-  if(wasOpen&&restoreFocus) requestAnimationFrame(()=>trigger.focus());
+  if(wasOpen&&restoreFocus) requestAnimationFrame(()=>refocus(trigger));
 }
 function toggleHeaderMenu(){
   const menu=$('#headerMenu'), trigger=$('#headerMenuBtn');
@@ -5791,7 +5840,7 @@ function closeNotices(restoreFocus=false){
   const panel=$('#noticePanel'); if(panel.classList.contains('hidden')) return;
   const inside=panel.contains(document.activeElement);
   panel.classList.add('hidden'); $('#noticeBtn').setAttribute('aria-expanded','false');
-  if(inside&&restoreFocus) $('#noticeBtn').focus();
+  if(inside&&restoreFocus) refocus($('#noticeBtn'));
 }
 $('#noticeBtn').addEventListener('click',()=>{ $('#noticePanel').classList.contains('hidden')?openNotices():closeNotices(true); });
 $('#noticeList').addEventListener('click',e=>{
@@ -6098,7 +6147,8 @@ async function send(text,presentation={}){
     clearThinking(); finishTurn(done);
     return;
   }
-  const shown=shownChat();
+  const shown=shownChat(), said=$('#appToast');
+  if(said&&said._about&&said._about!=='download') said.onclick(); // that a model couldn't be loaded: the chat says it from here on
   if(log.querySelector('.j-empty')) clearLog();
   const optimistic=addUser(text,presentation);
   // The first message gives a chat its id. What is typed from here on is filed under it: under
@@ -6294,7 +6344,8 @@ function withMentions(text,attachments){
 // window once more instead of sending.
 $('#attachBtn').onclick=()=>{ input.focus({preventScroll:true}); $('#fileInput').click(); };
 $('#fileInput').addEventListener('change',e=>{
-  if(_fileQuestion&&e.target.files.length&&!input.value.trim()) startWith('Summarize this file');
+  // Selected, so that a question of one's own takes its place, and Enter sends it as it is.
+  if(_fileQuestion&&e.target.files.length&&!input.value.trim()){ startWith('Summarize this file'); input.select(); }
   _fileQuestion=false; addFiles(e.target.files); e.target.value='';
 });
 input.addEventListener('paste',e=>{
@@ -6660,10 +6711,10 @@ function scrollsChat(e){
   const own=inUse(e.target,FIELDS)&&e.target!==input, long=e.target===input&&input.scrollHeight>input.clientHeight+2;
   if(own||long||e.altKey||e.shiftKey) return false;
   const page=log.clientHeight*.9;
-  if(!e.ctrlKey&&!e.metaKey&&(e.key==='PageUp'||e.key==='PageDown')){ log.scrollBy({top:e.key==='PageUp'?-page:page}); return true; }
+  if(!e.ctrlKey&&!e.metaKey&&(e.key==='PageUp'||e.key==='PageDown')){ if(e.key==='PageUp') goUp(log.scrollTop-page); else log.scrollBy({top:page}); return true; }
   // A small Mac has no Home and End, and goes there with Cmd and an arrow.
   const cmd=IS_MAC&&e.metaKey, top=e.key==='Home'||cmd&&e.key==='ArrowUp', end=e.key==='End'||cmd&&e.key==='ArrowDown';
-  if((e.ctrlKey||e.metaKey)&&!input.value&&(top||end)){ if(end) scrollDown(true); else log.scrollTo({top:0}); return true; }
+  if((e.ctrlKey||e.metaKey)&&!input.value&&(top||end)){ if(end) scrollDown(true); else goUp(0); return true; }
   return false;
 }
 // When Esc last found something open. A window takes a moment to fade away, and many press Esc twice:
@@ -7573,6 +7624,7 @@ $('#stDeleteAll').onclick=()=>{
 // settings read, because it talks to Ollama.
 let _tuneStatus=null, _tuneAsk=0, _tnMoving=false;
 const TN_CTX=[4096,8192,16384,24576,32768,49152,65536,98304,131072,196608,262144,524288,1048576];
+const TN_THINK=$('#tnThinkHint').textContent;
 const tnK=n=>n%1024===0||n>=10240?Math.round(n/1024)+'K':n.toLocaleString(UI_LANG);
 // The slider stops at what the model supports; the box beside it takes any number.
 function tnStops(){
@@ -7637,6 +7689,8 @@ function tnFill(){
   $('#tnCompactVal').textContent=t.compact_at+'%';
   $('#tn-num_ctx').placeholder='Auto ('+tnK(tnAuto())+')';
   tnPaintCtx();
+  $('#tnThinkHint').textContent=limits.thinks==='never'?'For models that can reason. The one you have chosen answers right away, on or off.'
+    :limits.thinks==='always'?'For models that can reason. The one you have chosen always thinks first, on or off.':TN_THINK;
   $('#tnLayersHint').textContent='0 runs the model on the processor only. Automatic fits as many as it can.'+(limits.layers?' This model has '+limits.layers+'.':'');
   tnPaintStatus();
 }
@@ -7664,7 +7718,7 @@ function tnPaintStatus(){
   const other=isBig(spec)||st.kind==='cloud';
   document.querySelectorAll('#stPane-tuning [data-runs]').forEach(el=>{ el.hidden=(el.dataset.runs==='other')!==other; });
   if(now.textContent!==text) now.textContent=text;
-  now.classList.toggle('pending',slow);
+  now.classList.toggle('pending',slow&&!memFine(row));
 }
 function tnFieldOk(el){ stFieldError(el,''); if(el.dataset.tune==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint'); }
 function tnForget(){ document.querySelectorAll('#stPane-tuning [aria-invalid]').forEach(tnFieldOk); }
@@ -8807,26 +8861,27 @@ function mbShowFiles(repo){
 // one solid button in view, and the rest is folded under it. It was a wall of 23 names like Q5_K_S,
 // and the first one in sight was the worst. *rows* go from small to large.
 function mbRenderChoices(box,rows,o){
-  const can=rows.filter(r=>!r.cant), wanted=can.find(r=>r.wanted), mine=can.find(r=>r.mine);
-  // Nobody needs a second copy of a model that runs as well as this one would.
-  const best=can.find(r=>r.best&&r.fit!=='no'&&(!mine||mine.fit!=='good'&&r.fit==='good'));
-  const top=[wanted,mine,best].filter((r,i,all)=>r&&all.indexOf(r)===i), rest=rows.filter(r=>!top.includes(r));
+  const can=rows.filter(r=>!r.cant), wanted=can.find(r=>r.wanted), mine=can.filter(r=>r.mine);
+  // Nobody needs a second copy of a model that runs as well as this one would. Another size of the
+  // library's is another model.
+  const best=can.find(r=>r.best&&r.fit!=='no'&&(o.family||!mine.length||mine[0].fit!=='good'&&r.fit==='good'));
+  const top=[wanted,...mine,best].filter((r,i,all)=>r&&all.indexOf(r)===i), rest=rows.filter(r=>!top.includes(r));
   const size=r=>r.size?(r.about?'about ':'')+fmtSize(r.size):'';
   const row=(r,lead)=>'<div class="mb-quant'+(lead?' lead':'')+'" data-row="'+esc(r.model)+'"><div class="mb-quant-text">'+
       (lead?'<span class="mb-eyebrow">'+(r===wanted?'The one you asked for':r.from?'You have it from '+esc(r.from):r.mine?'On this computer':r.fit==='slow'?'The smallest that keeps its quality':'Recommended for this computer')+'</span>':'')+
       '<span class="mb-quant-name"><code>'+esc(r.name)+'</code></span></div>'+
       '<span class="mb-quant-fit">'+mbFit(r.fit,r.note)+'</span><span class="mb-quant-size">'+esc(size(r))+'</span>'+
       '<span class="mb-quant-action">'+(r.cant?'<span class="mb-state-pill" title="These files don’t add up to one model.">Incomplete</span>'
-        :mbActionButton(r.model,{primary:lead&&r===top[0]&&(r===wanted||r.fit!=='slow'),fit:r.fit,blocked:!!o.warn}))+'</span></div>';
+        :mbActionButton(r.model,{primary:lead&&r===top[0]&&(r===wanted||r.fit!=='slow'),fit:r.fit,blocked:!!o.warn,size:size(r),note:r.note}))+'</span></div>';
   const open=rest.length&&(!top.length||rest.length<=5||mb.more.has('sizes'));
   let html=o.warn?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+esc(o.warn)+'</span></div>':'';
   if(!can.length) html+=mbEmpty('Nothing to download',o.none);
-  else if(!top.length&&can.every(r=>r.fit==='no')) html+='<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>All of these are too big for this computer. They would be very slow, or not start at all.</span></div>';
+  else if(!top.length&&can.every(r=>r.fit==='no')) html+='<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+(can.length>1?'All of these are too big for this computer. They':'This model is too big for this computer. It')+' would be very slow, or not start at all.</span></div>';
   // Why the best there is isn't good was only in a tooltip.
   const slow=top.length&&top[0].fit==='slow'&&top[0].note;
   if(top.length) html+='<div class="mb-quants">'+top.map(r=>row(r,true)).join('')+'</div>'+(slow?'<p class="mb-footnote">'+esc(slow)+'.</p>':'');
   if(rest.length&&can.length) html+=(top.length?'<button class="mb-fold" type="button" data-fold aria-expanded="'+!!open+'"><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg>'+(rest.length===1?'One other size':rest.length+' other sizes')+'</button>':'')+
-    '<div class="mb-others'+(open?'':' hidden')+'"><div class="mb-quants">'+rest.map(r=>row(r,false)).join('')+'</div>'+(o.sizes?'<p class="mb-footnote">'+esc(o.sizes)+'</p>':'')+'</div>';
+    '<div class="mb-others'+(open?'':' hidden')+'"><div class="mb-quants">'+rest.map(r=>row(r,false)).join('')+'</div>'+(o.sizes&&rows.length>1?'<p class="mb-footnote">'+esc(o.sizes)+'</p>':'')+'</div>';
   mbDraw(box,html);
   mbBindActions(box);
   const fold=box.querySelector('[data-fold]');
@@ -8946,7 +9001,7 @@ function mbActionButton(model,opts={}){
     return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(name)+'"><i style="width:'+pct+'%"></i><b>'+mbShort(pull)+'</b></span>';
   }
   if(mbInstalledSet().has(mbKey(model))||pull&&pull.usable) return mbUseButton(model);
-  return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(name)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+' aria-label="Download '+esc(name)+'"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
+  return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(name)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+(opts.size?' data-size="'+esc(opts.size)+'"':'')+(opts.note?' data-note="'+esc(opts.note)+'"':'')+' aria-label="Download '+esc(name)+'"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
 }
 // For a model that is on this computer: Use, or why there is nothing to press.
 function mbUseButton(model,primary=false){
@@ -8969,9 +9024,9 @@ function mbBusy(button,text){
 function mbBindActions(root){
   root.querySelectorAll('[data-pull]').forEach(b=>b.onclick=()=>{
     const model=b.dataset.pull, name=b.dataset.label||modelTitle(model), sure=(why,anyway)=>
-      showConfirm(why,()=>mbStartPull(model,name,anyway),{title:'Download '+name+' anyway?',ok:'Download anyway',danger:false});
+      showConfirm((b.dataset.size?'The download is '+b.dataset.size+'. ':'')+why,()=>mbStartPull(model,name,anyway),{title:'Download '+name+' anyway?',ok:'Download anyway',danger:false});
     if(b.dataset.blocked!==undefined) sure('Your Ollama can’t run this kind of model, so it won’t start until Ollama adds support for it.',true);
-    else if(b.dataset.fit==='no') sure('It needs more memory than this computer has, so it may not load, or will run very slowly.');
+    else if(b.dataset.fit==='no') sure((b.dataset.note||'It needs more memory than this computer has').replace(/^Needs/,'It needs')+', so it may not load, or will run very slowly.');
     else mbStartPull(model,name);
   });
   root.querySelectorAll('[data-use]').forEach(b=>b.onclick=()=>mbUse(b.dataset.use,b));
@@ -9064,7 +9119,7 @@ function mbCleanName(text){
 function mbRenderLibraryList(){
   const list=$('#mbList'), typed=(mb.query.library||'').trim(), name=mbCleanName(typed), here=[...mbInstalledSet()];
   // The list is a selection. "mistral small" was answered with two others, as if there were none.
-  const close=mb.results.some(m=>m.only_close), asked=mbRead(typed);
+  const close=mb.results.some(m=>m.only_close), slip=mb.results.some(m=>m.slip), asked=mbRead(typed);
   // A tag or an owner in it means one exact model. A single word is a search, unless it finds nothing.
   const exact=/^[A-Za-z0-9][\w.\-/:]{0,199}$/.test(name)&&(/[:/]/.test(name)||!mb.results.length||close)&&!mbNoSuch(name);
   const whole=exact?'':' If you know its exact name at Ollama, type that.';
@@ -9081,7 +9136,7 @@ function mbRenderLibraryList(){
       side:FIT[judged]?'<span class="mb-fit mb-fit-'+judged+'" title="'+esc((m.fit_notes||{})[m.asked]||FIT[judged][1])+'"><i aria-hidden="true"></i>'+esc(m.asked.toUpperCase())+' '+(judged==='no'?'is too big':FIT[judged][0].toLowerCase())+'</span>'
         :best?'<span class="mb-fit mb-fit-good" title="The largest size that runs well on this computer"><i aria-hidden="true"></i>'+(sizes.length>1?esc(best.toUpperCase())+' runs well':'Runs well')+'</span>':mbFit(fits.includes('slow')?'slow':fits.length&&fits.every(f=>f==='no')?'no':'')});
   }).join('');
-  const others=close?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-info"/></svg><span>“'+esc(asked.hub||asked.name||asked.words)+'” isn’t in this list of Ollama’s best known models. These come closest.'+whole+'</span><button class="mb-btn" type="button" data-hub>Search Hugging Face</button></div>':'';
+  const others=close||slip?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-info"/></svg><span>“'+esc(asked.hub||asked.name||asked.words)+'” isn’t in this list of Ollama’s best known models. These come closest.'+whole+'</span><button class="mb-btn" type="button" data-hub>Search Hugging Face</button></div>':'';
   mbDraw(list,direct+others+(rows||mbEmpty('Not in this list','The list has Ollama’s best known models. Hugging Face has many more.'+whole,
     typed?'<button class="mb-btn" type="button" data-hub>Search Hugging Face instead</button>':'')));
   mbBindActions(list);
@@ -9106,13 +9161,13 @@ function mbRenderFamily(){
   const m=mb.results.find(r=>r.name===mb.selected), box=$('#mbQuants'); if(!m||!box) return;
   const sizes=m.sizes.length?m.sizes:[''];
   mbRenderChoices(box,sizes.flatMap(s=>{
-    const model=s?m.name+':'+s:m.name, mine=mbInstalledSet().has(mbKey(model))?null:mbMine((m.identities||{})[s]);
+    const model=s?m.name+':'+s:m.name, here=mbInstalledSet().has(mbKey(model)), mine=here?null:mbMine((m.identities||{})[s]);
     const row={name:s?s.toUpperCase():'Standard',best:!!s&&s===m.best,wanted:!!s&&s===mb.want}, better=(m.better||{})[s];
-    if(mine) return {...row,model:mine.name,size:mine.size,fit:mine.fit,from:mbFrom(mine)};
-    const its={...row,model,size:(m.about||{})[s],about:true,fit:(m.fits||{})[s],note:(m.fit_notes||{})[s]};
+    if(mine) return {...row,model:mine.name,size:mine.size,fit:mine.fit,mine:true,from:mbFrom(mine)};
+    const its={...row,model,mine:here,size:(m.about||{})[s],about:true,fit:(m.fits||{})[s],note:(m.fit_notes||{})[s]};
     return better?[{...better,name:row.name+' from '+mbFrom({name:better.model}),note:better.fit_note,best:!m.best,wanted:row.wanted},{...its,wanted:false}]:its;
   }),
-    {sizes:'Bigger models answer better, but more slowly.'});
+    {family:true,sizes:'Bigger models answer better, but more slowly.'});
 }
 
 // -- Installed --
@@ -9290,7 +9345,7 @@ function mbDelete(model){
       const r=await api('/api/models/delete',{model,then});
       mb.deleting.delete(key);
       if(r.settings) adoptSettings(r.settings,since);
-      mbTakeInstalled(r); redraw();
+      mbTakeInstalled(r); redraw(); memPoll(); // or it is counted among the loaded ones for seconds
       const first=forNew&&r.settings&&r.settings.default_model;
       if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label+'.'+(first?' New chats begin with '+modelTitle(first)+' now.':''));
     }catch(e){ mb.deleting.delete(key); redraw(); mbToast(e.message||'Couldn’t delete the model. Try again.',true); }
@@ -9379,25 +9434,28 @@ function mbAfterCancel(p){
   if(!mbIsOpen()) toast(modelTitle(p.model)+': '+p.status);
   mbRefreshInstalled();
 }
-// The row in the window tells how a download ended. A message is for when nobody is looking at it.
+// The row in the window tells how a download ended, and so does the one on the first screen. A message is
+// for when nobody is looking at either.
 async function mbEnded(p){
-  const name=modelTitle(p.model), look={label:'Show why',run:()=>openModels()};
+  const name=modelTitle(p.model), look={label:'Show why',run:()=>openModels()}, told=mbIsOpen()||!!$('#firstModel')&&!_visibleDialog();
   const waited=!state.settings.model&&_queue.length; // what was written goes out now, which says it all
   if(p.state==='cancelled'&&!mbNotGone(p)) mbToast('Stopped downloading '+name+'.');
   if(mbNotGone(p)) mbAfterCancel(p);
-  if(p.state==='error'&&!mbIsOpen()){ toast('Couldn’t download '+name+'.',true,look); $('#appToast')._about='download'; }
+  if(p.state==='error'&&!told){ toast('Couldn’t download '+name+'.',true,look); $('#appToast')._about='download'; }
+  else if(p.state==='error'&&!mbIsOpen()) $('#responseStatus').textContent='Couldn’t download '+name+'.'; // for whoever hears the screen
   if(p.state!=='done') return;
   // It isn't in the list of installed models yet, and its button would say Download again.
   mb.settling.add(mbKey(p.model));
   if(isBig(p.model)&&!mem.big) await memPoll();  // the first one brings the program that runs it
   await mbRefreshInstalled(); await mbRefreshSettings();
   mb.settling.delete(mbKey(p.model)); mbRenderDownloads(); mbRerender();
-  if(p.warning){ if(!mbIsOpen()) toast(name+' is downloaded, but can’t run here.',true,look); return; }
-  if(!state.settings.model) await takeModel(mbOwnName(p.model)); // nobody else to answer
+  if(p.warning){ if(!told) toast(name+' is downloaded, but can’t run here.',true,look); return; }
+  const chats=(mbInstalledRow(p.model)||{}).can_chat!==false;
+  if(!state.settings.model&&chats) await takeModel(mbOwnName(p.model)); // nobody else to answer
   // Chosen while it was tried out: "is ready" stood beside "Loading 14s" in the header.
   const inUse=/^(?:loading|loaded)$/.test(modelState(state.settings.model).kind);
   if(mbKey(state.settings.model)===mbKey(p.model)){ if((!waited||mbIsOpen())&&!inUse) mbToast(name+' is downloaded.'); }
-  else if(!mbIsOpen()) toast(name+' is downloaded.',false,{label:'Use',run:()=>takeModel(mbOwnName(p.model))});
+  else if(!mbIsOpen()) toast(name+' is downloaded.',false,chats?{label:'Use',run:()=>switchModel(mbOwnName(p.model))}:null);
 }
 function mbPercent(p){ return p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0; }
 function mbLeft(seconds){

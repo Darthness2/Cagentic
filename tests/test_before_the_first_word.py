@@ -1480,6 +1480,25 @@ def _elsewhere(gw: Gateway, message: str, model: str = "") -> Turn:
     return Turn(gw, message)
 
 
+def test_two_names_of_one_model_stand_in_one_line(gw, ollama) -> None:
+    # "gemma4" and "gemma4:12b" are one file, and one model in memory. The second chat said
+    # "Reading your message" for as long as the first one's answer took.
+    ollama.models["also-big"], ollama.copy_of["also-big"] = ollama.models["big"], "big"
+    assert Turn(gw, "Is a heat pump loud?").ends_within(5)
+    ollama.one_at_a_time = True
+    ollama.can_answer.clear()
+    first, asked_in = Turn(gw, "And in winter?"), gw.session["id"]
+    _until(lambda: ollama.line)
+    second = _elsewhere(gw, "What is a comet made of?", model="also-big")
+    _until(second.told)
+
+    ollama.can_answer.set()
+
+    assert first.ends_within(5) and second.ends_within(5)
+    assert second.told()[0] == ("queued", asked_in)
+    assert ollama.loads == ["big"]
+
+
 def test_a_second_chat_says_whose_reply_comes_first(gw, ollama, monkeypatch) -> None:
     # Ollama answers one request after the other. The second chat said "Reading your message" for
     # as long as the first reply took. Its name counted as too slow, and no chat got one any more.
@@ -1727,7 +1746,7 @@ def test_nothing_is_asked_of_a_model_that_it_cannot_do(gw, ollama) -> None:
     assert not turn.text("warn") and not turn.text("error")
     [request] = ollama.chats()
     assert "tools" not in request and "think" not in request
-    assert "TEXT TOOL PROTOCOL" in request["messages"][0]["content"]
+    assert "HOW YOU USE A TOOL" in request["messages"][0]["content"]
 
 
 def test_tools_are_there_again_for_the_next_model(gw, ollama) -> None:
@@ -1977,6 +1996,29 @@ def test_deleting_one_of_two_names_leaves_the_model_in_memory(twins, ollama, gon
     assert status == 200 and ollama.loaded and _states(twins) == {stays: "loaded"}
     twins.unload_model("", everything=True)
     _until(lambda: not ollama.loaded and _states(twins) == {})
+
+
+@pytest.mark.parametrize("gone, stays", [("big", "twin"), ("twin", "big")])
+def test_what_loses_a_name_or_gets_one_is_still_ours(twins, ollama, gone, stays) -> None:
+    # It is noted under the first of its names. When that one was deleted, or `ollama cp` made one
+    # that comes before it, the model counted as another program's, and quitting left it in memory.
+    host = ollama.url
+    assert Turn(twins).ends_within(5)
+    twins.set_model(stays)
+    assert twins.delete_local_model(gone)[1] == 200
+    twins.memory_status()
+    assert ollama_client.is_ours(host, stays)
+    assert ollama_client.models_asked_for() == [(host, stays)]
+    assert Turn(twins).ends_within(5)
+
+    ollama.models["a-copy"], ollama.copy_of["a-copy"] = ollama.models[stays], "big"
+    twins.installed_models()
+    twins.memory_status()
+    assert ollama_client.is_ours(host, stays) and ollama_client.is_ours(host, "a-copy")
+    assert len(ollama_client.models_asked_for()) == 1
+    for where, name in ollama_client.models_asked_for():
+        OllamaClient(where).let_go(name, 4)  # as `cli` does at the end
+    assert not ollama.loaded
 
 
 def test_the_list_knows_the_other_names_and_goes_on_with_one(twins) -> None:

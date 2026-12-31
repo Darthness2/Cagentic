@@ -147,6 +147,21 @@ def test_a_secret_is_recognised_however_it_is_said() -> None:
     assert kept == []
 
 
+def test_nothing_is_not_a_memory(tmp_path) -> None:
+    """Llama 3.2 answered "hi" by saving "Nothing yet": the words that stood in its instructions
+    where the memories will be."""
+    prompt = fetch_system_prompt_parts(_state(tmp_path, user_name="Mete"))
+    assert "You have no memories of Mete so far." in prompt and "Nothing yet" not in prompt
+    for text in ("Nothing yet", "None.", "N/A", "No new facts known so far"):
+        with pytest.raises(memory.MemoryRefused, match="nothing to remember"):
+            memory.remember(text)
+        said = dispatch("memory", {"op": "remember", "text": text}, _ctx(_state(tmp_path)))
+        assert "nothing was saved" in said and not said.startswith("ERROR")
+    for text in ("Vegetarian", "Has no pets", "Knows no Rust", "\u5bff\u53f8\u304c\u597d\u304d"):
+        memory.remember(text)
+    assert len(memory.list_memories()) == 4
+
+
 def test_an_ordinary_fact_is_not_taken_for_a_secret() -> None:
     """ "Never saved to memory" was the answer to a long project name and a phone number."""
     fine = """

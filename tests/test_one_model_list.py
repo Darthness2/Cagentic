@@ -910,6 +910,23 @@ def test_a_model_magnitude_refuses_goes_to_ollama_if_it_can_run_there(gateway, e
     assert len(started) == 1
 
 
+def test_a_refused_model_goes_to_ollama_also_when_its_name_hides_its_kind(
+    gateway, engine, monkeypatch
+):
+    """Magnitude only gets mixtures of experts. Judged as an ordinary model, one whose name doesn't
+    say so was too big for Ollama: the download ended with Magnitude's no."""
+    repo, path = "ggml-org/gpt-oss-120b-GGUF", "gpt-oss-120b-Q3_K_M.gguf"
+    quant = {"quant": "Q3_K_M", "size": 36 * GB, "files": [path], "downloadable": True}
+    listing = {"repo": repo, "quants": [{**quant, "model": f"hf.co/{repo}:Q3_K_M"}]}
+    monkeypatch.setattr(model_hub, "hf_files", lambda _repo: listing)
+    started = []
+    monkeypatch.setattr(gateway.pulls, "start", lambda model, label: started.append(model))
+    engine.refuse = magnitude.MagnitudeRefused("It can't be read.")
+    gateway.start_pull(f"magnitude:hf:{repo}/{path}", "GPT-OSS")
+    until(lambda: started or not gateway.list_pulls() or gateway.list_pulls()[0]["error"])
+    assert started == [f"hf.co/{repo}:Q3_K_M"]
+
+
 def test_load_and_unload_are_the_same_buttons(gateway, engine, monkeypatch):
     engine.shown = [row()]
     status, code = gateway.load_model(BIG)

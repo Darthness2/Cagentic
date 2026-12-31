@@ -159,6 +159,10 @@ as `thinking` beside `content`). `reasoning.py` is the only place that reads `<t
 models that write them into their answer and for old chats; nothing else may cut them out again.
 Thoughts that go round (`reasoning.in_circles`: one passage, letter by letter, again and again) end
 the request, and the rest of that turn goes without. An answer is never judged that way.
+A tool call on its way is a third channel: clients hand on its pieces (`("call", (number, name,
+text))`) and the engine says `writing` (which tool, what about, how many lines). Ollama hands on
+nothing before a call is complete (`OllamaClient.silent_calls`), for a whole file that is a minute,
+so with its models the page goes by the silence (`quietSoon` in `app.js`).
 A reply that was stopped, failed or cut off keeps what was written and says so in `ending`
 (`{how, text, code?}`, the codes are `ollama_client.ERROR_CODES`) on its last message, so it looks
 the same live and when the chat is opened again (`QueryEngine.settle`). A stored chat holds which
@@ -242,7 +246,8 @@ system depends on:
 - Images (`browser_screenshot`) travel via `ctx.pending_images`.
 - Which groups are on is `tools.active_groups()`, never `state.tool_groups` read directly (None
   there means the defaults). Their names on the page and in what the model is told are
-  `tool_labels.GROUP_LABELS`.
+  `tool_labels.GROUP_LABELS`. `engine.idle_tools()` names the ones with nothing to work on here (Git
+  outside a repository, MCP without a server), which the model isn't told of until there is.
 
 The tools stand on leaves that hold what went wrong before: `text_files.py` (a file keeps its
 encoding, byte order mark and line ends), `documents.py` (Office and PDF, with `aes.py` for a PDF
@@ -266,12 +271,17 @@ has the same duty: a view must never hold a call without its result.
 `chat_stream`, `chat_stream_assembled`, `list_models`. Switching provider means
 rebuilding the client, in *both* directions — cloud→local included.
 
-Models without native tool calls raise `ToolsUnsupportedError`; the engine falls
-back to a **text tool protocol** (`<tool>{…}</tool>` or fenced JSON) and
-persists the fact per-model in config. `written_calls.py` also knows how each
-family of models writes a call by itself (`<function=…>`, `[TOOL_CALLS]`, …):
-Ollama often passes those on as text for a file from Hugging Face. A new way goes
-there, into `CALL_RX` and `BLOCKS` (what stays off the screen) together.
+`providers.takes_tools` says whether a model takes tools: Ollama lists what a model can do,
+and drops them without a word where its chat template doesn't hand them on
+(`ollama_client._shows_tools`). One that nobody can tell about raises `ToolsUnsupportedError`,
+and the engine notes that per model in the config. Without them it is a **text tool protocol**.
+`calls_in_words.py` tells such a model every tool with an example, as the last thing in its
+instructions, and reads what it makes of that: `<tool>{…}</tool>`, code blocks, Python calls, JSON
+that is nearly right. A call ends the reply, because what a model writes behind one is made up. It
+also finds the calls that a model with native ones writes as text now and then. How each family of
+models was trained to write one (`<function=…>`, `[TOOL_CALLS]`, …), which Ollama often passes on
+as text for a file from Hugging Face, is `written_calls.py`: a new way goes there, into `CALL_RX`
+and `BLOCKS` (what stays off the screen) together.
 
 ### Context, tokens, effort
 
@@ -420,8 +430,11 @@ after) and caches the answer per Ollama version. Anything but a clear no must le
 `model_memory.py` is the other half: loading a model into memory and freeing it
 (`/api/models/load`, `/unload`, `/loaded`). What is loaded is always Ollama's `/api/ps`
 answer; only the in-between states are kept there. A load must send the same `load`
-dials as a chat, or the next message reloads the model. Two loads that somebody waits for go in the
-order of `model_memory.turns`, never by the clock. `ollama_client._Use` tells from the time Ollama
+dials as a chat, or the next message reloads the model, so one that is changed during a reply waits
+for its end (`Gateway._late_dials`). Two loads that somebody waits for go in the
+order of `model_memory.turns`, never by the clock, and a chat whose model has no room beside the one
+that is answering waits for that reply (`Gateway._ahead_of`). Every row and event says what it waits
+for in `waits_for`, and the page has one sentence for each (`waitHint`). `ollama_client._Use` tells from the time Ollama
 will free a model whether another program has used it since; quitting leaves such a model alone.
 
 Which model answers has one rule per question. `Gateway._why_not(spec)`: can this one be chosen, and
@@ -429,6 +442,11 @@ if not, why, as a sentence. `Gateway.default_model`: what new chats begin with, 
 pick in the app, a terminal or Settings, and all that `config["model"]` ever holds; the open chat's
 model is another thing. `Gateway._model_after`: who comes next when that one is deleted, never a cloud
 model. On the page `modelNamed()` is what the header names and `choiceTaken()` what a message waits for.
+A choice belongs to a chat: routes take its id as `chat`, `chat.spec` is what was chosen and
+`chat.engine` keeps the old model until its reply has ended (`_use_chosen_model`). What a person reads
+is `model_names.title()`, of which the page's `modelTitle` is a copy, rule for rule (a test compares
+them). Ollama can have one file under several names and has it in memory once: compare with
+`Gateway._ids(spec)`, and `_model_id` is only for the name itself.
 What is known about a cloud key is `providers.check_cloud`'s to say; what Cagentic asks a cloud model
 by itself goes through `providers.ask_briefly`, and `QueryEngine.count_cost` puts it on the bill. The terminal has the same list and
 names through `model_choice.py`, and downloads and loads through `terminal_models.Engines`.
@@ -469,6 +487,8 @@ because the HTTP API has no public route for them. Rules that matter:
   with near-daily releases. Retest chat, a tool call and `simplify()` before raising it.
 - We stop only the `magnitude serve` this process started. Listing models never starts it;
   picking, loading, messaging or deleting one of its models does, and so does a download.
+- With nothing loaded, the one we started ends after some minutes (`Engine._rest`): it kept 900 MB.
+  Its list shows a load only once it has taken the order, so ours are counted (`Engine.at_work`).
 - A load frees the other engine first and waits until it has left the memory
   (`Gateway._make_room`), since each sizes itself against free memory. Choosing alone frees nothing.
 - A stopped download is deleted, where Magnitude would keep it and resume. Ours are noted in
@@ -589,7 +609,8 @@ before when only one of them did.
   also has to tolerate an un-unlinkable SQLite file on Windows. A test whose model is a stand-in
   uses the fixture `model_is_there`.
 - No network in tests: providers, the gateway and MCP are exercised against
-  fakes. A test that needs Ollama running is a broken test.
+  fakes. A test that needs Ollama running is a broken test. `tests/conftest.py` answers a request to
+  any other computer with "no connection" and fails the test that made it.
 - `tests/e2e/` drives the web UI in a real browser (Playwright) against a
   scripted fake model. It skips when Playwright isn't installed; CI's `e2e` job
   installs it. Set `CAGENTIC_E2E_CHROMIUM` to reuse a local Chromium binary.

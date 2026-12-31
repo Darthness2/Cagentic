@@ -409,6 +409,8 @@ def t_read_file(args: dict, ctx: ToolContext) -> str:
     try:
         start = max(1, _as_line(args.get("start_line"), "start_line") or 1)
         end = _as_line(args.get("end_line"), "end_line")
+        if end == -1:  # the last line, as in many other tools
+            end = None
         if end is not None and end < start:
             return f"ERROR: end_line ({end}) is before start_line ({start})"
         p = _find_file(path, ctx.root)
@@ -2764,7 +2766,7 @@ def t_email_connection_delete(args: dict, ctx: ToolContext) -> str:
     named = {c["id"]: c["name"] for c in _inbox.list_email_connections()}
     if not _inbox.delete_email_connection(connection_id, remove_items=remove):
         return f"ERROR: there is no mailbox '{connection_id}'"
-    what = "Its mails are gone from the inbox here" if remove else "Its mails stay in the inbox"
+    what = "Its emails are gone from the inbox here" if remove else "Its emails stay in the inbox"
     return (
         f"OK: disconnected {named.get(connection_id, connection_id)}\n"
         f"{what}. The mailbox itself is as it was."
@@ -4679,8 +4681,11 @@ def t_memory(args: dict, ctx: ToolContext) -> str:
         # Copies from before, because remember() and update() change the record itself.
         old = {m.id: m for m in _mem.list_memories(everything=True)}
         if op == "remember":
+            text = str(args.get("text") or "")
+            if text.strip() and _mem.says_nothing(text):
+                return "(there is nothing to remember in that, so nothing was saved)"
             m, action = _mem.remember(
-                str(args.get("text") or ""),
+                text,
                 str(args.get("kind") or "about"),
                 workspace=_memory_scope(args, ctx),
                 source="told",
@@ -5654,7 +5659,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "email_connection_list",
-            "description": "The mailboxes that are connected: their ids, how many mails are unread, and whether they can be read.",
+            "description": "The mailboxes that are connected: their ids, how many emails are unread, and whether they can be read.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -5674,14 +5679,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "email_connection_delete",
-            "description": "Disconnect a mailbox. Its mails leave the inbox here; the mailbox itself isn't touched.",
+            "description": "Disconnect a mailbox. Its emails leave the inbox here; the mailbox itself isn't touched.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "description": "Its id or its name."},
                     "remove_items": {
                         "type": "boolean",
-                        "description": "false keeps its mails in the inbox here.",
+                        "description": "false keeps its emails in the inbox here.",
                     },
                 },
                 "required": ["id"],
@@ -7206,12 +7211,19 @@ def _can_be(value: Any, spec: dict) -> bool:
     return spec.get("type") != "object" or isinstance(_as_type(value, spec), dict)
 
 
+_NUMBERS = ("integer", "number")
+# "Up to the end", which is what leaving the number out means. Llama 3 reads a file to line "inf".
+_NO_LIMIT = frozenset(
+    "inf infinity nan undefined n/a all end eof last max auto default any".split()
+)
+
+
 def _as_type(value: Any, spec: dict) -> Any:
     """`value` as the type the schema asks for, or as it is when that isn't clear."""
     kind, items = spec.get("type"), spec.get("items") or {}
     if isinstance(value, str) and kind not in (None, "string"):
         word = value.strip().lower()
-        if word in ("", "null", "none"):
+        if word in ("", "null", "none") or kind in _NUMBERS and word.lstrip("+-") in _NO_LIMIT:
             return None
         if kind == "boolean":
             return {

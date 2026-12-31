@@ -28,6 +28,13 @@ on:
         type: boolean
         default: false
 
+# A new push to a pull request ends the checks of the push before it. They all ran to their end, and the
+# few Mac machines there are tested commits that nobody was waiting for. Main, tags and runs started by
+# hand have a group of their own each, so nothing ever ends those.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # Every check a release can fail for that doesn't need a build, so a bad Publish run stops in
   # seconds instead of after twenty minutes of Windows and Mac builds. On a PR or a test build it

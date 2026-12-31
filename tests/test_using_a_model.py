@@ -393,7 +393,7 @@ const LOAD_TIMES_KEY='k', localStorage={getItem:()=>SAVED,setItem(){}};
 const getThread=()=>({querySelectorAll:()=>({length:1})});
 """
 _WAITING = (*_NAMING, "loadTimes", "usualLoadTime", "loadWaits", "loadStep", "waitLabel")
-_WAITING += ("isBig", "firstLoad", "waitHint")
+_WAITING += ("isBig", "firstLoad", "waitHint", "loadsInLine")
 
 
 @needs_node
@@ -481,7 +481,7 @@ def test_the_usual_time_is_that_of_loads_that_ended() -> None:
     const memKey=mbKey, mm={catalog:{groups:[{models:[{spec:'gemma3:12b',size:8e9}]}]}};
     """
     names = ("loadTimes", "noteLoadTime", "setWaitPhase", "waitForModel", "noteHeld", "loadWaits")
-    names += ("catalogRow",)
+    names += ("catalogRow", "loadsInLine")
 
     def learned(*steps: str) -> dict:
         said = f"({', '.join(steps)}, [loadTimes(), Math.round((Date.now()-wait.since)/1000)])"
@@ -525,6 +525,7 @@ def test_the_clock_of_a_load_begins_with_the_loading() -> None:
         "loadWaits",
         "noteHeld",
         "waitForModel",
+        "loadsInLine",
         "catalogRow",
     )
     # Its own steps, such as starting the engine, are part of the loading.
@@ -538,6 +539,39 @@ def test_the_clock_of_a_load_begins_with_the_loading() -> None:
         "waits_for:'reply'", "waits_for:''"
     )
     assert page("[secs(), told('engine'), told('')]", *names, before=before) == [146, 146, 146]
+
+
+@needs_node
+def test_a_message_whose_model_is_loaded_beside_the_other_reply_says_so() -> None:
+    """The header said "Loading 9s" and the chat under it "Waiting for the reply in \u201cA lighthouse\u201d
+    9s", with "Models on this computer answer one chat after the other." There was room for both models:
+    it was answered as soon as its own one was loaded, while the other reply went on."""
+    setup = _WAIT.replace("SAVED", "'{}'").replace(
+        "wait={phase:'loading',spec:'gemma3:12b',since:0,again:false}",
+        "wait={phase:'line',spec:'gemma3:12b',since:Date.now(),waitsFor:'reply',size:8e9,chat:{id:'a',title:'A lighthouse'}}",
+    )
+    setup += """state.chats=[]; live.thinking={}; const loadHeld=new Map(), loadWaited=new Map();
+    const mem={rows:new Map(),also:new Map(),since:new Map()}, clock=()=>Date.now();
+    const setWaitPhase=()=>{}, paintWait=()=>{}, paintModelState=()=>{}, memHeard=()=>{}, plainTitle=t=>t;
+    const row=(state,waits_for)=>{ mem.rows=new Map([['gemma3:12b',{name:'gemma3:12b',state,waits_for}]]); };
+    """
+    more = ("memKey", "memRow", "noteHeld", "waitForModel", "fmtSize", "catalogRow")
+    names = tuple(dict.fromkeys((*_WAITING, *more)))
+    says = "[waitLabel(), waitHint(9)]"
+    theirs = [
+        "Waiting for the reply in \u201cA lighthouse\u201d",
+        "Models on this computer answer one chat after the other.",
+    ]
+    loading = ["Loading Gemma 3 12B into memory (8 GB)", "The next messages won’t wait for this."]
+    assert page(says, *names, before=setup) == theirs
+    assert page(f"(row('loading',''), {says})", *names, before=setup) == loading
+    # No room for both: then the load waits for that reply, too.
+    assert page(f"(row('loading','reply'), {says})", *names, before=setup) == theirs
+    assert page(f"(row('loaded',''), {says})", *names, before=setup) == theirs
+    # The other reply ends first: its clock goes on, as the loading had begun before that.
+    ends = "waitForModel({model:'gemma3:12b',state:'ready'}), loadWaited.size"
+    assert page(f"(row('loading',''), {ends})", *names, before=setup) == 0
+    assert page(f"(row('loading','reply'), {ends})", *names, before=setup) == 1
 
 
 _STATE = r"""
@@ -900,11 +934,16 @@ def _ending(
     others: tuple[str, ...] = (),
     longer: bool = True,
     at_home: bool = False,
+    before: str = "",
+    asked: int = 2,
+    only: bool = False,
 ):
     """What the page shows for a reply that ended like this: the sentence, then its buttons.
 
     *fixed*: it has looked since, and what was missing is there. *others* are in memory too.
-    *longer*: this model can read more at once than it does now. *at_home*: LM Studio runs it."""
+    *longer*: this model can read more at once than it does now. *at_home*: LM Studio runs it.
+    *before*: the model it was that ended so, when another has been chosen since. *asked*: how many
+    questions the chat has. *only*: there is no other model that can answer."""
     if isinstance(error, Exception):
         error = {"how": "failed", "text": str(error), "code": getattr(error, "code", "other")}
     setup = (
@@ -913,7 +952,10 @@ def _ending(
         f"mem={{available:true,rows:new Map(),also:new Map()}}, _ctxUsage={{adjustable:{json.dumps(longer)}}};"
         f"{json.dumps(others)}.forEach(name=>mem.rows.set(name,{{name,state:'loaded'}}));"
         "function modelState(){ return {kind:'idle'}; } function getOllama(){}"
-        f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)}}};"
+        f"function readyModels(){{ return {json.dumps([] if only else [{'spec': 'another-one'}])}; }}"
+        f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)},"
+        f"spec:{json.dumps(before or model)},parentElement:{{matches:()=>false,"
+        f"querySelectorAll:()=>({{length:{asked}}})}}}};"
     )
     return page(
         f"(e=>{{ const ways=waysOut(e,note); return [endingText(e.text,ways),...ways.map(w=>w[0])]; }})({json.dumps(error)})",
@@ -951,6 +993,11 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
         "Lower the context length",
         "Try again",
     ]
+    # Said in other words where it is known that nothing else is in memory; the same buttons.
+    alone = {"code": "no_memory", "text": ollama._explain_no_memory(too_big, others=False)}
+    assert _ending({"how": "failed", **alone}) == _ending(ollama._http_error(500, too_big))
+    # The menu would hold the model that has just failed, and no other.
+    assert _ending(ollama._http_error(500, too_big), only=True)[1] == "Get another model"
     # Magnitude sizes the context itself, so that setting would do nothing for its models.
     full = ollama._http_error(500, too_big)
     assert _ending(full, model="magnitude:hf:a/b/c.gguf")[1:] == ["Try another model", "Try again"]
@@ -1027,6 +1074,9 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
         "Ask in a new chat",
         "Try another model",
     ]
+    # The first question of a chat, with a book pasted into it: a new chat is the same again.
+    assert _ending(full_chat, asked=1)[1:] == ["Raise the context length", "Try another model"]
+    assert _ending(at_most, longer=False, asked=1)[1:] == ["Try another model"]
     # LM Studio loads it with a length that is set there, so there the advice helps.
     said, *ways = _ending(full_chat, model="openai:qwen/qwen3-8b", longer=False, at_home=True)
     assert said == engine.TOO_LONG and ways == ["Ask in a new chat", "Try another model"]
@@ -1038,6 +1088,21 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
         "Try another model",
     ]
     assert _ending(engine.STOPPED) == ["This reply was stopped.", "Try again"]
+    assert _ending(engine.CUT_SHORT) == ["The reply reached its length limit.", "Continue"]
+    assert _ending(engine.CONTEXT_FULL) == [
+        "The reply ends here because the model's context is full.",
+        "Continue",
+        "Raise the context length",
+    ]
+    assert _ending(engine.CONTEXT_FULL, longer=False)[1:] == ["Continue"]
+    # Another model was chosen since, also by way of the Models window. The old reason and its
+    # buttons were all there was, and the question had to be typed again.
+    for failure in (at_most, full, gone, away):
+        assert _ending(failure, model="qwen3:0.6b", before="gemma3:12b")[1:] == [
+            "Try again with Qwen3 0.6B",
+            "Try another model",
+        ]
+    assert _ending(lost, model="qwen3:0.6b", before="gemma3:12b")[1:] == ["Continue", "Try again"]
 
 
 @needs_node
@@ -1114,7 +1179,8 @@ def test_the_line_at_the_end_says_which_step_is_going_on() -> None:
     const live={};"""
 
     def said(*rows: tuple) -> str:
-        return page(f"said({json.dumps(rows)})", "waitLabel", "toolNow", before=row)
+        names = ("waitLabel", "loadsInLine", "toolNow")
+        return page(f"said({json.dumps(rows)})", *names, before=row)
 
     read = ("ok", "Reading a file", False)
     assert said(read, ("pending", "Running a command", False)) == "Running a command"

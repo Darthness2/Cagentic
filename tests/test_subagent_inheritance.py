@@ -203,6 +203,8 @@ def test_a_helper_sends_no_helpers_and_leaves_the_chats_own_things_alone(tmp_pat
 def test_a_helper_is_only_shown_what_it_can_use(tmp_path):
     """It got all 58 tools of the chat, three quarters of which nobody was there to approve."""
 
+    (tmp_path / ".git").mkdir()
+
     def offered(**state) -> set[str]:
         client = _Page()
         _send(_chat(tmp_path, client, **state))

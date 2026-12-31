@@ -302,6 +302,10 @@ def test_a_long_file_is_cut_between_lines_and_says_where_to_go_on(ctx):
             {"path": "a.txt", "start_line": 2},
         ),
         ("read_file", {"path": '"a b.txt"', "end_line": None}, {"path": "a b.txt"}),
+        # To the end, which is what leaving it out means. A real Llama 3.2 sent this.
+        ("read_file", {"path": "a.txt", "end_line": "inf"}, {"path": "a.txt"}),
+        ("read_file", {"path": "a.txt", "end_line": "Infinity"}, {"path": "a.txt"}),
+        ("web_search", {"query": "rain", "limit": "all"}, {"query": "rain"}),
         ("cat", {"filename": "`a.txt`"}, {"path": "a.txt"}),
         ("write_file", {"file": "a.txt", "text": "hi"}, {"path": "a.txt", "content": "hi"}),
         (

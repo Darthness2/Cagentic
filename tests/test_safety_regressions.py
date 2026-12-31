@@ -9,10 +9,14 @@ code path that actually decides.
 from __future__ import annotations
 
 import json
+import socket
 import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
+import requests
 
 from cagentic.permissions import can_use_tool, effective_rules, tool_is_enabled
 from cagentic.state import AppState
@@ -490,3 +494,19 @@ def test_the_fetch_rule_offered_is_one_host():
     assert suggest_rule("web_fetch", {"url": "https://docs.python.org/3/x?y=1"}) == (
         "web_fetch(https://docs.python.org/*)"
     )
+
+
+# ------------------------------- these tests themselves ask no other computer --
+
+
+def test_a_test_cannot_ask_another_computer(_nothing_leaves_this_computer):
+    """Two sent the GitHub token of whoever ran them to github.com, for weeks, and passed."""
+    asked = _nothing_leaves_this_computer
+    with pytest.raises(requests.ConnectionError):
+        requests.get("https://github.test/user?key=1", timeout=5)
+    with pytest.raises(urllib.error.URLError):
+        urllib.request.urlopen("https://github.test/file", timeout=5)
+    with pytest.raises(OSError):
+        socket.create_connection(("mail.test", 993), timeout=5)
+    assert asked == ["https://github.test/user", "https://github.test/file", "any://mail.test"]
+    asked.clear()  # or this test would fail, as every other one does

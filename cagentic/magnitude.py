@@ -43,7 +43,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -586,6 +586,7 @@ class Engine:
         self._ours: set[str] = set()  # what is in memory because this process asked for it
         self._over = False  # the app quits, and nobody would end a Magnitude started now
         self._used = 0.0  # when it was last asked for something, other than what it has
+        self._orders: list[float] = []  # what it hasn't answered yet of that, and since when
         self._leaving = False  # ours is perhaps being ended just now, so an answer of it is no news
         self._own_memory: bool | None = None
         self._known: list[dict] | None = None
@@ -687,7 +688,7 @@ class Engine:
             with self._start_lock:
                 self._leaving = True  # before the look at `_used`: `ensure` does it in reverse
                 try:
-                    if self._process is process and self._used < began:
+                    if self._process is process and self._used < began and not self._orders:
                         _log.info("ending Magnitude, which had nothing to do for a while")
                         self._end_process()
                         self._ours.clear()
@@ -695,8 +696,21 @@ class Engine:
                 finally:
                     self._leaving = False
 
+    @contextlib.contextmanager
+    def at_work(self) -> Iterator[None]:
+        """While it does something for us it is needed, whatever its list says. A load stands there
+        only once Magnitude has taken the order, which took 20 s and more before a first one."""
+        self._used = began = time.monotonic()
+        self._orders.append(began)
+        try:
+            yield
+        finally:
+            self._orders.remove(began)
+
     def _needed(self) -> bool:
         """Is anything in memory or under way, whoever asked for it? Yes where it doesn't say."""
+        if self._orders:
+            return True
         try:
             rows = self.rows()
             if not rows:  # as while it is too busy to answer; asked outright, that is an error
@@ -820,17 +834,17 @@ class Engine:
             raise ValueError(action)
         if not valid_model(model):
             raise MagnitudeError("That isn't a model Magnitude can use.")
-        self._used = time.monotonic()
-        if action == "load":
-            self.limit_context(model)
-        elif action in ("stop", "rm"):
-            self._ours.discard(model)
-        try:
-            # A pull answers once it is queued, but looks the files up on Hugging Face first.
-            limit = {"pull": 180.0, "load": 3600.0 if wanted else 60.0}.get(action, 60.0)
-            self._run("models", action, model, timeout=limit, wanted=wanted)
-        finally:
-            self.changed()
+        with self.at_work():
+            if action == "load":
+                self.limit_context(model)
+            elif action in ("stop", "rm"):
+                self._ours.discard(model)
+            try:
+                # A pull answers once it is queued, but looks the files up on Hugging Face first.
+                limit = {"pull": 180.0, "load": 3600.0 if wanted else 60.0}.get(action, 60.0)
+                self._run("models", action, model, timeout=limit, wanted=wanted)
+            finally:
+                self.changed()
 
     def delete(self, model: str) -> None:
         """Remove a model, freeing its memory first: Windows keeps a file that is still open."""

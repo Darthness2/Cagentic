@@ -452,6 +452,27 @@ PIXEL = base64.b64decode(
 )
 
 
+def test_the_question_put_beside_a_file_makes_room_for_your_own(page):
+    """ "Ask about a file" wrote "Summarize this file" with the cursor behind it, and the question
+    that people then typed went out as "Summarize this fileWhen is the rent due?"."""
+    for typed, sent in (
+        ("When is the rent due?", "When is the rent due?"),
+        ("", "Summarize this file"),
+    ):
+        page.evaluate("newChat()")
+        with page.expect_file_chooser() as window:
+            page.click("#starterPromptList .qcard:has-text('Ask about a file')")
+        file = {"name": "contract.txt", "mimeType": "text/plain", "buffer": b"on the third"}
+        window.value.set_files(files=[file])
+        assert until(lambda: "contract.txt" in attached(page))
+        assert until(lambda: not page.query_selector(".attach-chip.pending"))
+        page.keyboard.type(typed)
+        page.keyboard.press("Enter")
+        page.wait_for_selector(".msg-row.user")
+        assert page.locator(".user-message-text").all_inner_texts() == [sent]
+        assert until(lambda: not busy(page))
+
+
 def test_a_sent_picture_is_shown_now_and_after_a_reload(page, monkeypatch):
     monkeypatch.setattr(QueryEngine, "sees_pictures", lambda *_: False)
     page.set_input_files(
