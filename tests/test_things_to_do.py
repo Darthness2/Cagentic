@@ -351,3 +351,43 @@ def test_a_list_says_what_stands_on_the_others(ctx: ToolContext, call: Call) -> 
     listed = call("reminder_list")
     assert "Also open: 1 in task_list" in listed
     assert told("reminder_list", {}, listed)["body"] is None
+
+
+def test_the_one_that_is_meant_is_found_and_never_one_that_only_looks_like_it(call: Call) -> None:
+    """ "Delete all my reminders" came as the id "all", and "Call Ben" was deleted: it stands in it."""
+    call("reminder_add", text="Call Ben", when="tomorrow at 9")
+    for every in ("all", "all reminders", "*", "everything"):
+        answer = call("reminder_delete", id=every)
+        assert answer.startswith("ERROR: one reminder at a time") and "Call Ben" in answer
+    call("reminder_add", text="Dentist, bring the card", when="tomorrow at 10")
+    for said in ("the dentist one", "my dentist reminder", "dentist card", ["dentist"]):
+        assert call("reminder_update", id=said, tags=["health"]).startswith("OK"), said
+    assert "Call Ben" in call("reminder_done", id="the vet")  # not there: these are
+
+
+@pytest.mark.parametrize(
+    ("said", "kept"),
+    [
+        ("Remind me to call the bank.", "Call the bank"),
+        ("remind the user to stretch", "stretch"),
+        ("to buy milk", "buy milk"),
+        ("Please remind me that the car is at the garage", "The car is at the garage"),
+        ("To Kill a Mockingbird is due back...", "To Kill a Mockingbird is due back..."),
+        ("Remind Ben of the party", "Remind Ben of the party"),
+    ],
+)
+def test_a_reminder_rings_with_what_to_do(call: Call, said: str, kept: str) -> None:
+    """It rang with "Remind me to call the bank.", and said twice in both ways it was two."""
+    call("reminder_add", text=said, when="tomorrow at 9")
+    call("reminder_add", text=kept, when="tomorrow at 9")
+    assert [r.text for r in reminders.list_all()] == [kept]
+
+
+def test_a_list_without_what_was_asked_for_does_not_say_that_there_is_nothing(call: Call) -> None:
+    """ "What have I done?" came back as "(no reminders)", and that as "you have no reminders"."""
+    call("reminder_add", text="Call Ben", when="tomorrow at 9")
+    answer = call("reminder_list", status="done")
+    assert "(none are done)" in answer and "1 are open" in answer
+    call("reminder_done", id="ben")
+    assert call("reminder_list").startswith("(no reminders)")
+    assert "Call Ben" in call("reminder_list", status="done")

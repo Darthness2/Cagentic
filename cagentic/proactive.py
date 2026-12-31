@@ -55,6 +55,22 @@ class Notification:
         return asdict(self)
 
 
+def _stored() -> list[dict]:
+    """Every notice, but for those that can't be read. One of another version, with a time that is
+    no number or without a title, left the bell empty and silent for all the others."""
+    return [
+        item
+        for item in storage.list_values(_NS)
+        if isinstance(item, dict)
+        and item.get("id")
+        and isinstance(item.get("title"), str)
+        and all(isinstance(item.get(name) or 0, (int, float)) for name in _TIMES)
+    ]
+
+
+_TIMES = ("created_at", "expires_at", "at", "told")
+
+
 def _match(notification_id: str) -> dict | None:
     if not notification_id:
         return None
@@ -168,7 +184,7 @@ def _still_true(item: dict, now: float) -> str | None:
 
 def list_notifications(*, include_dismissed: bool = False, limit: int = 50) -> list[dict]:
     now = time.time()
-    items = [item for item in storage.list_values(_NS) if isinstance(item, dict)]
+    items = _stored()
     # All that came due while the app was closed is noticed in one moment. The nearest to now stands
     # first then: an appointment in ten minutes was anywhere among last week's reminders.
     items.sort(
@@ -182,7 +198,13 @@ def list_notifications(*, include_dismissed: bool = False, limit: int = 50) -> l
         return items[: max(1, min(200, int(limit)))]
     current: list[dict] = []
     for item in items:
-        if len(current) < limit and (said := _still_true(item, now)) is not None:
+        if len(current) >= limit:
+            break
+        try:
+            said = _still_true(item, now)
+        except (TypeError, ValueError, OverflowError, OSError):
+            continue  # a day no calendar has
+        if said is not None:
             current.append({**item, "body": said})
     return current
 
@@ -319,9 +341,8 @@ def prune(now: float) -> int:
     waiting = {r.id for r in reminders.list_all()}
     old = [
         str(item["id"])
-        for item in storage.list_values(_NS)
-        if isinstance(item, dict)
-        and float(item.get("created_at") or 0) < now - KEEP_DAYS * 86400
+        for item in _stored()
+        if float(item.get("created_at") or 0) < now - KEEP_DAYS * 86400
         and item.get("ref") not in waiting
     ]
     return sum(storage.delete(_NS, key) for key in old)

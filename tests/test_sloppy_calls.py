@@ -496,3 +496,53 @@ def test_a_tool_by_the_name_another_program_gives_it(ctx):
     assert "return 1" in dispatch("Grep", {"pattern": "return"}, ctx)
     # "Did you mean write_file?" emptied the file that was to be deleted.
     assert "run_bash" in dispatch("delete_file", {"path": "a.py"}, ctx)
+
+
+def test_what_a_small_model_leaves_blank_stays_as_it_was(ctx, monkeypatch):
+    """It fills in every argument there is, with "" or "none". "Move the meeting to Friday" took the
+    place of the meeting away, and an event was refused for its end "null"."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(ctx.root / "config"))
+
+    def call(tool: str, **args) -> str:
+        return dispatch(tool, tidy_arguments(tool, args), ctx)
+
+    added = call(
+        "calendar_event_add",
+        title="Meeting",
+        start="2027-01-04 15:00",
+        end="null",
+        location="Room 4",
+        description="N/A",
+    )
+    assert "15:00 to 16:00, Room 4" in added
+    blank = {"title": "", "end": "", "location": "none", "description": ""}
+    moved = call("calendar_event_update", id="meeting", start="2027-01-05", **blank)
+    assert "Tuesday 5 January" in moved and "15:00 to 16:00, Room 4" in moved
+    # Alone, it is meant.
+    assert "Room 4" not in call("calendar_event_update", id="meeting", location="")
+    # `new_` says which of the two names is the one it is to have.
+    renamed = call("calendar_event_update", title="Meeting", new_title="Sync", new_start="16:00")
+    assert "Sync" in renamed and "16:00 to 17:00" in renamed
+
+    call("routine_create", name="Plan", prompt="Plan my day", when="every day at 8")
+    assert "every day at 09:00)" in call("routine_update", id="plan", prompt="", when="9:00")
+    assert "off)" in call("routine_update", id="plan", status="paused")
+    assert tidy_arguments("memory", {"action": "forget", "text": "x"})["op"] == "forget"
+
+
+def test_nobody_is_asked_about_a_reminder_that_is_not_there(ctx, run, monkeypatch):
+    """ "Delete a reminder: r12345678" was asked, allowed, and then there was none. "When: after
+    lunch" was agreed to, and not understood."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(ctx.root / "config"))
+    ctx.state.update(tool_groups=set(TOOL_GROUPS))
+    asked = []
+    calls = (
+        ("reminder_delete", {"id": "r12345678"}),
+        ("reminder_add", {"text": "Call mum", "when": "after lunch"}),
+        ("calendar_event_add", {"title": "Dentist", "start": "soonish"}),
+        ("goal_create", {"title": "Run", "target": "someday"}),
+        ("note_delete", {"name": "heating"}),
+        ("routine_create", {"prompt": "News", "when": "every 2 hours"}),
+    )
+    events = run(*calls, resolver=lambda name, *_: asked.append(name) or "yes")
+    assert asked == [] and all(out.startswith("ERROR") for out in results(events))
