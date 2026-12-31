@@ -669,7 +669,6 @@ def test_a_long_reply_that_is_done_is_said_to_whoever_does_something_else(
     gw, model, monkeypatch
 ) -> None:
     """A model on the person's own computer can take minutes, and nothing said that it was done."""
-    monkeypatch.setattr(gateway_module, "LONG_REPLY", 0.3)
     chat = gw.session["id"]
     gw.session["title"] = "Paint for the bathroom ceiling"
     page = send(gw, "which paint?")
@@ -677,6 +676,7 @@ def test_a_long_reply_that_is_done_is_said_to_whoever_does_something_else(
     page.ends()
     assert done(gw) == [], "they sat there and waited for this one"
 
+    monkeypatch.setattr(gateway_module, "LONG_REPLY", 0.3)
     page = send(gw, "and which is the best?")
     page.first("user")
     assert ask(gw, f"/api/background?chat={chat}&looking=1")[0] == 200
