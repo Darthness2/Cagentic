@@ -3425,7 +3425,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .note-row.ending .note-act:disabled { color: var(--text-dim); cursor: default; }
 /* The line belongs to the reply above it, so it sits close, and the reply's buttons stay in sight. */
 .msg-row.assistant:has(+ .note-row.ending) { margin-bottom: 0; }
-.j-thread > .msg-row.assistant:has(+ .note-row.ending:last-child) .msg-actions { opacity: 1; transform: none; }
+.j-thread > .msg-row.assistant:has(+ .note-row:last-child) .msg-actions { opacity: 1; transform: none; }
 .msg-row.assistant.tool-only:has(+ .note-row.ending) .msg-actions { display: none; }
 /* They act on the last message, so an older reply that failed only says so. */
 .note-row.ending:not(:last-child) .note-acts { display: none; }
