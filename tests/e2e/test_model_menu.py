@@ -418,6 +418,9 @@ def test_a_chat_says_before_it_leaves_this_computer(gw, pg, ollama, monkeypatch)
 
     pg.evaluate(claude)
     expect(note).to_have_text(says)
+    until(
+        pg, "!mm.switching"
+    )  # a page that goes before the app has heard of a choice takes it along
     pg.reload()  # nothing has been sent yet
     expect(note).to_have_text(says)
     say("Go on", 2)

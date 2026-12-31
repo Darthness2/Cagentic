@@ -378,8 +378,9 @@ class ModelMemory:
                 ).start()
             # Only to tell which came first. Python 3.12's monotonic clock moves in steps of 16 ms
             # on Windows, so two loads could have been asked for at the same time.
-            op["asked"] = time.perf_counter()
-            op["told"] = time.monotonic()  # and this to compare it with a look
+            with self._lock:  # not in the middle of `status`, which goes by it more than once
+                op["asked"] = time.perf_counter()
+                op["told"] = time.monotonic()  # and this to compare it with a look
             try:
                 self._client().load(op["model"], op["call"])
                 return
@@ -398,7 +399,8 @@ class ModelMemory:
                             "again, and restart Ollama if it keeps happening."
                         ) from exc
                     continue
-                op.update(waits_for="engine", asked=None)
+                with self._lock:
+                    op.update(waits_for="engine", asked=None)
                 problem = _not_running(self._host()) if again else self._start_ollama()
                 if problem:
                     raise OllamaUnreachableError(problem) from exc
@@ -625,8 +627,7 @@ class ModelMemory:
                 if op["state"] == "loading" and op.get("asked"):
                     # It goes on with the settings it was asked for with.
                     row["reload"] = self._client().loads_again({"name": op["model"]})
-                # `loading` can be without this one: Ollama is asked in another thread, just now even.
-                if op.get("asked") and any(first < op["asked"] for first in loading):
+                if op.get("asked") and op["asked"] > min(loading):
                     row["waits_for"] = "load"  # Ollama brings in one model at a time
                 elif op.get("asked") and (
                     busy := self._in_the_way(op, there, inside, answer.asked)

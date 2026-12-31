@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 import pytest
-from test_before_the_first_word import FakeOllama, Turn, _until
+from test_before_the_first_word import FakeOllama, Turn, _for_an_errand, _until
 
 from cagentic import (
     background,
@@ -1032,16 +1032,15 @@ def test_a_chat_left_in_the_terminal_gets_it_where_it_was_asked_for(
 def test_a_retry_that_gets_no_reply_ends_nothing(terminal, ollama, monkeypatch, capsys) -> None:
     """The reply that had sent the helper off stays, so what it finds out is still wanted."""
     one_helper(ollama)
-    model = ollama.models["big"]
     at_work = []
 
     def is_gone() -> None:
-        _until(ollama.worked)  # the helper has asked it already, only the retry finds it gone
-        del ollama.models["big"]
+        # Only for the retry. The helper gives way to it and asks again afterwards, and one that
+        # finds no model then has a reason of its own to end.
+        ollama.gone_for = lambda body: "messages" in body and not _for_an_errand(body)
 
     def is_back() -> None:
         at_work.extend(background.running())
-        ollama.models["big"] = model
         its_end(ollama)
 
     lines = ("In the background", is_gone, "/retry", is_back, "")

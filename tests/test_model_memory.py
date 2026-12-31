@@ -99,24 +99,6 @@ def _until(check) -> None:
         time.sleep(0.01)
 
 
-def test_a_load_that_begins_while_the_list_is_made_does_not_break_it() -> None:
-    """Ollama is asked in another thread. Asked between two lines of the list, the whole list was an
-    error, and the page heard nothing of any model that time."""
-
-    class JustNow(dict):
-        looks = 0
-
-        def get(self, key, default=None):
-            self.looks += key == "asked"
-            return None if key == "asked" and self.looks == 1 else super().get(key, default)
-
-    memory = ModelMemory(FakeOllama)
-    about = {"model": "qwen3:8b", "state": "loading", "since": time.monotonic(), "asked": 1.0}
-    memory._ops["qwen3:8b"] = JustNow(about)
-    [row] = memory.status()["models"]
-    assert (row["state"], row["waits_for"]) == ("loading", "")
-
-
 @pytest.mark.parametrize(
     ("name", "family", "mixture"),
     [
@@ -951,6 +933,25 @@ def test_a_load_does_not_wait_for_the_list_of_models() -> None:
     listed.set()
     _until(lambda: memory.status()["models"][0]["file_size"] == 24)
     memory.unload("big")
+
+
+def test_a_load_that_begins_while_the_list_is_made_is_no_error(monkeypatch) -> None:
+    # The answer to a click on Load is the list, and Ollama could be asked while that was being made.
+    # The page then said that something went wrong, over a model that was loading.
+    fake = FakeOllama()
+    fake.gate.clear()
+    memory, blank = ModelMemory(lambda: fake), model_memory.blank_row
+
+    def slowly(model: str) -> dict:
+        until = time.monotonic() + 0.3
+        while not fake.asked and time.monotonic() < until:
+            time.sleep(0.01)
+        return blank(model)
+
+    monkeypatch.setattr(model_memory, "blank_row", slowly)
+    memory.load("a")
+    assert [m["state"] for m in memory.status()["models"]] == ["loading"]
+    fake.gate.set()
 
 
 def test_a_load_says_how_big_the_model_is_and_what_it_waits_for() -> None:
