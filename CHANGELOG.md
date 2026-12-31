@@ -24,6 +24,8 @@ publishes a release.
 - **Settings > Tuning shows the context length your model really has.** With a model that runs with
   Magnitude, LM Studio or a cloud service it showed the number saved for Ollama, so it could say 64K
   while the chat said 128K.
+- **The context length of a model that runs with Magnitude can be changed** in Settings > Tuning. It
+  goes for that model alone, and the slider has the sizes Magnitude offers for it on your computer.
 
 ## 0.7.1.1 — 2026-12-31
 

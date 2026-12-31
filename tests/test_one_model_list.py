@@ -120,6 +120,12 @@ class Engine:
     def limit_context(self, _model):
         pass
 
+    def context_sizes(self, _model):
+        return [32768, 65536, 131072]
+
+    def set_context(self, model, tokens):
+        self.asked.append(("context", model, tokens))
+
     def stop(self):
         pass
 
@@ -1779,3 +1785,17 @@ def test_a_file_that_magnitude_will_run_is_measured_with_its_context():
 
 def _quant(size, file):
     return {"model": f"hf.co/{REPO}:Q4_K_M", "files": [file], "size": size, "fit": "no"}
+
+
+def test_a_context_length_is_not_changed_under_a_reply(gateway, engine, monkeypatch):
+    model = "hf:a/b/c.gguf"
+    spec = f"magnitude:{model}"
+    assert gateway.set_model_context(spec, 65536)[1] == 200
+    assert engine.asked[-1] == ("context", model, 65536)
+    asked = len(engine.asked)
+    for other, tokens in (("small:1b", 65536), (spec, "64K"), (spec, True), (spec, 0)):
+        assert gateway.set_model_context(other, tokens)[1] == 400
+    monkeypatch.setattr(gateway, "_at_work", lambda _spec: True)
+    answer, status = gateway.set_model_context(spec, 32768)
+    assert status == 409 and "reply" in answer["error"]
+    assert len(engine.asked) == asked

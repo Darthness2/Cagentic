@@ -511,6 +511,8 @@ because the HTTP API has no public route for them. Rules that matter:
 - Its context window is what it reports per model, never `ollama.num_ctx`. A model left on its
   automatic size (the largest that fits anywhere, very slow) is limited to `MAX_CONTEXT` before its
   first use, in `Engine.limit_context`; a size chosen in Magnitude stays.
+  Settings > Tuning sets it per model (`/api/models/context`), only to the sizes Magnitude offers
+  (`context_sizes`) and never during a reply, since the model is loaded again for it.
 - Its speed estimates run high (161 tokens/s promised, 58 measured), so nothing we show uses them.
 
 ### Sub-agents and teams

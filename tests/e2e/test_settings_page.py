@@ -875,12 +875,60 @@ def test_tuning_and_the_meter_name_the_same_context_length(gw, pg):
     said = pg.evaluate(show, [big, status, 64000])
     assert not said["slider"]
     assert said["told"] == pg.evaluate("n=>ctxTokens(n,n)", limit) + " tokens" == "128K tokens"
-    assert said["hint"].startswith("Set by Magnitude for this model.")
+    assert said["hint"].startswith("Set by Magnitude for this model. Load it to change this.")
     assert said["hint"].endswith("For models that run with Ollama you have 64,000.")
     # Back to one of Ollama's, and it is a setting again.
     local = {"local": True, "model": "small:1b", "limits": {}}
     said = pg.evaluate(show, ["small:1b", local, 65536])
     assert said["slider"] and not said["told"]
+
+
+def test_the_context_of_one_of_magnitudes_models_is_a_slider_of_its_sizes(gw, pg):
+    # It takes these and no others, and keeps the choice itself, for this model alone.
+    big, asked, refuse = "magnitude:hf:a/b/c.gguf", [], []
+    status = {
+        "local": False,
+        "model": "hf:a/b/c.gguf",
+        "context": 131072,
+        "sizes": [32768, 65536, 131072, 262144],
+        "usual": 131072,
+    }
+
+    def change(model, tokens):
+        asked.append({"model": model, "tokens": tokens})
+        if refuse:
+            return {"error": "This model is writing a reply."}, 409
+        status["context"] = tokens
+        return status, 200
+
+    # In the gateway, not on the way to it: an answer Playwright gives in its place got lost now
+    # and then on a busy machine, and the slider waited for it for good.
+    gw.tuning_status, gw.set_model_context = lambda: status, change
+    pg.evaluate("openSettings('tuning')")
+    until(lambda: pg.evaluate("_tuneStatus") is not None)
+    # The gateway here has another model, and every answer of its own that came in between put that
+    # one back: the slider was gone for a moment, now and then just as the key was pressed.
+    pg.evaluate("adoptModel=()=>{}")
+    show = "s=>{ ++_tuneAsk; _tuneStatus=s; state.settings.model='" + big + "'; tnFill(); }"
+    pg.evaluate(show, status)
+    slider, value, hint = (pg.locator(s) for s in ("#tnBigRange", "#tnBigVal", "#tnCtxHint"))
+    assert slider.is_visible() and value.inner_text() == "128K"
+    assert not pg.locator("#tnCtxOwn").is_visible() and not pg.locator("#tnCtxOther").is_visible()
+    slider.press("ArrowLeft")
+    until(lambda: len(asked) == 1 and slider.is_enabled())
+    assert asked[0]["model"] == big and asked[0]["tokens"] == 65536
+    assert value.inner_text() == "64K" and "loads the model again" in hint.inner_text()
+    # The way to go on with the keyboard is still there, and longer than usual comes with a warning.
+    assert pg.evaluate("document.activeElement.id") == "tnBigRange"
+    pg.evaluate(show, {**status, "context": 262144})
+    assert "slower" in hint.inner_text()
+    # Refused, it goes back to what the model has, and says why.
+    refuse.append(True)
+    pg.evaluate(show, status)
+    slider.press("ArrowRight")
+    until(lambda: len(asked) == 2 and slider.is_enabled())
+    assert value.inner_text() == "64K"
+    assert "writing a reply" in pg.inner_text("#settingsModal")
 
 
 def test_tuning_says_once_which_rows_count_for_the_model_in_use(gw, pg):
@@ -903,7 +951,7 @@ def test_tuning_says_once_which_rows_count_for_the_model_in_use(gw, pg):
       return {rows, two:said.includes('The other two are for models that run with Ollama'),
         card:pane.querySelector('#tnLoaded').innerText, note:more.querySelector('.st-note').innerText}; }"""
     for spec, card in (
-        ("magnitude:hf:a/b/c.gguf", "Magnitude runs this one, and sets its context length and"),
+        ("magnitude:hf:a/b/c.gguf", "Magnitude runs this one, and manages its memory itself."),
         ("openai:gpt-5.5", "This is a cloud model."),
     ):
         said = pg.evaluate(show, [spec, False])
