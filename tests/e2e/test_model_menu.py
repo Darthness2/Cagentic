@@ -1018,6 +1018,20 @@ def test_enter_held_in_the_menu_sends_no_message(gw, pg) -> None:
     expect(pg.locator(".user-message-text")).to_have_text("Write a poem about Berlin")
 
 
+def test_with_no_other_model_here_the_way_out_is_to_get_one(pg, ollama) -> None:
+    """ "Try another model" opened a menu that held the model that had just failed, and nothing else."""
+    ollama.names[:] = [QWEN]
+    pg.evaluate("loadModelCatalog()")
+    until(pg, "readyModels().length === 1")
+    ollama.script.fail = ModelMemoryError("This model ran out of memory.")
+    pg.fill("#input", "hello there")
+    pg.press("#input", "Enter")
+    ways = pg.locator(".ending .note-act")
+    expect(ways.first).to_have_text("Get another model", timeout=15000)
+    ways.first.click()
+    expect(pg.locator("#modelsModal")).to_be_visible()
+
+
 def test_a_missing_model_is_replaced_or_fetched_from_the_reply_that_missed_it(gw, pg, ollama):
     """A model can be deleted in a terminal. The chat said "Download it under Models" and the rest,
     finding it there and sending the message again, was up to you."""

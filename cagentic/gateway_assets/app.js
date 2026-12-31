@@ -2748,7 +2748,8 @@ function paintLastEnding(){ const n=log.querySelector('.j-thread > .ending:last-
 function waysOut({how,code,text},note){
   const spec=state.settings.model||'', says=what=>text.includes(what);
   const again=['Try again',()=>regenerate(note)], go=['Continue',()=>send('Continue')];
-  const other=['Try another model',()=>toggleModelMenuSoon(0,()=>regenerate(note))];
+  // With nobody else here to ask, the menu held the model that had just failed, and nothing more.
+  const other=readyModels().some(m=>memKey(m.spec)!==memKey(spec))?['Try another model',()=>toggleModelMenuSoon(0,()=>regenerate(note))]:['Get another model',()=>openModels()];
   const tune=(label,dial)=>[label,()=>openSettings('tuning',{focus:'#tn-'+dial})];
   const setup=(label,at)=>[label,()=>openSettings('models',{focus:at})];
   // Words that did arrive have Copy and Regenerate under them. A thought alone, or nothing, does not.
@@ -2757,7 +2758,7 @@ function waysOut({how,code,text},note){
   if(says('Say "continue"')) return how==='failed'?[go,again]:[go];
   // Another one was chosen since, in whatever way, and what stopped the model before says nothing
   // about it. The question stood there without an answer and without a button that asks it.
-  if(note.spec&&spec&&memKey(note.spec)!==memKey(spec)) return [['Try again with '+modelTitle(spec),()=>regenerate(note)],other];
+  if(note?.spec&&spec&&memKey(note.spec)!==memKey(spec)) return [['Try again with '+modelTitle(spec),()=>regenerate(note)],other];
   if(code==='not_running'&&/^Ollama isn/.test(text)) return note.looked&&mem.available?[again,other]
     :/isn.t installed/.test(text)?[['Get Ollama',getOllama],again,other]
     :note.looked&&mem.problem?[again,other] // a service, say: nothing to start from here
