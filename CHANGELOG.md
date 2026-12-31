@@ -6,6 +6,9 @@ publishes a release.
 
 ## 0.7.1.1 — 2026-12-31
 
+- **The Mac window has no grey bar above it any more.** The red, yellow and green buttons sit in the
+  sidebar's top row, with the button that hides the sidebar beside them. An empty part of that row
+  moves the window, and a double click there does what System Settings says.
 - **Magnitude's own versions of models are easy to find, and say why you would take them.** A search
   for a model now includes the version made by Magnitude's own team (`magnitudedev`), its page says
   what is better about it on your computer, and the page of every other upload points to it.

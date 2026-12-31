@@ -3508,6 +3508,19 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .codeblock :is(pre, code) { text-align: left; }
 /* -- On paper a chat is its messages, all of them. What came out was the window: one page, cut off below,
    pale grey, with the message box on it. The page puts the light colours on for as long as it prints. */
+/* -- The Mac app's window has no bar of its own. Its red, yellow and green buttons sit in the page's
+   top row, and what is on the left there makes room. How much, the app says (--lights): none in full
+   screen, and less of the page's pixels when it is zoomed in. The button for the sidebar follows them
+   and stays where it is when the sidebar closes, so the logo gives up its place. */
+.mac-bar { --lights: 76px; }
+.mac-bar :is(.hud-header, .sessions-head) { -webkit-user-select: none; user-select: none; }
+.mac-bar .sessions-head { justify-content: flex-start; padding-left: max(0px, calc(var(--lights) - var(--s-2))); }
+.mac-bar .sessions-head .brand-lockup { display: none; }
+.mac-bar .hdr-left { padding-left: max(0px, calc(var(--lights) - var(--s-4))); }
+/* A dialog as high as the window began under the buttons. */
+.mac-bar .modal { padding-top: 44px; --page-h: calc(100vh - 28px); }
+@media (min-width: 901px) { .mac-bar body:not(.sidebar-collapsed) .hdr-left { padding-left: 0; } }
+
 @media print {
   @page { margin: 16mm 14mm; }
   body > :not(#app), #app > :not(.main-area), .chat-stage > :not(.center-stack), .center-stack > :not(.chat-log),

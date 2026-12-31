@@ -929,6 +929,19 @@ class DesktopApi:
         """Ctrl with + (1), - (-1) or 0: the size in percent, where the window can do it."""
         return self._app.zoom(step) if step in (-1, 0, 1) else None
 
+    def drag_window(self) -> None:
+        """A Mac's window is moved by the page's top row (mac_bar.js)."""
+        if sys.platform == "darwin":
+            from . import desktop_macos
+
+            desktop_macos.drag_window()
+
+    def title_bar_double_click(self) -> None:
+        if sys.platform == "darwin":
+            from . import desktop_macos
+
+            desktop_macos.title_bar_double_click()
+
     def theme_changed(self, theme: str) -> None:
         """The app reports its resolved theme so the title bar (and next launch) can follow."""
         if theme in ("dark", "light"):
@@ -963,6 +976,7 @@ class DesktopApp:
         self._agreed = False
         self._window_hidden = False
         self.no_webview2 = False
+        self._page_has_bar = False  # a Mac's window buttons sit in the page's top row
         self._blank = ""  # why the window shows nothing, once it does
         self._saying = threading.Lock()  # held while that is on the screen
         self.updates = updater.UpdateManager(
@@ -1112,6 +1126,26 @@ class DesktopApp:
     def on_before_show(self) -> None:
         if sys.platform == "win32":
             desktop_windows.watch_browser(self.window.native, self._no_browser)
+        elif sys.platform == "darwin":
+            from . import desktop_macos
+
+            self._page_has_bar = desktop_macos.install_title_bar(
+                self.window.native, self._title_bar_changed
+            )
+
+    def _title_bar_changed(self) -> None:
+        """Tell the page how much room the window's buttons take: none in full screen."""
+        if not self._page_has_bar:
+            return
+        from . import desktop_macos
+
+        def tell() -> None:
+            script = _asset_path("mac_bar.js").read_text(encoding="utf-8")
+            room = desktop_macos.title_bar_room()
+            self._run_js(f"{script}\ncagenticBar.room({json.dumps(room)});")
+
+        # Off the main thread, which is the one that gets the page's answer.
+        threading.Thread(target=tell, name="cagentic-bar", daemon=True).start()
 
     def _no_browser(self, reason: str) -> None:
         self._page_lost(f"Cagentic's window couldn't start. {OPEN_AGAIN}\n\n({reason})")
@@ -1156,6 +1190,7 @@ class DesktopApp:
         if not done:
             return None
         self._keep(zoom=zoom)
+        self._title_bar_changed()
         return round(zoom * 100)
 
     def _let_windows_end(self) -> None:
@@ -1179,6 +1214,7 @@ class DesktopApp:
 
     def on_loaded(self) -> None:
         self._loaded.set()
+        self._title_bar_changed()
         if self.gateway is None:
             self._draw(wait=0)
         else:
@@ -1653,6 +1689,8 @@ class DesktopApp:
         # 127.0.0.1 rather than the gateway's own localhost URL: on Windows "localhost" can try
         # ::1 first, and the gateway binds IPv4 — a second of nothing on every launch.
         url = f"http://127.0.0.1:{gateway.port}/?shell=desktop"
+        if self._page_has_bar:
+            url += "&bar=mac"  # from its first moment on, or its top row would jump
         if self._for_a_key:
             url += "&open=keys"
         # The webview may still be coming up. An address given to it before it has its first page
@@ -1878,7 +1916,14 @@ def self_test() -> int:
     import urllib.request
 
     failures = []
-    for name in ("splash.html", "update.js", "cagentic.png", "cagentic.ico", "menubar.png"):
+    for name in (
+        "splash.html",
+        "update.js",
+        "mac_bar.js",
+        "cagentic.png",
+        "cagentic.ico",
+        "menubar.png",
+    ):
         if not _asset_path(name).is_file():
             failures.append(f"missing desktop asset {name}")
     if not extension_origin():

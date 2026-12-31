@@ -22,6 +22,8 @@ What a Mac person expects from a resident app, and where each lives:
 - the Mac doesn't fall asleep in the middle of a download (`stay_awake`);
 - Undo and Redo in Edit, a Window menu (Cmd+M), and a right click that offers Copy, Paste and
   better spellings, all of which pywebview leaves out (`install_menus`);
+- no bar of its own above the page: the red, yellow and green buttons sit in the page's top row,
+  as they do in Safari or Notes (`install_title_bar`);
 - the `cagentic` terminal command, which a drag-to-Applications install has no installer step
   to set up: a link in /usr/local/bin into the app, made once on request after macOS's own
   administrator prompt. Being a link, every app update moves the command with it.
@@ -480,6 +482,9 @@ def set_up_page(zoom: float) -> None:
 
 def set_zoom(zoom: float) -> bool:
     """How large the page is, as Cmd and + change it in a browser."""
+    if _bar is not None:
+        _bar.zoom = zoom
+        on_main_thread(_lay_out_title_bar)
     return _with_the_page(lambda page: page.setPageZoom_(zoom))
 
 
@@ -501,6 +506,171 @@ def _with_the_page(change: Callable[[Any], Any]) -> bool:
 
     on_main_thread(apply)
     return bool(pages)
+
+
+# ------------------------------------------------------------------------- the title bar ----
+
+LIGHTS_LEFT = 20  # where the red button begins; the page's rows begin about there, too
+LIGHTS_GAP = 4  # between the green button and the page's own first one, beside that one's padding
+ROW_CENTRE = 28  # the middle of the page's top row (.hud-header in app.css), at a zoom of 1
+
+_bar: _TitleBar | None = None
+_bar_listener: Any = None
+
+
+class _TitleBar:
+    """The window's three buttons, moved into the top row of the page.
+
+    macOS puts them where its own, lower bar would have them, and does so again after every change
+    of the window's size, so they are put back each time. An empty toolbar would make the bar
+    higher without that, but in full screen it is a strip of its own above the page.
+    """
+
+    def __init__(self, window: Any) -> None:
+        self.window = window
+        self.zoom = 1.0
+        self.full_screen = False
+        self.ends = LIGHTS_LEFT + 52  # where the green button does
+        self.pressed: Any = None  # the last time the mouse went down in the window
+
+    def buttons(self) -> list[Any]:
+        return [self.window.standardWindowButton_(kind) for kind in (0, 1, 2)]
+
+    def lay_out(self) -> None:
+        if self.full_screen:
+            return  # macOS has them in the bar that comes down with the menu bar
+        buttons = self.buttons()
+        height = 2 * ROW_CENTRE * self.zoom
+        bar = buttons[0].superview().superview()
+        frame = bar.frame()
+        frame.size.height = height
+        frame.origin.y = self.window.frame().size.height - height
+        bar.setFrame_(frame)
+        apart = buttons[1].frame().origin.x - buttons[0].frame().origin.x
+        for at, button in enumerate(buttons):
+            place = button.frame()
+            place.origin.x = LIGHTS_LEFT + at * apart
+            place.origin.y = (height - place.size.height) / 2
+            button.setFrameOrigin_(place.origin)
+            self.ends = place.origin.x + place.size.width
+
+
+def install_title_bar(window: Any, on_change: Callable[[], None]) -> bool:
+    """Let the page fill the whole window, before it is shown. Main thread.
+
+    *on_change* is called when the window goes into full screen or out of it. False when the
+    window isn't what this expects; then it keeps the bar that pywebview gives it.
+    """
+    global _bar, _bar_listener
+    before = None
+    try:
+        from AppKit import NSColor, NSEvent
+        from Foundation import NSNotificationCenter, NSObject
+
+        bar = _TitleBar(window)
+        if not all(bar.buttons()):
+            return False
+
+        class CagenticTitleBar(NSObject):
+            def changed_(self, note: Any) -> None:
+                _lay_out_title_bar()
+
+            def fills_(self, note: Any) -> None:
+                bar.full_screen = True
+                on_change()
+
+            def filled_(self, note: Any) -> None:
+                bar.full_screen = False
+                _lay_out_title_bar()
+                on_change()
+
+        def goes_down(event: Any) -> Any:
+            if event.window() == window:
+                bar.pressed = event
+            return event
+
+        before = window.styleMask()
+        # pywebview paints the bar grey; the page is to show through it.
+        window.contentView().superview().subviews().lastObject().setBackgroundColor_(
+            NSColor.clearColor()
+        )
+        window.setTitlebarAppearsTransparent_(True)
+        window.setTitleVisibility_(1)  # NSWindowTitleHidden: still in the Window menu
+        window.setStyleMask_(before | 1 << 15)  # NSWindowStyleMaskFullSizeContentView
+        bar.lay_out()
+        listener = CagenticTitleBar.alloc().init()
+        center = NSNotificationCenter.defaultCenter()
+        for name, does in (
+            ("DidResize", "changed:"),
+            ("DidBecomeKey", "changed:"),
+            ("DidResignKey", "changed:"),
+            ("DidChangeBackingProperties", "changed:"),
+            ("WillEnterFullScreen", "fills:"),
+            ("DidExitFullScreen", "filled:"),
+        ):
+            center.addObserver_selector_name_object_(
+                listener, does, f"NSWindow{name}Notification", window
+            )
+        # NSEventMaskLeftMouseDown. The window is dragged from there (`drag_window`).
+        watch = NSEvent.addLocalMonitorForEventsMatchingMask_handler_(1 << 1, goes_down)
+        _bar, _bar_listener = bar, (listener, watch)
+        return True
+    except Exception:
+        _log.warning("the window keeps the title bar macOS gives it", exc_info=True)
+        if before is not None:
+            window.setStyleMask_(before)
+            window.setTitlebarAppearsTransparent_(False)
+            window.setTitleVisibility_(0)
+        return False
+
+
+def _lay_out_title_bar() -> None:
+    if _bar is not None:
+        try:
+            _bar.lay_out()
+        except Exception:
+            _log.warning("could not place the window's buttons", exc_info=True)
+
+
+def title_bar_room() -> float | None:
+    """How much of its top row the page leaves to the window's buttons, in the page's own pixels.
+
+    They stay as large as they are when the page is zoomed. None without `install_title_bar`.
+    """
+    if _bar is None:
+        return None
+    return 0 if _bar.full_screen else round((_bar.ends + LIGHTS_GAP) / _bar.zoom, 1)
+
+
+def drag_window() -> None:
+    """The mouse, held down on an empty part of the page's top row, takes the window along."""
+
+    def drag() -> None:
+        from AppKit import NSEvent
+
+        if _bar is None or _bar.pressed is None or not NSEvent.pressedMouseButtons() & 1:
+            return  # let go of in the meantime
+        # With the event of the movement, which is the current one, the window stays where it is.
+        _bar.window.performWindowDragWithEvent_(_bar.pressed)
+
+    on_main_thread(drag)
+
+
+def title_bar_double_click() -> None:
+    """What System Settings says a double click on a window's title bar does."""
+
+    def act() -> None:
+        from Foundation import NSUserDefaults
+
+        if _bar is None:
+            return
+        does = NSUserDefaults.standardUserDefaults().stringForKey_("AppleActionOnDoubleClick")
+        if does == "Minimize":
+            _bar.window.performMiniaturize_(None)
+        elif does != "None":
+            _bar.window.performZoom_(None)
+
+    on_main_thread(act)
 
 
 def _call(name: str) -> None:
