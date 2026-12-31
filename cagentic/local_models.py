@@ -833,6 +833,8 @@ def _held(m: dict) -> dict:
         "size": size,
         "vram": round(size * (1 - share)),
         "cpu_percent": round(share * 100),
+        # As in the list of models: what it only found, of another program, can be of any kind.
+        "mixture": hardware.is_mixture(m["id"], "" if m.get("external") else "moe"),
         "context": m["context"],
         "file_size": m["size"] if m["state"] == "loading" else 0,
         "idle_minutes": magnitude.idle_minutes(),

@@ -51,6 +51,11 @@ publishes a release.
 - **Also while it writes a file.** That takes a minute or more, nothing can be shown before the file
   is complete, and until then there was one sentence with a dot behind it, or "Thinking 12s" that
   stood still. Now the line says "Writing a file tea.html" and counts on.
+- **A reply that ends because the context is full says so,** and where to raise it. "Longest reply",
+  which had nothing to do with it, was what it named.
+- **Tuning no longer warns about the model we recommend.** A mixture of experts is made to run with a
+  part of it on the processor. It said "Runs well" in one place, and "that makes it slower", in
+  orange, in the other.
 - **A model that thinks in circles is stopped** and asked for its answer, without more thoughts. A
   small one went through the same paragraph thirty times in six minutes, and would have gone on until
   its context was full. All there was to see was "Thinking".

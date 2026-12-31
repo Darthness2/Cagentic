@@ -909,6 +909,20 @@ def test_a_shorter_context_is_no_advice_where_there_is_little_room_already(gw, p
         assert ("A shorter context leaves more room on the card." in local.says()) is helps
 
 
+def test_a_mixture_of_experts_partly_on_the_processor_is_no_warning(gw, pg):
+    # "Best for this computer", "Runs well", and then Tuning said of it, in orange, that it is slow.
+    local = Local(pg)
+    pg.evaluate("openSettings('tuning')")
+    for mixture in (True, False):
+        local.loaded(context=32768, cpu_percent=40, mixture=mixture)
+        until(lambda m=mixture: ("which suits this kind of model" in local.says()) is m)
+        assert "40% of it runs on the processor" in local.says()
+        assert ("That makes it slower" in local.says()) is not mixture
+        assert "A shorter context leaves more room on the card." in local.says()
+        orange = pg.evaluate("document.querySelector('#tnLoaded').classList.contains('pending')")
+        assert orange is not mixture
+
+
 def test_a_context_length_is_judged_while_it_is_typed(gw, pg):
     # 32768 was typed, and neither the slider nor the words under the label moved until the keyboard
     # left the field. Whether it counts could only be guessed.

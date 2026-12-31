@@ -99,6 +99,20 @@ def _until(check) -> None:
         time.sleep(0.01)
 
 
+@pytest.mark.parametrize(
+    ("name", "family", "mixture"),
+    [
+        ("qwen4:35b-a3b", "qwen4", True),  # by its name
+        ("my-own-name", "qwen3moe", True),  # by its kind
+        ("llama3.3:70b", "llama", False),
+    ],
+)
+def test_a_loaded_model_says_whether_a_part_on_the_processor_is_fine(name, family, mixture) -> None:
+    """A mixture of experts is recommended for just that, and Tuning called it slow, in orange."""
+    row = model_memory._loaded_row({"name": name, "details": {"family": family}, "size": 100})
+    assert (row["mixture"], row["cpu_percent"]) == (mixture, 100)
+
+
 def test_a_load_is_reported_while_it_runs_and_when_it_is_in() -> None:
     fake = FakeOllama()
     fake.gate.clear()

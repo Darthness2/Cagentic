@@ -5186,10 +5186,16 @@ function memDetail(row){
   return ['Loaded'+(row.size?', using '+fmtSize(row.size):''),memSlow(row)||memStays(row)].filter(Boolean).join(' · ');
 }
 function memSlow(row){ return row.cpu_percent>0&&!mem.unified?(row.cpu_percent<100?'partly ':'')+'on the processor':''; }
+// A mixture of experts is made for a part of it on the processor, and is what we recommend for just that
+// ("Best for this computer", "Runs well"). Tuning then said in orange that it is slow.
+function memFine(row){ return !!row.mixture&&row.cpu_percent<100&&memSet(row)==null; }
+// How many layers the person put on the graphics card, if that is what the model was loaded with.
+function memSet(row){ return row.reload||isBig(row.name)?null:(state.settings.tuning||{}).num_gpu??null; }
 // Why it is slow. With all of it on the processor there may be no graphics card to blame at all.
 function memWhy(row){
-  const share=row.cpu_percent, set=isBig(row.name)?null:(state.settings.tuning||{}).num_gpu;
-  if(set!=null&&!row.reload) return (share<100?share+'% of it':'All of it')+' runs on the processor, because “Layers on the graphics card” is '+set+' in Settings > Tuning. That makes it slower.';
+  const share=row.cpu_percent, set=memSet(row);
+  if(set!=null) return (share<100?share+'% of it':'All of it')+' runs on the processor, because “Layers on the graphics card” is '+set+' in Settings > Tuning. That makes it slower.';
+  if(memFine(row)) return share+'% of it runs on the processor, which suits this kind of model: it uses only a small part of itself for each word.';
   return share<100?share+'% of it runs on the processor, because the graphics card is too small for all of it. That makes it slower.'
     :'It runs on the processor alone, which makes it slower.';
 }
@@ -7705,7 +7711,7 @@ function tnPaintStatus(){
   const other=isBig(spec)||st.kind==='cloud';
   document.querySelectorAll('#stPane-tuning [data-runs]').forEach(el=>{ el.hidden=(el.dataset.runs==='other')!==other; });
   if(now.textContent!==text) now.textContent=text;
-  now.classList.toggle('pending',slow);
+  now.classList.toggle('pending',slow&&!memFine(row));
 }
 function tnFieldOk(el){ stFieldError(el,''); if(el.dataset.tune==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint'); }
 function tnForget(){ document.querySelectorAll('#stPane-tuning [aria-invalid]').forEach(tnFieldOk); }
