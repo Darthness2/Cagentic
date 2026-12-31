@@ -1149,6 +1149,44 @@ def test_a_magnitude_that_is_too_busy_to_answer_is_not_taken_for_an_idle_one(
     assert not served[0].ended
 
 
+@pytest.mark.parametrize("asked_for", ["a load", "a message"])
+def test_what_it_was_asked_for_and_has_not_begun_is_not_nothing_to_do(
+    cli, served, server, monkeypatch, asked_for
+):
+    # Its list says "installed" until it has taken the order to load, which was 20 s and more before
+    # a first one. Cagentic took it for idle, and the load failed with "Magnitude closed while it
+    # was loading this model" (GitHub's Windows machine with a shorter `REST`, Dec 2026).
+    cli.models = [record(INSTALLED)]
+    begins, run = threading.Event(), magnitude.subprocess.run
+
+    def slowly(command, **kwargs):
+        if command[1:3] == ["models", "load"]:
+            begins.wait(5)
+        return run(command, **kwargs)
+
+    def answer(_body):
+        begins.wait(5)
+        return 200, json.dumps({"choices": [{"message": {"content": "Hello."}}]}).encode()
+
+    monkeypatch.setattr(magnitude.subprocess, "run", slowly)
+    server.reply = answer
+    asked = {
+        "a load": lambda: magnitude.engine.act("load", MODEL),
+        "a message": lambda: _client(server).chat(MODEL, [{"role": "user", "content": "Hi"}]),
+    }
+    assert magnitude.engine.ensure()
+    order = threading.Thread(target=asked[asked_for], daemon=True)
+    order.start()
+    time.sleep(0.5)
+    assert not served[0].ended
+    begins.set()
+    order.join(5)
+    deadline = time.monotonic() + 5
+    while not served[0].ended and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert served[0].ended  # nothing came of it here, so nobody needs it any more
+
+
 def test_a_message_in_the_moment_it_ends_starts_it_again(cli, served, monkeypatch):
     cli.models = [record(INSTALLED)]
     ending, end = threading.Event(), _Process.terminate
