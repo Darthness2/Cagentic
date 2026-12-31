@@ -274,6 +274,17 @@ def test_a_reply_cut_at_a_limit_says_so(make) -> None:
     assert engine.messages[-1]["ending"] == done.data["ending"]
 
 
+@pytest.mark.parametrize("longest, full", [(-1, True), (200, False)])
+def test_a_full_context_is_named_where_that_is_the_limit(make, longest, full) -> None:
+    """Nobody had set a limit, and "continue" only gets a little further each time."""
+    config = {"ollama": {"num_predict": longest}}
+    engine = make([("delta", "This stops in the mid"), {"stop_reason": "length"}], config=config)
+    engine.client.num_ctx = 4096
+    [done] = [e for e in engine.submit_message("hi") if e.kind == "done"]
+    text = done.data["ending"]["text"]
+    assert ("context length in Settings > Tuning" in text) is full and "continue" in text
+
+
 def test_a_limit_spent_on_thinking_is_not_asked_for_again(make) -> None:
     engine = make([("thinking", "hm hm hm"), {"stop_reason": "length"}])
     done = list(engine.submit_message("hello"))[-1]

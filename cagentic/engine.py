@@ -3103,6 +3103,9 @@ class QueryEngine:
         """What to say under a reply that ended before the model was done. It just stopped, in
         the middle of a sentence, and nothing said why or how to get the rest."""
         if reply.end == "length":
+            # Only Ollama lets a reply run until its context is full.
+            capped = tuning.read(self.config, "num_predict") > 0
+            full = hasattr(self.client, "num_ctx") and not capped
             if not answered:
                 if getattr(self.client, "takes_effort", False) and not hasattr(
                     self.client, "num_predict"
@@ -3112,18 +3115,18 @@ class QueryEngine:
                         "The model ran out of room while it was still thinking, so there is no "
                         "answer. Turn thinking off in Settings > Tuning, or choose a lower effort."
                     )
-                # Only Ollama lets a reply run until its context is full.
-                capped = tuning.read(self.config, "num_predict") > 0
-                room = "context length" if hasattr(self.client, "num_ctx") and not capped else ""
                 return _failed(
                     "The model ran out of room while it was still thinking, so there is no answer. "
-                    f"Turn thinking off, or raise the {room or 'longest reply'}, in Settings > "
-                    "Tuning."
+                    f"Turn thinking off, or raise the {'context length' if full else 'longest reply'}"
+                    ", in Settings > Tuning."
                 )
-            return {
-                "how": "length",
-                "text": 'The reply reached its length limit. Say "continue" to get the rest.',
-            }
+            text = 'The reply reached its length limit. Say "continue" to get the rest.'
+            if full:
+                text = (
+                    'The reply ends here because the model\'s context is full. Say "continue" to get '
+                    "the rest, or raise the context length in Settings > Tuning."
+                )
+            return {"how": "length", "text": text}
         if reply.end == "circles":
             return _failed(
                 "The model kept thinking the same thing over and over, so Cagentic stopped it. Turn "
