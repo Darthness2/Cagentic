@@ -4,6 +4,12 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **You can always get back to a regenerated reply.** When the first reply was stopped or failed before
+  its first word, going back to it (1/2) left no arrows to return to the new one. They now stand under
+  the line that says how it ended.
+
 ## 0.7.1.1 — 2026-12-31
 
 - **The Mac window has no grey bar above it any more.** The red, yellow and green buttons sit in the

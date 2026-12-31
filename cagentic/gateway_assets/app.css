@@ -3164,6 +3164,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .msg-actions.reply { align-items: center; margin-left: -8px; }
 /* Which of several versions this is stays in sight: nothing else says that there are more. */
 .msg-row.versioned .msg-actions { opacity: 1; transform: none; }
+.msg-row.assistant.tool-only.versioned .msg-actions.reply { display: flex; }
 .versions { display: inline-flex; align-items: center; color: var(--text-dim); font: var(--fs-xs)/1.4 var(--ui); font-variant-numeric: tabular-nums; }
 .versions button { width: 24px; }
 .versions button:first-child .ico { transform: scaleX(-1); }
@@ -3433,7 +3434,8 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 }
 .j-thread > .note-row.ending { padding-left: 0; }
 .note-row.ending > .ico { width: 18px; height: 18px; margin: 2px 6px 0; color: var(--hot); }
-.note-row.ending > :is(.note-text, .note-acts) { grid-column: 2; }
+.note-row.ending > :is(.note-text, .note-acts, .versions) { grid-column: 2; }
+.note-row.ending > .versions { justify-self: start; margin: var(--s-1) 0 0 -8px; }
 .note-row.ending.err .note-text { color: var(--text); max-width: var(--measure); overflow-wrap: anywhere; }
 .note-row.ending .note-acts { margin: var(--s-3) 0 0; }
 .note-row.ending .note-act { font-size: var(--fs-sm); }
@@ -3524,7 +3526,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 @media print {
   @page { margin: 16mm 14mm; }
   body > :not(#app), #app > :not(.main-area), .chat-stage > :not(.center-stack), .center-stack > :not(.chat-log),
-  .msg-actions, .msg-act-btn, .cb-copy, .pn-copy, .done-stats, .note-acts { display: none !important; }
+  .msg-actions, .msg-act-btn, .cb-copy, .pn-copy, .done-stats, .note-acts, .versions { display: none !important; }
   html, body, #app, .main-area, .chat-stage, .center-stack, .chat-log {
     display: block; position: static; width: auto; height: auto; min-height: 0; max-height: none; margin: 0; padding: 0;
     overflow: visible; background: none; -webkit-mask-image: none; mask-image: none;
