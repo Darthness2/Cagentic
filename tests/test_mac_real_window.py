@@ -123,6 +123,18 @@ class Window:
         places = [self.middle(button) for button in ("#closeSessionsBtn", "#logsBtn")]
         return max(places)  # the other is off the screen, or nowhere
 
+    def places(self) -> dict[str, list]:
+        """The three buttons of the window and the one beside them, once they stand still. The sidebar
+        slides, and on a slow Mac it was still under way after 0.8 s: the button was measured there."""
+        last: dict[str, list] = {}
+        for _ in range(20):
+            now = {"lights": self.lights(), "toggle": self.toggle()}
+            if now == last:
+                break
+            last = now
+            time.sleep(0.3)
+        return last
+
     def click(self, x: float, y: float) -> None:
         self.mouse((5, x, y), (1, x, y), (2, x, y))
 
@@ -152,14 +164,14 @@ def look_at(app: Any, seen: dict) -> None:
     time.sleep(1)
     window.picture("2-open")
     seen["the page begins at"] = window.js("innerHeight") * app._zoom() - window.frame()[3]
-    seen["open"] = {"lights": window.lights(), "toggle": window.toggle()}
+    seen["open"] = window.places()
 
     closed = "document.body.classList.contains('sidebar-collapsed')"
     window.click(*window.middle("#closeSessionsBtn"))
     seen["a click closed the sidebar"] = until(lambda: window.js(closed), 3)
     time.sleep(0.6)
     window.picture("3-closed")
-    seen["closed"] = {"lights": window.lights(), "toggle": window.toggle()}
+    seen["closed"] = window.places()
     window.click(*window.middle("#logsBtn"))
     seen["a click opened it"] = until(lambda: not window.js(closed), 3)
     time.sleep(0.6)
@@ -182,11 +194,11 @@ def look_at(app: Any, seen: dict) -> None:
 
     app.window.resize(800, 560)
     time.sleep(0.5)
-    seen["smaller"] = {"lights": window.lights(), "toggle": window.toggle()}
+    seen["smaller"] = window.places()
     app.zoom(1), app.zoom(1)
     time.sleep(0.8)
     window.picture("4-zoomed")
-    seen["zoomed"] = {"lights": window.lights(), "toggle": window.toggle()}
+    seen["zoomed"] = window.places()
     app.zoom(0)
     time.sleep(0.5)
 
@@ -206,10 +218,7 @@ def look_at(app: Any, seen: dict) -> None:
     until(lambda: window.js(room) != "0px", 10)
     time.sleep(1.5)
     window.picture("6-after-full-screen")
-    seen["after full screen"] = {
-        "lights": window.lights(),
-        "toggle": window.toggle(),
-    }
+    seen["after full screen"] = window.places()
 
 
 def inside(notes: Path) -> None:
