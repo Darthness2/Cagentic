@@ -2626,6 +2626,8 @@ def search_library(
                 "url": f"https://ollama.com/library/{entry['name']}",
             }
         )
+    if not query.strip():  # to look around in: on a laptop it began with what can't run there
+        out.sort(key=lambda row: set(row["fits"].values()) == {"no"})
     return out
 
 

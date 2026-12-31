@@ -883,6 +883,27 @@ def test_a_finished_download_whose_model_is_gone_again_is_not_offered(dialog: Di
     assert row.count() == 0
 
 
+def test_a_deleted_model_is_not_counted_among_the_loaded_ones(dialog: Dialog) -> None:
+    """ "3 models loaded" stood over the two rows that were left, until the page looked again."""
+    names = ["gemma3:4b", "llama3.2:3b", "qwen3:4b"]
+
+    def loaded(names: list[str]) -> dict:
+        rows = [{"name": n, "state": "loaded", "size": 2 * GB, "error": ""} for n in names]
+        return {"available": True, "ollama": "running", "big": False, "models": rows}
+
+    dialog.says[INSTALLED] = {"available": True, "models": [model(n) for n in names]}
+    dialog.says[LOADED] = loaded(names)
+    dialog.open("Installed")
+    total = dialog.page.locator("#modelsModal [data-mem-total]:visible")
+    sync_api.expect(total).to_contain_text("3 models loaded")
+    dialog.page.evaluate("clearTimeout(mem.timer)")  # its next look by itself is far off
+    left = {"available": True, "models": [model(n) for n in names[1:]]}
+    dialog.says["/api/models/delete"] = dialog.says[INSTALLED] = left
+    dialog.says[LOADED] = loaded(names[1:])
+    dialog.delete()
+    sync_api.expect(total).to_contain_text("2 models loaded", timeout=1000)
+
+
 # -- a repository's files -----------------------------------------------------------
 
 
@@ -1163,6 +1184,45 @@ def test_the_library_knows_a_model_that_came_from_hugging_face(dialog: Dialog) -
     lead = page.locator("#mbQuants .mb-quant.lead")
     for text in ("You have it from unsloth", "8B", "9 GB", "Use"):
         expect(lead).to_contain_text(text)
+
+
+def test_the_library_shows_the_size_that_is_here_first(dialog: Dialog) -> None:
+    """The list said "Installed", and the page behind it "Recommended for this computer: 14B" with
+    seven other sizes folded away, one of which was the one on this computer."""
+    page, expect = dialog.page, sync_api.expect
+    here = [model("qwen3:4b", 3 * GB), model("qwen3:8b", 5 * GB)]
+    dialog.says[INSTALLED] = {"available": True, "models": here}
+    sizes = ["0.6b", "1.7b", "4b", "8b", "14b", "30b", "32b", "235b"]
+    family = {**FAMILIES[0], "sizes": sizes, "best": "14b", "fits": dict.fromkeys(sizes, "good")}
+    dialog.says[LIBRARY] = {"results": [family]}
+    dialog.open("Lib")
+    page.click("#mbList [role=option]")
+    lead = page.locator("#mbQuants .mb-quant.lead")
+    for text in ("On this computer", "4B", "Use"):
+        expect(lead.nth(0)).to_contain_text(text)
+    for text in ("On this computer", "8B", "Use"):
+        expect(lead.nth(1)).to_contain_text(text)
+    for text in ("Recommended for this computer", "14B", "Download"):
+        expect(lead.nth(2)).to_contain_text(text)
+    expect(page.locator("#mbQuants .mb-fold")).to_have_text("5 other sizes")
+    # The one that was typed goes first, whatever is here.
+    dialog.says[LIBRARY] = {"results": [{**family, "asked": "30b"}]}
+    page.fill("#mbSearch", "qwen3:30b")
+    expect(page.locator("#mbList [role=option]")).to_contain_text("30B runs well")
+    page.click("#mbList [role=option]")
+    expect(lead.nth(0)).to_contain_text("The one you asked for")
+
+
+def test_a_model_with_one_size_is_not_spoken_of_as_several(dialog: Dialog) -> None:
+    """ "All of these are too big", and below it "Bigger models answer better": there was one."""
+    page, expect = dialog.page, sync_api.expect
+    family = {**FAMILIES[0], "sizes": ["122b"], "best": "", "fits": {"122b": "no"}}
+    dialog.says[LIBRARY] = {"results": [family]}
+    dialog.open("Lib")
+    page.click("#mbList [role=option]")
+    choices = page.locator("#mbQuants")
+    expect(choices).to_contain_text("This model is too big for this computer. It would be very slow")
+    expect(choices).not_to_contain_text("Bigger models")
 
 
 # -- what people paste ----------------------------------------------------------------

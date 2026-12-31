@@ -1018,6 +1018,20 @@ def test_enter_held_in_the_menu_sends_no_message(gw, pg) -> None:
     expect(pg.locator(".user-message-text")).to_have_text("Write a poem about Berlin")
 
 
+def test_with_no_other_model_here_the_way_out_is_to_get_one(pg, ollama) -> None:
+    """ "Try another model" opened a menu that held the model that had just failed, and nothing else."""
+    ollama.names[:] = [QWEN]
+    pg.evaluate("loadModelCatalog()")
+    until(pg, "readyModels().length === 1")
+    ollama.script.fail = ModelMemoryError("This model ran out of memory.")
+    pg.fill("#input", "hello there")
+    pg.press("#input", "Enter")
+    ways = pg.locator(".ending .note-act")
+    expect(ways.first).to_have_text("Get another model", timeout=15000)
+    ways.first.click()
+    expect(pg.locator("#modelsModal")).to_be_visible()
+
+
 def test_a_missing_model_is_replaced_or_fetched_from_the_reply_that_missed_it(gw, pg, ollama):
     """A model can be deleted in a terminal. The chat said "Download it under Models" and the rest,
     finding it there and sending the message again, was up to you."""
@@ -1212,6 +1226,26 @@ def test_a_load_that_fails_under_a_message_is_told_once(gw, pg, ollama, monkeypa
     pg.evaluate("memPoll()")
     expect(pg.locator("#msState")).to_have_text("Couldn\u2019t load")
     expect(pg.locator("#appToast.show")).to_have_count(0)
+
+
+def test_the_notice_about_a_failed_load_makes_way_for_the_next_message(
+    pg, ollama, monkeypatch
+) -> None:
+    """It stayed for its eight seconds, over the question that was asked meanwhile, and said word for
+    word what the line under that question said."""
+
+    def load(*_a, **_k):
+        raise ModelMemoryError("This model ran out of memory.")
+
+    monkeypatch.setattr(ollama, "load", load)
+    notice = pg.locator("#appToast.show")
+    pg.evaluate("m => loadModel(m)", QWEN)
+    expect(notice).to_contain_text("This model ran out of memory.")
+    pg.fill("#input", "hi")
+    pg.press("#input", "Enter")
+    expect(notice).to_have_count(0, timeout=1000)
+    expect(pg.locator(".ending .note-text")).to_have_text("This model ran out of memory.")
+    expect(notice).to_have_count(0)
 
 
 def test_a_second_try_to_load_takes_back_what_was_said_of_the_first(
