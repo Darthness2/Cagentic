@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from test_using_a_model import needs_node, page
 
 from cagentic.agent import Agent
@@ -135,6 +136,29 @@ def test_the_page_keeps_it_too() -> None:
     assert shown == list(_NAMES.values())
     # A piece out of a message, where the search has found something.
     assert page("plainTitle('the answer**: it is')", "plainTitle") == "the answer: it is"
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "Title: Binary search",
+        "**Title:** Binary search",
+        "**Title: Binary search**",
+        "# Title: Binary search",
+        'Title: "Binary search"',
+        "Title:\n\nBinary search",
+        "Here's a short title for this conversation: Binary search.",
+        "Titel: Binary search",
+    ],
+)
+def test_a_chat_is_not_called_title(said) -> None:
+    # Qwen3 0.6B: "Title: A Lighthouse of Time and Light", in the sidebar and above the chat.
+    assert _as_title(said) == "Binary search"
+
+
+@pytest.mark.parametrize("name", ["Title search in SQL", "Choosing a title: some tips"])
+def test_a_chat_about_titles_keeps_its_name(name) -> None:
+    assert _as_title(name) == name
 
 
 def test_a_model_thinking_out_loud_is_not_a_chat_title() -> None:

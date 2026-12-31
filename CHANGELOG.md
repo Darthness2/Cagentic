@@ -70,6 +70,8 @@ publishes a release.
 - **A model that can't find its end is stopped.** When a reply fills the context, Ollama lets the
   model forget the question and write on, so "Hello, Hello, Hello" went on for ever. A reply ends now
   when it is as long as the whole context.
+- **A chat is no longer called "Title: Binary search".** Small models put that in front of the name
+  they are asked for.
 - **Tuning no longer warns about the model we recommend.** A mixture of experts is made to run with a
   part of it on the processor. It said "Runs well" in one place, and "that makes it slower", in
   orange, in the other.

@@ -670,14 +670,27 @@ _EMPHASIS = re.compile(
 )
 
 
+# What a small model puts in front of the title it was asked for.
+_HERE_IT_IS = re.compile(
+    r"^(?:(?:sure[,!.]?|here['’]?s|here is|an?|the|your|short|chat|conversation|suggested)\s+)*"
+    r"(?:title|titel|titre|título|titolo|başlık)"
+    r"(?:\s+for\s+(?:this|the|your|our)\s+(?:chat|conversation))?\s*[:：]\s*",
+    re.IGNORECASE,
+)
+
+
 def _as_title(text: str) -> str:
     """The chat title in a model's reply; "" when what it wrote isn't one."""
-    line = next((ln for ln in text.splitlines() if ln.strip()), "")
-    # A model often answers in Markdown even when asked for plain words, and
-    # "**Binary search**" then sat in the sidebar with its asterisks. Only marks go, though:
-    # "Fix my_file_name.py" was called "Fix myfilename.py" (the page's `plainTitle` is the same).
-    line = re.sub(r"^\s*(?:#{1,6}|[-*+>])\s+|`+", "", line).strip()
-    line = _EMPHASIS.sub(r"\1\3", line).rstrip(".,;:").strip()
+    line = ""
+    for line in text.splitlines():
+        # A model often answers in Markdown even when asked for plain words, and
+        # "**Binary search**" then sat in the sidebar with its asterisks. Only marks go, though:
+        # "Fix my_file_name.py" was called "Fix myfilename.py" (the page's `plainTitle` is the same).
+        line = re.sub(r"^\s*(?:#{1,6}|[-*+>])\s+|`+", "", line).strip()
+        # "Title: A lighthouse", or "Title:" on a line of its own, which was the name then.
+        line = _HERE_IT_IS.sub("", _EMPHASIS.sub(r"\1\3", line)).rstrip(".,;:").strip()
+        if line:
+            break
     if not re.search('["“”]', line[1:-1]):  # around all of it, not around its first word
         line = line.strip("\"'“”").rstrip(".,;:").strip()
     # Asked for 3-6 words. A template that ignores "don't think" answers with the start of its
