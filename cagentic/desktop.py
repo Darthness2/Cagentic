@@ -580,6 +580,7 @@ class SingleInstance:
         self._server: socket.socket | None = None
         self._key = secrets.token_hex(16)
         self._lock_file: Any = None
+        self.older = ""  # the version of the running one, if this launch is a newer one
 
     def stays(self, quietly: bool = False) -> bool:
         """Whether this launch is the one that goes on; else the running one has been told.
@@ -591,6 +592,8 @@ class SingleInstance:
             desktop_windows.hand_over_focus()
         while True:
             answer = self._ask("ping" if quietly else "show")
+            if answer == "ok":
+                self.older = self._version_running()
             if answer in ("ok", "updating"):  # an update opens the new version by itself
                 return False
             if answer == "quitting" or self._lock() or time.monotonic() > deadline:
@@ -598,6 +601,16 @@ class SingleInstance:
                 return True
             # Somebody has the lock and doesn't answer: it was launched in the same moment.
             time.sleep(0.05)
+
+    def _version_running(self) -> str:
+        """What the running one is, if it is older than this one. Before 0.7.2 it didn't say."""
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
+        version = str(data.get("version") or "")
+        older = updater.is_newer(__version__, version or "0.7.1")
+        return (version or "0.7.1 or earlier") if older else ""
 
     def alone(self) -> bool:
         """Whether no other Cagentic is left, not even one that is quitting."""
@@ -665,7 +678,8 @@ class SingleInstance:
         self._server = server
         port = server.getsockname()[1]
         try:
-            self._path.write_text(json.dumps({"port": port, "key": self._key}), encoding="utf-8")
+            mine = {"port": port, "key": self._key, "version": __version__}
+            self._path.write_text(json.dumps(mine), encoding="utf-8")
             if os.name != "nt":
                 os.chmod(self._path, 0o600)
         except OSError:
@@ -2058,6 +2072,13 @@ def main(argv: list[str] | None = None) -> int:
     app.instance = instance = SingleInstance(app.bring_forward, app.ending, app._quit_now)
     if not instance.stays(quietly=background):
         _log.info("Cagentic is already running; this launch ends")
+        if instance.older and not background:
+            # Installed by hand over one that stays in the tray, which came forward: the new
+            # version was there, and what opened was the old one, for days.
+            _show_fatal(
+                f"Cagentic {__version__} is installed, but an older one ({instance.older}) is still "
+                f"running, and that is the window you see.\n\n{OPEN_AGAIN}"
+            )
         return 0
     _hold_running_mutex()
     # After the single-instance check, so only the copy that actually runs rewrites it.

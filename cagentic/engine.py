@@ -1396,8 +1396,16 @@ def process_user_input(raw: str, workspace: Path | None = None, home: Path | Non
                 pictures.append(p.name)
                 attachments.append(f"--- @{p}  {_PICTURE_HERE} ---")
             else:
-                problems.append(f"{p.name}: this picture is too large or can't be opened.")
-                attachments.append(f"--- @{p} (image too large or unreadable) ---")
+                size = p.stat().st_size if p.is_file() else 0
+                if size > _MAX_IMAGE_BYTES:
+                    problems.append(
+                        f"{p.name}: this picture is too large ({size / 1024**2:.0f} MB, and 8 MB "
+                        "is the limit). Save a smaller copy of it, or take a screenshot of it."
+                    )
+                    attachments.append(f"--- @{p} (image too large, not attached) ---")
+                else:
+                    problems.append(f"{p.name}: this picture can't be opened.")
+                    attachments.append(f"--- @{p} (image unreadable) ---")
             continue
         # @-mentioning a PDF, Word or Excel file inlines its extracted text, same as
         # any plain file — so "summarize @report.pdf" works in one shot.
@@ -2006,6 +2014,7 @@ class QueryEngine:
         self._turn_started = time.monotonic()
         self._read_cache: dict = {}
         self._request_tokens = 0
+        self._request_window = 0  # see `_too_long`
         self._refusals = 0
         self._warned_window = 0
         self._told_cut: list[str] = []
@@ -2425,7 +2434,9 @@ class QueryEngine:
         guess = sent, int(min(sent, self.context_window() or sent) * 0.7)
         counted, limit = _context_overflow(str(error)) or guess
         self._learn_size(counted)
-        self._refused_window[self._spec] = (limit, self._window_told())
+        # By the settings the request was sent with. A longer context chosen while the reply was
+        # being written had this refusal, which was about the short one, held against it.
+        self._refused_window[self._spec] = (limit, self._request_window or self._window_told())
         return True
 
     def _as_the_chat_began(self, what: str, items: dict[str, str], text: str) -> str:
@@ -3428,6 +3439,7 @@ class QueryEngine:
                 messages.append({"role": "user", "content": self._nudge})
         # What we think this request costs, to compare with what the model says it cost.
         self._request_tokens = estimate_tokens(messages) + self._tool_schema_tokens()
+        self._request_window = self._window_told()
         return messages
 
     def _chat_once(self, *, yield_deltas: bool):

@@ -343,6 +343,18 @@ def test_a_refusal_for_length_is_answered_with_a_shorter_request(chat):
     assert engine.context_window() == 8192
 
 
+def test_a_longer_context_chosen_during_a_reply_is_not_held_to_the_refusal_of_the_short_one(chat):
+    refusal = OllamaError(
+        "chat HTTP 400: request (30000 tokens) exceeds the available context size (8192 tokens)"
+    )
+    engine = chat(Model(refusal, "Here you are."), num_ctx=8192)
+    engine.messages += _turn("question", "answer " + "word " * 900)
+    engine._request_window = engine._window_told()  # sent, and then the person raises it
+    engine.config["ollama"]["num_ctx"] = 32768
+    assert engine._too_long(refusal)
+    assert engine.context_window() == 32768
+
+
 def test_ollama_is_asked_to_refuse_instead_of_cutting_in_silence(chat, monkeypatch):
     # Its default is to read half a window of what is too long, and say nothing.
     from cagentic import ollama_client

@@ -3199,6 +3199,7 @@ def _in_browser(ctx: ToolContext, action: str, timeout: float = 30.0, **params: 
         return {"result": result}
     if "tab" in result:
         bridge.last_tab = (reply, result["tab"])
+        bridge.last_state = id(ctx.state)
     return result
 
 

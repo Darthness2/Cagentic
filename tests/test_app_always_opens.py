@@ -460,3 +460,17 @@ def test_a_port_that_is_taken_and_must_be_used_is_said_in_words(tmp_path):
         assert cli._run_runtime(options) == 1
     assert result["error"].startswith(f"Another program on this computer uses port {port}")
     assert "Errno" not in result["error"]
+
+
+def test_who_had_left_the_app_acting_without_asking_hears_once_that_it_asks(tmp_path):
+    def told() -> list[str]:
+        with the_app(tmp_path, "") as app:
+            return [n["title"] for n in app.ask("/api/notices")[1]["items"]]
+
+    assert told() == []
+    write_config(yolo=True)
+    assert told() == ["Cagentic asks before it acts"]
+    with the_app(tmp_path, "") as app:
+        (note,) = app.ask("/api/notices")[1]["items"]
+        app.ask("/api/notices", {"id": note["id"], "action": "dismiss"})
+    assert told() == []

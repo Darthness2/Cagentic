@@ -77,6 +77,11 @@ class Call:
             self._cut()
         self._over.set()
 
+    def cut(self) -> None:
+        """End the request that is under way, and leave the call open for the next one."""
+        with self._lock:
+            self._cut()
+
     def wait(self, seconds: float) -> bool:
         """Sleep, but not on after `hang_up()`. Whether that has come."""
         return self._over.wait(seconds)

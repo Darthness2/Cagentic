@@ -295,6 +295,7 @@ class BrowserBridge:
         self._page_port = 0  # where the page is, when this is the app
         # The tab the assistant used last, and the reply it did that for.
         self.last_tab: tuple[object, int | None] = (None, None)
+        self.last_state = 0  # whose reply that was, for `page_for`
         # Token rejections are throttled — see note_auth_failure().
         self._auth_warn_at = 0.0
         self._auth_warn_suppressed = 0
@@ -676,6 +677,29 @@ class BrowserBridge:
             }
 
     # -- agent side ---------------------------------------------------------
+
+    def page_for(self, state: Any, tab_id: object = None) -> str:
+        """Title and address of the page an action would happen on, or "".
+
+        Asked for the moment before somebody says yes: "Click: Send" named no page, and the tab
+        can have gone on to another one since the assistant looked at it.
+        """
+        if not self.is_connected():
+            return ""
+        answer = self.send("tabs", timeout=3.0)
+        tabs = answer.get("result") if answer.get("ok") else None
+        if not isinstance(tabs, list):
+            return ""
+        reply, last = self.last_tab
+        if tab_id is None and isinstance(reply, tuple) and self.last_state == id(state):
+            tab_id = last if reply[1] == getattr(state, "turn_index", 0) else None
+        by_id = [t for t in tabs if tab_id is not None and str(t.get("id")) == str(tab_id)]
+        # Without a tab, or when it has been closed, the extension takes the one being looked at.
+        for tab in by_id or [t for t in tabs if t.get("active")]:
+            title, url = (" ".join(str(tab.get(k) or "").split()) for k in ("title", "url"))
+            # The address first and by itself: a page can call itself whatever it likes.
+            return f"{url[:300]} ({title[:80]})" if title and url else url[:300]
+        return ""
 
     def send(self, action: str, params: dict | None = None, timeout: float = 30.0) -> dict:
         """Have the browser do something, and wait for what came of it.

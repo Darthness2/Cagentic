@@ -215,3 +215,32 @@ def test_the_sign_in_page_is_not_the_file(use, tmp_path):
     said = use(_Bridge(download=page))("browser_download", url="https://a.example/bill.pdf")
     assert said.startswith('ERROR: the site answered with a web page, "Sign in"')
     assert not (tmp_path / "downloads").exists()
+
+
+def test_the_approval_says_on_which_page_it_happens(use, monkeypatch):
+    """ "Click: Send" was all there was to say yes to. Which site it was on, it didn't say."""
+    from cagentic.permissions import describe_request
+
+    tabs = [
+        {"id": 7, "title": "Bank", "url": "https://bank.example/pay", "active": False},
+        {"id": 9, "title": "News", "url": "https://news.example/", "active": True},
+    ]
+    bridge = _Bridge(tabs=tabs, open={"tab": 7, "url": "https://bank.example/pay", "title": "Bank"})
+    monkeypatch.setattr(bridge, "is_connected", lambda: True)
+    run = use(bridge)
+    state = run.ctx.state
+
+    def asked(name, **args):
+        return describe_request(name, args, state).splitlines()
+
+    assert asked("browser_click", text="Send") == ["on: https://news.example/ (News)", "Send"]
+    run("browser_open", url="bank.example/pay")
+    assert asked("browser_click", text="Send")[0] == "on: https://bank.example/pay (Bank)"
+    assert asked("browser_eval", code="1", tab_id=9)[0] == "on: https://news.example/ (News)"
+    tabs[0]["url"] = "https://elsewhere.example/"  # it has gone on by itself
+    assert asked("browser_click", text="Send")[0] == "on: https://elsewhere.example/ (Bank)"
+    state.update(turn_index=state.turn_index + 1)
+    assert asked("browser_click", text="Send")[0] == "on: https://news.example/ (News)"
+
+    monkeypatch.setattr(bridge, "is_connected", lambda: False)
+    assert asked("browser_click", text="Send") == ["Send"], "without Chrome nothing is waited for"

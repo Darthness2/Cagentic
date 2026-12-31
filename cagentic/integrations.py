@@ -770,6 +770,11 @@ def _why(exc: Exception, connection: dict) -> str:
     expected = isinstance(exc, requests.RequestException)
     where = "" if expected else "\n" + "".join(traceback.format_tb(exc.__traceback__))
     _log.warning("calendar on %s: %s%s", host, type(exc).__name__, where)
+    if isinstance(exc, requests.exceptions.SSLError) and web.speaks_no_https(exc):
+        return (
+            f"{host} takes no secure connection there, so nothing was read. If that is right, its "
+            "address begins with http:// and not https://."
+        )
     if isinstance(exc, requests.exceptions.SSLError):
         return (
             f"The certificate of {host} was not accepted, so nothing was read. The address may be "

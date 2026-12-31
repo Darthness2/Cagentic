@@ -126,6 +126,9 @@ class TestImageMentions(unittest.TestCase):
         msg = process_user_input("see @big.png", workspace=self.root, home=self.root)
         self.assertFalse(msg.get("images"))
         self.assertIn("too large", msg["content"])
+        # What the person reads: which of the two it is, and what helps.
+        (said,) = msg["_attachment_problems"]
+        self.assertIn("too large (8 MB, and 8 MB is the limit). Save a smaller copy", said)
 
     def test_every_listed_suffix_takes_the_image_path(self) -> None:
         for suffix in sorted(_IMAGE_SUFFIXES):

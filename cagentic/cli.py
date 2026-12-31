@@ -3257,6 +3257,27 @@ def _window_closed(agent: Agent, shutdown: Callable[[], None]) -> None:
         time.sleep(0.02)
 
 
+def _say_that_it_asks_again() -> None:
+    """Told once ever, to somebody who had left "Act without asking" on.
+
+    An older version kept the switch from one start to the next. Now it ends with the app, so after
+    the update the first command waited for a yes, and nothing said why.
+    """
+    from . import proactive
+
+    try:
+        proactive.create_notification(
+            "Cagentic asks before it acts",
+            '"Act without asking" now ends when you quit Cagentic. You can turn it on again in '
+            "Settings.",
+            fingerprint="yolo-ends-with-the-app",
+            kind="notice",
+            expires_at=time.time() + 7 * 86400,
+        )
+    except Exception:  # a note must not keep the app from opening
+        logging.getLogger(__name__).warning("could not leave the note", exc_info=True)
+
+
 def _run_runtime(args: RuntimeOptions) -> int:
     """Run chat, one-shot, or the desktop app's backend after Click has validated syntax."""
     clean_up: list[Callable[[], None]] = []
@@ -3421,6 +3442,8 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
     _apply_automation_options(agent, args)
     if not args.dry_run:
         background.catch_up()
+        if desktop_mode and configured_yolo:
+            _say_that_it_asks_again()
     resumed_session = _resume_session(agent, args)
     if args.resume_id and resumed_session is None:
         return 1  # it used to answer in an empty chat instead

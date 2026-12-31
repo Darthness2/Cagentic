@@ -1171,6 +1171,23 @@ def _in_words(name: str, args: dict) -> dict:
         return args
 
 
+# What happens on a page that is open already. The others name an address themselves.
+_ON_A_PAGE: frozenset[str] = frozenset(
+    ("browser_click", "browser_fill", "browser_eval", "browser_close")
+)
+
+
+def _page_for(args: dict, state: AppState | None) -> str:
+    bridge = getattr(state, "browser", None)
+    if bridge is None or not hasattr(bridge, "page_for"):
+        return ""
+    try:
+        return bridge.page_for(state, args.get("tab_id"))
+    except Exception:  # Chrome that has gone meanwhile must not keep the prompt from being asked
+        _log.debug("could not look up the page", exc_info=True)
+        return ""
+
+
 def _mcp_request(args: dict, state: AppState | None) -> str:
     """A call to a connected tool: which one, what its server says it does, and what is sent there.
 
@@ -1236,6 +1253,8 @@ def describe_request(name: str, args: dict, state: AppState | None = None) -> st
         text = "\n".join(_lines(said.items()))
         if len(said) == 1 and key in _SAYS_IT_ALL:
             text = text.partition(": ")[2]
+        if name in _ON_A_PAGE and (page := _page_for(args, state)):
+            text = f"on: {page}\n{text}"
     text = _INVISIBLE.sub(lambda m: f"\\u{ord(m.group()):04x}", text).strip()
     if len(text) > REQUEST_MAX_CHARS:
         keep = REQUEST_MAX_CHARS // 2
