@@ -1221,7 +1221,9 @@ def test_a_model_with_one_size_is_not_spoken_of_as_several(dialog: Dialog) -> No
     dialog.open("Lib")
     page.click("#mbList [role=option]")
     choices = page.locator("#mbQuants")
-    expect(choices).to_contain_text("This model is too big for this computer. It would be very slow")
+    expect(choices).to_contain_text(
+        "This model is too big for this computer. It would be very slow"
+    )
     expect(choices).not_to_contain_text("Bigger models")
 
 
