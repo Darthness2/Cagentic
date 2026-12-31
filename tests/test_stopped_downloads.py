@@ -584,6 +584,7 @@ def test_of_two_that_would_write_one_file_only_the_later_waits(blobs, process):
     # A model in several files. After a dropped line each saw the other one at it, and both waited.
     first, later = pull_records.Records("its terminal"), pull_records.Records("Cagentic")
     first.begin("m", "m", "m")
+    time.sleep(0.05)  # within one step of Windows' clock, 16 ms, it goes by a name made at random
     theirs = pull_records._signs
     process()
     later.begin("m", "m", "m")
