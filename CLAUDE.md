@@ -411,8 +411,11 @@ after) and caches the answer per Ollama version. Anything but a clear no must le
 `model_memory.py` is the other half: loading a model into memory and freeing it
 (`/api/models/load`, `/unload`, `/loaded`). What is loaded is always Ollama's `/api/ps`
 answer; only the in-between states are kept there. A load must send the same `load`
-dials as a chat, or the next message reloads the model. Two loads that somebody waits for go in the
-order of `model_memory.turns`, never by the clock. `ollama_client._Use` tells from the time Ollama
+dials as a chat, or the next message reloads the model, so one that is changed during a reply waits
+for its end (`Gateway._late_dials`). Two loads that somebody waits for go in the
+order of `model_memory.turns`, never by the clock, and a chat whose model has no room beside the one
+that is answering waits for that reply (`Gateway._ahead_of`). Every row and event says what it waits
+for in `waits_for`, and the page has one sentence for each (`waitHint`). `ollama_client._Use` tells from the time Ollama
 will free a model whether another program has used it since; quitting leaves such a model alone.
 
 Which model answers has one rule per question. `Gateway._why_not(spec)`: can this one be chosen, and
@@ -420,6 +423,11 @@ if not, why, as a sentence. `Gateway.default_model`: what new chats begin with, 
 pick in the app, a terminal or Settings, and all that `config["model"]` ever holds; the open chat's
 model is another thing. `Gateway._model_after`: who comes next when that one is deleted, never a cloud
 model. On the page `modelNamed()` is what the header names and `choiceTaken()` what a message waits for.
+A choice belongs to a chat: routes take its id as `chat`, `chat.spec` is what was chosen and
+`chat.engine` keeps the old model until its reply has ended (`_use_chosen_model`). What a person reads
+is `model_names.title()`, of which the page's `modelTitle` is a copy, rule for rule (a test compares
+them). Ollama can have one file under several names and has it in memory once: compare with
+`Gateway._ids(spec)`, and `_model_id` is only for the name itself.
 What is known about a cloud key is `providers.check_cloud`'s to say. The terminal has the same list and
 names through `model_choice.py`, and downloads and loads through `terminal_models.Engines`.
 
@@ -459,6 +467,7 @@ because the HTTP API has no public route for them. Rules that matter:
   with near-daily releases. Retest chat, a tool call and `simplify()` before raising it.
 - We stop only the `magnitude serve` this process started. Listing models never starts it;
   picking, loading, messaging or deleting one of its models does, and so does a download.
+- With nothing loaded, the one we started ends after some minutes (`Engine._rest`): it kept 900 MB.
 - A load frees the other engine first and waits until it has left the memory
   (`Gateway._make_room`), since each sizes itself against free memory. Choosing alone frees nothing.
 - A stopped download is deleted, where Magnitude would keep it and resume. Ours are noted in
@@ -570,7 +579,8 @@ before when only one of them did.
   also has to tolerate an un-unlinkable SQLite file on Windows. A test whose model is a stand-in
   uses the fixture `model_is_there`.
 - No network in tests: providers, the gateway and MCP are exercised against
-  fakes. A test that needs Ollama running is a broken test.
+  fakes. A test that needs Ollama running is a broken test. `tests/conftest.py` answers a request to
+  any other computer with "no connection" and fails the test that made it.
 - `tests/e2e/` drives the web UI in a real browser (Playwright) against a
   scripted fake model. It skips when Playwright isn't installed; CI's `e2e` job
   installs it. Set `CAGENTIC_E2E_CHROMIUM` to reuse a local Chromium binary.

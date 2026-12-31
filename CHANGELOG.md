@@ -78,11 +78,23 @@ publishes a release.
   memory" and "Freeing its memory…".
 - **A message goes to the model you have just chosen,** however fast you type. It could still go to the
   one before. If the chosen model can't be had, the message comes back to the box and goes to nobody.
+- **A model you choose stays with the chat you chose it in,** also when you open another chat right
+  away or have two windows. One model could be shown while another one answered.
+- **A second chat waits for the first one's answer** when there is no room for both models, and says
+  so. It pushed the first one's model out of memory in the middle of a reply. The same goes for an
+  answer that another program, such as `ollama run`, is getting.
 - **The top of the window follows the model during a chat too.** It says at once when Ollama stops, and
   "Waiting for Ollama to answer" with what helps when it hangs. It went on saying "Loading".
 - **A model that can't be loaded comes with the step that helps:** a lower context length, room in
   memory, starting the engine, a fresh download of a file that is damaged, or installing Ollama again
   when the part of it that runs models is gone.
+- **The buttons under a failed reply go by what you have done since.** Once you chose another model,
+  wherever, the first one is "Try again with" its name. For a model that doesn't fit, another model
+  comes before the settings. A first message that is too long isn't sent into a new chat any more,
+  where it was too long again.
+- It is said once, in the chat, and not in a notice on top.
+- **While a model loads, one line stays,** with what holds it up below it. It jumped between
+  "Loading", "Starting Magnitude" and "Making room in memory", and counted the wait as loading.
 - **Two big models no longer load at the same time,** one in Ollama and one in Magnitude, on a
   computer that has room for one. The second says what it waits for, and a model that another program
   pushed out is loaded again.
@@ -93,6 +105,10 @@ publishes a release.
 - **New chats start with the model you chose last.** Opening an old chat no longer changes that, and
   "Default model" in Settings no longer switches a chat that has begun.
 - "About 40 s" beside a loading model is learned only from loads that were finished.
+- What you change in Tuning during a reply counts from its end, and Tuning says so. A new context
+  length made Ollama load the model again in the middle of the answer.
+- A model that is here under two names is loaded under both, and deleting one of them says that this
+  frees no space.
 - The arrow keys, Page Up and Down, Home and End work in the model menu and under Installed, and long
   lists follow your typing two to three times faster.
 - A longer context length is only advised for models that can have one.
@@ -103,8 +119,8 @@ publishes a release.
 
 - **Current OpenAI models answer again,** use tools and show their thinking. Every one since GPT-5.6
   failed on the first message.
-- **Claude shows its thinking,** and goes on with it after every step. "Think before answering" and
-  the effort setting reach the models of both services.
+- **Claude shows its thinking,** and goes on with it after every step. The settings for thinking and
+  effort reach the models of both services.
 - **They get the pictures you send.** Both were asked without them, and nothing said so.
 - **What went wrong is one sentence with what helps:** no credit left, a key that isn't accepted, a
   school or office that looks into secure connections. It was the line of a web library.
@@ -272,6 +288,7 @@ publishes a release.
 - A chat keeps the folder it works in, and opens when that folder is gone.
 - Theme, text size and voice stay when the port changes. When its port is taken, the app starts on
   another one and says so.
+- After the update Tuning no longer shows a context length of 32768 as your own choice.
 - "Export everything" leaves out every key, also those inside addresses and command lines.
 - No website can find out that Cagentic runs here, or try pairing codes.
 
@@ -288,11 +305,15 @@ publishes a release.
 - A command shows what it printed, Ctrl-O shows all of it, and an approval is a question with one line
   of choices. "Not sandboxed" is said once, not under every command.
 - `cagentic -p "…" > file` writes the answer and nothing else.
+- `--format json` and `--format stream-json` say what to type when a model fails, and a failure always
+  has an `error`.
 - `/rewind`, `/delete` and `/resume` mean the chat you see, and deleting asks first.
 - **`/load` and `/unload` are there,** and a message says that its model is being loaded, how big it is,
   and that Ctrl-C stops it.
 - **`/pull` says before the download** that a model can't chat or that your Ollama can't run it, and
   shows what a name could have been that doesn't exist.
+- `/pull` and `/model` with words search Hugging Face, and say in the list what this Ollama can't run and
+  what runs slowly. `/pull gemma3` takes a size as the answer to its question.
 - What didn't work says what to type. It named pages of the app's settings.
 - `/set model`, `/set host` and `cagentic --setup` look at the model before they save it, and
   `cagentic --doctor` checks the one you chose.
@@ -369,6 +390,16 @@ publishes a release.
 - Installed no longer turns into a list of search results when a slow search is answered after you
   have gone there.
 - Searching Hugging Face for "qwen3 8b" puts Qwen3 8B first, not whatever is trending.
+- **The Ollama library answers what you typed.** "gpt-oss 120b" opens that size, a model that isn't in
+  its list is said to be missing and can be had by its exact name, and only a slip is taken for one.
+  What this computer can run comes first, and where Ollama's own file is slow here, the library
+  offers the one that runs well.
+- **What you have is marked in both searches,** whichever of them it came from, and its page begins
+  with your copy. What you typed in one search comes along to the other.
+- **24 more kinds of mixture-of-experts models are recognised.** They said "Runs slowly" on a computer
+  that runs them well. What does run slowly is no longer recommended, and says why it is slow.
+- "Download Kimi K3 anyway?" says how big it is and what this computer has.
+- The size of a model that sees pictures is what will be downloaded. It could be a third more.
 - A name that isn't in Ollama's list leads to Hugging Face, and an empty list to what runs well here.
 - On a small window an opened model takes the place of the list, and Esc goes back to it.
 - **"Runs well", "Too big" and "Can't run yet" stand in the list,** before you open a model, also where
@@ -382,6 +413,10 @@ publishes a release.
 - **Cancel removes the half model wherever your models are,** on another drive as well. Where Cagentic
   can't reach the files, with Ollama in Docker or on another computer, it no longer says that nothing
   was kept.
+- Cancel no longer deletes a model that a terminal had downloaded at the same time. A big download that
+  was cut off by a crash doesn't start again behind your back.
+- A model that is only being tried out after its download can be used, and isn't shown as downloading.
+- The button in the sidebar says "Checking" and "Downloaded" instead of "100%" and "Ready".
 - Names are understood as they are copied: with a full stop, or from a command in a Windows window.
 
 ### Writing messages
@@ -482,11 +517,15 @@ publishes a release.
 - Connecting OpenAI or Anthropic links to the page where you get a key and says that it is paid by
   use. A key that doesn't work says so under its field, and after a good one you choose a model.
 - **Tuning starts with the four settings people come for:** context length, thinking, temperature
-  and how long the model stays loaded. The other 18 are under Advanced, which says how many of them
+  and how long the model stays loaded. It says how the model runs now, and what your next message
+  changes about that. The other 18 are under Advanced, which says how many of them
   you changed.
 - Tuning has one "Reset this page" button, and names the model as the rest of the app does. A model
   that Magnitude runs is no longer called a cloud model there.
 - Models says when Ollama isn't running, with a button to start it. It said "No models found".
+- **Models of an Ollama on another computer stand under "On another computer",** and deleting one says
+  where that is. If its certificate isn't trusted, Cagentic says that instead of "isn't installed".
+- What you type while a key or an address is being checked stays, and so does the cursor.
 - **An OpenAI or Anthropic key says what is known about it:** it works, it was refused, no credit is
   left, or the service can't be reached. Without internet a made-up key counted as connected, and a
   right one as copied wrong. Key and address are saved together, so a key can't go to the wrong company.
@@ -505,11 +544,16 @@ publishes a release.
 - For this PC suggests bigger models that should run on this computer, beside the usual ones.
 - If Magnitude can't run a model but Ollama can, the download moves to Ollama by itself.
 - A model that is in Ollama's folder is listed once, not once per engine.
+- A model you have for both engines is called "(Ollama)" and "(Magnitude)", so you can tell which.
 - **Load and Unload react at once for them too,** and say what a load waits for, how big the model is
   and how long it has been loading.
 - **When such a model crashes, runs out of memory or is gone, the reply says so** in plain words, with a
   way out, and Magnitude comes back by itself. If it can't start, Cagentic says why, and the next
   download of a big model repairs it.
+- **Magnitude ends a few minutes after its models are unloaded,** and starts again with your next
+  message. It kept up to 900 MB of memory.
+- If Magnitude can't be installed, the download says why: no internet, a full disk, or how to do it by
+  hand.
 - Pictures reach the models of Magnitude that can see them.
 
 ### Deleting models
@@ -519,6 +563,7 @@ publishes a release.
   model that is writing a reply is protected. Deleting the selected one switches to another on
   this computer, never to a cloud model, or to none if it was the last.
 - Deleting a model that is still in memory frees it first.
+- A model that was made on this computer can't be downloaded again. The question says so.
 - A chat whose model was deleted opens with the selected model instead of a missing one.
 - **The question says which model answers next:** the one in memory, else the one used last, else the
   best that runs well here. It was the newest, even one too big for this computer.
