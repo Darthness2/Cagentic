@@ -507,18 +507,27 @@ def test_a_hook_that_asks_gets_no_answer(ctx, repo):
     assert "nobody there" in t_git_commit({"message": "m", "all": True}, ctx)
 
 
-def ended(ctx, args: dict, seconds: float) -> tuple[str, float]:
-    """A commit, with Stop pressed after *seconds*."""
-    begun = time.monotonic()
-    ctx.engine = SimpleNamespace(stopping=lambda: time.monotonic() - begun > seconds)
-    return t_git_commit(args, ctx), time.monotonic() - begun
+def ended(ctx, args: dict, repo: Path) -> tuple[str, float]:
+    """A commit, with Stop pressed once its hook has begun, and how long it took from there. It was
+    pressed after a second, and a busy Windows had not got as far as the hook by then."""
+    pressed: list[float] = []
+
+    def stopping() -> bool:
+        if not pressed and (repo / "begun").exists():
+            pressed.append(time.monotonic())
+        return bool(pressed)
+
+    ctx.engine = SimpleNamespace(stopping=stopping)
+    out = t_git_commit(args, ctx)
+    assert pressed, out
+    return out, time.monotonic() - pressed[0]
 
 
 def test_stop_ends_a_commit_and_the_check_it_waits_for(ctx, repo):
     """It sat through the whole test run of a pre-commit hook, and then made the commit."""
-    hook(repo, "pre-commit", "echo testing", "sleep 30", "touch ran-to-the-end")
+    hook(repo, "pre-commit", "echo testing", "touch begun", "sleep 30", "touch ran-to-the-end")
     (repo / "tracked.txt").write_text("v2\n")
-    out, took = ended(ctx, {"message": "m", "all": True}, 1)
+    out, took = ended(ctx, {"message": "m", "all": True}, repo)
     assert took < 15
     assert out == "ERROR: stopped by the user, so nothing was committed.\ntesting"
     assert "m" not in t_git_log({}, ctx).split()
@@ -530,9 +539,9 @@ def test_stop_ends_a_commit_and_the_check_it_waits_for(ctx, repo):
 
 
 def test_a_commit_that_was_made_counts_whatever_ends_after_it(ctx, repo):
-    hook(repo, "post-commit", "sleep 30")
+    hook(repo, "post-commit", "touch begun", "sleep 30")
     (repo / "tracked.txt").write_text("v2\n")
-    out, took = ended(ctx, {"message": "made", "all": True}, 1.5)
+    out, took = ended(ctx, {"message": "made", "all": True}, repo)
     assert out.startswith("OK: committed") and took < 15
     assert "made" in t_git_log({}, ctx)
 

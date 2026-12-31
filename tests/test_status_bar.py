@@ -163,6 +163,17 @@ class StatusBarCursorSafetyTests(unittest.TestCase):
             "cursor ends up homed and output overwrites the screen",
         )
 
+    def _wait_for_reservations(self, count: int) -> None:
+        """Until the bar has reserved its row `count` times, and two paint ticks
+        more, so one too many shows as well. A fixed wait was too short on a busy
+        machine, where the paint thread gets its turn late."""
+        until = time.monotonic() + 15
+        while len(_RESERVE_RX.findall(self._fake.getvalue())) < count:
+            if time.monotonic() > until:
+                return  # the caller's assertion says what is missing
+            time.sleep(0.05)
+        time.sleep(0.5)
+
     def _assert_every_reservation_makes_room(self, out: str, expected: int) -> None:
         """Every bottom-row reservation must be immediately preceded by the
         make-room guard, and there must be `expected` of them.
@@ -217,12 +228,11 @@ class StatusBarCursorSafetyTests(unittest.TestCase):
             bar.start()
             time.sleep(0.3)
             current[0] = os.terminal_size((100, 12))  # user drags the window shorter
-            # Long enough to clear the resize debounce (ui._RESIZE_SETTLE) plus
-            # two 200ms paint ticks: the bar deliberately waits for the size to
-            # hold still before re-reserving, because acting on every size a
-            # drag emits is what sprayed duplicate status lines into the
+            # The bar deliberately waits for the size to hold still
+            # (ui._RESIZE_SETTLE) before re-reserving, because acting on every
+            # size a drag emits is what sprayed duplicate status lines into the
             # scrollback.
-            time.sleep(ui._RESIZE_SETTLE + 0.6)
+            self._wait_for_reservations(2)
             bar.stop()
         out = self._fake.getvalue()
 
@@ -283,7 +293,7 @@ class StatusBarCursorSafetyTests(unittest.TestCase):
             bar.start()
             time.sleep(0.3)
             current[0] = os.terminal_size((100, 12))
-            time.sleep(ui._RESIZE_SETTLE + 0.6)  # clear the resize debounce
+            self._wait_for_reservations(2)
             bar.stop()
         self.assertEqual(
             _max_save_depth(self._fake.getvalue()),

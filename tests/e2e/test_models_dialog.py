@@ -483,7 +483,12 @@ def test_a_search_typed_letter_by_letter_waits_for_one_answer(dialog: Dialog) ->
     for n, letter in enumerate("qwen3", start=2):
         page.locator("#mbSearch").press_sequentially(letter)
         dialog.wait_held(SEARCH, n)
-    searches = [r.url for r in flying if SEARCH in r.url]
+    # The page has let go of the one before by now, but the browser says so a moment later.
+    for _ in range(150):
+        searches = [r.url for r in flying if SEARCH in r.url]
+        if len(searches) == 1:
+            break
+        page.wait_for_timeout(30)
     assert len(searches) == 1 and "q=qwen3&" in searches[0]
 
     page.keyboard.press("Escape")
