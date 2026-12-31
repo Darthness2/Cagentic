@@ -2069,17 +2069,28 @@ function replyTo(row){
   for(let el=row.nextElementSibling;el&&!el.matches('.msg-row.user');el=el.nextElementSibling) if(el.matches('.msg-row.assistant')&&!(last&&el.matches('.apart'))) last=el;
   return last;
 }
+// Where the arrows of a reply stand: under its words, or under the line that says why it has none.
+// One stopped or failed before its first word had no place for them, and who went back to it could
+// not get to the better one again.
+function versionsOfReply(row){
+  const reply=replyTo(row); if(reply&&!reply.matches('.tool-only,.apart')) return reply;
+  for(let el=row.nextElementSibling;el&&!el.matches('.msg-row.user');el=el.nextElementSibling) if(el.matches('.ending')) return el;
+  return reply||row;
+}
 function drawVersions(row){
   if(!row.isConnected) return;
-  for(const [part,el,what] of [['question',row,'version of this message'],['reply',replyTo(row),'reply']]){
-    const acts=el&&el.querySelector('.msg-actions'), at=(row._versions||{})[part]; if(!acts) continue;
-    acts.querySelector('.versions')?.remove(); el.classList.toggle('versioned',!!at); if(!at) continue;
+  for(let el=row;el&&(el===row||!el.matches('.msg-row.user'));el=el.nextElementSibling){
+    el.classList.remove('versioned'); el.querySelectorAll('.versions').forEach(old=>old.remove());
+  }
+  for(const [part,el,what] of [['question',row,'version of this message'],['reply',versionsOfReply(row),'reply']]){
+    const at=(row._versions||{})[part]; if(!at) continue;
+    const acts=el.matches('.ending')?el:el.querySelector('.msg-actions'); el.classList.add('versioned');
     const arrow=(to,name)=>'<button class="msg-act-btn" type="button" title="'+name+' '+what+'" aria-label="'+name+' '+what+'"'+(to===null?' disabled':' data-to="'+to+'"')+'>'+
       '<svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></button>';
-    const box=document.createElement('span'); box.className='versions';
+    const box=document.createElement('span'); box.className='versions'; box.dataset.of=part;
     box.innerHTML=arrow(at.back,'Earlier')+'<span>'+at.n+'/'+at.of+'</span>'+arrow(at.on,'Later');
     box.onclick=e=>{ const b=e.target.closest('button'); if(b) showVersion(row,part,b); };
-    acts.insertBefore(box,acts.querySelector('.done-stats'));
+    acts.insertBefore(box,acts.querySelector(':scope > .done-stats'));
   }
 }
 function placeVersions(d){
@@ -2104,7 +2115,7 @@ async function showVersion(row,part,arrow){
   const now=getThread().querySelectorAll(users)[at]; if(!now) return;
   _asked=now; fitRoom(); log.scrollTop=Math.min(topOf(now)-y,_askedTop);
   _stick=gapBelow()<=END_SLACK; _lastTop=log.scrollTop; syncJump();
-  const next=[...((part==='question'?now:replyTo(now))||now).querySelectorAll('.versions button:enabled')]; if(!back) next.reverse();
+  const next=[...(part==='question'?now:versionsOfReply(now)).querySelectorAll('.versions[data-of="'+part+'"] button:enabled')]; if(!back) next.reverse();
   if(next[0]) next[0].focus({preventScroll:true});
 }
 // Stopped or failed before a word was written, an edit is undone here as it is in the gateway.
@@ -2742,7 +2753,10 @@ function addEnding(e){
     const words=n.previousElementSibling.querySelector('.assistant-content');
     words.insertBefore(n,words.querySelector(':scope > .msg-actions'));
   }
-  paintEnding(n); scrollDown();
+  paintEnding(n);
+  // The old reply is back, and this line took the place of the one that held its arrows.
+  const asked=!_drawing&&[...getThread().querySelectorAll('.msg-row.user')].at(-1); if(asked&&asked._versions) drawVersions(asked);
+  scrollDown();
   // Until it has looked again, the page still believes what this failure just disproved. One that
   // breaks off in the middle has no code for it: Ollama being gone is the likeliest reason.
   const look=e.code==='not_installed'?loadModelCatalog():e.code==='not_running'||failed&&state.busy&&!isCloudModel(wait.spec)?memBroke():null;

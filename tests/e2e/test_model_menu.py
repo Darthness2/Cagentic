@@ -965,6 +965,28 @@ def test_a_reply_that_ends_leaves_the_open_menu_alone(gw, pg, ollama) -> None:
     assert pg.input_value("#input") == ""
 
 
+def test_another_model_answers_after_a_stop_and_both_replies_stay_in_reach(gw, pg, ollama) -> None:
+    # Stopped before its first word, asked again of another model: from "1/2" no arrow led back.
+    ollama.script.reply_delay = 2.0
+    pg.fill("#input", "hi there")
+    pg.press("#input", "Enter")
+    until(pg, "state.busy && modelState(state.settings.model).kind !== 'loading'")
+    pg.click("#stopBtn")
+    until(pg, "!state.busy && !!document.querySelector('.note-row.ending')")
+    ollama.script.reply_delay = 0.0
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    until(pg, f"state.settings.model === '{LLAMA}'")
+    pg.click(".note-row.ending .note-act >> nth=0")
+    arrows = pg.locator(".versions")
+    expect(arrows).to_have_text("2/2")
+    pg.click('.versions [aria-label="Earlier reply"]')
+    expect(arrows).to_have_text("1/2")
+    pg.click('.versions [aria-label="Later reply"]')
+    expect(arrows).to_have_text("2/2")
+    expect(pg.locator("#log")).to_contain_text("Hello from the fake model.")
+
+
 def test_a_model_picked_in_a_new_chat_leaves_the_question_of_another_alone(gw, pg, ollama) -> None:
     # The page called off the load of the model it turned away from, also when a message in another
     # chat was waiting for it. That one read "Loading Qwen3 0.6B was cancelled, so there is no
