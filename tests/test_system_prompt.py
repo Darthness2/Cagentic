@@ -144,10 +144,11 @@ def test_the_model_knows_the_date_and_not_the_time(tmp_path, monkeypatch):
     now[0] += 86400
     list(engine.submit_message("and now?"))
     assert "- Today is Saturday, December 26, 2026 (2026-12-26)." in engine.messages[0]["content"]
-    # "Is it too late to call?" ended in a guess, or in a question to allow the command `date`.
-    assert "What time it is, personal_briefing says." in first
-    engine = engine_for(tmp_path, monkeypatch, groups={"files"})
-    assert "personal_briefing" not in engine.messages[0]["content"]
+    assert "What time it is, the tool clock says." in first
+    assert (
+        "the tool clock"
+        not in engine_for(tmp_path, monkeypatch, groups={"files"}).messages[0]["content"]
+    )
 
 
 def _gmtime(stamp):

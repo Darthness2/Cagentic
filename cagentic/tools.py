@@ -2116,6 +2116,12 @@ def _reminder_status(raw: Any) -> str | None:
     return _reminders.STATUSES.get(str(raw or "").strip().lower())
 
 
+def t_clock(args: dict, ctx: ToolContext) -> str:
+    """ "Is it too late to call?" ended in a guess, or in a question to allow the command `date`."""
+    zone = time.strftime("%z")
+    return f"It is {when.say_now()} (UTC{zone[:3]}:{zone[3:]})."
+
+
 def t_reminder_list(args: dict, ctx: ToolContext) -> str:
     status = _reminder_status(args.get("status"))
     every = bool(args.get("include_done")) or args.get("status") == "all"
@@ -4901,6 +4907,7 @@ TOOLS: dict[str, ToolFn] = {
     # reminders
     "reminder_add": t_reminder_add,
     "reminder_list": t_reminder_list,
+    "clock": t_clock,
     "reminder_done": t_reminder_done,
     "reminder_delete": t_reminder_delete,
     "reminder_update": t_reminder_update,
@@ -5265,6 +5272,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "clock",
+            "description": "What time it is now, with the date and the time zone.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "reminder_done",
             "description": "Tick off a reminder by id.",
             "parameters": {
@@ -5439,7 +5454,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "personal_briefing",
-            "description": "What time it is now, and what is ahead: calendar events, deadlines, reminders and goals.",
+            "description": "What is ahead: calendar events, deadlines, reminders and goals.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -6520,6 +6535,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "reminder_done",
         "reminder_delete",
         "reminder_update",
+        "clock",
     ],
     "life": [
         "goal_create",

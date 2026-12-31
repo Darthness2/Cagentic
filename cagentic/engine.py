@@ -1309,7 +1309,7 @@ Who you are: warm, attentive, and unflappable. You're the friend who remembers t
 You help with anything a personal assistant would: {abilities}.
 
 Environment:
-- Today is {_today()}.{" What time it is, personal_briefing says." if "life" in groups else ""}
+- Today is {_today()}.{" What time it is, the tool clock says." if "reminders" in groups else ""}
 - Computer:       {shell_description(config, "shell" in groups)}
 - User home dir:  {home}
 - Working dir:    {workspace}

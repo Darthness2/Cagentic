@@ -139,6 +139,7 @@ _LABELS: dict[str, tuple[str, str]] = {
     # -- reminders, routines, notifications --------------------------------
     "reminder_add": ("Set a reminder", "Set {n} reminders"),
     "reminder_list": ("Checked reminders", "Checked reminders {n} times"),
+    "clock": ("Looked at the clock", "Looked at the clock {n} times"),
     "reminder_update": ("Updated a reminder", "Updated {n} reminders"),
     "reminder_done": ("Completed a reminder", "Completed {n} reminders"),
     "reminder_delete": ("Deleted a reminder", "Deleted {n} reminders"),
