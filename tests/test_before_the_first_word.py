@@ -1592,7 +1592,7 @@ def test_a_second_chat_says_whose_reply_comes_first(gw, ollama, monkeypatch) -> 
     assert second.told() == [("queued", asked_in)]
     [told] = [d for k, d in second.events if k == "model"]
     assert told["title"] == "A short name"
-    time.sleep(0.6)
+    time.sleep(2)  # far from what a busy Windows takes for the reply itself: 0.5 s was not less
 
     ollama.can_answer.set()
 
@@ -1602,7 +1602,7 @@ def test_a_second_chat_says_whose_reply_comes_first(gw, ollama, monkeypatch) -> 
     assert first.text("delta") == second.text("delta") == "Hello there."
     assert gw.session["title"] == "A short name"
     assert not gw._slow_to_name
-    assert dict(second.events)["done"]["stats"]["seconds"] < 0.5, "that time was another reply's"
+    assert dict(second.events)["done"]["stats"]["seconds"] < 1.5, "that time was another reply's"
 
 
 def test_stop_in_a_chat_that_waits_leaves_the_other_reply_alone(gw, ollama) -> None:
