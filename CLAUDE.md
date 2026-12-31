@@ -289,6 +289,8 @@ and `BLOCKS` (what stays off the screen) together.
 never changes the chat: `engine.messages` is what was said and what is saved, `view()` is what the
 model is sent (a `<<COMPACT_SUMMARY>>` message in place of the older ones). Nothing that changes from
 turn to turn goes into the system prompt, or a local model reads the whole chat again.
+A reply gets no longer than the context (`OllamaClient._apply_keep_alive`), because Ollama doesn't end
+one that fills it: it lets the model forget the question and write on.
 `token_count.py` counts provider-aware with a deterministic fallback. The **effort dial**
 (`/effort`, `/api/effort`) steers how hard the model works by injecting a system-prompt section —
 local models have no native reasoning knob. Thresholds (`COMPACT_TOKENS`, `LOOP_THRESHOLD`) are
