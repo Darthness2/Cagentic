@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from cagentic import gateway as gateway_module
-from cagentic import sessions
+from cagentic import projects, sessions
 from cagentic.agent import Agent
 from cagentic.engine import Message
 from cagentic.gateway import Gateway
@@ -691,3 +691,29 @@ def test_a_chat_that_is_gone_is_neither_renamed_nor_moved(tmp_path, monkeypatch)
     assert gw.rename_chat(chat["id"], "Another") == gone
     assert gw.add_chat_to_project(thesis, chat["id"]) == gone
     assert [p["chats"] for p in gw.list_projects()] == [[]]
+
+
+def test_a_project_deleted_while_its_new_name_is_saved_stays_deleted(tmp_path, monkeypatch):
+    # The rename had read it before, wrote it after, and it was back in the list.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    project = projects.create("House")["id"]
+    reads, go_on = threading.Event(), threading.Event()
+    load = projects.load
+
+    def slow_load(project_id):
+        found = load(project_id)
+        reads.set()
+        go_on.wait(5)
+        return found
+
+    monkeypatch.setattr(projects, "load", slow_load)
+    renames = threading.Thread(target=projects.rename, args=(project, "Garden"))
+    renames.start()
+    assert reads.wait(5)
+    deletes = threading.Thread(target=projects.delete, args=(project,))
+    deletes.start()
+    deletes.join(0.3)
+    go_on.set()
+    renames.join(5)
+    deletes.join(5)
+    assert projects.list_all() == []

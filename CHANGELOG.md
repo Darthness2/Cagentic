@@ -17,6 +17,7 @@ publishes a release.
 - **Two models chosen for two chats that are still opening** both count.
 - "Get one that can", for pictures, lists the models that see them, and more of those are marked in
   the search on Hugging Face.
+- A project that is deleted right after it was renamed stays deleted.
 - A server that only speaks http isn't called a certificate problem any more, and a picture that is
   too large for the terminal says what the limit is.
 - After an update, Cagentic says once that "Act without asking" now ends when you quit, and that an

@@ -969,7 +969,9 @@ def test_the_view_stays_with_the_reply_whatever_is_typed(app, page) -> None:
     assert page.evaluate("lost") == 0
     # A key is the person's.
     page.keyboard.press("PageUp")
-    until(lambda: view(page)["pill"] == "Jump to latest message")
+    # On a busy computer the reply has come to its question by now, and the button says that.
+    until(lambda: view(page)["pill"] in ("Jump to latest message", "Approval needed"))
+    assert view(page)["below"] > 100
 
 
 @pytest.mark.parametrize(("key", "ctrl"), [("PageUp", False), ("Home", True)])
